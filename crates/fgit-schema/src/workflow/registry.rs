@@ -176,6 +176,16 @@ pub static CONSTRUCTS: &[Construct] = &[
         reason: "bounded exclusion-only branch patterns; mutually exclusive with branches and never a passing check",
     },
     Construct {
+        key: "trigger.paths",
+        status: ConstructStatus::Accepted,
+        reason: "ordered bounded path patterns select complete canonical push ref differences or PR merge-base changes; missing, incomplete or over-budget evidence refuses",
+    },
+    Construct {
+        key: "trigger.paths-ignore",
+        status: ConstructStatus::Accepted,
+        reason: "push and PR execution require at least one changed path outside the exclusions; empty changes create no jobs or passing checks",
+    },
+    Construct {
         key: "workflow.concurrency",
         status: ConstructStatus::Unsupported,
         reason: "a concurrency group cancels in-flight runs, and cancellation semantics are request-drain-finalize rather than a YAML string",
@@ -198,7 +208,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "workflow.on",
         status: ConstructStatus::Accepted,
-        reason: "scalar/sequence trigger names retain their bytes; block mappings admit push/pull_request branch filters and explicitly empty event scalars",
+        reason: "scalar/sequence trigger names retain their bytes; block mappings admit push/pull_request branch and path filters and explicitly empty event scalars",
     },
     Construct {
         key: "workflow.secrets",
