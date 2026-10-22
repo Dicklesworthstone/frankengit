@@ -406,11 +406,11 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             native.cancel_reason(),
             request.authority().cancel_reason()
         );
-        assert!(matches!(expired,
+        assert!(matches!(&expired,
             crate::treefs_workspace::NodeWorkspaceRefusal::WorkspacePublication(error)
-            if matches!(*error,
+            if matches!(error.as_ref(),
                 crate::NodeReceiveTransportRefusal::Admission(error)
-                if matches!(*error, fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                if matches!(error.as_ref(), fgit_admission::AdmissionError::AsyncProjectionUnavailable(
                     RefusalCode::CancellationInProgress | RefusalCode::ResourceBudgetExceeded
                 ))
             )
