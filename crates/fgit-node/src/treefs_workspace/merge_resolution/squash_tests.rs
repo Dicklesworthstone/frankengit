@@ -375,8 +375,10 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
         );
         let before = snapshot(&node);
         // PRIVATE causal control: leave the original runtime-owned request's
-        // finite budget unchanged, let it expire before this separate request,
-        // and require the same refusal while authority remains unchanged.
+        // finite budget unchanged and let it expire before this separate request.
+        // Publisher errors retain effect-unknown seal/store ambiguity rather
+        // than the normalized preparation-only projection refusal. Observe
+        // authority independently, then recover through the original key.
         let native = request.authority().attached_native_cx().unwrap();
         let original_budget = native.budget();
         let deadline = original_budget.deadline.unwrap();
@@ -406,16 +408,31 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             native.cancel_reason(),
             request.authority().cancel_reason()
         );
-        assert!(matches!(&expired,
-            crate::treefs_workspace::NodeWorkspaceRefusal::WorkspacePublication(error)
-            if matches!(error.as_ref(),
-                crate::NodeReceiveTransportRefusal::Admission(error)
-                if matches!(error.as_ref(), fgit_admission::AdmissionError::AsyncProjectionUnavailable(
-                    RefusalCode::CancellationInProgress | RefusalCode::ResourceBudgetExceeded
-                ))
-            )
+        assert_eq!(
+            native.cancel_reason().unwrap().kind,
+            asupersync::CancelKind::Timeout
+        );
+        let crate::treefs_workspace::NodeWorkspaceRefusal::WorkspacePublication(error) = &expired
+        else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let crate::NodeReceiveTransportRefusal::Admission(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let fgit_admission::AdmissionError::Outcome(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        let fgit_authority::OutcomeFailure::Seal(error) = error.as_ref() else {
+            panic!("unexpected expiry boundary: {expired:?}");
+        };
+        assert!(matches!(
+            error.as_ref(),
+            fgit_authority::SealFailure::Store(fgit_authority::AuthorityFailure::Ambiguous(
+                fgit_authority::AmbiguityReason::Cancelled
+            ))
         ));
         assert_eq!(snapshot(&node).basis(), before.basis());
+        eprintln!("PRIVATE_REQUEST_EXPIRY_AUTHORITY format={format:?} observed_unchanged=true");
         let request = node.request_context();
         let accepted = node
             .runtime()
@@ -433,6 +450,10 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             ))
             .unwrap();
         committed(&accepted.1);
+        eprintln!(
+            "PRIVATE_REQUEST_FRESH format={format:?} terminal={:?}",
+            accepted.1
+        );
         let after = snapshot(&node);
         assert_eq!(
             after.basis().generation().get(),
