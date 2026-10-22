@@ -374,6 +374,49 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
             b"review-resolved-squash",
         );
         let before = snapshot(&node);
+        // PRIVATE causal control: leave the original runtime-owned request's
+        // finite budget unchanged, let it expire before this separate request,
+        // and require the same refusal while authority remains unchanged.
+        let native = request.authority().attached_native_cx().unwrap();
+        let original_budget = native.budget();
+        let deadline = original_budget.deadline.unwrap();
+        let wait_bound = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while node.runtime().now() <= deadline && std::time::Instant::now() < wait_bound {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(node.runtime().now() > deadline);
+        let expired = node
+            .runtime()
+            .block_on(node.apply_reviewed_merge_bundle_with_method_durable_in(
+                &request,
+                actor(2),
+                b"publish-resolved-squash",
+                PullRequestNumber::FIRST,
+                ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                &merge,
+                &squash.bundle,
+                subject.policy_epoch,
+                &[actor(3)],
+                NativeMergeMethod::Squash,
+            ))
+            .unwrap_err();
+        eprintln!(
+            "PRIVATE_REQUEST_EXPIRY format={format:?} budget={original_budget:?} now={:?} native_reason={:?} local_reason={:?} refusal={expired:?}",
+            node.runtime().now(),
+            native.cancel_reason(),
+            request.authority().cancel_reason()
+        );
+        assert!(matches!(expired,
+            crate::treefs_workspace::NodeWorkspaceRefusal::WorkspacePublication(error)
+            if matches!(*error,
+                crate::NodeReceiveTransportRefusal::Admission(error)
+                if matches!(*error, fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::CancellationInProgress | RefusalCode::ResourceBudgetExceeded
+                ))
+            )
+        ));
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        let request = node.request_context();
         let accepted = node
             .runtime()
             .block_on(node.apply_reviewed_merge_bundle_with_method_durable_in(
