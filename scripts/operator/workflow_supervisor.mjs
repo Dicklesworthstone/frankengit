@@ -125,12 +125,16 @@ export function createController(backend) {
     if (!saved && initialize) await writeNew(join(config.state_directory, 'binding.json'), encode(config));
     return saved !== null;
   }
-  async function owned(config, work) {
+  async function owned(config, signal, work) {
     await directory(config.state_directory);
     const release = await lock(join(config.state_directory, 'owner.lock'));
     let retain = false;
     try {
-      await binding(config, true);
+      try { await binding(config, true, () => signal?.throwIfAborted()); }
+      catch (error) {
+        if (!signal?.aborted || !Object.is(error, signal.reason)) throw error;
+        // The stopped pass or service reports its usual outcome without admitting lanes.
+      }
       const result = await work(() => { retain = true; }); retain ||= result.containment_unknown === true;
       return result;
     } catch (error) { retain ||= error?.containment_unknown === true; throw error; }
@@ -191,7 +195,7 @@ export function createController(backend) {
   }
   async function once(value, options = {}) {
     const config = configuration(value), selected = optionsFor(options);
-    return owned(config, () => sweep(config, selected));
+    return owned(config, selected.signal, () => sweep(config, selected));
   }
   async function serve(value, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) fail('Invalid supervisor service options.');
@@ -199,7 +203,7 @@ export function createController(backend) {
     integer(intervalMs, 1, 3_600_000); integer(maxCycles, 0, 1_000_000);
     if (onCycle !== undefined && typeof onCycle !== 'function') fail('Invalid supervisor cycle reporter.');
     const config = configuration(value), selected = optionsFor(budgets);
-    return owned(config, async retain => {
+    return owned(config, selected.signal, async retain => {
       const quarantined = new Set(), observationFailures = new Map();
       let cycles = 0, failed = false;
       let last = aggregate(config.lanes.map(lane => ({ name: lane.name, skipped: 'stopped' })), selected.signal);

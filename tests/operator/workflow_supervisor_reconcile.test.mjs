@@ -1,8 +1,8 @@
 // Orchestration tests use an explicit backend fixture. Native fg is tested by
-// scripts/e2e/suites/workflow/supervisor_loop.sh, not by these fixtures.
+// scripts/e2e/suites/operator/workflow_supervisor.sh, not by these fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, lstat } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createController } from '../../scripts/operator/workflow_supervisor.mjs';
@@ -115,6 +115,38 @@ test('pre-abort and changed or missing bindings never enter a backend', async t 
   await assert.rejects(f.controller.reconcile(f.config), /original saved supervisor binding/);
   assert.equal(f.calls.length, 0);
 });
+
+for (const mode of ['once', 'serve']) {
+  test(`pre-aborted supervisor ${mode} leaves unused custody available for the first real run`, async t => {
+    const calls = [];
+    const f = await fixture(t, {
+      publish: async () => { calls.push('publish'); return published(); },
+      execute: async () => {
+        calls.push('execute');
+        return { type: 'workflow_watch_idle', schema_version: 1, authoritative_check: false };
+      },
+    });
+    const state = join(f.root, 'unused-supervisor');
+    await mkdir(state, { mode: 0o700 });
+    const config = { ...f.config, state_directory: state };
+    const stop = new AbortController();
+    stop.abort(null);
+    const result = await f.controller[mode](config, { signal: stop.signal });
+    assert.equal(result.stopped, true);
+    assert.equal(result.failed, false);
+    assert.deepEqual(result.lanes.map(row => row.skipped), ['stopped', 'stopped']);
+    if (mode === 'serve') assert.equal(result.cycles, 0);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await readdir(state), []);
+
+    const first = await f.controller.once({ ...config, lanes: config.lanes.slice(1) });
+    assert.equal(first.failed, false);
+    assert.equal(first.pending, false);
+    assert.deepEqual(first.lanes.map(row => row.name), ['b']);
+    assert.deepEqual(calls, ['publish', 'execute', 'publish']);
+    assert.deepEqual(await readdir(state), ['binding.json']);
+  });
+}
 
 test('mid-operation cancellation stops new reads but preserves already completed observations', async t => {
   const stop = new AbortController(); let reads = 0;
