@@ -459,9 +459,7 @@ export async function reconcile(config, options = {}) {
 function checkpoint(signal) {
   try { signal?.throwIfAborted(); } catch (error) { error.phase = 'before_execution'; throw error; }
 }
-async function execute(config, intent, options) {
-  const location = paths(config, intent);
-  checkpoint(options.signal);
+function dispatchArguments(config, intent) {
   const args = ['workflow', 'dispatch', config.storage_root, config.tenant_id, config.repository_id, config.ref_hex,
     '--trusted-local', '--ref-hex', '--event', config.event, '--workflow-hex', config.workflow_directory_hex,
     '--run-parent', config.run_parent, '--run-id', intent.run_id, '--expected-head', intent.snapshot_token,
@@ -473,6 +471,12 @@ async function execute(config, intent, options) {
   const nativeArgs = args.slice(1);
   if (nativeArgs.length > 2102 || nativeArgs.some(arg => Buffer.byteLength(arg) > 8192) ||
       nativeArgs.reduce((n, arg) => n + Buffer.byteLength(arg), 0) > 128 * 1024) fail('Watcher arguments exceed the native dispatch envelope.');
+  return args;
+}
+async function execute(config, intent, options) {
+  const location = paths(config, intent);
+  checkpoint(options.signal);
+  const args = dispatchArguments(config, intent);
   await identicalOrNew(location.started, { schema: 'frankengit-workflow-watch-start-v1', intent_sha256: digest(encode(intent)) });
   // Abort after the synced start marker must leave an uncertain record, not an
   // invented rollback. No caller-provided command or shell is accepted here.
@@ -512,8 +516,15 @@ function executionOptions(options) {
   return { signal: options.signal, readTimeoutMs: number(options.readTimeoutMs ?? 30_000, 1, 30_000),
     dispatchTimeoutMs: number(options.dispatchTimeoutMs ?? 660_000, 1, 660_000) };
 }
-async function owned(config, work) {
+async function owned(config, signal, work) {
   await preflight(config);
+  if (!signal?.aborted) {
+    // The real dispatch replaces these coordinates with the same byte widths.
+    dispatchArguments(config, {
+      run_id: '0'.repeat(32), snapshot_token: `alg:2:${'0'.repeat(64)}`,
+      commit: '0'.repeat(config.object_format === 'sha1' ? 40 : 64),
+    });
+  }
   const release = await lock(join(config.state_directory, 'owner.lock'));
   let containmentUnknown = false;
   try { return await work(); }
@@ -543,7 +554,7 @@ async function sweep(config, options) {
 export async function once(config, options = {}) {
   config = configuration(config); options = executionOptions(options);
   checkpoint(options.signal);
-  return owned(config, () => sweep(config, options));
+  return owned(config, options.signal, () => sweep(config, options));
 }
 
 // One owner spans polling, execution and output. Only read-only observation
@@ -558,7 +569,7 @@ export async function serve(config, options = {}) {
   const summary = { type: 'workflow_watch_service', schema_version: 1, polls: 0, runs: 0, failed_runs: 0,
     no_match_runs: 0, stopped_runs: 0, idle_polls: 0, read_failures: 0, stopped: false, poll_limit_reached: false,
     authoritative_check: false, execution_retried: false };
-  return owned(config, async () => {
+  return owned(config, signal, async () => {
     let consecutiveReadFailures = 0;
     while (summary.polls < maxPolls && !signal?.aborted) {
       summary.polls++;

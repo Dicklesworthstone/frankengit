@@ -169,6 +169,9 @@ read-failure count. Execution, custody and output errors are never retried as re
 
 The configuration is permanently bound to its state directory. Editing its
 scope, inputs, binary path or other fields cannot quietly reset retry identity.
+Execution preflight checks the combined native dispatch argument envelope before
+creating a binding or recording an intent. An oversized configuration leaves
+an unused state directory available for a corrected configuration.
 The complete selected intent is saved and synced; a separate synced start
 marker precedes the native process. No shell is used to invoke `fg`.
 
