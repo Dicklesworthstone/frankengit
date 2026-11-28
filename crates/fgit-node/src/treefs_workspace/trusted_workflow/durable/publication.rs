@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use fgit_admission::merge::native::objects::MergeObjectLimits;
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_admission::merge::native::{NativeMergeProjection, workflow_checks};
 use fgit_admission::{
     AdmissionContext, AdmissionError, AdmissionLimits, ProjectionFailure, ValidatedClosure,
@@ -15,6 +16,7 @@ use fgit_forge::event::workflow_check::{
     MAX_CHECK_EVIDENCE_BYTES, WorkflowCheckConclusion, WorkflowCheckRecord,
 };
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParsedObject, parse_object_body};
+use fgit_pack::{PackError, PackWriteError};
 use fgit_runner::Commitment;
 use fgit_runner::coordinator::delivery::CheckDeliveryBatch;
 use fgit_runner::coordinator::delivery::journal::history::{
@@ -25,6 +27,7 @@ use fgit_types::{GitOid, RefName, RefusalCode, RepositoryId, TenantId, TxId};
 use fsqlite_types::cx::Cx;
 
 use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
+use crate::treefs_workspace::{NodeWorkspaceRefusal, source_browse::ancestor};
 use crate::{
     LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode,
     VerifiedFabricPackSource,
@@ -33,8 +36,10 @@ use crate::{
 impl OneNode {
     /// Lower one verified, completed local proposal to the existing native event
     /// profile. This does no I/O and grants no publication capability. The branch
-    /// is the reporting subject: admission requires its current tip to match the
-    /// evidence's executed native commit. It need not be the original run's ref.
+    /// is the reporting subject. Default admission requires its current tip to
+    /// match the evidence's executed native commit; the explicit ancestor policy
+    /// additionally permits a verified parent path from that tip. The reporting
+    /// branch need not be the original run's ref.
     pub fn workflow_check_record_from_batch(
         source_ref: RefName,
         batch: &CheckDeliveryBatch,
@@ -92,6 +97,33 @@ impl OneNode {
         record: &WorkflowCheckRecord,
         limits: AdmissionLimits,
     ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        self.admit_trusted_workflow_check_with_source_policy_in(
+            request,
+            session,
+            record,
+            WorkflowCheckSourcePolicy::CurrentTip,
+            limits,
+        )
+        .await
+    }
+
+    /// Explicit standalone publication of original trusted execution evidence.
+    /// `ReachableBranchAncestor` permits an older tested commit only after a
+    /// bounded verified parent walk from the currently visible reporting branch.
+    /// Every CAS replan repeats that proof at its selected authority basis.
+    ///
+    /// The source policy is part of the original seal. Retrying must keep both
+    /// policy and key; changing policy cannot rewrite an earlier refusal. This
+    /// API does not change watch custody, execute a job, move a ref, or allow an
+    /// ancestor's success to satisfy a check for a newer merge candidate.
+    pub async fn admit_trusted_workflow_check_with_source_policy_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        record: &WorkflowCheckRecord,
+        source_policy: WorkflowCheckSourcePolicy,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
@@ -104,7 +136,9 @@ impl OneNode {
             object_format: self.object_format,
         };
         let map = |e| NodeReceiveTransportRefusal::Admission(Box::new(e));
-        let (_, attempt) = workflow_checks::proposal(&context, record).map_err(map)?;
+        let (_, attempt) =
+            workflow_checks::proposal_with_source_policy(&context, record, source_policy)
+                .map_err(map)?;
         let tx = attempt
             .derive()
             .map_err(|_| invalid(RefusalCode::EvidenceInvalid))?
@@ -130,11 +164,12 @@ impl OneNode {
             workspace_capability: None,
             workspace_clock_floor: 0,
         };
-        let terminal = Box::pin(workflow_checks::admit_async(
+        let terminal = Box::pin(workflow_checks::admit_with_source_policy_async(
             &self.authority,
             request.authority(),
             &context,
             record,
+            source_policy,
             limits,
             &projection,
         ))
@@ -154,6 +189,26 @@ impl workflow_checks::WorkflowCheckProjection<FsqliteAuthorityStore>
         basis: &'a PublicationBasis,
         authenticated: &'a AuthenticatedHead,
         record: &'a WorkflowCheckRecord,
+    ) -> Result<ValidatedClosure, ProjectionFailure> {
+        self.validate_workflow_check_with_source_policy_async(
+            store,
+            cx,
+            basis,
+            authenticated,
+            record,
+            WorkflowCheckSourcePolicy::CurrentTip,
+        )
+        .await
+    }
+
+    async fn validate_workflow_check_with_source_policy_async<'a>(
+        &'a self,
+        store: &'a FsqliteAuthorityStore,
+        cx: &'a Cx,
+        basis: &'a PublicationBasis,
+        authenticated: &'a AuthenticatedHead,
+        record: &'a WorkflowCheckRecord,
+        source_policy: WorkflowCheckSourcePolicy,
     ) -> Result<ValidatedClosure, ProjectionFailure> {
         self.merge_checkpoint(cx)
             .map_err(ProjectionFailure::Unavailable)?;
@@ -191,7 +246,24 @@ impl workflow_checks::WorkflowCheckProjection<FsqliteAuthorityStore>
                 RefusalCode::AuthorityReceiptStale,
             ));
         }
-        if materialized.snapshot().refs.get(&record.source_ref) != Some(&record.source_commit) {
+        if materialized
+            .snapshot()
+            .hidden_refs
+            .hides(record.source_ref.as_bytes())
+        {
+            return Err(ProjectionFailure::Refuse(
+                RefusalCode::HiddenRefUnauthorized,
+            ));
+        }
+        let Some(tip) = materialized
+            .snapshot()
+            .refs
+            .get(&record.source_ref)
+            .copied()
+        else {
+            return Err(ProjectionFailure::Refuse(RefusalCode::TargetRefMoved));
+        };
+        if source_policy == WorkflowCheckSourcePolicy::CurrentTip && tip != record.source_commit {
             return Err(ProjectionFailure::Refuse(RefusalCode::TargetRefMoved));
         }
         if record.source_commit.algorithm() != self.node.object_format {
@@ -215,7 +287,68 @@ impl workflow_checks::WorkflowCheckProjection<FsqliteAuthorityStore>
             database_exhaustion: &exhaustion,
             session_is_live: None,
         };
-        let result = source.read_object(&record.source_commit);
+        let result = match source_policy {
+            WorkflowCheckSourcePolicy::CurrentTip => source.read_object(&record.source_commit),
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor => {
+                let checkpoint = || {
+                    self.merge_checkpoint(cx).map_err(|code| {
+                        NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(code))
+                    })
+                };
+                let mut read = |id: GitOid, maximum: usize| {
+                    checkpoint()?;
+                    if !closure.objects().contains(&id) {
+                        return Err(NodeWorkspaceRefusal::MergeValidation(
+                            ProjectionFailure::Refuse(RefusalCode::ObjectClosureIncomplete),
+                        ));
+                    }
+                    let bounded = VerifiedFabricPackSource {
+                        maximum_object_bytes: source.maximum_object_bytes.min(maximum),
+                        ..source
+                    };
+                    let loaded = bounded.read_object(&id);
+                    checkpoint()?;
+                    if exhaustion.get().is_some() {
+                        return Err(NodeWorkspaceRefusal::MergeValidation(
+                            ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded),
+                        ));
+                    }
+                    loaded.map_err(|error| {
+                        let code = match error {
+                            PackWriteError::Pack(
+                                PackError::ObjectSizeLimit { .. }
+                                | PackError::AllocationFailed { .. },
+                            ) => RefusalCode::ResourceBudgetExceeded,
+                            _ => RefusalCode::EvidenceMissing,
+                        };
+                        NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(code))
+                    })
+                };
+                let receipt = ancestor::select_with(
+                    self.node.object_format,
+                    tip,
+                    record.source_commit,
+                    &mut read,
+                    &mut || checkpoint(),
+                )
+                .map_err(|error| match error {
+                    NodeWorkspaceRefusal::MergeValidation(failure) => failure,
+                    NodeWorkspaceRefusal::RefUnavailable => {
+                        ProjectionFailure::Refuse(RefusalCode::TargetRefMoved)
+                    }
+                    NodeWorkspaceRefusal::SourceBrowse(error)
+                        if matches!(
+                            *error,
+                            fgit_forge::source_browse::SourceBrowseError::Budget(_)
+                        ) =>
+                    {
+                        ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
+                    }
+                    _ => ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid),
+                })?;
+                Ok((ObjectType::Commit, receipt.body))
+            }
+        };
         self.merge_checkpoint(cx)
             .map_err(ProjectionFailure::Unavailable)?;
         if exhaustion.get().is_some() {

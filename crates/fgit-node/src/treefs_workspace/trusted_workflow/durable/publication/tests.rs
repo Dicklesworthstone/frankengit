@@ -13,6 +13,7 @@ use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId};
 use std::fs;
 use std::path::Path;
 
+mod ancestors;
 mod pull_request_checks;
 mod required_checks;
 mod saved_check_record;

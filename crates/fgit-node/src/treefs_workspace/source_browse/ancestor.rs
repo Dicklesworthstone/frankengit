@@ -158,6 +158,19 @@ fn parse_oid(bytes: &[u8], format: Format) -> Result<Oid, NodeWorkspaceRefusal> 
     Ok(id)
 }
 
+/// Share the source reader's bounded parent-path proof with canonical workflow
+/// publication. The caller supplies verified selected-closure reads and its
+/// owning request's liveness checks; no caller can widen these profile limits.
+pub(in crate::treefs_workspace) fn select_with(
+    format: Format,
+    tip: Oid,
+    wanted: Oid,
+    read: &mut impl FnMut(Oid, usize) -> Result<(ObjectType, Vec<u8>), NodeWorkspaceRefusal>,
+    checkpoint: &mut impl FnMut() -> Result<(), NodeWorkspaceRefusal>,
+) -> Result<Receipt, NodeWorkspaceRefusal> {
+    walk(format, tip, wanted, Limits::default(), read, checkpoint)
+}
+
 /// Deterministic breadth-first traversal, retaining original parent order.
 /// Success requires an actual verified path, not mere repository membership.
 /// Non-reachability is reported only after the bounded traversal completes.

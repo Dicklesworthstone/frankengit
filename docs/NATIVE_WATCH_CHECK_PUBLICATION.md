@@ -70,6 +70,13 @@ The watch continues after each known terminal refusal and can publish a
 successful observation for the exact current tip. A lost local acknowledgement
 recovers the original terminal decision under the same child key.
 
+An operator can separately publish a retained completed job with
+[`fg workflow publish --allow-ancestor`](TRUSTED_WORKFLOW_CHECK_PUBLICATION.md#publish-a-saved-result-after-the-branch-advances)
+when its executed commit remains a verified ancestor of the same visible branch.
+That is a new explicit submission with its own key and sealed source policy;
+it does not rewrite a watcher's refusal, child key or `reported` marker. Automatic
+watch publication continues to require the current tip.
+
 Each emitted `workflow_check_set` is a verified plan; each
 `workflow_check_set_decision` is a real historical canonical outcome.
 `workflow_watch_publication` summarizes observed commits/refusals and local

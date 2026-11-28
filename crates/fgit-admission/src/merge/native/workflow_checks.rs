@@ -31,6 +31,17 @@ use crate::{
     ValidatedClosure,
 };
 
+/// Source eligibility for one sealed workflow observation. The historical
+/// profile still requires a currently visible branch and an independently
+/// verified parent path from its current tip to the executed commit. It never
+/// makes an ancestor's check eligible for a different merge candidate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkflowCheckSourcePolicy {
+    #[default]
+    CurrentTip,
+    ReachableBranchAncestor,
+}
+
 /// The trusted boundary authenticates source objects and interprets the retained
 /// execution evidence. It may not turn an ActionRequired observation into a
 /// successful check. Unavailable evidence leaves the sealed request retryable.
@@ -45,6 +56,30 @@ pub trait WorkflowCheckProjection<S: AsyncAuthorityStore + ?Sized>:
         authenticated: &'a AuthenticatedHead,
         record: &'a WorkflowCheckRecord,
     ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a;
+
+    /// Older projection implementations retain their exact-tip behavior and
+    /// fail closed for a profile whose ancestry proof they do not implement.
+    fn validate_workflow_check_with_source_policy_async<'a>(
+        &'a self,
+        store: &'a S,
+        cx: &'a S::Context,
+        basis: &'a PublicationBasis,
+        authenticated: &'a AuthenticatedHead,
+        record: &'a WorkflowCheckRecord,
+        source_policy: WorkflowCheckSourcePolicy,
+    ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a {
+        async move {
+            match source_policy {
+                WorkflowCheckSourcePolicy::CurrentTip => {
+                    self.validate_workflow_check_async(store, cx, basis, authenticated, record)
+                        .await
+                }
+                WorkflowCheckSourcePolicy::ReachableBranchAncestor => {
+                    Err(ProjectionFailure::Refuse(RefusalCode::SchemaUnsupported))
+                }
+            }
+        }
+    }
 }
 
 /// Exact logical submission. Both event content and inline evidence enter the
@@ -53,21 +88,40 @@ pub fn proposal(
     context: &AdmissionContext,
     record: &WorkflowCheckRecord,
 ) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
+    proposal_with_source_policy(context, record, WorkflowCheckSourcePolicy::CurrentTip)
+}
+
+/// Preserve the existing exact-tip request bytes. The additive ancestry
+/// profile binds its distinct validation semantics into the original seal;
+/// changing profiles under an existing idempotency key is a different request.
+pub fn proposal_with_source_policy(
+    context: &AdmissionContext,
+    record: &WorkflowCheckRecord,
+    source_policy: WorkflowCheckSourcePolicy,
+) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
     let event = record
         .proposed_event(context.principal_id, context.object_format)
         .map_err(unavailable)?;
     let root = storage::root(&ForgeEventBatch::of_one(event.clone()))?;
+    let mut entries = vec![ScopedEntry::new(
+        AsciiSlug::from_static("forge"),
+        AsciiSlug::from_static("workflow-check.event-batch-root.v1"),
+        root.bytes().as_bytes(),
+    )?];
+    if source_policy == WorkflowCheckSourcePolicy::ReachableBranchAncestor {
+        entries.push(ScopedEntry::new(
+            AsciiSlug::from_static("forge"),
+            AsciiSlug::from_static("workflow-check.source-policy.v1"),
+            b"reachable-branch-ancestor",
+        )?);
+    }
     let request = SemanticRequest::build(
         fgit_authority::RECEIVE_ADMISSION_SCHEMA,
         context.object_format,
         true,
         Vec::new(),
         Vec::new(),
-        vec![ScopedEntry::new(
-            AsciiSlug::from_static("forge"),
-            AsciiSlug::from_static("workflow-check.event-batch-root.v1"),
-            root.bytes().as_bytes(),
-        )?],
+        entries,
     )?;
     Ok((
         event,
@@ -79,6 +133,29 @@ pub fn proposal(
             request,
         },
     ))
+}
+
+/// The pure preparer reconstructs each complete supported request instead of
+/// accepting a policy marker detached from the submitted actor/event/evidence.
+pub(crate) fn verify_event_seal(
+    context: &AdmissionContext,
+    event: &ForgeEvent,
+    attempt: &SealAttempt,
+) -> Result<WorkflowCheckSourcePolicy, RefusalCode> {
+    let ForgeEventPayload::WorkflowCheckObservedNative(change) = &event.payload else {
+        return Err(RefusalCode::EvidenceInvalid);
+    };
+    for policy in [
+        WorkflowCheckSourcePolicy::CurrentTip,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor,
+    ] {
+        let (expected, sealed) = proposal_with_source_policy(context, &change.record, policy)
+            .map_err(|_| RefusalCode::EvidenceInvalid)?;
+        if expected == *event && sealed == *attempt {
+            return Ok(policy);
+        }
+    }
+    Err(RefusalCode::EvidenceInvalid)
 }
 
 /// Record the authenticated publisher's exact observation plus its delivery
@@ -96,8 +173,36 @@ where
     S: AsyncAuthorityStore + ?Sized,
     P: WorkflowCheckProjection<S> + ?Sized,
 {
+    admit_with_source_policy_async(
+        store,
+        cx,
+        context,
+        record,
+        WorkflowCheckSourcePolicy::CurrentTip,
+        limits,
+        projection,
+    )
+    .await
+}
+
+/// Admit a check under its explicitly sealed source policy. The projection
+/// must prove ancestry against the same authenticated basis on every replan;
+/// merely finding the source object elsewhere in the repository is insufficient.
+pub async fn admit_with_source_policy_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    record: &WorkflowCheckRecord,
+    source_policy: WorkflowCheckSourcePolicy,
+    limits: AdmissionLimits,
+    projection: &P,
+) -> Result<TerminalOutcome, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: WorkflowCheckProjection<S> + ?Sized,
+{
     limits.validate()?;
-    let (event, attempt) = proposal(context, record)?;
+    let (event, attempt) = proposal_with_source_policy(context, record, source_policy)?;
     metadata::admit_metadata_async(
         store,
         cx,
@@ -106,12 +211,12 @@ where
         attempt,
         limits,
         projection,
-        &Validation(record),
+        &Validation(record, source_policy),
     )
     .await
 }
 
-struct Validation<'a>(&'a WorkflowCheckRecord);
+struct Validation<'a>(&'a WorkflowCheckRecord, WorkflowCheckSourcePolicy);
 impl<S, P> metadata::MetadataValidation<S, P> for Validation<'_>
 where
     S: AsyncAuthorityStore + ?Sized,
@@ -136,7 +241,11 @@ where
         event: &'a ForgeEvent,
         projection: &'a P,
     ) -> Result<ValidatedClosure, PreparationFailure> {
-        if snapshot.refs.get(&self.0.source_ref) != Some(&self.0.source_commit) {
+        let tip = snapshot.refs.get(&self.0.source_ref);
+        if tip.is_none()
+            || (self.1 == WorkflowCheckSourcePolicy::CurrentTip
+                && tip != Some(&self.0.source_commit))
+        {
             return Err(ProjectionFailure::Refuse(RefusalCode::TargetRefMoved).into());
         }
         // An observation stream is immutable. The canonical outcome lookup in
@@ -149,7 +258,14 @@ where
             .merge_checkpoint(cx)
             .map_err(ProjectionFailure::Unavailable)?;
         Ok(projection
-            .validate_workflow_check_async(store, cx, basis, authenticated, self.0)
+            .validate_workflow_check_with_source_policy_async(
+                store,
+                cx,
+                basis,
+                authenticated,
+                self.0,
+                self.1,
+            )
             .await?)
     }
 }

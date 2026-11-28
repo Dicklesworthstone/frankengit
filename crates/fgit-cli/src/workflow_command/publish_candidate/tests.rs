@@ -121,6 +121,17 @@ fn complete_candidate_selection_parses_without_touching_paths_in_both_hash_domai
 }
 
 #[test]
+fn branch_ancestor_policy_is_not_silently_applied_to_candidate_publication() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut input = arguments(format);
+        input.push("--allow-ancestor".into());
+        assert!(parse(&input).unwrap_err().contains("only to branch"));
+        input.push("--trusted-local".into());
+        assert!(parse(&input).unwrap_err().contains("only to branch"));
+    }
+}
+
+#[test]
 fn exact_byte_refs_and_journal_pins_remain_explicit_and_source_encodings_are_exclusive() {
     let mut args = arguments(GitHashAlgorithm::Sha256);
     args[4] = hex(b"refs/heads/main-\xff");

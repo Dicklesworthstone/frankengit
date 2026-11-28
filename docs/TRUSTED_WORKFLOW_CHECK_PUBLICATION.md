@@ -12,6 +12,50 @@ workflow subject through the
 The observation remains a trusted-host report, never an independent runner
 attestation or review approval.
 
+## Publish a saved result after the branch advances
+
+`fg workflow publish` normally requires the reporting branch to name the exact
+commit that ran. A trusted local operator can select `--allow-ancestor` to
+publish a saved job after that same branch advances:
+
+```bash
+fg workflow publish NODE TENANT REPOSITORY refs/heads/main \
+  --trusted-local --allow-ancestor \
+  --run-directory /private/runs/workflow-RUN \
+  --journal-id ORIGINAL_MARKER_SHA256 --batch SAVED_BATCH_SHA256 --fact-index 0 \
+  --principal-id PUBLISHER --idempotency-key HISTORICAL_PUBLICATION_KEY
+```
+
+Select the batch and completed fact with `fg workflow recover`, retaining the
+original marker and minimum journal pin independently. The new option does not
+execute a job or infer success from a report file. Publication still verifies the
+original retained evidence, source commit, run, attempt, graph, job and repository.
+It records the same immutable observation through normal sealed admission and
+authority-head replacement.
+
+At each publication basis, the branch must still exist and be visible. Its
+verified commit ancestry must reach the exact executed commit. Reachability only
+from another branch is insufficient, and a force push that removes the source
+from this branch refuses publication. The proof uses the existing bounded native
+ancestor reader: at most 4,096 commits, 16,384 parent edges, 16 MiB of commit bodies
+and 64 KiB per commit. Missing or invalid source data, exhausted work and
+cancellation remain explicit failures rather than permission to publish.
+
+The source policy is part of the sealed request. Existing current-tip requests
+keep their original bytes and identities. Preserve the original flag selection
+on retry; reusing its idempotency key with a different source policy is rejected.
+To make an explicit historical submission after a current-tip refusal, choose a
+new key. The earlier refusal remains its original terminal decision. A recorded
+check cannot be overwritten: publisher, run, attempt and job still identify one
+immutable observation, regardless of publication policy.
+
+The JSON receipt names `source_policy` as `current_tip` or
+`reachable_branch_ancestor`. A committed older check does not satisfy a required
+check for a newer commit. PR checks and protected publication continue to select
+the exact candidate, publisher, workflow graph and job. This option applies only
+to standalone branch check publication; candidate publication and automatic
+watcher check-set identities retain their existing contracts.
+
 Custody history and canonical publication have different result contracts.
 `fg workflow recover` preserves the original proposal: succeeded and skipped
 jobs both have an `action_required` custody conclusion. `fg workflow publish`

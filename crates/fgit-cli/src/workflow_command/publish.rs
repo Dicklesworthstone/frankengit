@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, PathBuf};
 
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes};
 use fgit_forge::event::workflow_check::{
@@ -28,11 +29,16 @@ usage: fg workflow publish <storage-root> <tenant-id> <repository-id> <ref>
   --principal-id <32-lowercase-hex> --idempotency-key <nonempty-key>
   [--minimum-pin <bytes>:<tail-sha256>] [--expected-incarnation <id>]
   [--object-format sha1|sha256] [--ref-hex] [--timeout-ms <1..60000>]
+  [--allow-ancestor]
 
 Select a completed job from `fg workflow recover`. The original private marker,
 journal batch and exact referenced evidence are verified before publication.
 Retain the original journal ID and any minimum pin independently of storage.
 The selected branch must currently name the job's actual executed commit.
+With --allow-ancestor, that commit may instead be a verified ancestor of the
+same currently visible branch. A result for an older commit does not satisfy
+a required check for a newer commit. Unrelated or no-longer-reachable sources
+are refused. The selected source policy is part of the sealed request.
 
 This records an authenticated local operator's observation and its forge delivery
 obligation in one canonical decision. Verified succeeded jobs publish success; skipped jobs remain action_required.
@@ -44,7 +50,9 @@ Linux only; the run directory must be stable, private (0700) and operator-owned.
 The cooperative pre-admission read timeout defaults to 30000 ms. Canonical
 admission and shutdown retain the node's own finite runtime budgets.
 
-Keep the original principal, key, branch, journal ID, batch and fact on retry.
+Keep the original principal, key, branch, journal ID, batch, fact and
+--allow-ancestor selection on retry. Changing the source policy requires a new
+key; it cannot change an earlier terminal decision or overwrite a recorded check.
 A retry returns its original decision even after source movement. Receipts name
 historical outcomes; they do not assert that the source is still current.
 Stdout contains one JSON receipt without raw evidence, after node shutdown.
@@ -67,6 +75,7 @@ pub(super) struct Options {
     pub(super) key: IdempotencyKey,
     pub(super) incarnation: Option<RepositoryIncarnationId>,
     pub(super) timeout_ms: u64,
+    pub(super) source_policy: WorkflowCheckSourcePolicy,
 }
 
 pub(super) fn run(arguments: &[String], output: &mut impl Write) -> Result<u8, String> {
@@ -114,7 +123,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
     while cursor < arguments.len() {
         let flag = arguments[cursor].as_str();
         cursor += 1;
-        if matches!(flag, "--trusted-local" | "--ref-hex") {
+        if matches!(flag, "--trusted-local" | "--ref-hex" | "--allow-ancestor") {
             if flags.insert(flag, "").is_some() {
                 return Err(format!("duplicate {flag}"));
             }
@@ -211,6 +220,11 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
         key,
         incarnation,
         timeout_ms,
+        source_policy: if flags.contains_key("--allow-ancestor") {
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor
+        } else {
+            WorkflowCheckSourcePolicy::CurrentTip
+        },
     })
 }
 
@@ -344,10 +358,11 @@ fn execute(options: Options, output: &mut impl Write) -> Result<u8, String> {
         let request = fgit_cli::command_request_context(&node);
         entered_admission = true;
         node.runtime()
-            .block_on(node.admit_trusted_workflow_check_in(
+            .block_on(node.admit_trusted_workflow_check_with_source_policy_in(
                 &request,
                 &session,
                 &observation.record,
+                options.source_policy,
                 Default::default(),
             ))
             .map_err(|error| error.to_string())
@@ -381,7 +396,7 @@ pub(super) fn operation_error(
     });
     if entered_admission {
         format!(
-            "workflow publication returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Reconcile by retrying the identical principal, idempotency key, branch bytes, journal ID, batch and fact; do not rerun the workflow or replace the key"
+            "workflow publication returned no terminal outcome: {error}{cleanup}; this is not evidence of non-commit. Reconcile by retrying the identical principal, idempotency key, branch bytes, journal ID, batch and fact, with the original source policy; do not rerun the workflow or replace the key"
         )
     } else {
         format!(
@@ -434,7 +449,13 @@ fn receipt(
         terminal,
         cleanup,
         "workflow_check_publication",
-        "",
+        &format!(
+            ",\"source_policy\":{}",
+            quote(match options.source_policy {
+                WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
+                WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
+            })
+        ),
     )
 }
 

@@ -104,6 +104,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     while cursor < arguments.len() {
         let flag = arguments[cursor].as_str();
         cursor += 1;
+        if flag == "--allow-ancestor" {
+            return Err("--allow-ancestor applies only to branch workflow publication".into());
+        }
         if matches!(flag, "--trusted-local" | "--ref-hex") {
             ordinary.push(flag.into());
             continue;

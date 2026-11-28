@@ -48,8 +48,32 @@ fn complete_publication_parses_without_opening_any_path() {
     assert_eq!(options.principal, PrincipalId::from_bytes([0x33; 16]));
     assert_eq!(options.key.as_bytes(), b"original-key");
     assert_eq!(options.timeout_ms, 30_000);
+    assert_eq!(options.source_policy, WorkflowCheckSourcePolicy::CurrentTip);
     assert!(options.minimum.is_none());
     assert!(options.incarnation.is_none());
+}
+
+#[test]
+fn ancestor_publication_requires_an_explicit_nonrepeatable_flag() {
+    let mut input = arguments();
+    input.push("--allow-ancestor".to_owned());
+    let options = parse(&input).unwrap();
+    assert_eq!(
+        options.source_policy,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor
+    );
+    assert_eq!(options.key.as_bytes(), b"original-key");
+    assert_eq!(options.reference.as_bytes(), b"refs/heads/topic");
+    input.push("--allow-ancestor".to_owned());
+    assert!(
+        parse(&input)
+            .unwrap_err()
+            .contains("duplicate --allow-ancestor")
+    );
+
+    let mut value = arguments();
+    value.extend(["--allow-ancestor".into(), "false".into()]);
+    assert!(parse(&value).is_err());
 }
 
 #[test]
@@ -336,11 +360,27 @@ fn receipts_preserve_exact_check_identity_and_render_success_without_granting_me
             assert!(rendered.contains("\"journal_acknowledged\":false"));
             assert!(rendered.contains("\"decision_sequence\":\"1\""));
             assert!(rendered.contains("\"current_refs_asserted\":false"));
+            assert!(rendered.contains("\"source_policy\":\"current_tip\""));
             assert!(!rendered.contains("private raw execution output"));
             assert!(!rendered.contains("original-key"));
             assert!(!rendered.contains('\u{202e}'));
         }
     }
+}
+
+#[test]
+fn historical_publication_receipt_names_the_selected_policy_without_changing_the_check() {
+    let mut input = arguments();
+    input.push("--allow-ancestor".into());
+    let options = parse(&input).unwrap();
+    let incarnation = RepositoryIncarnationId::from_bytes([0xdd; 16]);
+    let check = observation(options.format);
+    let (tx, terminal) = terminal(true);
+    let rendered = receipt(&options, incarnation, &check, tx, &terminal, None);
+    assert!(rendered.contains("\"source_policy\":\"reachable_branch_ancestor\""));
+    assert!(rendered.contains(&format!("\"check_id\":{}", quote(&check.id().to_string()))));
+    assert!(rendered.contains("\"merge_permission\":null"));
+    assert!(rendered.contains("\"current_refs_asserted\":false"));
 }
 
 #[test]
@@ -441,5 +481,8 @@ fn help_needs_no_saved_workflow_or_repository_and_explains_conclusions() {
     let help = String::from_utf8(out).unwrap();
     assert!(help.contains("fg workflow publish"));
     assert!(help.contains("Verified succeeded jobs publish success"));
+    assert!(help.contains("--allow-ancestor"));
+    assert!(help.contains("verified ancestor"));
+    assert!(help.contains("Changing the source policy requires a new"));
     assert!(help.contains("does not run scripts") || help.contains("does\nnot run scripts"));
 }

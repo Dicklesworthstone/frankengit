@@ -299,3 +299,136 @@ fn wrong_native_domain_empty_and_oversized_evidence_refuse_before_sealing() {
     record.evidence.resize(MAX_CHECK_EVIDENCE_BYTES + 1, 0);
     assert!(proposal(&context, &record).is_err());
 }
+
+#[test]
+fn ancestry_policy_is_explicitly_sealed_without_changing_legacy_request_bytes_or_event() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (context, record, _, _, _) = fixture(format);
+        let (event, legacy) = proposal(&context, &record).unwrap();
+        let root = storage::root(&ForgeEventBatch::of_one(event.clone())).unwrap();
+        // Reconstruct the original profile independently, so both wrappers
+        // changing together cannot silently alter historical request identities.
+        let original_request = SemanticRequest::build(
+            fgit_authority::RECEIVE_ADMISSION_SCHEMA,
+            context.object_format,
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                ScopedEntry::new(
+                    AsciiSlug::from_static("forge"),
+                    AsciiSlug::from_static("workflow-check.event-batch-root.v1"),
+                    root.bytes().as_bytes(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(legacy.request, original_request);
+        assert_eq!(
+            proposal_with_source_policy(&context, &record, WorkflowCheckSourcePolicy::CurrentTip)
+                .unwrap(),
+            (event.clone(), legacy.clone()),
+        );
+        let (historical_event, historical) = proposal_with_source_policy(
+            &context,
+            &record,
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor,
+        )
+        .unwrap();
+        assert_eq!(historical_event, event);
+        assert_eq!(historical.idempotency_key, legacy.idempotency_key);
+        assert_ne!(historical.request, legacy.request);
+        assert_ne!(historical.derive().unwrap().0, legacy.derive().unwrap().0);
+        assert_eq!(
+            verify_event_seal(&context, &event, &legacy),
+            Ok(WorkflowCheckSourcePolicy::CurrentTip)
+        );
+        assert_eq!(
+            verify_event_seal(&context, &event, &historical),
+            Ok(WorkflowCheckSourcePolicy::ReachableBranchAncestor)
+        );
+        let mut changed = record;
+        changed.evidence.push(1);
+        let changed_event = proposal(&context, &changed).unwrap().0;
+        assert_eq!(
+            verify_event_seal(&context, &changed_event, &historical),
+            Err(RefusalCode::EvidenceInvalid),
+        );
+    }
+}
+
+#[test]
+fn ancestry_fold_retains_the_tested_subject_and_never_moves_its_current_branch() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (context, record, mut resolved, basis, closure) = fixture(format);
+        let current = GitOid::from_hex(format, &"cd".repeat(format.digest_len())).unwrap();
+        resolved.refs =
+            CanonicalRefState::new(BTreeMap::from([(record.source_ref.clone(), current)]));
+        let mut head = basis.body().clone();
+        head.ref_root = crate::ref_state_root(resolved.root_layout, &resolved.refs).unwrap();
+        let moved = PublicationBasis::new(
+            fgit_authority::authority_head_identity(&head).unwrap(),
+            head,
+        );
+        let (event, legacy) = proposal(&context, &record).unwrap();
+        assert!(matches!(
+            prepare_event(
+                &context,
+                &event,
+                &closure,
+                legacy.derive().unwrap().0,
+                &legacy,
+                &moved,
+                &resolved
+            ),
+            Err(RefusalCode::TargetRefMoved)
+        ));
+        let (_, historical) = proposal_with_source_policy(
+            &context,
+            &record,
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor,
+        )
+        .unwrap();
+        // Ancestry is a storage-projection obligation; this pure fixture checks
+        // only seal, selected objects and the unchanged ref/effect normal form.
+        let prepared = prepare_event(
+            &context,
+            &event,
+            &closure,
+            historical.derive().unwrap().0,
+            &historical,
+            &moved,
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(prepared.refs, resolved.refs);
+        assert_eq!(
+            prepared.materialization.roots.ref_root,
+            moved.body().ref_root
+        );
+        assert_eq!(prepared.event.events, vec![event.clone()]);
+        assert!(prepared.fold.effects().unwrap().refs.is_empty());
+        assert_eq!(prepared.outbox.entries().len(), 1);
+
+        resolved.refs = CanonicalRefState::new(BTreeMap::new());
+        let mut absent = moved.body().clone();
+        absent.ref_root = crate::ref_state_root(resolved.root_layout, &resolved.refs).unwrap();
+        let absent = PublicationBasis::new(
+            fgit_authority::authority_head_identity(&absent).unwrap(),
+            absent,
+        );
+        assert!(matches!(
+            prepare_event(
+                &context,
+                &event,
+                &closure,
+                historical.derive().unwrap().0,
+                &historical,
+                &absent,
+                &resolved
+            ),
+            Err(RefusalCode::TargetRefMoved)
+        ));
+    }
+}

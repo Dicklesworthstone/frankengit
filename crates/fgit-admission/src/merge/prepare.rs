@@ -318,14 +318,17 @@ pub fn prepare_event(
         ForgeEventPayload::WorkflowCheckObservedNative(change) => {
             // Bind the actual event, actor and inline evidence to this exact
             // original seal, not merely to a well-formed request of any kind.
-            let (expected, sealed) =
-                super::native::workflow_checks::proposal(context, &change.record)
-                    .map_err(|_| RefusalCode::EvidenceInvalid)?;
-            if expected != *event || sealed != *attempt {
-                return Err(RefusalCode::EvidenceInvalid);
-            }
-            if resolved.refs.refs().get(&change.record.source_ref)
-                != Some(&change.record.source_commit)
+            let source_policy =
+                super::native::workflow_checks::verify_event_seal(context, event, attempt)?;
+            let tip = resolved.refs.refs().get(&change.record.source_ref);
+            // The storage projection already proved the parent path for the
+            // explicit ancestry profile at this basis. The pure fold still
+            // requires the same reporting branch to exist and names only the
+            // original tested commit; it never changes a ref or check subject.
+            if tip.is_none()
+                || (source_policy
+                    == super::native::workflow_checks::WorkflowCheckSourcePolicy::CurrentTip
+                    && tip != Some(&change.record.source_commit))
             {
                 return Err(RefusalCode::TargetRefMoved);
             }
