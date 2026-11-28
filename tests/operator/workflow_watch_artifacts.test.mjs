@@ -227,14 +227,20 @@ test('artifact roots are validated before custody or native effects and offline 
   assert.equal((await once(f.config)).outcome, 'observed_succeeded');
 });
 
-test('combined native argument bounds refuse before recording a started dispatch', LINUX_WORKFLOW, async t => {
+test('combined native argument bounds leave unused custody available to a corrected watcher', LINUX_WORKFLOW, async t => {
   const f = await fixture(t), prefixes = [hex('.github'), ...Array.from({ length: 1023 }, (_, i) => hex(`input-${i}`))];
   const inputs = Array.from({ length: 64 }, (_, i) => ({ ...delivery()[0], destination_hex: hex(`copy-${i}`) }));
   const config = configuration({ ...f.config, input_prefixes_hex: prefixes, artifacts: { ...f.config.artifacts, inputs } });
+  const stopped = await serve(config, { signal: AbortSignal.abort() });
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.polls, 0);
   await assert.rejects(once(config), /native dispatch envelope/);
-  assert.equal((await f.lines('calls.ndjson')).length, 1, 'only refs ran');
-  assert.equal((await readdir(config.state_directory)).some(name => name.startsWith('started-')), false);
-  assert.equal((await status(config)).records[0].state, 'queued');
+  await assert.rejects(serve(config), /native dispatch envelope/);
+  assert.deepEqual(await readdir(config.state_directory), []);
+  assert.deepEqual(await f.lines('calls.ndjson'), []);
+  assert.deepEqual((await status(config)).records, []);
+  assert.equal((await once(f.config)).outcome, 'observed_succeeded');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
 });
 
 test('continuous artifact watchers drain a stopped dispatch and retain its original contract', LINUX_WORKFLOW, async t => {
