@@ -240,7 +240,11 @@ checkpoint. Stopping preserves original reports and custody.
 SIGTERM/SIGINT stop new work and **drain** an active native dispatch. Killing the
 native owner immediately would undermine its own step cleanup. The native
 600-second deadline remains in force; the external last-resort watchdog is 660
-seconds. Polling stops promptly on a stop request; a CLI output write is bounded
+seconds. A one-shot watcher checks for cancellation before taking ownership.
+Custody discovery checks for a stop after each in-flight read and before
+creating the initial configuration binding. A stop observed before that write
+leaves an unused namespace available for its first operation.
+Polling stops promptly on a stop request. A CLI output write is bounded
 to ten seconds. Forced termination makes no claim that escaped descendants were
 contained and retains `owner.lock`. SIGKILL of the watcher can leave its native
 child running and its lock retained. No automatic PID-based lock stealing is

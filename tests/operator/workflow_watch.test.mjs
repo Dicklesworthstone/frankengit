@@ -327,10 +327,16 @@ test('watchdog failure retains owner lock and cannot be mistaken for child conta
   await assert.rejects(once(f.config), error => error.code === 'EEXIST');
 });
 
-test('pre-aborted requests cannot spawn a child or create execution responsibility', LINUX_WORKFLOW, async t => {
+test('a pre-aborted watcher leaves an unused namespace available for its first run', LINUX_WORKFLOW, async t => {
   const f = await fixture(t), stop = new AbortController(); stop.abort();
-  await assert.rejects(once(f.config, { signal: stop.signal }));
-  assert.equal((await f.lines('calls.ndjson')).length, 0); assert.equal((await status(f.config)).records.length, 0);
+  await assert.rejects(once(f.config, { signal: stop.signal }),
+    error => error === stop.signal.reason && error.phase === 'before_execution');
+  assert.deepEqual(await readdir(f.config.state_directory), []);
+  assert.equal((await f.lines('calls.ndjson')).length, 0);
+
+  const first = await once({ ...f.config, max_runs: f.config.max_runs + 1 });
+  assert.equal(first.outcome, 'observed_succeeded');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
 });
 
 test('configuration mutation, exhausted capacity and unsafe custody do not create a new run namespace', LINUX_WORKFLOW, async t => {
