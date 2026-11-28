@@ -521,7 +521,8 @@ async function owned(config, work) {
   finally { if (!containmentUnknown) await release(); }
 }
 async function sweep(config, options) {
-  const records = await inventory(config, true), pending = records.filter(record => !record.result);
+  const records = await inventory(config, true, () => checkpoint(options.signal));
+  const pending = records.filter(record => !record.result);
   for (const record of pending) {
     if (record.started) fail('An original execution is unresolved. Use status/reconcile; automatic replay is forbidden.');
   }
@@ -541,6 +542,7 @@ async function sweep(config, options) {
 }
 export async function once(config, options = {}) {
   config = configuration(config); options = executionOptions(options);
+  checkpoint(options.signal);
   return owned(config, () => sweep(config, options));
 }
 
