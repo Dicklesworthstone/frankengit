@@ -11,9 +11,12 @@ repository could therefore appear corrupt solely because the request ran out of
 time.
 
 The shared `AdmissionError::into_projection_unavailable` conversion preserves a
-typed infrastructure reason through direct authority, seal and outcome-history
-wrappers. Protection, candidate reviews, default merge basis resolution, durable
-node materialization and PR preparation now use that conversion.
+typed infrastructure reason through direct authority, seal, outcome-history and
+capability-revocation epoch-transition wrappers. Protection, candidate reviews,
+default merge basis resolution, durable node materialization and PR preparation
+use that conversion. Hidden-ref policy publication and replay also retain the
+underlying cause when reading or staging revocation generations. Cancellation,
+timeout or a lost immutable-write response is not malformed revocation evidence.
 
 | Underlying reason | Nonterminal projection code |
 | --- | --- |
@@ -52,6 +55,16 @@ Every interrupted read is followed by a live retry against the same authority
 basis. Planted invalid receipts, corrupt forge frames and absent selected ref
 frames retain their distinct integrity codes.
 
+The reference-store policy tests also interrupt revocation carry-forward before
+and after immutable dependency writes, including a write whose bytes were stored
+before its ambiguous reply. Hidden-ref publication and replay exercise both
+predecessor and successor generations in SHA-1 and SHA-256 configurations.
+Cancellation and timeout retain `CancellationInProgress`; an unknown response
+retains `ExternalEffectIndeterminate`. Missing and corrupt generation twins keep
+`EvidenceInvalid`. The same unchanged authority transition succeeds on a live
+retry, and replay never changes the head. These are deterministic conformance
+backend tests, not a claim of disk crash recovery or loaded-host qualification.
+
 The reference-store admission test interrupts the post-fold materializer, checks
 that the head remains unchanged, retries the same request to a commit, and
 checks that another retry returns that one original decision. The existing
@@ -62,6 +75,8 @@ Relevant repository-owned tests are:
 
 ```sh
 cargo test --locked -p fgit-admission --lib projection_failure
+cargo test --locked -p fgit-admission --lib revocation_interruption_tests
+cargo test --locked -p fgit-admission --lib policy_configuration::tests
 cargo test --locked -p fgit-admission --test async_admission_equivalence
 cargo test --locked -p fgit-admission --test native_merge_delivery_faults
 cargo test --locked -p fgit-node --lib tests::admission_projection

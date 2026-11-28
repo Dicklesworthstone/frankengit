@@ -1,7 +1,7 @@
 use super::*;
 
-fn wrapped(failure: AuthorityFailure) -> [AdmissionError; 5] {
-    [
+fn wrapped(failure: AuthorityFailure) -> Vec<AdmissionError> {
+    let mut errors = vec![
         AdmissionError::Authority(failure),
         AdmissionError::Seal(Box::new(SealFailure::Store(failure))),
         AdmissionError::Outcome(Box::new(OutcomeFailure::from(failure))),
@@ -17,7 +17,20 @@ fn wrapped(failure: AuthorityFailure) -> [AdmissionError; 5] {
                 source: failure,
             })),
         )))),
-    ]
+    ];
+    for failure in [
+        CapabilityRevocationAuthorityFailure::Authority(failure),
+        CapabilityRevocationAuthorityFailure::Configuration(Box::new(OutcomeFailure::from(
+            failure,
+        ))),
+        CapabilityRevocationAuthorityFailure::BodyKey(Box::new(SealFailure::Store(failure))),
+    ] {
+        errors.push(AdmissionError::from(failure.clone()));
+        errors.push(AdmissionError::from(
+            CapabilityRevocationTransitionRefusal::from(failure),
+        ));
+    }
+    errors
 }
 
 #[test]
@@ -94,6 +107,49 @@ fn history_replay_bound_is_a_resource_limit_not_missing_or_invalid_evidence() {
             AdmissionError::Outcome(Box::new(OutcomeFailure::ReplayBoundExceeded { limit: 1 }))
                 .into_projection_unavailable(fallback),
             ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded),
+        );
+        let failure = CapabilityRevocationAuthorityFailure::Configuration(Box::new(
+            OutcomeFailure::ReplayBoundExceeded { limit: 1 },
+        ));
+        for error in [
+            AdmissionError::from(failure.clone()),
+            AdmissionError::from(CapabilityRevocationTransitionRefusal::from(failure)),
+        ] {
+            assert_eq!(
+                error.into_projection_unavailable(fallback),
+                ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded),
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_revocation_evidence_does_not_acquire_an_infrastructure_reason() {
+    for fallback in [
+        RefusalCode::AuthorityReceiptInvalid,
+        RefusalCode::EvidenceInvalid,
+        RefusalCode::EvidenceMissing,
+    ] {
+        let failure = CapabilityRevocationAuthorityFailure::ConfigurationHasNoRevocationRoot;
+        assert_eq!(
+            AdmissionError::from(failure.clone()).into_projection_unavailable(fallback),
+            ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid),
+            "hidden-ref generation resolution retains its existing integrity code",
+        );
+        assert_eq!(
+            AdmissionError::from(CapabilityRevocationTransitionRefusal::from(failure))
+                .into_projection_unavailable(fallback),
+            ProjectionFailure::Unavailable(fallback),
+            "epoch-transition integrity failures retain their caller's classification",
+        );
+        assert_eq!(
+            AdmissionError::from(
+                CapabilityRevocationTransitionRefusal::CarryForwardMismatch {
+                    field: "revoked capability set",
+                }
+            )
+            .into_projection_unavailable(fallback),
+            ProjectionFailure::Unavailable(fallback),
         );
     }
 }

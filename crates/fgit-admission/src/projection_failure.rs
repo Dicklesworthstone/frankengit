@@ -3,8 +3,8 @@
 //! publisher retains the full authority error after a possible head CAS.
 
 use fgit_authority::{
-    AmbiguityReason, AuthorityFailure, AuthorityRefusal, ImmutableBatchFailure, OutcomeFailure,
-    SealFailure,
+    AmbiguityReason, AuthorityFailure, AuthorityRefusal, CapabilityRevocationAuthorityFailure,
+    CapabilityRevocationTransitionRefusal, ImmutableBatchFailure, OutcomeFailure, SealFailure,
 };
 use fgit_types::RefusalCode;
 
@@ -32,14 +32,55 @@ impl AdmissionError {
             }
             Self::Authority(failure) => authority_code(failure, fallback),
             Self::Seal(failure) => seal_code(&failure, fallback),
-            Self::Outcome(failure) => match *failure {
-                OutcomeFailure::Seal(failure) => seal_code(&failure, fallback),
-                OutcomeFailure::ReplayBoundExceeded { .. } => RefusalCode::ResourceBudgetExceeded,
+            Self::Outcome(failure) => outcome_code(&failure, fallback),
+            Self::RevocationTransition(failure) => match *failure {
+                CapabilityRevocationTransitionRefusal::Authority(failure) => {
+                    revocation_code(&failure, fallback)
+                }
                 _ => fallback,
             },
             _ => fallback,
         };
         ProjectionFailure::Unavailable(code)
+    }
+}
+
+/// Revocation generation reads and staging use their own wrapper, but remain
+/// ordinary authority operations. Keep the source failure until the caller's
+/// projection boundary; malformed or missing generation evidence retains the
+/// existing hidden-ref policy classification.
+impl From<CapabilityRevocationAuthorityFailure> for AdmissionError {
+    fn from(failure: CapabilityRevocationAuthorityFailure) -> Self {
+        match failure {
+            CapabilityRevocationAuthorityFailure::Authority(failure) => Self::Authority(failure),
+            CapabilityRevocationAuthorityFailure::Configuration(failure) => Self::Outcome(failure),
+            CapabilityRevocationAuthorityFailure::BodyKey(failure) => Self::Seal(failure),
+            _ => Self::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid),
+        }
+    }
+}
+
+fn revocation_code(
+    failure: &CapabilityRevocationAuthorityFailure,
+    fallback: RefusalCode,
+) -> RefusalCode {
+    match failure {
+        CapabilityRevocationAuthorityFailure::Authority(failure) => {
+            authority_code(*failure, fallback)
+        }
+        CapabilityRevocationAuthorityFailure::Configuration(failure) => {
+            outcome_code(failure, fallback)
+        }
+        CapabilityRevocationAuthorityFailure::BodyKey(failure) => seal_code(failure, fallback),
+        _ => fallback,
+    }
+}
+
+fn outcome_code(failure: &OutcomeFailure, fallback: RefusalCode) -> RefusalCode {
+    match failure {
+        OutcomeFailure::Seal(failure) => seal_code(failure, fallback),
+        OutcomeFailure::ReplayBoundExceeded { .. } => RefusalCode::ResourceBudgetExceeded,
+        _ => fallback,
     }
 }
 

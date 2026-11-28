@@ -330,20 +330,27 @@ fn cancellation_before_or_after_each_dependency_is_unpublished_and_exactly_retry
             cancel_after_put: (point != 0).then_some(point),
             ..TestContext::default()
         };
-        assert!(matches!(
-            ready(seal_policy_configuration_async(
-                &AsyncMirror(&fixture.store),
-                &cx,
-                TENANT,
-                &current.authenticated,
-                plan(&current, 0xa1, digest(0xa0)),
-                roots(&current, 0xa1),
-                digest(0xa0),
-                &current.cumulative,
-                current.authenticated.receipt().token(),
-            )),
-            Err(PolicyConfigurationFailure::Revocation(_))
-        ));
+        let failure = ready(seal_policy_configuration_async(
+            &AsyncMirror(&fixture.store),
+            &cx,
+            TENANT,
+            &current.authenticated,
+            plan(&current, 0xa1, digest(0xa0)),
+            roots(&current, 0xa1),
+            digest(0xa0),
+            &current.cumulative,
+            current.authenticated.receipt().token(),
+        ))
+        .expect_err("an interrupted dependency cannot return a publishable candidate");
+        let PolicyConfigurationFailure::Revocation(failure) = failure else {
+            panic!("the selected authority interruption must survive its revocation wrapper");
+        };
+        assert_eq!(
+            crate::AdmissionError::from(failure)
+                .into_projection_unavailable(fgit_types::RefusalCode::EvidenceInvalid),
+            crate::ProjectionFailure::Unavailable(fgit_types::RefusalCode::CancellationInProgress),
+            "x2mv.4.51: actual carry-forward cancellation is not evidence corruption",
+        );
         assert_eq!(cx.puts.load(Ordering::SeqCst), point);
         assert_eq!(
             fixture

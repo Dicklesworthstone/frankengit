@@ -1396,14 +1396,14 @@ where
                 fgit_authority::capability_revocation_generation_id_from_root(&before_gen_root),
             )
             .await
-            .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+            .map_err(AdmissionError::from)?;
             let after_gen = fgit_authority::read_capability_revocation_generation_by_id_async(
                 store,
                 cx,
                 fgit_authority::capability_revocation_generation_id_from_root(&after_gen_root),
             )
             .await
-            .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+            .map_err(AdmissionError::from)?;
             if after_gen.body().tenant_id() != before_gen.body().tenant_id()
                 || after_gen.body().repository_id() != predecessor.body().repository_id
                 || after_gen.body().repository_incarnation_id() != before.repository_incarnation_id
@@ -1523,7 +1523,7 @@ where
             fgit_authority::capability_revocation_generation_id_from_root(&before_gen_root),
         )
         .await
-        .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+        .map_err(AdmissionError::from)?;
         let carried_gen = fgit_authority::CapabilityRevocationGenerationBody::try_new(
             tenant_id,
             prior.repository_id,
@@ -1537,7 +1537,7 @@ where
         let staged_gen =
             fgit_authority::stage_capability_revocation_generation_async(store, cx, &carried_gen)
                 .await
-                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+                .map_err(AdmissionError::from)?;
         fgit_authority::stage_revocation_aware_repository_incarnation_configuration_async(
             store,
             cx,
@@ -1645,6 +1645,10 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "protection/revocation_interruption_tests.rs"]
+mod revocation_interruption_tests;
 
 #[cfg(test)]
 mod direct_policy_tests {
