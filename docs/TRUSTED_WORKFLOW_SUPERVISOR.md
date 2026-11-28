@@ -151,7 +151,9 @@ an uncertain request into a successful one. Reordering lane definitions is safe;
 changing a bound branch, principal or path is rejected before native work.
 
 One supervisor owner spans the entire pass or continuous service. SIGINT/SIGTERM stops admission of
-new work and lets the existing native owner drain the active operation. If that
+new work and lets the existing native owner drain the active operation.
+Cancellation observed before the initial binding write leaves unused custody
+available for a later configuration and returns the stopped result. If a native
 operation cannot establish containment, the supervisor retains its own lock,
 stops subsequent lanes and leaves every child operator's custody intact. No
 stale lock is deleted automatically. Inspect native custody and use the existing
