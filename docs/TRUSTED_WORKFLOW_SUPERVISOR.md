@@ -144,6 +144,9 @@ The supervisor retains its own containment fence even if reporting then fails.
 ## Custody, interruption and recovery
 
 The supervisor keeps only an immutable configuration binding and its owner lock.
+Before writing its initial binding, it checks the combined native dispatch
+argument envelope for every lane. An oversized lane leaves the unused custody
+available for a corrected configuration.
 The watcher and publisher retain the original run identities, start records,
 native evidence, publication keys and outcomes. Restarting the supervisor never
 manufactures a new run namespace, removes history, passes `resume`, or changes

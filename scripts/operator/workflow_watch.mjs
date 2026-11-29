@@ -473,6 +473,15 @@ function dispatchArguments(config, intent) {
       nativeArgs.reduce((n, arg) => n + Buffer.byteLength(arg), 0) > 128 * 1024) fail('Watcher arguments exceed the native dispatch envelope.');
   return args;
 }
+
+export function validateDispatchEnvelope(config) {
+  // The real dispatch replaces these coordinates with the same byte widths.
+  dispatchArguments(config, {
+    run_id: '0'.repeat(32), snapshot_token: `alg:2:${'0'.repeat(64)}`,
+    commit: '0'.repeat(config.object_format === 'sha1' ? 40 : 64),
+  });
+}
+
 async function execute(config, intent, options) {
   const location = paths(config, intent);
   checkpoint(options.signal);
@@ -518,13 +527,7 @@ function executionOptions(options) {
 }
 async function owned(config, signal, work) {
   await preflight(config);
-  if (!signal?.aborted) {
-    // The real dispatch replaces these coordinates with the same byte widths.
-    dispatchArguments(config, {
-      run_id: '0'.repeat(32), snapshot_token: `alg:2:${'0'.repeat(64)}`,
-      commit: '0'.repeat(config.object_format === 'sha1' ? 40 : 64),
-    });
-  }
+  if (!signal?.aborted) validateDispatchEnvelope(config);
   const release = await lock(join(config.state_directory, 'owner.lock'));
   let containmentUnknown = false;
   try { return await work(); }

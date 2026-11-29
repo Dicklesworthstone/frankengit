@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { configuration, dispatchReport, once, reconcile, serve, status } from '../../scripts/operator/workflow_watch.mjs';
 import { configuration as publisherConfiguration } from '../../scripts/operator/workflow_check_publish.mjs';
-import { createController } from '../../scripts/operator/workflow_supervisor.mjs';
+import { createController, nativeController } from '../../scripts/operator/workflow_supervisor.mjs';
 const LINUX_WORKFLOW = { skip: process.platform !== 'linux' && 'requires explicit trusted-local Linux workflow profile' };
 
 const hex = value => Buffer.from(value).toString('hex');
@@ -227,10 +227,14 @@ test('artifact roots are validated before custody or native effects and offline 
   assert.equal((await once(f.config)).outcome, 'observed_succeeded');
 });
 
-test('combined native argument bounds leave unused custody available to a corrected watcher', LINUX_WORKFLOW, async t => {
-  const f = await fixture(t), prefixes = [hex('.github'), ...Array.from({ length: 1023 }, (_, i) => hex(`input-${i}`))];
+function oversizedDispatch(config) {
+  const prefixes = [hex('.github'), ...Array.from({ length: 1023 }, (_, i) => hex(`input-${i}`))];
   const inputs = Array.from({ length: 64 }, (_, i) => ({ ...delivery()[0], destination_hex: hex(`copy-${i}`) }));
-  const config = configuration({ ...f.config, input_prefixes_hex: prefixes, artifacts: { ...f.config.artifacts, inputs } });
+  return configuration({ ...config, input_prefixes_hex: prefixes, artifacts: { ...config.artifacts, inputs } });
+}
+
+test('combined native argument bounds leave unused custody available to a corrected watcher', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t), config = oversizedDispatch(f.config);
   const stopped = await serve(config, { signal: AbortSignal.abort() });
   assert.equal(stopped.stopped, true);
   assert.equal(stopped.polls, 0);
@@ -240,6 +244,37 @@ test('combined native argument bounds leave unused custody available to a correc
   assert.deepEqual(await f.lines('calls.ndjson'), []);
   assert.deepEqual((await status(config)).records, []);
   assert.equal((await once(f.config)).outcome, 'observed_succeeded');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
+test('a supervisor checks dispatch size before making its initial custody binding', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { no_match: true });
+  const first = await fixture(t, 'sha1', { references: [] });
+  const supervisor = join(f.root, 'supervisor');
+  const publisher = (fixture, watch) => ({ schema: 'frankengit-workflow-check-publisher-v1',
+    state_directory: join(fixture.root, 'publisher'), watch, principal_id: '5'.repeat(32) });
+  const config = watch => ({ schema: 'frankengit-workflow-supervisor-v1', state_directory: supervisor,
+    lanes: [{ name: 'first', publisher: publisher(first, first.config) }, { name: 'main', publisher: publisher(f, watch) }] });
+  const directories = [supervisor, join(f.root, 'publisher'), join(first.root, 'publisher')];
+  for (const path of directories) await mkdir(path, { mode: 0o700 });
+  directories.push(f.config.state_directory, first.config.state_directory);
+  const controller = await nativeController();
+  const oversized = config(oversizedDispatch(f.config));
+  for (const [action, options] of [['once', {}], ['serve', { maxCycles: 1 }]]) {
+    const refusal = await controller[action](oversized, options).then(() => null, error => error);
+    for (const path of directories) assert.deepEqual(await readdir(path), [], path);
+    assert.match(refusal?.message ?? '', /native dispatch envelope/);
+  }
+  assert.deepEqual(await f.lines('calls.ndjson'), []);
+  assert.deepEqual(await first.lines('calls.ndjson'), []);
+
+  const watch = { ...f.config };
+  delete watch.artifacts;
+  const corrected = await controller.once(config(watch));
+  assert.equal(corrected.failed, false, JSON.stringify(corrected.lanes));
+  assert.equal(corrected.pending, false);
+  assert.equal(corrected.lanes[0].execution?.reason, 'branch_unavailable');
+  assert.equal(corrected.lanes[1].execution?.outcome, 'no_matching_workflows');
   assert.equal((await f.lines('effects.ndjson')).length, 1);
 });
 

@@ -3,6 +3,7 @@
 import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { validateDispatchEnvelope } from './workflow_watch.mjs';
 import { absolute, contains, directory, fail, lock, names, parseJson, readPrivate, writeNew } from './workflow_watch_io.mjs';
 
 const MAX_BYTES = 1024 * 1024;
@@ -122,7 +123,10 @@ export function createController(backend) {
     const saved = await readPrivate(join(config.state_directory, 'binding.json'), MAX_BYTES, true);
     checkpoint?.();
     if (saved && !saved.equals(encode(config))) fail('Supervisor configuration changed; retain the original branch, principal and custody bindings.');
-    if (!saved && initialize) await writeNew(join(config.state_directory, 'binding.json'), encode(config));
+    if (!saved && initialize) {
+      for (const lane of config.lanes) validateDispatchEnvelope(lane.publisher.watch);
+      await writeNew(join(config.state_directory, 'binding.json'), encode(config));
+    }
     return saved !== null;
   }
   async function owned(config, signal, work) {
