@@ -158,31 +158,84 @@ Head movement returns `source_snapshot_moved`, unsupported layouts return
 refusals. A narrower sponsored grant refuses before source selection; it
 cannot fall back to a general source read.
 
-## Independently verify retained bytes
+## Independently verify retained bytes with `fg verify-ref`
 
 Retain the independently trusted expected head, the exact requested ref
 bytes and the complete canonical envelope. For MCP, concatenate and decode
 `proof_hex_chunks` in order, enforce the declared bounds and check the
 transport checksum. The checksum alone is not a proof.
 
-An embedding using `fgit-verified-read` should:
+The offline command verifies a retained HTTP envelope, or the original binary
+envelope reconstructed from MCP chunks:
 
-1. Decode the complete canonical frame with
-   `decode_verified_read_envelope(bytes, limits)` and bounded
-   `fgit_codec::DecodeLimits`.
-2. Compute `fgit_authority::authority_head_identity(envelope.head())` and
-   compare it with the independently retained expected head. Check the
-   expected repository namespace and native object format.
-3. Match the answer's exact ref name against the retained requested bytes.
-   A valid proof for another name does not answer this request.
-4. Call `verify_envelope` with the independently authenticated head body as
-   `PinnedAuthorityHead`. If the body came from this envelope, use it only
-   after its identity matched the independent expected ID in step 2.
-5. Release the membership tip or absence result only after all checks pass.
+```sh
+fg verify-ref --input retained-ref-proof.bin \
+  --trusted-head "$TRUSTED_HEAD" --ref refs/heads/main
+
+fg --timeout-secs 10 verify-ref --input retained-ref-proof.bin \
+  --trusted-head "$TRUSTED_HEAD" --ref-hex 726566732f68656164732f6d61696e
+```
+
+Supply `TRUSTED_HEAD` independently; do not copy a response's head into that
+variable and treat the copy as authentication. The command requires exactly
+one of `--ref` and `--ref-hex`. Hex accepts lowercase complete byte pairs,
+including raw non-UTF-8 ref names. It takes only a regular canonical proof
+file and performs no network access or repository writes. Unknown, duplicate,
+missing or conflicting options refuse. An input symlink, directory or device
+refuses, and the shared bounded-file reader checks file identity and size
+around the read.
+
+All frame, independent head, exact query, selected configuration, Merkle and
+native object-domain checks finish before a success record reaches stdout.
+Success emits one JSON record with `type: "verified_ref"`, `verified: true`,
+the exact `source_head`, `repository_id`, `object_format` and `ref_hex`.
+`exists: true` carries the native tip in `object_id`; `exists: false` carries
+JSON null and means a complete absence proof was verified. Raw names remain
+hex in output. Annotated tags retain their direct tag-object IDs.
+
+The record reports `read_only: true` and `freshness_verified: false`. Exit 0
+means verification succeeded and the record was written and flushed. Exit 2
+reports a typed JSON error on stderr. A malformed, mismatched or incomplete
+proof produces no success output. An output failure after verification reports
+`verified: true` and `output_state: "partial_or_unwritten"`; that error does
+not retract verification or claim that a complete record reached its consumer.
+
+The strict offline profile bounds the complete input to 262,144 bytes, every
+queried or witness ref to 1,024 bytes, and each Merkle witness path to 64
+siblings. Canonical decoding caps its whole payload and byte strings at the
+complete-frame limit, collection counts at 4,096 and nesting depth at 16.
+After bounded decoding, ref and rule fields receive their smaller semantic
+bounds. Retained schema-1 configuration evidence has at most 4,096 rules,
+at most 4,096 bytes per rule, and must fit the complete-frame bound. Over-limit input refuses;
+there is no truncation or relaxed-verification retry. Cancellation/deadline
+checks surround the finite decode, encode, hash and verification stages and
+guard output.
+
+Retained V1 ref-layout evidence can verify under its exact original meaning,
+as can the authenticated-HEAD V2 layouts. A repository moving forward or
+changing current permission does not invalidate an old cryptographic fact.
+Offline success does not establish that the proof is fresh or that the caller
+currently has permission to request a new one.
+
+### Native embedding
+
+`fgit_verified_read::reference::decode_verified_ref_envelope(bytes)` applies
+the same strict profile without trusting the decoded answer. Pass the result
+to `verify_ref_against_head(expected_head, reference, envelope)`, or its
+`verify_ref_against_head_while` variant with a caller-owned liveness probe.
+The helper first binds the carried head body to the independently supplied
+head ID and the answer to the exact requested name, then uses the existing
+configuration-bound verifier. Non-ref answers refuse even when a generic
+envelope verifier could validate them. Native object domains are checked for
+both membership tips and absence neighbours.
+
+The returned `VerifiedRef` contains the checked head, repository, format,
+borrowed exact ref and optional native tip. Embeddings can additionally match
+their independently retained repository/format expectations before using it.
+The existing general `verify_envelope` API and canonical bytes are unchanged.
 
 The existing `fg verify-read` command verifies the separate complete-blob
-proof format. It does not consume these standalone ref envelopes; standalone
-clients currently use the native verifier library.
+proof format. Use `fg verify-ref` for these standalone ref envelopes.
 
 ## Disclosure and proof limits
 
@@ -213,3 +266,11 @@ sponsored request custody, MCP scope filtering and protocol responses. See
 `crates/fgit-node/tests/verified_ref.rs`,
 `crates/fgit-node/tests/verified_ref_http.rs` and the corresponding HTTP/MCP
 fixture test modules for executable cases.
+
+The offline adapter is `crates/fgit-cli/src/verify_ref.rs`; its shared strict
+verifier lives in `crates/fgit-verified-read/src/reference.rs` and has no node,
+storage or runtime dependency. Independent tests in
+`crates/fgit-verified-read/tests/reference.rs` and the CLI's `verify_ref/tests.rs`
+cover exact pin/name binding, both native formats, retained layouts and exact
+configuration versions, valid non-ref rejection, tampering, bounded inputs,
+cancellation and output failures.

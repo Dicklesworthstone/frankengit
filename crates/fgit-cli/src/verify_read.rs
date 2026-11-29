@@ -51,8 +51,8 @@ Exit 0: verified and written; 2: typed refusal or output failure.";
 
 #[derive(Debug)]
 pub(super) struct Error {
-    kind: &'static str,
-    detail: String,
+    pub(super) kind: &'static str,
+    pub(super) detail: String,
     verified: bool,
     output_state: &'static str,
 }
@@ -221,7 +221,7 @@ fn output_checkpoint(live: &dyn Fn() -> bool, state: &'static str) -> Result<(),
     }
 }
 
-fn read_regular(
+pub(super) fn read_regular(
     path: &Path,
     maximum: usize,
     kind: &'static str,
@@ -339,10 +339,10 @@ fn token(path: &Path, deadline: Instant) -> Result<String, Error> {
         .map_err(|_| Error::new("credential_file", "invalid token encoding"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub(super) fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     format!(
         "alg:{}:{}",

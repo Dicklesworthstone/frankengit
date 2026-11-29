@@ -600,12 +600,10 @@ fn object_proofs_and_v2_envelopes_round_trip_and_verify() {
 
     // V1 wire grammar refuses answer tags 4 and 5; V2 wire grammar refuses version != 2;
     // Query wire grammar round-trips all 3 targets and refuses version != 1.
-    let (_, v1_frame) = ref_fixture();
-    let v1_bytes = encode_verified_read_envelope(&v1_frame).expect("v1 encodes");
-    let (_, v1_payload) = split_frame(&v1_bytes, DecodeLimits::DEFAULT).expect("v1 splits");
-    let v1_payload_start = v1_bytes.len() - v1_payload.len();
-    // V1 answer tag sits right after version (2) + head (309) + Some(config_v1): find the answer tag byte
-    // using a configuration-free V1 envelope where answer tag is at payload_start + 2 + 309 + 1:
+    // Locate the answer in a configuration-free envelope using the separately
+    // framed canonical head, not a fixed byte count for its optional fields.
+    // The independent parser and exact prefix checks ensure that only the
+    // answer tag is changed, even when the selected head's encoding changes.
     let no_cfg_v1 = VerifiedReadEnvelope::new(
         golden_head(),
         None,
@@ -616,8 +614,30 @@ fn object_proofs_and_v2_envelopes_round_trip_and_verify() {
         },
     );
     let mut hostile_v1 = encode_verified_read_envelope(&no_cfg_v1).expect("no-cfg v1 encodes");
-    let (_, no_cfg_payload) = split_frame(&hostile_v1, DecodeLimits::DEFAULT).expect("splits");
-    let answer_tag_at = hostile_v1.len() - no_cfg_payload.len() + 2 + 309 + 1;
+    assert_eq!(
+        decode_verified_read_envelope(&hostile_v1, DecodeLimits::DEFAULT)
+            .expect("the permitted V1 answer tag decodes"),
+        no_cfg_v1
+    );
+    let head_frame = encode_body(no_cfg_v1.head()).expect("selected head encodes");
+    let head_payload = parse_frame(&head_frame)
+        .expect("independent selected-head frame parse")
+        .payload;
+    let no_cfg_payload = parse_frame(&hostile_v1)
+        .expect("independent V1 envelope frame parse")
+        .payload;
+    let version = 1_u16.to_be_bytes();
+    assert_eq!(&no_cfg_payload[..version.len()], &version);
+    let configuration_tag = version.len() + head_payload.len();
+    assert_eq!(
+        &no_cfg_payload[version.len()..configuration_tag],
+        head_payload.as_slice()
+    );
+    assert_eq!(
+        no_cfg_payload[configuration_tag], 0,
+        "configuration is None"
+    );
+    let answer_tag_at = hostile_v1.len() - no_cfg_payload.len() + configuration_tag + 1;
     assert_eq!(hostile_v1[answer_tag_at], 1);
     for forbidden_tag in [4_u8, 5_u8] {
         hostile_v1[answer_tag_at] = forbidden_tag;
@@ -634,8 +654,6 @@ fn object_proofs_and_v2_envelopes_round_trip_and_verify() {
                 )
         ));
     }
-    let _ = v1_payload_start;
-
     let (_, v2_payload) = split_frame(&member_wire, DecodeLimits::DEFAULT).expect("v2 splits");
     let v2_start = member_wire.len() - v2_payload.len();
     let mut bad_v2_version = member_wire.clone();
