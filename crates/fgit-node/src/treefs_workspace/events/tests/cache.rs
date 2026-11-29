@@ -1,6 +1,7 @@
 //! Persisted-node coverage for disposable verified history metadata. The
 //! admission tests count actual history reads; these tests exercise the native
 //! consumer, service-child ownership and authorization boundaries.
+mod suffix;
 
 use super::super::scoped::ScopedForgeEventPage;
 use super::*;
@@ -649,13 +650,18 @@ fn an_identical_history_in_another_root_cannot_reuse_an_older_index() {
         )
         .unwrap();
         assert_eq!(resumed.events.len(), 2);
-        assert_eq!(copied.event_history_index_cache().test_counts(), before);
+        assert_eq!(
+            copied.event_history_index_cache().test_counts(),
+            (before.0 + 1, before.1),
+            "the copied root builds its own verified suffix",
+        );
         assert_eq!(copied.event_history_index_cache().test_extension_count(), 0);
         let full = page(&copied, None, 100, None).unwrap();
         assert_eq!(full.events[3..], resumed.events);
         assert_eq!(
             copied.event_history_index_cache().test_counts().0,
-            before.0 + 1
+            before.0 + 2,
+            "an initial read widens the copied root's suffix to full coverage",
         );
         copied.shutdown().unwrap();
     }

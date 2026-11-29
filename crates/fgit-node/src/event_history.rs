@@ -156,11 +156,16 @@ impl EventHistoryIndexCache {
         };
         // An older request can finish after a newer reader. It may still use
         // its own pinned index, but must not evict newer metadata from the same
-        // scope and force subsequent readers to rebuild it. Equal-generation
-        // results also cannot establish a newer cache source.
+        // scope and force subsequent readers to rebuild it. At the exact same
+        // head, an earlier cursor or initial page may widen verified coverage;
+        // a late narrower result must not discard that improvement. None is
+        // complete coverage and sorts before every suffix sequence floor.
         if entry.as_ref().is_some_and(|retained| {
             retained.matches_scope(node)
-                && retained.index.source_generation() >= index.source_generation()
+                && (retained.index.source_generation() > index.source_generation()
+                    || (retained.index.source_generation() == index.source_generation()
+                        && (retained.index.source_head() != index.source_head()
+                            || retained.index.coverage_start() <= index.coverage_start())))
         }) {
             return;
         }

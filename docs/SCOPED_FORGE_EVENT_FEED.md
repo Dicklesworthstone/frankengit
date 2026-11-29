@@ -246,11 +246,16 @@ Owning bead: `frankengit-root-doctrine-x2mv.4.35`; plan §§24 and 31.
 The shared node read uses one authenticated head for configuration, disclosure
 policy and event history, without materializing unrelated source/outbox state.
 Recent-cursor cache misses walk only the verified decision suffix through that
-cursor. At a retained exact head, the shared verified metadata index seeks to
-the cursor and rereads the required nonempty event batches. A later head can
+cursor and can retain that explicitly bounded coverage after a successful page.
+At a retained exact head, covered requests seek to the cursor and reread the
+required nonempty event batches. Earlier cursors widen verified coverage;
+initial reads require complete history, even when the retained suffix starts
+at repository sequence 1. A later head can
 extend that index across at most 64 intervening publications after verifying
 every canonical history edge and the exact retained ancestor,
-including refusal-only decisions and checkpoints. Cold initial reads
+including refusal-only decisions and checkpoints. Extension preserves the
+coverage floor and charges the original examined work plus each new edge and
+RCR against the existing verification ceilings. Cold initial reads
 and uncached old-cursor backfills can still be **O(history)**. See
 [the cursor-read contract](FORGE_EVENT_CURSOR_READS.md) for required-body checks,
 work bounds and explicit non-claims. No second event database or canonical

@@ -78,7 +78,10 @@ impl OneNode {
             return Err(ForgeEventReadRefusal::Cancelled);
         }
         let cache = self.event_history_index_cache();
-        if let Some(index) = cache.lookup(self, basis.id()) {
+        if let Some(index) = cache
+            .lookup(self, basis.id())
+            .filter(|index| index.covers_cursor(after))
+        {
             let page = index
                 .read_page_at(
                     &self.authority,
@@ -97,7 +100,9 @@ impl OneNode {
             return Ok(page);
         }
         let budget = cache.index_budget(self);
-        let candidate = cache.extension_candidate(self, basis);
+        let candidate = cache
+            .extension_candidate(self, basis)
+            .filter(|index| index.covers_cursor(after));
         let extension_attempted = candidate.is_some();
         if budget != 0
             && let Some(previous) = candidate
@@ -147,25 +152,39 @@ impl OneNode {
                 }
             }
         }
-        // A cold resumed cursor must not pay for an unrelated history prefix
-        // merely to populate optional acceleration state. Initial reads already
-        // verify the whole history and may retain its bounded metadata.
+        // Cold resumed reads retain only the suffix through the cursor's full
+        // decision batch. Initial reads prove complete history. An earlier
+        // cursor can widen coverage without treating a suffix as a full replay.
         // A bounded extension refusal goes straight to the canonical reader;
         // a second optional build would spend more of the same request budget.
         if !extension_attempted
-            && after.is_none()
             && budget != 0
-            && feed::VerifiedEventIndex::fits_retention_budget(basis, budget)
+            && feed::VerifiedEventIndex::fits_cursor_retention_budget(basis, after, budget)
         {
-            if let Ok(index) = feed::VerifiedEventIndex::build_at(
-                &self.authority,
-                request.authority(),
-                basis,
-                budget,
-                &cancelled,
-            )
-            .await
-            {
+            let built = match after {
+                Some(cursor) => {
+                    feed::VerifiedEventIndex::build_from_cursor_at(
+                        &self.authority,
+                        request.authority(),
+                        basis,
+                        cursor,
+                        budget,
+                        &cancelled,
+                    )
+                    .await
+                }
+                None => {
+                    feed::VerifiedEventIndex::build_at(
+                        &self.authority,
+                        request.authority(),
+                        basis,
+                        budget,
+                        &cancelled,
+                    )
+                    .await
+                }
+            };
+            if let Ok(index) = built {
                 let index = Arc::new(index);
                 let page = index
                     .read_page_at(

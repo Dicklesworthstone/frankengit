@@ -70,10 +70,20 @@ They have not been run in the toolchain-less editing environment.
 ## Reusing verified history metadata
 
 The shared node reader used by CLI, HTTP and MCP can retain a
-`VerifiedEventIndex` after a successful initial page. Construction uses the
-existing authenticated history walk. Its private rows contain committed
+`VerifiedEventIndex` after a successful initial or resumed page. Construction
+uses the existing authenticated history walk. An initial page proves history
+to genesis; a resumed page verifies only the suffix through the cursor's full
+decision batch. Its private rows contain committed
 repository sequences, transaction identities, policy epochs and event roots;
 they contain no event text, credentials, hidden-ref rules or rendered pages.
+
+Coverage is explicit. `coverage_start() == None` denotes complete history;
+`Some(sequence)` is the inclusive floor of a verified suffix. Even a suffix
+starting at sequence 1 cannot answer an initial page without proving genesis.
+Covered requests may name an earlier event offset in the same boundary RCR,
+but the actual payload still has to validate that offset. An older cursor or
+initial page widens coverage by constructing the history it needs. A suffix
+never produces a truncated successful answer for an uncovered request.
 
 Both canonical empty-event schemas are recognized by their exact commitments,
 and each referenced empty body is verified once during construction. Empty
@@ -104,7 +114,12 @@ including refusal-only and checkpoint publications. The verifier must reach the
 exact retained head identity; matching generation or repository sequence alone
 cannot join unrelated histories. The new index checks repository and store
 binding, each transition, committed sequence progression, and the existing
-complete-history ceilings. Refusal-only decisions and checkpoints advance the index without
+verification ceilings for its coverage. A private receipt retains the actual
+number of examined edges and RCRs, including refusal/checkpoint edges and every
+RCR in the boundary microbatch before the cursor. Extension charges that work
+plus every new edge and RCR against the unchanged 4,096-edge/65,536-RCR limits;
+it cannot infer the charge from sparse nonempty descriptors. Full-history
+indexes still charge their entire prefix. Refusal-only decisions and checkpoints advance the index without
 inventing events. Both newly referenced empty schemas are verified before their
 rows are omitted. Cancellation and retention checks also cover copying the
 previous descriptors. Storage work is proportional to the unobserved edges plus
@@ -112,20 +127,25 @@ at most two empty bodies, independently of the verified prefix length. New
 microbatches retain their internal canonical order. The immutable descriptor
 copy remains O(retained rows), not constant CPU work.
 
-The node uses this extension for initial and resumed pages, only within the same
-complete storage scope. It retains the result after a successful page read.
+The node uses this extension for covered initial and resumed pages, only within
+the same complete storage scope. A suffix keeps its original coverage floor
+after extension. The node retains the result after a successful page read.
 Corrupt or missing edge evidence refuses; an exhausted optional retention
 allowance falls back to the canonical reader without a second speculative
 build. An invalid cursor or cancelled page does not replace the previous index.
 
 Same or older heads, gaps exceeding 64 edges, unrelated histories and different
 storage scopes do not reuse a prefix. An initial read may rebuild; a cold
-resumed cursor uses the existing suffix reader without populating optional
-metadata. A slower request completing at an older generation cannot evict a
-newer index in the same scope. This rule affects cache custody only; every
+resumed cursor can retain its independently verified suffix without reading an
+unrelated older prefix. A slower request completing at an older generation
+cannot evict a newer index in the same scope. At the exact same head, only a
+strictly broader result replaces retained coverage; a late narrower read cannot
+discard an earlier cursor's work or replace complete coverage with a suffix.
+This rule affects cache custody only; every
 request still returns the page at its own authenticated selected head.
-A conservative sequence-based preflight skips builds that cannot be guaranteed
-to fit, before any history I/O. Other construction failures never supply a
+A conservative sequence-based preflight charges the inclusive requested suffix
+or complete history and skips builds that cannot be guaranteed to fit, before
+any history I/O. Other construction failures never supply a
 page: fallback uses canonical reading with the same remaining request budget,
 which may already have been partially consumed. Cancellation retains no partial
 index. Fresh processes rebuild from canonical history; cursors do not depend
@@ -139,10 +159,15 @@ independently of prefix length, and exercises invalid transitions, checkpoints,
 empty histories, damaged metadata, cancellation and full-history limits.
 `catch_up_tests.rs` extends those checks to missed publications, exact ancestor
 matching, corruption in intermediate edges and the 64-edge boundary.
+`suffix_index.rs` adds covered-cursor parity, exact suffix I/O counts, invalid
+and uncovered cursor refusals, payload integrity at EOF, cancellation, binding
+isolation, and boundary-microbatch/refusal/checkpoint accounting at exact limits.
 Native tests in `events/tests/cache.rs` cover both hash domains, reopen,
 discarded caches, advancing heads, skipped heads, refusal/checkpoint edges,
 identical history in another storage root, retention exhaustion and per-request
-grants. These are authored tests, not a passing execution claim. Persistent
+grants. Its `cache/suffix.rs` cases cover cold resumed reuse, coverage widening,
+late narrower results, restart reconstruction, and extension without granting
+complete coverage. These are authored tests, not a passing execution claim. Persistent
 indexing, arbitrary-age cold lookup and the full Bead acceptance remain open.
 The 64-edge catch-up mechanism does not establish a latency, throughput or
 whole-feed O(limit) claim.

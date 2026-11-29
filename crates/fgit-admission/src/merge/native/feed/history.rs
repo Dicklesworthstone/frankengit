@@ -23,7 +23,7 @@ impl Limits {
         records: 65_536,
     };
 
-    const fn validate(self) -> Result<(), AdmissionError> {
+    pub(super) const fn validate(self) -> Result<(), AdmissionError> {
         if self.batches == 0
             || self.batches > Self::DEFAULT.batches
             || self.records == 0
@@ -35,6 +35,15 @@ impl Limits {
     }
 }
 
+/// Private receipt for the exact work charged while verifying these rows.
+/// A suffix can omit earlier records from its boundary microbatch; retained
+/// rows therefore cannot be used to reconstruct the verification budget.
+pub(super) struct VerifiedRecords {
+    pub(super) rows: Vec<Record>,
+    pub(super) examined_batches: usize,
+    pub(super) examined_records: usize,
+}
+
 pub(super) async fn read_records<S, C>(
     store: &S,
     cx: &S::Context,
@@ -43,6 +52,23 @@ pub(super) async fn read_records<S, C>(
     limits: Limits,
     cancelled: &C,
 ) -> Result<Vec<Record>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    read_verified_records(store, cx, basis, after, limits, cancelled)
+        .await
+        .map(|verified| verified.rows)
+}
+
+pub(super) async fn read_verified_records<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    after: Option<ForgeEventCursor>,
+    limits: Limits,
+    cancelled: &C,
+) -> Result<VerifiedRecords, AdmissionError>
 where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
@@ -137,7 +163,11 @@ where
     }
     reverse.reverse();
     checkpoint(cancelled)?;
-    Ok(reverse)
+    Ok(VerifiedRecords {
+        rows: reverse,
+        examined_batches: batches,
+        examined_records: records,
+    })
 }
 
 fn verify_genesis(

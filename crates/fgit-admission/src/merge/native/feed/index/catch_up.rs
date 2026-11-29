@@ -29,8 +29,9 @@ impl VerifiedEventIndex {
     /// Same/older heads, gaps over 64 edges, and an independently verified fork
     /// return `Ok(None)`. Missing/corrupt required evidence is an error, never a
     /// cache hit. Every new edge and sequence is checked by the ordinary history
-    /// verifier. Complete-history, retained-byte, and cancellation limits still
-    /// apply, and all errors leave the original index unchanged.
+    /// verifier. Verified-coverage, retained-byte, and cancellation limits still
+    /// apply, and all errors leave the original index unchanged. A suffix keeps
+    /// its original coverage floor; extension never establishes older history.
     ///
     /// Storage work is O(new edges), plus at most two canonical empty bodies;
     /// the immutable descriptor copy remains O(retained rows). Event payloads
@@ -47,23 +48,63 @@ impl VerifiedEventIndex {
         S: AsyncAuthorityStore + ?Sized,
         C: Fn() -> bool + Sync,
     {
+        self.catch_up_with_limits(
+            store,
+            cx,
+            basis,
+            max_retained_bytes,
+            history::Limits::DEFAULT,
+            cancelled,
+        )
+        .await
+    }
+
+    pub(in crate::merge::native::feed) async fn catch_up_with_limits<S, C>(
+        &self,
+        store: &S,
+        cx: &S::Context,
+        basis: &PublicationBasis,
+        max_retained_bytes: usize,
+        limits: history::Limits,
+        cancelled: &C,
+    ) -> Result<Option<Self>, AdmissionError>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
+        limits.validate()?;
         checkpoint(cancelled)?;
         self.check_binding(store, basis)?;
         if basis.body().generation <= self.source_generation {
             return Ok(None);
         }
-        // Profile ceilings apply to the complete history even though only the
-        // new suffix needs I/O. A generation difference is never ancestry proof.
-        let total_edges = usize::try_from(basis.body().generation.get() - 1)
-            .map_err(|_| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        // Charge the original verification receipt and every new edge/record.
+        // Sparse retained descriptors omit empty commits and earlier records in
+        // the cursor's boundary batch, so their length cannot supply this bound.
+        // A generation/sequence difference is only a preflight, never ancestry.
+        let additional_edges =
+            usize::try_from(basis.body().generation.get() - self.source_generation.get())
+                .map_err(|_| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        let examined_batches = self
+            .examined_batches
+            .checked_add(additional_edges)
+            .filter(|count| *count <= limits.batches)
+            .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
         let total_records = basis
             .body()
             .latest_repository_sequence
             .map_or(0, |sequence| sequence.get());
-        if total_edges > history::Limits::DEFAULT.batches
-            || total_records > history::Limits::DEFAULT.records as u64
-            || retained_bytes(self.records.len())? > max_retained_bytes
-        {
+        let Some(additional_records) = total_records.checked_sub(self.repository_sequence) else {
+            return Ok(None);
+        };
+        let additional_records = usize::try_from(additional_records)
+            .map_err(|_| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        let examined_records = self
+            .examined_records
+            .checked_add(additional_records)
+            .filter(|count| *count <= limits.records)
+            .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
+        if retained_bytes(self.records.len())? > max_retained_bytes {
             return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
         }
         if !self.can_catch_up_at(basis) {
@@ -101,10 +142,10 @@ impl VerifiedEventIndex {
             {
                 return Err(unavailable(RefusalCode::EvidenceInvalid));
             }
-            reverse
-                .len()
-                .checked_add(committed.len())
-                .filter(|count| *count <= history::Limits::DEFAULT.records)
+            self.examined_records
+                .checked_add(reverse.len())
+                .and_then(|count| count.checked_add(committed.len()))
+                .filter(|count| *count <= limits.records)
                 .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
             reverse
                 .try_reserve(committed.len())
@@ -129,6 +170,8 @@ impl VerifiedEventIndex {
                 }
                 if predecessor.body().generation != self.source_generation
                     || previous_records != self.repository_sequence
+                    || walked != additional_edges
+                    || reverse.len() != additional_records
                     || self.repository_sequence.checked_add(reverse.len() as u64)
                         != Some(total_records)
                 {
@@ -144,7 +187,12 @@ impl VerifiedEventIndex {
             cx,
             basis,
             &self.records,
-            reverse,
+            history::VerifiedRecords {
+                rows: reverse,
+                examined_batches,
+                examined_records,
+            },
+            self.coverage_start,
             max_retained_bytes,
             cancelled,
         )

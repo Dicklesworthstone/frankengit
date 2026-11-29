@@ -1,8 +1,9 @@
 //! Disposable exact-head coordinates for canonical event pagination.
 //!
-//! Construction verifies the complete history once. Only the committed roots
-//! and page coordinates survive; every page still reads and verifies its event
-//! payloads. This is neither persisted authority nor a disclosure decision.
+//! Construction verifies either the complete history or an explicitly bounded
+//! cursor suffix. Only the committed roots and page coordinates survive; every
+//! page still reads and verifies its event payloads. This is neither persisted
+//! authority nor a disclosure decision.
 
 use super::{
     AdmissionError, ForgeEventCursor, ForgeEventPage, PageRecord, Record, checkpoint, history,
@@ -15,7 +16,7 @@ use fgit_types::{HeadGeneration, RefusalCode, RepositoryAuthorityHeadId, Reposit
 
 mod catch_up;
 
-/// Verified metadata for one complete canonical history at one exact head.
+/// Verified metadata for canonical history coverage at one exact head.
 ///
 /// Private fields prevent a caller from supplying derived rows as history.
 /// The host must independently authenticate the selected head and authorize
@@ -23,10 +24,12 @@ mod catch_up;
 /// storage root, repository incarnation and object format; equal store instance
 /// numbers alone do not establish that two host configurations are equivalent.
 ///
-/// A cold build remains bounded O(history). Warm reads perform a binary search
-/// plus O(limit) event-batch reads, independently of empty-event commits. Per-
-/// batch byte/element limits, page byte limits and cancellation remain enforced.
-/// This object contains no event text and does not survive a process restart.
+/// A cold full build remains bounded O(history); a resumed build verifies only
+/// the suffix through the cursor's complete decision batch. Warm covered reads
+/// perform a binary search plus O(limit) event-batch reads, independently of
+/// empty-event commits. Per-batch byte/element limits, page byte limits and
+/// cancellation remain enforced. This object contains no event text and does
+/// not survive a process restart.
 #[derive(Debug)]
 pub struct VerifiedEventIndex {
     source_head: RepositoryAuthorityHeadId,
@@ -34,6 +37,9 @@ pub struct VerifiedEventIndex {
     repository_sequence: u64,
     repository: RepositoryId,
     store_instance: StoreInstanceId,
+    coverage_start: Option<u64>,
+    examined_batches: usize,
+    examined_records: usize,
     records: Vec<PageRecord>,
 }
 
@@ -44,10 +50,35 @@ impl VerifiedEventIndex {
     /// the canonical reader without spending its I/O budget on a doomed build.
     #[must_use]
     pub fn fits_retention_budget(basis: &PublicationBasis, max_retained_bytes: usize) -> bool {
-        let rows = basis
+        Self::fits_cursor_retention_budget(basis, None, max_retained_bytes)
+    }
+
+    /// Conservative allocation preflight for either full history or a cursor
+    /// suffix. The inclusive cursor row must fit because its payload is still
+    /// verified, including at EOF. This check establishes no history authority.
+    #[must_use]
+    pub fn fits_cursor_retention_budget(
+        basis: &PublicationBasis,
+        after: Option<ForgeEventCursor>,
+        max_retained_bytes: usize,
+    ) -> bool {
+        let latest = basis
             .body()
             .latest_repository_sequence
             .map_or(0, |sequence| sequence.get());
+        let rows = match after {
+            None => latest,
+            Some(cursor) if cursor.repository_sequence != 0 => {
+                let Some(rows) = latest
+                    .checked_sub(cursor.repository_sequence)
+                    .and_then(|distance| distance.checked_add(1))
+                else {
+                    return false;
+                };
+                rows
+            }
+            Some(_) => return false,
+        };
         usize::try_from(rows)
             .ok()
             .and_then(|rows| retained_bytes(rows).ok())
@@ -69,13 +100,53 @@ impl VerifiedEventIndex {
         S: AsyncAuthorityStore + ?Sized,
         C: Fn() -> bool + Sync,
     {
+        Self::build_covered_at(store, cx, basis, None, max_retained_bytes, cancelled).await
+    }
+
+    /// Build verified metadata from the selected head through the cursor's
+    /// complete decision batch, without reading an unrelated older prefix.
+    /// The cursor's event offset is validated by `read_page_at`, not by this
+    /// metadata-only constructor. Hosts retain it only after a successful page.
+    pub async fn build_from_cursor_at<S, C>(
+        store: &S,
+        cx: &S::Context,
+        basis: &PublicationBasis,
+        after: ForgeEventCursor,
+        max_retained_bytes: usize,
+        cancelled: &C,
+    ) -> Result<Self, AdmissionError>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
+        Self::build_covered_at(store, cx, basis, Some(after), max_retained_bytes, cancelled).await
+    }
+
+    async fn build_covered_at<S, C>(
+        store: &S,
+        cx: &S::Context,
+        basis: &PublicationBasis,
+        after: Option<ForgeEventCursor>,
+        max_retained_bytes: usize,
+        cancelled: &C,
+    ) -> Result<Self, AdmissionError>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
         checkpoint(cancelled)?;
         if max_retained_bytes < std::mem::size_of::<Self>() {
             return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
         }
-        let records =
-            history::read_records(store, cx, basis, None, history::Limits::DEFAULT, cancelled)
-                .await?;
+        let records = history::read_verified_records(
+            store,
+            cx,
+            basis,
+            after,
+            history::Limits::DEFAULT,
+            cancelled,
+        )
+        .await?;
 
         Self::retain_at(
             store,
@@ -83,6 +154,7 @@ impl VerifiedEventIndex {
             basis,
             &[],
             records,
+            after.map(|cursor| cursor.repository_sequence),
             max_retained_bytes,
             cancelled,
         )
@@ -102,7 +174,8 @@ impl VerifiedEventIndex {
     /// Copying the immutable descriptor vector is O(retained rows), with explicit
     /// cancellation checks; storage work is bounded to the one new history edge
     /// and at most two empty schemas. The existing complete-history record and
-    /// predecessor-edge ceilings are preserved. All failures leave `self` intact.
+    /// predecessor-edge ceilings are preserved for the verified coverage. All
+    /// failures leave `self` intact.
     pub async fn extend_at<S, C>(
         &self,
         store: &S,
@@ -138,7 +211,8 @@ impl VerifiedEventIndex {
         cx: &S::Context,
         basis: &PublicationBasis,
         prefix: &[PageRecord],
-        records: Vec<Record>,
+        verified: history::VerifiedRecords,
+        coverage_start: Option<u64>,
         max_retained_bytes: usize,
         cancelled: &C,
     ) -> Result<Self, AdmissionError>
@@ -147,6 +221,11 @@ impl VerifiedEventIndex {
         C: Fn() -> bool + Sync,
     {
         checkpoint(cancelled)?;
+        let history::VerifiedRecords {
+            rows: records,
+            examined_batches,
+            examined_records,
+        } = verified;
         // Native forge commits and ordinary ref-only commits use distinct
         // canonical empty schemas. Verify each referenced empty body once.
         // All other roots that pass storage::read_events must have an event:
@@ -221,6 +300,9 @@ impl VerifiedEventIndex {
                 .map_or(0, |sequence| sequence.get()),
             repository: basis.body().repository_id,
             store_instance: store.instance_id(),
+            coverage_start,
+            examined_batches,
+            examined_records,
             records: indexed,
         })
     }
@@ -250,6 +332,24 @@ impl VerifiedEventIndex {
     #[must_use]
     pub const fn source_generation(&self) -> HeadGeneration {
         self.source_generation
+    }
+
+    /// Inclusive repository-sequence floor for a verified suffix. `None`
+    /// denotes complete history proven to genesis; `Some(1)` does not.
+    #[must_use]
+    pub const fn coverage_start(&self) -> Option<u64> {
+        self.coverage_start
+    }
+
+    /// Whether this index has enough history coverage to attempt the request.
+    /// The page reader still verifies that the cursor names a committed event.
+    #[must_use]
+    pub fn covers_cursor(&self, after: Option<ForgeEventCursor>) -> bool {
+        match (self.coverage_start, after) {
+            (None, _) => true,
+            (Some(start), Some(cursor)) => cursor.repository_sequence >= start,
+            (Some(_), None) => false,
+        }
     }
 
     /// Inline index value plus the allocated descriptor capacity. All nested
@@ -283,10 +383,13 @@ impl VerifiedEventIndex {
         if basis.id() != self.source_head {
             return Err(unavailable(RefusalCode::EvidenceStale));
         }
+        if after.is_some_and(|cursor| cursor.repository_sequence == 0) {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
+        if !self.covers_cursor(after) {
+            return Err(unavailable(RefusalCode::EvidenceStale));
+        }
         let start = if let Some(cursor) = after {
-            if cursor.repository_sequence == 0 {
-                return Err(unavailable(RefusalCode::EvidenceInvalid));
-            }
             self.records
                 .binary_search_by_key(&cursor.repository_sequence, |record| record.sequence)
                 .map_err(|_| unavailable(RefusalCode::EvidenceStale))?
