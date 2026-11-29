@@ -241,7 +241,9 @@ impl OneNode {
         .await?;
         let cache = self.aggregate_history_index_cache();
         let kind = crate::aggregate_history::HistoryKind::Issues;
-        let previous = cache.lookup(self, kind, selected.id());
+        let previous = cache
+            .lookup(self, kind, selected.id())
+            .or_else(|| cache.extension_candidate(self, kind, &selected));
         let (page, index) = issues::read_page_indexed_at(
             &self.authority,
             request.authority(),
@@ -287,7 +289,9 @@ impl OneNode {
         .await?;
         let cache = self.aggregate_history_index_cache();
         let kind = crate::aggregate_history::HistoryKind::Issues;
-        let previous = cache.lookup(self, kind, selected.id());
+        let previous = cache
+            .lookup(self, kind, selected.id())
+            .or_else(|| cache.extension_candidate(self, kind, &selected));
         let (page, index) = issues::read_history_indexed_at(
             &self.authority,
             request.authority(),

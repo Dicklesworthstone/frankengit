@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use fgit_admission::merge::native::VerifiedAggregateHistory;
 use fgit_authority::StoreInstanceId;
+use fgit_chronicle::PublicationBasis;
 use fgit_types::{
     GitHashAlgorithm, RepositoryAuthorityHeadId, RepositoryId, RepositoryIncarnationId, TenantId,
 };
@@ -100,6 +101,25 @@ impl AggregateHistoryIndexCache {
         let entry = self.entries[kind.slot()].try_lock().ok()?;
         let entry = entry.as_ref()?;
         if !entry.matches_scope(node) || entry.index.source_head() != head {
+            return None;
+        }
+        Some(Arc::clone(&entry.index))
+    }
+
+    /// A scoped candidate is only a hint. Admission verifies exact ancestry,
+    /// selected coverage and immutable payloads before reusing any coordinates.
+    pub(crate) fn extension_candidate(
+        &self,
+        node: &OneNode,
+        kind: HistoryKind,
+        basis: &PublicationBasis,
+    ) -> Option<Arc<VerifiedAggregateHistory>> {
+        if self.index_budget(node) == 0 {
+            return None;
+        }
+        let entry = self.entries[kind.slot()].try_lock().ok()?;
+        let entry = entry.as_ref()?;
+        if !entry.matches_scope(node) || !entry.index.can_catch_up_at(basis) {
             return None;
         }
         Some(Arc::clone(&entry.index))

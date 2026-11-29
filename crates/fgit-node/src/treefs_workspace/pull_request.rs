@@ -191,7 +191,9 @@ impl OneNode {
         };
         let cache = self.aggregate_history_index_cache();
         let kind = crate::aggregate_history::HistoryKind::PullRequests;
-        let previous = cache.lookup(self, kind, selected.id());
+        let previous = cache
+            .lookup(self, kind, selected.id())
+            .or_else(|| cache.extension_candidate(self, kind, &selected));
         let (page, index) = pull_request::read_page_filtered_indexed_at(
             &self.authority,
             request.authority(),

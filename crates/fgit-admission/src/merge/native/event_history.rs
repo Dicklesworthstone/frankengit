@@ -88,14 +88,16 @@ where
     .map(|(summary, _)| summary)
 }
 
-/// Reuse verified selected-history coordinates at the exact same authority head.
+/// Reuse verified selected-history coordinates at the same or a descendant head.
 ///
 /// A cold read performs the complete ordinary replay once. Optional coordinates
 /// are collected during that replay, and are returned only after all active
 /// payloads and any required predecessor history have passed verification.
 /// Retention exhaustion disables the optional result, not the canonical read.
-/// A warm read rereads every selected payload and retains the caller's index;
-/// it returns `None` in the second tuple position. This never authorizes access.
+/// A same-head read rereads every selected payload and retains the caller's
+/// index, returning `None` in the second tuple position. A bounded, verified
+/// descendant may extend those coordinates, returning a replacement only after
+/// complete replay succeeds. This never authorizes access.
 pub(super) async fn visit_selected_indexed_at<S, C, F>(
     store: &S,
     cx: &S::Context,
@@ -144,7 +146,12 @@ where
     });
     let retained = if reusable.is_none() {
         index::Builder::new(
-            store, basis, selected, limits.events, max_retained_bytes, cancelled,
+            store,
+            basis,
+            selected,
+            limits.events,
+            max_retained_bytes,
+            cancelled,
         )?
     } else {
         None
@@ -175,10 +182,91 @@ where
     })?;
     if let Some(index) = reusable {
         index
-            .visit_remaining(store, cx, repository, &mut replay, expected_events, cancelled)
+            .visit_prefix(
+                store,
+                cx,
+                repository,
+                &mut replay,
+                expected_events,
+                cancelled,
+            )
             .await?;
+        if replay.events.len() != expected_events {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
         checkpoint(cancelled)?;
         return Ok((replay.summary(), None));
+    }
+    // A failed optional probe shares the canonical replay's work budgets.
+    // Eligibility alone never permits skipping any active payload.
+    let (mut steps, mut decisions, mut history_bytes) = (0usize, 0usize, 0usize);
+    let extension = if let Some(index) = prior
+        .filter(|index| max_retained_bytes != 0 && index.retained_bytes() <= max_retained_bytes)
+    {
+        let remaining = HistoryReadLimits {
+            events: limits.events,
+            scan_bytes: limits.scan_bytes - replay.scanned_bytes,
+        };
+        index
+            .catch_up(
+                store,
+                cx,
+                basis,
+                forge,
+                selected,
+                remaining,
+                &mut steps,
+                &mut decisions,
+                &mut history_bytes,
+                cancelled,
+            )
+            .await?
+            .map(|extension| (index, extension))
+    } else {
+        None
+    };
+    replay.charge_scan_bytes(history_bytes)?;
+    if let Some((index, extension)) = extension {
+        for root in extension.event_roots {
+            replay
+                .read_root(store, cx, repository, root, true, cancelled)
+                .await?;
+        }
+        for entry in outbox.entries() {
+            checkpoint(cancelled)?;
+            if !extension.previous_payloads.contains(&entry.payload_root()) {
+                replay
+                    .read_root(
+                        store,
+                        cx,
+                        repository,
+                        entry.payload_root(),
+                        false,
+                        cancelled,
+                    )
+                    .await?;
+            }
+        }
+        index
+            .visit_prefix(
+                store,
+                cx,
+                repository,
+                &mut replay,
+                extension.prefix_events,
+                cancelled,
+            )
+            .await?;
+        if replay.events.len() != expected_events {
+            return Err(unavailable(RefusalCode::EvidenceMissing));
+        }
+        checkpoint(cancelled)?;
+        let summary = replay.summary();
+        let retained = replay
+            .retained
+            .map(|builder| builder.finish(expected_events, cancelled))
+            .transpose()?;
+        return Ok((summary, retained));
     }
     for entry in outbox.entries() {
         replay
@@ -197,7 +285,6 @@ where
     // frontier. Equality therefore proves contiguous coverage without walking
     // attacker-selected integer ranges. Outbox absence never proves retention.
     let mut successor = basis.body().clone();
-    let (mut steps, mut decisions) = (0usize, 0usize);
     while replay.events.len() != expected_events {
         checkpoint(cancelled)?;
         match read_history_step_async(

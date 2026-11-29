@@ -8,9 +8,10 @@ use fgit_types::{HeadGeneration, RepositoryAuthorityHeadId};
 
 use super::{
     AdmissionError, AggregateId, AggregateVersion, BTreeMap, Digest, ForgeEvent,
-    ForgePositionStateEntry, RefusalCode, ReplayEvents, RepositoryId,
-    checkpoint, unavailable,
+    ForgePositionStateEntry, RefusalCode, ReplayEvents, RepositoryId, checkpoint, unavailable,
 };
+
+mod catch_up;
 
 #[derive(Clone, Copy, Debug)]
 struct EventCoordinate {
@@ -31,7 +32,8 @@ struct EventCoordinate {
 /// Hosts must additionally bind custody to their storage root, tenant,
 /// repository incarnation and object format. Store instance identifiers alone
 /// do not distinguish independently opened host configurations. The index is
-/// disposable, process-local metadata and does not accelerate a changed head.
+/// disposable, process-local metadata. A changed head can reuse it only after
+/// a bounded history walk proves descent from its exact source head.
 #[derive(Debug)]
 pub struct VerifiedAggregateHistory {
     source_head: RepositoryAuthorityHeadId,
@@ -90,7 +92,7 @@ impl VerifiedAggregateHistory {
         &self.events[start..end]
     }
 
-    pub(super) async fn visit_remaining<S, C, F>(
+    pub(super) async fn visit_prefix<S, C, F>(
         &self,
         store: &S,
         cx: &S::Context,
@@ -131,14 +133,10 @@ impl VerifiedAggregateHistory {
                 .read_root(store, cx, repository, root, false, cancelled)
                 .await?;
         }
-        if replay.events.len() != expected_events {
-            return Err(unavailable(RefusalCode::EvidenceInvalid));
-        }
         for aggregate in replay.selected.keys() {
             for event in self.coordinates(*aggregate) {
                 checkpoint(cancelled)?;
-                if replay.events.get(&(event.aggregate, event.version))
-                    != Some(&event.event_digest)
+                if replay.events.get(&(event.aggregate, event.version)) != Some(&event.event_digest)
                 {
                     return Err(unavailable(RefusalCode::EvidenceInvalid));
                 }
@@ -184,9 +182,7 @@ impl Builder {
             };
             expected_events = total;
         }
-        if !retained_bytes(selected.len(), expected_events)
-            .is_some_and(|bytes| bytes <= maximum)
-        {
+        if !retained_bytes(selected.len(), expected_events).is_some_and(|bytes| bytes <= maximum) {
             return Ok(None);
         }
         let mut index = VerifiedAggregateHistory {

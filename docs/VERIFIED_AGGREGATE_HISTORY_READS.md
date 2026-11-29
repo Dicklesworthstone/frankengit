@@ -32,8 +32,38 @@ reusing the earlier output page.
 Conflicting versions in another active outbox payload are still detected during
 cold construction, even when the selected frontier alone appears complete.
 Previously verified unrelated immutable payloads need not be read again at the
-same head. A changed head or uncovered selection performs the ordinary replay;
-the index never supplies missing history at a different authority position.
+same head. A changed head may reuse the coordinates only through the verified
+extension below. An uncovered existing selection performs the ordinary replay.
+
+## Incremental reads on an active repository
+
+The reader can extend a prior index across at most 64 authority-head edges.
+Generation distance only selects candidates: every predecessor/checkpoint edge
+is authenticated until the exact source-head identity is reached. A valid
+different lineage is a cache miss. Invalid or missing history is a refusal.
+
+The source head's canonical forge and outbox maps are authenticated again. Every
+currently selected aggregate that existed there must have complete coverage in
+the old index at that exact frontier. A newly created aggregate may be added
+only when the authenticated source map proves it was absent. This prevents a
+smaller old selection from silently supplying incomplete history.
+
+The current forge map must also preserve every previous stream and its version
+upper bound before unchanged active payloads can be skipped. A missing or
+regressed stream triggers ordinary replay, including its complete active-payload
+validation; cached verification cannot hide an invalid unrelated stream.
+
+Extension reads all newly committed event roots and every current active payload
+whose root was absent from the source outbox. It then rereads the selected old
+payloads and checks their original event digests, detecting conflicting versions
+even when a new payload already supplied that version. Coverage must be contiguous
+through every current selected frontier before replacement coordinates are
+returned. Previously verified unrelated payloads that remain in the active outbox
+do not need another body read. Delivery state changes are compared by payload
+identity, not delivery key or lifecycle state.
+
+The result is still a disposable projection of the one canonical authority
+history. No cached page, authorization decision or event text is trusted.
 
 ## Native integration and custody
 
@@ -45,8 +75,9 @@ The indexed admission APIs are:
 
 Their existing non-indexed counterparts retain the ordinary replay contract.
 The new APIs accept optional prior coordinates and a retained-byte allowance,
-then return the page and an optional newly verified index. Successful reuse
-returns no replacement index. Zero or insufficient optional retention disables
+then return the page and an optional newly verified index. Same-head reuse
+returns no replacement; a complete extension returns coordinates bound to the
+new head. Zero or insufficient optional retention disables
 capture without refusing an otherwise valid canonical read.
 
 The node selects and authenticates the live/retained basis before lookup. PR
@@ -83,11 +114,15 @@ selection still depends on the aggregate map. Cold reads retain the existing
 history, event and byte limits. Page payload limits, current disclosure checks,
 request cancellation and request I/O budgets still apply to warm reads. Index
 allocation uses checked arithmetic and actual vector capacities; optional
-retention does not widen a replay or page budget.
+retention does not widen a replay or page budget. An ancestry probe and any
+subsequent fallback share the same history-step, decision and scan-byte budgets;
+a miss does not reset work already spent.
 
-This is process-local exact-head reuse. Persistent indexing, incremental
-cross-head maintenance, arbitrary-age cold lookup, removal of canonical map
-ceilings, and full history-independent list/search cost remain outside this
+This is process-local exact-head reuse with bounded cross-head maintenance.
+Canonical metadata maps are still read, so this reduces unrelated payload I/O
+without claiming constant-time reads. Persistent indexing, arbitrary-age cold
+lookup, removal of canonical map ceilings, and full history-independent
+list/search cost remain outside this
 increment. It does not close `.4.7`, establish the 50,000-event acceptance
 campaign, or claim a measured latency/throughput improvement.
 
@@ -100,5 +135,10 @@ optional retention limits. PR and issue indexed-reader tests compare complete
 pages and timeline windows with their canonical counterparts, including both
 native Git hash formats for PRs. Native tests exercise real file-backed nodes,
 current visibility, shared configuration/reopen, disabled caches, scope changes
-and late pinned readers. Execution results must be reported against the tested
+and late pinned readers. Incremental tests cover real publication/CAS, checkpoint
+edges, retired deliveries, conflicting new payloads, common-ancestor forks,
+uncovered selections, corruption, cancellation, and insufficient retention.
+Native extension tests compare updated PR metadata, new PRs and issue timeline
+windows with cache-disabled reads after service reopen in both Git hash formats.
+Execution results must be reported against the tested
 revision; this list is a description of authored coverage.

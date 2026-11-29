@@ -201,3 +201,66 @@ fn pr_coordinates_survive_service_reopen_but_cannot_cross_identical_storage_root
         copied.shutdown().unwrap();
     }
 }
+
+#[test]
+fn changed_pr_metadata_and_new_prs_extend_coordinates_with_current_visibility() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = node(&scratch, format);
+        let fixture = fixture(&node, &scratch, format);
+        let open = command(&fixture, 1);
+        accepted(apply(&node, &open, "extension-pr-open"));
+        let old = page(&node, 0, 100, None).unwrap();
+        let cache = node.aggregate_history_index_cache();
+        let old_index = cache
+            .lookup(&node, HistoryKind::PullRequests, old.source_head)
+            .unwrap();
+
+        let mut update = open;
+        update.expected_version = ExpectedVersion::Exactly(AggregateVersion::FIRST);
+        update.action = PullRequestAction::Update;
+        update.title = "Updated PR".into();
+        accepted(apply(&node, &update, "extension-pr-update"));
+        accepted(apply(&node, &command(&fixture, 2), "extension-pr-second"));
+        let selected = snapshot(&node);
+        let candidate = cache
+            .extension_candidate(&node, HistoryKind::PullRequests, selected.basis())
+            .unwrap();
+        assert!(Arc::ptr_eq(&old_index, &candidate));
+        let current = page(&node, 0, 100, None).unwrap();
+        assert_eq!(current.pull_requests.len(), 2);
+        assert_eq!(
+            current.pull_requests[0].data.as_ref().unwrap().title,
+            "Updated PR"
+        );
+        assert_eq!(current.pull_requests[0].event.version.get(), 2);
+        assert_eq!(cache.test_builds(), 2);
+
+        let mut visibility = RefVisibility::new();
+        visibility
+            .push_rule(source_ref().as_bytes(), &Default::default())
+            .unwrap();
+        let request = node.request_context();
+        let hidden = node
+            .runtime()
+            .block_on(node.read_pull_requests_in(
+                &request,
+                &visibility,
+                0,
+                100,
+                Some(current.source_head),
+            ))
+            .unwrap();
+        assert!(hidden.pull_requests.is_empty());
+        assert_eq!(page(&node, 0, 100, Some(old.source_head)).unwrap(), old);
+        assert_eq!(cache.test_builds(), 2);
+        let config = node
+            .service_config
+            .clone()
+            .with_aggregate_history_index_cache_bytes(0);
+        node.shutdown().unwrap();
+        let scalar = reopened(config);
+        assert_eq!(page(&scalar, 0, 100, None).unwrap(), current);
+        scalar.shutdown().unwrap();
+    }
+}

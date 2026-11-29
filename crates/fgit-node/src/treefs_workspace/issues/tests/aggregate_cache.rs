@@ -133,6 +133,12 @@ fn failed_and_late_historical_issue_reads_preserve_the_newest_verified_coordinat
         ));
         accepted(apply(&node, &open(2), "cache-new-issue"));
 
+        let selected = snapshot(&node);
+        let candidate = cache
+            .extension_candidate(&node, HistoryKind::Issues, selected.basis())
+            .expect("the old storage scope is eligible for ancestry verification");
+        assert!(Arc::ptr_eq(&old_index, &candidate));
+
         let cancelled = node.request_context();
         cancelled.authority().cancel();
         assert!(
@@ -186,5 +192,64 @@ fn failed_and_late_historical_issue_reads_preserve_the_newest_verified_coordinat
         assert_eq!(list(&node, None), current);
         assert_eq!(cache.test_builds(), 2);
         node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn issue_history_catches_up_after_service_reopen_and_matches_uncached_reads() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = node(&scratch, format);
+        accepted(apply(&node, &open(1), "extension-open"));
+        let old = list(&node, None);
+        let old_index = node
+            .aggregate_history_index_cache()
+            .lookup(&node, HistoryKind::Issues, old.source_head)
+            .unwrap();
+        let config = node.service_config.clone();
+        node.shutdown().unwrap();
+
+        let child = reopened(config.clone());
+        for version in 1..=3 {
+            accepted(apply(
+                &child,
+                &change(
+                    1,
+                    version,
+                    IssueAction::Comment {
+                        body: format!("new comment {version}"),
+                    },
+                ),
+                &format!("extension-comment-{version}"),
+            ));
+        }
+        let selected = snapshot(&child);
+        let cache = child.aggregate_history_index_cache();
+        let candidate = cache
+            .extension_candidate(&child, HistoryKind::Issues, selected.basis())
+            .unwrap();
+        assert!(Arc::ptr_eq(&old_index, &candidate));
+        let current = list(&child, None);
+        assert_eq!(current.issues[0].comments, 3);
+        let first = history(&child, 1, 0, Some(current.source_head)).unwrap();
+        let last = history(&child, 1, 2, Some(current.source_head)).unwrap();
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(last.events.len(), 2);
+        assert_eq!(last.events[1].version.get(), 4);
+        assert_eq!(cache.test_builds(), 2);
+        child.shutdown().unwrap();
+
+        let scalar = reopened(config.with_aggregate_history_index_cache_bytes(0));
+        assert_eq!(list(&scalar, None), current);
+        assert_eq!(
+            history(&scalar, 1, 0, Some(current.source_head)).unwrap(),
+            first
+        );
+        assert_eq!(
+            history(&scalar, 1, 2, Some(current.source_head)).unwrap(),
+            last
+        );
+        assert_eq!(list(&scalar, Some(old.source_head)), old);
+        scalar.shutdown().unwrap();
     }
 }

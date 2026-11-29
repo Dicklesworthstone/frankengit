@@ -1,11 +1,14 @@
 //! Reference-store I/O and refusal checks; not filesystem or latency evidence.
 
+#[path = "tests_catch_up.rs"]
+mod tests_catch_up;
+
 use super::*;
-use crate::merge::native::{delivery, storage};
 use crate::merge::native::event_history::{
     HistoryReadLimits, HistoryReadSummary, visit_selected_at, visit_selected_indexed_at,
 };
 use crate::merge::native::metadata_read_tests::run;
+use crate::merge::native::{delivery, storage};
 use fgit_authority::{
     AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityStore, AuthorityVersionToken,
     CasOutcome, HeadInit, HeadKey, HeadRead, HeadReadReceipt, ImmutableKey, ImmutableRead,
@@ -103,7 +106,10 @@ impl AsyncAuthorityStore for Store {
         generation: HeadGeneration,
         body: &[u8],
     ) -> impl Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
-        std::future::ready(self.backend.compare_exchange_head(key, expected, generation, body))
+        std::future::ready(
+            self.backend
+                .compare_exchange_head(key, expected, generation, body),
+        )
     }
     fn authenticate_head_receipt(
         &self,
@@ -136,7 +142,11 @@ impl Fixture {
         let mut forge = CanonicalForgePositionState::try_new(repository, Vec::new()).unwrap();
         for batch in history {
             let root = run(storage::stage_body(
-                &store, &(), repository, storage::EVENT_NAMESPACE, batch,
+                &store,
+                &(),
+                repository,
+                storage::EVENT_NAMESPACE,
+                batch,
             ))
             .unwrap();
             forge = storage::advance_positions(&forge, batch, root).unwrap();
@@ -145,45 +155,84 @@ impl Fixture {
             .iter()
             .map(|batch| {
                 let root = run(storage::stage_body(
-                    &store, &(), repository, storage::EVENT_NAMESPACE, batch,
+                    &store,
+                    &(),
+                    repository,
+                    storage::EVENT_NAMESPACE,
+                    batch,
                 ))
                 .unwrap();
                 let effect = AsciiSlug::from_static("forge-event");
                 let destination = AsciiSlug::from_static("forge-projection");
                 let key = derive_outbox_delivery_key(OutboxDeliveryIdentityInput::new(
-                    repository, effect, destination, root, tx_id(), None,
+                    repository,
+                    effect,
+                    destination,
+                    root,
+                    tx_id(),
+                    None,
                 ))
                 .unwrap();
                 let state = CanonicalOutboxEffectState::committed(repository, key, tx_id(), root);
                 let state_root = run(storage::stage_body(
-                    &store, &(), repository, delivery::EFFECT_NAMESPACE, &state,
+                    &store,
+                    &(),
+                    repository,
+                    delivery::EFFECT_NAMESPACE,
+                    &state,
                 ))
                 .unwrap();
                 CanonicalOutboxStateEntry::new(
-                    key, effect, destination, root, tx_id(), None, state_root, None,
+                    key,
+                    effect,
+                    destination,
+                    root,
+                    tx_id(),
+                    None,
+                    state_root,
+                    None,
                 )
             })
             .collect();
         let outbox = CanonicalOutboxState::try_new(repository, entries).unwrap();
         head.forge_position_root = run(storage::stage_body(
-            &store, &(), repository, storage::POSITION_NAMESPACE, &forge,
+            &store,
+            &(),
+            repository,
+            storage::POSITION_NAMESPACE,
+            &forge,
         ))
         .unwrap();
         head.outbox_root = run(storage::stage_body(
-            &store, &(), repository, delivery::OUTBOX_NAMESPACE, &outbox,
+            &store,
+            &(),
+            repository,
+            delivery::OUTBOX_NAMESPACE,
+            &outbox,
         ))
         .unwrap();
         let key = HeadKey::new(b"aggregate-history-index/head".to_vec()).unwrap();
         run(initialize_repository_async(&store, &(), &key, &head)).unwrap();
         let basis = run(crate::read_basis_async(&store, &(), &key)).unwrap().0;
-        Self { store, basis, forge, outbox }
+        Self {
+            store,
+            basis,
+            forge,
+            outbox,
+        }
     }
     fn selected(&self, numbers: &[u64]) -> BTreeMap<AggregateId, ForgePositionStateEntry> {
         numbers
             .iter()
             .map(|number| {
                 let id = AggregateId::Issue(IssueNumber::try_new(*number).unwrap());
-                (id, *self.forge.entry(storage::aggregate_label(id).unwrap()).unwrap())
+                (
+                    id,
+                    *self
+                        .forge
+                        .entry(storage::aggregate_label(id).unwrap())
+                        .unwrap(),
+                )
             })
             .collect()
     }
@@ -192,15 +241,30 @@ impl Fixture {
         numbers: &[u64],
         prior: Option<&VerifiedAggregateHistory>,
         maximum: usize,
-    ) -> (BTreeMap<(AggregateId, AggregateVersion), ForgeEvent>, HistoryReadSummary, Option<VerifiedAggregateHistory>) {
+    ) -> (
+        BTreeMap<(AggregateId, AggregateVersion), ForgeEvent>,
+        HistoryReadSummary,
+        Option<VerifiedAggregateHistory>,
+    ) {
         let mut events = BTreeMap::new();
         self.store.reset();
         let (summary, index) = run(visit_selected_indexed_at(
-            &self.store, &(), &self.basis, &self.forge, &self.outbox, &self.selected(numbers),
-            HistoryReadLimits::DEFAULT, prior, maximum,
+            &self.store,
+            &(),
+            &self.basis,
+            &self.forge,
+            &self.outbox,
+            &self.selected(numbers),
+            HistoryReadLimits::DEFAULT,
+            prior,
+            maximum,
             &mut |event, bytes| {
                 assert_eq!(bytes, fgit_codec::encode_body(event).unwrap().len());
-                assert!(events.insert((event.aggregate, event.version), event.clone()).is_none());
+                assert!(
+                    events
+                        .insert((event.aggregate, event.version), event.clone())
+                        .is_none()
+                );
                 Ok(())
             },
             &|| false,
@@ -210,8 +274,12 @@ impl Fixture {
     }
     fn fault(&self, batch: &ForgeEventBatch, corrupt: bool) {
         *self.store.fault.lock().unwrap() = Some((
-            storage::body_key(storage::EVENT_NAMESPACE, self.basis.body().repository_id,
-                storage::root(batch).unwrap()).unwrap(),
+            storage::body_key(
+                storage::EVENT_NAMESPACE,
+                self.basis.body().repository_id,
+                storage::root(batch).unwrap(),
+            )
+            .unwrap(),
             corrupt,
         ));
     }
@@ -226,9 +294,15 @@ fn event(number: u64, version: u64) -> ForgeEvent {
             ExpectedVersion::Exactly(AggregateVersion::try_new(version - 1).unwrap())
         },
         action: if version == 1 {
-            IssueAction::Open { title: format!("Issue {number}"), body: "body".into(), labels: Vec::new() }
+            IssueAction::Open {
+                title: format!("Issue {number}"),
+                body: "body".into(),
+                labels: Vec::new(),
+            }
         } else {
-            IssueAction::Comment { body: format!("Comment {version}") }
+            IssueAction::Comment {
+                body: format!("Comment {version}"),
+            }
         },
     }
     .proposed_event(PrincipalId::from_bytes([3; 16]))
@@ -265,7 +339,10 @@ fn warm_selected_subset_matches_replay_and_skips_unrelated_payloads() {
     let (warm, summary, replacement) = f.read(&[1], Some(&index), INDEX_BYTES);
     assert!(replacement.is_none());
     assert_eq!(f.store.count(), 2, "only the two selected payload batches");
-    assert_eq!(summary.scanned_events, 3, "shared payload events are still charged");
+    assert_eq!(
+        summary.scanned_events, 3,
+        "shared payload events are still charged"
+    );
     assert_eq!(warm.len(), 2);
     for (key, value) in warm {
         assert_eq!(all.get(&key), Some(&value));
@@ -282,14 +359,28 @@ fn a_complete_frontier_cannot_skip_conflicting_active_payloads_during_capture() 
     let fgit_forge::ForgeEventPayload::IssueChangedNative(change) = &mut changed.payload else {
         unreachable!()
     };
-    let IssueAction::Open { body, .. } = &mut change.action else { unreachable!() };
+    let IssueAction::Open { body, .. } = &mut change.action else {
+        unreachable!()
+    };
     *body = "conflicting body".into();
     let history = [batch(vec![original])];
     let f = Fixture::new(&history, &[batch(vec![changed])]);
-    refuses(run(visit_selected_indexed_at(
-        &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-        HistoryReadLimits::DEFAULT, None, INDEX_BYTES, &mut |_, _| Ok(()), &|| false,
-    )), RefusalCode::EvidenceInvalid);
+    refuses(
+        run(visit_selected_indexed_at(
+            &f.store,
+            &(),
+            &f.basis,
+            &f.forge,
+            &f.outbox,
+            &f.selected(&[1]),
+            HistoryReadLimits::DEFAULT,
+            None,
+            INDEX_BYTES,
+            &mut |_, _| Ok(()),
+            &|| false,
+        )),
+        RefusalCode::EvidenceInvalid,
+    );
 
     let f = Fixture::new(&history, &history);
     let (events, _, index) = f.read(&[1], None, INDEX_BYTES);
@@ -300,10 +391,22 @@ fn a_complete_frontier_cannot_skip_conflicting_active_payloads_during_capture() 
 #[test]
 fn absent_active_deliveries_do_not_invent_missing_history_or_prevent_complete_frontiers() {
     let f = Fixture::new(&[batch(vec![event(1, 1)]), batch(vec![event(1, 2)])], &[]);
-    refuses(run(visit_selected_indexed_at(
-        &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-        HistoryReadLimits::DEFAULT, None, INDEX_BYTES, &mut |_, _| Ok(()), &|| false,
-    )), RefusalCode::EvidenceMissing);
+    refuses(
+        run(visit_selected_indexed_at(
+            &f.store,
+            &(),
+            &f.basis,
+            &f.forge,
+            &f.outbox,
+            &f.selected(&[1]),
+            HistoryReadLimits::DEFAULT,
+            None,
+            INDEX_BYTES,
+            &mut |_, _| Ok(()),
+            &|| false,
+        )),
+        RefusalCode::EvidenceMissing,
+    );
 
     let f = Fixture::new(&[batch(vec![event(1, 1), event(1, 2)])], &[]);
     let (cold, _, index) = f.read(&[1], None, INDEX_BYTES);
@@ -320,13 +423,27 @@ fn warm_reads_revalidate_selected_old_payloads_and_keep_the_index_after_refusal(
     let f = Fixture::new(&history, &history);
     let (original, _, index) = f.read(&[1], None, INDEX_BYTES);
     let index = index.unwrap();
-    for (corrupt, code) in [(false, RefusalCode::EvidenceMissing), (true, RefusalCode::EvidenceInvalid)] {
+    for (corrupt, code) in [
+        (false, RefusalCode::EvidenceMissing),
+        (true, RefusalCode::EvidenceInvalid),
+    ] {
         f.fault(&history[0], corrupt);
-        refuses(run(visit_selected_indexed_at(
-            &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-            HistoryReadLimits::DEFAULT, Some(&index), INDEX_BYTES,
-            &mut |_, _| Ok(()), &|| false,
-        )), code);
+        refuses(
+            run(visit_selected_indexed_at(
+                &f.store,
+                &(),
+                &f.basis,
+                &f.forge,
+                &f.outbox,
+                &f.selected(&[1]),
+                HistoryReadLimits::DEFAULT,
+                Some(&index),
+                INDEX_BYTES,
+                &mut |_, _| Ok(()),
+                &|| false,
+            )),
+            code,
+        );
         assert_eq!(index.source_head(), f.basis.id());
     }
     *f.store.fault.lock().unwrap() = None;
@@ -342,10 +459,22 @@ fn already_verified_unrelated_payloads_are_not_required_by_a_warm_selected_read(
     f.fault(&history[1], true);
     assert_eq!(f.read(&[1], Some(&index), INDEX_BYTES).0, original);
     assert_eq!(f.store.count(), 1);
-    refuses(run(visit_selected_indexed_at(
-        &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-        HistoryReadLimits::DEFAULT, None, INDEX_BYTES, &mut |_, _| Ok(()), &|| false,
-    )), RefusalCode::EvidenceInvalid);
+    refuses(
+        run(visit_selected_indexed_at(
+            &f.store,
+            &(),
+            &f.basis,
+            &f.forge,
+            &f.outbox,
+            &f.selected(&[1]),
+            HistoryReadLimits::DEFAULT,
+            None,
+            INDEX_BYTES,
+            &mut |_, _| Ok(()),
+            &|| false,
+        )),
+        RefusalCode::EvidenceInvalid,
+    );
 }
 
 #[test]
@@ -396,23 +525,49 @@ fn malformed_body_and_frontier_bindings_refuse_before_a_cached_read() {
     body.policy_epoch = fgit_types::PolicyEpoch::try_new(2).unwrap();
     let forged = PublicationBasis::new(f.basis.id(), body);
     f.store.reset();
-    refuses(run(visit_selected_indexed_at(
-        &f.store, &(), &forged, &f.forge, &f.outbox, &selected,
-        HistoryReadLimits::DEFAULT, Some(&index), INDEX_BYTES,
-        &mut |_, _| Ok(()), &|| false,
-    )), RefusalCode::EvidenceInvalid);
+    refuses(
+        run(visit_selected_indexed_at(
+            &f.store,
+            &(),
+            &forged,
+            &f.forge,
+            &f.outbox,
+            &selected,
+            HistoryReadLimits::DEFAULT,
+            Some(&index),
+            INDEX_BYTES,
+            &mut |_, _| Ok(()),
+            &|| false,
+        )),
+        RefusalCode::EvidenceInvalid,
+    );
     assert_eq!(f.store.count(), 0);
 
     let mut selected = selected;
     let position = selected.values_mut().next().unwrap();
     *position = ForgePositionStateEntry::try_new(
-        position.stream(), 0, 1, storage::root(&batch(Vec::new())).unwrap(),
-    ).unwrap();
-    refuses(run(visit_selected_indexed_at(
-        &f.store, &(), &f.basis, &f.forge, &f.outbox, &selected,
-        HistoryReadLimits::DEFAULT, Some(&index), INDEX_BYTES,
-        &mut |_, _| Ok(()), &|| false,
-    )), RefusalCode::EvidenceInvalid);
+        position.stream(),
+        0,
+        1,
+        storage::root(&batch(Vec::new())).unwrap(),
+    )
+    .unwrap();
+    refuses(
+        run(visit_selected_indexed_at(
+            &f.store,
+            &(),
+            &f.basis,
+            &f.forge,
+            &f.outbox,
+            &selected,
+            HistoryReadLimits::DEFAULT,
+            Some(&index),
+            INDEX_BYTES,
+            &mut |_, _| Ok(()),
+            &|| false,
+        )),
+        RefusalCode::EvidenceInvalid,
+    );
     assert_eq!(f.store.count(), 0);
 }
 
@@ -423,15 +578,35 @@ fn warm_limits_charge_entire_selected_batches_before_visiting_and_keep_prior_usa
     let index = f.read(&[1], None, INDEX_BYTES).2.unwrap();
     let bytes = fgit_codec::encode_body(&payload).unwrap().len();
     for limits in [
-        HistoryReadLimits { events: 1, scan_bytes: bytes },
-        HistoryReadLimits { events: 2, scan_bytes: bytes - 1 },
+        HistoryReadLimits {
+            events: 1,
+            scan_bytes: bytes,
+        },
+        HistoryReadLimits {
+            events: 2,
+            scan_bytes: bytes - 1,
+        },
     ] {
         let mut visited = false;
-        refuses(run(visit_selected_indexed_at(
-            &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-            limits, Some(&index), INDEX_BYTES,
-            &mut |_, _| { visited = true; Ok(()) }, &|| false,
-        )), RefusalCode::ResourceBudgetExceeded);
+        refuses(
+            run(visit_selected_indexed_at(
+                &f.store,
+                &(),
+                &f.basis,
+                &f.forge,
+                &f.outbox,
+                &f.selected(&[1]),
+                limits,
+                Some(&index),
+                INDEX_BYTES,
+                &mut |_, _| {
+                    visited = true;
+                    Ok(())
+                },
+                &|| false,
+            )),
+            RefusalCode::ResourceBudgetExceeded,
+        );
         assert!(!visited);
     }
     assert_eq!(f.read(&[1], Some(&index), INDEX_BYTES).0.len(), 2);
@@ -444,23 +619,58 @@ fn cancellation_and_visitor_refusal_never_publish_partial_coordinates() {
     let index = f.read(&[1], None, INDEX_BYTES).2.unwrap();
     for prior in [None, Some(&index)] {
         f.store.reset();
-        refuses(run(visit_selected_indexed_at(
-            &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-            HistoryReadLimits::DEFAULT, prior, INDEX_BYTES,
-            &mut |_, _| Ok(()), &|| f.store.count() >= 1,
-        )), RefusalCode::CancellationInProgress);
+        refuses(
+            run(visit_selected_indexed_at(
+                &f.store,
+                &(),
+                &f.basis,
+                &f.forge,
+                &f.outbox,
+                &f.selected(&[1]),
+                HistoryReadLimits::DEFAULT,
+                prior,
+                INDEX_BYTES,
+                &mut |_, _| Ok(()),
+                &|| f.store.count() >= 1,
+            )),
+            RefusalCode::CancellationInProgress,
+        );
         let cancelled = AtomicBool::new(false);
-        refuses(run(visit_selected_indexed_at(
-            &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-            HistoryReadLimits::DEFAULT, prior, INDEX_BYTES,
-            &mut |_, _| { cancelled.store(true, Ordering::Relaxed); Ok(()) },
-            &|| cancelled.load(Ordering::Relaxed),
-        )), RefusalCode::CancellationInProgress);
-        refuses(run(visit_selected_indexed_at(
-            &f.store, &(), &f.basis, &f.forge, &f.outbox, &f.selected(&[1]),
-            HistoryReadLimits::DEFAULT, prior, INDEX_BYTES,
-            &mut |_, _| Err(unavailable(RefusalCode::ResourceBudgetExceeded)), &|| false,
-        )), RefusalCode::ResourceBudgetExceeded);
+        refuses(
+            run(visit_selected_indexed_at(
+                &f.store,
+                &(),
+                &f.basis,
+                &f.forge,
+                &f.outbox,
+                &f.selected(&[1]),
+                HistoryReadLimits::DEFAULT,
+                prior,
+                INDEX_BYTES,
+                &mut |_, _| {
+                    cancelled.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                &|| cancelled.load(Ordering::Relaxed),
+            )),
+            RefusalCode::CancellationInProgress,
+        );
+        refuses(
+            run(visit_selected_indexed_at(
+                &f.store,
+                &(),
+                &f.basis,
+                &f.forge,
+                &f.outbox,
+                &f.selected(&[1]),
+                HistoryReadLimits::DEFAULT,
+                prior,
+                INDEX_BYTES,
+                &mut |_, _| Err(unavailable(RefusalCode::ResourceBudgetExceeded)),
+                &|| false,
+            )),
+            RefusalCode::ResourceBudgetExceeded,
+        );
     }
     assert_eq!(f.read(&[1], Some(&index), INDEX_BYTES).0.len(), 2);
 }
@@ -473,13 +683,25 @@ fn the_existing_no_index_visitor_retains_its_complete_replay_semantics() {
     let mut events = BTreeMap::new();
     f.store.reset();
     let summary = run(visit_selected_at(
-        &f.store, &(), &f.basis, &f.forge, &f.outbox, &selected,
+        &f.store,
+        &(),
+        &f.basis,
+        &f.forge,
+        &f.outbox,
+        &selected,
         HistoryReadLimits::DEFAULT,
-        &mut |event, bytes| { events.insert((event.aggregate, event.version), bytes); Ok(()) },
+        &mut |event, bytes| {
+            events.insert((event.aggregate, event.version), bytes);
+            Ok(())
+        },
         &|| false,
-    )).unwrap();
+    ))
+    .unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(summary.scanned_events, 2);
     assert_eq!(f.store.count(), 2);
-    assert_eq!(authority_head_identity(f.basis.body()).unwrap(), f.basis.id());
+    assert_eq!(
+        authority_head_identity(f.basis.body()).unwrap(),
+        f.basis.id()
+    );
 }
