@@ -362,3 +362,5 @@ fn tampered_objects_wrong_pins_namespace_and_cancellation_never_render_content()
         fixture.backend_mut().options.format = format;
     }
 }
+
+mod verified_ref;

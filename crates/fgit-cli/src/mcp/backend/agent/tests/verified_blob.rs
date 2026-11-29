@@ -250,3 +250,5 @@ fn sponsored_verified_blob_preserves_original_expiry_completed_custody_and_curre
     );
     backend.close().unwrap();
 }
+
+mod verified_ref;

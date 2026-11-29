@@ -32,6 +32,7 @@ mod source;
 mod source_writes;
 mod tags;
 mod verified_blob;
+mod verified_ref;
 use super::Options;
 use super::json::{self, Object, Value, object, text};
 use super::protocol::{ReadTools, Tool, ToolError, fields};
@@ -250,6 +251,7 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
     if options.source {
         tools.extend(source::tools());
         tools.push(verified_blob::tool());
+        tools.push(verified_ref::tool());
         tools.extend(search::tools());
         tools.push(if options.agent_token_file.is_some() {
             candidate::agent_tool()
@@ -534,6 +536,9 @@ impl NodeTools {
         }
         if self.options.source && name == verified_blob::NAME {
             return verified_blob::call(self, args);
+        }
+        if self.options.source && name == verified_ref::NAME {
+            return verified_ref::call(self, args);
         }
         if self.options.source && name == candidate::NAME {
             return candidate::call(self, args);

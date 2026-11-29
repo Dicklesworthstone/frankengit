@@ -5214,6 +5214,34 @@
       },
       "additionalProperties": false
     },
+    "frankengit_source_verified_ref": {
+      "title": "frankengit_source_verified_ref",
+      "description": "Read a standalone ref inclusion or authorized absence proof at an independently trusted exact authority head. Requires the source launch ceiling and, for sponsored agents, the independent source-verified-read scope. Exact raw ref bytes bind the answer; hidden queried refs and hidden absence neighbours refuse identically. Reuses the native Merkle proof, verifier and canonical envelope. Bounded complete chunks, no legacy fallback, publication authority, freshness claim or server-selected client trust root. Transport limits apply after native construction within its finite v1 budgets.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "ref_hex": {
+              "type": "string",
+              "description": "Exact full raw refs/* name as lowercase hex, at most 1024 decoded bytes. No normalization or symbolic HEAD lookup.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Required independently trusted algorithm-qualified repository authority head. The response cannot supply its own trust pin. Current-head movement refuses.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            }
+          },
+          "required": ["ref_hex", "expected_head"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_tag_annotate": {
       "title": "frankengit_tag_annotate",
       "description": "Create an absent annotated tag from explicit native target kind, tagger, timestamp and exact bounded message bytes. Quarantine verifies the native target and authored tag object before ordinary source-write admission. Metadata and signature-looking text grant no authority; sponsored-agent profiles exclude this tool.",

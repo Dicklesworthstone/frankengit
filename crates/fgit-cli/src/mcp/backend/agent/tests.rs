@@ -40,7 +40,7 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
     options.writes.merges = true;
     options.principal = Some(SPONSOR);
     let tools = super::super::tools_for_options(&options);
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 71);
     assert!(
         tools
             .iter()
@@ -48,6 +48,13 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
     );
     for tool in &tools {
         assert!(operation(&options, tool.name).is_some());
+    }
+    for name in [
+        "frankengit_source_verified_blob",
+        "frankengit_source_verified_ref",
+    ] {
+        assert_eq!(operation(&options, name), Some(SOURCE_VERIFIED_READ));
+        assert!(tools.iter().any(|tool| tool.name == name));
     }
     assert_eq!(
         operation(&options, "frankengit_source_publish"),

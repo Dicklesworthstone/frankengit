@@ -13,6 +13,9 @@ The wire contract is [Normative Protocol Contracts §16.4](NORMATIVE_PROTOCOL_CO
 authority basis. The HTTP and CLI adapters do not introduce another authority
 root or trust a head merely because it arrived with a response.
 
+For branch/tag inclusion and authorized absence without reading a file, see
+[Standalone verified ref reads](VERIFIED_REF_READS.md).
+
 ## Create a repository with the required ref layout
 
 The inclusion proof requires a Merkle ref layout. Choose it explicitly when

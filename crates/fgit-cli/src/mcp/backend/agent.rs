@@ -144,7 +144,9 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         super::candidate::NAME if options.source => Some(SOURCE_CANDIDATES),
         super::source_writes::PUBLISH if options.writes.source => Some(SOURCE_PUBLISH),
         super::source_writes::CREATE if options.writes.source => Some(SOURCE_BRANCH_CREATE),
-        super::verified_blob::NAME if options.source => Some(SOURCE_VERIFIED_READ),
+        super::verified_blob::NAME | super::verified_ref::NAME if options.source => {
+            Some(SOURCE_VERIFIED_READ)
+        }
         super::review::PULL_DIFF if options.source && options.pulls => Some(PULLS_DIFF_READ),
         super::pull_reviews::NAME | super::checks::NAME if options.pulls => {
             Some(PULLS_FEEDBACK_READ)

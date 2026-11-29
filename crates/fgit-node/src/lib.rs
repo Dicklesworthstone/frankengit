@@ -241,6 +241,7 @@ pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{
     ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedReadQuery, VerifiedReadServingRefusal,
+    VerifiedRefReadRefusal,
 };
 
 const OBJECT_CODEC_NAMESPACE: &[u8] = b"git-object-body/v1";
@@ -8852,8 +8853,9 @@ impl NodeConfig {
     /// This allowance is separate from per-request replay and page budgets.
     #[must_use]
     pub fn with_aggregate_history_index_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.aggregate_history_index_cache =
-            Arc::new(aggregate_history::AggregateHistoryIndexCache::new(max_bytes));
+        self.aggregate_history_index_cache = Arc::new(
+            aggregate_history::AggregateHistoryIndexCache::new(max_bytes),
+        );
         self
     }
 

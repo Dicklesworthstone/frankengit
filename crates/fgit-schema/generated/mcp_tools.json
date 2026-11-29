@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 107,
-  "active_count": 103,
+  "total_count": 108,
+  "active_count": 104,
   "unsupported_count": 4,
   "tools": [
     {
@@ -2862,6 +2862,34 @@
       "refusal_codes": ["tool_not_granted", "agent_operation_not_granted", "agent_credential_unavailable", "agent_authentication_unavailable", "agent_request_required", "agent_request_expired", "unknown_argument", "expected_string", "exactly_one_reference_encoding_required", "full_reference_required", "invalid_reference", "invalid_hex_bytes", "path_required", "invalid_blob_path", "snapshot_required", "invalid_snapshot_token", "invalid_blob_limit", "invalid_verified_blob_query", "source_unavailable", "source_snapshot_moved", "verified_blob_layout_unavailable", "verified_blob_unavailable", "verified_blob_cancelled", "verified_blob_native_limit", "verified_blob_proof_refused", "verified_blob_namespace_mismatch", "verified_blob_byte_limit", "verified_blob_proof_limit", "verified_blob_result_limit"],
       "cli_command": "fg verify-read",
       "rest_api_path": "/api/v1/source/verified-blob"
+    },
+    {
+      "name": "frankengit_source_verified_ref",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Read a standalone ref inclusion or authorized absence proof at an independently trusted exact authority head. Requires the source launch ceiling and, for sponsored agents, the independent source-verified-read scope. Exact raw ref bytes bind the answer; hidden queried refs and hidden absence neighbours refuse identically. Reuses the native Merkle proof, verifier and canonical envelope. Bounded complete chunks, no legacy fallback, publication authority, freshness claim or server-selected client trust root. Transport limits apply after native construction within its finite v1 budgets.",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "principal": "none",
+      "idempotency": "not_applicable",
+      "authority_root": "exact_snapshot_token",
+      "budget": {
+        "max_input_bytes": 16384,
+        "max_output_bytes": 1048576,
+        "max_depth": 8,
+        "max_items": 64,
+        "max_fan_out": 1,
+        "max_duration_ms": 30000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "none",
+      "cancellation": "immediate_quiescent",
+      "refusal_codes": ["tool_not_granted", "agent_operation_not_granted", "agent_credential_unavailable", "agent_authentication_unavailable", "agent_request_required", "agent_request_expired", "unknown_argument", "expected_string", "reference_required", "full_reference_required", "invalid_reference", "invalid_hex_bytes", "snapshot_required", "invalid_snapshot_token", "invalid_verified_ref_query", "source_unavailable", "source_snapshot_moved", "verified_ref_layout_unavailable", "verified_ref_unavailable", "verified_ref_cancelled", "verified_ref_proof_refused", "verified_ref_namespace_mismatch", "verified_ref_proof_limit", "verified_ref_result_limit"],
+      "cli_command": "fg-mcp (frankengit_source_verified_ref)",
+      "rest_api_path": "/api/v1/source/verified-ref"
     },
     {
       "name": "frankengit_tag_annotate",

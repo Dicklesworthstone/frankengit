@@ -11,6 +11,8 @@ use core::fmt;
 
 mod blob;
 pub use blob::VerifiedBlobReadRefusal;
+mod reference;
+pub use reference::VerifiedRefReadRefusal;
 
 #[cfg(test)]
 mod configuration_tests;

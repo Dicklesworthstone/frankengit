@@ -26,6 +26,7 @@ pub(super) mod review;
 mod symbols;
 mod tags;
 mod verified_blob;
+mod verified_ref;
 
 use super::issues::{ApiError, Reply as JsonReply, read_form};
 use super::{Profile, Status, retry_key};
@@ -62,9 +63,13 @@ enum RequestKind<'a> {
     Rebase(rebase::Request<'a>),
     Bundle(bundles::Request<'a>),
     VerifiedBlob(verified_blob::Request<'a>),
+    VerifiedRef(verified_ref::Request<'a>),
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(envelope: &Envelope<'a>) -> Result<Self, ApiError> {
+        if let Some(request) = verified_ref::Request::parse(envelope)? {
+            return Ok(Self(RequestKind::VerifiedRef(request)));
+        }
         if let Some(request) = verified_blob::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedBlob(request)));
         }
@@ -134,7 +139,7 @@ impl<'a> Request<'a> {
             | RequestKind::Indexed(_)
             | RequestKind::Symbols(_)
             | RequestKind::Retrieval(_) => false,
-            RequestKind::VerifiedBlob(_) => false,
+            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_) => false,
             RequestKind::Bundle(request) => request.is_mutation(),
             RequestKind::Rebase(request) => request.is_mutation(),
             RequestKind::Change(request) => request.is_mutation(),
@@ -170,7 +175,9 @@ impl<'a> Request<'a> {
             } else {
                 SOURCE_CANDIDATES
             }),
-            RequestKind::VerifiedBlob(_) => Some(SOURCE_VERIFIED_READ),
+            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_) => {
+                Some(SOURCE_VERIFIED_READ)
+            }
             RequestKind::Initial(_)
             | RequestKind::Replay(_)
             | RequestKind::Rebase(_)
@@ -178,7 +185,10 @@ impl<'a> Request<'a> {
         }
     }
     fn requires_verified_read(&self) -> bool {
-        matches!(&self.0, RequestKind::VerifiedBlob(_))
+        matches!(
+            &self.0,
+            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_)
+        )
     }
     fn is_branch_creation(&self) -> bool {
         matches!(&self.0, RequestKind::Refs(request) if request.is_create())
@@ -227,6 +237,7 @@ impl<'a> Request<'a> {
             RequestKind::Bundle(request) => request.repository_route,
             RequestKind::Rebase(request) => request.repository_route,
             RequestKind::VerifiedBlob(request) => request.repository_route,
+            RequestKind::VerifiedRef(request) => request.repository_route,
         }
     }
 }
@@ -239,6 +250,7 @@ enum ReplyBody {
     Candidate(artifact::PreparedReply),
     BundleExport(bundles::Export),
     VerifiedBlob(verified_blob::Reply),
+    VerifiedRef(verified_ref::Reply),
     Archive(archive::Reply),
 }
 impl Reply {
@@ -265,6 +277,7 @@ impl Reply {
             ReplyBody::Candidate(reply) => reply.send(writer, version),
             ReplyBody::BundleExport(reply) => reply.send(writer, version),
             ReplyBody::VerifiedBlob(reply) => reply.send(writer, version),
+            ReplyBody::VerifiedRef(reply) => reply.send(writer, version),
             ReplyBody::Archive(reply) => reply.send(writer, version),
         }
     }
@@ -427,6 +440,10 @@ pub(super) fn execute(
     admission_deadline: &GitDaemonSessionDeadline,
 ) -> Result<Reply, ApiError> {
     let request = match &request.0 {
+        RequestKind::VerifiedRef(request) => {
+            return verified_ref::execute(node, request, session, agent_request, maximum_response)
+                .map(|reply| Reply(ReplyBody::VerifiedRef(reply)));
+        }
         RequestKind::VerifiedBlob(request) => {
             return verified_blob::execute(node, request, session, agent_request, maximum_response)
                 .map(|reply| Reply(ReplyBody::VerifiedBlob(reply)));

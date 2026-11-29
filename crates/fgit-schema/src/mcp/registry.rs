@@ -24,6 +24,7 @@ mod queues;
 mod rebase;
 mod tags;
 mod verified_blob;
+mod verified_ref;
 use super::types;
 use types::{FieldClassification, McpField, McpToolEntry};
 
@@ -143,6 +144,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     rebase::PUBLISH,
     indexed_search::ENTRY,
     verified_blob::TOOL,
+    verified_ref::TOOL,
     tags::ANNOTATE,
     tags::CREATE,
     tags::DELETE,

@@ -11,6 +11,10 @@ The proof bytes can be retained and independently verified with the existing
 [`fg verify-read` command](VERIFIED_BLOB_READS.md). No new proof format,
 authority root, publication operation or approval receipt is introduced.
 
+For standalone branch/tag inclusion and authorized absence, the sibling
+[`frankengit_source_verified_ref` tool](VERIFIED_REF_READS.md) returns the
+existing canonical ref envelope without requiring a file path.
+
 ## Enable source proof access
 
 Start the existing MCP server with its ordinary trusted-local source grant and

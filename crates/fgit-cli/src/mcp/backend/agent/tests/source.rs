@@ -292,13 +292,18 @@ fn sponsored_source_tools_read_real_objects_and_indexes_in_both_formats() {
                     "frankengit_source_historical_blob",
                     "frankengit_source_compare",
                     "frankengit_source_verified_blob",
+                    "frankengit_source_verified_ref",
                 ])
                 .collect()
         );
         for name in names {
             assert!(!backend.is_mutation(name), "{name}");
         }
-        for name in ["frankengit_source_log", "frankengit_source_verified_blob"] {
+        for name in [
+            "frankengit_source_log",
+            "frankengit_source_verified_blob",
+            "frankengit_source_verified_ref",
+        ] {
             assert_eq!(
                 backend.call(name, &Object::new()).unwrap_err().code,
                 "agent_operation_not_granted",
