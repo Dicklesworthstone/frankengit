@@ -7,6 +7,16 @@ use fgit_types::{
     RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId, RepositoryIncarnationId,
     SchemaFamily, SchemaId, TenantId,
 };
+#[test]
+fn byte_exact_reference_forms_preserve_both_lexical_source_modes() {
+    for source in ["exact", "revalidated"] {
+        super::super::reference_tests::assert_forms(
+            |bytes, format| command(bytes, format).map(|command| command.selection),
+            &format!("term_hex=4e4545444c45&source_mode={source}"),
+            "missing_index_field",
+        );
+    }
+}
 fn form() -> String {
     "object_format=sha1&ref=refs/heads/main&term_hex=4e4545444c45".to_owned()
 }

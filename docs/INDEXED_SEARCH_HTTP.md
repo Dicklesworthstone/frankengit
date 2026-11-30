@@ -67,7 +67,7 @@ Required fields:
 | Field | Contract |
 |---|---|
 | `object_format` | `sha1` or `sha256`, matching the repository. |
-| `ref` | Complete visible commit-valued reference. |
+| `ref` or `ref_hex` | Exactly one spelling of a complete visible commit-valued reference. Text retains its UTF-8 bytes; hex uses two lowercase digits per native byte, including non-UTF-8 names. Both enforce the same 1,024-byte decoded limit. |
 | Repeated `term_hex` | 1–32 nonempty whole ASCII alphanumeric/underscore tokens, each at most 128 bytes, encoded as lowercase hex. |
 
 Optional fields:
@@ -107,6 +107,9 @@ Source service grants are whole-repository reads, not sparse agent capabilities.
 The default response uses `type: source_search_index_current` and
 `profile: source-lexical-revalidated-v1`. It preserves `current_source` and
 `indexed_source` separately: the original index provenance is never relabelled.
+Both source envelopes retain exact `ref_hex` and nullable UTF-8 `ref`. An index
+for a different reference is never substituted merely because its commit and
+tree match. Neither reference spelling nor query mode normalizes native bytes.
 Index numbers, document IDs and continuation IDs use canonical decimal strings
 in this profile. A client continuing a query repeats its selected source mode.
 

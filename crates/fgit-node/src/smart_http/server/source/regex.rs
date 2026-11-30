@@ -3,6 +3,7 @@
 use super::super::issues::{
     ApiError, MAX_FORM_BYTES, parse_decimal, parse_form, parse_snapshot, quote, ref_fields,
 };
+use super::super::ref_field::required_reference;
 use super::request::Selection;
 use super::{JsonReply, Status, read_error, read_form};
 use crate::smart_http::drive_request_while;
@@ -14,7 +15,7 @@ use fgit_forge::source_search::regex::{
 };
 use fgit_forge::source_search::{SearchCase, SearchCompletion, SearchLimits, SourceMatch};
 use fgit_treefs::TreePath;
-use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId};
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -130,6 +131,7 @@ fn command(bytes: &[u8], format: GitHashAlgorithm) -> Result<Command, ApiError> 
         if !matches!(
             name.as_str(),
             "ref"
+                | "ref_hex"
                 | "object_format"
                 | "expected_head"
                 | "expected_commit"
@@ -149,8 +151,7 @@ fn command(bytes: &[u8], format: GitHashAlgorithm) -> Result<Command, ApiError> 
     if take(&mut fields, "object_format")? != format.as_str() {
         return Err(ApiError::bad("object_format_mismatch"));
     }
-    let reference = RefName::try_new(take(&mut fields, "ref")?.as_bytes())
-        .map_err(|_| ApiError::bad("invalid_ref"))?;
+    let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_regex_field")?;
     let expected_head = fields
         .remove("expected_head")
         .map(|v| parse_snapshot(&v))
@@ -472,6 +473,14 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_exact_reference_forms_preserve_the_regex_selection() {
+        super::super::reference_tests::assert_forms(
+            |bytes, format| command(bytes, format).map(|command| command.selection),
+            "pattern_hex=5e612b24",
+            "missing_regex_field",
+        );
+    }
     fn form() -> String {
         "object_format=sha1&ref=refs/heads/main&pattern_hex=5e612b24".to_owned()
     }

@@ -6,6 +6,7 @@ use current::SourceMode;
 use super::super::issues::{
     ApiError, MAX_FORM_BYTES, parse_decimal, parse_form, parse_snapshot, quote, ref_fields,
 };
+use super::super::ref_field::required_reference;
 use super::request::Selection;
 use super::{JsonReply, Status, read_error, read_form};
 use crate::smart_http::drive_request_while;
@@ -22,8 +23,10 @@ use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGeneration
 use fgit_treefs::TreePath;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration,
-    InternalObjectId, RefName,
+    InternalObjectId,
 };
+#[cfg(test)]
+use fgit_types::RefName;
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -217,6 +220,7 @@ fn command_fields(
                 continue;
             }
             "ref"
+            | "ref_hex"
             | "object_format"
             | "source_mode"
             | "expected_head"
@@ -240,8 +244,7 @@ fn command_fields(
         return Err(ApiError::bad("object_format_mismatch"));
     }
     let source_mode = SourceMode::parse(fields.remove("source_mode").as_deref())?;
-    let reference = RefName::try_new(take(&mut fields, "ref")?.as_bytes())
-        .map_err(|_| ApiError::bad("invalid_ref"))?;
+    let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_index_field")?;
     let expected_head = fields
         .remove("expected_head")
         .map(|v| parse_snapshot(&v))

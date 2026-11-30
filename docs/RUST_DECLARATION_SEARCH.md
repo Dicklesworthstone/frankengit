@@ -95,8 +95,12 @@ Content-Type: application/x-www-form-urlencoded
 Authorization: Bearer <read-scoped credential>
 ```
 
-Required fields are `object_format` (`sha1` or `sha256`), full `ref`, and
-`name_hex` (lowercase hex for the ASCII identifier, without a raw `r#` prefix).
+Required fields are `object_format` (`sha1` or `sha256`), exactly one of full
+`ref` or `ref_hex`, and `name_hex` (lowercase hex for the ASCII identifier,
+without a raw `r#` prefix). The same reference fields work in the persisted
+`search-symbols-index` profile. Hex is canonical lowercase and preserves native
+non-UTF-8 reference bytes; both spellings enforce a 1,024-byte decoded limit.
+Responses retain exact `ref_hex` and UTF-8 `ref`, or null for non-UTF-8 names.
 Optional `match` is `exact` (default) or `prefix`. Repeated `kind` accepts only
 `function`, `struct`, `enum`, `trait`, `type`, `module`, `union`, and `macro`.
 Repeated `path_prefix_hex` has the existing 128-prefix/4096-byte-per-path/32-KiB

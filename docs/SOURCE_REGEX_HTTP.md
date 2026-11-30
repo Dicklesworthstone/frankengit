@@ -65,9 +65,13 @@ Do not send an `Idempotency-Key`. This operation does not seal a transaction,
 stage objects, change refs, publish forge events, or create a recoverable write.
 
 Required fields are `object_format` (`sha1` or `sha256`, matching the repository),
-`ref` (a visible commit-valued ref), and `pattern_hex` (1–256 pattern bytes,
-encoded as lowercase hexadecimal). Unknown fields and duplicate singleton
-fields refuse.
+exactly one of `ref` or `ref_hex` (a visible commit-valued ref), and
+`pattern_hex` (1–256 pattern bytes, encoded as lowercase hexadecimal).
+`ref_hex` carries the exact native reference bytes, using two lowercase digits
+per byte; `ref` carries UTF-8 without normalization. Both enforce the same
+1,024-byte reference limit. Supplying both spellings, unknown fields or duplicate
+singleton fields refuses. Responses retain exact `ref_hex` and `ref`, which is
+null only when the reference bytes are not valid UTF-8.
 
 Optional fields:
 

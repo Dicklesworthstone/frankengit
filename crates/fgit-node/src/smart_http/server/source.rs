@@ -15,6 +15,8 @@ mod output;
 mod rebase;
 pub(super) use rebase::{append_rebase_resolution_receipts, decode_rebase_resolution_recipes};
 mod refs;
+#[cfg(test)]
+mod reference_tests;
 mod regex;
 mod replay;
 mod request;

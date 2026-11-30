@@ -4,6 +4,7 @@ pub(super) mod indexed;
 use super::super::issues::{
     ApiError, MAX_FORM_BYTES, parse_decimal, parse_form, parse_snapshot, quote, ref_fields,
 };
+use super::super::ref_field::required_reference;
 use super::request::Selection;
 use super::{JsonReply, Status, read_error, read_form};
 use crate::smart_http::drive_request_while;
@@ -17,7 +18,9 @@ use fgit_forge::source_symbols::{
     SymbolReadError, SymbolSearchReport, SymbolSyntaxErrorKind,
 };
 use fgit_treefs::TreePath;
-use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId};
+#[cfg(test)]
+use fgit_types::RefName;
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -166,7 +169,7 @@ fn command_fields(
                 kinds.push(kind(&value)?);
                 continue;
             }
-            "object_format" | "ref" | "expected_head" | "expected_commit" | "name_hex"
+            "object_format" | "ref" | "ref_hex" | "expected_head" | "expected_commit" | "name_hex"
             | "match" | "max_matches" | "max_bytes" | "max_file_bytes" | "max_work" => {}
             _ => return Err(ApiError::bad("unknown_symbol_field")),
         }
@@ -177,8 +180,7 @@ fn command_fields(
     if take(&mut fields, "object_format")? != format.as_str() {
         return Err(ApiError::bad("object_format_mismatch"));
     }
-    let reference = RefName::try_new(take(&mut fields, "ref")?.as_bytes())
-        .map_err(|_| ApiError::bad("invalid_ref"))?;
+    let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_symbol_field")?;
     let expected_head = fields
         .remove("expected_head")
         .map(|s| parse_snapshot(&s))
@@ -560,6 +562,14 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_exact_reference_forms_preserve_live_symbol_selection() {
+        super::super::reference_tests::assert_forms(
+            |bytes, format| command(bytes, format).map(|command| command.selection),
+            "name_hex=5468696e67",
+            "missing_symbol_field",
+        );
+    }
     fn form() -> String {
         "object_format=sha1&ref=refs/heads/main&name_hex=5468696e67".to_owned()
     }

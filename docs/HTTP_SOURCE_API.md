@@ -95,6 +95,13 @@ The common source-selection fields are:
 | `expected_head` | Optional exact `snapshot_token` from an earlier source response; required for directory/file continuation. |
 | `expected_commit` | Optional nonzero lowercase commit OID in the declared native hash domain. |
 
+The same exact-one-reference spelling is accepted by regex, indexed lexical,
+live and indexed symbol search, Initial/progressive retrieval, hydrated context,
+and agent-context requests. Use `ref_hex` to select a native name that is not
+UTF-8; text and hex inputs select the same bytes without Unicode normalization.
+All existing visibility, snapshot, query and resource checks still apply. The
+agent-context profile retains its separate ban on `expected_commit`.
+
 An OID is a precondition on the selected ref, not an arbitrary-object lookup.
 There is no `object_id` request field. Annotated tags are not silently peeled;
 a ref that does not select a commit returns a typed error. Use a commit-valued

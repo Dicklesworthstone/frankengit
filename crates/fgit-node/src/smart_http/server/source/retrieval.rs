@@ -2,6 +2,7 @@
 //! existing persisted content/path/symbol readers; it does not build indexes.
 use super::super::issues::{ApiError, parse_form, parse_snapshot, quote, ref_fields};
 use super::indexed::{activation, append, check, positive, read_route, token, unhex};
+use super::super::ref_field::required_reference;
 use super::request::Selection;
 use super::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, JsonReply, LoopbackReceiveSession,
@@ -15,7 +16,7 @@ use crate::source_retrieval::{
 use fgit_forge::source_symbols::SymbolMatchMode;
 use fgit_graph::lexical::{LexicalQueryLimits, LexicalReadLimits};
 use fgit_treefs::TreePath;
-use fgit_types::{GitHashAlgorithm, GitOid, RefName};
+use fgit_types::{GitHashAlgorithm, GitOid};
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -135,6 +136,7 @@ fn command_fields(
             "object_format"
             | "index_source"
             | "ref"
+            | "ref_hex"
             | "expected_head"
             | "expected_commit"
             | "symbol_name_hex"
@@ -157,8 +159,7 @@ fn command_fields(
     if take(&mut fields, "object_format")? != format.as_str() {
         return Err(ApiError::bad("object_format_mismatch"));
     }
-    let reference = RefName::try_new(take(&mut fields, "ref")?.as_bytes())
-        .map_err(|_| ApiError::bad("invalid_ref"))?;
+    let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_initial_field")?;
     if !reference.as_bytes().starts_with(b"refs/") {
         return Err(ApiError::bad("invalid_ref"));
     }
@@ -621,6 +622,16 @@ fn render_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_exact_reference_forms_preserve_combined_retrieval_selection() {
+        for source in ["", "&index_source=current-native-v1"] {
+            super::super::reference_tests::assert_forms(
+                |bytes, format| command(bytes, format).map(|command| command.selection),
+                &format!("term_hex=5468696e67{source}"),
+                "missing_initial_field",
+            );
+        }
+    }
     const BASE: &str = "object_format=sha1&ref=refs/heads/main&term_hex=5468696e67";
     #[test]
     fn output_evidence_refusals_preserve_timeout_and_resource_contracts() {
