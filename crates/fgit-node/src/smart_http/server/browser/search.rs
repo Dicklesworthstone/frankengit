@@ -42,6 +42,10 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("search-data.mjs"),
         )),
+        b"/ui/search/source-reference.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("source-reference.mjs"),
+        )),
         b"/ui/search/search-view.mjs" => Some((
             "text/javascript; charset=utf-8",
             include_str!("search-view.mjs"),
@@ -123,6 +127,7 @@ mod tests {
     fn search_view_and_context_routes_serve_distinct_exact_assets() {
         for (name, body) in [
             ("search-view.mjs", include_str!("search-view.mjs")),
+            ("source-reference.mjs", include_str!("source-reference.mjs")),
             (
                 "search-context-package.mjs",
                 include_str!("search-context-package.mjs"),
@@ -157,6 +162,7 @@ mod tests {
             "",
             "search.mjs",
             "search-data.mjs",
+            "source-reference.mjs",
             "search-index.mjs",
             "search-current.mjs",
             "search-context.mjs",
@@ -219,6 +225,7 @@ mod tests {
         for script in [
             include_str!("search.mjs"),
             include_str!("search-data.mjs"),
+            include_str!("source-reference.mjs"),
             include_str!("search-index.mjs"),
             include_str!("search-current.mjs"),
             include_str!("search-context.mjs"),

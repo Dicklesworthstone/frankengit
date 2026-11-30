@@ -2,7 +2,7 @@
 // generated saved context selects actual native objects, not a search oracle.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, chmod, lstat, readdir, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, lstat, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -40,8 +40,14 @@ test('native capture refuses unsupported URL and proof-call budget before networ
 });
 test('successful wrong provider cannot substitute an empty-file native receipt', async t => {
   const p = await peer(t, pinnedFixture());
+  const directory = await mkdtemp(join(tmpdir(), 'fg-package-empty-provider-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const provider = join(directory, 'provider.mjs');
+  // Own the executable fixture: system binaries can belong to an unrelated
+  // image user and must still fail the production executable-custody check.
+  await writeFile(provider, `#!${process.execPath}\n`, { mode: 0o700 });
   await assert.rejects(captureSourcePackage(p.context, p.contextHash, p.selected, p.expected, TOKEN,
-    { nativeFg: await realpath('/usr/bin/true') }), error => error.code === 'native_source_proof_invalid_report');
+    { nativeFg: provider }), error => error.code === 'native_source_proof_invalid_report');
   assert.ok(p.requests.length > 0, 'existing content verification still runs');
 });
 test('unknown scratch from an explicit stand-in is retained and reported', async t => {

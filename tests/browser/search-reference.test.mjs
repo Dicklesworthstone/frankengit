@@ -127,7 +127,7 @@ for (const format of ['sha1', 'sha256']) {
       return { value: repo.answer(path.slice('source/'.length), form) };
     };
     const captured = await acquireContextPackage(selected, reference.input, repo.commit, request, webcrypto);
-    const replay = await readSourcePackage(captured.serialized, expected, webcrypto);
+    const replay = await readSourcePackage(new TextEncoder().encode(captured.serialized), expected, webcrypto);
     assert.equal(replay.verified.commit, repo.commit);
     assert.equal(replay.verified.authorityVerified, false);
     assert.deepEqual(replay.package, captured.package);

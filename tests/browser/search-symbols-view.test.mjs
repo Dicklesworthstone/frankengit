@@ -112,7 +112,7 @@ test('disconnect during file navigation discards pending verification and all cr
 });
 test('all browser imports remain in the existing native static-asset allowlist', () => {
   const base = new URL('../../crates/fgit-node/src/smart_http/server/browser/', import.meta.url);
-  const allowed = new Set(['search.mjs', 'search-view.mjs', 'search-data.mjs', 'search-index.mjs', 'search-current.mjs', 'pulls-core.mjs',
+  const allowed = new Set(['source-reference.mjs', 'search.mjs', 'search-view.mjs', 'search-data.mjs', 'search-index.mjs', 'search-current.mjs', 'pulls-core.mjs',
     'search-context.mjs', 'search-context-verify.mjs', 'search-context-membership.mjs', 'search-context-package.mjs', 'search-context-package-view.mjs']);
   for (const name of allowed) {
     const code = readFileSync(new URL(name, base), 'utf8');
