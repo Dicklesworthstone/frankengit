@@ -24,7 +24,7 @@ const USAGE: &str = "usage: fg bundle sync-import <storage> <tenant> <repository
 Synchronizes every advertised direct ref in one atomic transaction. Each needs
 an exact old-tip or absent expectation. Explicit update consent permits rewrites
 subject to current repository policy. No implicit tip lookup, force, deletion,
-HEAD rewrite, or hidden-ref access is performed. Maximum 64 destinations.
+HEAD rewrite, or hidden-ref access is performed. Maximum 4096 destinations.
 
 Declared prerequisites must be complete, currently visible native commit history.
 Every byte of their complete closure is authenticated into private file custody.
@@ -90,15 +90,8 @@ pub(super) fn help_requested(args: &[String]) -> bool {
 
 fn parse(args: &[String]) -> Result<Options, String> {
     if args.len() < 5
-        || args.len() > 1044
         || args.first().map(String::as_str) != Some("sync-import")
-        || args
-            .iter()
-            .any(|arg| arg.len() > 64 * 1024 || arg.contains('\0'))
-        || args
-            .iter()
-            .try_fold(0usize, |sum, arg| sum.checked_add(arg.len()))
-            .is_none_or(|bytes| bytes > 1024 * 1024)
+        || !super::arguments_fit(args, 64 * 1024)
     {
         return Err(USAGE.into());
     }
@@ -529,16 +522,17 @@ mod tests {
             "--max-objects",
             "100000",
             "--max-refs",
-            "64",
+            "4096",
             "--max-edges",
             "1000000",
             "--timeout-secs",
             "600",
         ]);
-        for index in 1..64 {
+        let limit = fgit_admission::MAX_ADMISSION_COMMANDS;
+        for index in 1..limit {
             input.extend(["--expect".into(), format!("refs/heads/copy-{index}=absent")]);
         }
-        assert_eq!(parse(&input).unwrap().sync.expected.len(), 64);
+        assert_eq!(parse(&input).unwrap().sync.expected.len(), limit);
         input.extend(["--expect".into(), "refs/heads/overflow=absent".into()]);
         assert!(parse(&input).is_err());
     }

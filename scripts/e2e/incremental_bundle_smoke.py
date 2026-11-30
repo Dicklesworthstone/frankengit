@@ -144,6 +144,32 @@ def run_format(binary, algorithm, streaming=False):
         result = document(invoke(binary, upload(fresh, output), code=3, data=b"protected-sync"))
         require(result["refusal_code"] == "ProtectedRefTransitionDenied", "incremental transfer bypassed required review")
         require(refs(fresh)["branches"] == protected["branches"], "atomic protected refusal moved unprotected companion ref")
+        # A real transfer across the old 64-ref CLI cliff. Alternate two native
+        # tips so comparing refs detects misapplied or silently dropped updates.
+        wide_source = root / "wide-source"
+        wide_refs = {f"refs/heads/wide-{i:02}": f["target" if i % 2 else "source"] for i in range(65)}
+        for name, oid in wide_refs.items():
+            (raw_source / name).write_text(oid + "\n", encoding="ascii")
+        seed(wide_source)
+        wide_bundle = root / "wide.bundle"
+        wide_export = args("sync-export", wide_source, wide_bundle, "--prerequisite", f["base"])
+        wide_import = args("sync-import", target, wide_bundle, "--principal", PRINCIPAL,
+                           "--key-stdin", "--allow-ref-updates")
+        if streaming:
+            wide_export.append("--streaming")
+            wide_import.append("--file-backed")
+        for name in wide_refs:
+            wide_export.extend(["--ref", name])
+            wide_import.extend(["--expect", name + "=absent"])
+        require(document(invoke(binary, wide_export))["reference_count"] == len(wide_refs), "wide export")
+        wide_receipt = document(invoke(binary, wide_import, data=b"wide-sync"))
+        require(wide_receipt["atomic"] and wide_receipt["command_committed"]
+                and wide_receipt["reference_count"] == len(wide_refs), "wide atomic import")
+        check_bundle = root / "wide-restored.bundle"
+        document(invoke(binary, args("export", target, check_bundle)))
+        restored_refs, _ = decode_export(check_bundle.read_bytes(), algorithm)
+        observed = {name.decode(): oid for name, oid in restored_refs.items() if name.startswith(b"refs/heads/wide-")}
+        require(observed == wide_refs, "every wide transfer ref names its exact source tip")
         profile = "streaming" if streaming else "buffered"
         print(f"INCREMENTAL_BUNDLE_CLI format={algorithm} profile={profile} reduced_pack=2 explicit_leases=checked replay=checked prerequisites=checked atomic_protection=checked")
 

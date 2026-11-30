@@ -5,6 +5,22 @@ mod file_backed;
 use fgit_types::{GitOid, RefName};
 use std::collections::BTreeSet;
 
+use fgit_admission::MAX_ADMISSION_COMMANDS;
+pub(super) const MAX_SYNC_PREREQUISITES: usize = 64;
+
+// Reserve room for both repeated flag/value lists and every resource option.
+const MAX_SYNC_ARGS: usize = 2 * (MAX_ADMISSION_COMMANDS + MAX_SYNC_PREREQUISITES) + 48;
+pub(super) fn arguments_fit(args: &[String], max_value_bytes: usize) -> bool {
+    args.len() <= MAX_SYNC_ARGS
+        && args
+            .iter()
+            .all(|arg| arg.len() <= max_value_bytes && !arg.contains('\0'))
+        && args
+            .iter()
+            .try_fold(0usize, |sum, arg| sum.checked_add(arg.len()))
+            .is_some_and(|bytes| bytes <= 1024 * 1024)
+}
+
 pub(super) const USAGE: &str =
     "usage: fg bundle sync-export <storage> <tenant> <repository> <new-bundle>
   --trusted-local [--object-format sha1|sha256]
@@ -18,7 +34,7 @@ Every advertised destination ref needs one exact expectation. A matching old tip
 permits replacement, including non-fast-forward replacement; no implicit force,
 ref deletion, stale-tip refresh or policy bypass is performed. Protection rules
 still apply. Prerequisites must be complete currently visible native commit history.
-Maximum 64 refs and 64 prerequisites. Output is create-only.
+Maximum 4096 refs and 64 prerequisites. Output is create-only.
 For bounded-memory export with larger aggregate limits, use sync-export --streaming;
 see fg bundle sync-export --streaming --help. For file-backed incremental import,
 use sync-import --file-backed; see fg bundle sync-import --file-backed --help.
@@ -33,7 +49,7 @@ struct SyncOptions {
     expected: Vec<(RefName, Option<GitOid>)>,
 }
 fn parse_sync(args: &[String]) -> Result<SyncOptions, String> {
-    if args.len() < 5 || args.len() > 1024 || args.iter().any(|s| s.len() > 64 * 1024) {
+    if args.len() < 5 || !arguments_fit(args, 64 * 1024) {
         return Err(USAGE.into());
     }
     let import = match args[0].as_str() {
@@ -61,14 +77,14 @@ fn parse_sync(args: &[String]) -> Result<SyncOptions, String> {
                     .get(cursor)
                     .ok_or_else(|| format!("missing value for {flag}"))?;
                 cursor += 1;
-                let target = match flag {
-                    "--ref" if !import => &mut names,
-                    "--prerequisite" if !import => &mut prerequisites,
-                    "--expect" if import => &mut expectations,
+                let (target, limit) = match flag {
+                    "--ref" if !import => (&mut names, MAX_ADMISSION_COMMANDS),
+                    "--prerequisite" if !import => (&mut prerequisites, MAX_SYNC_PREREQUISITES),
+                    "--expect" if import => (&mut expectations, MAX_ADMISSION_COMMANDS),
                     _ => return Err(format!("{flag} is not valid for this operation")),
                 };
-                if target.len() == 64 {
-                    return Err(format!("too many {flag} values"));
+                if target.len() == limit {
+                    return Err(format!("too many {flag} values (maximum {limit})"));
                 }
                 target.push(value.clone());
             }
@@ -308,6 +324,34 @@ mod tests {
         }
         a
     }
+    #[test]
+    fn buffered_sync_accepts_the_atomic_ref_limit_in_both_directions() {
+        for import in [true, false] {
+            let mut input = args(import);
+            let (flag, suffix) = if import {
+                ("--expect", "=absent")
+            } else {
+                ("--ref", "")
+            };
+            for index in 1..MAX_ADMISSION_COMMANDS {
+                input.extend([flag.into(), format!("refs/heads/topic-{index}{suffix}")]);
+            }
+            let selection = parse_sync(&input).unwrap();
+            let count = if import {
+                selection.expected.len()
+            } else {
+                selection.references.len()
+            };
+            assert_eq!(count, MAX_ADMISSION_COMMANDS);
+            input.extend([flag.into(), format!("refs/heads/extra{suffix}")]);
+            assert!(parse_sync(&input).is_err());
+        }
+        assert_eq!(
+            MAX_SYNC_PREREQUISITES,
+            fgit_pack::full_bundle::MAX_BUNDLE_PREREQUISITES
+        );
+    }
+
     #[test]
     fn named_frontiers_and_explicit_update_consent_are_required() {
         assert!(parse_sync(&args(false)).is_ok());

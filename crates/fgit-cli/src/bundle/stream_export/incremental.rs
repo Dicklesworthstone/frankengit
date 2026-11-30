@@ -1,6 +1,8 @@
 //! Prerequisite-scoped selection for the existing private-file streaming owner.
 
+use super::super::incremental::{MAX_SYNC_PREREQUISITES, arguments_fit};
 use super::{Options, parse_full};
+use fgit_admission::MAX_ADMISSION_COMMANDS;
 use fgit_types::{GitOid, RefName};
 use std::collections::BTreeSet;
 
@@ -17,7 +19,7 @@ pub(super) const USAGE: &str =
 Export exactly the named visible refs, omitting the complete verified history
 of explicit native commit prerequisites. The receiver must already possess that
 history. A prerequisite must belong to the current visible graph; a retained
-or hidden object alone never authorizes export. Maximum 64 refs and 64 unique
+or hidden object alone never authorizes export. Maximum 4096 refs and 64 unique
 prerequisites. The source head identifies the snapshot selected at the start.
 Optional --reuse-verified-packs preserves eligible received/imported compression
 and deltas under a distinct profile; a miss uses and reports the existing encoder.
@@ -55,15 +57,8 @@ pub(super) struct Selection {
 
 pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     if args.len() < 7
-        || args.len() > 320
         || args.first().map(String::as_str) != Some("sync-export")
-        || args
-            .iter()
-            .any(|arg| arg.len() > 4096 || arg.contains('\0'))
-        || args
-            .iter()
-            .try_fold(0usize, |sum, arg| sum.checked_add(arg.len()))
-            .is_none_or(|bytes| bytes > 64 * 1024)
+        || !arguments_fit(args, 4096)
     {
         return Err(USAGE.into());
     }
@@ -80,13 +75,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 .get(at)
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             at += 1;
-            let target = if flag == "--ref" {
-                &mut names
+            let (target, limit) = if flag == "--ref" {
+                (&mut names, MAX_ADMISSION_COMMANDS)
             } else {
-                &mut prerequisites
+                (&mut prerequisites, MAX_SYNC_PREREQUISITES)
             };
-            if target.len() == 64 {
-                return Err(format!("too many {flag} values"));
+            if target.len() == limit {
+                return Err(format!("too many {flag} values (maximum {limit})"));
             }
             target.push(value.as_str());
         } else {
@@ -261,8 +256,10 @@ mod tests {
     fn each_frontier_count_has_a_permitted_boundary_and_refused_successor() {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
             let mut input = args(format, &[]);
-            for number in 1..64 {
+            for number in 1..MAX_ADMISSION_COMMANDS {
                 input.extend(["--ref".into(), format!("refs/heads/topic-{number}")]);
+            }
+            for number in 1..MAX_SYNC_PREREQUISITES {
                 input.extend([
                     "--prerequisite".into(),
                     format!("{number:0width$x}", width = format.digest_len() * 2),
@@ -270,8 +267,8 @@ mod tests {
             }
             let options = parse(&input).unwrap();
             let selection = options.incremental.unwrap();
-            assert_eq!(selection.references.len(), 64);
-            assert_eq!(selection.prerequisites.len(), 64);
+            assert_eq!(selection.references.len(), MAX_ADMISSION_COMMANDS);
+            assert_eq!(selection.prerequisites.len(), MAX_SYNC_PREREQUISITES);
             let mut too_many_names = input.clone();
             too_many_names.extend(["--ref".into(), "refs/heads/extra".into()]);
             assert!(parse(&too_many_names).is_err());

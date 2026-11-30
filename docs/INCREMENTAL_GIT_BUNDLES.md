@@ -14,7 +14,9 @@ fg bundle sync-import "$DESTINATION" "$TENANT" "$REPOSITORY" change.bundle \
 ```
 
 Add `--object-format sha256` for SHA-256 repositories. Repeat `--ref` and
-`--prerequisite` on export and `--expect` on import, with up to 64 of each.
+`--prerequisite` on export and `--expect` on import. A sync can select up to
+4,096 refs and 64 prerequisite commits. All options together are limited to
+1 MiB of argument text. Bundle header and graph budgets apply independently.
 `--expect refs/heads/new=absent` requests creation. Duplicate, missing, extra,
 zero, or cross-domain expectations refuse. No implicit refresh, deletion,
 ref mapping, pruning, or remote identity system is supplied by these commands.
@@ -60,7 +62,7 @@ large selected blobs use the checked native streaming reader. This does not
 widen metadata, aggregate expanded-byte, output or work limits. It accepts the
 same byte, object, reference, graph, compression-work and timeout options as
 [full streaming export](NATIVE_GIT_BUNDLE_STREAMING_EXPORT.md). The independent
-64-reference and 64-prerequisite frontier bounds still apply. The reference
+4,096-reference and 64-prerequisite frontier bounds still apply. The reference
 ceiling also bounds all visible roots needed to prove the prerequisite history,
 even when fewer refs are selected for export. Raising an output limit does not
 widen another limit.
@@ -147,7 +149,7 @@ Blob bodies default to 32 MiB and can independently be raised through
 and remain capped there; `--max-object-mib` can narrow that allocation limit.
 The object, ref-header, graph-edge, and timeout controls are shared with
 [file-backed full import](NATIVE_GIT_BUNDLE_FILE_IMPORT.md). The CLI still
-requires explicit update consent and at most 64 exact destination expectations.
+requires explicit update consent and at most 4,096 exact destination expectations.
 Existing visible roots use a separate finite discovery bound; a small incoming
 ref set does not make otherwise visible prerequisites unavailable.
 
