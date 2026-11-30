@@ -599,6 +599,8 @@ fn missing_lexical_index_never_becomes_a_source_scan_or_implicit_build() {
 
 #[path = "source_initial_retrieval/http.rs"]
 mod http;
+#[path = "source_initial_retrieval/raw_references.rs"]
+mod raw_references;
 
 #[test]
 fn source_read_context_is_checked_before_initial_index_reads() {
