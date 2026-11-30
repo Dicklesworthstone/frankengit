@@ -153,11 +153,15 @@ node scripts/fg_workflow_watch.mjs status --config /srv/watch.json --trusted-loc
 node scripts/fg_workflow_watch.mjs reconcile --config /srv/watch.json --trusted-local
 ```
 
-One sweep reads bounded, snapshot-pinned `fg refs` pages, finds the selected
-branch, and dispatches an unseen commit. It passes the exact observed head,
-commit, ref bytes, configured incarnation, workflow directory, inputs and run ID
-to the native command. Native incarnation checking occurs before execution;
-the ref-inventory response itself does not carry an incarnation.
+One sweep uses `fg refs --ref-hex` to resolve the selected branch in one
+authenticated snapshot. The watcher checks the exact ref bytes, repository
+incarnation, object format and node closure before it records an execution
+intent. A scoped lookup with a null tip is idle. A failed or mismatched lookup
+is a read error. Dispatch still requires the observed head and commit, exact
+ref bytes, incarnation, workflow directory, inputs and run ID.
+
+Use a native `fg` build that includes exact ref lookup with this watcher.
+The ordinary paginated `fg refs` interface remains available for inventory.
 
 `serve` holds one exclusive owner across observation, dispatch, output and polling.
 It defaults to one-second polls and a finite one-million-poll ceiling; both bounds

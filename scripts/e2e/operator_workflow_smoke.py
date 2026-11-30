@@ -298,6 +298,12 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     tip = commit([target], "source")
     for ref, value in ((TARGET, target), (SOURCE, tip)):
         (source / ref).write_text(value + "\n")
+    raw_ref = b"refs/heads/feature-\xff"
+    if not supervised:
+        for i in range(101):
+            (source / f"refs/heads/aux-{i:03d}").write_text(target + "\n")
+        with open(os.fsencode(source) + b"/" + raw_ref, "wb") as native_ref:
+            native_ref.write((tip + "\n").encode("ascii"))
     verify_fixture(c, source, oracle_run, fmt, "initial")
     c.run("init", repository, TENANT, REPOSITORY, fmt)
     c.run("import", repository, TENANT, REPOSITORY, PRINCIPAL, "operator-workflow-fixture", source)
@@ -387,9 +393,38 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
         return
 
     before = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    refs_args = ["refs", repository, TENANT, REPOSITORY, "--trusted-local", "--object-format", fmt]
+    page = json.loads(c.run(*refs_args, "--limit", "100"))
+    require(page["has_more"] and len(page["references"]) == 100 and
+            all(row["reference_hex"] < config["ref_hex"] for row in page["references"]),
+            "fixture did not place the watched ref beyond the first inventory page")
+    for reference, expected_tip in ((SOURCE.encode(), tip), (raw_ref, tip), (b"refs/heads/featur", None)):
+        found = json.loads(c.run(*refs_args, "--ref-hex", reference.hex(), "--expected-head", page["snapshot_token"]))
+        require(found == dict(type="reference_lookup", schema_version=1, node_closed=True, tenant_id=TENANT,
+                    repository_id=REPOSITORY, repository_incarnation=incarnation, object_format=fmt,
+                    reference_hex=reference.hex(), snapshot_token=page["snapshot_token"], source_head=page["source_head"],
+                    tip=expected_tip),
+                "exact ref lookup changed a native name, scope, pin or nullable tip")
+    wrong_state = home / "wrong-incarnation-watch"
+    wrong_state.mkdir(mode=0o700)
+    wrong_config = home / "wrong-incarnation.json"
+    wrong_incarnation = ("0" if incarnation[0] != "0" else "1") + incarnation[1:]
+    wrong_config.write_text(json.dumps(dict(config, state_directory=str(wrong_state),
+                                           repository_incarnation=wrong_incarnation)))
+    wrong_args = ["--config", str(wrong_config), "--trusted-local"]
+    wrong = c.node_command(watch_cli, ["once", *wrong_args], 2, error_reply=True)
+    require(wrong["type"] == "workflow_watch_error" and "lookup scope or closure" in wrong["message"] and
+            c.node_command(watch_cli, ["status", *wrong_args])["records"] == [] and
+            not marker.exists() and not list(run_parent.iterdir()),
+            "a foreign incarnation created execution custody or started a native run")
+    c.facts[f"{fmt}_watch_exact_ref_and_incarnation"] = True
     watched = c.node_command(watch_cli, ["once", *watch_args], 1)
     require(watched["outcome"] == "observed_failed" and marker.read_bytes() == b"sf",
             "watcher did not observe exactly the real success/failure/skip execution")
+    native_dispatch = json.loads((Path(watched["native_directory"]) / "dispatch.json").read_bytes())
+    require(native_dispatch["source_head"] == page["source_head"] and
+            native_dispatch["source_ref_hex"] == config["ref_hex"] and native_dispatch["source_commit"] == tip,
+            "the actual dispatch did not retain the authenticated exact branch observation")
     require(c.run("at", repository, TENANT, REPOSITORY, "latest") == before,
             "job execution published canonical repository state")
     c.facts[f"{fmt}_watch_execution_and_input_selection"] = True

@@ -82,15 +82,17 @@ export async function runPeer(args) {
   const root = dirname(process.argv[1]), control = JSON.parse(await readFile(join(root, 'control.json'))), config = control.config;
   await appendFile(join(root, 'calls.ndjson'), encode(args));
   const intent = intentFor(config);
+  const get = key => args[args.indexOf(key) + 1];
   if (args[0] === 'refs') {
-    process.stdout.write(encode({ type: 'reference_page', schema_version: 1, node_closed: true,
+    if (!args.includes('--ref-hex') || get('--ref-hex') !== config.ref_hex) throw new Error('Expected exact reference lookup.');
+    process.stdout.write(encode({ type: 'reference_lookup', schema_version: 1, node_closed: true,
       tenant_id: config.tenant_id, repository_id: config.repository_id, object_format: config.object_format,
-      snapshot_token: intent.snapshot_token, source_head: intent.source_head, has_more: false, next_after_hex: null,
-      references: [{ reference_hex: config.ref_hex, tip: `${config.object_format}:${intent.commit}` }] }));
+      repository_incarnation: config.repository_incarnation, reference_hex: config.ref_hex,
+      snapshot_token: intent.snapshot_token, source_head: intent.source_head,
+      tip: `${config.object_format}:${intent.commit}` }));
     return;
   }
   if (args[0] !== 'workflow' || args[1] !== 'dispatch') throw new Error('Unexpected fixture command.');
-  const get = key => args[args.indexOf(key) + 1];
   if (get('--run-id') !== intent.run_id || get('--expected-head') !== intent.snapshot_token || get('--expected-commit') !== intent.commit ||
       get('--artifact-root') !== config.artifacts.root || args.includes('--artifact-logs') !== (config.artifacts.capture_logs === true)) {
     throw new Error('Fixture dispatch changed pinned arguments or log opt-in.');

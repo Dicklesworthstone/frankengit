@@ -154,6 +154,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 after,
                 limit,
                 expected_head,
+                ..
             } => node
                 .runtime()
                 .block_on(node.list_branch_refs_in(
