@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, mkdir, writeFile, readFile, realpath, chmod, rm, readdir, rename, symlink, link, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, writeFile, readFile, realpath, chmod, rm, readdir, rename, symlink, link, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,6 +104,33 @@ for (const signed of [false, true]) test('restore an oversized retained ' +
   const receipt = JSON.parse(await readFile(join(f.root, 'submissions.jsonl')));
   assert.equal(receipt.digest, saved.artifact.sha256);
 });
+test('initial submission verifies one complete recovery snapshot in bounded reads', async t => {
+  const f = await fixture(t);
+  const bytes = Buffer.alloc(3 * 65536 + 19);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  await writeFile(f.source, bytes);
+  const snapshot = join(f.config.recovery, 'source.bundle');
+  const handle = await open(f.source);
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const nativeRead = prototype.read;
+  let total = 0, largestBuffer = 0;
+  t.mock.method(prototype, 'read', async function (...args) {
+    const result = await nativeRead.apply(this, args);
+    if (!existsSync(snapshot)) return result;
+    const [file, saved] = await Promise.all([this.stat(), stat(snapshot)]);
+    if (file.dev === saved.dev && file.ino === saved.ino) {
+      total += result.bytesRead;
+      largestBuffer = Math.max(largestBuffer, args[0].byteLength);
+    }
+    return result;
+  });
+  assert.equal((await importNativeSource(f.source, f.config)).outcome, 'committed');
+  assert.equal(total, bytes.length);
+  assert.ok(largestBuffer <= 65536);
+  assert.deepEqual(await readFile(snapshot), bytes);
+});
+
 test('a wider allowance retains the buffered native import path for small packs', async t => {
   const f = await fixture(t);
   const result = await importNativeSource(f.source, { ...f.config, maxInputMiB: 128 });

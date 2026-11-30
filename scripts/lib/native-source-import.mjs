@@ -47,7 +47,7 @@ async function directory(path, expected = null, privateOnly = false) {
   if (privateOnly) privateDirectory(stat);
   return stat;
 }
-async function readFile(path, maximum, live, privateOnly = false) {
+async function readFile(path, maximum, live, privateOnly = false, expectedBytes = null) {
   live.check(); const named = await lstat(path, { bigint: true }); live.check();
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -58,10 +58,20 @@ async function readFile(path, maximum, live, privateOnly = false) {
     if (privateOnly && (before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n || before.nlink !== 1n)) {
       throw importError('unsafe_native_import_file');
     }
-    const bytes = Buffer.alloc(Number(before.size)); let at = 0;
-    while (at < bytes.length) {
-      live.check(); const { bytesRead } = await file.read(bytes, at, Math.min(65536, bytes.length - at), at);
-      if (!bytesRead) throw importError('native_import_file_changed'); at += bytesRead;
+    const size = Number(before.size);
+    if (expectedBytes !== null && size !== expectedBytes.length) throw importError('native_import_write_mismatch');
+    const bytes = expectedBytes ?? Buffer.alloc(size);
+    const buffer = expectedBytes === null ? bytes : Buffer.alloc(Math.min(size, 65536));
+    let at = 0;
+    while (at < size) {
+      live.check();
+      const offset = expectedBytes === null ? at : 0;
+      const { bytesRead } = await file.read(buffer, offset, Math.min(65536, size - at), at);
+      if (!bytesRead) throw importError('native_import_file_changed');
+      if (expectedBytes !== null && !buffer.subarray(0, bytesRead).equals(expectedBytes.subarray(at, at + bytesRead))) {
+        throw importError('native_import_write_mismatch');
+      }
+      at += bytesRead;
     }
     if ((await file.read(Buffer.alloc(1), 0, 1, at)).bytesRead) throw importError('native_import_file_changed');
     const after = await file.stat({ bigint: true }), current = await lstat(path, { bigint: true }); live.check();
@@ -79,8 +89,8 @@ async function writeNew(path, bytes, live) {
     }
     await file.sync(); live.check();
   } finally { await file.close(); }
-  const saved = await readFile(path, bytes.length, live, true);
-  if (!saved.bytes.equals(bytes)) throw importError('native_import_write_mismatch');
+  const saved = await readFile(path, bytes.length, live, true, bytes);
+  return saved.stat;
 }
 async function syncDirectory(path) {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
@@ -268,15 +278,16 @@ export async function importNativeSource(path, value) {
   // it, but it cannot treat a torn directory as permission to generate a new key.
   try {
     await directory(recovery, null, true);
-    await writeNew(join(recovery, SNAPSHOT), input.bytes, config.live);
+    const snapshot = await writeNew(join(recovery, SNAPSHOT), input.bytes, config.live);
     if (approval !== null) {
       for (const [name, bytes] of approval.files) await writeNew(join(recovery, name), bytes, config.live);
     }
     await writeNew(join(recovery, INTENT), encoded, config.live);
     await syncDirectory(recovery); await syncDirectory(parent); config.live.check();
     const saved = await loadRecovery(recovery, { ...config, intentSha256: hash(encoded) });
-    const snapshot = await readFile(join(recovery, SNAPSHOT), (saved.intent.max_input_mib ?? DEFAULT_INPUT_MIB) * MIB, config.live, true);
-    return await submit(saved, config, snapshot.bytes, snapshot.stat);
+    // The durable readback compared every byte with this owned buffer. submit
+    // guards the same file identity and metadata again immediately before spawn.
+    return await submit(saved, config, input.bytes, snapshot);
   } catch (error) {
     error.details ??= { recovery_directory: recovery, intent_sha256: hash(encoded), outcome: 'not_submitted',
       submission_attempted: false, recovery_material_retained: true, automatic_retry: false };
