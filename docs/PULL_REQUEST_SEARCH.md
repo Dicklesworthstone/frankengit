@@ -132,3 +132,18 @@ same predicates and separate page/scan ceilings, and offers continuation even
 when a bounded page contains no matches. Refresh reruns the applied search from
 the beginning at the latest available head. PR text is rendered as untrusted
 content and never becomes an instruction or publication authority.
+
+## Verified history reuse
+
+Native search uses the same exact-basis PR history reader as list/detail and
+source review. A warmed coordinate set can avoid rereading unrelated immutable
+event payloads while every selected payload, current visibility decision and
+request budget is still checked. Search retains newly verified coordinates only
+after the whole bounded search succeeds; a failed later page does not publish a
+partial cache result.
+
+This does not change predicates, cursors, output rows or snapshot selection.
+Coverage is tied to the selected aggregates and authority head, so disjoint
+source pages can still require cold replay. See
+[verified aggregate-history reads](VERIFIED_AGGREGATE_HISTORY_READS.md) for the
+retention bounds and remaining scale limits.

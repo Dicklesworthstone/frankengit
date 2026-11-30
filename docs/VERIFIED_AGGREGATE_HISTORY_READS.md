@@ -1,9 +1,11 @@
 # Verified PR and issue history coordinates
 
-Native PR list/detail reads and issue list/timeline reads can retain verified
-aggregate-history coordinates at an exact authority head. This addresses the
-repeated unrelated-payload replay in `frankengit-root-doctrine-x2mv.4.7` without
-adding canonical state, a database, an event schema, or a publication path.
+Native PR list/detail, search, source-review and queue-prefix reads share
+verified aggregate-history coordinates at an exact authority head. Candidate
+validation can reuse the same PR coordinates. Issue list/timeline readers retain
+their own verified coordinates in a separate cache slot. This addresses repeated
+unrelated-payload replay in `frankengit-root-doctrine-x2mv.4.7` without adding
+canonical state, a database, an event schema, or a publication path.
 
 ## Cold construction and warm reads
 
@@ -80,11 +82,13 @@ returns no replacement; a complete extension returns coordinates bound to the
 new head. Zero or insufficient optional retention disables
 capture without refusing an otherwise valid canonical read.
 
-The node selects and authenticates the live/retained basis before lookup. PR
-visibility and labels are reevaluated for the current caller before disclosure.
-An index contains no authorization decision. Storage root, tenant, repository,
-incarnation and object format also bind node cache custody; equal store-instance
-numbers do not establish interchangeable host configurations.
+The node selects and authenticates the live/retained basis before lookup. The
+shared native PR reader accepts that already selected `PublicationBasis`, the
+original request resource scope and the current caller's visibility predicate.
+It never selects a second head. PR visibility and labels are reevaluated before
+disclosure. An index contains no authorization decision. Storage root, tenant,
+repository, incarnation and object format also bind node cache custody; equal
+store-instance numbers do not establish interchangeable host configurations.
 
 `NodeConfig::with_aggregate_history_index_cache_bytes` sets the total retained
 allowance. The default is 16 MiB, divided equally between one PR slot and one
@@ -95,12 +99,24 @@ Zero disables retention. A fresh configuration or process can rebuild from
 canonical data without these indexes.
 
 No cache lock spans storage I/O. Contention or poisoning causes a miss. The node
-retains a new index only after the entire page succeeds; cancellation, invalid
-pagination and later fold failures do not replace the previous index. A late
-read at an older generation cannot evict newer same-scope coordinates. Different
-selections at the same exact head may replace each other. Already admitted
-readers can temporarily hold an evicted `Arc`, so the allowance bounds cache
-custody rather than total process RSS.
+retains a new index only after the complete owning operation succeeds.
+Cancellation, invalid pagination and later fold failures do not replace the
+previous index. Search keeps at most one newly built pending index until all
+source pages and predicates succeed. Source review also waits for exact PR
+version validation and native comparison. Queue-prefix preparation waits for
+every PR subject, native construction and bundle packing before retaining its
+pending index.
+
+The shared candidate validator can reuse a previously retained index but drops
+new coordinates. It is an intermediate stage of preparation, inspection and
+workflow selection, so success there does not establish that its caller's
+complete operation will succeed.
+
+A late read at an older generation cannot evict newer same-scope coordinates.
+Different selections at the same exact head may replace each other. Already
+admitted readers can temporarily hold an evicted `Arc`, and an operation can
+hold one pending replacement, so the allowance bounds cache custody rather than
+total process RSS.
 
 ## Work and resource limits
 
@@ -122,8 +138,10 @@ This is process-local exact-head reuse with bounded cross-head maintenance.
 Canonical metadata maps are still read, so this reduces unrelated payload I/O
 without claiming constant-time reads. Persistent indexing, arbitrary-age cold
 lookup, removal of canonical map ceilings, and full history-independent
-list/search cost remain outside this
-increment. It does not close `.4.7`, establish the 50,000-event acceptance
+list/search cost remain outside this increment. Disjoint source pages can still
+need independent cold replay; the pending index is not a second mutable search
+index or a promise that later pages are covered. This does not close `.4.7`,
+establish the 50,000-event acceptance
 campaign, or claim a measured latency/throughput improvement.
 
 ## Regression coverage
@@ -140,5 +158,9 @@ edges, retired deliveries, conflicting new payloads, common-ancestor forks,
 uncovered selections, corruption, cancellation, and insufficient retention.
 Native extension tests compare updated PR metadata, new PRs and issue timeline
 windows with cache-disabled reads after service reopen in both Git hash formats.
-Execution results must be reported against the tested
-revision; this list is a description of authored coverage.
+Consumer tests compare native search and source review with cache-disabled reads,
+measure immutable authority reads for warmed exact-basis pages and candidate
+validation, and cover changed heads, pinned results, current visibility, rejected
+PR versions, cancellation before retention, and zero/insufficient optional
+custody. Execution results must be reported against the tested revision; this
+list is a description of authored coverage.

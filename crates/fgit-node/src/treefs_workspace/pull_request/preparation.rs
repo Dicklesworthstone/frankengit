@@ -158,21 +158,24 @@ impl OneNode {
         if !visible(&subject.source_ref, &subject.target_ref) {
             return Err(NodeWorkspaceRefusal::RefUnavailable);
         }
-        let mut page = fgit_admission::merge::native::pull_request::read_page_at(
-            &self.authority,
-            request.authority(),
-            current.basis(),
-            subject.pull_request.get() - 1,
-            1,
-            &visible,
-            &|| !super::super::workspace_request_live(request),
-        )
-        .await
-        .map_err(|error| {
-            NodeWorkspaceRefusal::MergeValidation(
-                error.into_projection_unavailable(RefusalCode::EvidenceInvalid),
+        // This validator is only one stage of preparation, inspection, or
+        // workflow selection. Reuse prior verified coordinates, but discard a
+        // newly built index because later native construction can still fail.
+        let (mut page, _) = self
+            .read_pull_request_page_at_in(
+                request,
+                current.basis(),
+                subject.pull_request.get() - 1,
+                1,
+                &[],
+                &visible,
             )
-        })?;
+            .await
+            .map_err(|error| {
+                NodeWorkspaceRefusal::MergeValidation(
+                    error.into_projection_unavailable(RefusalCode::EvidenceInvalid),
+                )
+            })?;
         let pr = page
             .pull_requests
             .pop()

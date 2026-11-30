@@ -7,7 +7,6 @@ use super::{
     VerifiedFabricPackSource,
 };
 use crate::{AdmissionMaterializationRefusal, NodeRequestContext, OneNode};
-use fgit_admission::merge::native::pull_request;
 use fgit_forge::event::ForgeEventPayload;
 use fgit_forge::review::{
     ReviewError, ReviewOptions, ReviewSelection, SourceReview, compare_source,
@@ -94,7 +93,7 @@ impl OneNode {
                     && !selected.snapshot().hidden_refs.hides(name.as_bytes())
             })
         };
-        let (before_reference, after_reference, before, after, pull_request) = match selection {
+        let (before_reference, after_reference, before, after, pull_request, history) = match selection {
             ReviewSelection::References { before, after } => {
                 if !visible(before, after) {
                     return Err(NodeReviewRefusal::Unavailable);
@@ -109,7 +108,7 @@ impl OneNode {
                     .refs
                     .get(after)
                     .ok_or(NodeReviewRefusal::Unavailable)?;
-                (before.clone(), after.clone(), a, b, None)
+                (before.clone(), after.clone(), a, b, None, None)
             }
             ReviewSelection::PullRequest {
                 number,
@@ -117,17 +116,17 @@ impl OneNode {
             } => {
                 // Do not call read_pull_requests_in here: that would select a
                 // second head and could splice metadata from another snapshot.
-                let page = pull_request::read_page_at(
-                    &self.authority,
-                    request.authority(),
-                    selected.basis(),
-                    number.get() - 1,
-                    1,
-                    &visible,
-                    &|| !super::super::workspace_request_live(request),
-                )
-                .await
-                .map_err(|error| NodeReviewRefusal::History(Box::new(error)))?;
+                let (page, history) = self
+                    .read_pull_request_page_at_in(
+                        request,
+                        selected.basis(),
+                        number.get() - 1,
+                        1,
+                        &[],
+                        &visible,
+                    )
+                    .await
+                    .map_err(|error| NodeReviewRefusal::History(Box::new(error)))?;
                 let view = page
                     .pull_requests
                     .first()
@@ -151,7 +150,7 @@ impl OneNode {
                     ),
                     _ => return Err(NodeReviewRefusal::Unavailable),
                 };
-                (a_ref, b_ref, a, b, Some((*number, view.event.version)))
+                (a_ref, b_ref, a, b, Some((*number, view.event.version)), history)
             }
         };
         let exhaustion = Cell::new(None);
@@ -185,6 +184,7 @@ impl OneNode {
         let comparison = compare_source(&source, self.object_format, before, after, options);
         source.checkpoint().map_err(source_failed)?;
         let comparison = comparison.map_err(failed)?;
+        self.retain_pull_request_history_in(request, history);
         Ok(SourceReview {
             repository_id: self.repository_id,
             source_head: selected.basis().id(),

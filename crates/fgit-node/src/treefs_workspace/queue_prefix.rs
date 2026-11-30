@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use fgit_admission::merge::native::objects::{
     MergeObjectLimits, ObjectFrontier, validate_merge_objects_above,
 };
-use fgit_admission::merge::native::{pull_request, queue};
+use fgit_admission::merge::native::queue;
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_forge::event::NativeMerge;
 use fgit_forge::event::pull_request::PullRequestAction;
@@ -139,6 +139,7 @@ impl OneNode {
         {
             return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
         }
+        let mut history = None;
         for (queued, entry) in queue.entries.iter().zip(entries) {
             let subject = &entry.subject;
             if queued.pull_request != subject.pull_request
@@ -148,21 +149,27 @@ impl OneNode {
             {
                 return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
             }
-            let mut page = pull_request::read_page_at(
-                &self.authority,
-                request.authority(),
-                selected.basis(),
-                subject.pull_request.get() - 1,
-                1,
-                &|source, target| visible(source) && visible(target),
-                &|| !workspace_request_live(request),
-            )
-            .await
-            .map_err(|error| {
-                NodeWorkspaceRefusal::MergeValidation(
-                    error.into_projection_unavailable(RefusalCode::EvidenceInvalid),
+            let (mut page, index) = self
+                .read_pull_request_page_at_in(
+                    request,
+                    selected.basis(),
+                    subject.pull_request.get() - 1,
+                    1,
+                    &[],
+                    &|source, target| visible(source) && visible(target),
                 )
-            })?;
+                .await
+                .map_err(|error| {
+                    NodeWorkspaceRefusal::MergeValidation(
+                        error.into_projection_unavailable(RefusalCode::EvidenceInvalid),
+                    )
+                })?;
+            // One pending index stays within the existing optional retention
+            // allowance. No prefix member installs state before the complete
+            // queue validation, native construction, and packing have settled.
+            if index.is_some() {
+                history = index;
+            }
             let pr = page
                 .pull_requests
                 .pop()
@@ -249,6 +256,7 @@ impl OneNode {
             PrefixPreparation::Stopped { .. } => (None, None),
         };
         original.checkpoint().map_err(source_error)?;
+        self.retain_pull_request_history_in(request, history);
         Ok(PreparedQueuePrefixBundle {
             number,
             expected_version,

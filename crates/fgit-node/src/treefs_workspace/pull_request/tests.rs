@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod aggregate_cache;
 mod append_comments;
+mod consumer_cache;
 mod labels;
 mod notifications;
 mod outbox_history;

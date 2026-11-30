@@ -3,7 +3,7 @@
 
 use super::{PullRequestReadRefusal, snapshots};
 use crate::{NodeRequestContext, OneNode};
-use fgit_admission::merge::native::pull_request::{self, PullRequestView};
+use fgit_admission::merge::native::pull_request::PullRequestView;
 use fgit_forge::pull_request_search::{
     self, CompiledPullRequestQuery, SearchDocument, SearchError, SearchPage, SearchRequest,
     SourcePage,
@@ -11,6 +11,7 @@ use fgit_forge::pull_request_search::{
 use fgit_types::RefName;
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_wire::visibility::RefVisibility;
+use std::sync::Mutex;
 
 pub type PullRequestSearchPage = SearchPage<PullRequestView>;
 pub type PullRequestSearchRefusal = SearchError<PullRequestReadRefusal>;
@@ -66,25 +67,28 @@ impl OneNode {
                     && !current.hidden_refs.hides(reference.as_bytes())
             })
         };
-        pull_request_search::search(
+        // Retain at most one pending page index; a later page or predicate
+        // failure discards it without replacing the shared successful index.
+        let pending = Mutex::new(None);
+        let page = pull_request_search::search(
             query,
             search_request,
             |after, limit, _expected_head| {
                 let selected = &selected;
                 let visible = &visible;
-                let cancelled = &cancelled;
+                let pending = &pending;
                 async move {
-                    let page = pull_request::read_page_at(
-                        &self.authority,
-                        request.authority(),
-                        selected,
-                        after,
-                        limit,
-                        visible,
-                        cancelled,
-                    )
-                    .await
-                    .map_err(|error| PullRequestReadRefusal::Admission(Box::new(error)))?;
+                    let (page, index) = self
+                        .read_pull_request_page_at_in(
+                            request, selected, after, limit, &[], visible,
+                        )
+                        .await
+                        .map_err(|error| PullRequestReadRefusal::Admission(Box::new(error)))?;
+                    if let Some(index) = index
+                        && let Ok(mut pending) = pending.try_lock()
+                    {
+                        *pending = Some(index);
+                    }
                     Ok(SourcePage {
                         source_head: page.source_head,
                         pull_requests: page.pull_requests,
@@ -94,7 +98,18 @@ impl OneNode {
             },
             describe,
         )
-        .await
+        .await?;
+        if cancelled() {
+            return Err(SearchError::Source(PullRequestReadRefusal::Admission(
+                Box::new(fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                    fgit_types::RefusalCode::CancellationInProgress,
+                )),
+            )));
+        }
+        if let Ok(index) = pending.into_inner() {
+            self.retain_pull_request_history_in(request, index);
+        }
+        Ok(page)
     }
 }
 
