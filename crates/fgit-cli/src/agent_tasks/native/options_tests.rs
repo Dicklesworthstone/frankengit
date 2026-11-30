@@ -1,0 +1,322 @@
+use super::*;
+
+const TENANT: &str = "11111111111111111111111111111111";
+const REPOSITORY: &str = "22222222222222222222222222222222";
+const SPONSOR: &str = "33333333333333333333333333333333";
+const INCARNATION: &str = "44444444444444444444444444444444";
+
+fn base(operation: &str) -> Vec<String> {
+    [
+        operation,
+        "/private/node",
+        TENANT,
+        REPOSITORY,
+        "/private/task",
+        "--trusted-local",
+        "--sponsor",
+        SPONSOR,
+        "--expected-incarnation",
+        INCARNATION,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+fn add(args: &mut Vec<String>, words: &[&str]) {
+    args.extend(words.iter().map(|word| (*word).to_owned()));
+}
+fn prepare() -> Vec<String> {
+    let mut args = base("prepare-claim");
+    add(
+        &mut args,
+        &[
+            "--expected-tail-entries",
+            "0",
+            "--expected-tail-bytes",
+            "512",
+            "--expected-tail-digest",
+            &"11".repeat(32),
+            "--expected-generation",
+            &"22".repeat(32),
+            "--allow-operations",
+            "treefs_workspace,submit_evidence,consume_budget",
+            "--budget-bytes",
+            "4096",
+            "--budget-cpu-micros",
+            "65536",
+            "--lease-secs",
+            "60",
+            "--approval-root",
+            &"33".repeat(32),
+            "--request-file",
+            "/independent/original-request",
+        ],
+    );
+    args
+}
+fn recovery(operation: &str) -> Vec<String> {
+    let mut args = base(operation);
+    add(
+        &mut args,
+        &[
+            "--request-file",
+            "/independent/original-request",
+            "--expected-request",
+            &"44".repeat(32),
+            "--expected-run",
+            &"55".repeat(32),
+        ],
+    );
+    if operation == "release" {
+        add(&mut args, &["--disposition", "rework"]);
+    }
+    args
+}
+fn without(args: &[String], flag: &str) -> Vec<String> {
+    let mut result = args.to_vec();
+    let at = result.iter().position(|word| word == flag).unwrap();
+    result.drain(at..at + if flag == "--trusted-local" { 1 } else { 2 });
+    result
+}
+fn replace(args: &[String], flag: &str, value: &str) -> Vec<String> {
+    let mut result = args.to_vec();
+    let at = result.iter().position(|word| word == flag).unwrap();
+    result[at + 1] = value.into();
+    result
+}
+
+#[test]
+fn explicit_prepare_preserves_exact_authority_pins_scope_budgets_and_destination() {
+    let options = parse(&prepare()).unwrap();
+    assert_eq!(options.tenant, TenantId::from_hex(TENANT).unwrap());
+    assert_eq!(
+        options.repository,
+        RepositoryId::from_hex(REPOSITORY).unwrap()
+    );
+    assert_eq!(
+        options.incarnation,
+        RepositoryIncarnationId::from_hex(INCARNATION).unwrap()
+    );
+    assert_eq!(options.sponsor, PrincipalId::from_hex(SPONSOR).unwrap());
+    assert_eq!(options.storage, PathBuf::from("/private/node"));
+    assert_eq!(options.directory, PathBuf::from("/private/task"));
+    assert_eq!(options.format, GitHashAlgorithm::Sha1);
+    assert_eq!(options.maximum, 262144);
+    let Action::PrepareClaim {
+        expected,
+        generation,
+        scope,
+        budget,
+        lifetime_secs,
+        approval,
+        request_file,
+    } = options.action
+    else {
+        panic!("prepare action")
+    };
+    assert_eq!(
+        expected,
+        NativeTaskPosition {
+            entries: 0,
+            bytes: 512,
+            digest: [0x11; 32]
+        }
+    );
+    assert_eq!(generation, [0x22; 32]);
+    assert_eq!(
+        scope,
+        ClassSet::from_classes(&[
+            OperationClass::TreeFsWorkspace,
+            OperationClass::SubmitEvidence,
+            OperationClass::ConsumeBudget
+        ])
+    );
+    assert_eq!(
+        budget,
+        ResourceVector::single(Grade::Bytes, 4096).with(Grade::CpuMicros, 65536)
+    );
+    assert_eq!(lifetime_secs, 60);
+    assert_eq!(approval.bytes().as_bytes(), &[0x33; 32]);
+    assert_eq!(request_file, PathBuf::from("/independent/original-request"));
+}
+
+#[test]
+fn original_request_recovery_requires_both_independent_pins_and_cannot_regrant_scope() {
+    for operation in ["claim", "release"] {
+        let args = recovery(operation);
+        let parsed = parse(&args).unwrap();
+        let original = match parsed.action {
+            Action::Claim(original) => original,
+            Action::Release {
+                original,
+                disposition,
+            } => {
+                assert_eq!(disposition, TaskReleaseDisposition::RequireRework);
+                original
+            }
+            _ => panic!("recovery action"),
+        };
+        assert_eq!(original.request_id, [0x44; 32]);
+        assert_eq!(original.run, [0x55; 32]);
+        for required in [
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--trusted-local",
+            "--sponsor",
+            "--expected-incarnation",
+        ] {
+            assert!(
+                parse(&without(&args, required)).is_err(),
+                "{operation} missing {required}"
+            );
+        }
+        for (flag, value) in [
+            ("--allow-operations", "treefs_workspace"),
+            ("--budget-bytes", "999"),
+            ("--budget-cpu-micros", "999"),
+            ("--lease-secs", "86400"),
+            ("--approval-root", &"66".repeat(32)),
+            ("--expected-generation", &"77".repeat(32)),
+            ("--definition", "/substituted/task.json"),
+        ] {
+            let mut widened = args.clone();
+            add(&mut widened, &[flag, value]);
+            assert!(
+                parse(&widened).is_err(),
+                "{operation} accepts fresh grant {flag}"
+            );
+        }
+        for flag in ["--expected-request", "--expected-run"] {
+            for invalid in [
+                "00".repeat(32),
+                "AA".repeat(32),
+                "1".repeat(63),
+                "x".repeat(64),
+            ] {
+                assert!(parse(&replace(&args, flag, &invalid)).is_err());
+            }
+        }
+    }
+    assert!(parse(&without(&recovery("release"), "--disposition")).is_err());
+    for invalid in ["done", "closed", "cancel-all", ""] {
+        assert!(parse(&replace(&recovery("release"), "--disposition", invalid)).is_err());
+    }
+}
+
+#[test]
+fn tail_pins_are_optional_only_for_show_and_other_operations_cannot_borrow_flags() {
+    assert!(matches!(
+        parse(&base("show")).unwrap().action,
+        Action::Show { expected: None }
+    ));
+    let fields = [
+        "--expected-tail-entries",
+        "--expected-tail-bytes",
+        "--expected-tail-digest",
+    ];
+    let values = ["1".to_owned(), "1024".to_owned(), "88".repeat(32)];
+    for mask in 1..8 {
+        let mut args = base("show");
+        for (index, field) in fields.iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                add(&mut args, &[field, &values[index]]);
+            }
+        }
+        assert_eq!(parse(&args).is_ok(), mask == 7, "partial tail mask {mask}");
+    }
+    for field in fields {
+        assert!(parse(&without(&prepare(), field)).is_err());
+    }
+    let mut create = base("create");
+    add(
+        &mut create,
+        &["--definition", "/private/task-definition.json"],
+    );
+    assert!(matches!(
+        parse(&create).unwrap().action,
+        Action::Create { .. }
+    ));
+    for (mut args, flag, value) in [
+        (create, "--expected-run", "11".repeat(32)),
+        (
+            base("show"),
+            "--allow-operations",
+            "treefs_workspace".into(),
+        ),
+        (prepare(), "--expected-request", "11".repeat(32)),
+        (recovery("claim"), "--disposition", "open".into()),
+    ] {
+        add(&mut args, &[flag, &value]);
+        assert!(parse(&args).is_err());
+    }
+    for operation in ["run", "execute", "flush", "renew", "close"] {
+        assert!(parse(&base(operation)).is_err());
+    }
+}
+
+#[test]
+fn duplicate_flags_malformed_limits_and_host_paths_refuse_before_any_io() {
+    let good = prepare();
+    for (flag, value) in [
+        ("--sponsor", SPONSOR),
+        ("--lease-secs", "60"),
+        ("--expected-incarnation", INCARNATION),
+        ("--request-file", "/another/request"),
+    ] {
+        let mut args = good.clone();
+        add(&mut args, &[flag, value]);
+        assert!(parse(&args).is_err(), "duplicate {flag}");
+    }
+    let mut duplicate_trust = good.clone();
+    duplicate_trust.push("--trusted-local".into());
+    assert!(parse(&duplicate_trust).is_err());
+    for flag in ["--budget-bytes", "--budget-cpu-micros", "--lease-secs"] {
+        for value in ["0", "-1", "+1", "01", "1.0", "18446744073709551616"] {
+            assert!(
+                parse(&replace(&good, flag, value)).is_err(),
+                "{flag}={value}"
+            );
+        }
+    }
+    for (flag, too_large) in [
+        ("--budget-bytes", "1073741825"),
+        ("--budget-cpu-micros", "3600000001"),
+        ("--lease-secs", "86401"),
+        ("--expected-tail-entries", "1025"),
+        ("--expected-tail-bytes", "8388609"),
+    ] {
+        assert!(parse(&replace(&good, flag, too_large)).is_err());
+    }
+    for value in [
+        "",
+        "treefs_workspace,",
+        "treefs_workspace,treefs_workspace",
+        "unknown",
+    ] {
+        assert!(parse(&replace(&good, "--allow-operations", value)).is_err());
+    }
+    for path in [
+        "relative",
+        "/private/./request",
+        "/private/../request",
+        "/private/line\nrequest",
+    ] {
+        assert!(parse(&replace(&good, "--request-file", path)).is_err());
+        for at in [1, 4] {
+            let mut args = good.clone();
+            args[at] = path.into();
+            assert!(parse(&args).is_err());
+        }
+    }
+    let mut nul = good.clone();
+    nul[1].push('\0');
+    assert!(parse(&nul).is_err());
+    let mut huge = good.clone();
+    huge[1] = format!("/{}", "a".repeat(4096));
+    assert!(parse(&huge).is_err());
+    for maximum in ["65535", "1048577"] {
+        let mut args = good.clone();
+        add(&mut args, &["--max-output-bytes", maximum]);
+        assert!(parse(&args).is_err());
+    }
+}

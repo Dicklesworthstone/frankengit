@@ -1,0 +1,488 @@
+//! Trusted-local, durable native task custody and original-request recovery.
+mod files;
+mod options;
+mod output;
+
+use super::Clock;
+use fgit_agent::native_tasks::{
+    MAX_DEFINITION_BYTES, MAX_REQUEST_BYTES, NativeTaskClaimRequest, NativeTaskDefinition,
+    NativeTaskRefusal, NativeTaskStore,
+};
+use fgit_agent::{
+    AuthorityReadReceipt, IntentRun, LogicalTime, RunId, TaskClaimPersistenceOutcome,
+};
+use fgit_authority::AuthenticatedHead;
+use fgit_crypto::sha256_digest;
+use fgit_node::{
+    GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode, TerminationSignals,
+};
+use fgit_schema::json::{Value, object, text};
+use options::{Action, Options, OriginalRequest};
+use output::Report;
+use std::io::Write;
+use std::time::Duration;
+
+const USAGE: &str = "usage: fg agent task native <operation> <absolute-storage-root> <tenant-id> <repository-id> <absolute-task-directory>
+  --trusted-local --sponsor <principal-id> --expected-incarnation <incarnation-id>
+  [--object-format sha1|sha256] [--max-output-bytes <65536..1048576>]
+
+Operations:
+  create --definition <absolute-json-file>
+  show [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
+  prepare-claim --expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX
+    --expected-generation HEX --allow-operations <comma-separated-operation-class-names>
+    --budget-bytes <1..1073741824> --budget-cpu-micros <1..3600000000>
+    --lease-secs <1..86400> --approval-root HEX --request-file <new-absolute-file>
+  claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
+  release --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --disposition open|rework
+
+The existing task directory and the request-file parent must be private (0700).
+The definition contains exactly name, objective, acceptance, paths, and checks.
+Definition text is untrusted; checks are descriptions and are never executed.
+prepare-claim saves a new private request file outside the task directory before
+any claim mutation. Independently retain request_id, expected_run, and tail pins.
+claim/release reauthenticate the original run through the real authority store;
+they never refresh its scope, budget, expiry, or source receipt. New claims require
+the original source head to remain current; historical cleanup remains possible.
+Sponsor identity and approval-root are explicit local operator assertions, not
+remote identity authentication or independent authentication of an approver.
+These commands coordinate one task; they do not start an agent, execute checks,
+grant an effect broker, publish repository state, or certify process cancellation.
+Global --timeout-secs may shorten the shared 30-second command lifetime.
+Exit 0: complete operation; 2: refusal/incomplete activation or cleanup;
+3: exact task conflict; 4: persistence requires reconciliation. A nonzero exit
+never proves rollback: inspect persistence, journal position, and original pins.";
+
+pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<u8, String> {
+    if arguments == ["--help"] || (arguments.len() == 2 && arguments[1] == "--help") {
+        writeln!(writer, "{USAGE}").map_err(|error| error.to_string())?;
+        return Ok(0);
+    }
+    let options = options::parse(arguments)?;
+    let lifetime = Duration::from_secs(30).min(crate::command_timeout_duration());
+    let clock = Clock::start(lifetime)?;
+    let signals = TerminationSignals::install().map_err(|error| error.to_string())?;
+    let node = OneNode::open_existing(
+        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
+            .with_object_format(options.format)
+            .with_expected_repository_incarnation(options.incarnation),
+    )
+    .map_err(|error| error.to_string())?;
+    let request = node.command_request_context(Some(
+        GitDaemonSessionTimeout::try_new(lifetime).map_err(|error| error.to_string())?,
+    ));
+    let outcome = signals.run_request_with_liveness(node.runtime(), &request, |request| {
+        let mut report = Report::new(&options);
+        if let Err(error) = perform(&node, request, &clock, &options, &mut report) {
+            report.error(&error);
+        }
+        report
+    });
+    let (mut report, request_live_after_signal_drain) = match outcome {
+        Ok((mut report, cleanup, derived_live)) => {
+            if let Err(error) = cleanup {
+                report.put(
+                    "signal_cleanup_error",
+                    text(output::bounded_error(&error.to_string())),
+                );
+                report.put("complete", Value::Bool(false));
+                report.exit = report.exit.max(2);
+            }
+            (report, derived_live)
+        }
+        Err(error) => {
+            let mut report = Report::new(&options);
+            report.error(&format!("signal monitor refused before task work: {error}"));
+            (report, false)
+        }
+    };
+    if let Err(error) = node.shutdown() {
+        report.put(
+            "node_cleanup_error",
+            text(output::bounded_error(&error.to_string())),
+        );
+        report.put("complete", Value::Bool(false));
+        report.exit = report.exit.max(2);
+    }
+    // Preserve the signal-derived request's settled liveness before shutting
+    // down the owning runtime; shutdown may cancel the otherwise-live root.
+    report.settle_activation(
+        clock.now(),
+        request_live_after_signal_drain && clock.now() < clock.expiry,
+    );
+    let document = report.encode(options.maximum)?;
+    writer.write_all(document.as_bytes()).and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("task response delivery failed; do not infer rollback; inspect the same task/request pins: {error}"))?;
+    Ok(report.exit)
+}
+
+fn perform(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    options: &Options,
+    report: &mut Report,
+) -> Result<(), String> {
+    clock.check(request)?;
+    let now = || {
+        clock
+            .check(request)
+            .map(|()| clock.now())
+            .map_err(|_| NativeTaskRefusal::Cancelled)
+    };
+    match &options.action {
+        Action::Create { definition } => {
+            let definition =
+                NativeTaskDefinition::parse(&files::read(definition, MAX_DEFINITION_BYTES, false)?)
+                    .map_err(|error| error.to_string())?;
+            let (_, authority) = authenticate(node, request, clock)?;
+            report.put("authority_receipt", output::authority(&authority)?);
+            clock.check(request)?;
+            report.put("status", text("creation_pending"));
+            let mut store = NativeTaskStore::create(
+                &options.directory,
+                &authority,
+                options.sponsor,
+                definition,
+                &now,
+            )
+            .map_err(|error| error.to_string())?;
+            // Record the durable position before a later cancelled read can fail.
+            report.put("journal_position", output::position(store.position()));
+            report.finish("created", 0);
+            report.observe(&store.view().map_err(|error| error.to_string())?, false);
+        }
+        Action::Show { expected } => {
+            let (_, authority) = authenticate(node, request, clock)?;
+            let mut store = NativeTaskStore::open(
+                &options.directory,
+                &authority,
+                options.sponsor,
+                *expected,
+                &now,
+            )
+            .map_err(|error| error.to_string())?;
+            report.put("authority_receipt", output::authority(&authority)?);
+            report.put(
+                "independent_prefix_verified",
+                Value::Bool(expected.is_some()),
+            );
+            report.observe(&store.view().map_err(|error| error.to_string())?, true);
+            clock.check(request)?;
+            report.finish("observed", 0);
+        }
+        Action::PrepareClaim {
+            expected,
+            generation,
+            scope,
+            budget,
+            lifetime_secs,
+            approval,
+            request_file,
+        } => {
+            let destination = files::Destination::prepare(request_file, &options.directory)?;
+            let (authenticated, authority) = authenticate(node, request, clock)?;
+            let mut store = NativeTaskStore::open(
+                &options.directory,
+                &authority,
+                options.sponsor,
+                Some(*expected),
+                &now,
+            )
+            .map_err(|error| error.to_string())?;
+            let expiry = LogicalTime::new(
+                clock
+                    .now()
+                    .value()
+                    .checked_add(lifetime_secs * 1_000_000_000)
+                    .ok_or("run lease expiry overflow")?,
+            );
+            let seed = IntentRun::new_authenticated(
+                RunId::new(0),
+                authority.clone(),
+                *scope,
+                *budget,
+                expiry,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut identity = b"frankengit/native-agent-task-run/v1\0".to_vec();
+            identity.extend_from_slice(
+                seed.commitment()
+                    .map_err(|error| error.to_string())?
+                    .as_bytes(),
+            );
+            identity.extend_from_slice(options.sponsor.as_bytes());
+            identity.extend_from_slice(options.directory.as_os_str().as_encoded_bytes());
+            identity.extend_from_slice(generation);
+            identity.extend_from_slice(approval.bytes().as_bytes());
+            let digest = sha256_digest(&identity);
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&digest[..16]);
+            let run = IntentRun::new_authenticated(
+                RunId::new(u128::from_be_bytes(id)),
+                authority,
+                *scope,
+                *budget,
+                expiry,
+            )
+            .map_err(|error| error.to_string())?;
+            let prepared = store
+                .prepare_claim(&run, &authenticated, *generation, *approval, expiry)
+                .map_err(|error| error.to_string())?;
+            let bytes = prepared.encode().map_err(|error| error.to_string())?;
+            report.put("run", output::run(&run)?);
+            report.put("request", output::request(&prepared, destination.path()));
+            report.put("journal_position", output::position(store.position()));
+            report.put(
+                "approval_authentication",
+                text("operator-asserted-evidence-root"),
+            );
+            report.put("task_mutated", Value::Bool(false));
+            clock.check(request)?;
+            report.put("status", text("request_persistence_unresolved"));
+            destination.write(&bytes)?;
+            report.finish("prepared", 0);
+            // Cancellation after fsync does not erase the saved request/pins.
+            clock.check(request)?;
+        }
+        Action::Claim(original) => claim(node, request, clock, options, original, report, &now)?,
+        Action::Release {
+            original,
+            disposition,
+        } => {
+            let (prepared, run) = restore(node, request, clock, options, original)?;
+            report.put("request", output::request(&prepared, &original.file));
+            report.put("run", output::run(&run)?);
+            let authority = run
+                .authority_read_receipt()
+                .ok_or("original run lacks authority")?;
+            let mut store = NativeTaskStore::open(
+                &options.directory,
+                authority,
+                options.sponsor,
+                Some(prepared.claimed_position()),
+                &now,
+            )
+            .map_err(|error| error.to_string())?;
+            report.put("journal_position", output::position(store.position()));
+            report.put("status", text("release_pending"));
+            let released = store
+                .release_claim(&prepared, &run, *disposition)
+                .map_err(|error| error.to_string())?;
+            let (persistence, exit) = output::execution(&released.persistence);
+            report.put("persistence", persistence);
+            report.put("journal_position", output::position(released.position));
+            if exit == 0 {
+                report.put(
+                    "snapshot",
+                    output::snapshot(released.envelope.after_snapshot()),
+                );
+            }
+            report.put("controller_cancellation_certified", Value::Bool(false));
+            report.finish(
+                if exit == 0 {
+                    "released"
+                } else if exit == 3 {
+                    "conflict"
+                } else {
+                    "needs_reconciliation"
+                },
+                exit,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn authenticate(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+) -> Result<(AuthenticatedHead, AuthorityReadReceipt), String> {
+    clock.check(request)?;
+    let authenticated = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(request))
+        .map_err(|error| error.to_string())?;
+    clock.check(request)?;
+    let authority = AuthorityReadReceipt::from_authenticated_head(
+        &authenticated,
+        clock.now(),
+        sha256_digest(b"frankengit/native-agent-task-host/v1"),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((authenticated, authority))
+}
+
+fn restore(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    options: &Options,
+    original: &OriginalRequest,
+) -> Result<(NativeTaskClaimRequest, IntentRun), String> {
+    let bytes = files::read(&original.file, MAX_REQUEST_BYTES, true)?;
+    if sha256_digest(&bytes) != original.request_id {
+        return Err("request file differs from the independently retained request pin".into());
+    }
+    let prepared = NativeTaskClaimRequest::decode(&bytes).map_err(|error| error.to_string())?;
+    if prepared.request_id() != original.request_id
+        || prepared.expected_run() != original.run
+        || prepared.repository() != options.repository
+        || prepared.sponsor() != options.sponsor
+    {
+        return Err("original request/run/repository/sponsor binding mismatch".into());
+    }
+    clock.check(request)?;
+    let run = node
+        .runtime()
+        .block_on(node.restore_agent_run_checkpoint_in(
+            request,
+            prepared.checkpoint(),
+            &original.run,
+        ))
+        .map_err(|error| error.to_string())?;
+    clock.check(request)?;
+    Ok((prepared, run))
+}
+
+fn current_source(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    run: &IntentRun,
+) -> Result<(), String> {
+    let (_, current) = authenticate(node, request, clock)?;
+    let original = run
+        .authority_read_receipt()
+        .ok_or("original run lacks authority")?;
+    if current.authority_head_id() != original.authority_head_id()
+        || current.authority_head_generation() != original.authority_head_generation()
+        || current.backend_version_token() != original.backend_version_token()
+    {
+        return Err(
+            "repository source head advanced; original scope cannot authorize new work".into(),
+        );
+    }
+    Ok(())
+}
+
+fn claim(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    options: &Options,
+    original: &OriginalRequest,
+    report: &mut Report,
+    now: &dyn Fn() -> Result<LogicalTime, NativeTaskRefusal>,
+) -> Result<(), String> {
+    let (prepared, run) = restore(node, request, clock, options, original)?;
+    report.put("request", output::request(&prepared, &original.file));
+    report.put("run", output::run(&run)?);
+    let authority = run
+        .authority_read_receipt()
+        .ok_or("original run lacks authority")?;
+    let mut store = NativeTaskStore::open(
+        &options.directory,
+        authority,
+        options.sponsor,
+        Some(prepared.before_position()),
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    let view = store.view().map_err(|error| error.to_string())?;
+    report.observe(&view, false);
+    let source = current_source(node, request, clock, &run);
+    if source.is_err() && view.position != prepared.claimed_position() {
+        return Err(source.err().unwrap_or_else(|| "source unavailable".into()));
+    }
+    // With the journal lock held, exact predicted position proves this request
+    // was already applied. A stale source permits confirmation only; every new
+    // mutation still requires a fresh successful original-source comparison.
+    report.put("status", text("claim_pending"));
+    let mut outcome = store
+        .persist_claim(&prepared, &run)
+        .map_err(|error| error.to_string())?;
+    report.put("journal_position", output::position(outcome.position));
+    match &outcome.persistence {
+        TaskClaimPersistenceOutcome::Persisted(persisted) => {
+            report.put(
+                "persistence",
+                object([
+                    ("status", text("confirmed")),
+                    (
+                        "envelope_id",
+                        text(super::hex(persisted.envelope().envelope_id().as_bytes())),
+                    ),
+                    (
+                        "receipt_id",
+                        text(super::hex(
+                            persisted.persistence_receipt().receipt_id().as_bytes(),
+                        )),
+                    ),
+                    ("write", output::write(persisted.write_disposition())),
+                    ("flush", output::flush(persisted.flush_disposition())),
+                ]),
+            );
+            report.put("snapshot", output::snapshot(persisted.snapshot()));
+            report.finish("persisted", 0);
+            let refreshed = source.and_then(|()| current_source(node, request, clock, &run));
+            if let Err(error) = refreshed {
+                outcome.activation = None;
+                report.put(
+                    "activation_unavailable",
+                    text(output::bounded_error(&error)),
+                );
+            }
+            if let Some(active) = outcome.activation {
+                if active.is_live_at(clock.now()) && clock.check(request).is_ok() {
+                    report.activation_expiry = Some(active.expires_at());
+                    report.put(
+                        "activation",
+                        object([
+                            (
+                                "activation_id",
+                                text(super::hex(active.activation_id().as_bytes())),
+                            ),
+                            ("claim_id", text(super::hex(active.claim_id().as_bytes()))),
+                            ("plan_id", text(super::hex(active.plan_id().as_bytes()))),
+                            ("receipt_only", Value::Bool(true)),
+                        ]),
+                    );
+                } else {
+                    report.put("activation", Value::Null);
+                    report.put(
+                        "activation_unavailable",
+                        text("claim expired or request cancelled before response"),
+                    );
+                    report.put("complete", Value::Bool(false));
+                    report.exit = 2;
+                }
+            } else {
+                report.put("activation", Value::Null);
+                if let Some(error) = outcome.activation_refusal {
+                    report.put("activation_refusal", text(error.to_string()));
+                }
+                report.put("complete", Value::Bool(false));
+                report.exit = 2;
+            }
+        }
+        TaskClaimPersistenceOutcome::Conflict { execution, .. }
+        | TaskClaimPersistenceOutcome::NeedsReconciliation { execution, .. } => {
+            let (persistence, exit) = output::execution(execution);
+            report.put("persistence", persistence);
+            report.put("activation", Value::Null);
+            report.finish(
+                if exit == 3 {
+                    "conflict"
+                } else {
+                    "needs_reconciliation"
+                },
+                exit,
+            );
+        }
+    }
+    Ok(())
+}

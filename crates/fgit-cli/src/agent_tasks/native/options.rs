@@ -1,0 +1,299 @@
+use fgit_agent::native_tasks::{MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, NativeTaskPosition};
+use fgit_agent::{ClassSet, OperationClass, TaskReleaseDisposition};
+use fgit_crypto::DigestAlgorithm;
+use fgit_resource::{Grade, ResourceVector};
+use fgit_types::{
+    Digest, DigestBytes, GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId,
+    TenantId,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub(super) struct Options {
+    pub storage: PathBuf,
+    pub tenant: TenantId,
+    pub repository: RepositoryId,
+    pub incarnation: RepositoryIncarnationId,
+    pub directory: PathBuf,
+    pub sponsor: PrincipalId,
+    pub format: GitHashAlgorithm,
+    pub maximum: usize,
+    pub action: Action,
+}
+
+pub(super) enum Action {
+    Create {
+        definition: PathBuf,
+    },
+    Show {
+        expected: Option<NativeTaskPosition>,
+    },
+    PrepareClaim {
+        expected: NativeTaskPosition,
+        generation: [u8; 32],
+        scope: ClassSet,
+        budget: ResourceVector,
+        lifetime_secs: u64,
+        approval: Digest,
+        request_file: PathBuf,
+    },
+    Claim(OriginalRequest),
+    Release {
+        original: OriginalRequest,
+        disposition: TaskReleaseDisposition,
+    },
+}
+
+impl Action {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create",
+            Self::Show { .. } => "show",
+            Self::PrepareClaim { .. } => "prepare-claim",
+            Self::Claim(_) => "claim",
+            Self::Release { .. } => "release",
+        }
+    }
+}
+
+pub(super) struct OriginalRequest {
+    pub file: PathBuf,
+    pub request_id: [u8; 32],
+    pub run: [u8; 32],
+}
+
+pub(super) fn parse(args: &[String]) -> Result<Options, String> {
+    if args.len() < 5
+        || args.len() > 48
+        || args
+            .iter()
+            .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+        || args.iter().map(String::len).sum::<usize>() > 32 * 1024
+    {
+        return Err(super::USAGE.into());
+    }
+    let operation = args[0].as_str();
+    let specific = specific(operation)?;
+    let mut flags = BTreeMap::new();
+    let mut trusted = false;
+    let mut at = 5;
+    while let Some(flag) = args.get(at) {
+        at += 1;
+        if flag == "--trusted-local" {
+            if trusted {
+                return Err("duplicate --trusted-local".into());
+            }
+            trusted = true;
+            continue;
+        }
+        if ![
+            "--sponsor",
+            "--expected-incarnation",
+            "--object-format",
+            "--max-output-bytes",
+        ]
+        .contains(&flag.as_str())
+            && !specific.contains(&flag.as_str())
+        {
+            return Err(format!(
+                "unsupported option for native task {operation}: {flag}"
+            ));
+        }
+        let value = args
+            .get(at)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        at += 1;
+        if flags.insert(flag.as_str(), value.as_str()).is_some() {
+            return Err(format!("duplicate {flag}"));
+        }
+    }
+    if !trusted {
+        return Err(
+            "--trusted-local is required for explicit local task custody and sponsorship".into(),
+        );
+    }
+    let required = |flag| {
+        flags
+            .get(flag)
+            .copied()
+            .ok_or_else(|| format!("{flag} is required"))
+    };
+    let integer = |flag, minimum, maximum| integer_value(required(flag)?, flag, minimum, maximum);
+    let original = || -> Result<OriginalRequest, String> {
+        Ok(OriginalRequest {
+            file: absolute(required("--request-file")?, "request file")?,
+            request_id: commitment(required("--expected-request")?)?,
+            run: commitment(required("--expected-run")?)?,
+        })
+    };
+    let action = match operation {
+        "create" => Action::Create {
+            definition: absolute(required("--definition")?, "definition file")?,
+        },
+        "show" => Action::Show {
+            expected: anchor(&flags)?,
+        },
+        "prepare-claim" => Action::PrepareClaim {
+            expected: anchor(&flags)?
+                .ok_or("prepare-claim requires all three independent tail pins")?,
+            generation: commitment(required("--expected-generation")?)?,
+            scope: scope(required("--allow-operations")?)?,
+            budget: ResourceVector::single(
+                Grade::Bytes,
+                integer("--budget-bytes", 1, 1024 * 1024 * 1024)?,
+            )
+            .with(
+                Grade::CpuMicros,
+                integer("--budget-cpu-micros", 1, 3_600_000_000)?,
+            ),
+            lifetime_secs: integer("--lease-secs", 1, 86_400)?,
+            approval: Digest::new(
+                DigestAlgorithm::Sha256.id(),
+                DigestBytes::try_new(&commitment(required("--approval-root")?)?)
+                    .map_err(|error| error.to_string())?,
+            ),
+            request_file: absolute(required("--request-file")?, "request file")?,
+        },
+        "claim" => Action::Claim(original()?),
+        "release" => Action::Release {
+            original: original()?,
+            disposition: match required("--disposition")? {
+                "open" => TaskReleaseDisposition::ReturnToOpen,
+                "rework" => TaskReleaseDisposition::RequireRework,
+                _ => return Err("--disposition must be open or rework".into()),
+            },
+        },
+        _ => return Err(super::USAGE.into()),
+    };
+    let maximum = flags.get("--max-output-bytes").copied().unwrap_or("262144");
+    Ok(Options {
+        storage: absolute(&args[1], "storage root")?,
+        tenant: TenantId::from_hex(&args[2]).map_err(|error| error.to_string())?,
+        repository: RepositoryId::from_hex(&args[3]).map_err(|error| error.to_string())?,
+        incarnation: RepositoryIncarnationId::from_hex(required("--expected-incarnation")?)
+            .map_err(|error| error.to_string())?,
+        directory: absolute(&args[4], "task directory")?,
+        sponsor: PrincipalId::from_hex(required("--sponsor")?)
+            .map_err(|error| error.to_string())?,
+        format: match flags.get("--object-format").copied().unwrap_or("sha1") {
+            "sha1" => GitHashAlgorithm::Sha1,
+            "sha256" => GitHashAlgorithm::Sha256,
+            _ => return Err("--object-format must be sha1 or sha256".into()),
+        },
+        maximum: integer_value(maximum, "--max-output-bytes", 65_536, 1024 * 1024)? as usize,
+        action,
+    })
+}
+
+fn specific(operation: &str) -> Result<&'static [&'static str], String> {
+    match operation {
+        "create" => Ok(&["--definition"]),
+        "show" => Ok(&[
+            "--expected-tail-entries",
+            "--expected-tail-bytes",
+            "--expected-tail-digest",
+        ]),
+        "prepare-claim" => Ok(&[
+            "--expected-tail-entries",
+            "--expected-tail-bytes",
+            "--expected-tail-digest",
+            "--expected-generation",
+            "--allow-operations",
+            "--budget-bytes",
+            "--budget-cpu-micros",
+            "--lease-secs",
+            "--approval-root",
+            "--request-file",
+        ]),
+        "claim" => Ok(&["--request-file", "--expected-request", "--expected-run"]),
+        "release" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--disposition",
+        ]),
+        _ => Err(super::USAGE.into()),
+    }
+}
+
+fn anchor(flags: &BTreeMap<&str, &str>) -> Result<Option<NativeTaskPosition>, String> {
+    let fields = [
+        "--expected-tail-entries",
+        "--expected-tail-bytes",
+        "--expected-tail-digest",
+    ];
+    let count = fields
+        .iter()
+        .filter(|field| flags.contains_key(**field))
+        .count();
+    if count == 0 {
+        return Ok(None);
+    }
+    if count != fields.len() {
+        return Err("all three independent tail pins are required together".into());
+    }
+    Ok(Some(NativeTaskPosition {
+        entries: integer_value(flags[fields[0]], fields[0], 0, MAX_JOURNAL_ENTRIES)?,
+        bytes: integer_value(flags[fields[1]], fields[1], 1, MAX_JOURNAL_BYTES as u64)?,
+        digest: commitment(flags[fields[2]])?,
+    }))
+}
+
+fn absolute(value: &str, label: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute()
+        || value.chars().any(char::is_control)
+        || value.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(format!(
+            "{label} must be an absolute path without dot components or control characters"
+        ));
+    }
+    Ok(path)
+}
+
+fn integer_value(value: &str, flag: &str, minimum: u64, maximum: u64) -> Result<u64, String> {
+    let number = fgit_schema::json::decimal(value).map_err(|error| format!("{flag}: {error}"))?;
+    if number < minimum || number > maximum {
+        return Err(format!("{flag} must be between {minimum} and {maximum}"));
+    }
+    Ok(number)
+}
+
+fn commitment(value: &str) -> Result<[u8; 32], String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("commitments must contain exactly 64 lowercase hexadecimal characters".into());
+    }
+    let mut result = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        result[index] = digit(pair[0]) * 16 + digit(pair[1]);
+    }
+    if result == [0; 32] {
+        return Err("zero commitment is not a retained pin".into());
+    }
+    Ok(result)
+}
+
+fn scope(value: &str) -> Result<ClassSet, String> {
+    let mut bits = 0u16;
+    for name in value.split(',') {
+        let class = OperationClass::ALL
+            .into_iter()
+            .find(|class| class.as_str() == name)
+            .ok_or_else(|| format!("unknown or empty operation class: {name}"))?;
+        if bits & class.bit() != 0 {
+            return Err(format!("duplicate operation class: {name}"));
+        }
+        bits |= class.bit();
+    }
+    ClassSet::from_bits(bits).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+#[path = "options_tests.rs"]
+mod tests;

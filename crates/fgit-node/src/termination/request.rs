@@ -84,12 +84,51 @@ impl TerminationSignals {
     ) -> io::Result<(T, io::Result<()>)> {
         parent.run_until_stopped(runtime, move || self.requested(), work)
     }
+
+    /// Run work and retain its derived request's liveness after the signal
+    /// observer has joined. A final signal poll belongs to this drain, so a
+    /// stop arriving as the callback returns cannot be mistaken for a live
+    /// parent request. No request context or database authority escapes.
+    ///
+    /// The result and cleanup remain separate. `false` withholds NEW work;
+    /// it never erases a persisted result or proves rollback. Callers still
+    /// check their wall deadline and lease expiry after subsequent shutdown.
+    pub fn run_request_with_liveness<T>(
+        self,
+        runtime: &NodeRuntime,
+        parent: &NodeRequestContext,
+        work: impl FnOnce(&NodeRequestContext) -> T,
+    ) -> io::Result<(T, io::Result<()>, bool)> {
+        run_with_liveness(runtime, parent, move || self.requested(), work)
+    }
+}
+
+fn run_with_liveness<T>(
+    runtime: &NodeRuntime,
+    parent: &NodeRequestContext,
+    requested: impl Fn() -> bool + Send + 'static,
+    work: impl FnOnce(&NodeRequestContext) -> T,
+) -> io::Result<(T, io::Result<()>, bool)> {
+    let mut owner = bind_profile(runtime, parent, requested, true)?;
+    let result = work(owner.request());
+    let cleanup = owner.finish_inner();
+    let live = owner.request().is_live();
+    Ok((result, cleanup, live))
 }
 
 fn bind(
     runtime: &NodeRuntime,
     parent: &NodeRequestContext,
     requested: impl Fn() -> bool + Send + 'static,
+) -> io::Result<TerminationRequest> {
+    bind_profile(runtime, parent, requested, false)
+}
+
+fn bind_profile(
+    runtime: &NodeRuntime,
+    parent: &NodeRequestContext,
+    requested: impl Fn() -> bool + Send + 'static,
+    poll_on_drain: bool,
 ) -> io::Result<TerminationRequest> {
     let (authority, cancellation) = parent.authority().create_child_with_local_cancel_relay();
     let (stop, stopped) = mpsc::channel();
@@ -113,6 +152,9 @@ fn bind(
                     let _ = cancellation.cancel_local(CancelReason::UserInterrupt);
                     cancelled = true;
                 }
+            }
+            if poll_on_drain && !cancelled && requested() {
+                let _ = cancellation.cancel_local(CancelReason::UserInterrupt);
             }
             // Keep signal subscriptions alive through operation settlement.
             drop(requested);
@@ -187,6 +229,41 @@ mod tests {
             authority: crate::authority_context_for(&runtime),
         };
         (runtime, parent)
+    }
+
+    #[test]
+    fn settled_liveness_preserves_result_and_live_parent_when_no_stop_arrives() {
+        let (runtime, parent) = setup();
+        let (result, cleanup, live) =
+            run_with_liveness(&runtime, &parent, || false, |_| "persisted").unwrap();
+        assert_eq!(result, "persisted");
+        cleanup.unwrap();
+        assert!(live);
+        assert!(parent.is_live());
+        assert!(runtime.join_root(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn settled_liveness_polls_stop_at_callback_return_without_erasing_result() {
+        let (runtime, parent) = setup();
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&stop);
+        let (result, cleanup, live) = run_with_liveness(
+            &runtime,
+            &parent,
+            move || probe.load(Ordering::Acquire),
+            |request| {
+                assert!(request.is_live());
+                stop.store(true, Ordering::Release);
+                "persisted-before-stop"
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "persisted-before-stop");
+        cleanup.unwrap();
+        assert!(!live);
+        assert!(parent.is_live());
+        assert!(runtime.join_root(Duration::from_secs(5)));
     }
 
     #[test]

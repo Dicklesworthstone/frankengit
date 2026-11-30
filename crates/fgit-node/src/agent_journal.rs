@@ -118,6 +118,37 @@ impl RecoveredAgentJournal {
 }
 
 impl crate::OneNode {
+    /// Reauthenticates a saved original run against this node's authority slot.
+    ///
+    /// `expected_run` must be retained independently of `checkpoint`. The
+    /// issuing store authenticates the original historical receipt; neither a
+    /// fresh head read nor this command's lifetime replaces the saved run's
+    /// scope, budget, or expiry. This restores recovery inputs only and does not
+    /// create a broker or authorize further work.
+    pub async fn restore_agent_run_checkpoint_in(
+        &self,
+        request: &crate::NodeRequestContext,
+        checkpoint: &RunCheckpoint,
+        expected_run: &[u8; 32],
+    ) -> Result<IntentRun, AgentJournalHostRefusal> {
+        if !request.is_live() {
+            return Err(AgentJournalHostRefusal::Cancelled);
+        }
+        let run = checkpoint
+            .restore_async(
+                &self.authority,
+                request.authority(),
+                self.authority_head_key(),
+                expected_run,
+            )
+            .await
+            .map_err(AgentJournalHostRefusal::RunCheckpoint)?;
+        if !request.is_live() {
+            return Err(AgentJournalHostRefusal::Cancelled);
+        }
+        Ok(run)
+    }
+
     /// Persists the original authenticated run before exposing a checked
     /// journal-backed broker. Both files use create-new and explicit file and
     /// directory synchronization. An interrupted setup may leave files and
@@ -227,15 +258,9 @@ impl crate::OneNode {
         };
         check()?;
         let saved = checkpoint::read(directory, run_id, expected_run, &check)?;
-        let run = saved
-            .restore_async(
-                &self.authority,
-                request.authority(),
-                self.authority_head_key(),
-                expected_run,
-            )
-            .await
-            .map_err(AgentJournalHostRefusal::RunCheckpoint)?;
+        let run = self
+            .restore_agent_run_checkpoint_in(request, &saved, expected_run)
+            .await?;
         check()?;
         Ok(run)
     }

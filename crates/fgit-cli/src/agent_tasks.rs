@@ -1,9 +1,9 @@
-//! Native authority-bound task reads through the concrete Beads adapter.
-//! Local operator sponsorship does not grant autonomous task or repository
-//! writes. Task text is returned explicitly as untrusted data.
+//! Authority-bound Beads reads and explicit trusted-local native task custody.
+//! Task text remains untrusted; scheduler writes never grant repository effects.
 
 #[cfg(test)]
 mod beads_tests;
+mod native;
 mod options;
 pub mod process;
 
@@ -26,6 +26,9 @@ const USAGE: &str =
   --beads-root <absolute-beads-directory> --br <absolute-br-0.7.6-executable>
   [--object-format sha1|sha256] [--expires-after-secs <1..300>]
   [--max-output-bytes <1..8388608>]
+
+Native durable task custody: fg agent task native --help
+  create, show, prepare-claim, claim, and release one explicit native task.
 
 Authenticates the current repository authority head, opens a bounded read-only
 IntentRun, and reads exactly one task from an explicitly selected Beads database.
@@ -90,6 +93,9 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
 }
 
 fn run_with(arguments: &[String], output: &mut impl Write) -> Result<u8, String> {
+    if let Some(arguments) = arguments.strip_prefix(&["native".to_owned()]) {
+        return native::run_with(arguments, output);
+    }
     if arguments == ["--help"] || arguments == ["show", "--help"] {
         writeln!(output, "{USAGE}").map_err(|error| error.to_string())?;
         return Ok(0);
