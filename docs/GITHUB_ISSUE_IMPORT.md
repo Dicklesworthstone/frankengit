@@ -349,3 +349,41 @@ See [the complete migration guide](GITHUB_ISSUE_MIGRATION_EXECUTION.md#native-de
 for the focused command and proof boundaries. These checks do not establish
 live GitHub acquisition, production TLS, hardware crash durability or complete
 FG-049/every-entrypoint acceptance.
+
+## Preserve native milestone membership
+
+Use `map-milestones` to place imported issues in existing destination milestones.
+Select an open destination milestone and its observed version for each distinct
+GitHub milestone ID in the capture. Record the full decimal GitHub ID as a
+string. For example, this private mapping selects destination milestone 7 at
+version 3 for every captured issue belonging to GitHub milestone 12345678.
+
+```json
+{
+  "schema": "frankengit-github-milestone-map-v1",
+  "capture_sha256": "<sha256 of the selected V2 or V3 capture>",
+  "mappings": [
+    { "source_milestone_id": "12345678", "destination_milestone": 7, "expected_milestone_version": 3 }
+  ]
+}
+```
+
+```sh
+node scripts/import_github_issues.mjs map-milestones \
+  --capture capture.json --map milestones.json --out mapped-v4.json
+node scripts/import_github_issues.mjs inspect --capture mapped-v4.json
+```
+
+The offline command writes a new capture. Use its path and digest when preparing
+a single import or selecting captures for a whole migration. To preserve both
+assignees and milestones, run `map-assignees` first and pin the resulting V3
+capture in the milestone map. Different source milestones require distinct
+destination numbers within each map. Source and destination issue numbers may
+differ by the selected import offset. Destination milestone numbers are absolute.
+
+The importer opens each issue, applies any mapped assignees, then sends one
+version-checked `set-milestone` request for each issue with a mapped milestone.
+It imports comments and applies the source close and lock states afterward.
+Original milestone details remain in the issue attribution. If the destination
+milestone closes or changes version, native admission can refuse membership.
+Earlier committed steps remain visible. Resume and status use the prepared keys.

@@ -2,8 +2,8 @@
 // GitHub is read-only. Native issue publication is a separately confirmed phase.
 import { pathToFileURL } from 'node:url';
 import { INVENTORY_OPERATIONS, INVENTORY_HELP, inventoryArguments, runGithubInventoryCommand } from './lib/github-issue-inventory-command.mjs';
-import { captureGithubIssues, parseCapture, issueImportSteps, mapGithubIssueAssignees,
-  CAPTURE_LIMIT, ASSIGNEE_MAP_LIMIT } from './lib/github-issue-source.mjs';
+import { captureGithubIssues, parseCapture, issueImportSteps, mapGithubIssueAssignees, mapGithubIssueMilestones,
+  CAPTURE_LIMIT, ASSIGNEE_MAP_LIMIT, MILESTONE_MAP_LIMIT } from './lib/github-issue-source.mjs';
 import { operatorError, operatorJson, operatorPath, privateRecordPath, absentRecord,
   readPrivateOperatorFile, saveOperatorRecord, recordDigest } from './lib/forge-operator-io.mjs';
 
@@ -16,6 +16,10 @@ Usage: node scripts/import_github_issues.mjs inspect --capture PRIVATE_FILE [--o
 
 Usage: node scripts/import_github_issues.mjs map-assignees
   --capture PRIVATE_V2_CAPTURE --map PRIVATE_MAPPING --out PRIVATE_NEW_V3_CAPTURE
+  [--timeout-ms 1..300000]
+
+Usage: node scripts/import_github_issues.mjs map-milestones
+  --capture PRIVATE_V2_OR_V3_CAPTURE --map PRIVATE_MAPPING --out PRIVATE_NEW_V4_CAPTURE
   [--timeout-ms 1..300000]
 
 Usage: node scripts/import_github_issues.mjs prepare
@@ -76,7 +80,7 @@ export function importArguments(args) {
   const destination = ['--workdir', '--url', '--tenant-id', '--repository-id', '--token-file', '--timeout-ms'];
   const allowed = operation === 'capture' ? ['--repository', '--issue', '--out', '--token-file', '--timeout-ms', '--max-read-bytes', '--source-retries']
     : operation === 'inspect' ? ['--capture', '--offset']
-    : operation === 'map-assignees' ? ['--capture', '--map', '--out', '--timeout-ms']
+    : ['map-assignees', 'map-milestones'].includes(operation) ? ['--capture', '--map', '--out', '--timeout-ms']
     : operation === 'prepare' ? [...destination, '--capture', '--offset']
     : ['run', 'status'].includes(operation) ? [...destination, '--confirm', '--max-mutations', ...(operation === 'run' ? ['--retry-unresolved'] : [])] : [];
   if (!allowed.length) throw operatorError('github_import_operation');
@@ -88,7 +92,7 @@ export function importArguments(args) {
   }
   const required = operation === 'capture' ? ['--repository', '--out']
     : operation === 'inspect' ? ['--capture']
-    : operation === 'map-assignees' ? ['--capture', '--map', '--out']
+    : ['map-assignees', 'map-milestones'].includes(operation) ? ['--capture', '--map', '--out']
     : ['--workdir', '--url', '--tenant-id', '--repository-id', '--token-file', operation === 'prepare' ? '--capture' : '--confirm'];
   if (required.some(k => !values.has(k)) || (operation === 'capture' && !issues.length)) throw operatorError('github_import_required_option');
   if (values.has('--source-retries') && integer(values.get('--source-retries')) > 10) throw operatorError('github_import_source_retries');
@@ -122,15 +126,20 @@ export async function runGithubImportCommand(args, signal) {
   let tokenBytes;
   try {
     const out = await privateRecordPath(values.get('--out')); await absentRecord(out); check();
-    if (operation === 'map-assignees') {
+    if (['map-assignees', 'map-milestones'].includes(operation)) {
       const input = await readPrivateOperatorFile(values.get('--capture'), CAPTURE_LIMIT, check);
-      const mapping = await readPrivateOperatorFile(values.get('--map'), ASSIGNEE_MAP_LIMIT, check);
-      const result = mapGithubIssueAssignees(input, mapping); check();
+      const milestones = operation === 'map-milestones';
+      const mapping = await readPrivateOperatorFile(values.get('--map'), milestones ? MILESTONE_MAP_LIMIT : ASSIGNEE_MAP_LIMIT, check);
+      const result = milestones ? mapGithubIssueMilestones(input, mapping) : mapGithubIssueAssignees(input, mapping);
+      check();
       const saved = await saveOperatorRecord(out, result.bytes, check);
-      return { text: operatorJson({ type: 'github_issue_assignee_mapping', path: saved.path, sha256: saved.sha256,
-        source_capture_sha256: result.capture.assignee_map.capture_sha256,
-        issues: result.capture.issues.length, mapped_users: result.capture.assignee_map.mappings.length,
-        assignment_commands: result.assignmentCommands, steps: result.steps,
+      const summary = milestones
+        ? { type: 'github_issue_milestone_mapping', mapped_milestones: result.capture.milestone_map.mappings.length,
+          membership_commands: result.membershipCommands }
+        : { type: 'github_issue_assignee_mapping', mapped_users: result.capture.assignee_map.mappings.length,
+          assignment_commands: result.assignmentCommands };
+      return { text: operatorJson({ ...summary, path: saved.path, sha256: saved.sha256,
+        source_capture_sha256: recordDigest(input), issues: result.capture.issues.length, steps: result.steps,
         network_accessed: false, mutation_submitted: false }), exitCode: 0 };
     }
     let token = null;

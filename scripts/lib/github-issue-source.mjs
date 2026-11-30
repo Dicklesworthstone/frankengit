@@ -10,8 +10,12 @@ export { API_VERSION, githubRepository } from './github-source-http.mjs';
 export const CAPTURE_SCHEMA = 'frankengit-github-issue-capture-v1';
 export const CAPTURE_SCHEMA_V2 = 'frankengit-github-issue-capture-v2';
 export const CAPTURE_SCHEMA_V3 = 'frankengit-github-issue-capture-v3';
+export const CAPTURE_SCHEMA_V4 = 'frankengit-github-issue-capture-v4';
+export const MILESTONE_MAP_SCHEMA = 'frankengit-github-milestone-map-v1';
 export const ASSIGNEE_MAP_SCHEMA = 'frankengit-github-assignee-map-v1';
-export const ASSIGNEE_MAP_LIMIT = 256 * 1024;
+const MAPPING_LIMIT = 256 * 1024;
+export const ASSIGNEE_MAP_LIMIT = MAPPING_LIMIT;
+export const MILESTONE_MAP_LIMIT = MAPPING_LIMIT;
 export const CAPTURE_LIMIT = 1024 * 1024;
 export const ISSUE_LIMIT = 100;
 export const COMMENT_LIMIT = 2000;
@@ -86,14 +90,14 @@ function selectedNumbers(v) {
 }
 function encode(value) { return Buffer.from(JSON.stringify(value) + '\n'); }
 function selectedCaptureSchema(value, mapped = false) {
-  if (value !== CAPTURE_SCHEMA && value !== CAPTURE_SCHEMA_V2 && !(mapped && value === CAPTURE_SCHEMA_V3)) fail('capture_schema');
+  if (value !== CAPTURE_SCHEMA && value !== CAPTURE_SCHEMA_V2 && !(mapped && [CAPTURE_SCHEMA_V3, CAPTURE_SCHEMA_V4].includes(value))) fail('capture_schema');
   return value;
 }
-function mapFields(value, names) {
+function mapFields(value, names, errorCode = 'assignee_map_fields') {
   object(value);
   if (![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
       Object.keys(value).length !== names.length || names.some(name => !Object.hasOwn(value, name)) ||
-      Object.values(Object.getOwnPropertyDescriptors(value)).some(d => !Object.hasOwn(d, 'value'))) fail('assignee_map_fields');
+      Object.values(Object.getOwnPropertyDescriptors(value)).some(d => !Object.hasOwn(d, 'value'))) fail(errorCode);
 }
 function assigneeMap(value, capture, originalDigest) {
   mapFields(value, ['schema', 'capture_sha256', 'mappings']);
@@ -124,6 +128,25 @@ function assigneeMap(value, capture, originalDigest) {
   if (encode(checked).length > ASSIGNEE_MAP_LIMIT) fail('assignee_map_limit');
   return checked;
 }
+function milestoneMap(value, issues, captureDigest) {
+  mapFields(value, ['schema', 'capture_sha256', 'mappings'], 'milestone_map_fields');
+  if (value.schema !== MILESTONE_MAP_SCHEMA || value.capture_sha256 !== captureDigest) fail('milestone_map_capture');
+  const selected = new Set(issues.flatMap(issue => issue.milestone ? [issue.milestone.id] : []));
+  if (!Array.isArray(value.mappings) || value.mappings.length !== selected.size) fail('milestone_map_population');
+  const destinations = new Set();
+  const mappings = value.mappings.map(row => {
+    mapFields(row, ['source_milestone_id', 'destination_milestone', 'expected_milestone_version'], 'milestone_map_fields');
+    if (!selected.delete(row.source_milestone_id)) fail('milestone_map_population');
+    const number = natural(row.destination_milestone, 'destination milestone', 1);
+    const version = natural(row.expected_milestone_version, 'expected milestone version', 1);
+    if (destinations.has(number)) fail('duplicate_destination_milestone');
+    destinations.add(number);
+    return { source_milestone_id: row.source_milestone_id, destination_milestone: number,
+      expected_milestone_version: version };
+  }).sort((a, b) => BigInt(a.source_milestone_id) < BigInt(b.source_milestone_id) ? -1 : 1);
+  return { schema: MILESTONE_MAP_SCHEMA, capture_sha256: captureDigest, mappings };
+}
+
 export function captureBytes(value) {
   object(value); const source = object(value.source), repository = githubRepository(source.repository);
   const schema = selectedCaptureSchema(value.schema, true), issues = value.issues;
@@ -147,11 +170,15 @@ export function captureBytes(value) {
       });
       return issue;
     }) };
-  if (schema === CAPTURE_SCHEMA_V3) {
+  if (schema === CAPTURE_SCHEMA_V3 || (schema === CAPTURE_SCHEMA_V4 && Object.hasOwn(value, 'assignee_map'))) {
     // Reconstruct the original canonical V2 capture on every read. A changed
     // source, issue population or comment cannot reuse an old mapping consent.
     const original = encode({ ...checked, schema: CAPTURE_SCHEMA_V2 });
     checked.assignee_map = assigneeMap(value.assignee_map, checked, recordDigest(original));
+  }
+  if (schema === CAPTURE_SCHEMA_V4) {
+    const predecessor = { ...checked, schema: checked.assignee_map ? CAPTURE_SCHEMA_V3 : CAPTURE_SCHEMA_V2 };
+    checked.milestone_map = milestoneMap(value.milestone_map, checked.issues, recordDigest(encode(predecessor)));
   }
   const bytes = encode(checked);
   if (bytes.length > CAPTURE_LIMIT) fail('capture_bytes');
@@ -165,20 +192,20 @@ export function parseCapture(bytes) {
   if (!captureBytes(v).equals(Buffer.from(bytes))) fail('noncanonical_capture');
   return v;
 }
+function parseMapping(input, kind) {
+  if (!(input instanceof Uint8Array) || !(input.buffer instanceof ArrayBuffer) ||
+      !input.length || input.length > MAPPING_LIMIT) fail(`${kind}_map_limit`);
+  try {
+    return parseExactJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input));
+  } catch { fail(`${kind}_map_json`); }
+}
 // Offline, create-only callers save the returned bytes under a NEW pin. Neither
 // a source login nor an imported actor can choose a native assignment implicitly.
 export function mapGithubIssueAssignees(input, mappingInput) {
   if (!(input instanceof Uint8Array) || !(input.buffer instanceof ArrayBuffer) || input.length > CAPTURE_LIMIT) fail('capture_bytes');
-  if (!(mappingInput instanceof Uint8Array) || !(mappingInput.buffer instanceof ArrayBuffer) ||
-      !mappingInput.length || mappingInput.length > ASSIGNEE_MAP_LIMIT) fail('assignee_map_limit');
   const originalBytes = Buffer.from(input), original = parseCapture(originalBytes);
   if (original.schema !== CAPTURE_SCHEMA_V2) fail('assignee_map_requires_v2');
-  let supplied;
-  try {
-    // Reuse the closed custody parser: duplicate decoded keys and inexact
-    // counters must not disappear before mapping validation. Pretty JSON works.
-    supplied = parseExactJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(mappingInput)));
-  } catch { fail('assignee_map_json'); }
+  const supplied = parseMapping(mappingInput, 'assignee');
   const mapping = assigneeMap(supplied, original, recordDigest(originalBytes));
   const capture = { ...original, schema: CAPTURE_SCHEMA_V3, assignee_map: mapping };
   const bytes = captureBytes(capture), steps = issueImportSteps(capture);
@@ -187,6 +214,18 @@ export function mapGithubIssueAssignees(input, mappingInput) {
   return { bytes, capture, steps: steps.length,
     assignmentCommands: steps.filter(step => step.action === 'assign').length };
 }
+export function mapGithubIssueMilestones(input, mappingInput) {
+  if (!(input instanceof Uint8Array) || !(input.buffer instanceof ArrayBuffer) || input.length > CAPTURE_LIMIT) fail('capture_bytes');
+  const bytes = Buffer.from(input), original = parseCapture(bytes);
+  if (![CAPTURE_SCHEMA_V2, CAPTURE_SCHEMA_V3].includes(original.schema)) fail('milestone_map_requires_v2_or_v3');
+  const supplied = parseMapping(mappingInput, 'milestone');
+  const mapping = milestoneMap(supplied, original.issues, recordDigest(bytes));
+  const capture = { ...original, schema: CAPTURE_SCHEMA_V4, milestone_map: mapping };
+  const output = captureBytes(capture), steps = issueImportSteps(capture);
+  return { bytes: output, capture, steps: steps.length,
+    membershipCommands: steps.filter(step => step.action === 'set-milestone').length };
+}
+
 function provenance(source, issue, comment = null) {
   const row = comment ?? issue;
   const metadata = { source_repository_id: source.repository_id, source_issue_id: issue.id,
@@ -200,7 +239,10 @@ function provenance(source, issue, comment = null) {
 }
 export function issueImportSteps(value, offset = 0) {
   captureBytes(value); natural(offset, 'target number offset');
-  const assignees = value.schema === CAPTURE_SCHEMA_V3
+  const milestones = value.schema === CAPTURE_SCHEMA_V4
+    ? new Map(value.milestone_map.mappings.map(row => [row.source_milestone_id, row])) : null;
+  const assignees = value.schema === CAPTURE_SCHEMA_V3 ||
+    (value.schema === CAPTURE_SCHEMA_V4 && Object.hasOwn(value, 'assignee_map'))
     ? new Map(value.assignee_map.mappings.map(row => [row.source_user_id, row.destination_principal_id])) : null;
   const steps = [];
   for (const issue of value.issues) {
@@ -215,6 +257,11 @@ export function issueImportSteps(value, offset = 0) {
     if (assignees && issue.assignees.length) add('assign', {
       assignees: issue.assignees.map(actor => assignees.get(actor.id)),
     }, issue.html_url);
+    if (milestones && issue.milestone) {
+      const target = milestones.get(issue.milestone.id);
+      add('set-milestone', { milestone: target.destination_milestone,
+        expected_milestone_version: target.expected_milestone_version }, issue.html_url);
+    }
     for (const comment of issue.comments) add('comment', { body: provenance(value.source, issue, comment) }, comment.html_url);
     if (issue.state === 'closed') add('close', {}, issue.html_url);
     // V1's commands, provenance and retry identities are frozen. New V2

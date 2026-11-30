@@ -14,4 +14,5 @@ node --test --test-concurrency=1 tests/operator/github_issue_capture_migration.t
   tests/operator/github_issue_lock_capture.test.mjs \
   tests/operator/github_issue_lock_migration.test.mjs \
   tests/operator/github_issue_assignee_mapping.test.mjs \
-  tests/operator/github_issue_assignee_migration.test.mjs
+  tests/operator/github_issue_assignee_migration.test.mjs \
+  tests/operator/github_issue_milestone_mapping.test.mjs
