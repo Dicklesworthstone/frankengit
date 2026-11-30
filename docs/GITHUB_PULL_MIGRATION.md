@@ -43,9 +43,13 @@ Pagination links may select only the next page of the same stream and selected
 repository (including its numeric repository alias); requests are constructed
 locally, never by following arbitrary response URLs. Discussion and inline counts
 must match the bracketing metadata. Duplicate records, invalid continuations and
-disagreement with those counts refuse. Reviews have no independent total-count
-proof beyond the source pagination contract. Source reads use the existing API version and source HTTP/byte/deadline
-limits. No automatic source retry, attachment download or fork traversal occurs.
+disagreement with those counts refuse. GitHub does not report a submitted-review count. On a full
+100-review page the collector requests the next page even when the Link header
+is absent. A full comment page also triggers a probe when the advertised comment
+count indicates more records. Each probe spends the same request, byte and time
+budgets as the original read. Review IDs, reply IDs and inline comments’ parent
+review IDs retain their exact decimal values through capture and import.
+Source reads use the existing API version and source HTTP/byte/deadline limits. No automatic source retry, attachment download or fork traversal occurs.
 
 ## Prepare a native destination plan
 

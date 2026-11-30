@@ -83,3 +83,29 @@ test('offline package rejects unknown fields, edits, BOM and duplicate-key encod
   assert.throws(()=>parseGithubPullCapture(Buffer.alloc(L.bytes+1)));
   assert(githubPullCaptureBytes(r.capture).equals(r.bytes));
 });
+
+test('full pages without Link retain every discussion, submitted review and inline comment',async t=>{
+  const f=await githubPeer(t,{discussions:101,reviews:201,inlines:101,alter:state=>{state.link=null;}});
+  const captured=await captureGithubPulls(f.options);
+  const pull=captured.capture.pulls[0];
+  assert.deepEqual([pull.discussion.length,pull.reviews.length,pull.inline.length],[101,201,101]);
+  assert.equal(f.calls.filter(c=>c.kind==='reviews'&&c.page===3).length,2);
+});
+
+test('an exact-full final review page requires a budgeted empty probe in both observations',async t=>{
+  const f=await githubPeer(t,{reviews:100}),captured=await captureGithubPulls(f.options);
+  assert.equal(captured.capture.pulls[0].reviews.length,100);
+  assert.equal(f.calls.filter(c=>c.kind==='reviews'&&c.page===2).length,2);
+  await assert.rejects(captureGithubPulls({...f.options,maxRequests:captured.statistics.requests-1}),/request_limit/);
+});
+
+test('inline review and reply references preserve full-width numeric IDs on the wire',async t=>{
+  const f=await githubPeer(t,{alter:state=>{
+    if(state.kind!=='inline')return;
+    state.value[0].pull_request_review_id=JSON.rawJSON('18446744073709551615');
+    state.value[0].in_reply_to_id=JSON.rawJSON('9007199254740993');
+  }});
+  const r=await captureGithubPulls(f.options), comment=parseGithubPullCapture(r.bytes).pulls[0].inline[0];
+  assert.equal(comment.pull_request_review_id,'18446744073709551615');
+  assert.equal(comment.in_reply_to_id,'9007199254740993');
+});

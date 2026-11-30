@@ -30,7 +30,7 @@ function githubJson(bytes) {
       if (typeof value !== 'number') return value;
       const raw = context?.source;
       if (typeof raw !== 'string' || !/^(0|[1-9][0-9]*)$/.test(raw)) fail('numeric_wire_value');
-      if (key === 'id') return githubIdentity(raw);
+      if (key === 'id' || key === 'pull_request_review_id' || key === 'in_reply_to_id') return githubIdentity(raw);
       return integer(value, 0, Number.MAX_SAFE_INTEGER, 'numeric_wire_value');
     });
   } catch (error) {

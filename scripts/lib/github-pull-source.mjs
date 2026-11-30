@@ -191,8 +191,17 @@ export function createGithubPullCaptureSession(raw) {
             if(!Array.isArray(value)||value.length>100)fail('page');count+=value.length;if(count>L.records)fail('record_limit');
             const rows=value.map(r=>NORMALIZE[kind](r,selected.full_name,n));entry[kind].push(...rows);
             if(encodeGithubPulls([...pulls,entry]).length>L.bytes)fail('capture_bytes');
-            if(!hasNext(link,path,selected.id,n,kind,page))break;
-            if(value.length!==100)fail('incomplete_page');page++;
+            const next = hasNext(link,path,selected.id,n,kind,page);
+            if (value.length < 100) {
+              if (next) fail('incomplete_page');
+              break;
+            }
+            // GitHub supplies counts for both comment streams, but none for
+            // submitted reviews. A missing Link on a full review page cannot
+            // establish completion. Probe the next constructed page in-budget.
+            const expected = kind === 'discussion' ? pull.comments : pull.review_comments;
+            if (!next && kind !== 'reviews' && entry[kind].length >= expected) break;
+            page++;
           }
         }
         if(!isDeepStrictEqual(pull,metadata((await owner.get(`${root}/pulls/${n}`)).value,selected,n)))fail('source_changed');
