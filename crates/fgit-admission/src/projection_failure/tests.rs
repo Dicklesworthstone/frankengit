@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn native_object_read_limits_and_interruption_are_not_missing_evidence() {
+    for (error, expected) in [
+        (
+            PackError::DeadlineExceeded,
+            RefusalCode::CancellationInProgress,
+        ),
+        (
+            PackError::ObjectSizeLimit {
+                actual: 2,
+                limit: 1,
+            },
+            RefusalCode::ResourceBudgetExceeded,
+        ),
+        (
+            PackError::AllocationFailed { requested: 4096 },
+            RefusalCode::ResourceBudgetExceeded,
+        ),
+    ] {
+        assert_eq!(
+            ProjectionFailure::from_object_read(error.into()),
+            ProjectionFailure::Unavailable(expected),
+        );
+    }
+    let missing = fgit_types::GitOidSha1::from_bytes([0x41; 20]).into();
+    assert_eq!(
+        ProjectionFailure::from_object_read(PackWriteError::MissingCanonicalObject(missing)),
+        ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing),
+    );
+}
+
 fn wrapped(failure: AuthorityFailure) -> Vec<AdmissionError> {
     let mut errors = vec![
         AdmissionError::Authority(failure),

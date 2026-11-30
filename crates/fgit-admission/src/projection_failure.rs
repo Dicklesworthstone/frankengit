@@ -1,14 +1,39 @@
-//! Keep an interrupted authority operation distinct from malformed evidence at
-//! the projection boundary. These conversions are for preparation only: the
+//! Keep interrupted or resource-limited reads distinct from malformed evidence
+//! at the projection boundary. These conversions are for preparation only: the
 //! publisher retains the full authority error after a possible head CAS.
 
 use fgit_authority::{
     AmbiguityReason, AuthorityFailure, AuthorityRefusal, CapabilityRevocationAuthorityFailure,
     CapabilityRevocationTransitionRefusal, ImmutableBatchFailure, OutcomeFailure, SealFailure,
 };
+use fgit_pack::{PackError, PackWriteError};
 use fgit_types::RefusalCode;
 
 use crate::{AdmissionError, ProjectionFailure};
+
+impl ProjectionFailure {
+    /// Retain the typed cause of a failed canonical object read during
+    /// pre-publication validation. A size limit or failed allocation says
+    /// nothing about whether the selected object exists.
+    ///
+    /// Callers must first check their request context and any source-specific
+    /// budget exhaustion: a source may use `DeadlineExceeded` to stop work
+    /// after either cancellation or a runtime budget checkpoint. Those exact
+    /// context reasons take precedence over this source-only classification.
+    #[must_use]
+    pub const fn from_object_read(error: PackWriteError) -> Self {
+        let code = match error {
+            PackWriteError::Pack(PackError::DeadlineExceeded) => {
+                RefusalCode::CancellationInProgress
+            }
+            PackWriteError::Pack(
+                PackError::ObjectSizeLimit { .. } | PackError::AllocationFailed { .. },
+            ) => RefusalCode::ResourceBudgetExceeded,
+            _ => RefusalCode::EvidenceMissing,
+        };
+        Self::Unavailable(code)
+    }
+}
 
 impl AdmissionError {
     /// Convert a failed pre-publication dependency into a nonterminal projection

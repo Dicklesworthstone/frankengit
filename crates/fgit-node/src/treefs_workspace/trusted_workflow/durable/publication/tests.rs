@@ -301,6 +301,63 @@ fn publish(node: &OneNode, record: &WorkflowCheckRecord, key: &[u8]) -> (TxId, T
 }
 
 #[test]
+fn workflow_object_read_limit_preserves_evidence_and_allows_the_original_retry() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let temp = Temp::new();
+        let (mut node, _, run) = run_fixture(&temp, format, false);
+        let record = submitted_record(&run);
+        let before = materialize(&node);
+        let journal_before = fs::read(run.run_directory.join("check-proposals.journal")).unwrap();
+        let maximum = node.max_object_bytes;
+        node.max_object_bytes = 1;
+        let limited = node
+            .runtime()
+            .block_on(node.admit_trusted_workflow_check_in(
+                &node.request_context(),
+                &session(b"bounded-workflow-check"),
+                &record,
+                Default::default(),
+            ));
+        node.max_object_bytes = maximum;
+        assert!(
+            matches!(
+                &limited,
+                Err(NodeReceiveTransportRefusal::Admission(error))
+                    if matches!(
+                        error.as_ref(),
+                        AdmissionError::AsyncProjectionUnavailable(
+                            RefusalCode::ResourceBudgetExceeded
+                        )
+                    )
+            ),
+            "{format:?}: {limited:?}",
+        );
+        assert_eq!(materialize(&node).basis(), before.basis());
+        assert_eq!(
+            fs::read(run.run_directory.join("check-proposals.journal")).unwrap(),
+            journal_before
+        );
+
+        let committed = publish(&node, &record, b"bounded-workflow-check");
+        assert!(matches!(
+            committed.1.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let after = materialize(&node);
+        assert_eq!(
+            after.basis().generation().get(),
+            before.basis().generation().get() + 1
+        );
+        assert_eq!(
+            publish(&node, &record, b"bounded-workflow-check"),
+            committed
+        );
+        assert_eq!(materialize(&node).basis(), after.basis());
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn actual_publication_survives_reopen_with_exact_evidence_and_no_branch_or_policy_change() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let temp = Temp::new();

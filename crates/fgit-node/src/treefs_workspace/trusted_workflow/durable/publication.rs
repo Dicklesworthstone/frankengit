@@ -16,7 +16,6 @@ use fgit_forge::event::workflow_check::{
     MAX_CHECK_EVIDENCE_BYTES, WorkflowCheckConclusion, WorkflowCheckRecord,
 };
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParsedObject, parse_object_body};
-use fgit_pack::{PackError, PackWriteError};
 use fgit_runner::Commitment;
 use fgit_runner::coordinator::delivery::CheckDeliveryBatch;
 use fgit_runner::coordinator::delivery::journal::history::{
@@ -313,16 +312,9 @@ impl workflow_checks::WorkflowCheckProjection<FsqliteAuthorityStore>
                             ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded),
                         ));
                     }
-                    loaded.map_err(|error| {
-                        let code = match error {
-                            PackWriteError::Pack(
-                                PackError::ObjectSizeLimit { .. }
-                                | PackError::AllocationFailed { .. },
-                            ) => RefusalCode::ResourceBudgetExceeded,
-                            _ => RefusalCode::EvidenceMissing,
-                        };
-                        NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(code))
-                    })
+                    loaded
+                        .map_err(ProjectionFailure::from_object_read)
+                        .map_err(NodeWorkspaceRefusal::MergeValidation)
                 };
                 let receipt = ancestor::select_with(
                     self.node.object_format,
@@ -356,8 +348,7 @@ impl workflow_checks::WorkflowCheckProjection<FsqliteAuthorityStore>
                 RefusalCode::ResourceBudgetExceeded,
             ));
         }
-        let (kind, body) =
-            result.map_err(|_| ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing))?;
+        let (kind, body) = result.map_err(ProjectionFailure::from_object_read)?;
         if kind != ObjectType::Commit {
             return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
         }

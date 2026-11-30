@@ -256,6 +256,55 @@ fn unchanged_code(before: &MaterializedAdmission, after: &MaterializedAdmission)
 }
 
 #[test]
+fn object_read_limit_is_retryable_and_never_publishes_a_missing_evidence_decision() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let mut node = node(&scratch, format);
+        let f = fixture(&node, &scratch, format);
+        let open = command(&f, 1);
+        let before = snapshot(&node);
+        let maximum = node.max_object_bytes;
+
+        // The imported commits exist and are canonical. Only this attempt's
+        // native object reader is too small to load them for PR validation.
+        node.max_object_bytes = 1;
+        let limited = apply(&node, &open, "bounded-object-open");
+        node.max_object_bytes = maximum;
+        assert!(
+            matches!(
+                &limited,
+                Err(NodeReceiveTransportRefusal::Admission(error))
+                    if matches!(
+                        error.as_ref(),
+                        AdmissionError::AsyncProjectionUnavailable(
+                            RefusalCode::ResourceBudgetExceeded
+                        )
+                    )
+            ),
+            "{format:?}: {limited:?}",
+        );
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        assert!(page(&node, 0, 100, None).unwrap().pull_requests.is_empty());
+
+        // Keep the exact command and idempotency key: the unavailable attempt
+        // must leave room for one later canonical decision and stable retries.
+        let committed = accepted(apply(&node, &open, "bounded-object-open"));
+        let after = snapshot(&node);
+        assert_eq!(
+            after.basis().generation().get(),
+            before.basis().generation().get() + 1
+        );
+        assert_eq!(
+            apply(&node, &open, "bounded-object-open").unwrap(),
+            committed
+        );
+        assert_eq!(snapshot(&node).basis(), after.basis());
+        assert_eq!(page(&node, 0, 100, None).unwrap().pull_requests.len(), 1);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn real_open_update_close_and_reopen_preserve_code_and_original_outcomes() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();

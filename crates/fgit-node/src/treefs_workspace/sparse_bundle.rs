@@ -362,12 +362,7 @@ const fn parse_failure(error: PackError) -> ProjectionFailure {
     }
 }
 const fn source_failure(error: PackWriteError) -> ProjectionFailure {
-    match error {
-        PackWriteError::Pack(PackError::DeadlineExceeded) => {
-            ProjectionFailure::Unavailable(RefusalCode::CancellationInProgress)
-        }
-        _ => ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing),
-    }
+    ProjectionFailure::from_object_read(error)
 }
 
 #[cfg(test)]

@@ -288,8 +288,7 @@ impl PullRequestProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
                     RefusalCode::ResourceBudgetExceeded,
                 ));
             }
-            let (kind, body) =
-                result.map_err(|_| ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing))?;
+            let (kind, body) = result.map_err(ProjectionFailure::from_object_read)?;
             if kind != ObjectType::Commit {
                 return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
             }

@@ -1080,8 +1080,7 @@ impl NodeNativeMergeProjection<'_> {
                 }
                 self.merge_checkpoint(cx)
                     .map_err(ProjectionFailure::Unavailable)?;
-                let (kind, body) =
-                    read.map_err(|_| ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing))?;
+                let (kind, body) = read.map_err(ProjectionFailure::from_object_read)?;
                 let ParsedObject::Commit(commit) = parse_object_body(
                     ObjectType::Commit,
                     &body,

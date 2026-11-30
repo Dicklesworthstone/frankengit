@@ -469,8 +469,19 @@ impl<S: CanonicalObjectSource, L: FnMut() -> bool> Walk<'_, S, L> {
         let structural_directory = self.source_publication
             && matches!(
                 (before, after),
-                (None, Some(Entry { mode: 0o040_000, .. }))
-                    | (Some(Entry { mode: 0o040_000, .. }), None)
+                (
+                    None,
+                    Some(Entry {
+                        mode: 0o040_000,
+                        ..
+                    })
+                ) | (
+                    Some(Entry {
+                        mode: 0o040_000,
+                        ..
+                    }),
+                    None
+                )
             );
         if !only_subtree_identity && !structural_directory {
             self.record_changed_path(&path)?;
@@ -568,13 +579,5 @@ const fn native_failure(error: PackError) -> ProjectionFailure {
     }
 }
 const fn source_failure(error: PackWriteError) -> ProjectionFailure {
-    match error {
-        PackWriteError::Pack(PackError::DeadlineExceeded) => {
-            ProjectionFailure::Unavailable(RefusalCode::CancellationInProgress)
-        }
-        PackWriteError::Pack(
-            PackError::ObjectSizeLimit { .. } | PackError::AllocationFailed { .. },
-        ) => budget(),
-        _ => ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing),
-    }
+    ProjectionFailure::from_object_read(error)
 }

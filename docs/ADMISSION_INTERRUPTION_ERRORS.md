@@ -32,6 +32,16 @@ The conversion inspects the error that actually occurred. It does not poll the
 current clock to relabel a detected corrupt frame as cancellation. Exact native
 budget dimensions already translated by their owning adapter remain unchanged.
 
+Canonical object reads use the shared `ProjectionFailure::from_object_read`
+conversion at native PR, review, merge, sparse-bundle and workflow-check
+preparation boundaries. `PackError::ObjectSizeLimit` and `AllocationFailed`
+remain `ResourceBudgetExceeded`; `DeadlineExceeded` remains
+`CancellationInProgress`. A valid selected commit that exceeds a bounded reader
+is not missing evidence. The adapters retain their request-context and native
+budget checks before this conversion, so a source that stops at a runtime
+checkpoint does not replace the more precise context reason. An actual absent
+canonical object keeps its existing `EvidenceMissing` classification.
+
 ## Publication and retry
 
 This conversion applies only while preparing a projection, before a new head CAS.
@@ -71,6 +81,17 @@ checks that another retry returns that one original decision. The existing
 native merge fault campaign independently covers lost requests and responses
 around head CAS.
 
+The file-backed native PR, candidate-review and workflow-check tests import
+valid Git objects in both hash domains, then lower the node's object-read
+ceiling below the selected commit size. Each attempt returns nonterminal
+`ResourceBudgetExceeded` without advancing the authority head or publishing
+metadata. Restoring the ceiling lets the same command and idempotency key
+commit once; another retry recovers that original outcome. The workflow case
+uses the existing trusted local execution fixture and verifies that refusal
+preserves the retained check journal. The shared mapper also covers allocation
+failure, interruption and genuinely missing source objects without allocating
+an intentionally oversized buffer.
+
 Relevant repository-owned tests are:
 
 ```sh
@@ -80,6 +101,7 @@ cargo test --locked -p fgit-admission --lib policy_configuration::tests
 cargo test --locked -p fgit-admission --test async_admission_equivalence
 cargo test --locked -p fgit-admission --test native_merge_delivery_faults
 cargo test --locked -p fgit-node --lib tests::admission_projection
+cargo test --locked -p fgit-node --lib object_read_limit
 ```
 
 These tests are native and reference-store regression coverage, not an

@@ -316,6 +316,49 @@ fn code_unchanged(before: &MaterializedAdmission, after: &MaterializedAdmission)
 }
 
 #[test]
+fn review_object_read_limit_preserves_the_request_for_a_live_retry() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let mut f = fixture(&scratch, format);
+        let before = snapshot(&f.node);
+        let maximum = f.node.max_object_bytes;
+        f.node.max_object_bytes = 1;
+        let limited = vote(&f.node, &f.command, Some(&f.bundle), 3, "bounded-review");
+        f.node.max_object_bytes = maximum;
+        assert!(
+            matches!(
+                &limited,
+                Err(NodeReceiveTransportRefusal::Admission(error))
+                    if matches!(
+                        error.as_ref(),
+                        AdmissionError::AsyncProjectionUnavailable(
+                            RefusalCode::ResourceBudgetExceeded
+                        )
+                    )
+            ),
+            "{format:?}: {limited:?}",
+        );
+        assert_eq!(snapshot(&f.node).basis(), before.basis());
+        assert!(page(&f.node, None, 100, None).unwrap().reviews.is_empty());
+
+        let accepted =
+            committed(&vote(&f.node, &f.command, Some(&f.bundle), 3, "bounded-review").unwrap());
+        let after = snapshot(&f.node);
+        assert_eq!(
+            after.basis().generation().get(),
+            before.basis().generation().get() + 1
+        );
+        assert_eq!(
+            vote(&f.node, &f.command, None, 3, "bounded-review").unwrap(),
+            accepted
+        );
+        assert_eq!(snapshot(&f.node).basis(), after.basis());
+        assert_eq!(page(&f.node, None, 100, None).unwrap().reviews.len(), 1);
+        f.node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn review_then_publish_both_formats_preserves_code_until_the_coupled_merge() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();

@@ -574,9 +574,7 @@ impl ReviewProjection<FsqliteAuthorityStore> for ReviewOwner<'_> {
                             RefusalCode::ResourceBudgetExceeded,
                         ));
                     }
-                    let (kind, bytes) = value.map_err(|_| {
-                        ProjectionFailure::Unavailable(RefusalCode::EvidenceMissing)
-                    })?;
+                    let (kind, bytes) = value.map_err(ProjectionFailure::from_object_read)?;
                     if kind != ObjectType::Commit {
                         return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
                     }
