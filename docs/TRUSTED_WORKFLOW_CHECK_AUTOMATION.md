@@ -57,10 +57,20 @@ node scripts/fg_workflow_checks.mjs once \
   --principal-id 55555555555555555555555555555555 --trusted-local
 ```
 
-The publisher reads completed watcher records only. Queued or uncertain execution
+Ordinary publisher passes read completed watcher records only. Queued or uncertain execution
 is not treated as complete. A safely stopped dispatch can contribute observations
 for its settled, executed children; selected but unstarted workflows produce no
 synthetic checks. A dispatch with no matching definitions produces no check.
+
+For a completed native dispatch whose watcher lost its reply, add
+`--reconcile-completed` to `once` using the original watcher and publisher
+configuration. This runs the existing bounded watcher reconciliation before
+preparing new publication plans. With a retained watcher owner, the original
+native finalization record must match the saved report. The watcher lock stays
+in place, and the publisher uses the original run identity, evidence and
+publication keys. An execution still unresolved after reconciliation gives
+exit 3. A lost publication reply still requires explicit `resume` or outcome
+recovery with the original key.
 
 ## Exact preparation and publication
 

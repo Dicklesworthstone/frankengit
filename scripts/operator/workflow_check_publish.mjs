@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { configuration as watchConfiguration, status as watchStatus, dispatchReport } from './workflow_watch.mjs';
+import { configuration as watchConfiguration, status as watchStatus, reconcile as reconcileWatch, dispatchReport } from './workflow_watch.mjs';
 import { absolute, contains, directory, executable, fail, lock, names, parseJson, readPrivate, runNative, writeNew } from './workflow_watch_io.mjs';
 import { encode, sha256, hex, record, keys, integer, text, digest, principal, oid, pin,
   conclusion, journalConclusion, historyPage, jobKey, validateJob, publication, validateTerminal } from './workflow_check_protocol.mjs';
@@ -327,9 +327,22 @@ async function sweep(config, options) {
   for (const group of groups) if (!await processGroup(group)) return stopped();
   if (!options.resume && !cx.signal?.aborted) {
     let watched;
-    try { watched = await watchStatus(config.watch, checkpoint); }
-    catch (error) {
-      if (!cx.signal?.aborted || !Object.is(error, cx.signal.reason)) throw error;
+    try {
+      if (options.reconcileCompleted) {
+        watched = await reconcileWatch(config.watch, {
+          signal: cx.signal, timeoutMs: Math.min(cx.remaining(), 30_000),
+        });
+        if (watched.records.some(row => row.state === 'execution_unknown')) {
+          fail('Original watcher execution is unresolved. Retain its custody and inspect native finalization.');
+        }
+      } else {
+        watched = await watchStatus(config.watch, checkpoint);
+      }
+    } catch (error) {
+      if (!cx.signal?.aborted || !Object.is(error, cx.signal.reason)) {
+        if (options.reconcileCompleted && lastTerminal) error.retained_terminal = lastTerminal;
+        throw error;
+      }
     }
     for (const row of watched?.records ?? []) {
       if (['execution_unknown', 'queued'].includes(row.state) || groups.some(group => group.plan.watch_id === row.id)) continue;
@@ -346,12 +359,15 @@ export async function once(config, options = {}) {
   options = { ...options };
   config = configuration(config);
   if (options.resume !== undefined && typeof options.resume !== 'boolean') fail('Invalid publication resume choice.');
+  if (options.reconcileCompleted !== undefined && typeof options.reconcileCompleted !== 'boolean') fail('Invalid watcher reconciliation choice.');
+  if (options.resume && options.reconcileCompleted) fail('Saved publication resume cannot reconcile watcher completion.');
   return owned(config, () => sweep(config, options));
 }
 export async function serve(config, options = {}) {
   options = { ...options };
   config = configuration(config);
   if (options.resume !== undefined) fail('Continuous publishing never retries an uncertain submission. Use explicit resume.');
+  if (options.reconcileCompleted !== undefined) fail('Watcher completion reconciliation requires one-shot publication.');
   const pollMs = integer(options.pollMs ?? 1000, 100, 60_000), maxPolls = integer(options.maxPolls ?? 1_000_000, 1, 1_000_000);
   return owned(config, async () => {
     let polls = 0, publications = 0, last = null;

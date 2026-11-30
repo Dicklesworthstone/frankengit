@@ -1,7 +1,7 @@
 // Real files, child ownership and CLI; native-schema peers are NOT the Rust node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, open, readFile, writeFile, rm, readdir, unlink, symlink, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, lstat, readFile, writeFile, rm, readdir, unlink, symlink, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -82,6 +82,53 @@ const multiple = { execution_patch: { jobs: [
   { id: 'first', outcome: 'succeeded', steps: [], failure: null },
   { id: 'second', outcome: 'succeeded', steps: [], failure: null },
 ] } };
+
+for (const format of ['sha1', 'sha256']) {
+  test(`${format}: explicit reconciliation publishes the original finalized check without releasing the watcher`, LINUX_WORKFLOW, async t => {
+    const f = await fixture(t, format), run = await f.run();
+    const id = run.observation.id, owner = join(f.watch.state_directory, 'owner.lock');
+    const report = join(run.observation.native_directory, 'report.json');
+    const finalization = join(run.observation.native_directory, 'finalization.json');
+    const custody = join(run.directory, 'custody.json');
+    const retained = await Promise.all([report, finalization, custody].map(path => readFile(path)));
+    await mkdir(owner, { mode: 0o700 });
+    const originalOwner = await lstat(owner);
+    for (const kind of ['reply', 'result']) await unlink(join(f.watch.state_directory, `${kind}-${id}.json`));
+    assert.equal((await once(f.config)).publications, 0);
+    assert.equal((await watchStatus(f.watch)).records[0].state, 'execution_unknown');
+
+    const recovered = await child(f, 'once', ['--reconcile-completed']).done;
+    assert.equal(recovered.code, 0, recovered.errors);
+    const rows = recovered.output.trim().split('\n').map(JSON.parse);
+    assert.equal(rows[0].outcome, 'committed');
+    assert.equal(rows[0].watch_id, id);
+    assert.equal(rows.at(-1).publications, 1);
+    assert.equal((await watchStatus(f.watch)).records[0].state, 'observed_succeeded');
+    assert.equal((await lstat(owner)).ino, originalOwner.ino);
+    assert.deepEqual(await Promise.all([report, finalization, custody].map(path => readFile(path))), retained);
+    assert.equal((await once(f.config, { reconcileCompleted: true })).publications, 0);
+    assert.equal((await f.lines('published.ndjson')).length, 1);
+    assert.equal((await f.lines('effects.ndjson')).length, 1);
+  });
+}
+
+test('explicit reconciliation refuses missing or changed finalization before preparing a check', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { drop_stdout: true });
+  await assert.rejects(execute(f.watch), /Dispatch unresolved/);
+  const { records: [pending] } = await watchStatus(f.watch);
+  const finalization = join(pending.native_directory, 'finalization.json'), original = await json(finalization);
+  await unlink(finalization);
+  const missing = await child(f, 'once', ['--reconcile-completed']).done;
+  assert.equal(missing.code, 3, missing.errors);
+  assert.match(missing.errors, /execution is unresolved/);
+
+  await save(finalization, { ...original, report_sha256: '0'.repeat(64) });
+  await assert.rejects(once(f.config, { reconcileCompleted: true }), /differs from its finalization record/);
+  assert.equal((await watchStatus(f.watch)).records[0].state, 'execution_unknown');
+  assert.deepEqual((await status(f.config)).runs, []);
+  assert.equal((await f.lines('published.ndjson')).length, 0);
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
 for (const format of ['sha1', 'sha256']) {
   test(`${format}: artifact pipeline publication matches the immutable contract without treating output receipts as marker fields`, LINUX_WORKFLOW, async t => {
     const f = await fixture(t, format, { execution_patch: { jobs: [
@@ -137,7 +184,9 @@ for (const format of ['sha1', 'sha256']) {
     await assert.rejects(once(f.config));
     assert.equal((await status(f.config)).runs[0].unknown, 1);
     const count = (await f.lines('calls.ndjson')).length;
-    await assert.rejects(once(f.config), /unresolved/); assert.equal((await f.lines('calls.ndjson')).length, count);
+    await assert.rejects(once(f.config), /unresolved/);
+    await assert.rejects(once(f.config, { reconcileCompleted: true }), /Original check publication unresolved/);
+    assert.equal((await f.lines('calls.ndjson')).length, count);
     await f.set({ drop_publication: false, commit: 'e'.repeat(format === 'sha1' ? 40 : 64) });
     assert.equal((await once(f.config, { resume: true })).runs[0].committed, 1);
     const calls = (await f.lines('calls.ndjson')).filter(args => args[1] === 'publish');
@@ -506,6 +555,8 @@ test('CLI rejects implicit publication, duplicate options and invalid budgets be
   const f = await fixture(t); await f.run();
   for (const [operation, extra] of [['once', ['--poll-millis', '100']], ['status', ['--max-publications', '1']],
     ['serve', ['--max-polls', '0']], ['serve', ['--max-polls', '01']], ['once', ['--max-publications', '129']],
+    ['serve', ['--reconcile-completed']], ['resume', ['--reconcile-completed']], ['status', ['--reconcile-completed']],
+    ['once', ['--reconcile-completed', '--reconcile-completed']],
     ['serve', ['--max-polls', '1', '--max-polls', '2']]]) {
     const result = await child(f, operation, extra).done; assert.equal(result.code, 2, result.errors);
   }
