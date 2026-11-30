@@ -292,6 +292,7 @@ fn sponsored_source_tools_read_real_objects_and_indexes_in_both_formats() {
                     "frankengit_source_historical_blob",
                     "frankengit_source_compare",
                     "frankengit_source_verified_blob",
+                    "frankengit_source_verified_object",
                     "frankengit_source_verified_ref",
                 ])
                 .collect()
@@ -302,6 +303,7 @@ fn sponsored_source_tools_read_real_objects_and_indexes_in_both_formats() {
         for name in [
             "frankengit_source_log",
             "frankengit_source_verified_blob",
+            "frankengit_source_verified_object",
             "frankengit_source_verified_ref",
         ] {
             assert_eq!(
@@ -491,7 +493,7 @@ fn sponsored_source_tools_read_real_objects_and_indexes_in_both_formats() {
 #[test]
 fn source_and_agent_context_launch_grants_are_independent() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha256, true);
-    for (source, context, count) in [(true, false, 16), (false, true, 1)] {
+    for (source, context, count) in [(true, false, 17), (false, true, 1)] {
         let mut options = fixture.options.clone();
         options.source = source;
         options.agent_context = context;

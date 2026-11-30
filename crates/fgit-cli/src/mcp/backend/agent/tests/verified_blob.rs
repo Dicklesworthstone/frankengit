@@ -51,7 +51,11 @@ struct ProofFixture {
 }
 impl ProofFixture {
     fn new(format: GitHashAlgorithm) -> Self {
-        let fixture = Fixture::with_layout(format, RootLayoutVersion::RefStateMerkleV2);
+        Self::with_layout(format, RootLayoutVersion::RefStateMerkleV2)
+    }
+
+    fn with_layout(format: GitHashAlgorithm, layout: RootLayoutVersion) -> Self {
+        let fixture = Fixture::with_layout(format, layout);
         let administrator = NodeTools::open(fixture.options.clone()).unwrap();
         let id = issue(
             &administrator.node,
@@ -251,4 +255,5 @@ fn sponsored_verified_blob_preserves_original_expiry_completed_custody_and_curre
     backend.close().unwrap();
 }
 
+mod verified_object;
 mod verified_ref;

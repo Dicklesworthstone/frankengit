@@ -363,4 +363,5 @@ fn tampered_objects_wrong_pins_namespace_and_cancellation_never_render_content()
     }
 }
 
+mod verified_object;
 mod verified_ref;

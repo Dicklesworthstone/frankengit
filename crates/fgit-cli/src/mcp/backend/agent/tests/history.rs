@@ -289,6 +289,7 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
         "frankengit_pull_list",
         "frankengit_pull_diff",
         "frankengit_source_verified_blob",
+        "frankengit_source_verified_object",
         "frankengit_source_verified_ref",
     ] {
         assert_eq!(

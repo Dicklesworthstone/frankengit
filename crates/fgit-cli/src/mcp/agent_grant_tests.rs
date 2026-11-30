@@ -96,6 +96,7 @@ fn agent_source_and_context_grants_have_independent_closed_tool_inventories() {
         "frankengit_source_tree",
         "frankengit_source_blob",
         "frankengit_source_verified_blob",
+        "frankengit_source_verified_object",
         "frankengit_source_verified_ref",
         "frankengit_source_search",
         "frankengit_source_search_batch",

@@ -5214,6 +5214,41 @@
       },
       "additionalProperties": false
     },
+    "frankengit_source_verified_object": {
+      "title": "frankengit_source_verified_object",
+      "description": "Read a standalone object membership or non-membership proof in the cumulative admitted closure at an independently trusted exact authority head. Requires the source launch ceiling and, for sponsored agents, the independent source-verified-read scope. Exact native domain and object ID bind the answer. Requires authority-bound-object-closure-merkle-v2; any hidden-ref policy uniformly refuses because the cumulative closure and absence neighbors may reveal hidden object identities. Bounded complete chunks, no legacy fallback, content, current reachability, freshness, publication authority or server-selected trust root. Transport limits apply after finite native construction.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "object_format": {
+              "type": "string",
+              "description": "Required native Git object domain, exactly sha1 or sha256.",
+              "x-classification": "selector_position",
+              "maxLength": 6,
+              "pattern": "^(?:sha1|sha256)$"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "Exact lowercase native Git object ID, 40 hex digits for sha1 or 64 for sha256. No abbreviation or normalization.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Required independently trusted algorithm-qualified repository authority head. The response cannot supply its own trust pin. Current-head movement refuses.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            }
+          },
+          "required": ["object_format", "object_id", "expected_head"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_source_verified_ref": {
       "title": "frankengit_source_verified_ref",
       "description": "Read a standalone ref inclusion or authorized absence proof at an independently trusted exact authority head. Requires the source launch ceiling and, for sponsored agents, the independent source-verified-read scope. Exact raw ref bytes bind the answer; hidden queried refs and hidden absence neighbours refuse identically. Reuses the native Merkle proof, verifier and canonical envelope. Bounded complete chunks, no legacy fallback, publication authority, freshness claim or server-selected client trust root. Transport limits apply after native construction within its finite v1 budgets.",

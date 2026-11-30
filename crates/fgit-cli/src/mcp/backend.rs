@@ -32,6 +32,7 @@ mod source;
 mod source_writes;
 mod tags;
 mod verified_blob;
+mod verified_object;
 mod verified_ref;
 use super::Options;
 use super::json::{self, Object, Value, object, text};
@@ -251,6 +252,7 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
     if options.source {
         tools.extend(source::tools());
         tools.push(verified_blob::tool());
+        tools.push(verified_object::tool());
         tools.push(verified_ref::tool());
         tools.extend(search::tools());
         tools.push(if options.agent_token_file.is_some() {
@@ -537,6 +539,9 @@ impl NodeTools {
         if self.options.source && name == verified_blob::NAME {
             return verified_blob::call(self, args);
         }
+        if self.options.source && name == verified_object::NAME {
+            return verified_object::call(self, args);
+        }
         if self.options.source && name == verified_ref::NAME {
             return verified_ref::call(self, args);
         }
@@ -760,7 +765,7 @@ mod tests {
     #[test]
     fn server_tool_catalog_matches_fgit_schema_registry_and_refuses_planted_drift() {
         let server_names = all_registered_tool_names();
-        assert_eq!(server_names.len(), 103);
+        assert_eq!(server_names.len(), 104);
         assert!(server_names.contains(&pull_labels::READ));
         assert!(server_names.contains(&pull_labels::WRITE));
         assert!(server_names.contains(&pull_labels::ADD));
