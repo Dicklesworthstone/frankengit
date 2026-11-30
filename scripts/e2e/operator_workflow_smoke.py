@@ -556,8 +556,17 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     retained = home / "retained-finalization.json"
     witness.rename(retained)
     without, = c.node_command(watch_cli, ["reconcile", *lost_args], 3)["records"]
-    require(without == pending and not (lost_state / f"result-{pending['id']}.json").exists(),
+    result_path = lost_state / f"result-{pending['id']}.json"
+    require(without == pending and not result_path.exists(),
             "reconciliation accepted a report without evidence of native finalization")
+    lost_publication = home / "lost-native-publication"
+    lost_publication.mkdir(mode=0o700)
+    recover_args = ["once", "--watch-config", str(lost_config), "--state", str(lost_publication),
+                    "--principal-id", PRINCIPAL, "--trusted-local", "--reconcile-completed"]
+    unresolved = c.node_command(check_cli, recover_args, 3, error_reply=True)
+    require("execution is unresolved" in unresolved["message"]
+            and not list(lost_publication.glob("plan-*.json"))
+            and canonical() == page, "publication was prepared without native finalization")
     retained.rename(witness)
     repaired, = c.node_command(watch_cli, ["reconcile", *lost_args])["records"]
     require(repaired["id"] == pending["id"] and repaired["state"] == "observed_failed"
@@ -565,6 +574,43 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
             and canonical() == page and c.run("at", repository, TENANT, REPOSITORY, "latest") == authority,
             "native finalization recovery reran execution, changed report bytes or published state")
     c.facts[f"{fmt}_native_reply_loss_requires_finalization"] = True
+
+    # Restore the unresolved local view in this private test only, so the
+    # composed entry point must consume the same original finalized evidence.
+    local_result = result_path.read_bytes()
+    result_path.unlink()
+    owner = lost_state / "owner.lock"
+    owner.mkdir(mode=0o700)
+    original_owner = owner.stat().st_ino
+    custody = {batch / f"workflow-{run['run_id']}" / name:
+               (batch / f"workflow-{run['run_id']}" / name).read_bytes()
+               for run in json.loads(report)["runs"]
+               for name in ("attempt.json", "check-proposals.journal")}
+    refs_before = c.run("at", repository, TENANT, REPOSITORY, "latest", "refs")
+    recovered = node_rows(c, check_cli, recover_args)[-1]
+    require(recovered["publications"] == 3 and recovered["runs"][0]["committed"] == 3
+            and recovered["runs"][0]["pending"] == 0
+            and owner.stat().st_ino == original_owner and result_path.read_bytes() == local_result,
+            "composed recovery did not settle the original jobs and preserve ownership")
+    plan = json.loads((lost_publication / f"plan-{pending['id']}.json").read_bytes())
+    recovered_checks = {check_id(job): job for job in plan["jobs"]}
+    previous_checks = {row["id"]: row for row in page["checks"]}
+    current_checks = {row["id"]: row for row in canonical()["checks"]}
+    require(len(recovered_checks) == 3 and not recovered_checks.keys() & previous_checks.keys()
+            and current_checks.keys() == previous_checks.keys() | recovered_checks.keys()
+            and all(current_checks[key] == row for key, row in previous_checks.items())
+            and all(current_checks[key]["conclusion"] == CONCLUSIONS[job["job"]]
+                    and all(current_checks[key][field] == job[field]
+                            for field in ("run_id", "attempt_id", "graph_root", "evidence_sha256"))
+                    for key, job in recovered_checks.items()),
+            "recovery published a different native check or altered a prior check")
+    require(node_rows(c, check_cli, recover_args)[-1]["publications"] == 0
+            and marker.read_bytes() == b"sfsf" and (batch / "report.json").read_bytes() == report
+            and json.loads(witness.read_bytes()) == finalization
+            and all(path.read_bytes() == raw for path, raw in custody.items())
+            and c.run("at", repository, TENANT, REPOSITORY, "latest", "refs") == refs_before,
+            "recovery repeated execution or changed original native custody or refs")
+    c.facts[f"{fmt}_finalized_reply_loss_publication"] = True
 
 
 def main():

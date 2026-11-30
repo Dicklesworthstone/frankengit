@@ -11,6 +11,7 @@ const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|sta
   --watch-config <absolute-private-watcher-config> --state <absolute-private-empty-directory>
   --principal-id <original-local-publisher-id> --trusted-local
   [--max-publications <1..128>] (once/resume/serve)
+  [--reconcile-completed] (once only)
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
   --endpoint <https-repository-url> --token-file <absolute-private-token> (recover)
   --supervisor-config <absolute-private-config> --lane <bound-name> --trusted-local
@@ -19,6 +20,8 @@ const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|sta
   [--max-lookups <1..128> --timeout-ms <1..660000> --request-timeout-ms <1..300000>] (recover)
 
 Publish completed watcher jobs through native fg workflow recover/publish.
+With --reconcile-completed, once verifies the interrupted watcher's original
+completion before planning new publications and leaves its owner lock in place.
 The original journal IDs, snapshots, facts and publication keys are saved before
 admission. Resume reuses them and NEVER runs a workflow. Uncertain publication
 stops automatic work; use resume explicitly with the original principal.
@@ -57,14 +60,16 @@ function options(args) {
   const fields = new Map();
   const publisherFlags = ['--watch-config', '--state', '--principal-id'];
   const supervisorFlags = ['--supervisor-config', '--lane'];
+  const switches = ['--trusted-local', '--reconcile-completed'];
   for (let index = 1; index < args.length;) {
     const flag = args[index++];
-    if (![...publisherFlags, ...supervisorFlags, '--trusted-local', '--max-publications', '--poll-millis', '--max-polls', '--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'].includes(flag) || fields.has(flag)) throw new Error(USAGE);
-    const value = flag === '--trusted-local' ? true : args[index++];
+    if (![...publisherFlags, ...supervisorFlags, ...switches, '--max-publications', '--poll-millis', '--max-polls', '--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'].includes(flag) || fields.has(flag)) throw new Error(USAGE);
+    const value = switches.includes(flag) ? true : args[index++];
     if (value === undefined || value === '' || (typeof value === 'string' && value.startsWith('--'))) throw new Error(USAGE);
     fields.set(flag, value);
   }
   if (!fields.has('--trusted-local')) throw new Error(USAGE);
+  if (fields.has('--reconcile-completed') && args[0] !== 'once') throw new Error(USAGE);
   if (supervisorFlags.some(flag => fields.has(flag))) {
     if (!['once', 'recover'].includes(args[0]) || !supervisorFlags.every(flag => fields.has(flag)) ||
         publisherFlags.some(flag => fields.has(flag))) throw new Error(USAGE);
@@ -110,7 +115,7 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
       }
     }
     result = await (operation === 'recover' ? recover(config, fields.get('--endpoint'), token, { ...request, ca }) : operation === 'status' ? status(config) : operation === 'serve' ? serve(config, request)
-      : once(config, { ...request, resume: operation === 'resume' }));
+      : once(config, { ...request, resume: operation === 'resume', reconcileCompleted: fields.has('--reconcile-completed') }));
     await write(stdout, result);
     const view = result.last ?? result;
     if (view.limit_reached || view.runs?.some(run => run.pending > 0)) return 3;
