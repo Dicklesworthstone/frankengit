@@ -1,7 +1,7 @@
 // Real files, child ownership and CLI; native-schema peers are NOT the Rust node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm, readdir, unlink, symlink, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, readFile, writeFile, rm, readdir, unlink, symlink, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -229,6 +229,68 @@ test('cancellation drains an active publisher and persists its terminal', LINUX_
   const f = await fixture(t, 'sha1', { publish_delay: 150 }); await f.run(); const stop = new AbortController();
   const running = once(f.config, { signal: stop.signal }); await waitFor(async () => (await f.lines('published.ndjson')).length === 1); stop.abort();
   await running; assert.equal((await status(f.config)).runs[0].committed, 1); assert.equal((await status(f.config)).owner_present, false);
+});
+
+async function afterStartSync(t, root, state, onSync) {
+  const probe = await open(join(root, 'sync-probe'), 'wx', 0o600);
+  const prototype = Object.getPrototypeOf(probe), original = prototype.sync;
+  await probe.close();
+  let called = false;
+  // Interrupt after the actual start record has been synced and
+  // before the writer returns to the operator's native launch.
+  t.mock.method(prototype, 'sync', async function () {
+    await original.call(this);
+    if (called || !(await this.stat()).isDirectory()) return;
+    const entries = await readdir(state);
+    if (entries.some(name => name.startsWith('started-') && name.endsWith('.json'))) {
+      called = true;
+      onSync();
+    }
+  });
+}
+
+test('a stop after the watcher start sync drains the admitted dispatch', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t), stop = new AbortController();
+  await afterStartSync(t, f.root, f.watch.state_directory, () => stop.abort());
+  const result = await execute(f.watch, { signal: stop.signal });
+  assert.equal(stop.signal.aborted, true);
+  assert.equal(result.outcome, 'observed_succeeded');
+  const retained = await watchStatus(f.watch);
+  assert.equal(retained.owner_present, false);
+  assert.equal(retained.records[0].state, 'observed_succeeded');
+  assert.equal((await execute(f.watch)).reason, 'commit_already_observed');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
+test('a stop after the publisher start sync drains only the admitted job', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', multiple), stop = new AbortController();
+  await f.run();
+  await afterStartSync(t, f.root, f.config.state_directory, () => stop.abort());
+  const result = await once(f.config, { signal: stop.signal });
+  assert.equal(stop.signal.aborted, true);
+  assert.equal(result.stopped, true);
+  assert.equal(result.runs[0].committed, 1);
+  assert.equal(result.runs[0].pending, 1);
+  assert.equal(result.runs[0].unknown, 0);
+  assert.equal((await status(f.config)).owner_present, false);
+  assert.equal((await f.lines('published.ndjson')).length, 1);
+  assert.equal((await once(f.config)).runs[0].committed, 2);
+  assert.equal((await f.lines('published.ndjson')).length, 2);
+});
+
+test('an expired deadline after the publisher start sync still stops native launch', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t), timeoutMs = 30_000;
+  await f.run();
+  const now = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => now() + elapsed);
+  await afterStartSync(t, f.root, f.config.state_directory, () => { elapsed += timeoutMs; });
+  await assert.rejects(once(f.config, { timeoutMs }),
+    error => /publication operation deadline exceeded/.test(error.message) && error.publication_unknown === true);
+  assert.deepEqual(await f.lines('published.ndjson'), []);
+  assert.equal((await status(f.config)).runs[0].unknown, 1);
+  assert.equal((await once(f.config, { resume: true })).runs[0].committed, 1);
+  assert.equal((await f.lines('published.ndjson')).length, 1);
 });
 
 test('an externally signalled native publisher retains its unknown request and owner', LINUX_WORKFLOW, async t => {

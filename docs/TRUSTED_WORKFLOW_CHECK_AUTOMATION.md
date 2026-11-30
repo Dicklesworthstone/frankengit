@@ -158,7 +158,9 @@ custody and use the original request rather than constructing a replacement.
 ## Ownership and limits
 
 One exclusive owner covers discovery, publication, polling and progress output.
-SIGTERM/SIGINT stop new work and drain the active native publisher. A final
+SIGTERM/SIGINT stop new jobs at the checkpoint before writing a start record.
+A stop during that write drains the admitted publication using the original key
+and the sweep's remaining deadline. A final
 watchdog enforces the selected whole-operation deadline; forced termination
 retains the owner lock and makes no process-containment claim. SIGKILL can leave
 the native process alive. No PID-based lock stealing or automatic lock removal

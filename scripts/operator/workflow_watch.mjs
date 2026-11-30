@@ -484,12 +484,12 @@ export function validateDispatchEnvelope(config) {
 
 async function execute(config, intent, options) {
   const location = paths(config, intent);
-  checkpoint(options.signal);
   const args = dispatchArguments(config, intent);
+  checkpoint(options.signal);
   await identicalOrNew(location.started, { schema: 'frankengit-workflow-watch-start-v1', intent_sha256: digest(encode(intent)) });
-  // Abort after the synced start marker must leave an uncertain record, not an
-  // invented rollback. No caller-provided command or shell is accepted here.
-  const native = await runNative(config.fg, args, { signal: options.signal, drain: true, timeoutMs: options.dispatchTimeoutMs ?? 660_000 });
+  // The start record commits this dispatch to its original owner. A stop
+  // during its durable write still drains the admitted call under its watchdog.
+  const native = await runNative(config.fg, args, { timeoutMs: options.dispatchTimeoutMs ?? 660_000 });
   if (native.forced || native.signal) {
     const error = nativeFailure(native, 'Native containment was not established');
     error.containment_unknown = true;

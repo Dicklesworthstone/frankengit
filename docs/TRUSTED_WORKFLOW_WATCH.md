@@ -240,8 +240,10 @@ leaves the observation pending. Reconciliation observes SIGTERM/SIGINT at its
 cancellation checkpoints. An in-flight filesystem read settles before the next
 checkpoint. Stopping preserves original reports and custody.
 
-SIGTERM/SIGINT stop new work and **drain** an active native dispatch. Killing the
-native owner immediately would undermine its own step cleanup. The native
+SIGTERM/SIGINT stop new work at the checkpoint before writing a start record.
+Once that record is durable, the watcher **drains** the exact dispatch under
+its original watchdog, even if a stop arrived during the write. Killing the native
+owner immediately would undermine its own step cleanup. The native
 600-second deadline remains in force; the external last-resort watchdog is 660
 seconds. A one-shot watcher checks for cancellation before taking ownership.
 Custody discovery checks for a stop after each in-flight read and before

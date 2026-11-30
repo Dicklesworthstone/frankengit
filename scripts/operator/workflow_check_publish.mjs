@@ -131,13 +131,17 @@ async function inventory(config, initialize = false, checkpoint) {
 }
 function context(options = {}) {
   const deadline = performance.now() + integer(options.timeoutMs ?? 660_000, 1, 660_000), signal = options.signal;
+  const remaining = () => {
+    const left = deadline - performance.now();
+    if (left <= 0) fail('Workflow publication operation deadline exceeded.');
+    return Math.max(1, Math.floor(left));
+  };
   return { signal, maxPublications: integer(options.maxPublications ?? 128, 1, 128),
-    check() { signal?.throwIfAborted(); if (performance.now() >= deadline) fail('Workflow publication operation deadline exceeded.'); },
-    remaining() { this.check(); return Math.max(1, Math.floor(deadline - performance.now())); } };
+    check() { signal?.throwIfAborted(); remaining(); }, remaining };
 }
 async function native(config, args, cx, reading) {
-  cx.check();
-  const value = await runNative(config.watch.fg, args, { signal: cx.signal, drain: !reading,
+  if (reading) cx.check();
+  const value = await runNative(config.watch.fg, args, { signal: reading ? cx.signal : undefined,
     timeoutMs: Math.min(cx.remaining(), reading ? 30_000 : 660_000), maximum: reading ? 8 * 1024 * 1024 : 128 * 1024 });
   if (value.forced || value.signal || value.spawn_error || (reading && value.code !== 0)) {
     const error = new Error(`Native workflow ${reading ? 'recovery' : 'publication'} unresolved; retain original custody and keys. Exit=${value.code}, signal=${value.signal}, reason=${value.reason ?? value.spawn_error ?? 'unavailable'}.`);
@@ -233,7 +237,8 @@ async function submit(config, group, row, cx) {
     await writeNew(jobPath(config, group.plan.watch_id, index, 'started'), encode({ schema: 'frankengit-workflow-check-start-v1', request_sha256: sha256(encode(job)) }));
     row.started = true;
   }
-  // After this durable point an error never proves absence of earlier publication.
+  // Drain the admitted job within the sweep's remaining deadline, including
+  // when a stop arrived while saving its start record.
   const args = ['workflow', 'publish', watch.storage_root, watch.tenant_id, watch.repository_id, watch.ref_hex,
     '--trusted-local', '--ref-hex', '--run-directory', job.directory, '--journal-id', job.journal_id,
     '--minimum-pin', job.minimum_pin, '--batch', job.batch_sha256, '--fact-index', String(job.fact_index),
