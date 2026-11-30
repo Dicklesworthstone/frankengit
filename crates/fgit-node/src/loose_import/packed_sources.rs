@@ -8,11 +8,11 @@ use super::{
     LooseGitImportRefusal, MAX_IMPORT_INDEX_FILE_BYTES, MAX_IMPORT_OBJECTS, MAX_IMPORT_PACKS,
     MAX_IMPORT_TOTAL_INDEX_BYTES, NativeChecksumVerifier, OsStr, OsString, PackError, PackLimits,
     ParseLimits, ParsedDeltaBase, Path, PathBuf, ResolutionBudget, StreamPackEntry,
-    StreamPackError, apply_delta_to_charged_base_with_budget, bounded_directory_entries, fs,
-    import_pack_limits, io_refusal, is_ignored_pack_accelerator, object_type_from_base_entry,
-    open_regular_bounded, pack_input_limit, pack_refusal, parse_limits, parse_pack_header,
-    path_metadata, profile, read_regular_bounded, read_streamed_pack, spool,
-    validate_idx_pack_count, verify_native_object_structure,
+    StreamPackError, apply_delta_to_charged_base_with_budget, fs, import_pack_limits, io_refusal,
+    is_ignored_pack_accelerator, object_type_from_base_entry, open_regular_bounded,
+    pack_input_limit, pack_refusal, parse_limits, parse_pack_header, path_metadata, profile,
+    read_regular_bounded, read_streamed_pack, spool, validate_idx_pack_count,
+    verify_native_object_structure,
 };
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -58,6 +58,7 @@ pub(super) struct PackedObjectSources {
 }
 
 impl PackedObjectSources {
+    #[cfg(test)]
     pub(super) fn open_with_profile(
         git_directory: &Path,
         object_format: GitHashAlgorithm,
@@ -66,20 +67,63 @@ impl PackedObjectSources {
         maximum_bytes: u64,
         control: &ImportControl<'_>,
     ) -> Result<Self, LooseGitImportRefusal> {
+        let directory = git_directory.join("objects");
+        Self::open_object_directories_with_profile(
+            std::iter::once(directory.as_path()),
+            object_format,
+            max_object_bytes,
+            custody_root,
+            maximum_bytes,
+            control,
+        )
+    }
+
+    /// Keep one decoder and operation budget for the complete source inventory.
+    pub(super) fn open_object_directories_with_profile<'a>(
+        directories: impl IntoIterator<Item = &'a Path>,
+        object_format: GitHashAlgorithm,
+        max_object_bytes: u64,
+        custody_root: &Path,
+        maximum_bytes: u64,
+        control: &ImportControl<'_>,
+    ) -> Result<Self, LooseGitImportRefusal> {
         control.checkpoint()?;
         profile::validate_limit(maximum_bytes)?;
-        let limits = import_pack_limits(max_object_bytes, maximum_bytes);
-        let parse_limits = parse_limits(object_format, max_object_bytes);
-        let pack_directory = git_directory.join("objects/pack");
+        let mut result = Self::empty(
+            import_pack_limits(max_object_bytes, maximum_bytes),
+            parse_limits(object_format, max_object_bytes),
+            custody_root,
+            maximum_bytes,
+        );
+        let mut total_index_bytes = 0_u64;
+        let mut directory_entries_left = super::MAX_IMPORT_DIRECTORY_ENTRIES;
+        for directory in directories {
+            result.append_object_directory(
+                directory,
+                object_format,
+                &mut total_index_bytes,
+                &mut directory_entries_left,
+                control,
+            )?;
+        }
+        control.checkpoint()?;
+        Ok(result)
+    }
+
+    fn append_object_directory(
+        &mut self,
+        object_directory: &Path,
+        object_format: GitHashAlgorithm,
+        total_index_bytes: &mut u64,
+        directory_entries_left: &mut usize,
+        control: &ImportControl<'_>,
+    ) -> Result<(), LooseGitImportRefusal> {
+        control.checkpoint()?;
+        let pack_directory = object_directory.join("pack");
         let Some(metadata) =
             path_metadata(&pack_directory, "inspect packed-object directory", control)?
         else {
-            return Ok(Self::empty(
-                limits,
-                parse_limits,
-                custody_root,
-                maximum_bytes,
-            ));
+            return Ok(());
         };
         if metadata.file_type().is_symlink() {
             return Err(LooseGitImportRefusal::SymbolicLink(Box::new(
@@ -94,7 +138,11 @@ impl PackedObjectSources {
         }
 
         let mut pairs = BTreeMap::<OsString, PackPairPaths>::new();
-        for entry in bounded_directory_entries(&pack_directory, control)? {
+        for entry in super::source_io::bounded_directory_entries_with_budget(
+            &pack_directory,
+            directory_entries_left,
+            control,
+        )? {
             control.checkpoint()?;
             let path = entry.path();
             let metadata = control
@@ -146,14 +194,12 @@ impl PackedObjectSources {
                 ));
             }
         }
-        if pairs.len() > MAX_IMPORT_PACKS {
+        if pairs.len().saturating_add(self.sources.len()) > MAX_IMPORT_PACKS {
             return Err(LooseGitImportRefusal::PackFileLimitExceeded {
                 limit: MAX_IMPORT_PACKS,
             });
         }
 
-        let mut sources = Vec::new();
-        let mut total_index_bytes = 0_u64;
         for (_, pair) in pairs {
             control.checkpoint()?;
             let (index_path, pack_path) = match (pair.index, pair.pack) {
@@ -174,24 +220,24 @@ impl PackedObjectSources {
                 BoundedInputClass::PackOrIndex,
                 control,
             )?;
-            total_index_bytes = total_index_bytes
+            *total_index_bytes = total_index_bytes
                 .saturating_add(u64::try_from(index_bytes.len()).unwrap_or(u64::MAX));
-            if total_index_bytes > MAX_IMPORT_TOTAL_INDEX_BYTES {
+            if *total_index_bytes > MAX_IMPORT_TOTAL_INDEX_BYTES {
                 return Err(LooseGitImportRefusal::PackInputBytesExceeded {
                     path: Box::new(pack_directory),
                     limit: MAX_IMPORT_TOTAL_INDEX_BYTES,
-                    observed: total_index_bytes,
+                    observed: *total_index_bytes,
                 });
             }
             let index = IdxV2::parse_verified(
                 &index_bytes,
                 object_format,
-                &limits,
+                &self.limits,
                 &mut control.cpu_probe(),
                 &NativeChecksumVerifier,
             )
             .map_err(|source| pack_refusal(index_path.clone(), source))?;
-            sources.push(PackedObjectSource {
+            self.sources.push(PackedObjectSource {
                 index_path,
                 pack_path,
                 index,
@@ -199,19 +245,7 @@ impl PackedObjectSources {
             });
         }
 
-        Ok(Self {
-            sources,
-            limits,
-            parse_limits,
-            resolution_budget: ResolutionBudget::new(),
-            loaded_pack_bytes: 0,
-            loaded_inflated_bytes: 0,
-            loaded_resolved_bytes: 0,
-            loaded_objects: 0,
-            custody_root: custody_root.to_path_buf(),
-            maximum_bytes,
-            capture_cache: None,
-        })
+        Ok(())
     }
 
     fn empty(
@@ -242,6 +276,7 @@ impl PackedObjectSources {
         self
     }
 
+    #[cfg(test)]
     pub(super) fn read(
         &mut self,
         identity: GitOid,
@@ -255,6 +290,31 @@ impl PackedObjectSources {
         else {
             return Ok(None);
         };
+        self.read_at(source_index, identity, control)
+    }
+
+    pub(super) fn read_in_directory(
+        &mut self,
+        directory: &Path,
+        identity: GitOid,
+        control: &ImportControl<'_>,
+    ) -> Result<Option<fgit_crypto::IdentifiedGitObject>, LooseGitImportRefusal> {
+        control.checkpoint()?;
+        let Some(source_index) = self.sources.iter().position(|source| {
+            source.pack_path.parent().and_then(Path::parent) == Some(directory)
+                && source.index.lookup(&identity).is_some()
+        }) else {
+            return Ok(None);
+        };
+        self.read_at(source_index, identity, control)
+    }
+
+    fn read_at(
+        &mut self,
+        source_index: usize,
+        identity: GitOid,
+        control: &ImportControl<'_>,
+    ) -> Result<Option<fgit_crypto::IdentifiedGitObject>, LooseGitImportRefusal> {
         self.load(source_index, control)?;
         let result = match self.sources[source_index].verified_objects.as_mut() {
             Some(pack) => match pack.entries.get(&identity).copied() {

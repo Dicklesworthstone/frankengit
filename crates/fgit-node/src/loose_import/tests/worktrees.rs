@@ -310,7 +310,7 @@ fn linked_source_revalidation_detects_controls_head_refs_and_alternates_changes(
         let error = layout
             .revalidate(GitHashAlgorithm::Sha1, 3, &refs, &control)
             .unwrap_err();
-        if change == 5 {
+        if change == 5 && !cfg!(unix) {
             assert!(matches!(
                 error,
                 LooseGitImportRefusal::ObjectAlternatesUnsupported(_)
@@ -366,9 +366,15 @@ fn bare_and_ordinary_worktree_sources_recheck_their_selected_snapshot() {
             let info = source.common.join("objects/info");
             fs::create_dir_all(&info).unwrap();
             fs::write(info.join("alternates"), "other\n").unwrap();
+            #[cfg(not(unix))]
             assert!(matches!(
                 revalidate(),
                 Err(LooseGitImportRefusal::ObjectAlternatesUnsupported(_))
+            ));
+            #[cfg(unix)]
+            assert!(matches!(
+                revalidate(),
+                Err(LooseGitImportRefusal::SourceLayoutChanged(_))
             ));
         }
     }

@@ -1,15 +1,16 @@
 //! Bounded Git directory indirection for local source import.
 //!
 //! A gitfile selects one administrative directory; an optional commondir
-//! selects one shared repository. Neither is a recursive search path or an
-//! object alternate. Paths in these control files are literal native paths,
-//! relative to the containing directory, never environment/config expansion.
+//! selects one shared repository. Its object directories have a separately
+//! bounded and pinned local-alternates inventory. Paths are literal native
+//! paths, relative to their defined base, never environment/config expansion.
 
 use std::path::Component;
 
+use super::object_dirs::ObjectDirectories;
 use super::source_io::{
     BoundedInputClass, io_refusal, path_metadata, read_head_target, read_regular_bounded,
-    read_source_refs, read_worktree_refs, reject_object_alternates, require_directory,
+    read_source_refs, read_worktree_refs, require_directory,
 };
 use super::{
     BTreeMap, GitHashAlgorithm, GitOid, ImportControl, LooseGitImportRefusal, Path, PathBuf,
@@ -28,6 +29,7 @@ pub(super) struct SourceLayout {
     common_directory: PathBuf,
     gitfile: Option<Vec<u8>>,
     commondir: Option<Vec<u8>>,
+    object_directories: ObjectDirectories,
 }
 
 impl SourceLayout {
@@ -102,6 +104,7 @@ impl SourceLayout {
                 )));
             }
         }
+        let object_directories = ObjectDirectories::resolve(&objects, control)?;
         Ok(Self {
             source: source.to_path_buf(),
             root,
@@ -109,6 +112,7 @@ impl SourceLayout {
             common_directory,
             gitfile,
             commondir,
+            object_directories,
         })
     }
 
@@ -118,6 +122,10 @@ impl SourceLayout {
 
     pub(super) fn common_directory(&self) -> &Path {
         &self.common_directory
+    }
+
+    pub(super) const fn object_directories(&self) -> &ObjectDirectories {
+        &self.object_directories
     }
 
     pub(super) fn read_head(
@@ -155,6 +163,9 @@ impl SourceLayout {
         refs: &CanonicalRefState,
         control: &ImportControl<'_>,
     ) -> Result<(), LooseGitImportRefusal> {
+        // Check the original controls before rediscovery could follow a newly
+        // introduced alternate. The live handles also detect inode replacement.
+        self.object_directories.revalidate(control)?;
         let observed = Self::resolve(&self.source, control)?;
         if observed != *self
             || Some(&observed.read_head(control)?) != refs.head_target()
@@ -164,7 +175,7 @@ impl SourceLayout {
                 self.source.clone(),
             )));
         }
-        reject_object_alternates(self.common_directory(), control)
+        Ok(())
     }
 }
 
@@ -210,7 +221,7 @@ fn control_path(bytes: &[u8], path: &Path) -> Result<PathBuf, LooseGitImportRefu
     }
 }
 
-fn resolve_directory(
+pub(super) fn resolve_directory(
     base: &Path,
     target: &Path,
     control: &ImportControl<'_>,

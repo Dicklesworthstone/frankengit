@@ -104,8 +104,19 @@ pub enum LooseGitImportRefusal {
         /// Stable first-party pack refusal.
         source: Box<PackError>,
     },
-    /// Git alternates would add an undeclared object source.
+    /// The host does not implement the pinned local-alternates profile.
     ObjectAlternatesUnsupported(Box<PathBuf>),
+    /// A local alternates control contains an unsupported or malformed path.
+    ObjectAlternatesInvalid {
+        path: Box<PathBuf>,
+        reason: &'static str,
+    },
+    /// The whole local object-directory graph exceeded one discovery bound.
+    ObjectAlternatesLimitExceeded {
+        path: Box<PathBuf>,
+        resource: &'static str,
+        limit: usize,
+    },
     /// A ref path was not representable in the canonical ref vocabulary.
     RefName {
         /// Source path for the invalid name.
@@ -247,254 +258,533 @@ impl Display for LooseGitImportRefusal {
             Self::SymbolicLink(path) => {
                 write!(
                     formatter,
-                    "loose import refuses symbolic link {}",
-                    path.display()
-                )
-            }
-            Self::GitDirectoryMissing(path) => write!(
-                formatter,
-                "source {} is neither a bare Git directory nor a worktree with .git",
-                path.display()
-            ),
-            Self::DirectoryControlInvalid { path, reason } => write!(
-                formatter,
-                "local Git directory control {} is invalid: {reason}",
-                path.display()
-            ),
-            Self::DirectoryInputBytesExceeded {
-                path,
-                limit,
-                observed,
-            } => write!(
-                formatter,
-                "local Git directory control {} is {observed} bytes, exceeding {limit}",
-                path.display()
-            ),
-            Self::SourceLayoutChanged(path) => write!(
-                formatter,
-                "local Git source layout or selected refs changed at {}; retry with a stable source",
-                path.display()
-            ),
-            Self::PathKind { expected, path } => {
-                write!(formatter, "expected {expected} at {}", path.display())
-            }
-            Self::PackPairMissing(path) => write!(
-                formatter,
-                "local Git import requires a same-stem .pack/.idx pair for {}",
-                path.display()
-            ),
-            Self::PackDirectoryEntryUnsupported(path) => write!(
-                formatter,
-                "local Git import does not recognize pack-directory entry {}",
-                path.display()
-            ),
-            Self::PackFileLimitExceeded { limit } => {
-                write!(formatter, "local Git import pack count exceeds {limit}")
-            }
-            Self::PackInputBytesExceeded {
-                path,
-                limit,
-                observed,
-            } => write!(
-                formatter,
-                "local Git import input {} is {observed} bytes, exceeding {limit}",
-                path.display()
-            ),
-            Self::RefInputBytesExceeded {
-                path,
-                limit,
-                observed,
-            } => write!(
-                formatter,
-                "local Git ref input {} is {observed} bytes, exceeding {limit}",
-                path.display()
-            ),
-            Self::PackedObject { path, source } => match source.as_ref() {
-                // The import's expanded-byte profile, reached while expanding
-                // a pack's members (reachable or not).
-                PackError::TotalExpandedLimit { actual, limit } => write!(
-                    formatter,
-                    "packed object bytes {actual} exceed import limit {limit} in local Git packed object source {}",
-                    path.display()
-                ),
-                _ => write!(
-                    formatter,
-                    "local Git packed object source {} refused: {source}",
-                    path.display()
-                ),
-            },
-            Self::ObjectAlternatesUnsupported(path) => write!(
-                formatter,
-                "loose import refuses undeclared object alternates at {}",
-                path.display()
-            ),
-            Self::RefName { path, source } => {
-                write!(formatter, "invalid source ref {}: {source}", path.display())
-            }
-            Self::ObjectIdentity { path, source } => {
-                write!(
-                    formatter,
-                    "invalid native object identity at {}: {source}",
-                    path.display()
-                )
-            }
-            Self::SymbolicRefUnsupported(path) => {
-                write!(
-                    formatter,
-                    "source symbolic ref {} targets outside the selected refs namespace",
-                    path.display()
-                )
-            }
-            Self::SymbolicRefTargetMissing { path, target } => write!(
-                formatter,
-                "source symbolic ref {} targets missing ref {target}",
-                path.display()
-            ),
-            Self::SymbolicRefCycle(path) => write!(
-                formatter,
-                "source symbolic ref {} belongs to a cycle",
-                path.display()
-            ),
-            Self::SymbolicRefDepthExceeded { path, limit } => write!(
-                formatter,
-                "source symbolic ref {} exceeds the {limit}-hop alias limit",
-                path.display()
-            ),
-            Self::HeadMissing(path) => write!(
-                formatter,
-                "loose import requires symbolic HEAD at {}",
-                path.display()
-            ),
-            Self::HeadNotSymbolic(path) => write!(
-                formatter,
-                "loose import requires HEAD at {} to be symbolic",
-                path.display()
-            ),
-            Self::HeadContents(path) => write!(
-                formatter,
-                "source HEAD {} does not contain one symbolic-ref target",
-                path.display()
-            ),
-            Self::HeadTargetNotBranch(path) => write!(
-                formatter,
-                "source HEAD {} targets a non-branch ref",
-                path.display()
-            ),
-            Self::RefContents(path) => {
-                write!(
-                    formatter,
-                    "source ref {} does not contain one native object id",
-                    path.display()
-                )
-            }
-            Self::PackedRefContents(path) => {
-                write!(
-                    formatter,
-                    "packed refs file {} is malformed",
-                    path.display()
-                )
-            }
-            Self::ObjectMissing(identity) => {
-                write!(formatter, "source is missing reachable object {identity}")
-            }
-            Self::ObjectIdentityMismatch { expected, observed } => write!(
-                formatter,
-                "source object named {expected} re-identifies as {observed}"
-            ),
-            Self::ObjectGraph { identity, code } => write!(
-                formatter,
-                "source object {identity} has an invalid native graph: {code:?}"
-            ),
-            Self::LooseObject(source) => Display::fmt(source, formatter),
-            Self::ObjectStructure(source) => Display::fmt(source, formatter),
-            Self::CommitTreeMissing(identity) => {
-                write!(formatter, "reachable commit {identity} has no tree edge")
-            }
-            Self::TagObjectMissing(identity) => {
-                write!(
-                    formatter,
-                    "reachable annotated tag {identity} has no unique object edge"
-                )
-            }
-            Self::RefLimitInvalid { requested, maximum } => write!(
-                formatter,
-                "requested source import ref limit {requested} exceeds supported staging maximum {maximum}; select a limit no greater than {maximum}; this invocation stopped before reading source refs"
-            ),
-            Self::RefLimitExceeded { observed, limit } => write!(
-                formatter,
-                "source import observed {observed} refs; limit is {limit}; reduce the source ref set or transfer refs in bounded receive requests; this invocation stopped before admission"
-            ),
-            Self::ObjectLimitExceeded { limit } => {
-                write!(formatter, "reachable object count exceeds {limit}")
-            }
-            Self::TotalObjectBytesExceeded { limit, observed } => write!(
-                formatter,
-                "reachable object bytes {observed} exceed import limit {limit}"
-            ),
-            Self::CompressedObjectBytesExceeded { limit, observed } => write!(
-                formatter,
-                "compressed loose object bytes {observed} exceed import limit {limit}"
-            ),
-            Self::RefDepthExceeded { limit } => {
-                write!(formatter, "source ref nesting exceeds {limit}")
-            }
-            Self::DirectoryEntryLimitExceeded { limit } => {
-                write!(formatter, "source directory entry count exceeds {limit}")
-            }
-            Self::Node(source) => Display::fmt(source, formatter),
+     …6069 tokens truncated…     // `refs/worktree` ref (or the other two names) is still shared.
+        if metadata.is_file() {
+            continue;
         }
+        require_directory(&directory, "worktree ref namespace", control)?;
+        collect_loose_refs(
+            &root,
+            &directory,
+            object_format,
+            1,
+            max_refs,
+            refs,
+            false,
+            control,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn read_head_target(
+    git_directory: &Path,
+    control: &ImportControl<'_>,
+) -> Result<RefName, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    let head = git_directory.join("HEAD");
+    let metadata = match control.run(|| fs::symlink_metadata(&head))? {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(LooseGitImportRefusal::HeadMissing(Box::new(head)));
+        }
+        Err(error) => return Err(io_refusal("inspect HEAD", head, error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(LooseGitImportRefusal::SymbolicLink(Box::new(head)));
+    }
+    if !metadata.is_file() {
+        return Err(LooseGitImportRefusal::PathKind {
+            expected: "HEAD file",
+            path: Box::new(head),
+        });
+    }
+
+    let bytes = read_regular_bounded(
+        &head,
+        "read HEAD",
+        "HEAD file",
+        head_input_limit(),
+        BoundedInputClass::RefControl,
+        control,
+    )?;
+    let Some(rest) = bytes.strip_prefix(b"ref: ") else {
+        return Err(LooseGitImportRefusal::HeadNotSymbolic(Box::new(head)));
+    };
+    let Some(target) = rest.strip_suffix(b"\n") else {
+        return Err(LooseGitImportRefusal::HeadContents(Box::new(head)));
+    };
+    if target.is_empty() || target.contains(&b'\n') || target.contains(&b'\r') {
+        return Err(LooseGitImportRefusal::HeadContents(Box::new(head)));
+    }
+    let target = RefName::try_new(target).map_err(|source| LooseGitImportRefusal::RefName {
+        path: Box::new(head.clone()),
+        source: Box::new(source),
+    })?;
+    if !target.as_bytes().starts_with(b"refs/heads/") {
+        return Err(LooseGitImportRefusal::HeadTargetNotBranch(Box::new(head)));
+    }
+    Ok(target)
+}
+
+pub(super) fn read_packed_refs(
+    git_directory: &Path,
+    object_format: GitHashAlgorithm,
+    max_refs: usize,
+    shared_only: bool,
+    control: &ImportControl<'_>,
+) -> Result<BTreeMap<RefName, GitOid>, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    let packed = git_directory.join("packed-refs");
+    let Some(metadata) = path_metadata(&packed, "inspect packed refs", control)? else {
+        return Ok(BTreeMap::new());
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(LooseGitImportRefusal::SymbolicLink(Box::new(packed)));
+    }
+    if !metadata.is_file() {
+        return Err(LooseGitImportRefusal::PathKind {
+            expected: "packed refs file",
+            path: Box::new(packed),
+        });
+    }
+    let bytes = read_regular_bounded(
+        &packed,
+        "read packed refs",
+        "packed refs file",
+        packed_refs_input_limit(object_format, max_refs),
+        BoundedInputClass::RefControl,
+        control,
+    )?;
+    let mut refs = BTreeMap::new();
+    for raw in bytes.split_inclusive(|byte| *byte == b'\n') {
+        control.checkpoint()?;
+        let line = raw
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw.strip_suffix(b"\n"))
+            .unwrap_or(raw);
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+            // Only the ref-name field admits arbitrary Git name bytes.
+            std::str::from_utf8(line)
+                .map_err(|_| LooseGitImportRefusal::PackedRefContents(Box::new(packed.clone())))?;
+            continue;
+        }
+        let Some(separator) = line.iter().position(|byte| *byte == b' ') else {
+            return Err(LooseGitImportRefusal::PackedRefContents(Box::new(
+                packed.clone(),
+            )));
+        };
+        let identity = std::str::from_utf8(&line[..separator])
+            .map_err(|_| LooseGitImportRefusal::PackedRefContents(Box::new(packed.clone())))?;
+        let name = &line[separator + 1..];
+        if identity.is_empty() || name.is_empty() || name.contains(&b' ') {
+            return Err(LooseGitImportRefusal::PackedRefContents(Box::new(
+                packed.clone(),
+            )));
+        }
+        let name = RefName::try_new(name).map_err(|error| LooseGitImportRefusal::RefName {
+            path: Box::new(packed.clone()),
+            source: Box::new(error),
+        })?;
+        if shared_only && is_worktree_ref(&name) {
+            continue;
+        }
+        let identity = GitOid::from_hex(object_format, identity).map_err(|error| {
+            LooseGitImportRefusal::ObjectIdentity {
+                path: Box::new(packed.clone()),
+                source: Box::new(error),
+            }
+        })?;
+        // A repeated name is a contents-law violation (one ref, one
+        // identity), not a size problem: it gets the malformed-contents
+        // refusal, and only a genuinely over-limit set names the limit.
+        if refs.insert(name, identity).is_some() {
+            return Err(LooseGitImportRefusal::PackedRefContents(Box::new(
+                packed.clone(),
+            )));
+        }
+        if refs.len() > max_refs {
+            return Err(LooseGitImportRefusal::RefLimitExceeded {
+                observed: refs.len(),
+                limit: max_refs,
+            });
+        }
+    }
+    Ok(refs)
+}
+
+pub(super) fn collect_loose_refs(
+    root: &Path,
+    directory: &Path,
+    object_format: GitHashAlgorithm,
+    depth: usize,
+    max_refs: usize,
+    refs: &mut BTreeMap<RefName, SourceRef>,
+    shared_only: bool,
+    control: &ImportControl<'_>,
+) -> Result<(), LooseGitImportRefusal> {
+    control.checkpoint()?;
+    if depth > MAX_IMPORT_REF_DEPTH {
+        return Err(LooseGitImportRefusal::RefDepthExceeded {
+            limit: MAX_IMPORT_REF_DEPTH,
+        });
+    }
+    for entry in bounded_directory_entries(directory, control)? {
+        control.checkpoint()?;
+        let path = entry.path();
+        let metadata = control
+            .run(|| fs::symlink_metadata(&path))?
+            .map_err(|error| io_refusal("inspect loose ref", path.clone(), error))?;
+        if shared_only
+            && depth == 0
+            && WORKTREE_REF_NAMESPACES
+                .iter()
+                .any(|namespace| entry.file_name() == OsStr::new(namespace))
+            && !metadata.is_file()
+        {
+            // The common repository is another worktree for these paths.
+            // Never traverse its private state or let it shadow this source.
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(LooseGitImportRefusal::SymbolicLink(Box::new(path)));
+        }
+        if metadata.is_dir() {
+            collect_loose_refs(
+                root,
+                &path,
+                object_format,
+                depth + 1,
+                max_refs,
+                refs,
+                shared_only,
+                control,
+            )?;
+            continue;
+        }
+        if !metadata.is_file() {
+            return Err(LooseGitImportRefusal::PathKind {
+                expected: "loose ref file",
+                path: Box::new(path),
+            });
+        }
+        let name = ref_name_from_path(root, &path)?;
+        let bytes = read_loose_ref(&path, object_format, control)?;
+        refs.insert(name, parse_source_ref(&path, &bytes, object_format)?);
+        if refs.len() > max_refs {
+            return Err(LooseGitImportRefusal::RefLimitExceeded {
+                observed: refs.len(),
+                limit: max_refs,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ref_name_from_path(
+    root: &Path,
+    path: &Path,
+) -> Result<RefName, LooseGitImportRefusal> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| LooseGitImportRefusal::RefContents(Box::new(path.to_path_buf())))?;
+    let mut name = b"refs".to_vec();
+    for component in relative.components() {
+        let part = component.as_os_str();
+        #[cfg(unix)]
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(part);
+        #[cfg(not(unix))]
+        let bytes = part
+            .to_str()
+            .ok_or_else(|| LooseGitImportRefusal::RefContents(Box::new(path.to_path_buf())))?
+            .as_bytes();
+        name.push(b'/');
+        name.extend_from_slice(bytes);
+    }
+    RefName::try_new(&name).map_err(|error| LooseGitImportRefusal::RefName {
+        path: Box::new(path.to_path_buf()),
+        source: Box::new(error),
+    })
+}
+
+/// Inspect the five-byte symbolic prefix before selecting the content bound.
+/// Direct refs retain their native-hex envelope; aliases use the existing HEAD
+/// name envelope. One opened handle supplies both prefix and bounded remainder.
+fn read_loose_ref(
+    path: &Path,
+    object_format: GitHashAlgorithm,
+    control: &ImportControl<'_>,
+) -> Result<Vec<u8>, LooseGitImportRefusal> {
+    let operation = "read loose ref";
+    let maximum = head_input_limit().max(direct_ref_input_limit(object_format));
+    let (mut file, observed) = open_regular_bounded(
+        path,
+        operation,
+        "loose ref file",
+        maximum,
+        BoundedInputClass::RefControl,
+        control,
+    )?;
+    let mut prefix = [0u8; 5];
+    let mut length = 0usize;
+    while length < prefix.len() {
+        let read = control.run(|| file.read(&mut prefix[length..]))?;
+        match read {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_refusal(operation, path.to_path_buf(), error)),
+        }
+    }
+    let limit = if prefix == *b"ref: " {
+        head_input_limit()
+    } else {
+        direct_ref_input_limit(object_format)
+    };
+    if observed > limit {
+        return Err(BoundedInputClass::RefControl.limit_refusal(path, limit, observed));
+    }
+    let remaining = limit - length as u64;
+    let remainder = control::read_bytes(file, remaining, control).map_err(|error| match error {
+        ReadFailure::Io(error) => io_refusal(operation, path.to_path_buf(), error),
+        ReadFailure::Interrupted(error) => error,
+    })?;
+    let mut bytes = prefix[..length].to_vec();
+    bytes.extend_from_slice(&remainder);
+    if bytes.len() as u64 > limit {
+        return Err(BoundedInputClass::RefControl.limit_refusal(path, limit, bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn parse_source_ref(
+    path: &Path,
+    bytes: &[u8],
+    object_format: GitHashAlgorithm,
+) -> Result<SourceRef, LooseGitImportRefusal> {
+    if let Some(symbolic) = bytes.strip_prefix(b"ref: ") {
+        let Some(target) = symbolic.strip_suffix(b"\n") else {
+            return Err(LooseGitImportRefusal::RefContents(Box::new(
+                path.to_path_buf(),
+            )));
+        };
+        if !target.starts_with(b"refs/") {
+            return Err(LooseGitImportRefusal::SymbolicRefUnsupported(Box::new(
+                path.to_path_buf(),
+            )));
+        }
+        let target = RefName::try_new(target).map_err(|source| LooseGitImportRefusal::RefName {
+            path: Box::new(path.to_path_buf()),
+            source: Box::new(source),
+        })?;
+        return Ok(SourceRef::Symbolic {
+            target,
+            path: path.to_path_buf(),
+        });
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| LooseGitImportRefusal::RefContents(Box::new(path.to_path_buf())))?;
+    let Some(identity) = text.strip_suffix('\n') else {
+        return Err(LooseGitImportRefusal::RefContents(Box::new(
+            path.to_path_buf(),
+        )));
+    };
+    if identity.is_empty() || identity.contains(['\n', '\r', ' ', '\t']) {
+        return Err(LooseGitImportRefusal::RefContents(Box::new(
+            path.to_path_buf(),
+        )));
+    }
+    GitOid::from_hex(object_format, identity)
+        .map(SourceRef::Direct)
+        .map_err(|error| LooseGitImportRefusal::ObjectIdentity {
+            path: Box::new(path.to_path_buf()),
+            source: Box::new(error),
+        })
+}
+
+pub(super) fn read_local_object(
+    directories: &super::object_dirs::ObjectDirectories,
+    identity: GitOid,
+    object_format: GitHashAlgorithm,
+    max_object_bytes: u64,
+    packed: &mut PackedObjectSources,
+    control: &ImportControl<'_>,
+) -> Result<super::graph::SourceObject, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    for directory in directories.paths() {
+        if let Some(object) = try_read_loose_object(
+            directory,
+            identity,
+            object_format,
+            max_object_bytes,
+            control,
+        )? {
+            return Ok(super::graph::SourceObject::Unverified(object));
+        }
+        if let Some(object) = packed.read_in_directory(directory, identity, control)? {
+            return Ok(super::graph::SourceObject::Identified(object));
+        }
+    }
+    Err(LooseGitImportRefusal::ObjectMissing(identity))
+}
+
+pub(super) fn try_read_loose_object(
+    object_directory: &Path,
+    identity: GitOid,
+    object_format: GitHashAlgorithm,
+    max_object_bytes: u64,
+    control: &ImportControl<'_>,
+) -> Result<Option<fgit_git_object::LooseObject>, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    let identity_text = identity.to_string();
+    let (directory, file) = identity_text.split_at(2);
+    let parent = object_directory.join(directory);
+    let path = parent.join(file);
+    // An alternate cannot smuggle a loose object through a symlinked shard.
+    if path_metadata(&parent, "inspect loose-object directory", control)?.is_some() {
+        require_directory(&parent, "loose-object directory", control)?;
+    }
+    let metadata = match control.run(|| fs::symlink_metadata(&path))? {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_refusal("inspect loose object", path, error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(LooseGitImportRefusal::SymbolicLink(Box::new(path)));
+    }
+    if !metadata.is_file() {
+        return Err(LooseGitImportRefusal::PathKind {
+            expected: "loose object file",
+            path: Box::new(path),
+        });
+    }
+    let compressed = read_regular_bounded(
+        &path,
+        "read loose object",
+        "loose object file",
+        MAX_IMPORT_COMPRESSED_OBJECT_BYTES,
+        BoundedInputClass::CompressedLooseObject,
+        control,
+    )?;
+    let maximum = usize::try_from(max_object_bytes).unwrap_or(usize::MAX);
+    let inflate_limits = InflateLimits {
+        max_input_bytes: MAX_IMPORT_COMPRESSED_OBJECT_BYTES_USIZE,
+        max_pending_input_bytes: MAX_IMPORT_COMPRESSED_OBJECT_BYTES_USIZE,
+        max_output_bytes: maximum,
+        ..InflateLimits::GIT_OBJECT
+    };
+    control::decode_loose(
+        &compressed,
+        inflate_limits,
+        parse_limits(object_format, max_object_bytes),
+        control,
+    )
+    .map(Some)
+}
+
+pub(super) fn parse_limits(object_format: GitHashAlgorithm, max_object_bytes: u64) -> ParseLimits {
+    ParseLimits {
+        max_object_bytes: usize::try_from(max_object_bytes).unwrap_or(usize::MAX),
+        tree_reference_bytes: match object_format {
+            GitHashAlgorithm::Sha1 => 20,
+            GitHashAlgorithm::Sha256 => 32,
+        },
+        ..ParseLimits::default()
     }
 }
 
-impl Error for LooseGitImportRefusal {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::PublicationMetadataInvalid { source, .. } => Some(source.as_ref()),
-            Self::Io { source, .. } => Some(source.as_ref()),
-            Self::RefName { source, .. } | Self::ObjectIdentity { source, .. } => {
-                Some(source.as_ref())
-            }
-            Self::LooseObject(source) => Some(source.as_ref()),
-            Self::ObjectStructure(source) => Some(source.as_ref()),
-            Self::PackedObject { source, .. } => Some(source.as_ref()),
-            Self::Node(source) => Some(source.as_ref()),
-            Self::Fetch { .. }
-            | Self::PublicationMetadataTooLarge { .. }
-            | Self::Interrupted { .. }
-            | Self::SymbolicLink(_)
-            | Self::GitDirectoryMissing(_)
-            | Self::DirectoryControlInvalid { .. }
-            | Self::DirectoryInputBytesExceeded { .. }
-            | Self::SourceLayoutChanged(_)
-            | Self::PathKind { .. }
-            | Self::PackPairMissing(_)
-            | Self::PackDirectoryEntryUnsupported(_)
-            | Self::PackFileLimitExceeded { .. }
-            | Self::PackInputBytesExceeded { .. }
-            | Self::RefInputBytesExceeded { .. }
-            | Self::ObjectAlternatesUnsupported(_)
-            | Self::SymbolicRefUnsupported(_)
-            | Self::SymbolicRefTargetMissing { .. }
-            | Self::SymbolicRefCycle(_)
-            | Self::SymbolicRefDepthExceeded { .. }
-            | Self::HeadMissing(_)
-            | Self::HeadNotSymbolic(_)
-            | Self::HeadContents(_)
-            | Self::HeadTargetNotBranch(_)
-            | Self::RefContents(_)
-            | Self::PackedRefContents(_)
-            | Self::ObjectMissing(_)
-            | Self::ObjectIdentityMismatch { .. }
-            | Self::ObjectGraph { .. }
-            | Self::CommitTreeMissing(_)
-            | Self::TagObjectMissing(_)
-            | Self::RefLimitInvalid { .. }
-            | Self::RefLimitExceeded { .. }
-            | Self::ObjectLimitExceeded { .. }
-            | Self::TotalObjectBytesExceeded { .. }
-            | Self::CompressedObjectBytesExceeded { .. }
-            | Self::RefDepthExceeded { .. }
-            | Self::DirectoryEntryLimitExceeded { .. } => None,
-        }
+pub(super) fn require_directory(
+    path: &Path,
+    expected: &'static str,
+    control: &ImportControl<'_>,
+) -> Result<(), LooseGitImportRefusal> {
+    control.checkpoint()?;
+    let metadata = control
+        .run(|| fs::symlink_metadata(path))?
+        .map_err(|error| io_refusal("inspect Git source", path.to_path_buf(), error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(LooseGitImportRefusal::SymbolicLink(Box::new(
+            path.to_path_buf(),
+        )));
+    }
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(LooseGitImportRefusal::PathKind {
+            expected,
+            path: Box::new(path.to_path_buf()),
+        })
     }
 }
+
+#[cfg(not(unix))]
+fn path_exists(path: &Path, control: &ImportControl<'_>) -> Result<bool, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    match control.run(|| fs::symlink_metadata(path))? {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_refusal("inspect import path", path.to_path_buf(), error)),
+    }
+}
+
+pub(super) fn path_metadata(
+    path: &Path,
+    operation: &'static str,
+    control: &ImportControl<'_>,
+) -> Result<Option<fs::Metadata>, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    match control.run(|| fs::symlink_metadata(path))? {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_refusal(operation, path.to_path_buf(), error)),
+    }
+}
+
+pub(super) fn bounded_directory_entries(
+    path: &Path,
+    control: &ImportControl<'_>,
+) -> Result<Vec<fs::DirEntry>, LooseGitImportRefusal> {
+    let mut remaining = MAX_IMPORT_DIRECTORY_ENTRIES;
+    bounded_directory_entries_with_budget(path, &mut remaining, control)
+}
+
+pub(super) fn bounded_directory_entries_with_budget(
+    path: &Path,
+    remaining: &mut usize,
+    control: &ImportControl<'_>,
+) -> Result<Vec<fs::DirEntry>, LooseGitImportRefusal> {
+    control.checkpoint()?;
+    let entries = control
+        .run(|| fs::read_dir(path))?
+        .map_err(|error| io_refusal("list import directory", path.to_path_buf(), error))?;
+    let mut collected = Vec::new();
+    for entry in entries {
+        control.checkpoint()?;
+        if *remaining == 0 {
+            return Err(LooseGitImportRefusal::DirectoryEntryLimitExceeded {
+                limit: MAX_IMPORT_DIRECTORY_ENTRIES,
+            });
+        }
+        *remaining -= 1;
+        collected.push(entry.map_err(|error| {
+            io_refusal("read import directory entry", path.to_path_buf(), error)
+        })?);
+    }
+    control.run(|| collected.sort_by_key(fs::DirEntry::path))?;
+    Ok(collected)
+}
+
+pub(super) fn io_refusal(
+    operation: &'static str,
+    path: PathBuf,
+    source: io::Error,
+) -> LooseGitImportRefusal {
+    LooseGitImportRefusal::Io {
+        operation,
+        path: Box::new(path),
+        source: Box::new(source),
+    }
+}
+
+#[cfg(test)]
+mod raw_refs_tests;

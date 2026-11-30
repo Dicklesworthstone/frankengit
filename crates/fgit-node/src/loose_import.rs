@@ -21,6 +21,7 @@ mod fetch;
 pub mod graph;
 mod layout;
 mod metadata;
+mod object_dirs;
 mod packed_sources;
 mod placement;
 mod refs;
@@ -30,7 +31,7 @@ pub use refusal::LooseGitImportRefusal;
 use source_io::{
     BoundedInputClass, bounded_directory_entries, import_pack_limits, io_refusal,
     is_ignored_pack_accelerator, open_regular_bounded, pack_input_limit, pack_refusal,
-    parse_limits, path_metadata, read_local_object, read_regular_bounded, reject_object_alternates,
+    parse_limits, path_metadata, read_local_object, read_regular_bounded,
 };
 mod profile;
 use packed_sources::PackedObjectSources;
@@ -148,9 +149,10 @@ impl OneNode {
     /// their own HEAD and private refs while sharing objects and ordinary refs
     /// through `commondir`. Symbolic refs resolve within that selected namespace
     /// and become independent direct snapshot refs. Refs may reach loose objects
-    /// or objects in checksum-bound idx-v2/pack-v2 pairs. Alternates, filesystem
-    /// symlinks, broken ref aliases, malformed indirection and a changed source
-    /// layout are typed refusals.
+    /// or objects in checksum-bound idx-v2/pack-v2 pairs. Unix sources may use
+    /// bounded, descriptor-pinned local object alternates. Filesystem symlinks,
+    /// broken ref aliases, malformed indirection and a changed source layout
+    /// are typed refusals.
     ///
     /// Success proves that every returned closure member was native-hash
     /// verified with a complete required-kind graph before the first placement.
@@ -259,10 +261,8 @@ impl OneNode {
             ..graph::Limits::default()
         };
         let layout = layout::SourceLayout::resolve(source, control)?;
-        let git_directory = layout.common_directory();
-        reject_object_alternates(git_directory, control)?;
-        let mut packed = PackedObjectSources::open_with_profile(
-            git_directory,
+        let mut packed = PackedObjectSources::open_object_directories_with_profile(
+            layout.object_directories().paths(),
             self.object_format,
             self.max_object_bytes,
             self.storage_root(),
@@ -312,7 +312,7 @@ impl OneNode {
             graph_limits,
             |identity| {
                 read_local_object(
-                    git_directory,
+                    layout.object_directories(),
                     identity,
                     self.object_format,
                     self.max_object_bytes,

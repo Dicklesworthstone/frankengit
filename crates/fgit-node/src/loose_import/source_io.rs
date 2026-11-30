@@ -11,12 +11,13 @@ use super::{
     io,
 };
 
-pub(super) fn reject_object_alternates(
-    git_directory: &Path,
+#[cfg(not(unix))]
+pub(super) fn reject_object_alternates_in(
+    object_directory: &Path,
     control: &ImportControl<'_>,
 ) -> Result<(), LooseGitImportRefusal> {
     control.checkpoint()?;
-    let alternates = git_directory.join("objects/info/alternates");
+    let alternates = object_directory.join("info/alternates");
     if path_exists(&alternates, control)? {
         return Err(LooseGitImportRefusal::ObjectAlternatesUnsupported(
             Box::new(alternates),
@@ -677,7 +678,7 @@ pub(super) fn parse_source_ref(
 }
 
 pub(super) fn read_local_object(
-    git_directory: &Path,
+    directories: &super::object_dirs::ObjectDirectories,
     identity: GitOid,
     object_format: GitHashAlgorithm,
     max_object_bytes: u64,
@@ -685,23 +686,25 @@ pub(super) fn read_local_object(
     control: &ImportControl<'_>,
 ) -> Result<super::graph::SourceObject, LooseGitImportRefusal> {
     control.checkpoint()?;
-    if let Some(object) = try_read_loose_object(
-        git_directory,
-        identity,
-        object_format,
-        max_object_bytes,
-        control,
-    )? {
-        return Ok(super::graph::SourceObject::Unverified(object));
+    for directory in directories.paths() {
+        if let Some(object) = try_read_loose_object(
+            directory,
+            identity,
+            object_format,
+            max_object_bytes,
+            control,
+        )? {
+            return Ok(super::graph::SourceObject::Unverified(object));
+        }
+        if let Some(object) = packed.read_in_directory(directory, identity, control)? {
+            return Ok(super::graph::SourceObject::Identified(object));
+        }
     }
-    packed
-        .read(identity, control)?
-        .map(super::graph::SourceObject::Identified)
-        .ok_or(LooseGitImportRefusal::ObjectMissing(identity))
+    Err(LooseGitImportRefusal::ObjectMissing(identity))
 }
 
 pub(super) fn try_read_loose_object(
-    git_directory: &Path,
+    object_directory: &Path,
     identity: GitOid,
     object_format: GitHashAlgorithm,
     max_object_bytes: u64,
@@ -710,7 +713,12 @@ pub(super) fn try_read_loose_object(
     control.checkpoint()?;
     let identity_text = identity.to_string();
     let (directory, file) = identity_text.split_at(2);
-    let path = git_directory.join("objects").join(directory).join(file);
+    let parent = object_directory.join(directory);
+    let path = parent.join(file);
+    // An alternate cannot smuggle a loose object through a symlinked shard.
+    if path_metadata(&parent, "inspect loose-object directory", control)?.is_some() {
+        require_directory(&parent, "loose-object directory", control)?;
+    }
     let metadata = match control.run(|| fs::symlink_metadata(&path))? {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -784,10 +792,8 @@ pub(super) fn require_directory(
     }
 }
 
-pub(super) fn path_exists(
-    path: &Path,
-    control: &ImportControl<'_>,
-) -> Result<bool, LooseGitImportRefusal> {
+#[cfg(not(unix))]
+fn path_exists(path: &Path, control: &ImportControl<'_>) -> Result<bool, LooseGitImportRefusal> {
     control.checkpoint()?;
     match control.run(|| fs::symlink_metadata(path))? {
         Ok(_) => Ok(true),
@@ -813,6 +819,15 @@ pub(super) fn bounded_directory_entries(
     path: &Path,
     control: &ImportControl<'_>,
 ) -> Result<Vec<fs::DirEntry>, LooseGitImportRefusal> {
+    let mut remaining = MAX_IMPORT_DIRECTORY_ENTRIES;
+    bounded_directory_entries_with_budget(path, &mut remaining, control)
+}
+
+pub(super) fn bounded_directory_entries_with_budget(
+    path: &Path,
+    remaining: &mut usize,
+    control: &ImportControl<'_>,
+) -> Result<Vec<fs::DirEntry>, LooseGitImportRefusal> {
     control.checkpoint()?;
     let entries = control
         .run(|| fs::read_dir(path))?
@@ -820,11 +835,12 @@ pub(super) fn bounded_directory_entries(
     let mut collected = Vec::new();
     for entry in entries {
         control.checkpoint()?;
-        if collected.len() == MAX_IMPORT_DIRECTORY_ENTRIES {
+        if *remaining == 0 {
             return Err(LooseGitImportRefusal::DirectoryEntryLimitExceeded {
                 limit: MAX_IMPORT_DIRECTORY_ENTRIES,
             });
         }
+        *remaining -= 1;
         collected.push(entry.map_err(|error| {
             io_refusal("read import directory entry", path.to_path_buf(), error)
         })?);

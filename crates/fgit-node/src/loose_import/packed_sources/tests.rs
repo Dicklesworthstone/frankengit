@@ -209,6 +209,137 @@ fn aggregate_budget_counts_all_pack_members_and_accepts_the_exact_boundary() {
         }
     }
 }
+
+#[test]
+fn alternate_directories_share_body_and_reconstruction_work_budgets() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let primary = Scratch::new();
+        let donor = Scratch::new();
+        let a = pack(&primary, format, "primary", &[vec![1; 100]])[0];
+        let b = pack(&donor, format, "donor", &[vec![2; 100], vec![3; 100]])[0];
+        let primary_objects = primary.0.join("source/objects");
+        let donor_objects = donor.0.join("source/objects");
+        let mut live = || true;
+        let control = ImportControl::new(&mut live);
+        let open = |maximum| {
+            PackedObjectSources::open_object_directories_with_profile(
+                [primary_objects.as_path(), donor_objects.as_path()],
+                format,
+                1024 * 1024,
+                &primary.0.join("custody"),
+                maximum,
+                &control,
+            )
+            .unwrap()
+        };
+        for maximum in [299, 300] {
+            let mut sources = open(maximum);
+            assert!(
+                sources
+                    .read_in_directory(&primary_objects, b, &control)
+                    .unwrap()
+                    .is_none()
+            );
+            sources
+                .read_in_directory(&primary_objects, a, &control)
+                .unwrap()
+                .unwrap();
+            let result = sources.read_in_directory(&donor_objects, b, &control);
+            if maximum == 299 {
+                assert!(matches!(
+                    result,
+                    Err(LooseGitImportRefusal::TotalObjectBytesExceeded {
+                        limit: 299,
+                        observed: 300,
+                    })
+                ));
+                assert!(sources.sources[1].verified_objects.is_none());
+            } else {
+                result.unwrap().unwrap();
+                assert_eq!(sources.loaded_resolved_bytes, 300);
+                assert_eq!(sources.loaded_objects, 3);
+            }
+            sources.finish().unwrap();
+            primary.cleaned();
+        }
+        let mut sources = open(1000);
+        sources
+            .read_in_directory(&primary_objects, a, &control)
+            .unwrap()
+            .unwrap();
+        // Inject an exhausted caller-owned witness after the first directory.
+        // Replacing it with a fresh per-donor witness would incorrectly pass.
+        sources.resolution_budget = ResolutionBudget::new();
+        sources
+            .resolution_budget
+            .charge_work(sources.limits.max_delta_work, &sources.limits)
+            .unwrap();
+        assert!(matches!(
+            sources.read_in_directory(&donor_objects, b, &control),
+            Err(LooseGitImportRefusal::PackedObject { source, .. })
+                if matches!(*source, PackError::DeltaWorkLimit { .. })
+        ));
+        assert!(
+            sources
+                .read_in_directory(&primary_objects, a, &control)
+                .unwrap()
+                .is_some()
+        );
+        sources.finish().unwrap();
+        primary.cleaned();
+        donor.cleaned();
+    }
+}
+
+#[test]
+fn pack_count_is_bounded_across_all_object_directories() {
+    let primary = Scratch::new();
+    let donor = Scratch::new();
+    pack(&primary, GitHashAlgorithm::Sha1, "primary", &[vec![1; 10]]);
+    pack(&donor, GitHashAlgorithm::Sha1, "donor", &[vec![2; 10]]);
+    let directory = donor.0.join("source/objects/pack");
+    for index in 2..MAX_IMPORT_PACKS {
+        for extension in ["idx", "pack"] {
+            fs::copy(
+                directory.join(format!("donor.{extension}")),
+                directory.join(format!("copy-{index}.{extension}")),
+            )
+            .unwrap();
+        }
+    }
+    let primary_objects = primary.0.join("source/objects");
+    let donor_objects = donor.0.join("source/objects");
+    let mut live = || true;
+    let control = ImportControl::new(&mut live);
+    let open = || {
+        PackedObjectSources::open_object_directories_with_profile(
+            [primary_objects.as_path(), donor_objects.as_path()],
+            GitHashAlgorithm::Sha1,
+            1024 * 1024,
+            &primary.0.join("custody"),
+            1024,
+            &control,
+        )
+    };
+    let sources = open().unwrap();
+    assert_eq!(sources.sources.len(), MAX_IMPORT_PACKS);
+    sources.finish().unwrap();
+    for extension in ["idx", "pack"] {
+        fs::copy(
+            directory.join(format!("donor.{extension}")),
+            directory.join(format!("excess.{extension}")),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        open(),
+        Err(LooseGitImportRefusal::PackFileLimitExceeded {
+            limit: MAX_IMPORT_PACKS,
+        })
+    ));
+    primary.cleaned();
+    donor.cleaned();
+}
 #[test]
 fn larger_total_profiles_do_not_weaken_per_pack_decoder_bounds() {
     let scratch = Scratch::new();

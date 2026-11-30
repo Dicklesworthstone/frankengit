@@ -24,7 +24,7 @@ directory itself is also an accepted source. The importer follows the
 | Input | Read from |
 | --- | --- |
 | `HEAD` | The selected worktree's administrative directory |
-| Loose objects and native `.idx`/`.pack` pairs | The shared directory's `objects/` |
+| Loose objects and native `.idx`/`.pack` pairs | The shared directory's `objects/` and its bounded local alternates on Unix |
 | Ordinary loose refs and `packed-refs` | The shared directory |
 | `refs/bisect/`, `refs/rewritten/`, `refs/worktree/` | The selected worktree's administrative directory |
 
@@ -88,7 +88,7 @@ Normal target-kind validation still applies to the resulting refs: a symbolic
 Each gitfile and commondir is limited to 16 KiB and one nonempty path; a path is
 limited to 256 components. LF, CRLF, or no terminal newline is accepted. NULs,
 embedded newlines, symlinks in source-selected directory paths, nonregular
-control files, self-reference, chained commondir files and object alternates
+control files, self-reference and chained commondir files
 refuse before object placement. Directory indirection does not weaken object,
 pack, ref, graph, or caller cancellation limits.
 
@@ -96,12 +96,64 @@ Keep the source stable during import. After the reachable graph verifies and
 before placement, the importer resolves the source directory again and compares
 its HEAD target and selected ref names and IDs with those used to validate the
 graph. This applies to bare repositories, ordinary checkouts and linked
-worktrees. The same check compares any gitfile and commondir and rejects newly
-introduced object alternates. If the two observations differ, retry once the
+worktrees. The same check compares any gitfile and commondir. On Unix it also
+checks the complete pinned inventory of object directories, `info` directories,
+and exact alternates control bytes and file identities. If the observations differ, retry once the
 source is stable. Writers can still change the source between or after these
 observations. Placement reads object bytes from the verified quarantine.
 Equivalent source paths and control-file spellings used in separate completed
 attempts do not change transaction identity or the original idempotency result.
+
+## Shared and reference clones
+
+On Unix, local repositories created by `git clone --shared` or `git clone
+--reference` can be imported or fetched directly. The importer follows local
+`objects/info/alternates` files recursively using the same native loose-object
+and `.idx`/`.pack` decoders. No extra command option is needed. The resulting
+validated closure is copied into destination custody, so a successful import
+does not depend on the continued presence of the borrower or donor repositories.
+
+Each alternates entry is one literal object-directory path. Relative paths are
+resolved from the object directory containing `info/alternates`; absolute paths
+are accepted. Blank lines and lines starting with `#` are ignored. Git's quoted
+path spelling supports C escapes and three-digit octal byte escapes, including
+native non-UTF-8 bytes. Invalid quoting, NULs, URL entries, missing donors,
+non-directory donors and symlinks refuse the attempt. Literal whitespace is
+preserved; a trailing CR is part of an alternate path. No shell, tilde,
+environment-variable or configuration expansion runs. `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+and `http-alternates` are not consulted, and no network requests are issued.
+
+The primary object directory is searched first, then alternates in first-seen
+depth-first order. Within each directory a loose object precedes its indexed
+packs. A selected corrupt object or pack causes a refusal; it cannot be masked
+by another copy in a later donor. Normalized duplicate paths and cycles are
+visited once. Only the selected source repository contributes refs and HEAD;
+donor refs cannot enter the import or change a mapped fetch's destinations.
+
+| Resource | Bound across one source inventory |
+| --- | --- |
+| Distinct object directories, including the primary | 64 |
+| First-seen alternate depth, with the primary at depth zero | 8 |
+| One alternates file | 16 KiB |
+| All alternates control bytes retained for an observation | 256 KiB |
+| Native pack/index pairs | 128 |
+| All native index bytes | 64 MiB |
+| Entries scanned across all pack directories | 1,000,000 |
+
+Existing total-object, expanded-byte, compressed-pack-input, decoder and delta
+work limits cover the whole operation. Adding another donor never creates a new
+decoder-work allowance or body budget. Discovery, every read, validation and
+pre-placement revalidation use the original caller cancellation control.
+
+The importer retains open descriptors for every selected object directory,
+existing `info` directory and alternates file until graph validation is complete.
+Before promoting quarantine bytes it checks their device/inode identities and
+the exact control contents, including newly introduced or removed controls.
+Changed controls are refused before following new donor paths. Keep all source
+repositories stable during the operation: these checks detect differing
+observations but do not provide hostile-host filesystem snapshot isolation.
+Non-Unix hosts retain the typed `ObjectAlternatesUnsupported` refusal until
+equivalent directory and control-file identity pinning is available.
 
 ## Reachable-object byte profiles
 
@@ -211,6 +263,7 @@ serves it: no HEAD line in protocol v0, and `unborn HEAD symref-target:` in v2.
 cargo test -p fgit-node --lib loose_import:: -- --test-threads=2
 cargo test -p fgit-node --test packed_import worktrees:: -- --test-threads=2
 cargo test -p fgit-node --test import_symbolic_refs -- --test-threads=2
+cargo test -p fgit-node --test local_alternate_sources -- --test-threads=2
 cargo test -p fgit-cli --bin fg import_command:: -- --test-threads=2
 cargo test -p fgit-node --test large_loose_import -- --test-threads=1
 FG_BIN=/path/to/fg bash scripts/e2e/suites/admission/import_profiles.sh
@@ -229,7 +282,15 @@ The worktree cases cover SHA-1 and SHA-256 loose, mixed and delta-packed sources
 the selected private ref namespaces and HEAD, exact stored native objects,
 unchanged retry identity, and cold reopen after source removal. Malformed,
 oversized, cyclic and symlinked directory controls, changed source controls and
-refs, cancellation, and outside object alternates have refusal cases.
+refs and cancellation have refusal cases.
+
+Alternate-source cases cover shared loose and real delta-packed SHA-1/SHA-256
+histories, mapped fetch, exact aggregate body boundaries, duplicate and cyclic
+donors, C-quoted paths, bounded depth and source counts, corrupt preferred copies,
+and cold reopen after both borrower and donors are removed. Module tests cover
+native path bytes, aggregate control-byte boundaries, changed control bytes,
+same-content inode substitution, directory substitution and sticky cancellation.
+These are authored cases; test execution remains revision-bound.
 
 Symbolic-ref cases cover both native hash domains, packed/loose overrides,
 selected-worktree private refs, exact alias-depth boundaries, typed cycle and

@@ -293,7 +293,7 @@ fn loose_import_uses_packed_refs_without_treating_them_as_an_object_source() {
 }
 
 #[test]
-fn loose_import_refuses_an_alternate_even_when_its_direct_closure_is_valid() {
+fn loose_import_refuses_an_unavailable_alternate_even_with_a_valid_direct_closure() {
     let scratch = ScratchDirectory::new();
     let source = scratch.0.join("source.git");
     fs::create_dir_all(&source).expect("source directory creates");
@@ -301,13 +301,25 @@ fn loose_import_refuses_an_alternate_even_when_its_direct_closure_is_valid() {
     let alternates = source.join("objects/info/alternates");
     fs::create_dir_all(alternates.parent().expect("alternates parent exists"))
         .expect("alternates parent creates");
-    fs::write(&alternates, "/outside/object-source\n").expect("alternate writes");
+    let missing = scratch.0.join("missing-object-source");
+    fs::write(&alternates, missing.as_os_str().as_encoded_bytes()).expect("alternate writes");
     let node = node(scratch.0.join("node"));
 
+    #[cfg(not(unix))]
     assert!(matches!(
         node.stage_loose_git_import(&source),
         Err(LooseGitImportRefusal::ObjectAlternatesUnsupported(path)) if *path == alternates
     ));
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            node.stage_loose_git_import(&source),
+            Err(LooseGitImportRefusal::Io { path, .. }) if *path == missing
+        ));
+        fs::create_dir(&missing).expect("available donor creates");
+        node.stage_loose_git_import(&source)
+            .expect("available empty donor permits the valid direct closure");
+    }
     node.shutdown().expect("node drains");
 }
 
