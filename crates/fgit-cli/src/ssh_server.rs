@@ -33,7 +33,7 @@ const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-
   [--max-sessions <1..1000000>]
   [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
-  [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
+  [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
   [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
 
 Deploy-key files retain the three-column legacy format. To limit native ref writes,
@@ -441,7 +441,23 @@ mod tests {
             .map(str::to_owned)
             .collect()
         };
-        let default = format!("{:?}", parse(&arguments(&[])).unwrap().configuration);
+        let ordinary = parse(&arguments(&[])).unwrap();
+        assert_eq!(
+            ordinary
+                .configuration
+                .git_daemon_receive_processing_timeout(),
+            fgit_node::GitDaemonReceiveProcessingTimeout::DEFAULT,
+        );
+        let default = format!("{:?}", ordinary.configuration);
+        let selected = parse(&arguments(&["--processing-timeout-secs", "1800"])).unwrap();
+        assert_eq!(
+            selected
+                .configuration
+                .git_daemon_receive_processing_timeout()
+                .duration(),
+            std::time::Duration::from_secs(1800),
+        );
+        assert!(!selected.allow_receive);
         for (extra, want_ref, object_info) in [
             (vec![], false, false),
             (vec!["--enable-ref-in-want"], true, false),
@@ -600,6 +616,15 @@ mod tests {
         for flags in [
             vec!["--receive-max-input-mib", "0"],
             vec!["--session-timeout-secs", "0"],
+            vec!["--processing-timeout-secs", "0"],
+            vec!["--processing-timeout-secs", "soon"],
+            vec![
+                "--processing-timeout-secs",
+                "1",
+                "--processing-timeout-secs",
+                "2",
+            ],
+            vec!["--processing-timeout-secs"],
             vec!["--pack-max-blob-mib", "0"],
             vec!["--pack-max-blob-mib", "18446744073709551615"],
             vec!["--pack-max-blob-mib", "-1"],

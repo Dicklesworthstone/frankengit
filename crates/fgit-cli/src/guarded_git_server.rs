@@ -84,18 +84,8 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                     | "--max-sessions"
                     | "--max-in-flight"
                     | "--stop-file"
-                    | "--session-timeout-secs"
-                    | "--session-secs-per-mib"
-                    | "--session-max-extension-secs"
-                    | "--processing-timeout-secs"
-                    | "--receive-max-input-mib"
-                    | "--receive-max-expanded-mib"
-                    | "--pack-max-expanded-mib"
-                    | "--pack-max-blob-mib"
-                    | "--pack-cache-mib"
-                    | "--received-pack-cache-mib"
-                    | "--require-lfs-payloads"
-            ) {
+            ) && !SESSION_AND_ENVELOPE_FLAGS.contains(&argument)
+            {
                 return Err(USAGE.into());
             }
             let value = arguments
@@ -181,22 +171,6 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
         );
     }
     let configuration = apply_session_and_envelope_flags(configuration, &flags)?;
-    // The server-work budget a push gets once its pack is in: quarantine,
-    // resolution, policy and publication. The session flags never extend it,
-    // so without this flag no push whose processing outlasts the 300 s default
-    // could be admitted (frankengit-eq4h). git-daemon only: SSH receive does not
-    // read this budget, so the flag is not in the list shared with serve-ssh.
-    let configuration = match flags.get("--processing-timeout-secs") {
-        Some(value) => configuration.with_git_daemon_receive_processing_timeout(
-            GitDaemonReceiveProcessingTimeout::try_new(Duration::from_secs(integer(
-                value,
-                "--processing-timeout-secs",
-                false,
-            )?))
-            .map_err(|_| "invalid receive processing timeout".to_owned())?,
-        ),
-        None => configuration,
-    };
     Ok(Prepared {
         unauthenticated_network_push,
         configuration,
@@ -210,10 +184,11 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 10] = [
+pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 11] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
+    "--processing-timeout-secs",
     "--receive-max-input-mib",
     "--receive-max-expanded-mib",
     "--pack-max-expanded-mib",
@@ -247,6 +222,13 @@ pub(crate) fn apply_session_and_envelope_flags(
         configuration = configuration.with_git_daemon_session_timeout(
             GitDaemonSessionTimeout::try_new(Duration::from_secs(seconds))
                 .map_err(|_| "invalid session timeout".to_owned())?,
+        );
+    }
+    if let Some(value) = flags.get("--processing-timeout-secs") {
+        let seconds = integer(value, "--processing-timeout-secs", false)?;
+        configuration = configuration.with_git_daemon_receive_processing_timeout(
+            GitDaemonReceiveProcessingTimeout::try_new(Duration::from_secs(seconds))
+                .map_err(|_| "invalid receive processing timeout".to_owned())?,
         );
     }
     configuration = apply_session_work_scaling(configuration, flags)?;

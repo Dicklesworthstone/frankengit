@@ -425,8 +425,14 @@ fn envelope_validation_precedes_open_and_cache_budgets_are_listener_totals() {
         "11",
         "--pack-max-blob-mib",
         "96",
+        "--processing-timeout-secs",
+        "1800",
     ]);
     let config = configuration(&record, &parse(&selected).unwrap(), 3).unwrap();
+    assert_eq!(
+        config.git_daemon_receive_processing_timeout().duration(),
+        Duration::from_secs(1800),
+    );
     assert_eq!(config.pack_cache_bytes(), (7 << 20) / 3);
     assert_eq!(config.received_pack_cache_bytes(), (11 << 20) / 3);
     assert_eq!(config.selected_pack_blob_limit(), Some(96 << 20));
@@ -444,6 +450,7 @@ fn envelope_validation_precedes_open_and_cache_budgets_are_listener_totals() {
         ["--pack-cache-mib", "65537"],
         ["--received-pack-cache-mib", "65537"],
         ["--session-timeout-secs", "0"],
+        ["--processing-timeout-secs", "0"],
         ["--receive-max-input-mib", "0"],
         ["--receive-max-expanded-mib", "0"],
         ["--pack-max-expanded-mib", "0"],

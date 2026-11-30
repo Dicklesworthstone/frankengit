@@ -24,7 +24,7 @@ pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   --repositories-file <absolute-private-file> --host-key-file <path>
   [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
-  [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
+  [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
   [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>]
   [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]

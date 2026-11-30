@@ -85,6 +85,10 @@ files, signals, finite session deadlines and drain behavior. Bounded mode uses
 `--max-sessions` instead of `--continuous --stop-file`; its default is 1,000
 accepted sessions. Both modes retain the 1..16 global in-flight limit. Session,
 receive envelope and pack limits use the same flags as single-repository SSH.
+For large pushes, `--processing-timeout-secs 1800` gives each receive up to
+30 minutes after the pack trailer for quarantine validation, writer admission,
+policy and publication. The default is 300 seconds per receive. All routes use
+the configured duration independently of the time spent uploading the pack.
 Inline deploy-key/principal/scope arguments and a global expected-incarnation
 override are refused in catalog mode.
 

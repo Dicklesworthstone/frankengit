@@ -152,13 +152,13 @@ fn fatal(
         }
         (true, true) => b"ERR receive outcome unknown: the processing deadline expired during \
             admission; retry identical commands or recover the original key \
-            (fg serve --processing-timeout-secs)\n"
+            (fg serve --processing-timeout-secs or fg serve-ssh --processing-timeout-secs)\n"
             .as_slice(),
         (false, false) => {
             b"ERR receive failed before admission; no ref decision was attempted\n".as_slice()
         }
         (false, true) => b"ERR receive failed before admission: the processing deadline \
-            expired; no ref decision was attempted (fg serve --processing-timeout-secs)\n"
+            expired; no ref decision was attempted (fg serve --processing-timeout-secs or fg serve-ssh --processing-timeout-secs)\n"
             .as_slice(),
     };
     let bounded = command_bound
@@ -852,8 +852,12 @@ mod tests {
             (&early, b"ERR receive failed before admission".as_slice()),
         ] {
             assert!(payload.windows(class.len()).any(|w| w == class));
-            let flag = b"fg serve --processing-timeout-secs";
-            assert!(payload.windows(flag.len()).any(|w| w == flag));
+            for flag in [
+                b"fg serve --processing-timeout-secs".as_slice(),
+                b"fg serve-ssh --processing-timeout-secs",
+            ] {
+                assert!(payload.windows(flag.len()).any(|w| w == flag));
+            }
             // One ERR packet, never a per-ref `ng` report line (the words
             // "processing" and "during" contain those bytes, so match the
             // packet start rather than a substring).
