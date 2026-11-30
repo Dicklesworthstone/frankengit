@@ -221,6 +221,42 @@ converted into aborts or automatically resubmitted. The agent adapter retains
 the full binding in its durable journal and reobserves the original transaction
 during recovery.
 
+
+### 7.13 `WorkspaceAttempt`
+
+Owns one bounded in-process native workspace candidate attempt and its local
+output custody. It is distinct from `WorkspaceLease`: committing the attempt
+records permission to start the already authorized evaluation and charges its
+declared conservative consumable budget. It does not assert a finished
+workspace, candidate, check result, or repository mutation.
+
+Before start, cancellation may abort an unused reservation. Start must persist
+the exact original input and full conservative charge before returning the
+native evaluator's live token. The early-charge profile refuses nonzero
+returnable grades, so memory or descriptor capacity cannot be released early
+while the receipt claims it is still owned. The host enforces its separate
+finite allocation and I/O limits.
+
+After start, a locally retained outcome settles responsibility. Acknowledgement
+contains either the actual native candidate identities and commitments to the
+durable bundle/receipt bytes, or an explicit failed attempt with no acknowledged
+candidate. Both retain the original charge. Local acknowledgement is not an
+external delivery receipt and is not evidence of successful checks or
+publication. This kind deliberately has no trivial-acknowledgement-at-start
+path.
+
+An absent or ambiguous terminal receipt remains charged cleanup debt. Recovery
+may verify retained bytes and inspect the original journal, but cannot
+reconstruct an issuing broker, return budget, or regenerate the candidate.
+Hosts must retain create-only original-run custody before work to prevent a
+fresh process from resetting the same run's allowance. A new attempt requires
+a separately authorized new run; changing an effect ID is not permission to
+reuse the original allowance.
+
+The obligation class uses additive stable code point 13. Existing obligation
+class code points and generic journal event encodings remain unchanged.
+
+
 ## 8. Structured-concurrency regions
 
 Every long-lived operation has one ownership region:

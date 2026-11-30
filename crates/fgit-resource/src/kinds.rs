@@ -1,4 +1,4 @@
-//! The twelve concrete obligations of `docs/CALM_AND_OBLIGATIONS.md` section 7.
+//! The thirteen concrete obligations of `docs/CALM_AND_OBLIGATIONS.md` section 7.
 //!
 //! Each class is a zero-sized marker implementing [`ObligationKind`] plus the
 //! payload types its four phases carry. Where the specification states a
@@ -1231,3 +1231,103 @@ impl ObligationKind for RefTransactionSubmission {
 }
 
 impl ExternallyObserved for RefTransactionSubmission {}
+
+// ---------------------------------------------------------------------------
+// 7.13 WorkspaceAttempt
+// ---------------------------------------------------------------------------
+
+/// Responsibility for one bounded, in-process native workspace candidate attempt.
+///
+/// Commit records that work may start and consumes its declared conservative
+/// budget. It does not assert that a candidate, check, or publication exists.
+/// The local host must retain the actual result before acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAttempt;
+
+/// Exact immutable input retained before evaluation may start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAttemptRequest {
+    /// Domain-separated commitment to the complete original request.
+    pub input_commitment: [u8; 32],
+}
+
+/// Responsibility committed before native candidate evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAttemptStarted {
+    /// The original input whose attempt is now conservatively charged.
+    pub input_commitment: [u8; 32],
+}
+
+/// Why an unused candidate attempt did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceAttemptAbortReason {
+    /// The finite request was cancelled before start.
+    Cancelled,
+    /// The original run or independent host grant expired before start.
+    Expired,
+    /// Independent host admission refused before start.
+    Refused,
+}
+
+/// A definitely unused attempt. This cannot settle already-started work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAttemptAborted {
+    /// Why native evaluation never began.
+    pub reason: WorkspaceAttemptAbortReason,
+}
+
+/// Why a completed local attempt produced no usable candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceAttemptFailureReason {
+    /// The finite request was cancelled or expired.
+    Cancelled,
+    /// The native evaluator rejected the authorized input.
+    Refused,
+    /// An explicit resource or structural limit was reached.
+    ResourceLimit,
+    /// The host retained a definite failure after candidate persistence failed.
+    Persistence,
+}
+
+/// Actual observed local outcome, separate from resource settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceAttemptOutcome {
+    /// The native host verified and retained an immutable candidate.
+    Candidate {
+        /// Candidate commit identity, not a published ref.
+        candidate_commit: GitOid,
+        /// Its verified root tree.
+        root_tree: GitOid,
+    },
+    /// The attempt completed without an acknowledged candidate.
+    Failed {
+        /// Explicit definite failure.
+        reason: WorkspaceAttemptFailureReason,
+    },
+}
+
+/// Local custody evidence that settles a started candidate attempt.
+///
+/// The trusted host must durably retain the actual candidate/receipt bytes
+/// before constructing this evidence. An acknowledged failure is settlement of
+/// consumed work and must never be presented as candidate success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAttemptObserved {
+    /// The actual candidate or explicit absence of a usable candidate.
+    pub outcome: WorkspaceAttemptOutcome,
+    /// Commitment to the full retained outcome, including the original input.
+    pub outcome_commitment: [u8; 32],
+}
+
+impl ObligationKind for WorkspaceAttempt {
+    const CLASS: ObligationClass = ObligationClass::WorkspaceAttempt;
+    const OBSERVATION: ObservationMode = ObservationMode::Internal;
+    const REQUIRED_GRADES: &'static [Grade] = &[Grade::Bytes, Grade::CpuMicros];
+    type Reservation = WorkspaceAttemptRequest;
+    type CommitReceipt = WorkspaceAttemptStarted;
+    type AbortReceipt = WorkspaceAttemptAborted;
+    type AckEvidence = WorkspaceAttemptObserved;
+}
+
+// Deliberately not InternalEffect: start is not a finished local result, so a
+// trivial acknowledgement at commit would erase outstanding local custody.

@@ -17,6 +17,8 @@
 //! It never converts an ambiguous downstream response into success.
 
 pub(crate) mod ref_publication;
+/// Typed local native workspace candidate responsibility.
+pub mod workspace_effect;
 
 use core::fmt;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};

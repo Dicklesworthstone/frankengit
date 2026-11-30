@@ -25,13 +25,14 @@ use fgit_types::PrincipalId;
 /// Whether an effect has an external observer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObservationMode {
-    /// No external recipient exists; acknowledgement is trivial at commit.
+    /// No external recipient exists; any remaining acknowledgement belongs
+    /// to the local owner. Kinds implementing InternalEffect settle trivially.
     Internal,
     /// An external recipient must be observed before the effect is settled.
     ExternallyObserved,
 }
 
-/// The twelve concrete obligation classes.
+/// The thirteen concrete obligation classes.
 ///
 /// The list is closed and matches `docs/CALM_AND_OBLIGATIONS.md` section 7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,11 +61,13 @@ pub enum ObligationClass {
     BillingReservation,
     /// One exact ref transaction submitted to canonical authority by an agent.
     RefTransactionSubmission,
+    /// One conservatively charged native workspace candidate attempt.
+    WorkspaceAttempt,
 }
 
 impl ObligationClass {
     /// Every class, in specification order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ObjectAdmissionPermit,
         Self::PreparedTxnSlot,
         Self::HeadCasAttempt,
@@ -77,6 +80,7 @@ impl ObligationClass {
         Self::ContextBudgetPermit,
         Self::BillingReservation,
         Self::RefTransactionSubmission,
+        Self::WorkspaceAttempt,
     ];
 
     /// Whether the class has an external observer.
@@ -94,7 +98,8 @@ impl ObligationClass {
             | Self::WorkspaceLease
             | Self::RetentionPin
             | Self::RepairPermit
-            | Self::ContextBudgetPermit => ObservationMode::Internal,
+            | Self::ContextBudgetPermit
+            | Self::WorkspaceAttempt => ObservationMode::Internal,
         }
     }
 
@@ -114,6 +119,7 @@ impl ObligationClass {
             Self::ContextBudgetPermit => "context_budget_permit",
             Self::BillingReservation => "billing_reservation",
             Self::RefTransactionSubmission => "ref_transaction_submission",
+            Self::WorkspaceAttempt => "workspace_attempt",
         }
     }
 }
@@ -130,7 +136,7 @@ pub struct TrivialAck;
 
 /// One obligation class and the payloads its lifecycle carries.
 pub trait ObligationKind: Sized + 'static {
-    /// Which of the twelve classes this kind is.
+    /// Which of the thirteen classes this kind is.
     const CLASS: ObligationClass;
     /// Whether an external recipient must be observed.
     const OBSERVATION: ObservationMode;

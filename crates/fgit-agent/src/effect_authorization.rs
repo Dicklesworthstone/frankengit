@@ -900,6 +900,32 @@ impl RevocationCheckedEffectBroker {
         })
     }
 
+    /// Reserves a durable candidate-only native workspace attempt.
+    ///
+    /// This typed path cannot prepare publication, execute a process, or
+    /// perform any operation behind the high-value revocation gate.
+    pub fn reserve_workspace_effect(
+        &mut self,
+        capability: &Capability,
+        now: LogicalTime,
+        request: crate::workspace_effect::WorkspaceEffectRequest,
+    ) -> Result<
+        crate::workspace_effect::ReservedWorkspaceEffect,
+        crate::workspace_effect::WorkspaceEffectRefusal,
+    > {
+        for operation in crate::workspace_effect::WORKSPACE_EFFECT_OPERATIONS {
+            if requires_effect_time_revocation(operation) {
+                return Err(
+                    crate::workspace_effect::WorkspaceEffectRefusal::RevocationEvidenceRequired(
+                        operation,
+                    ),
+                );
+            }
+        }
+        self.broker
+            .reserve_workspace_effect(capability, now, request)
+    }
+
     /// Requests an operation outside the high-value set.
     ///
     /// High-value operations fail closed here rather than falling through to

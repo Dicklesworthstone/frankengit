@@ -103,6 +103,23 @@ impl RevocationCheckedEffectBroker {
         })
     }
 
+    /// Reserves a durable candidate-only native workspace attempt.
+    ///
+    /// This typed path cannot prepare publication, execute a process, or
+    /// perform any operation behind the high-value revocation gate.
+    pub fn reserve_workspace_effect(
+        &mut self,
+        capability: &Capability,
+        now: LogicalTime,
+        request: crate::workspace_effect::WorkspaceEffectRequest,
+    ) -> Result<
+        crate::workspace_effect::ReservedWorkspaceEffect,
+        crate::workspace_effect::WorkspaceEffectRefusal,
+    > {
+        self.inner
+            .reserve_workspace_effect(capability, now, request)
+    }
+
     /// Requests an operation outside the revocation-gated set.
     pub fn request_low_risk(
         &mut self,

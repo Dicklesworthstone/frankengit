@@ -214,7 +214,7 @@ fn deferral_and_escalation_walk_the_committed_but_unacknowledged_window() {
 
 #[test]
 fn every_class_agrees_with_its_kind_about_external_observation() {
-    assert_eq!(ObligationClass::ALL.len(), 12, "there are twelve classes");
+    assert_eq!(ObligationClass::ALL.len(), 13, "there are thirteen classes");
     assert_eq!(
         <ObjectAdmissionPermit as ObligationKind>::OBSERVATION,
         ObligationClass::ObjectAdmissionPermit.observation(),
@@ -225,6 +225,20 @@ fn every_class_agrees_with_its_kind_about_external_observation() {
         ObligationClass::OutboxEffectPermit.observation(),
         "an outbox delivery is externally observed in both"
     );
+    assert_eq!(
+        <fgit_resource::kinds::WorkspaceAttempt as ObligationKind>::OBSERVATION,
+        ObligationClass::WorkspaceAttempt.observation(),
+        "native candidate attempts are locally observed, not external deliveries"
+    );
+    assert_eq!(
+        ObligationClass::WorkspaceAttempt.as_str(),
+        "workspace_attempt"
+    );
+    assert_eq!(
+        ObligationClass::ALL[11],
+        ObligationClass::RefTransactionSubmission
+    );
+    assert_eq!(ObligationClass::ALL[12], ObligationClass::WorkspaceAttempt);
     let externally_observed = ObligationClass::ALL
         .into_iter()
         .filter(|class| class.observation() == ObservationMode::ExternallyObserved)
@@ -1071,4 +1085,67 @@ fn a_terminally_failed_escalation_settles_to_a_different_state_than_acknowledgem
         outcome.is_quiescent(),
         "a region whose only escalation was resolved must close quiescent, got {outcome:?}"
     );
+}
+
+#[test]
+fn workspace_attempt_start_consumes_budget_and_failure_ack_is_not_a_candidate() {
+    use fgit_resource::kinds::{
+        WorkspaceAttempt, WorkspaceAttemptFailureReason, WorkspaceAttemptObserved,
+        WorkspaceAttemptOutcome, WorkspaceAttemptRequest, WorkspaceAttemptStarted,
+    };
+    let capacity = ResourceVector::from_grades(&[(Grade::Bytes, 128), (Grade::CpuMicros, 500)]);
+    let ledger = ObligationLedger::root(
+        RegionId::new(91),
+        LeakDisposition::RecordAndContinue,
+        capacity,
+    );
+    let reservation = WorkspaceAttemptRequest {
+        input_commitment: [0x51; 32],
+    };
+    let reserved = ledger
+        .reserve::<WorkspaceAttempt>(
+            reservation,
+            ledger.grant(capacity).expect("bounded attempt"),
+        )
+        .expect("both consumable grades");
+    let started = reserved
+        .commit(
+            WorkspaceAttemptStarted {
+                input_commitment: reservation.input_commitment,
+            },
+            &capacity,
+        )
+        .expect("full conservative start charge");
+    assert_eq!(ledger.snapshot().available(), ResourceVector::ZERO);
+    assert_eq!(ledger.handle().charged_to(started.id()), Some(capacity));
+    assert_eq!(
+        ledger.outstanding().len(),
+        1,
+        "start is not a finished candidate"
+    );
+    let settled = started.acknowledge(WorkspaceAttemptObserved {
+        outcome: WorkspaceAttemptOutcome::Failed {
+            reason: WorkspaceAttemptFailureReason::Cancelled,
+        },
+        outcome_commitment: [0x52; 32],
+    });
+    assert_eq!(settled.state(), ObligationState::Acknowledged);
+    assert!(matches!(
+        settled.evidence(),
+        fgit_resource::TerminalEvidence::Acknowledged(
+            _,
+            WorkspaceAttemptObserved {
+                outcome: WorkspaceAttemptOutcome::Failed {
+                    reason: WorkspaceAttemptFailureReason::Cancelled
+                },
+                ..
+            }
+        )
+    ));
+    assert_eq!(
+        ledger.snapshot().available(),
+        ResourceVector::ZERO,
+        "failed work is not refunded"
+    );
+    assert!(ledger.close().is_quiescent());
 }

@@ -76,7 +76,6 @@ pub mod action_packet;
 pub mod authority_identity;
 pub mod authority_revocation;
 pub mod beads;
-pub mod native_tasks;
 pub mod broker;
 mod cancellation;
 pub mod capability;
@@ -99,6 +98,7 @@ pub mod handoff_ancestry;
 mod handoff_control;
 pub mod intent;
 mod learning;
+pub mod native_tasks;
 pub mod outcome_learning;
 pub mod plan;
 pub mod protocol;
@@ -135,6 +135,7 @@ pub use authority_revocation::{
     AUTHORITY_CAPABILITY_REVOCATION_READER_PROFILE, AuthorityCapabilityRevocationReadRefusal,
     read_authority_capability_revocations, read_authority_capability_revocations_async,
 };
+pub use broker::workspace_effect;
 pub use broker::{
     AgentInstanceId, BrokerRefusal, DeferredOutboxEffect, EffectBroker, EffectClass, EffectGrant,
     EffectId, EffectJournalEntry, EffectJournalEvent, EffectJournalRefusal, EffectJournalReplay,

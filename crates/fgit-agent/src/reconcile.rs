@@ -1271,6 +1271,7 @@ const fn obligation_class_code(class: ObligationClass) -> u8 {
         ObligationClass::ContextBudgetPermit => 10,
         ObligationClass::BillingReservation => 11,
         ObligationClass::RefTransactionSubmission => 12,
+        ObligationClass::WorkspaceAttempt => 13,
     }
 }
 
