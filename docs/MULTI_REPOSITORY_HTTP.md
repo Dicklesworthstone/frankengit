@@ -124,7 +124,11 @@ Continuous mode requires an initially absent stop file and refuses
 existing [service lifetime controls](GIT_SERVICE_LIFETIME.md).
 
 The shared `--session-timeout-secs` and `--processing-timeout-secs` bounds each
-accept 1..3,600 seconds and default to 300. Receive input, expanded receive and
+accept 1..3,600 seconds and default to 300. After the complete receive-pack
+body arrives, quarantine, the writer-capacity wait and publication share the
+remaining processing budget. For example, a 60-second socket timeout can be
+paired with a 900-second processing budget for a large push.
+Receive input, expanded receive and
 served pack profiles use the same flags and bounds as single-repository HTTP:
 
 ```text

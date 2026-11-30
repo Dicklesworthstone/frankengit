@@ -1133,16 +1133,13 @@ impl OneNode {
             });
         }
 
-        // Ingress is complete. These independent, finite server-work clocks
-        // cannot be exhausted by time the peer spent uploading its body.
-        let deadline = GitDaemonSessionDeadline::new(
-            self.git_daemon_session_timeout,
-            self.git_daemon_session_work_scaling,
-        );
+        // The complete request starts one server-work allowance, shared by
+        // quarantine, writer-capacity wait, authority reads and publication.
         let processing = super::GitDaemonReceiveProcessingDeadline::new(
             self.git_daemon_receive_processing_timeout,
         );
-        let mut live = || cancellation.checkpoint() && !deadline.expired() && !processing.expired();
+        let deadline = processing.deadline();
+        let mut live = || cancellation.checkpoint() && !processing.expired();
         // Inflating and checking the complete untrusted pack needs no writer
         // capacity. Keep its exclusive quarantine owner while waiting, then
         // select authority after admission so another push cannot stale the
@@ -1159,9 +1156,9 @@ impl OneNode {
         // Staged objects are published only when admission commits; any other
         // end abandons them (frankengit-tz5z). Declared before every user.
         let staging = super::receive_staging::ReceiveStaging::default();
-        let writer_permit = super::admit_writer_prestaging(writers, &deadline, || {
+        let writer_permit = super::admit_writer_prestaging(writers, deadline, || {
             let prestage = super::NodeRequestContext {
-                authority: self.receive_admission_authority_context(decoded_body_bytes, &deadline),
+                authority: self.receive_admission_authority_context(decoded_body_bytes, deadline),
             };
             prestage_receive(
                 self,
@@ -1173,9 +1170,9 @@ impl OneNode {
             );
         })?;
         let node_request = super::NodeRequestContext {
-            authority: self.receive_admission_authority_context(decoded_body_bytes, &deadline),
+            authority: self.receive_admission_authority_context(decoded_body_bytes, deadline),
         };
-        let admission_is_live = || !deadline.expired() && !processing.expired();
+        let admission_is_live = || !processing.expired();
         let materialized = drive_request_while(
             self,
             &node_request,

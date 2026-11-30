@@ -232,7 +232,12 @@ fn valid_quarantine_waits_for_capacity_and_an_identical_retry_still_publishes_on
         SessionRecovery::NotObserved
     ));
     drop(held);
-    set_timeouts(&mut node, Duration::from_secs(30));
+    // The in-memory HTTP body has already arrived. A much shorter socket
+    // allowance must not cut off processing or its authority operations.
+    node.git_daemon_session_timeout =
+        GitDaemonSessionTimeout::try_new(Duration::from_nanos(1)).unwrap();
+    node.git_daemon_receive_processing_timeout =
+        GitDaemonReceiveProcessingTimeout::try_new(Duration::from_secs(30)).unwrap();
     let expected = terminal(
         http_receive(&node, &bytes, &selected_session, Some(&gate)),
         false,
