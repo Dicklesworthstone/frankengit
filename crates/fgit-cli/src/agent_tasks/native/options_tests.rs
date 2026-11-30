@@ -1,5 +1,65 @@
 use super::*;
 
+#[test]
+fn candidate_commands_require_original_pins_and_keep_grants_out_of_recovery() {
+    let mut prepare = recovery("prepare-patch");
+    add(
+        &mut prepare,
+        &[
+            "--patch-spec",
+            "/private/patch.json",
+            "--patch-file",
+            "/private/change.patch",
+        ],
+    );
+    assert!(matches!(
+        parse(&prepare).unwrap().action,
+        Action::PreparePatch { .. }
+    ));
+    for required in [
+        "--expected-request",
+        "--expected-run",
+        "--patch-spec",
+        "--patch-file",
+    ] {
+        assert!(parse(&without(&prepare, required)).is_err());
+    }
+    let mut recover = recovery("recover-patch");
+    add(
+        &mut recover,
+        &[
+            "--expected-input",
+            &"77".repeat(32),
+            "--expected-effect-entries",
+            "4",
+            "--expected-effect-bytes",
+            "2048",
+            "--expected-effect-digest",
+            &"88".repeat(32),
+            "--bundle-output",
+            "/private/recovered.bundle",
+        ],
+    );
+    let Action::RecoverPatch { input, tail, .. } = parse(&recover).unwrap().action else {
+        panic!("recovery")
+    };
+    assert_eq!(input, [0x77; 32]);
+    assert_eq!(tail.digest, [0x88; 32]);
+    for required in [
+        "--expected-input",
+        "--expected-effect-entries",
+        "--expected-effect-bytes",
+        "--expected-effect-digest",
+        "--bundle-output",
+    ] {
+        assert!(parse(&without(&recover, required)).is_err());
+    }
+    add(&mut recover, &["--patch-spec", "/private/replacement.json"]);
+    assert!(parse(&recover).is_err());
+    add(&mut prepare, &["--budget-bytes", "999999999"]);
+    assert!(parse(&prepare).is_err());
+}
+
 const TENANT: &str = "11111111111111111111111111111111";
 const REPOSITORY: &str = "22222222222222222222222222222222";
 const SPONSOR: &str = "33333333333333333333333333333333";

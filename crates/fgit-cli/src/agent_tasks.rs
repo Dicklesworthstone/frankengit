@@ -28,7 +28,8 @@ const USAGE: &str =
   [--max-output-bytes <1..8388608>]
 
 Native durable task custody: fg agent task native --help
-  create, show, prepare-claim, claim, and release one explicit native task.
+  create, show, prepare-claim, claim, and release one explicit native task;
+  prepare-patch and recover-patch retain and export one native patch candidate.
 
 Authenticates the current repository authority head, opens a bounded read-only
 IntentRun, and reads exactly one task from an explicitly selected Beads database.

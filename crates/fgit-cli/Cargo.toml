@@ -33,6 +33,7 @@ fgit-resource.workspace = true
 fgit-schema.workspace = true
 fgit-ssh.workspace = true
 fgit-types.workspace = true
+fgit-treefs.workspace = true
 fgit-verified-read.workspace = true
 fgit-wire.workspace = true
 
@@ -47,7 +48,6 @@ rustix.workspace = true
 [dev-dependencies]
 fgit-authority-fsqlite.workspace = true
 fgit-git-object.workspace = true
-fgit-treefs.workspace = true
 
 [lints]
 workspace = true

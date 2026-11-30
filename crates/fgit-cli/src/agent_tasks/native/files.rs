@@ -38,7 +38,7 @@ pub(super) fn read(path: &Path, maximum: usize, private: bool) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn check_file(metadata: &Metadata, maximum: usize, private: bool) -> Result<(), String> {
+pub(super) fn check_file(metadata: &Metadata, maximum: usize, private: bool) -> Result<(), String> {
     if !metadata.is_file() || metadata.len() > maximum as u64 {
         return Err(
             "input must be a bounded regular file, never a symlink, pipe, or device".into(),
@@ -75,7 +75,7 @@ fn open_read(_path: &Path) -> Result<File, String> {
     Err("native task file custody requires the Unix profile".into())
 }
 
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
+pub(super) fn same_file(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -187,7 +187,7 @@ impl Destination {
 }
 
 #[cfg(unix)]
-fn open_directory(path: &Path) -> Result<File, String> {
+pub(super) fn open_directory(path: &Path) -> Result<File, String> {
     use rustix::fs::{Mode, OFlags};
     rustix::fs::open(
         path,
@@ -199,11 +199,11 @@ fn open_directory(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(not(unix))]
-fn open_directory(_path: &Path) -> Result<File, String> {
+pub(super) fn open_directory(_path: &Path) -> Result<File, String> {
     Err("native task file custody requires the Unix profile".into())
 }
 
-fn private_directory(metadata: &Metadata) -> Result<(), String> {
+pub(super) fn private_directory(metadata: &Metadata) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

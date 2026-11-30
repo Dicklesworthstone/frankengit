@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use super::codec::{self, Entry, Header, Input, Row};
@@ -53,6 +53,8 @@ impl Drop for LockedFile {
 /// A store never repairs/truncates an incomplete tail or retries an uncertain write.
 pub struct NativeTaskStore<'a> {
     file: LockedFile,
+    directory: PathBuf,
+    directory_handle: File,
     pub(super) header: Header,
     pub(super) authority: AuthorityReadReceipt,
     pub(super) origin: [u8; 32],
@@ -108,8 +110,10 @@ impl<'a> NativeTaskStore<'a> {
             .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
         clock().map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
         let (_, position) = Header::decode(&mut Input(&bytes))?;
-        Ok(Self {
+        let store = Self {
             file,
+            directory,
+            directory_handle: dir,
             header,
             authority: authority.clone(),
             origin: position.digest,
@@ -118,7 +122,11 @@ impl<'a> NativeTaskStore<'a> {
             clock,
             failed: false,
             last_error: None,
-        })
+        };
+        store
+            .verify_directory_binding(&store.directory)
+            .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
+        Ok(store)
     }
 
     pub fn open(
@@ -130,6 +138,7 @@ impl<'a> NativeTaskStore<'a> {
     ) -> Result<Self, NativeTaskRefusal> {
         clock()?;
         let directory = checked_directory(directory)?;
+        let directory_handle = File::open(&directory).map_err(|_| NativeTaskRefusal::Path)?;
         let path = directory.join(JOURNAL_NAME);
         let metadata = std::fs::symlink_metadata(&path).map_err(|_| NativeTaskRefusal::Read)?;
         private_file(&metadata)?;
@@ -163,8 +172,10 @@ impl<'a> NativeTaskStore<'a> {
             .and_then(|()| File::open(&directory)?.sync_all())
             .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
         clock()?;
-        Ok(Self {
+        let store = Self {
             file,
+            directory,
+            directory_handle,
             header,
             authority: authority.clone(),
             origin,
@@ -173,7 +184,9 @@ impl<'a> NativeTaskStore<'a> {
             clock,
             failed: false,
             last_error: None,
-        })
+        };
+        store.verify_directory_binding(&store.directory)?;
+        Ok(store)
     }
 
     pub fn view(&mut self) -> Result<NativeTaskView, NativeTaskRefusal> {
@@ -191,6 +204,41 @@ impl<'a> NativeTaskStore<'a> {
     #[must_use]
     pub const fn position(&self) -> NativeTaskPosition {
         self.position
+    }
+
+    /// Verify that the selected directory still names the exclusively locked
+    /// journal. A renamed/replaced directory or copied journal cannot make a
+    /// host mistake the held lease lock for custody of another path.
+    pub fn verify_directory_binding(&self, directory: &Path) -> Result<(), NativeTaskRefusal> {
+        let selected = checked_directory(directory)?;
+        if selected != self.directory {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        let named_directory =
+            std::fs::symlink_metadata(&selected).map_err(|_| NativeTaskRefusal::Path)?;
+        let opened_directory = self
+            .directory_handle
+            .metadata()
+            .map_err(|_| NativeTaskRefusal::Path)?;
+        let named = std::fs::symlink_metadata(selected.join(JOURNAL_NAME))
+            .map_err(|_| NativeTaskRefusal::Path)?;
+        let opened = self.file.metadata().map_err(|_| NativeTaskRefusal::Path)?;
+        private_file(&named)?;
+        private_file(&opened)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (named_directory.dev(), named_directory.ino())
+                != (opened_directory.dev(), opened_directory.ino())
+                || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+                || opened_directory.mode() & 0o077 != 0
+            {
+                return Err(NativeTaskRefusal::Path);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (named_directory, opened_directory);
+        Ok(())
     }
     #[must_use]
     pub fn last_error(&self) -> Option<&NativeTaskRefusal> {
@@ -217,8 +265,10 @@ impl<'a> NativeTaskStore<'a> {
                 .clone()
                 .unwrap_or(NativeTaskRefusal::OutcomeUnknown));
         }
+        self.verify_directory_binding(&self.directory)?;
         let (header, origin, position, entries) =
             load(&mut self.file, Some(self.position), self.clock)?;
+        self.verify_directory_binding(&self.directory)?;
         if origin != self.origin || header.encode()? != self.header.encode()? {
             return Err(NativeTaskRefusal::Binding);
         }
@@ -288,7 +338,7 @@ impl<'a> NativeTaskStore<'a> {
         }
         self.position = position;
         self.entries.push(entry);
-        if (self.clock)().is_err() {
+        if (self.clock)().is_err() || self.verify_directory_binding(&self.directory).is_err() {
             self.failed = true;
             self.last_error = Some(NativeTaskRefusal::OutcomeUnknown);
             return Err(NativeTaskRefusal::OutcomeUnknown);

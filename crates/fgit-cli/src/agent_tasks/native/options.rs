@@ -1,3 +1,6 @@
+use fgit_agent::effect_journal::{
+    EffectJournalPosition, MAX_EFFECT_JOURNAL_BYTES, MAX_EFFECT_JOURNAL_ENTRIES,
+};
 use fgit_agent::native_tasks::{MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, NativeTaskPosition};
 use fgit_agent::{ClassSet, OperationClass, TaskReleaseDisposition};
 use fgit_crypto::DigestAlgorithm;
@@ -38,6 +41,17 @@ pub(super) enum Action {
         request_file: PathBuf,
     },
     Claim(OriginalRequest),
+    PreparePatch {
+        original: OriginalRequest,
+        spec: PathBuf,
+        patch: PathBuf,
+    },
+    RecoverPatch {
+        original: OriginalRequest,
+        input: [u8; 32],
+        tail: EffectJournalPosition,
+        bundle_output: PathBuf,
+    },
     Release {
         original: OriginalRequest,
         disposition: TaskReleaseDisposition,
@@ -51,6 +65,8 @@ impl Action {
             Self::Show { .. } => "show",
             Self::PrepareClaim { .. } => "prepare-claim",
             Self::Claim(_) => "claim",
+            Self::PreparePatch { .. } => "prepare-patch",
+            Self::RecoverPatch { .. } => "recover-patch",
             Self::Release { .. } => "release",
         }
     }
@@ -155,6 +171,25 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             request_file: absolute(required("--request-file")?, "request file")?,
         },
         "claim" => Action::Claim(original()?),
+        "prepare-patch" => Action::PreparePatch {
+            original: original()?,
+            spec: absolute(required("--patch-spec")?, "patch specification")?,
+            patch: absolute(required("--patch-file")?, "patch input")?,
+        },
+        "recover-patch" => Action::RecoverPatch {
+            original: original()?,
+            input: commitment(required("--expected-input")?)?,
+            tail: EffectJournalPosition {
+                entries: integer("--expected-effect-entries", 1, MAX_EFFECT_JOURNAL_ENTRIES)?,
+                bytes: integer(
+                    "--expected-effect-bytes",
+                    1,
+                    MAX_EFFECT_JOURNAL_BYTES as u64,
+                )?,
+                digest: commitment(required("--expected-effect-digest")?)?,
+            },
+            bundle_output: absolute(required("--bundle-output")?, "candidate bundle output")?,
+        },
         "release" => Action::Release {
             original: original()?,
             disposition: match required("--disposition")? {
@@ -206,6 +241,23 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--request-file",
         ]),
         "claim" => Ok(&["--request-file", "--expected-request", "--expected-run"]),
+        "prepare-patch" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--patch-spec",
+            "--patch-file",
+        ]),
+        "recover-patch" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--bundle-output",
+        ]),
         "release" => Ok(&[
             "--request-file",
             "--expected-request",
@@ -260,7 +312,7 @@ fn integer_value(value: &str, flag: &str, minimum: u64, maximum: u64) -> Result<
     Ok(number)
 }
 
-fn commitment(value: &str) -> Result<[u8; 32], String> {
+pub(super) fn commitment(value: &str) -> Result<[u8; 32], String> {
     if value.len() != 64
         || !value
             .bytes()

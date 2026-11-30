@@ -504,6 +504,444 @@ fn another_candidate_cannot_reuse_the_first_candidates_evidence_subject() {
     node.shutdown().unwrap();
 }
 
+fn candidate_scope() -> ClassSet {
+    ClassSet::from_classes(&[
+        OperationClass::ReadCanonicalObject,
+        OperationClass::TreeFsWorkspace,
+        OperationClass::CreateCandidateObject,
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_candidate<A: GitHashAlgorithm, C: Fn() -> LogicalTime>(
+    node: &OneNode,
+    request: &crate::NodeRequestContext,
+    run: &IntentRun,
+    base: fgit_types::GitOid,
+    capability: &mut TreeCapability,
+    patch: &[u8],
+    visibility: &RefVisibility,
+    now: &C,
+) -> Result<crate::WorkspacePatchCandidate, AgentWorkspacePatchRefusal> {
+    node.runtime()
+        .block_on(node.prepare_agent_workspace_candidate_in::<A, _>(
+            request,
+            AgentWorkspacePatchInput {
+                run,
+                reference: &reference(),
+                expected_commit: base,
+                visibility,
+                capability,
+                patch_bytes: patch,
+                metadata: &metadata(),
+                limits: PatchLimits::default(),
+            },
+            now,
+        ))
+}
+
+fn candidate_only_matches_native<A: GitHashAlgorithm>() {
+    let scratch = Scratch::new();
+    let (node, source) = node(&scratch, A::OBJECT_FORMAT, false);
+    let (run, _) = authenticated_run(&node, candidate_scope());
+    let before = current(&node);
+    let request = node.request_context();
+    let mut cap = capability(&node);
+    let candidate = prepare_candidate::<A, _>(
+        &node,
+        &request,
+        &run,
+        source.commit,
+        &mut cap,
+        PATCH,
+        &RefVisibility::new(),
+        &|| LogicalTime::new(11),
+    )
+    .unwrap();
+    assert!(cap.fetched_bytes() > 0);
+    assert_eq!(candidate.source_commit, source.commit);
+    assert_eq!(
+        Some(candidate.source_rcr),
+        run.authority_read_receipt()
+            .unwrap()
+            .latest_repository_commit_id(),
+    );
+    assert_eq!(
+        GitOid::<A>::of_object(GitObjectKind::Commit, candidate.commit_body()).erase(),
+        candidate.candidate_commit,
+    );
+    assert_eq!(candidate.paths.len(), 1);
+    assert_eq!(candidate.paths[0].path, b"lib.rs");
+    assert_eq!(
+        candidate.paths[0].new_blob,
+        Some(GitOid::<A>::of_object(GitObjectKind::Blob, b"fn checked_change() {}\n").erase()),
+    );
+    let ordinary = node
+        .runtime()
+        .block_on(node.prepare_workspace_patch_in::<A>(
+            &node.request_context(),
+            &reference(),
+            source.commit,
+            &RefVisibility::new(),
+            &mut capability(&node),
+            PATCH,
+            11,
+            &metadata(),
+            PatchLimits::default(),
+        ))
+        .unwrap();
+    assert_eq!(candidate.bundle_bytes(), ordinary.bundle_bytes());
+    assert_eq!(candidate.commit_body(), ordinary.commit_body());
+    assert_eq!(candidate.root_tree, ordinary.root_tree);
+    assert_eq!(candidate.paths, ordinary.paths);
+    assert_eq!(candidate.object_count, ordinary.object_count);
+    assert_eq!(current(&node), before);
+    assert!(node.read_git_object(candidate.candidate_commit).is_err());
+    // The same scope can build inert native bytes but cannot seal publication.
+    let mut publication_cap = capability(&node);
+    assert!(matches!(
+        prepare::<A, _>(
+            &node,
+            &run,
+            source.commit,
+            &mut publication_cap,
+            PATCH,
+            &|| LogicalTime::new(11)
+        ),
+        Err(AgentWorkspacePatchRefusal::OperationOutsideRun(
+            OperationClass::PreparePublication
+        ))
+    ));
+    assert_eq!(publication_cap.fetched_files(), 0);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn candidate_only_three_class_run_matches_actual_native_patch_in_both_formats() {
+    candidate_only_matches_native::<Sha1>();
+    candidate_only_matches_native::<Sha256>();
+}
+
+fn candidate_only_prefetch_boundaries<A: GitHashAlgorithm>() {
+    let scratch = Scratch::new();
+    let (node, source) = node(&scratch, A::OBJECT_FORMAT, false);
+    let (run, _) = authenticated_run(&node, candidate_scope());
+    let before = current(&node);
+    let visible = RefVisibility::new();
+    for missing in [
+        OperationClass::ReadCanonicalObject,
+        OperationClass::TreeFsWorkspace,
+        OperationClass::CreateCandidateObject,
+    ] {
+        let classes = [
+            OperationClass::ReadCanonicalObject,
+            OperationClass::TreeFsWorkspace,
+            OperationClass::CreateCandidateObject,
+        ]
+        .into_iter()
+        .filter(|class| *class != missing)
+        .collect::<Vec<_>>();
+        let (narrow, _) = authenticated_run(&node, ClassSet::from_classes(&classes));
+        let mut cap = capability(&node);
+        assert!(matches!(
+            prepare_candidate::<A, _>(&node, &node.request_context(), &narrow, source.commit,
+                &mut cap, PATCH, &visible, &|| LogicalTime::new(11)),
+            Err(AgentWorkspacePatchRefusal::OperationOutsideRun(class)) if class == missing
+        ));
+        assert_eq!(cap.fetched_files(), 0);
+    }
+    let wrong =
+        fgit_crypto::git_object_id(A::OBJECT_FORMAT, GitObjectKind::Commit, b"not the base");
+    let mut cap = capability(&node);
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &node.request_context(), &run, wrong,
+            &mut cap, PATCH, &visible, &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::SourceBrowse(inner)
+                if matches!(inner.as_ref(), SourceBrowseError::CommitMoved))
+    ));
+    assert_eq!(cap.fetched_files(), 0);
+    let mut hidden = RefVisibility::new();
+    hidden
+        .push_rule(b"refs/heads/main", &Default::default())
+        .unwrap();
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &node.request_context(), &run, source.commit,
+            &mut cap, PATCH, &hidden, &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::RefUnavailable)
+    ));
+    assert_eq!(cap.fetched_files(), 0);
+    let mut read_only = capability(&node)
+        .attenuate(
+            vec![TreePath::parse_default(b"lib.rs").unwrap()],
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &node.request_context(), &run, source.commit,
+            &mut read_only, PATCH, &visible, &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::Manifest(
+                fgit_treefs::SparseRefusal::Capability(
+                    fgit_treefs::CapabilityRefusal::WriteOutsideScope { .. })))
+    ));
+    assert_eq!(read_only.fetched_files(), 0);
+    let cancelled = node.request_context();
+    cancelled.cancel();
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &cancelled, &run, source.commit,
+            &mut cap, PATCH, &visible, &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::Cancelled { .. })
+    ));
+    assert_eq!(cap.fetched_files(), 0);
+    for tick in [9, 10_000] {
+        let refused = prepare_candidate::<A, _>(
+            &node,
+            &node.request_context(),
+            &run,
+            source.commit,
+            &mut cap,
+            PATCH,
+            &visible,
+            &|| LogicalTime::new(tick),
+        );
+        assert!(if tick == 9 {
+            matches!(refused, Err(AgentWorkspacePatchRefusal::ClockRegressed))
+        } else {
+            matches!(refused, Err(AgentWorkspacePatchRefusal::RunExpired))
+        });
+        assert_eq!(cap.fetched_files(), 0);
+    }
+    assert_eq!(current(&node), before);
+    source_on_branch(
+        &node, &RefName::try_new(b"refs/heads/other").unwrap(), b"candidate-only-move-head",
+        b"diff --git a/other b/other\nnew file mode 100644\n--- /dev/null\n+++ b/other\n@@ -0,0 +1 @@\n+other\n",
+    );
+    let after = current(&node);
+    assert_eq!(after.0, source.commit);
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &node.request_context(), &run, source.commit,
+            &mut cap, PATCH, &visible, &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::SourceBrowse(inner)
+                if matches!(inner.as_ref(), SourceBrowseError::SnapshotMoved))
+    ));
+    assert_eq!(cap.fetched_files(), 0);
+    assert_eq!(current(&node), after);
+    let (fresh, _) = authenticated_run(&node, candidate_scope());
+    assert!(
+        prepare_candidate::<A, _>(
+            &node,
+            &node.request_context(),
+            &fresh,
+            source.commit,
+            &mut cap,
+            PATCH,
+            &visible,
+            &|| LogicalTime::new(11),
+        )
+        .is_ok()
+    );
+    assert_eq!(current(&node), after);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn candidate_only_checks_each_class_and_original_authority_before_source_fetch() {
+    candidate_only_prefetch_boundaries::<Sha1>();
+    candidate_only_prefetch_boundaries::<Sha256>();
+}
+
+#[test]
+fn candidate_only_late_expiry_and_capability_expiry_discard_completed_native_work() {
+    let scratch = Scratch::new();
+    let (node, source) = node(&scratch, Format::Sha1, false);
+    let (run, _) = authenticated_run(&node, candidate_scope());
+    let before = current(&node);
+    for late in [10, 10_000] {
+        let calls = AtomicU64::new(0);
+        let mut cap = capability(&node);
+        let result = prepare_candidate::<Sha1, _>(
+            &node,
+            &node.request_context(),
+            &run,
+            source.commit,
+            &mut cap,
+            PATCH,
+            &RefVisibility::new(),
+            &|| {
+                LogicalTime::new(if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                    11
+                } else {
+                    late
+                })
+            },
+        );
+        assert!(cap.fetched_bytes() > 0);
+        assert!(if late == 10 {
+            matches!(result, Err(AgentWorkspacePatchRefusal::ClockRegressed))
+        } else {
+            matches!(result, Err(AgentWorkspacePatchRefusal::RunExpired))
+        });
+    }
+    let calls = AtomicU64::new(0);
+    let mut cap = capability(&node).with_expiry(12);
+    let result = prepare_candidate::<Sha1, _>(
+        &node,
+        &node.request_context(),
+        &run,
+        source.commit,
+        &mut cap,
+        PATCH,
+        &RefVisibility::new(),
+        &|| {
+            LogicalTime::new(if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                11
+            } else {
+                12
+            })
+        },
+    );
+    assert!(cap.fetched_bytes() > 0);
+    assert!(matches!(
+        result, Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::Manifest(
+                fgit_treefs::SparseRefusal::Capability(
+                    fgit_treefs::CapabilityRefusal::Expired { .. })))
+    ));
+    assert_eq!(current(&node), before);
+    node.shutdown().unwrap();
+}
+
+fn candidate_only_preserves_nested_siblings<A: GitHashAlgorithm>() {
+    let scratch = Scratch::new();
+    let (mut node, _) = OneNode::init(scratch.config(A::OBJECT_FORMAT)).unwrap();
+    node.bring_into_service(HeadGeneration::FIRST).unwrap();
+    let mut initial = Vec::new();
+    for (path, body) in [
+        ("docs/guide.txt", "keep docs"),
+        ("lib.rs", "fn original() {}"),
+        ("src/keep.rs", "keep sibling"),
+        ("src/module.rs", "before"),
+    ] {
+        initial.extend_from_slice(format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{body}\n",
+        ).as_bytes());
+    }
+    let source = source_on_branch(&node, &reference(), b"nested-candidate-source", &initial);
+    let (run, _) = authenticated_run(&node, candidate_scope());
+    let before = current(&node);
+    let path = TreePath::parse_default(b"src/module.rs").unwrap();
+    let make_capability = |include_docs: bool| {
+        let mut read = vec![
+            TreePath::parse_default(b"lib.rs").unwrap(),
+            TreePath::parse_default(b"src").unwrap(),
+        ];
+        if include_docs {
+            read.push(TreePath::parse_default(b"docs").unwrap());
+        }
+        TreeCapability::new(
+            WorkspaceId::from_bytes([0x65; 16]),
+            node.repository_id(),
+            read,
+            vec![path.clone()],
+        )
+        .with_fetch_budget(ByteCount::try_new("nested-candidate", 1 << 20, 1 << 20).unwrap())
+        .with_file_budget(100)
+        .with_expiry(10_000)
+    };
+    let patch = b"diff --git a/src/module.rs b/src/module.rs\n--- a/src/module.rs\n+++ b/src/module.rs\n@@ -1 +1 @@\n-before\n+after\n";
+    // A writable file does not authorize disclosure of untouched root names.
+    let mut incomplete = make_capability(false);
+    assert!(matches!(
+        prepare_candidate::<A, _>(&node, &node.request_context(), &run, source.commit,
+            &mut incomplete, patch, &RefVisibility::new(), &|| LogicalTime::new(11)),
+        Err(AgentWorkspacePatchRefusal::Workspace(error))
+            if matches!(error.as_ref(), NodeWorkspaceRefusal::IncompleteWorkspaceExportScope)
+    ));
+    assert_eq!(current(&node), before);
+    let mut cap = make_capability(true);
+    let candidate = prepare_candidate::<A, _>(
+        &node,
+        &node.request_context(),
+        &run,
+        source.commit,
+        &mut cap,
+        patch,
+        &RefVisibility::new(),
+        &|| LogicalTime::new(11),
+    )
+    .unwrap();
+    let native_id = |kind, bytes: &[u8]| fgit_crypto::git_object_id(A::OBJECT_FORMAT, kind, bytes);
+    let docs_blob = native_id(GitObjectKind::Blob, b"keep docs\n");
+    let docs_body = [b"100644 guide.txt\0".as_slice(), docs_blob.as_bytes()].concat();
+    let docs_tree = native_id(GitObjectKind::Tree, &docs_body);
+    let root_blob = native_id(GitObjectKind::Blob, b"fn original() {}\n");
+    let kept_blob = native_id(GitObjectKind::Blob, b"keep sibling\n");
+    let edited_blob = native_id(GitObjectKind::Blob, b"after\n");
+    let src_body = [
+        b"100644 keep.rs\0".as_slice(),
+        kept_blob.as_bytes(),
+        b"100644 module.rs\0",
+        edited_blob.as_bytes(),
+    ]
+    .concat();
+    let src_tree = native_id(GitObjectKind::Tree, &src_body);
+    let root_body = [
+        b"40000 docs\0".as_slice(),
+        docs_tree.as_bytes(),
+        b"100644 lib.rs\0",
+        root_blob.as_bytes(),
+        b"40000 src\0",
+        src_tree.as_bytes(),
+    ]
+    .concat();
+    let expected_tree = native_id(GitObjectKind::Tree, &root_body);
+    assert_eq!(candidate.root_tree, expected_tree);
+    assert!(
+        candidate
+            .commit_body()
+            .starts_with(format!("tree {expected_tree}\n").as_bytes())
+    );
+    assert_eq!(candidate.paths.len(), 1);
+    assert_eq!(candidate.paths[0].path, b"src/module.rs");
+    assert_eq!(candidate.paths[0].new_blob, Some(edited_blob));
+    assert_eq!(
+        node.read_git_object(docs_tree).unwrap().payload(),
+        docs_body
+    );
+    assert_eq!(
+        node.read_git_object(kept_blob).unwrap().payload(),
+        b"keep sibling\n"
+    );
+    let ordinary = node
+        .runtime()
+        .block_on(node.prepare_workspace_patch_in::<A>(
+            &node.request_context(),
+            &reference(),
+            source.commit,
+            &RefVisibility::new(),
+            &mut make_capability(true),
+            patch,
+            11,
+            &metadata(),
+            PatchLimits::default(),
+        ))
+        .unwrap();
+    assert_eq!(candidate.bundle_bytes(), ordinary.bundle_bytes());
+    assert!(node.read_git_object(candidate.candidate_commit).is_err());
+    assert_eq!(current(&node), before);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn candidate_only_explicit_directory_reads_preserve_untouched_nested_tree_entries() {
+    candidate_only_preserves_nested_siblings::<Sha1>();
+    candidate_only_preserves_nested_siblings::<Sha256>();
+}
+
 #[test]
 fn run_expiry_clock_and_missing_scope_refuse_before_source_fetch() {
     let scratch = Scratch::new();

@@ -588,3 +588,260 @@ fn native_inherited_descriptor_child() {
     })();
     std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
+
+#[cfg(unix)]
+mod directory_binding {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::sync::atomic::AtomicBool;
+
+    fn private_directory(path: &std::path::Path) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn assert_no_claim_write(
+        store: &mut NativeTaskStore<'_>,
+        request: &NativeTaskClaimRequest,
+        run: &IntentRun,
+        paths: &[PathBuf],
+        before: &[u8],
+    ) {
+        assert!(matches!(
+            store.view(),
+            Err(NativeTaskRefusal::Path | NativeTaskRefusal::Binding)
+        ));
+        assert!(matches!(
+            store.persist_claim(request, run),
+            Err(NativeTaskRefusal::Path | NativeTaskRefusal::Binding)
+        ));
+        assert_eq!(store.position(), request.before_position());
+        for path in paths {
+            assert_eq!(
+                fs::read(path).unwrap(),
+                before,
+                "binding refusal must not append at {path:?}"
+            );
+        }
+    }
+
+    fn claim_after_restoring_binding(
+        f: &Fixture,
+        store: &mut NativeTaskStore<'_>,
+        request: &NativeTaskClaimRequest,
+        run: &IntentRun,
+    ) {
+        store.verify_directory_binding(&f.path).unwrap();
+        let result = store.persist_claim(request, run).unwrap();
+        assert!(matches!(
+            result.persistence,
+            TaskClaimPersistenceOutcome::Persisted(_)
+        ));
+        assert!(result.activation.is_some());
+        assert_eq!(store.position(), request.claimed_position());
+    }
+
+    #[test]
+    fn unchanged_directory_binding_preserves_the_real_lock_and_exact_retry() {
+        let f = Fixture::new();
+        let live = || Ok(LogicalTime::new(20));
+        let run = f.run(71);
+        let mut store = f.create(&live);
+        let request = f.prepare(&mut store, &run);
+        store.verify_directory_binding(&f.path).unwrap();
+        assert_eq!(store.view().unwrap().position, request.before_position());
+        assert!(matches!(f.open(None, &live), Err(NativeTaskRefusal::Busy)));
+        claim_after_restoring_binding(&f, &mut store, &request, &run);
+        let original = fs::read(f.path.join(JOURNAL_NAME)).unwrap();
+        let repeated = store.persist_claim(&request, &run).unwrap();
+        assert_eq!(repeated.position, request.claimed_position());
+        assert_eq!(fs::read(f.path.join(JOURNAL_NAME)).unwrap(), original);
+        drop(store);
+        let mut reopened = f.open(Some(request.claimed_position()), &live).unwrap();
+        reopened.verify_directory_binding(&f.path).unwrap();
+        assert!(
+            reopened
+                .persist_claim(&request, &run)
+                .unwrap()
+                .activation
+                .is_some()
+        );
+        assert_eq!(fs::read(f.path.join(JOURNAL_NAME)).unwrap(), original);
+    }
+
+    #[test]
+    fn moved_replaced_and_symlinked_directories_cannot_append_through_the_old_lock() {
+        for replacement in 0..3 {
+            let f = Fixture::new();
+            // This fixture owns cleanup of the physically moved original even
+            // if an assertion fails before its name is restored.
+            let moved = Fixture::new();
+            fs::remove_dir(&moved.path).unwrap();
+            let live = || Ok(LogicalTime::new(20));
+            let run = f.run(72 + replacement);
+            let mut store = f.create(&live);
+            let request = f.prepare(&mut store, &run);
+            let before = fs::read(f.path.join(JOURNAL_NAME)).unwrap();
+            let original_inode = fs::metadata(&f.path).unwrap().ino();
+            fs::rename(&f.path, &moved.path).unwrap();
+            let mut named_journals = vec![moved.path.join(JOURNAL_NAME)];
+            match replacement {
+                0 => {}
+                1 => {
+                    private_directory(&f.path);
+                    fs::copy(moved.path.join(JOURNAL_NAME), f.path.join(JOURNAL_NAME)).unwrap();
+                    assert_ne!(fs::metadata(&f.path).unwrap().ino(), original_inode);
+                    named_journals.push(f.path.join(JOURNAL_NAME));
+                }
+                2 => symlink(&moved.path, &f.path).unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                store.verify_directory_binding(&f.path),
+                Err(NativeTaskRefusal::Path)
+            );
+            assert_eq!(
+                store.verify_directory_binding(&moved.path),
+                Err(NativeTaskRefusal::Binding)
+            );
+            assert_no_claim_write(&mut store, &request, &run, &named_journals, &before);
+            match replacement {
+                1 => fs::remove_dir_all(&f.path).unwrap(),
+                2 => fs::remove_file(&f.path).unwrap(),
+                _ => {}
+            }
+            fs::rename(&moved.path, &f.path).unwrap();
+            claim_after_restoring_binding(&f, &mut store, &request, &run);
+        }
+    }
+
+    #[test]
+    fn identical_replaced_journals_and_file_aliases_cannot_borrow_the_original_lock() {
+        for replacement in 0..3 {
+            let f = Fixture::new();
+            let live = || Ok(LogicalTime::new(20));
+            let run = f.run(81 + replacement);
+            let mut store = f.create(&live);
+            let request = f.prepare(&mut store, &run);
+            let named = f.path.join(JOURNAL_NAME);
+            let held = f.path.join("held-original.journal");
+            let before = fs::read(&named).unwrap();
+            fs::rename(&named, &held).unwrap();
+            match replacement {
+                0 => {
+                    fs::copy(&held, &named).unwrap();
+                    assert_ne!(
+                        fs::metadata(&held).unwrap().ino(),
+                        fs::metadata(&named).unwrap().ino()
+                    );
+                }
+                1 => symlink(&held, &named).unwrap(),
+                2 => {
+                    fs::hard_link(&held, &named).unwrap();
+                    assert_eq!(fs::metadata(&held).unwrap().nlink(), 2);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(&named).unwrap(), before);
+            assert_eq!(
+                store.verify_directory_binding(&f.path),
+                Err(NativeTaskRefusal::Path)
+            );
+            assert_no_claim_write(
+                &mut store,
+                &request,
+                &run,
+                &[held.clone(), named.clone()],
+                &before,
+            );
+            fs::remove_file(&named).unwrap();
+            fs::rename(&held, &named).unwrap();
+            claim_after_restoring_binding(&f, &mut store, &request, &run);
+        }
+    }
+
+    #[test]
+    fn directory_and_journal_mode_drift_refuse_before_a_claim_write() {
+        for directory in [false, true] {
+            let f = Fixture::new();
+            let live = || Ok(LogicalTime::new(20));
+            let run = f.run(91 + u128::from(directory));
+            let mut store = f.create(&live);
+            let request = f.prepare(&mut store, &run);
+            let journal = f.path.join(JOURNAL_NAME);
+            let before = fs::read(&journal).unwrap();
+            let target = if directory { &f.path } else { &journal };
+            fs::set_permissions(
+                target,
+                fs::Permissions::from_mode(if directory { 0o750 } else { 0o640 }),
+            )
+            .unwrap();
+            assert_eq!(
+                store.verify_directory_binding(&f.path),
+                Err(NativeTaskRefusal::Path)
+            );
+            assert_no_claim_write(&mut store, &request, &run, &[journal.clone()], &before);
+            fs::set_permissions(
+                target,
+                fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 }),
+            )
+            .unwrap();
+            claim_after_restoring_binding(&f, &mut store, &request, &run);
+        }
+    }
+
+    #[test]
+    fn binding_loss_after_durable_append_preserves_debt_until_a_pinned_reopen() {
+        let f = Fixture::new();
+        let live = || Ok(LogicalTime::new(20));
+        let run = f.run(99);
+        let mut store = f.create(&live);
+        let request = f.prepare(&mut store, &run);
+        drop(store);
+        let named = f.path.join(JOURNAL_NAME);
+        let held = f.path.join("persisted-original.journal");
+        let replaced = AtomicBool::new(false);
+        let clock = || {
+            // The actual append has completed before this clock checkpoint.
+            // Replace only the name; retain the durable original descriptor.
+            if fs::metadata(&named).unwrap().len() > request.before_position().bytes
+                && !replaced.swap(true, Ordering::Relaxed)
+            {
+                fs::rename(&named, &held).unwrap();
+                fs::copy(&held, &named).unwrap();
+            }
+            Ok(LogicalTime::new(30))
+        };
+        let mut store = f.open(Some(request.before_position()), &clock).unwrap();
+        let result = store.persist_claim(&request, &run).unwrap();
+        assert!(replaced.load(Ordering::Relaxed));
+        assert!(matches!(
+            result.persistence,
+            TaskClaimPersistenceOutcome::NeedsReconciliation { .. }
+        ));
+        assert!(result.activation.is_none());
+        assert_eq!(store.position(), request.claimed_position());
+        assert!(matches!(
+            store.view(),
+            Err(NativeTaskRefusal::OutcomeUnknown)
+        ));
+        let persisted = fs::read(&held).unwrap();
+        assert_eq!(persisted.len() as u64, request.claimed_position().bytes);
+        assert_eq!(fs::read(&named).unwrap(), persisted);
+        assert!(store.persist_claim(&request, &run).is_err());
+        assert_eq!(fs::read(&held).unwrap(), persisted);
+        assert_eq!(fs::read(&named).unwrap(), persisted);
+        drop(store);
+        // The independently pinned complete record may be reauthenticated by a
+        // new owner; it must not be appended a second time during recovery.
+        let mut reopened = f.open(Some(request.claimed_position()), &live).unwrap();
+        let recovered = reopened.persist_claim(&request, &run).unwrap();
+        assert!(matches!(
+            recovered.persistence,
+            TaskClaimPersistenceOutcome::Persisted(_)
+        ));
+        assert!(recovered.activation.is_some());
+        assert_eq!(recovered.position, request.claimed_position());
+        assert_eq!(fs::read(&named).unwrap(), persisted);
+    }
+}

@@ -151,9 +151,17 @@ fn authorize_patch(
 ) -> Result<(), NodeWorkspaceRefusal> {
     // Write authorization also requires read scope, preventing hidden-source
     // disclosure and hidden-destination existence probes before any fetch.
-    for path in touched_paths(patch)? {
+    authorize_paths(&touched_paths(patch)?, capability, now)
+}
+
+fn authorize_paths(
+    paths: &[TreePath],
+    capability: &TreeCapability,
+    now: u64,
+) -> Result<(), NodeWorkspaceRefusal> {
+    for path in paths {
         capability
-            .authorize_write(&path, now)
+            .authorize_write(path, now)
             .map_err(capability_error)?;
     }
     Ok(())

@@ -212,6 +212,58 @@ impl crate::OneNode {
         .map_err(|_| AgentJournalHostRefusal::Binding)
     }
 
+    /// Creates the one issuing broker from an independently pinned original
+    /// checkpoint already retained by a native task controller. The original
+    /// issuing authority reauthenticates the checkpoint before either recovery
+    /// file is created. Scope, expiry and budget are preserved exactly.
+    ///
+    /// The surrounding controller owns the single create-only directory for
+    /// this run. Existing files refuse; this is never a broker-resume API.
+    pub async fn create_agent_broker_from_checkpoint_in(
+        &self,
+        request: &crate::NodeRequestContext,
+        directory: &Path,
+        saved: &RunCheckpoint,
+        expected_run: &[u8; 32],
+        region: RegionId,
+        instance: AgentInstanceId,
+    ) -> Result<CurrentAuthorityRevocationCheckedEffectBroker, AgentJournalHostRefusal> {
+        let check = || {
+            if request.is_live() {
+                Ok(())
+            } else {
+                Err(AgentJournalHostRefusal::Cancelled)
+            }
+        };
+        let run = self
+            .restore_agent_run_checkpoint_in(request, saved, expected_run)
+            .await?;
+        check()?;
+        checkpoint::create(directory, saved, &check)?;
+        let owned = request.authority().clone();
+        let sink = file::FileEffectJournal::create(
+            directory,
+            &run,
+            Box::new(move || {
+                if matches!(
+                    crate::checkpoint_pack_context(&owned),
+                    crate::PackContextCheckpoint::Live
+                ) {
+                    Ok(())
+                } else {
+                    Err(fgit_agent::effect_journal::EffectJournalPersistenceRefusal::Cancelled)
+                }
+            }),
+        )?;
+        CurrentAuthorityRevocationCheckedEffectBroker::open_with_journal(
+            run,
+            region,
+            instance,
+            Box::new(sink),
+        )
+        .map_err(|_| AgentJournalHostRefusal::Binding)
+    }
+
     /// Restores a saved run through the node's REAL persistent issuance ledger,
     /// then recovers its journal. The original run object is not needed.
     ///

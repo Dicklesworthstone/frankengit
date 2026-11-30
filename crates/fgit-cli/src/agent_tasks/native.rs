@@ -2,6 +2,7 @@
 mod files;
 mod options;
 mod output;
+mod patch;
 
 use super::Clock;
 use fgit_agent::native_tasks::{
@@ -36,6 +37,11 @@ Operations:
   claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
   release --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --disposition open|rework
+  prepare-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --patch-spec <absolute-private-json-file> --patch-file <absolute-patch-file>
+  recover-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
+    --expected-effect-digest HEX --bundle-output <new-absolute-file>
 
 The existing task directory and the request-file parent must be private (0700).
 The definition contains exactly name, objective, acceptance, paths, and checks.
@@ -47,8 +53,18 @@ they never refresh its scope, budget, expiry, or source receipt. New claims requ
 the original source head to remain current; historical cleanup remains possible.
 Sponsor identity and approval-root are explicit local operator assertions, not
 remote identity authentication or independent authentication of an approver.
-These commands coordinate one task; they do not start an agent, execute checks,
-grant an effect broker, publish repository state, or certify process cancellation.
+prepare-patch requires a current claim with read_canonical_object, treefs_workspace,
+and create_candidate_object, at least 402653184 budget bytes and 30000000 CPU
+microseconds. The private patch spec independently grants exact writable paths
+and top-level read prefixes and pins the source ref, commit, and commit metadata.
+The native broker charges the original run's full byte/CPU budget before work;
+each run has one permanent attempt slot in the selected node's storage root.
+Retain candidate_input and effect_position independently for recover-patch.
+Recovery verifies the retained outcome and exact original journal tail, then
+exports its bundle to a new private file outside node/task custody. It issues
+no new work and remains available after task release or source advancement.
+Patch commands prepare candidate bytes. They do not execute task check text,
+publish repository state, or assert independent review or approval.
 Global --timeout-secs may shorten the shared 30-second command lifetime.
 Exit 0: complete operation; 2: refusal/incomplete activation or cleanup;
 3: exact task conflict; 4: persistence requires reconciliation. A nonzero exit
@@ -248,6 +264,31 @@ fn perform(
             clock.check(request)?;
         }
         Action::Claim(original) => claim(node, request, clock, options, original, report, &now)?,
+        Action::PreparePatch {
+            original,
+            spec,
+            patch,
+        } => {
+            patch::prepare(node, request, clock, options, original, spec, patch, report)?;
+        }
+        Action::RecoverPatch {
+            original,
+            input,
+            tail,
+            bundle_output,
+        } => {
+            patch::recover(
+                node,
+                request,
+                clock,
+                options,
+                original,
+                *input,
+                *tail,
+                bundle_output,
+                report,
+            )?;
+        }
         Action::Release {
             original,
             disposition,

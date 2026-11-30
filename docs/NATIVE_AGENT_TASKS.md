@@ -2,9 +2,14 @@
 
 The `native-single-task-journal-v1` scheduler gives a trusted local controller a
 durable task claim, an exact retry identity, and an owner-bound cleanup path.
-The `fg agent task native` commands expose creation, inspection, preparation,
-claiming, and release. The scheduler uses the existing Agent Control Plane
+The coordination operations under `fg agent task native` expose creation,
+inspection, preparation, claiming, and release. The scheduler uses the existing Agent Control Plane
 plan, task persistence, and activation checks.
+
+A claimed task can also prepare and durably retain a real Git patch candidate.
+See [Native task patch candidates](NATIVE_AGENT_TASK_PATCHES.md) for the
+`prepare-patch` and `recover-patch` commands, independent path grants, one-attempt
+budget lifecycle, and exact original-outcome recovery.
 
 Each explicitly selected private directory holds **one task** in
 `task.journal`. Native tasks are separate from Beads. They do not update a Beads
@@ -172,7 +177,7 @@ confirmed task mutation does not erase that mutation: the result retains the
 confirmed lease and journal position while withholding activation. Historical
 cleanup can authenticate the original receipt after the current head advances.
 
-These commands do not launch an agent, execute the listed checks, mount a
+The coordination commands described here do not launch an agent, execute the listed checks, mount a
 workspace, start a broker, or resume an arbitrary process. The returned claim
 is a real load-bearing coordination input to the existing Agent Control Plane;
 repository effects still need their ordinary capabilities, current revocation
@@ -180,7 +185,7 @@ checks, obligations and admission.
 
 ## Results and retry decisions
 
-Responses use JSON with `type: "native_agent_task"`, `schema_version: 1`, the
+Coordination responses use JSON with `type: "native_agent_task"`, `schema_version: 1`, the
 profile, operation, completion status, selected repository/incarnation, and
 operator-attributed sponsor. They explicitly report
 `publication_authorized: false` and `agent_execution_started: false`. Opening

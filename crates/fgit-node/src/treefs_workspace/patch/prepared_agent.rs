@@ -267,13 +267,44 @@ impl OneNode {
         .await
     }
 
-    async fn prepare_agent_workspace_patch_profile_in<A, C>(
+    /// Evaluate a source change into an inert Git bundle without preparing a
+    /// ref transaction. Only read, workspace and candidate creation classes are
+    /// performed here. Publication preparation and its effect-time revocation
+    /// checks remain a separate operation.
+    ///
+    /// The same exact authenticated base, path capability, patch parser,
+    /// evaluator, export bounds and native bundle writer serve both profiles.
+    pub async fn prepare_agent_workspace_candidate_in<A, C>(
         &self,
         request: &NodeRequestContext,
-        input: AgentWorkspacePatchInput<'_>,
-        destination: Option<&RefName>,
+        mut input: AgentWorkspacePatchInput<'_>,
         now: &C,
-    ) -> Result<PreparedAgentPatchCandidate<A>, AgentWorkspacePatchRefusal>
+    ) -> Result<WorkspacePatchCandidate, AgentWorkspacePatchRefusal>
+    where
+        A: GitHashAlgorithm,
+        C: Fn() -> LogicalTime + ?Sized,
+    {
+        let (prepared, _, _) = self
+            .prepare_agent_workspace_owned_in::<A, C>(request, &mut input, None, false, now)
+            .await?;
+        Ok(prepared.candidate)
+    }
+
+    async fn prepare_agent_workspace_owned_in<A, C>(
+        &self,
+        request: &NodeRequestContext,
+        input: &mut AgentWorkspacePatchInput<'_>,
+        destination: Option<&RefName>,
+        prepare_publication: bool,
+        now: &C,
+    ) -> Result<
+        (
+            super::OwnedPatchCandidate<A>,
+            LogicalTime,
+            Vec<fgit_treefs::TreePath>,
+        ),
+        AgentWorkspacePatchRefusal,
+    >
     where
         A: GitHashAlgorithm,
         C: Fn() -> LogicalTime + ?Sized,
@@ -295,11 +326,20 @@ impl OneNode {
             OperationClass::ReadCanonicalObject,
             OperationClass::TreeFsWorkspace,
             OperationClass::CreateCandidateObject,
-            OperationClass::PreparePublication,
         ] {
             if !input.run.allowed_operation_classes().contains(class) {
                 return Err(AgentWorkspacePatchRefusal::OperationOutsideRun(class));
             }
+        }
+        if prepare_publication
+            && !input
+                .run
+                .allowed_operation_classes()
+                .contains(OperationClass::PreparePublication)
+        {
+            return Err(AgentWorkspacePatchRefusal::OperationOutsideRun(
+                OperationClass::PreparePublication,
+            ));
         }
         let mut clock = PreparationClock {
             run: input.run,
@@ -330,7 +370,6 @@ impl OneNode {
         let paths = paths(&patch)?;
         authorize_patch(&patch, input.capability, tick.value())?;
         let tick = clock.check(request)?;
-        let workspace_id = input.capability.workspace_id();
         let prepared = self
             .with_workspace_snapshot_for_destination_in::<A, _>(
                 request,
@@ -369,6 +408,30 @@ impl OneNode {
             .await?;
         let tick = clock.check(request)?;
         authorize_patch(&patch, input.capability, tick.value())?;
+        Ok((prepared, tick, super::touched_paths(&patch)?))
+    }
+
+    async fn prepare_agent_workspace_patch_profile_in<A, C>(
+        &self,
+        request: &NodeRequestContext,
+        mut input: AgentWorkspacePatchInput<'_>,
+        destination: Option<&RefName>,
+        now: &C,
+    ) -> Result<PreparedAgentPatchCandidate<A>, AgentWorkspacePatchRefusal>
+    where
+        A: GitHashAlgorithm,
+        C: Fn() -> LogicalTime + ?Sized,
+    {
+        let workspace_id = input.capability.workspace_id();
+        let target = destination.unwrap_or(input.reference);
+        let (prepared, tick, touched) = self
+            .prepare_agent_workspace_owned_in::<A, C>(request, &mut input, destination, true, now)
+            .await?;
+        let mut clock = PreparationClock {
+            run: input.run,
+            now,
+            floor: tick,
+        };
         let epochs = EpochSet::new()
             .stage()
             .publish()
@@ -410,7 +473,7 @@ impl OneNode {
             }],
         )?;
         let tick = clock.check(request)?;
-        authorize_patch(&patch, input.capability, tick.value())?;
+        super::authorize_paths(&touched, input.capability, tick.value())?;
         Ok(PreparedAgentPatchCandidate {
             workspace,
             overlay: prepared.overlay,
