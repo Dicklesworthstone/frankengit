@@ -275,7 +275,10 @@ fn cancellation_at_each_suffix_read_and_during_copy_keeps_original_index_usable(
     .unwrap()
     .unwrap();
     let polls = polls_after_io.load(Ordering::Relaxed);
-    assert!(polls > 64, "every retained row must poll cancellation");
+    assert!(
+        polls > 64,
+        "every copied row in this 64-row tail must poll cancellation"
+    );
     f.store.reset();
     polls_after_io.store(0, Ordering::Relaxed);
     refuses(

@@ -3,6 +3,7 @@
 mod catch_up_tests;
 mod extension_tests;
 mod index;
+mod scaling_benchmark;
 mod suffix_index;
 mod support;
 use super::*;

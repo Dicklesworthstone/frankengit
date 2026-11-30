@@ -306,7 +306,7 @@ fn cancellation_before_io_during_edge_and_during_prefix_copy_never_publishes_par
     let polls = polls_after_io.load(Ordering::Relaxed);
     assert!(
         polls > 64,
-        "copying every retained row must poll cancellation"
+        "copying every row in this 64-row tail must poll cancellation"
     );
     f.store.reset();
     polls_after_io.store(0, Ordering::Relaxed);

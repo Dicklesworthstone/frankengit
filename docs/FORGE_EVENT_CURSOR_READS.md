@@ -121,11 +121,27 @@ plus every new edge and RCR against the unchanged 4,096-edge/65,536-RCR limits;
 it cannot infer the charge from sparse nonempty descriptors. Full-history
 indexes still charge their entire prefix. Refusal-only decisions and checkpoints advance the index without
 inventing events. Both newly referenced empty schemas are verified before their
-rows are omitted. Cancellation and retention checks also cover copying the
-previous descriptors. Storage work is proportional to the unobserved edges plus
+rows are omitted. Cancellation and retention checks also cover extending the
+retained descriptors. Storage work is proportional to the unobserved edges plus
 at most two empty bodies, independently of the verified prefix length. New
-microbatches retain their internal canonical order. The immutable descriptor
-copy remains O(retained rows), not constant CPU work.
+microbatches retain their internal canonical order.
+
+Retained descriptors use immutable blocks of 256 rows in a balanced binary
+forest, followed by an incomplete tail. Catch-up shares every completed block
+with the older index. It copies at most 255 old tail rows and a logarithmic
+number of tree roots, then adds the newly verified rows. Refusal-only and
+checkpoint publications cannot create a linked chain of empty index nodes.
+The balanced trees bound both lookup depth and destruction depth; cursor lookup
+still requires an exact committed sequence, so an omitted empty-event row never
+becomes a valid cursor. Older readers keep their original head and rows.
+
+The retention allowance charges every node and row reachable from one index,
+even when an earlier reader shares those allocations. It includes the forest,
+tail and conservative per-allocation bookkeeping allowances. The layout and
+charge depend on row count, not on how many catch-up calls built the index.
+Preflight and final construction use the same accounting. This is a custody
+bound, not a process-RSS measurement; active readers may retain shared data
+after the host replaces its cache entry.
 
 The node uses this extension for covered initial and resumed pages, only within
 the same complete storage scope. A suffix keeps its original coverage floor
@@ -171,3 +187,12 @@ complete coverage. These are authored tests, not a passing execution claim. Pers
 indexing, arbitrary-age cold lookup and the full Bead acceptance remain open.
 The 64-edge catch-up mechanism does not establish a latency, throughput or
 whole-feed O(limit) claim.
+
+The private record-container tests additionally cover block carries, exact
+cursor gaps, immutable old views, shared-prefix ownership, cancellation and
+equivalent retention accounting across different append schedules. The opt-in
+`measure_verified_event_index_catch_up_and_tail_read` test measures a complete
+authenticated catch-up plus tail-page read at several retained-prefix sizes.
+It emits raw samples, checks canonical page parity, and asserts the same four
+authority reads per sample. It uses the reference store; its timings do not
+qualify native HTTP/MCP throughput, disk behavior, or an operational SLO.

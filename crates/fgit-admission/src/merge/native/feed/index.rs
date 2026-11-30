@@ -15,6 +15,9 @@ use fgit_forge::ForgeEventBatch;
 use fgit_types::{HeadGeneration, RefusalCode, RepositoryAuthorityHeadId, RepositoryId};
 
 mod catch_up;
+mod records;
+
+use records::RecordIndex;
 
 /// Verified metadata for canonical history coverage at one exact head.
 ///
@@ -40,7 +43,7 @@ pub struct VerifiedEventIndex {
     coverage_start: Option<u64>,
     examined_batches: usize,
     examined_records: usize,
-    records: Vec<PageRecord>,
+    records: RecordIndex,
 }
 
 impl VerifiedEventIndex {
@@ -152,7 +155,7 @@ impl VerifiedEventIndex {
             store,
             cx,
             basis,
-            &[],
+            None,
             records,
             after.map(|cursor| cursor.repository_sequence),
             max_retained_bytes,
@@ -171,10 +174,11 @@ impl VerifiedEventIndex {
     ///
     /// Only new empty-event bodies are read here. Page reads still verify every
     /// selected nonempty payload, including rows retained from this prefix.
-    /// Copying the immutable descriptor vector is O(retained rows), with explicit
-    /// cancellation checks; storage work is bounded to the one new history edge
-    /// and at most two empty schemas. The existing complete-history record and
-    /// predecessor-edge ceilings are preserved for the verified coverage. All
+    /// Full descriptor blocks are shared immutably. Extension copies at most
+    /// 255 prior rows and O(log retained rows) tree roots; storage work is bounded
+    /// to the one new history edge and at most two empty schemas. The existing
+    /// complete-history record and predecessor-edge ceilings are preserved for
+    /// the verified coverage. All
     /// failures leave `self` intact.
     pub async fn extend_at<S, C>(
         &self,
@@ -210,7 +214,7 @@ impl VerifiedEventIndex {
         store: &S,
         cx: &S::Context,
         basis: &PublicationBasis,
-        prefix: &[PageRecord],
+        prefix: Option<&RecordIndex>,
         verified: history::VerifiedRecords,
         coverage_start: Option<u64>,
         max_retained_bytes: usize,
@@ -254,7 +258,7 @@ impl VerifiedEventIndex {
             }
         }
         let retained = prefix
-            .len()
+            .map_or(0, RecordIndex::len)
             .checked_add(nonempty)
             .filter(|count| *count <= history::Limits::DEFAULT.records)
             .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))?;
@@ -273,23 +277,22 @@ impl VerifiedEventIndex {
                 }
             }
         }
-        let mut indexed = Vec::new();
-        indexed
-            .try_reserve_exact(retained)
+        // Preserve a checkpoint for every newly verified raw row, including
+        // empty commits. Iterator::filter could otherwise consume a long run
+        // of omitted rows without returning control to the block builder.
+        // This temporary contains only new nonempty coordinates, never a copy
+        // of the retained prefix, and its size passed the retention preflight.
+        let mut additions = Vec::new();
+        additions
+            .try_reserve_exact(nonempty)
             .map_err(|_| unavailable(RefusalCode::ResourceBudgetExceeded))?;
-        if retained_bytes(indexed.capacity())? > max_retained_bytes {
-            return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
-        }
-        for record in prefix {
-            checkpoint(cancelled)?;
-            indexed.push(*record);
-        }
         for record in records {
             checkpoint(cancelled)?;
             if !empty_roots.contains(&record.event_root) {
-                indexed.push(PageRecord::from(record));
+                additions.push(PageRecord::from(record));
             }
         }
+        let indexed = RecordIndex::append(prefix, additions.into_iter(), nonempty, cancelled)?;
         checkpoint(cancelled)?;
         Ok(Self {
             source_head: basis.id(),
@@ -352,12 +355,16 @@ impl VerifiedEventIndex {
         }
     }
 
-    /// Inline index value plus the allocated descriptor capacity. All nested
-    /// identifiers are fixed-capacity inline values, with no retained payloads.
+    /// Inline index value plus every reachable descriptor block, branch and
+    /// root-table allocation, including a conservative allocation allowance.
+    /// Shared blocks are charged in full to each index's custody budget. All
+    /// identifiers are inline values, with no retained event payloads.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         // The constructor checked this exact arithmetic before publication.
-        std::mem::size_of::<Self>() + self.records.capacity() * std::mem::size_of::<PageRecord>()
+        // The history record ceiling makes the checked constructor's bound
+        // much smaller than usize::MAX on every supported target.
+        std::mem::size_of::<Self>().saturating_add(self.records.retained_bytes())
     }
 
     /// Read a canonical page using this index only at its exact verified head.
@@ -389,29 +396,15 @@ impl VerifiedEventIndex {
         if !self.covers_cursor(after) {
             return Err(unavailable(RefusalCode::EvidenceStale));
         }
-        let start = if let Some(cursor) = after {
-            self.records
-                .binary_search_by_key(&cursor.repository_sequence, |record| record.sequence)
-                .map_err(|_| unavailable(RefusalCode::EvidenceStale))?
-        } else {
-            0
-        };
-        read_records_page(
-            store,
-            cx,
-            basis,
-            self.records[start..].iter().copied(),
-            after,
-            limit,
-            cancelled,
-        )
-        .await
+        let records = self
+            .records
+            .iter_from(after.map(|cursor| cursor.repository_sequence))?;
+        read_records_page(store, cx, basis, records, after, limit, cancelled).await
     }
 }
 
-fn retained_bytes(capacity: usize) -> Result<usize, AdmissionError> {
-    capacity
-        .checked_mul(std::mem::size_of::<PageRecord>())
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<VerifiedEventIndex>()))
+fn retained_bytes(rows: usize) -> Result<usize, AdmissionError> {
+    RecordIndex::bytes_for_rows(rows)?
+        .checked_add(std::mem::size_of::<VerifiedEventIndex>())
         .ok_or_else(|| unavailable(RefusalCode::ResourceBudgetExceeded))
 }

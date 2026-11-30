@@ -34,8 +34,9 @@ impl VerifiedEventIndex {
     /// its original coverage floor; extension never establishes older history.
     ///
     /// Storage work is O(new edges), plus at most two canonical empty bodies;
-    /// the immutable descriptor copy remains O(retained rows). Event payloads
-    /// and current disclosure policy must still be verified by each page reader.
+    /// full descriptor blocks are shared, with only a bounded tail and
+    /// logarithmic root table copied. Event payloads and current disclosure
+    /// policy must still be verified by each page reader.
     pub async fn catch_up_at<S, C>(
         &self,
         store: &S,
@@ -186,7 +187,7 @@ impl VerifiedEventIndex {
             store,
             cx,
             basis,
-            &self.records,
+            Some(&self.records),
             history::VerifiedRecords {
                 rows: reverse,
                 examined_batches,
