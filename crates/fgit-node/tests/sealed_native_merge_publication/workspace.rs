@@ -8,8 +8,8 @@ use fgit_node::{
     WorkspaceSessionRefusal,
 };
 use fgit_treefs::{
-    EntryClass, ExportLimits, FileMode, IntentLog, TreeCapability, TreeEditIntent, TreePath,
-    WorkspaceId,
+    CapabilityRefusal, EntryClass, ExportLimits, FileMode, IntentLog, SparseRefusal, SymlinkPolicy,
+    TreeCapability, TreeEditIntent, TreePath, WorkspaceId,
 };
 use fgit_types::cell::{CellRefusal, CellState, CellTransitionCause};
 use fgit_wire::visibility::RefVisibility;
@@ -610,31 +610,39 @@ fn workspace_base_must_equal_the_offered_merge_target_even_when_export_tree_matc
 }
 
 #[test]
-fn unsupported_symlink_payload_refuses_before_workspace_mutation() {
+fn symlink_creation_obeys_the_owned_workspace_policy() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
         let (mut node, _) = OneNode::init(config(&scratch.0, format)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
         let fixture = fixture(&node, &scratch.0, format, true);
         let owner = session(b"workspace-symlink");
-        let initial = open(&node, &owner, 0x97);
+        let initial = open_with_capability(
+            &node,
+            &owner,
+            capability(0x97).with_symlink_policy(SymlinkPolicy::Refuse),
+        );
         let before = snapshot(&node);
-        let mut unsupported = IntentLog::new();
-        unsupported.push(TreeEditIntent::CreateSymlink {
-            path: TreePath::parse_default(b"theirs.txt").unwrap(),
-            link_target: vec![b'x'; 4096],
+        let path = TreePath::parse_default(b"theirs.txt").unwrap();
+        let link_text = vec![b'x'; 4096];
+        let mut symlink = IntentLog::new();
+        symlink.push(TreeEditIntent::CreateSymlink {
+            path: path.clone(),
+            link_target: link_text.clone(),
         });
         let request = node.request_context();
-        assert!(matches!(
-            node.runtime().block_on(node.edit_merge_workspace_in(
-                &request,
-                &owner,
-                &initial,
-                &unsupported,
-                0,
-            )),
-            Err(NodeWorkspaceRefusal::UnsupportedWorkspaceEdit)
-        ));
+        let refused = node
+            .runtime()
+            .block_on(node.edit_merge_workspace_in(&request, &owner, &initial, &symlink, 0));
+        assert!(
+            matches!(
+                &refused,
+                Err(NodeWorkspaceRefusal::Manifest(SparseRefusal::Capability(
+                    CapabilityRefusal::SymlinkRefused { path: denied },
+                ))) if denied == &path
+            ),
+            "workspace returned {refused:?}"
+        );
         assert_eq!(snapshot(&node).basis(), before.basis());
         // Reusing the exact receipt and exporting the expected tree also checks
         // that the rejected intent did not enter the retained log or overlay.
@@ -646,6 +654,43 @@ fn unsupported_symlink_payload_refuses_before_workspace_mutation() {
         );
         assert_eq!(snapshot(&node).basis(), before.basis());
         close(&node, &owner, &exported);
+
+        let allowed = open_with_capability(
+            &node,
+            &owner,
+            capability(0x98).with_symlink_policy(SymlinkPolicy::DataOnly),
+        );
+        let permitted = node
+            .runtime()
+            .block_on(node.edit_merge_workspace_in(&request, &owner, &allowed, &symlink, 0))
+            .unwrap();
+        let link_blob = git_object_id(format, GitObjectKind::Blob, &link_text);
+        let mut expected_tree = tree(&[
+            (
+                "file.txt",
+                git_object_id(format, GitObjectKind::Blob, b"common\n"),
+            ),
+            (
+                "ours.txt",
+                git_object_id(format, GitObjectKind::Blob, b"ours\n"),
+            ),
+        ]);
+        expected_tree.extend_from_slice(b"120000 theirs.txt\0");
+        expected_tree.extend_from_slice(link_blob.as_bytes());
+        assert_eq!(
+            permitted.tree(),
+            git_object_id(format, GitObjectKind::Tree, &expected_tree)
+        );
+        assert_eq!(
+            node.read_git_object(link_blob).unwrap().payload(),
+            link_text
+        );
+        assert_eq!(
+            permitted.epochs().staged().get(),
+            allowed.epochs().staged().get() + 1
+        );
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        close(&node, &owner, &permitted);
         node.shutdown().unwrap();
     }
 }
