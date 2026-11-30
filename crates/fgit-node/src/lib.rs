@@ -236,7 +236,7 @@ pub use ssh::{
 };
 pub use webhook::{DeadLetterQueue, WebhookDeliveryDestination};
 
-pub use loose_import::{LooseGitImportRefusal, StagedLooseGitImport};
+pub use loose_import::{LocalGitFetchUpdatePolicy, LooseGitImportRefusal, StagedLooseGitImport};
 pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{

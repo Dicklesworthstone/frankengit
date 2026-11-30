@@ -1,5 +1,6 @@
 //! Explicit source-import size profiles over the same native admission path.
 //! Limits govern work and private custody, never transaction identity or truth.
+use super::fetch::LocalGitFetchUpdatePolicy;
 use super::{
     ImportControl, LooseGitImportRefusal, StagedLooseGitImport, checkpoint_request, graph,
 };
@@ -46,6 +47,7 @@ impl OneNode {
             maximum_bytes,
             staging,
             None,
+            LocalGitFetchUpdatePolicy::FastForwardOnly,
         )
     }
 
@@ -57,6 +59,7 @@ impl OneNode {
         maximum_bytes: u64,
         staging: Option<&ReceiveStaging>,
         mappings: Option<&[BundleRefMapping]>,
+        update_policy: LocalGitFetchUpdatePolicy,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
         let mut stopped = None;
         let mut live = || match checkpoint_request(request) {
@@ -75,6 +78,7 @@ impl OneNode {
                 &control,
                 staging,
                 mappings,
+                update_policy,
             );
             control.after(result, |error| error)
         };
@@ -110,6 +114,7 @@ impl OneNode {
             idempotency_key,
             maximum_bytes,
             None,
+            LocalGitFetchUpdatePolicy::FastForwardOnly,
         )
         .await
     }
@@ -154,13 +159,47 @@ impl OneNode {
         mappings: &[BundleRefMapping],
         maximum_bytes: u64,
     ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
+        self.fetch_loose_git_directory_with_policy_durable_in(
+            request,
+            source,
+            principal_id,
+            idempotency_key,
+            mappings,
+            LocalGitFetchUpdatePolicy::FastForwardOnly,
+            Some(maximum_bytes),
+        )
+        .await
+    }
+
+    /// Fetch exact mappings with an explicit local update policy and optional
+    /// byte ceiling (the ordinary import default when absent). `AllowRewrites`
+    /// admits rewritten branch histories and replaced
+    /// tags into quarantine; it grants no additional destination authority.
+    /// Current protection, hidden-ref policy and every independently supplied
+    /// expected-old tip still govern the one atomic canonical decision.
+    ///
+    /// The explicit rewrite request is bound into every canonical force bit,
+    /// so changing it under an existing key cannot alias the original request.
+    /// There is no wildcard selection, automatic lease refresh, pruning,
+    /// deletion or destination HEAD change.
+    pub async fn fetch_loose_git_directory_with_policy_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &Path,
+        principal_id: PrincipalId,
+        idempotency_key: &[u8],
+        mappings: &[BundleRefMapping],
+        update_policy: LocalGitFetchUpdatePolicy,
+        maximum_bytes: Option<u64>,
+    ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
         self.publish_local_git_directory_in(
             request,
             source,
             principal_id,
             idempotency_key,
-            maximum_bytes,
+            maximum_bytes.unwrap_or(graph::MAX_REACHABLE_OBJECT_BYTES),
             Some(mappings),
+            update_policy,
         )
         .await
     }
@@ -173,6 +212,7 @@ impl OneNode {
         idempotency_key: &[u8],
         maximum_bytes: u64,
         mappings: Option<&[BundleRefMapping]>,
+        update_policy: LocalGitFetchUpdatePolicy,
     ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
         validate_limit(maximum_bytes)
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
@@ -201,6 +241,7 @@ impl OneNode {
                 maximum_bytes,
                 Some(&staging),
                 mappings,
+                update_policy,
             )
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
         let object_count = u32::try_from(staged.object_count()).map_err(|_| {
@@ -258,8 +299,13 @@ impl OneNode {
             delete_only: updates.iter().all(|update| update.new.is_zero()),
             origin: SourceImportOrigin::LocalGitDirectory,
         };
-        let validated = validate_source_import(&updates, &receipt, closure)
+        let mut validated = validate_source_import(&updates, &receipt, closure)
             .map_err(NodeSourceImportRefusal::Validation)?;
+        if update_policy == LocalGitFetchUpdatePolicy::AllowRewrites {
+            validated = validated
+                .request_forced_updates()
+                .map_err(NodeSourceImportRefusal::Validation)?;
+        }
         let context = AdmissionContext {
             head_key: self.head_key.clone(),
             tenant_id: self.tenant_id,

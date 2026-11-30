@@ -84,6 +84,15 @@ fn invoke(
     key: &str,
     mappings: &[(&str, &str, String)],
 ) -> Output {
+    invoke_with_force(scratch, source, key, mappings, false)
+}
+fn invoke_with_force(
+    scratch: &Scratch,
+    source: &Path,
+    key: &str,
+    mappings: &[(&str, &str, String)],
+    force: bool,
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fg"));
     command
         .arg("--timeout-secs")
@@ -95,6 +104,9 @@ fn invoke(
         .arg("--json");
     for (from, to, old) in mappings {
         command.arg("--map").arg(from).arg(to).arg(old);
+    }
+    if force {
+        command.arg("--force");
     }
     command.output().expect("run actual fg import")
 }
@@ -225,5 +237,141 @@ fn fresh_process_mapped_local_fetch_advances_exact_refs_and_retains_original_out
             Some(RefName::try_new(b"refs/heads/main").unwrap())
         );
         node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn fresh_process_forced_fetch_rewrites_branches_and_tags_with_exact_leases() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        OneNode::init(scratch.config(format))
+            .unwrap()
+            .0
+            .shutdown()
+            .unwrap();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(source.join("refs/tags")).unwrap();
+        let tree = loose(&source, format, GitObjectKind::Tree, b"");
+        let initial = commit(&source, format, tree, None, "initial history");
+        write_ref(&source, initial);
+        fs::write(source.join("refs/tags/release"), format!("{initial}\n")).unwrap();
+        let branch = "refs/remotes/origin/main";
+        let tag = "refs/tags/release";
+        succeeded(&invoke(
+            &scratch,
+            &source,
+            "initial",
+            &[
+                ("refs/heads/main", branch, "absent".into()),
+                ("refs/tags/release", tag, "absent".into()),
+            ],
+        ));
+        let advanced = commit(&source, format, tree, Some(initial), "advanced destination");
+        write_ref(&source, advanced);
+        succeeded(&invoke(
+            &scratch,
+            &source,
+            "advance",
+            &[("refs/heads/main", branch, initial.to_string())],
+        ));
+        let rewritten = commit(&source, format, tree, None, "independent rewritten history");
+        write_ref(&source, rewritten);
+        fs::write(source.join("refs/tags/release"), format!("{rewritten}\n")).unwrap();
+        let maps = [
+            ("refs/heads/main", branch, advanced.to_string()),
+            ("refs/tags/release", tag, initial.to_string()),
+        ];
+        let default = invoke(&scratch, &source, "rewrite", &maps);
+        assert_eq!(default.status.code(), Some(2));
+        let mut stale_maps = maps.clone();
+        stale_maps[0].2 = initial.to_string();
+        let stale = invoke_with_force(&scratch, &source, "stale", &stale_maps, true);
+        assert_eq!(
+            stale.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&stale.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stale.stdout)
+                .contains("\"refusal_code\":\"ExpectedOldRefMismatch\"")
+        );
+        let result = succeeded(&invoke_with_force(
+            &scratch, &source, "rewrite", &maps, true,
+        ));
+        assert!(result.contains("\"command_count\":2"));
+        let mut reverse = maps.clone();
+        reverse.reverse();
+        assert_eq!(
+            succeeded(&invoke_with_force(
+                &scratch, &source, "rewrite", &reverse, true
+            )),
+            result
+        );
+        let node = OneNode::open_existing(scratch.config(format)).unwrap();
+        let state = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&node.request_context()))
+            .unwrap();
+        assert_eq!(
+            state.snapshot().refs[&RefName::try_new(branch.as_bytes()).unwrap()],
+            rewritten
+        );
+        assert_eq!(
+            state.snapshot().refs[&RefName::try_new(tag.as_bytes()).unwrap()],
+            rewritten
+        );
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn fresh_process_retry_key_binds_the_force_flag_even_when_ref_commands_match() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for first_forced in [false, true] {
+            let scratch = Scratch::new();
+            OneNode::init(scratch.config(format))
+                .unwrap()
+                .0
+                .shutdown()
+                .unwrap();
+            let source = scratch.0.join("source");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            let tree = loose(&source, format, GitObjectKind::Tree, b"");
+            let tip = commit(&source, format, tree, None, "selected tip");
+            write_ref(&source, tip);
+            let maps = [(
+                "refs/heads/main",
+                "refs/remotes/origin/main",
+                "absent".into(),
+            )];
+            let original = succeeded(&invoke_with_force(
+                &scratch,
+                &source,
+                "exact-mode",
+                &maps,
+                first_forced,
+            ));
+            let changed = invoke_with_force(&scratch, &source, "exact-mode", &maps, !first_forced);
+            assert_eq!(
+                changed.status.code(),
+                Some(2),
+                "{}",
+                String::from_utf8_lossy(&changed.stderr)
+            );
+            assert_eq!(
+                succeeded(&invoke_with_force(
+                    &scratch,
+                    &source,
+                    "exact-mode",
+                    &maps,
+                    first_forced
+                )),
+                original
+            );
+        }
     }
 }

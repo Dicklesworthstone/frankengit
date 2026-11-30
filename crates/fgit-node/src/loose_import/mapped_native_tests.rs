@@ -10,6 +10,7 @@ use fgit_types::{
     DecisionOutcome, DigestAlgorithmId, DigestBytes, HeadGeneration, PrincipalId, RefusalCode,
     RepositoryId, TenantId, TxId,
 };
+mod rewrites;
 mod support;
 use support::*;
 
@@ -362,6 +363,13 @@ fn current_hidden_and_review_protection_apply_to_mapped_destinations_atomically(
             assert!(
                 matches!(refused.commands[0].terminal.outcome, DecisionOutcome::Refused { code, .. } if code == expected)
             );
+            assert_eq!(snapshot(&node).snapshot().refs, before.snapshot().refs);
+            assert!(node.read_git_object(source.base).is_err());
+            let forced =
+                rewrites::fetch_forced(&node, &source, b"denied-forced-map", &maps).unwrap();
+            assert!(matches!(forced.commands[0].terminal.outcome,
+                    DecisionOutcome::Refused { code, .. } if code == expected));
+            assert_eq!(forced.commands[0], forced.commands[1]);
             assert_eq!(snapshot(&node).snapshot().refs, before.snapshot().refs);
             assert!(node.read_git_object(source.base).is_err());
             committed(

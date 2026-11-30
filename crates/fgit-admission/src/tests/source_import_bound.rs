@@ -14,6 +14,8 @@ use fgit_authority::{
     ImmutableKey, ImmutableRead, PutOutcome,
 };
 
+mod force;
+
 const BASE: u8 = 20;
 const CANDIDATE: u8 = 42;
 const CONCURRENT: u8 = 63;

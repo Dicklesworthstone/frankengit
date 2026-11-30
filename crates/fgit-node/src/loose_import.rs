@@ -18,6 +18,7 @@ use source_io::read_through_first_excess_byte;
 mod cancellation_tests;
 mod control;
 mod fetch;
+pub use fetch::LocalGitFetchUpdatePolicy;
 pub mod graph;
 mod layout;
 mod metadata;
@@ -230,7 +231,15 @@ impl OneNode {
         control: &ImportControl<'_>,
         staging: Option<&ReceiveStaging>,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
-        self.stage_git_directory_controlled(source, max_refs, maximum_bytes, control, staging, None)
+        self.stage_git_directory_controlled(
+            source,
+            max_refs,
+            maximum_bytes,
+            control,
+            staging,
+            None,
+            LocalGitFetchUpdatePolicy::FastForwardOnly,
+        )
     }
 
     fn stage_git_directory_controlled(
@@ -241,6 +250,7 @@ impl OneNode {
         control: &ImportControl<'_>,
         staging: Option<&ReceiveStaging>,
         mappings: Option<&[fgit_pack::full_bundle::fetch::BundleRefMapping]>,
+        update_policy: LocalGitFetchUpdatePolicy,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
         control.checkpoint()?;
         if let Some(mappings) = mappings {
@@ -283,11 +293,12 @@ impl OneNode {
         let source_refs = layout.read_refs(self.object_format, source_ref_limit, control)?;
         let head_target = layout.read_head(control)?;
         let (refs, roots) = if let Some(mappings) = mappings {
-            let selection = fetch::select(
+            let selection = fetch::select_with_policy(
                 &source_refs,
                 mappings,
                 self.object_format,
                 max_refs,
+                update_policy,
                 &mut || control.is_live(),
             );
             let selection = control.after(selection, fetch_refusal)?;
@@ -326,11 +337,12 @@ impl OneNode {
         // Read ancestry only from the already verified private spool. This
         // must finish before either deferred or standalone placement begins.
         if let Some(mappings) = mappings {
-            let proof = fetch::require_fast_forwards(
+            let proof = fetch::require_updates(
                 mappings,
                 &refs,
                 &parse_limits(self.object_format, self.max_object_bytes),
                 fetch::MAX_ANCESTRY_WORK,
+                update_policy,
                 |identity| {
                     let entry = validated
                         .objects

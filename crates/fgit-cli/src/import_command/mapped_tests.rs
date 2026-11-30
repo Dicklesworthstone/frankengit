@@ -48,6 +48,8 @@ fn mapped_import_retains_original_scope_and_sorts_independent_destination_leases
     assert_eq!(options.mappings[1].expected_old, None);
     let original = parse(&arguments(&[])).unwrap();
     assert!(original.mappings.is_empty());
+    assert!(!original.force);
+    assert!(!options.force);
 }
 
 #[test]
@@ -55,13 +57,7 @@ fn incomplete_mappings_and_implicit_mutation_options_fail_the_real_command_parse
     for extra in [
         vec!["--map"],
         vec!["--map", "refs/heads/main", "refs/remotes/origin/main"],
-        vec![
-            "--map",
-            "refs/heads/main",
-            "refs/remotes/origin/main",
-            "absent",
-            "--force",
-        ],
+        vec!["--force"],
         vec!["--prune"],
         vec![
             "--map",
@@ -81,4 +77,29 @@ fn incomplete_mappings_and_implicit_mutation_options_fail_the_real_command_parse
             .is_err()
         );
     }
+}
+
+#[test]
+fn force_is_an_explicit_mapped_policy_and_never_supplies_an_old_tip() {
+    let old = "a".repeat(40);
+    let extra = [
+        "--force".to_owned(),
+        "--map".into(),
+        "refs/heads/main".into(),
+        "refs/remotes/origin/main".into(),
+        old.clone(),
+    ];
+    let options = parse(&arguments(&extra)).unwrap();
+    assert!(options.force);
+    assert_eq!(options.mappings[0].expected_old.unwrap().to_string(), old);
+    let mut duplicate = extra.to_vec();
+    duplicate.push("--force".into());
+    assert!(
+        parse(&arguments(&duplicate))
+            .unwrap_err()
+            .contains("duplicate --force")
+    );
+    let mut missing_old = extra.to_vec();
+    missing_old.pop();
+    assert!(parse(&arguments(&missing_old)).is_err());
 }

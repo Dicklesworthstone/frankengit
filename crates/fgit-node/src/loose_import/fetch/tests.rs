@@ -3,6 +3,167 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+fn explicit_rewrite_policy_accepts_unrelated_branch_and_replaced_tag_only_when_requested() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (old, _) = commit(format, &[], "old history");
+        let (tip, tip_object) = commit(format, &[], "rewritten history");
+        let source = BTreeMap::from([
+            (reference(b"refs/heads/main"), tip),
+            (reference(b"refs/tags/release"), tip),
+        ]);
+        let maps = [
+            mapping(b"refs/heads/main", b"refs/remotes/origin/main", Some(old)),
+            mapping(b"refs/tags/release", b"refs/tags/release", Some(old)),
+        ];
+        assert!(matches!(
+            select(&source, &maps, format, 2, &mut || true),
+            Err(Refusal::TagChanged)
+        ));
+        let selected = select_with_policy(
+            &source,
+            &maps,
+            format,
+            2,
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            &mut || true,
+        )
+        .unwrap();
+        let objects = BTreeMap::from([(tip, tip_object)]);
+        assert!(matches!(
+            proof(&maps[..1], &selected.refs, &objects, 8, &mut || true),
+            Err(AncestryFailure::Refused(Refusal::NonFastForward))
+        ));
+        let mut reads = Vec::new();
+        require_updates(
+            &maps,
+            &selected.refs,
+            &limits(format),
+            1,
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            |id| {
+                reads.push(id);
+                objects.get(&id).cloned().ok_or(id)
+            },
+            &mut || true,
+        )
+        .unwrap();
+        assert_eq!(reads, [tip]);
+        assert_eq!(selected.refs[&reference(b"refs/remotes/origin/main")], tip);
+        assert_eq!(selected.refs[&reference(b"refs/tags/release")], tip);
+        assert_eq!(maps[0].expected_old, Some(old));
+    }
+}
+
+#[test]
+fn rewriting_still_checks_native_target_identity_kind_and_one_shared_work_budget() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (old, _) = commit(format, &[], "old");
+        let (tip, body) = commit(format, &[], "new");
+        let (blob, blob_body) = object(format, ObjectType::Blob, b"not a commit".to_vec());
+        let maps = [
+            mapping(b"refs/heads/main", b"refs/remotes/origin/main", Some(old)),
+            mapping(b"refs/heads/main", b"refs/heads/review", Some(old)),
+        ];
+        let selected = BTreeMap::from([
+            (maps[0].destination.clone(), tip),
+            (maps[1].destination.clone(), tip),
+        ]);
+        assert!(matches!(
+            require_updates(
+                &maps,
+                &selected,
+                &limits(format),
+                1,
+                LocalGitFetchUpdatePolicy::AllowRewrites,
+                |_| Ok::<_, ()>(body.clone()),
+                &mut || true
+            ),
+            Err(AncestryFailure::Refused(Refusal::WorkLimit))
+        ));
+        require_updates(
+            &maps,
+            &selected,
+            &limits(format),
+            2,
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            |_| Ok::<_, ()>(body.clone()),
+            &mut || true,
+        )
+        .unwrap();
+        assert!(matches!(
+            require_updates(
+                &maps[..1],
+                &selected,
+                &limits(format),
+                1,
+                LocalGitFetchUpdatePolicy::AllowRewrites,
+                |_| Ok::<_, ()>(blob_body.clone()),
+                &mut || true
+            ),
+            Err(AncestryFailure::Refused(Refusal::ObjectIdentity))
+        ));
+        let selected_blob = BTreeMap::from([(maps[0].destination.clone(), blob)]);
+        assert!(matches!(
+            require_updates(
+                &maps[..1],
+                &selected_blob,
+                &limits(format),
+                1,
+                LocalGitFetchUpdatePolicy::AllowRewrites,
+                |_| Ok::<_, ()>(blob_body.clone()),
+                &mut || true
+            ),
+            Err(AncestryFailure::Refused(Refusal::TargetKind))
+        ));
+        assert!(matches!(
+            require_updates(
+                &maps,
+                &selected,
+                &limits(format),
+                2,
+                LocalGitFetchUpdatePolicy::AllowRewrites,
+                |_| Ok::<_, ()>(body.clone()),
+                &mut || false
+            ),
+            Err(AncestryFailure::Refused(Refusal::Cancelled))
+        ));
+    }
+}
+
+#[test]
+fn explicit_rewrite_policy_does_not_widen_namespaces_formats_or_duplicate_destinations() {
+    let format = GitHashAlgorithm::Sha1;
+    let (tip, _) = commit(format, &[], "tip");
+    let source = BTreeMap::from([(reference(b"refs/heads/main"), tip)]);
+    let good = mapping(b"refs/heads/main", b"refs/remotes/origin/main", None);
+    let wrong_format = commit(GitHashAlgorithm::Sha256, &[], "other").0;
+    for (maps, expected) in [
+        (
+            vec![good.clone(), good.clone()],
+            Refusal::DuplicateDestination,
+        ),
+        (
+            vec![mapping(b"refs/heads/main", b"refs/notes/commits", None)],
+            Refusal::DestinationNamespace,
+        ),
+        (
+            vec![mapping(
+                b"refs/heads/main",
+                b"refs/heads/main",
+                Some(wrong_format),
+            )],
+            Refusal::Format,
+        ),
+    ] {
+        assert!(matches!(
+            select_with_policy(&source, &maps, format, 8,
+                LocalGitFetchUpdatePolicy::AllowRewrites, &mut || true),
+            Err(reason) if reason == expected
+        ));
+    }
+}
+
 fn reference(bytes: &[u8]) -> RefName {
     RefName::try_new(bytes).unwrap()
 }

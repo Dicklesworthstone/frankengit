@@ -52,6 +52,7 @@ impl Fixture {
                     old: zero,
                     new: oid,
                     ref_name: name,
+                    force: false,
                 })
                 .collect(),
             push_options: &self.options,
@@ -131,7 +132,9 @@ fn boundary_shapes_keep_atomic_cap_v1_bytes_and_all_large_child_identities() {
                         .input(false)
                         .updates
                         .iter()
-                        .map(|u| crate::lower_ref_update(u.old, u.new, u.ref_name).unwrap())
+                        .map(|u| {
+                            crate::lower_ref_update(u.old, u.new, u.ref_name, u.force).unwrap()
+                        })
                         .collect(),
                     fixture
                         .options

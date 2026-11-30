@@ -5,7 +5,8 @@ mod receipt;
 
 use fgit_authority::IdempotencyKey;
 use fgit_node::{
-    BundleRefMapping, GitDaemonSessionTimeout, NodeConfig, OneNode, RepositoryResolutionInput,
+    BundleRefMapping, GitDaemonSessionTimeout, LocalGitFetchUpdatePolicy, NodeConfig, OneNode,
+    RepositoryResolutionInput,
 };
 use fgit_types::{HeadGeneration, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use std::io::{self, Write};
@@ -19,11 +20,14 @@ const USAGE: &str = "usage: fg import <storage-root> <tenant-id-hex> <repository
   [--expected-incarnation <id>] [--timeout-secs <positive-integer>] [--max-expanded-mib <1..16384>] [--json]\n\
   [--map <source-ref> <destination-ref> <absent|exact-old-oid>] ...\n\
   [--map-hex <source-ref-hex> <destination-ref-hex> <absent|exact-old-oid>] ...\n\
+  [--force (mapped fetch only)]\n\
 Without mappings, import all source refs into absent same-name destinations.\n\
 With mappings, fetch only selected refs atomically: branches and remote-tracking\n\
 refs must fast-forward, and tags may only be created or reasserted. Exact old\n\
 identities are independently supplied, never inferred from current destinations.\n\
-No wildcard, force, prune, deletion or destination HEAD change is performed.\n\
+--force permits rewrites of the explicit mappings only; exact old tips and\n\
+current destination protection and authorization are still required.\n\
+No wildcard, prune, deletion or destination HEAD change is performed.\n\
 Without a local or leading global --timeout-secs, reserve the bounded import profile using the node's receive work budget.\n\
 A local or leading global --timeout-secs bounds source reading, validation, staging and publication; when both are supplied, the smaller ceiling wins.\n\
 The default reachable-body limit is 512 MiB; --max-expanded-mib selects a bounded disk-backed profile.\n\
@@ -48,10 +52,11 @@ struct Options {
     maximum_bytes: Option<u64>,
     json: bool,
     mappings: Vec<BundleRefMapping>,
+    force: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    if !(6..=16_397).contains(&args.len())
+    if !(6..=16_398).contains(&args.len())
         || args.iter().any(|value| value.len() > 4096)
         || args
             .iter()
@@ -74,6 +79,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         maximum_bytes: None,
         json: false,
         mappings: Vec::new(),
+        force: false,
     };
     // Reject a bad retry identity before opening storage or reading a source.
     // An empty key would give every such import the same identity.
@@ -98,6 +104,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 return Err("duplicate --json".into());
             }
             options.json = true;
+            continue;
+        }
+        if flag == "--force" {
+            if options.force {
+                return Err("duplicate --force".into());
+            }
+            options.force = true;
             continue;
         }
         let value = args
@@ -134,6 +147,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err(format!("unknown or duplicate import option {flag:?}")),
         }
+    }
+    if options.force && options.mappings.is_empty() {
+        return Err(
+            "--force requires explicit --map or --map-hex destinations and expected old tips"
+                .into(),
+        );
     }
     options
         .mappings

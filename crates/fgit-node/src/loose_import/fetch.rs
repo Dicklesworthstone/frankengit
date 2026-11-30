@@ -14,6 +14,18 @@ use fgit_types::{GitHashAlgorithm, GitOid, RefName, RefusalCode};
 const MAX_MAPPING_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ANCESTRY_WORK: usize = 4_000_000;
 
+/// Local source-selection policy for explicitly mapped fetches. This never
+/// overrides destination authorization, protection, or expected-old checks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalGitFetchUpdatePolicy {
+    /// Require branch ancestry and preserve existing tag identities.
+    #[default]
+    FastForwardOnly,
+    /// Permit deliberately requested rewrites of the exact mapped destinations.
+    /// Every mapping still carries its independently observed expected old tip.
+    AllowRewrites,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Refusal {
     MappingCount,
@@ -118,11 +130,30 @@ pub(super) struct Selection {
     pub(super) roots: Vec<(GitOid, Option<ObjectType>)>,
 }
 
+#[cfg(test)]
 pub(super) fn select(
     source: &BTreeMap<RefName, GitOid>,
     mappings: &[BundleRefMapping],
     format: GitHashAlgorithm,
     maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<Selection, Refusal> {
+    select_with_policy(
+        source,
+        mappings,
+        format,
+        maximum,
+        LocalGitFetchUpdatePolicy::FastForwardOnly,
+        live,
+    )
+}
+
+pub(super) fn select_with_policy(
+    source: &BTreeMap<RefName, GitOid>,
+    mappings: &[BundleRefMapping],
+    format: GitHashAlgorithm,
+    maximum: usize,
+    policy: LocalGitFetchUpdatePolicy,
     live: &mut impl FnMut() -> bool,
 ) -> Result<Selection, Refusal> {
     validate(mappings, format, maximum, live)?;
@@ -136,6 +167,7 @@ pub(super) fn select(
         }
         if mapping.destination.as_bytes().starts_with(b"refs/tags/")
             && mapping.expected_old.is_some_and(|old| old != target)
+            && policy == LocalGitFetchUpdatePolicy::FastForwardOnly
         {
             return Err(Refusal::TagChanged);
         }
@@ -172,11 +204,36 @@ impl<E> From<Refusal> for AncestryFailure<E> {
 /// tag targets are never ancestry. One work allowance covers every mapping.
 /// The loader must use the graph-verified private source, never destination
 /// storage or a fresh reread of mutable source paths.
+#[cfg(test)]
 pub(super) fn require_fast_forwards<E>(
     mappings: &[BundleRefMapping],
     selected: &BTreeMap<RefName, GitOid>,
     parse_limits: &ParseLimits,
     maximum_work: usize,
+    load: impl FnMut(GitOid) -> Result<LooseObject, E>,
+    live: &mut impl FnMut() -> bool,
+) -> Result<(), AncestryFailure<E>> {
+    require_updates(
+        mappings,
+        selected,
+        parse_limits,
+        maximum_work,
+        LocalGitFetchUpdatePolicy::FastForwardOnly,
+        load,
+        live,
+    )
+}
+
+/// Apply the selected update policy after full closure validation. Allowing a
+/// rewrite only removes the local ancestry/tag-preservation restriction. The
+/// target still has to be a native commit for branch/tracking destinations,
+/// and ordinary admission still checks the original destination lease.
+pub(super) fn require_updates<E>(
+    mappings: &[BundleRefMapping],
+    selected: &BTreeMap<RefName, GitOid>,
+    parse_limits: &ParseLimits,
+    maximum_work: usize,
+    policy: LocalGitFetchUpdatePolicy,
     mut load: impl FnMut(GitOid) -> Result<LooseObject, E>,
     live: &mut impl FnMut() -> bool,
 ) -> Result<(), AncestryFailure<E>> {
@@ -190,7 +247,9 @@ pub(super) fn require_fast_forwards<E>(
             if !mapping.destination.as_bytes().starts_with(b"refs/tags/") {
                 return Err(Refusal::DestinationNamespace.into());
             }
-            if mapping.expected_old.is_some_and(|old| old != target) {
+            if mapping.expected_old.is_some_and(|old| old != target)
+                && policy == LocalGitFetchUpdatePolicy::FastForwardOnly
+            {
                 return Err(Refusal::TagChanged.into());
             }
             continue;
@@ -215,7 +274,10 @@ pub(super) fn require_fast_forwards<E>(
                 return Err(Refusal::TargetKind.into());
             }
             // Validate the root kind even on create and equal-tip reassertion.
-            if mapping.expected_old.is_none() || mapping.expected_old == Some(identity) {
+            if mapping.expected_old.is_none()
+                || mapping.expected_old == Some(identity)
+                || policy == LocalGitFetchUpdatePolicy::AllowRewrites
+            {
                 found = true;
                 break;
             }

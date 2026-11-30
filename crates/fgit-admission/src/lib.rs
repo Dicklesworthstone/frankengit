@@ -548,9 +548,27 @@ pub struct ValidatedSourceImport {
     updates: Vec<SourceRefUpdate>,
     receipt: SourceImportReceipt,
     closure: ValidatedClosure,
+    force: bool,
 }
 
 impl ValidatedSourceImport {
+    /// Explicitly request forced updates without changing the validated closure.
+    ///
+    /// This intent is sealed into the canonical request and transaction identity.
+    /// It does not authorize a rewrite: admission still checks the exact expected
+    /// predecessor, current protection, and every ordinary publication condition.
+    /// A caller must use a new idempotency key when changing this intent.
+    ///
+    /// Deletions are refused because this source-import opt-in only permits
+    /// requesting updates. Ordinary imports and receive-pack retain `force = false`.
+    pub fn request_forced_updates(mut self) -> Result<Self, RefusalCode> {
+        if self.updates.iter().any(|update| update.new.is_zero()) {
+            return Err(RefusalCode::ForceNotPermitted);
+        }
+        self.force = true;
+        Ok(self)
+    }
+
     /// The ref updates whose semantics were validated.
     #[must_use]
     pub fn updates(&self) -> &[SourceRefUpdate] {
@@ -672,6 +690,7 @@ fn validate_source_import_closure(
         updates: updates.to_vec(),
         receipt: receipt.clone(),
         closure,
+        force: false,
     })
 }
 
@@ -681,6 +700,7 @@ struct RefUpdateView<'a> {
     old: AnyGitOid,
     new: AnyGitOid,
     ref_name: &'a [u8],
+    force: bool,
 }
 
 impl RefUpdateView<'_> {
@@ -697,7 +717,7 @@ impl RefUpdateView<'_> {
 /// one core. Everything that differs between the paths — how the closure was
 /// established, what type carries it, what a caller had to prove — has been
 /// settled by the time an input exists. What remains is identical, and that is
-/// why the two produce identical decisions for the same refs.
+/// why the two produce identical decisions for the same refs and force intent.
 struct AdmissionInput<'a> {
     updates: Vec<RefUpdateView<'a>>,
     push_options: &'a [Vec<u8>],
@@ -734,6 +754,7 @@ fn receive_input(validated: &ValidatedReceive) -> AdmissionInput<'_> {
             old: command.old,
             new: command.new,
             ref_name: &command.ref_name,
+            force: false,
         })
         .collect();
     AdmissionInput {
@@ -774,6 +795,7 @@ fn source_import_input(validated: &ValidatedSourceImport) -> AdmissionInput<'_> 
             old: update.old,
             new: update.new,
             ref_name: &update.ref_name,
+            force: validated.force,
         })
         .collect();
     let deletes_only = !updates.is_empty() && updates.iter().all(RefUpdateView::deletes);
@@ -808,11 +830,13 @@ fn basis_bound_source_import_input(
 /// Admit a verified source import against the authority.
 ///
 /// The source-import sibling of [`admit_validated_receive`], and it reaches the
-/// authority through the same driver. For the same refs and the same closure it
+/// authority through the same driver. For the same refs, force intent and closure it
 /// produces the same lowered request, the same transaction identity, the same
 /// commit record, and the same head transition as a push would — because after
 /// admission the two are the same event, and canonical history records what the
 /// repository holds rather than how it arrived.
+/// Explicit source rewrite requests retain their `force = true` semantic field;
+/// ordinary imports and receive-pack both default to `force = false`.
 pub fn admit_validated_source_import<S, Projection>(
     store: &S,
     context: &AdmissionContext,
@@ -3725,7 +3749,7 @@ fn lower_input_checked(
             .iter()
             .map(|update| {
                 checkpoint().map_err(AdmissionError::AsyncProjectionUnavailable)?;
-                lower_ref_update(update.old, update.new, update.ref_name)
+                lower_ref_update(update.old, update.new, update.ref_name, update.force)
             })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(vec![LoweredRequest {
@@ -3752,7 +3776,12 @@ fn lower_input_checked(
                     RECEIVE_ADMISSION_SCHEMA,
                     context.object_format,
                     false,
-                    vec![lower_ref_update(update.old, update.new, update.ref_name)?],
+                    vec![lower_ref_update(
+                        update.old,
+                        update.new,
+                        update.ref_name,
+                        update.force,
+                    )?],
                     push_options.clone(),
                     Vec::new(),
                 )?,
@@ -3765,7 +3794,7 @@ fn lower_input_checked(
 /// Lower one ref update into the authority's typed command.
 ///
 /// Shared by receive-pack and source-import admission. Both paths reach the
-/// authority through this one function, so a given `(old, new, name)` triple
+/// authority through this one function, so a given `(old, new, name, force)` tuple
 /// lowers to the same `RefCommand` regardless of how it arrived — which is what
 /// makes the two paths produce identical semantic requests, and therefore
 /// identical decision records, for the same refs. A second lowering would let
@@ -3774,6 +3803,7 @@ fn lower_ref_update(
     old: AnyGitOid,
     new: AnyGitOid,
     ref_name: &[u8],
+    force: bool,
 ) -> Result<fgit_authority::RefCommand, AdmissionError> {
     let name = RefName::try_new(ref_name).map_err(AdmissionError::RefName)?;
     let expected_old = if old.is_zero() {
@@ -3794,11 +3824,10 @@ fn lower_ref_update(
         name,
         expected_old,
         proposed_new,
-        // Receive-pack carries an expected old OID rather than a separate
-        // force bit. Ref protection/fast-forward policy is evaluated by the
-        // projection; it never treats the transport as evidence of a force.
-        // A source import is held to the same rule: being local is not a force.
-        force: false,
+        // Receive-pack and ordinary imports default to false. An explicitly
+        // requested source rewrite binds its intent here; current policy still
+        // decides permission, and the exact expected predecessor is unchanged.
+        force,
     })
 }
 
@@ -4315,7 +4344,7 @@ mod hidden_ref_disclosure_tests {
 
     /// One atomic create naming `name`, lowered exactly as production lowers it.
     fn guard_lowered(name: &[u8]) -> crate::LoweredRequest {
-        let command = crate::lower_ref_update(guard_oid('0'), guard_oid('1'), name)
+        let command = crate::lower_ref_update(guard_oid('0'), guard_oid('1'), name, false)
             .expect("a fixed valid ref update lowers");
         crate::LoweredRequest {
             semantic: fgit_authority::SemanticRequest::build(

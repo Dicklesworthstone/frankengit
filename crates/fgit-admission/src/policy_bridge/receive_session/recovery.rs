@@ -163,7 +163,7 @@ pub(super) fn prepare_session(
         .iter()
         .map(|update| {
             checkpoint().map_err(AdmissionError::AsyncProjectionUnavailable)?;
-            lower_ref_update(update.old, update.new, update.ref_name)
+            lower_ref_update(update.old, update.new, update.ref_name, update.force)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let options = input

@@ -1,6 +1,6 @@
 //! One import budget, one request-local stop owner, and independent finalization.
 //! A cleanup failure never erases an authenticated terminal publication result.
-use super::{MAX_EXPANDED_MIB, Options, receipt};
+use super::{LocalGitFetchUpdatePolicy, MAX_EXPANDED_MIB, Options, receipt};
 use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_node::{NodeRequestContext, NodeSourceImportRefusal, OneNode};
 use fgit_types::{DecisionOutcome, RepositoryIncarnationId};
@@ -77,26 +77,39 @@ pub(super) fn execute(
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
         let admission = if !options.mappings.is_empty() {
-            match options.maximum_bytes {
-                None => node
-                    .runtime()
-                    .block_on(node.fetch_loose_git_directory_durable_in(
+            if options.force {
+                node.runtime()
+                    .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
                         request,
                         &options.source,
                         options.principal,
                         &options.key,
                         &options.mappings,
-                    )),
-                Some(maximum) => node.runtime().block_on(
-                    node.fetch_loose_git_directory_with_byte_limit_durable_in(
-                        request,
-                        &options.source,
-                        options.principal,
-                        &options.key,
-                        &options.mappings,
-                        maximum,
+                        LocalGitFetchUpdatePolicy::AllowRewrites,
+                        options.maximum_bytes,
+                    ))
+            } else {
+                match options.maximum_bytes {
+                    None => node
+                        .runtime()
+                        .block_on(node.fetch_loose_git_directory_durable_in(
+                            request,
+                            &options.source,
+                            options.principal,
+                            &options.key,
+                            &options.mappings,
+                        )),
+                    Some(maximum) => node.runtime().block_on(
+                        node.fetch_loose_git_directory_with_byte_limit_durable_in(
+                            request,
+                            &options.source,
+                            options.principal,
+                            &options.key,
+                            &options.mappings,
+                            maximum,
+                        ),
                     ),
-                ),
+                }
             }
         } else {
             match options.maximum_bytes {

@@ -70,7 +70,7 @@ changes name encoding only; `OLD` is still `absent` or a native object ID.
 
 All source names must be complete `refs/` names. Destinations are restricted to
 `refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact: wildcard,
-force, prune and delete forms are not supported. Destination HEAD and all
+prune and delete forms are not supported. Destination HEAD and all
 unmapped destination refs remain unchanged.
 
 ## Ancestry and publication
@@ -82,6 +82,31 @@ or an annotated-tag target is insufficient. Merge parents are all considered.
 Missing history, including a shallow boundary that prevents closure validation,
 refuses the request. An existing tag may only be reasserted at its identical
 target; a different tag value is refused.
+
+### Deliberately accept rewritten history
+
+Use `--force` with explicit mappings when the source branch was rebased or a
+tag was replaced. Supply the destination's independently observed old ID just
+as for a fast-forward fetch:
+
+```sh
+fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-rewrite "$source" \
+  --map refs/heads/main refs/remotes/origin/main "$old_tip" --force --json
+```
+
+This permits non-fast-forward branch updates and tag replacement for every
+mapping in the request. It still requires the complete selected object graph,
+commit targets for branch destinations, exact old IDs, current hidden-ref
+authorization and protected-branch policy. A stale old ID refuses the entire
+atomic request, including companion mappings. Force never refreshes an old ID
+or grants a policy exception. `--force` without a mapping is invalid.
+
+The force flag is part of the canonical request identity even when every ref
+command would also be valid without it. Retain the same flag when retrying an
+operation. Switching it under an already sealed key is a different request and
+is refused; use a new key only after resolving the original operation.
+
+### Verification and admission
 
 Selection retains source namespace kind requirements too: mapping an invalid
 source branch to a tag cannot make it valid. Unselected source object closures
@@ -126,8 +151,8 @@ A committed result exits 0, a canonical refusal exits 3, and an input, staging,
 I/O or cleanup error exits 2. A terminal decision can remain valid even if
 cleanup later reports an error.
 
-After a lost response, keep the original principal, key and exact destination
-old/new commands. Repeating those commands can recover the original decision
+After a lost response, keep the original principal, key, force flag and exact
+destination old/new commands. Repeating that request can recover the original decision
 even after later operations advance the repository. Equivalent source paths,
 direct versus symbolic source aliases and mapping order do not create a new
 request identity when they produce the same commands. A changed selected tip
@@ -149,6 +174,9 @@ rollback. Resolve the original request before replacing its key or expectations.
 `OneNode::fetch_loose_git_directory_durable_in` accepts
 `&[BundleRefMapping]` under the default body ceiling.
 `fetch_loose_git_directory_with_byte_limit_durable_in` adds an explicit ceiling.
+`fetch_loose_git_directory_with_policy_durable_in` additionally accepts
+`LocalGitFetchUpdatePolicy::AllowRewrites` and an optional body ceiling. The
+existing entrypoints retain `FastForwardOnly` semantics and request identities.
 Callers create the matching import request context once, then retain it through
 the complete operation. These APIs reuse the existing mapping type, quarantine
 and source-import admission; they do not introduce another authority store.
@@ -165,7 +193,9 @@ The native cases use actual loose and index/pack files in both hash formats,
 canonical admission, source deletion and cold reopen. They cover repeated
 updates, alias-equivalent retry, changed-target key reuse, atomic old-tip
 conflicts, current hidden/protected-ref policy, cancellation, byte limits,
-source snapshot drift and tampered private spool bytes. The CLI integration
-drives fresh `fg` processes through create, advance, refusal and original-outcome
-recovery. These checked-in cases describe intended coverage; execution results
+source snapshot drift and tampered private spool bytes. Rewrite cases also cover
+branch and tag replacement, stale leases, current policy, force-bound retry keys
+and recovery after later updates and source removal. The CLI integration drives
+fresh `fg` processes through create, advance, rewrite, refusal and original-outcome
+recovery in both hash formats. These checked-in cases describe intended coverage; execution results
 must be reported against the tested revision.
