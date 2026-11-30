@@ -29,6 +29,7 @@ use core::fmt;
 
 pub mod blob;
 pub mod freshness;
+pub mod object;
 pub mod reference;
 
 use fgit_authority::{OutcomeFailure, TerminalOutcome, verify_outcome_index_membership};

@@ -34,6 +34,7 @@ mod source_search;
 mod ssh_server;
 mod tags;
 mod transaction_outcome;
+mod verify_object;
 mod verify_read;
 mod verify_ref;
 mod webhook_commands;
@@ -183,6 +184,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     "{{\"type\":\"bisection_error\",\"schema_version\":1,\"complete\":false,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "verify-object")
+    {
+        return match verify_object::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", verify_object::error_json(&error));
                 ExitCode::from(2)
             }
         };
