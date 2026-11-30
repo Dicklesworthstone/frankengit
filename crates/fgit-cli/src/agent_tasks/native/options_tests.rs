@@ -380,3 +380,166 @@ fn duplicate_flags_malformed_limits_and_host_paths_refuse_before_any_io() {
         assert!(parse(&args).is_err());
     }
 }
+
+fn check_arguments(operation: &str) -> Vec<String> {
+    let mut args = recovery(operation);
+    add(
+        &mut args,
+        &[
+            "--expected-input",
+            &"77".repeat(32),
+            "--expected-effect-entries",
+            "4",
+            "--expected-effect-bytes",
+            "2048",
+            "--expected-effect-digest",
+            &"88".repeat(32),
+            "--check-spec",
+            "/private/approved-check.json",
+            "--expected-check-spec",
+            &"99".repeat(32),
+            "--check-approval-root",
+            &"aa".repeat(32),
+        ],
+    );
+    if operation == "recover-check" {
+        add(
+            &mut args,
+            &["--expected-check-receipt", &"bb".repeat(32)],
+        );
+    }
+    args
+}
+
+#[test]
+fn candidate_checks_require_separate_approval_and_exact_original_candidate_pins() {
+    for operation in ["check-patch", "recover-check"] {
+        let args = check_arguments(operation);
+        let parsed = parse(&args).unwrap();
+        assert_eq!(parsed.action.name(), operation);
+        let check = match parsed.action {
+            Action::CheckPatch(check) => check,
+            Action::RecoverCheck { check, receipt } => {
+                assert_eq!(receipt, [0xbb; 32]);
+                check
+            }
+            _ => panic!("candidate check action"),
+        };
+        assert_eq!(check.original.request_id, [0x44; 32]);
+        assert_eq!(check.original.run, [0x55; 32]);
+        assert_eq!(check.input, [0x77; 32]);
+        assert_eq!(
+            check.tail,
+            EffectJournalPosition {
+                entries: 4,
+                bytes: 2048,
+                digest: [0x88; 32],
+            }
+        );
+        assert_eq!(check.spec, PathBuf::from("/private/approved-check.json"));
+        assert_eq!(check.expected_spec, [0x99; 32]);
+        assert_eq!(check.approval, [0xaa; 32]);
+        for required in [
+            "--trusted-local",
+            "--sponsor",
+            "--expected-incarnation",
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--check-spec",
+            "--expected-check-spec",
+            "--check-approval-root",
+        ] {
+            assert!(
+                parse(&without(&args, required)).is_err(),
+                "{operation}: {required}"
+            );
+        }
+        for (flag, value) in [
+            ("--allow-operations", "execute_sandboxed_process"),
+            ("--budget-bytes", "1073741824"),
+            ("--budget-cpu-micros", "3600000000"),
+            ("--lease-secs", "86400"),
+            ("--approval-root", &"cc".repeat(32)),
+            ("--bundle-output", "/private/substituted.bundle"),
+            ("--patch-file", "/private/substituted.patch"),
+        ] {
+            let mut widened = args.clone();
+            add(&mut widened, &[flag, value]);
+            assert!(parse(&widened).is_err(), "{operation}: {flag}");
+        }
+    }
+    assert!(
+        parse(&without(
+            &check_arguments("recover-check"),
+            "--expected-check-receipt"
+        ))
+        .is_err()
+    );
+    let mut execution = check_arguments("check-patch");
+    add(
+        &mut execution,
+        &["--expected-check-receipt", &"bb".repeat(32)],
+    );
+    assert!(parse(&execution).is_err());
+}
+
+#[test]
+fn malformed_check_approval_pins_and_execution_selectors_refuse_before_io() {
+    let args = check_arguments("recover-check");
+    for field in [
+        "--expected-input",
+        "--expected-effect-digest",
+        "--expected-check-spec",
+        "--check-approval-root",
+        "--expected-check-receipt",
+    ] {
+        for invalid in ["00".repeat(32), "AA".repeat(32), "1".repeat(63)] {
+            assert!(parse(&replace(&args, field, &invalid)).is_err(), "{field}");
+        }
+        let mut duplicate = args.clone();
+        add(&mut duplicate, &[field, &"cc".repeat(32)]);
+        assert!(parse(&duplicate).is_err(), "duplicate {field}");
+    }
+    for field in ["--expected-effect-entries", "--expected-effect-bytes"] {
+        for invalid in ["0", "01", "-1", "18446744073709551616"] {
+            assert!(parse(&replace(&args, field, invalid)).is_err(), "{field}");
+        }
+    }
+    for path in ["relative.json", "/private/../check.json", "/private/check\n.json"] {
+        assert!(parse(&replace(&args, "--check-spec", path)).is_err());
+    }
+    for operation in ["prepare-patch", "recover-patch", "claim", "release"] {
+        let mut borrowed = recovery(operation);
+        add(&mut borrowed, &["--check-spec", "/private/check.json"]);
+        assert!(
+            parse(&borrowed).is_err(),
+            "{operation} must not accept a check grant"
+        );
+    }
+}
+
+#[test]
+fn check_execution_uses_the_finite_command_limit_without_extending_other_task_commands() {
+    use std::time::Duration;
+    let check = parse(&check_arguments("check-patch")).unwrap();
+    let recover = parse(&check_arguments("recover-check")).unwrap();
+    let original = parse(&recovery("claim")).unwrap();
+    for (seconds, expected) in [(1, 1), (30, 30), (600, 600), (7200, 3600)] {
+        let limit = Duration::from_secs(seconds);
+        assert_eq!(
+            super::super::command_lifetime(&check.action, limit),
+            Duration::from_secs(expected)
+        );
+        for action in [&recover.action, &original.action] {
+            assert_eq!(
+                super::super::command_lifetime(action, limit),
+                Duration::from_secs(seconds.min(30))
+            );
+        }
+    }
+}

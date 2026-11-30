@@ -20,6 +20,20 @@ impl Directory {
     }
 
     pub fn open(task: &Path, run: RunId, create: bool) -> Result<Self, String> {
+        Self::open_named(task, &format!("patch-{:032x}", run.value()), create)
+    }
+
+    /// A continuation has one create-only slot in its original node-owned attempt.
+    /// Moving or copying a task journal cannot mint a second execution slot.
+    #[cfg(target_os = "linux")]
+    pub fn check_slot(&self, identity: &[u8; 32], create: bool) -> Result<Self, String> {
+        self.check()?;
+        let result = Self::open_named(&self.path, &format!("check-{}", super::hex(identity)), create)?;
+        self.check()?;
+        Ok(result)
+    }
+
+    fn open_named(task: &Path, name: &str, create: bool) -> Result<Self, String> {
         let named = fs::symlink_metadata(task).map_err(|error| error.to_string())?;
         custody_parent(&named)?;
         let task = task.canonicalize().map_err(|error| error.to_string())?;
@@ -29,15 +43,14 @@ impl Directory {
         if !files::same_file(&named, &parent_meta) {
             return Err("task directory changed while obtaining patch custody".into());
         }
-        let name = format!("patch-{:032x}", run.value());
         if create {
             parent.sync_all().map_err(|error| error.to_string())?;
-            Self::mkdir(&parent, &name)?;
+            Self::mkdir(&parent, name)?;
             parent.sync_all().map_err(|error| {
                 format!("attempt directory visibility is unresolved; retain it: {error}")
             })?;
         }
-        let directory = Self::open_child(&parent, &name)?;
+        let directory = Self::open_child(&parent, name)?;
         let metadata = directory.metadata().map_err(|error| error.to_string())?;
         files::private_directory(&metadata)?;
         let result = Self {
@@ -80,7 +93,7 @@ impl Directory {
 
     pub fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.check()?;
-        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json") {
+        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json") {
             return Err("unsupported attempt artifact name".into());
         }
         let mut file = self.create_file(name)?;
@@ -103,7 +116,7 @@ impl Directory {
 
     pub fn read(&self, name: &str, maximum: usize) -> Result<Vec<u8>, String> {
         self.check()?;
-        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json") {
+        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json") {
             return Err("unsupported attempt artifact name".into());
         }
         let result = files::read(&self.path.join(name), maximum, true)?;

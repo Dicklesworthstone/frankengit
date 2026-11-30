@@ -183,6 +183,11 @@ is a real load-bearing coordination input to the existing Agent Control Plane;
 repository effects still need their ordinary capabilities, current revocation
 checks, obligations and admission.
 
+For separately approved workflow execution over an acknowledged patch candidate,
+see [native task candidate checks](NATIVE_AGENT_TASK_CHECKS.md). The new check
+operation keeps the original task run and its consumed budget in recovery-only
+custody; it does not interpret task check descriptions as commands.
+
 ## Results and retry decisions
 
 Coordination responses use JSON with `type: "native_agent_task"`, `schema_version: 1`, the

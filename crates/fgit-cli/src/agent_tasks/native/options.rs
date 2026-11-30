@@ -52,6 +52,11 @@ pub(super) enum Action {
         tail: EffectJournalPosition,
         bundle_output: PathBuf,
     },
+    CheckPatch(CheckRequest),
+    RecoverCheck {
+        check: CheckRequest,
+        receipt: [u8; 32],
+    },
     Release {
         original: OriginalRequest,
         disposition: TaskReleaseDisposition,
@@ -67,6 +72,8 @@ impl Action {
             Self::Claim(_) => "claim",
             Self::PreparePatch { .. } => "prepare-patch",
             Self::RecoverPatch { .. } => "recover-patch",
+            Self::CheckPatch(_) => "check-patch",
+            Self::RecoverCheck { .. } => "recover-check",
             Self::Release { .. } => "release",
         }
     }
@@ -76,6 +83,17 @@ pub(super) struct OriginalRequest {
     pub file: PathBuf,
     pub request_id: [u8; 32],
     pub run: [u8; 32],
+}
+
+/// An independently approved host execution over one retained candidate.
+/// These fields never change the original task run's capabilities or budget.
+pub(super) struct CheckRequest {
+    pub original: OriginalRequest,
+    pub input: [u8; 32],
+    pub tail: EffectJournalPosition,
+    pub spec: PathBuf,
+    pub expected_spec: [u8; 32],
+    pub approval: [u8; 32],
 }
 
 pub(super) fn parse(args: &[String]) -> Result<Options, String> {
@@ -142,6 +160,27 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             run: commitment(required("--expected-run")?)?,
         })
     };
+    let effect_tail = || -> Result<EffectJournalPosition, String> {
+        Ok(EffectJournalPosition {
+            entries: integer("--expected-effect-entries", 1, MAX_EFFECT_JOURNAL_ENTRIES)?,
+            bytes: integer(
+                "--expected-effect-bytes",
+                1,
+                MAX_EFFECT_JOURNAL_BYTES as u64,
+            )?,
+            digest: commitment(required("--expected-effect-digest")?)?,
+        })
+    };
+    let check = || -> Result<CheckRequest, String> {
+        Ok(CheckRequest {
+            original: original()?,
+            input: commitment(required("--expected-input")?)?,
+            tail: effect_tail()?,
+            spec: absolute(required("--check-spec")?, "check specification")?,
+            expected_spec: commitment(required("--expected-check-spec")?)?,
+            approval: commitment(required("--check-approval-root")?)?,
+        })
+    };
     let action = match operation {
         "create" => Action::Create {
             definition: absolute(required("--definition")?, "definition file")?,
@@ -179,16 +218,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "recover-patch" => Action::RecoverPatch {
             original: original()?,
             input: commitment(required("--expected-input")?)?,
-            tail: EffectJournalPosition {
-                entries: integer("--expected-effect-entries", 1, MAX_EFFECT_JOURNAL_ENTRIES)?,
-                bytes: integer(
-                    "--expected-effect-bytes",
-                    1,
-                    MAX_EFFECT_JOURNAL_BYTES as u64,
-                )?,
-                digest: commitment(required("--expected-effect-digest")?)?,
-            },
+            tail: effect_tail()?,
             bundle_output: absolute(required("--bundle-output")?, "candidate bundle output")?,
+        },
+        "check-patch" => Action::CheckPatch(check()?),
+        "recover-check" => Action::RecoverCheck {
+            check: check()?,
+            receipt: commitment(required("--expected-check-receipt")?)?,
         },
         "release" => Action::Release {
             original: original()?,
@@ -257,6 +293,31 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-effect-bytes",
             "--expected-effect-digest",
             "--bundle-output",
+        ]),
+        "check-patch" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--check-spec",
+            "--expected-check-spec",
+            "--check-approval-root",
+        ]),
+        "recover-check" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--check-spec",
+            "--expected-check-spec",
+            "--check-approval-root",
+            "--expected-check-receipt",
         ]),
         "release" => Ok(&[
             "--request-file",

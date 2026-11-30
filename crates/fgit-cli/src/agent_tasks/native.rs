@@ -1,4 +1,4 @@
-//! Trusted-local, durable native task custody and original-request recovery.
+//! Durable native task custody, original recovery and separately approved checks.
 mod files;
 mod options;
 mod output;
@@ -42,6 +42,12 @@ Operations:
   recover-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
     --expected-effect-digest HEX --bundle-output <new-absolute-file>
+  check-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
+    --expected-effect-digest HEX --check-spec <absolute-private-json-file>
+    --expected-check-spec HEX --check-approval-root HEX
+  recover-check <same original candidate and check selectors>
+    --expected-check-receipt HEX
 
 The existing task directory and the request-file parent must be private (0700).
 The definition contains exactly name, objective, acceptance, paths, and checks.
@@ -63,10 +69,21 @@ Retain candidate_input and effect_position independently for recover-patch.
 Recovery verifies the retained outcome and exact original journal tail, then
 exports its bundle to a new private file outside node/task custody. It issues
 no new work and remains available after task release or source advancement.
-Patch commands prepare candidate bytes. They do not execute task check text,
-publish repository state, or assert independent review or approval.
-Global --timeout-secs may shorten the shared 30-second command lifetime.
-Exit 0: complete operation; 2: refusal/incomplete activation or cleanup;
+Candidate preparation and recovery do not execute task check text, publish
+repository state, or assert independent review or approval.
+check-patch separately authorizes the existing trusted-local workflow runner over
+the exact recovered candidate. Review the candidate workflow and all scripts it
+invokes before approving the pinned check spec. This host execution is not a
+hostile-code sandbox and does not use or replenish the original task budget.
+The spec pins workflow/read selection, expiry and finite time/output limits;
+--expected-check-spec is its exact file SHA-256, and --check-approval-root records
+the local operator's separate approval. Retain check_receipt_sha256 for recovery.
+recover-check verifies retained execution custody and never starts a process.
+Checks do not publish a ref, canonical check, ECC, or task completion.
+Global --timeout-secs bounds check-patch (at most 3600 seconds) and may shorten
+the shared 30-second lifetime of every other native task command.
+Exit 0: complete successful operation; 1: completed non-green check;
+2: refusal/incomplete activation or cleanup;
 3: exact task conflict; 4: persistence requires reconciliation. A nonzero exit
 never proves rollback: inspect persistence, journal position, and original pins.";
 
@@ -76,7 +93,7 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
         return Ok(0);
     }
     let options = options::parse(arguments)?;
-    let lifetime = Duration::from_secs(30).min(crate::command_timeout_duration());
+    let lifetime = command_lifetime(&options.action, crate::command_timeout_duration());
     let clock = Clock::start(lifetime)?;
     let signals = TerminationSignals::install().map_err(|error| error.to_string())?;
     let node = OneNode::open_existing(
@@ -132,6 +149,15 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
         .and_then(|()| writer.flush())
         .map_err(|error| format!("task response delivery failed; do not infer rollback; inspect the same task/request pins: {error}"))?;
     Ok(report.exit)
+}
+
+fn command_lifetime(action: &Action, command_limit: Duration) -> Duration {
+    let ceiling = if matches!(action, Action::CheckPatch(_)) {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_secs(30)
+    };
+    ceiling.min(command_limit)
 }
 
 fn perform(
@@ -286,6 +312,37 @@ fn perform(
                 *input,
                 *tail,
                 bundle_output,
+                report,
+            )?;
+        }
+        Action::CheckPatch(check) => {
+            patch::check(
+                node,
+                request,
+                clock,
+                options,
+                &check.original,
+                check.input,
+                check.tail,
+                &check.spec,
+                check.expected_spec,
+                check.approval,
+                report,
+            )?;
+        }
+        Action::RecoverCheck { check, receipt } => {
+            patch::recover_check(
+                node,
+                request,
+                clock,
+                options,
+                &check.original,
+                check.input,
+                check.tail,
+                &check.spec,
+                check.expected_spec,
+                check.approval,
+                *receipt,
                 report,
             )?;
         }

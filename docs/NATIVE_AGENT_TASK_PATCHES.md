@@ -13,6 +13,11 @@ proposal, grant approval, run task check descriptions, or create an execution
 correctness certificate. It starts bounded in-process candidate work, not an
 arbitrary shell command or a resumed autonomous controller.
 
+Use [retained candidate checks](NATIVE_AGENT_TASK_CHECKS.md) to execute an
+explicitly approved candidate workflow with separate local host authority and
+recover its actual execution evidence without rerunning it. Candidate preparation
+itself still issues no process execution or publication authority.
+
 See [Native agent task coordination](NATIVE_AGENT_TASKS.md) for task creation,
 request custody, exact claims and cleanup. Both native SHA-1 and SHA-256
 repositories are supported; use the repository's actual format throughout.

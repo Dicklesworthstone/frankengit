@@ -2,8 +2,10 @@
 //! One original run has one create-only attempt slot. Recovery only exports
 //! already acknowledged bytes; it never opens another issuing broker.
 mod artifact;
+mod checks;
 mod custody;
 mod spec;
+pub(super) use checks::{check, recover_check};
 
 use super::options::{Options, OriginalRequest};
 use super::{Clock, Report, files, output};
@@ -30,6 +32,8 @@ use fgit_resource::{Grade, RegionId};
 use fgit_schema::json::{self, Value, number, object, text};
 use fgit_treefs::{TreeCapability, WorkspaceId};
 use fgit_types::{ByteCount, GitHashAlgorithm as Format};
+#[cfg(target_os = "linux")]
+use fgit_types::GitOid;
 use fgit_wire::visibility::RefVisibility;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -526,6 +530,25 @@ fn settle(
     }
 }
 
+/// Fully verified retained bytes borrowed while original task/node custody stays locked.
+/// Construction is private to the acknowledged original effect recovery path.
+struct RetainedCandidate<'a> {
+    #[cfg(target_os = "linux")]
+    original: &'a NativeTaskClaimRequest,
+    #[cfg(target_os = "linux")]
+    run: &'a IntentRun,
+    #[cfg(target_os = "linux")]
+    spec: &'a spec::Spec,
+    directory: &'a custody::Directory,
+    #[cfg(target_os = "linux")]
+    candidate: GitOid,
+    #[cfg(target_os = "linux")]
+    tree: GitOid,
+    bundle: &'a [u8],
+    #[cfg(target_os = "linux")]
+    effect_receipt: [u8; 32],
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover(
     node: &OneNode,
@@ -537,6 +560,41 @@ pub(super) fn recover(
     tail: EffectJournalPosition,
     bundle_output: &Path,
     report: &mut Report,
+) -> Result<(), String> {
+    with_recovered_candidate(
+        node, request, clock, options, original, input, tail, report,
+        |candidate, report| {
+            let destination = files::Destination::prepare(bundle_output, &options.directory)?;
+            let node_root = node.storage_root().canonicalize().map_err(|error| error.to_string())?;
+            if destination.path().starts_with(&node_root) {
+                return Err("recovered bundle must be exported outside the node's custody root".into());
+            }
+            clock.check(request)?;
+            candidate.directory.check()?;
+            report.put("bundle_output", text(destination.path().to_string_lossy()));
+            report.finish("bundle_export_persistence_unresolved", 4);
+            destination.write(candidate.bundle)?;
+            clock.check(request)?;
+            report.put("effect_responsibility_quiescent", Value::Bool(true));
+            report.put("attempt_budget_consumed", Value::Bool(true));
+            report.put("repository_published", Value::Bool(false));
+            report.finish("candidate_recovered", 0);
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_recovered_candidate(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    options: &Options,
+    original: &OriginalRequest,
+    input: [u8; 32],
+    tail: EffectJournalPosition,
+    report: &mut Report,
+    consume: impl FnOnce(RetainedCandidate<'_>, &mut Report) -> Result<(), String>,
 ) -> Result<(), String> {
     let (saved, run) = super::restore(node, request, clock, options, original)?;
     report.put("request", output::request(&saved, &original.file));
@@ -650,27 +708,33 @@ pub(super) fn recover(
             ("bundle_bytes", number(archive.bundle.len() as u64)),
         ]),
     );
-    let destination = files::Destination::prepare(bundle_output, &options.directory)?;
-    let node_root = node
-        .storage_root()
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    if destination.path().starts_with(&node_root) {
-        return Err("recovered bundle must be exported outside the node's custody root".into());
-    }
     clock.check(request)?;
     directory.check()?;
     task.verify_directory_binding(&options.directory)
         .map_err(|error| error.to_string())?;
-    report.put("bundle_output", text(destination.path().to_string_lossy()));
-    report.finish("bundle_export_persistence_unresolved", 4);
-    destination.write(archive.bundle)?;
-    clock.check(request)?;
-    report.put("effect_responsibility_quiescent", Value::Bool(true));
-    report.put("attempt_budget_consumed", Value::Bool(true));
-    report.put("repository_published", Value::Bool(false));
-    report.finish("candidate_recovered", 0);
-    Ok(())
+    let result = consume(RetainedCandidate {
+        #[cfg(target_os = "linux")]
+        original: &saved,
+        #[cfg(target_os = "linux")]
+        run: &run,
+        #[cfg(target_os = "linux")]
+        spec: &spec,
+        directory: &directory,
+        #[cfg(target_os = "linux")]
+        candidate: archive.candidate,
+        #[cfg(target_os = "linux")]
+        tree: archive.tree,
+        bundle: archive.bundle,
+        #[cfg(target_os = "linux")]
+        effect_receipt: *observed.commitment(),
+    }, report);
+    if let Err(error) = directory.check().and_then(|()| {
+        task.verify_directory_binding(&options.directory).map_err(|error| error.to_string())
+    }) {
+        report.finish("task_custody_requires_reconciliation", 4);
+        return Err(error);
+    }
+    result
 }
 
 fn effect_id(run: &[u8; 32]) -> EffectId {

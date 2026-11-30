@@ -313,7 +313,16 @@ impl TrustedWorkflowRun {
     pub fn succeeded(&self) -> bool {
         self.workspaces_closed
             && !self.request_interrupted
-            && completion::succeeded(&self.execution)
+            && Self::observation_succeeded(&self.execution)
+    }
+    /// Evaluate the existing whole-workflow success rules on a report.
+    ///
+    /// This does not authenticate execution, custody, cleanup or authority.
+    /// Recovery callers must first verify the original owner and check journal,
+    /// and independently require completed cleanup and an uninterrupted request.
+    #[must_use]
+    pub fn observation_succeeded(report: &WorkflowReport) -> bool {
+        completion::succeeded(report)
     }
     #[must_use]
     pub fn executed_commit(&self) -> GitOid {
