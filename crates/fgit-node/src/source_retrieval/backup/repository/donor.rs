@@ -160,6 +160,7 @@ impl Options {
         &self,
         source: &Path,
         output: &Path,
+        lfs: Option<(&Path, &Path)>,
         expected: (
             fgit_types::TenantId,
             fgit_types::RepositoryId,
@@ -169,11 +170,14 @@ impl Options {
         deadline: Deadline,
     ) -> Result<(Prepared, paths::Separation), String> {
         let separation =
-            paths::Separation::capture(source, &self.input, output, &self.scratch, || {
+            paths::Separation::capture(source, &self.input, output, &self.scratch, lfs, || {
                 deadline.check()
             })?;
         require_absent(output)?;
         require_absent(&self.scratch)?;
+        if let Some((_, output)) = lfs {
+            require_absent(output)?;
+        }
         let archive = PinnedArchive::open(&self.input, self.expected, profile.transfer, deadline)?;
         let identity = archive.header().identity;
         if (identity.tenant, identity.repository, identity.format) != expected {

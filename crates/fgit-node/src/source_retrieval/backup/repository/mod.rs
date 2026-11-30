@@ -132,7 +132,8 @@ Both streams are verified before the source node closes. Publication is
 create-only, companion first and source second, not an atomic two-file operation.
 A later failure may leave the verified companion; inspect both named outputs
 before retry. The receipt reports the exact companion checksum and inventory.
-LFS companion export cannot be combined with donor-assisted export options.
+An explicit donor may supply selected Git pointers for the LFS companion too;
+the companion inventory still comes from the complete current source archive.
 
 An explicit donor uses a separately retained archive SHA-256 plus complete native
 authority/inventory/graph verification. Its exact head must be an ancestor of
@@ -142,8 +143,9 @@ newer objects still come from the live source. The current authority, inventory
 and checkpoint are never replaced by the donor's older snapshot. Donor overlap
 is selected before local reads, so missing/corrupt old objects can be exported.
 No live object is repaired or rewritten. A new ordinary archive is the output.
-Donor, output and verification scratch must be physically separate from one
-another and the live source. Unix directory identity profile; stable trusted
+Donor, outputs and verification scratch must be physically separate from one
+another and both live source roots. Read-only LFS custody may be inside the node
+root. Unix directory identity profile; stable trusted
 parents required. Ancestry defaults to 4096 hops. All passes share one deadline.";
 
 #[derive(Debug)]
@@ -239,9 +241,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
         _ => return Err("--lfs-root and a named --lfs-output are required together".into()),
     };
     let donor = donor.finish()?;
-    if donor.is_some() && lfs.is_some() {
-        return Err("donor-assisted export and LFS companion export cannot be combined".into());
-    }
     Ok(Options {
         root: args[1].clone().into(),
         destination,
@@ -577,12 +576,13 @@ fn build_export(
     source_file: &mut File,
     deadline: Deadline,
     donor: Option<&mut donor::Prepared>,
+    publication_check: &impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
     if let Some(lfs) = &options.lfs {
         publish_streamed(
             &lfs.output,
             |lfs_file| export(options, source_file, deadline, donor, Some(lfs_file)),
-            || deadline.check(),
+            publication_check,
         )
     } else {
         export(options, source_file, deadline, donor, None)
@@ -663,6 +663,10 @@ pub(super) fn run_with_timeout(
         let (mut prepared, separation) = donor.prepare(
             &options.root,
             &options.destination,
+            options
+                .lfs
+                .as_ref()
+                .map(|lfs| (lfs.root.as_path(), lfs.output.as_path())),
             (options.tenant, options.repository, options.format),
             options.profile,
             deadline,
@@ -671,7 +675,9 @@ pub(super) fn run_with_timeout(
             &options.destination,
             |file| {
                 separation.check(|| deadline.check())?;
-                let receipt = build_export(&options, file, deadline, Some(&mut prepared))?;
+                let receipt = build_export(&options, file, deadline, Some(&mut prepared), &|| {
+                    separation.check(|| deadline.check())
+                })?;
                 separation.check(|| deadline.check())?;
                 Ok(receipt)
             },
@@ -680,7 +686,7 @@ pub(super) fn run_with_timeout(
     } else {
         publish_streamed(
             &options.destination,
-            |file| build_export(&options, file, deadline, None),
+            |file| build_export(&options, file, deadline, None, &|| deadline.check()),
             || deadline.check(),
         )
     };

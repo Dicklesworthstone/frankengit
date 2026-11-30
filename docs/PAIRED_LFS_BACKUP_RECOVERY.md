@@ -13,6 +13,21 @@ an independently retained whole-file SHA-256 pin. An approval alone does not
 assert that an LFS companion exists, and this does not introduce a signed-pair
 format or change the existing source-only approval schema.
 
+## Recover damaged Git pointer storage before approval
+
+The native exporter can combine an independently pinned ancestor donor with
+the current LFS custody root. This supplies missing or corrupt historical Git
+pointer objects while retaining the current refs, forge state, outcomes and
+checkpoint. The resulting companion is selected from the complete verified
+current source archive, including pointers newer than the donor. All selected
+external payloads must still be readable and verifiable in the current LFS
+store. See [the combined native command](DONOR_BACKUP_EXPORT.md#recover-git-pointers-and-the-current-lfs-companion).
+
+The donor and damaged source remain unchanged. Retain the resulting pair's two
+new checksum pins, then use `verify-sign` below to verify and approve that current
+source archive with its exact companion. Restore uses the ordinary paired path
+and publishes authority only after both Git and LFS custody have been verified.
+
 ## Export and approve both verified inputs
 
 Use existing owner-private output directories and new output filenames. The

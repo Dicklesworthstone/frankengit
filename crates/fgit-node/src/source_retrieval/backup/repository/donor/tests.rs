@@ -117,6 +117,21 @@ fn complete_export_accepts_donor_flags_without_widening_any_other_limit() {
     assert_eq!(options.profile.transfer, ordinary.profile.transfer);
     assert_eq!(options.profile.timeout, ordinary.profile.timeout);
     assert_eq!(options.donor.unwrap().max_ancestry_hops, 32);
+    assert!(options.lfs.is_none());
+    for flag in ["--lfs-root", "--lfs-output"] {
+        let mut incomplete = args.clone();
+        incomplete.extend([flag.into(), "paired-path".into()]);
+        assert!(super::super::parse(&incomplete).is_err());
+    }
+    args.extend(["--lfs-root", "lfs-custody", "--lfs-output", "current.fglf"].map(str::to_owned));
+    assert_eq!(args.len(), 30);
+    let paired = super::super::parse(&args).unwrap();
+    assert!(paired.donor.is_some());
+    let lfs = paired.lfs.unwrap();
+    assert_eq!(lfs.root, PathBuf::from("lfs-custody"));
+    assert_eq!(lfs.output, PathBuf::from("current.fglf"));
+    assert_eq!(paired.profile.transfer, ordinary.profile.transfer);
+    assert_eq!(paired.profile.timeout, ordinary.profile.timeout);
     args.push("--trusted-local".into());
     assert!(super::super::parse(&args).is_err());
 }

@@ -39,6 +39,7 @@ mod unix {
                 &self.input(),
                 &self.output(),
                 &self.scratch(),
+                None,
                 || Ok(()),
             )
             .unwrap()
@@ -84,8 +85,15 @@ mod unix {
             (fixture.input(), fixture.output(), fixture.0.clone()),
         ] {
             assert!(
-                Separation::capture(&fixture.source(), &input, &output, &scratch, || Ok(()))
-                    .is_err()
+                Separation::capture(
+                    &fixture.source(),
+                    &input,
+                    &output,
+                    &scratch,
+                    None,
+                    || Ok(())
+                )
+                .is_err()
             );
         }
         let inside = fixture.source().join("donor");
@@ -96,6 +104,7 @@ mod unix {
                 &inside,
                 &fixture.output(),
                 &fixture.scratch(),
+                None,
                 || Ok(())
             )
             .is_err()
@@ -107,6 +116,7 @@ mod unix {
                 &fixture.input(),
                 &fixture.0.join("new-root/out"),
                 &fixture.0.join("new-root"),
+                None,
                 || Ok(())
             )
             .is_err()
@@ -124,6 +134,7 @@ mod unix {
                 &fixture.input(),
                 &alias.join("out"),
                 &fixture.scratch(),
+                None,
                 || Ok(())
             )
             .is_err()
@@ -134,6 +145,7 @@ mod unix {
                 &fixture.input(),
                 &fixture.output(),
                 &fixture.scratch(),
+                None,
                 || Ok(())
             )
             .is_err(),
@@ -147,6 +159,7 @@ mod unix {
                 &donor_alias,
                 &fixture.output(),
                 &fixture.scratch(),
+                None,
                 || Ok(())
             )
             .is_err(),
@@ -185,6 +198,7 @@ mod unix {
             &fixture.input(),
             &alias.join("out.fg"),
             &fixture.scratch(),
+            None,
             || Ok(()),
         )
         .unwrap();
@@ -205,6 +219,7 @@ mod unix {
                 &fixture.input(),
                 &fixture.output(),
                 &fixture.scratch(),
+                None,
                 || Err("expired".into())
             )
             .is_err()
@@ -227,6 +242,204 @@ mod unix {
         assert!(!fixture.output().exists());
         assert!(!fixture.scratch().exists());
     }
+
+    #[test]
+    fn paired_outputs_can_read_sibling_or_nested_lfs_without_creating_paths() {
+        for nested in [false, true] {
+            let fixture = Scratch::new();
+            let lfs = if nested {
+                fixture.source().join("lfs")
+            } else {
+                fixture.0.join("lfs")
+            };
+            fs::create_dir(&lfs).unwrap();
+            let companion = fixture.0.join("output.fglf");
+            let guard = Separation::capture(
+                &fixture.source(),
+                &fixture.input(),
+                &fixture.output(),
+                &fixture.scratch(),
+                Some((&lfs, &companion)),
+                || Ok(()),
+            )
+            .unwrap();
+            guard.check(|| Ok(())).unwrap();
+            assert!(!fixture.output().exists());
+            assert!(!companion.exists());
+            assert!(!fixture.scratch().exists());
+            assert_eq!(fs::read_dir(lfs).unwrap().count(), 0);
+            assert_eq!(
+                fs::read(fixture.input()).unwrap(),
+                b"test path fixture, not an archive"
+            );
+        }
+    }
+
+    #[test]
+    fn paired_export_cannot_write_into_lfs_or_alias_donor_output_or_scratch() {
+        let fixture = Scratch::new();
+        let lfs = fixture.0.join("lfs");
+        fs::create_dir(&lfs).unwrap();
+        let inside = lfs.join("donor.fg");
+        fs::write(&inside, b"read-only LFS fixture").unwrap();
+        let companion = fixture.0.join("output.fglf");
+        for (input, output, scratch, companion) in [
+            (
+                inside.clone(),
+                fixture.output(),
+                fixture.scratch(),
+                companion.clone(),
+            ),
+            (
+                fixture.input(),
+                lfs.join("output.fg"),
+                fixture.scratch(),
+                companion.clone(),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                lfs.join("verify"),
+                companion.clone(),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                fixture.scratch(),
+                lfs.join("output.fglf"),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                fixture.scratch(),
+                fixture.input(),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                fixture.scratch(),
+                fixture.output(),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                fixture.scratch(),
+                fixture.scratch(),
+            ),
+            (
+                fixture.input(),
+                fixture.output(),
+                fixture.scratch(),
+                fixture.source().join("out.fglf"),
+            ),
+        ] {
+            assert!(
+                Separation::capture(
+                    &fixture.source(),
+                    &input,
+                    &output,
+                    &scratch,
+                    Some((&lfs, &companion)),
+                    || Ok(())
+                )
+                .is_err()
+            );
+        }
+        let alias = fixture.0.join("lfs-alias");
+        symlink(&lfs, &alias).unwrap();
+        for (root, output) in [(&alias, companion.clone()), (&lfs, alias.join("out.fglf"))] {
+            assert!(
+                Separation::capture(
+                    &fixture.source(),
+                    &fixture.input(),
+                    &fixture.output(),
+                    &fixture.scratch(),
+                    Some((root, &output)),
+                    || Ok(())
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(fs::read(&inside).unwrap(), b"read-only LFS fixture");
+        assert!(!fixture.output().exists());
+        assert!(!companion.exists());
+        assert!(!fixture.scratch().exists());
+    }
+
+    #[test]
+    fn paired_publication_guard_rechecks_lfs_custody_and_companion_parent() {
+        let fixture = Scratch::new();
+        let lfs = fixture.source().join("lfs");
+        fs::create_dir(&lfs).unwrap();
+        let first = fixture.0.join("first");
+        let second = fixture.0.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let alias = fixture.0.join("companion-parent");
+        symlink(&first, &alias).unwrap();
+        let companion = alias.join("out.fglf");
+        let guard = Separation::capture(
+            &fixture.source(),
+            &fixture.input(),
+            &fixture.output(),
+            &fixture.scratch(),
+            Some((&lfs, &companion)),
+            || Ok(()),
+        )
+        .unwrap();
+        let permissions = fs::metadata(&lfs).unwrap().permissions();
+        fs::set_permissions(&lfs, fs::Permissions::from_mode(permissions.mode() ^ 0o010)).unwrap();
+        assert!(guard.check(|| Ok(())).is_err());
+        fs::set_permissions(&lfs, permissions).unwrap();
+        guard.check(|| Ok(())).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        assert!(guard.check(|| Ok(())).is_err());
+        fs::remove_file(&alias).unwrap();
+        symlink(&first, &alias).unwrap();
+        guard.check(|| Ok(())).unwrap();
+        fs::rename(&lfs, fixture.source().join("original-lfs")).unwrap();
+        fs::create_dir(&lfs).unwrap();
+        assert!(guard.check(|| Ok(())).is_err());
+        assert!(!first.join("out.fglf").exists());
+        assert!(!second.join("out.fglf").exists());
+    }
+
+    #[test]
+    fn paired_guard_cancellation_does_not_mutate_sources_or_destinations() {
+        let fixture = Scratch::new();
+        let lfs = fixture.0.join("lfs");
+        fs::create_dir(&lfs).unwrap();
+        let companion = fixture.0.join("output.fglf");
+        let guard = Separation::capture(
+            &fixture.source(),
+            &fixture.input(),
+            &fixture.output(),
+            &fixture.scratch(),
+            Some((&lfs, &companion)),
+            || Ok(()),
+        )
+        .unwrap();
+        let visits = Cell::new(0);
+        assert_eq!(
+            guard
+                .check(|| {
+                    visits.set(visits.get() + 1);
+                    if visits.get() == 4 {
+                        Err("paired publication cancelled".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err(),
+            "paired publication cancelled"
+        );
+        guard.check(|| Ok(())).unwrap();
+        assert_eq!(fs::read_dir(lfs).unwrap().count(), 0);
+        assert!(!fixture.output().exists());
+        assert!(!companion.exists());
+        assert!(!fixture.scratch().exists());
+    }
 }
 
 #[cfg(not(unix))]
@@ -238,6 +451,7 @@ fn unsupported_directory_identity_profile_refuses_without_filesystem_access() {
             Path::new("input"),
             Path::new("output"),
             Path::new("scratch"),
+            None,
             || Ok(())
         )
         .err()

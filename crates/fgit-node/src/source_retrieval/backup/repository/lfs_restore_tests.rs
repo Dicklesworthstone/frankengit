@@ -8,6 +8,9 @@ use fgit_types::RepositoryIncarnationId;
 use std::io::Cursor;
 use std::time::Duration;
 
+#[path = "lfs_restore_tests/donor.rs"]
+mod donor;
+
 const OLD_PAYLOAD: &[u8] = b"historical LFS payload\0\xff\n";
 const CURRENT_PAYLOAD: &[u8] = b"current LFS payload\0\xfe\n";
 

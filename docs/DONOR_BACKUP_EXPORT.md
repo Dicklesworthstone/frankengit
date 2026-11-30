@@ -51,6 +51,61 @@ Git objects for a current `FGSRC002` export. The current checkpoint's original
 root, manifest and envelopes are preserved through the existing capture and
 verification path.
 
+## Recover Git pointers and the current LFS companion
+
+The donor options can be combined with `--lfs-root` and `--lfs-output` to recover
+a complete current source/LFS pair when historical Git pointer storage is
+damaged. For example:
+
+```sh
+fg backup export ./fgit-data ./current-recovery.fg \
+  11111111111111111111111111111111 22222222222222222222222222222222 \
+  --trusted-local --object-format sha256 \
+  --donor-backup ./old-source-backup.fg \
+  --donor-sha256 "$INDEPENDENTLY_RETAINED_DONOR_SHA256" \
+  --donor-scratch ./new-donor-verification-root \
+  --donor-verification-instance "$UNUSED_VERIFICATION_INSTANCE" \
+  --lfs-root ./current-lfs-custody --lfs-output ./current-recovery.fglf
+```
+
+The donor supplies only Git objects already selected by the current source.
+After composition, the native exporter verifies the complete current Git archive
+and derives its entire LFS pointer inventory, including retained history and
+pointers admitted after the donor snapshot. The companion binds the current
+repository incarnation and authority head. It does not inherit the donor's old
+head or pointer inventory.
+
+Every selected external payload must still exist in the current LFS custody
+store and match its canonical pointer's SHA-256 and length. A donor containing
+a valid pointer cannot replace a missing or corrupt external payload. Neither
+the donor nor the live Git/LFS custody is rewritten. Both read-only source roots
+are pinned through publication; LFS custody may reside at `./fgit-data/lfs`, as
+it does after paired restore.
+
+Both streams complete independent readback and current-head revalidation before
+the node closes. Publication creates the companion first, then the source file.
+These are separate create-only publications: a later failure can leave the
+verified companion without the source output. Inspect both named paths after
+failure and use new paths for any outputs that already exist. No automatic
+overwrite, deletion or retry occurs.
+
+Retain the resulting source checksum and `lfs_companion.sha256` independently;
+neither is the donor checksum. Verify or restore the resulting pair using both
+new pins, for example:
+
+```sh
+fg backup restore ./current-recovery.fg ./recovered-current-node \
+  --trusted-local --expected-sha256 "$INDEPENDENTLY_RETAINED_CURRENT_SHA256" \
+  --destination-instance "$UNUSED_DESTINATION_INSTANCE" \
+  --lfs-archive ./current-recovery.fglf \
+  --expected-lfs-sha256 "$INDEPENDENTLY_RETAINED_LFS_SHA256"
+```
+
+Restore installs and verifies the selected Git objects and LFS payloads in
+private quarantine before publishing authority. The existing exact-pair resume
+rules still apply. For native and signed operator workflows, see [paired LFS
+backup recovery](PAIRED_LFS_BACKUP_RECOVERY.md).
+
 ## What must agree
 
 The operation checks all of the following before publishing an output:
@@ -83,9 +138,10 @@ digest, length and exact EOF again. Even donor records absent from the current
 selection are fully consumed and authenticated. A late donor failure prevents
 publication; it cannot silently turn the operation into an ordinary local export.
 
-The current output remains private until its complete graph and source-head
-checks succeed, the source node closes, and the existing create-only durable
-publication protocol finishes. There is no metadata rollback, authority-head
+The current output and any requested companion remain private until their
+complete graph, payload and source-head checks succeed and the source node
+closes. The existing create-only durable publication protocol then publishes
+them in the order described above. There is no metadata rollback, authority-head
 write, new archive format or new canonical identity in this operation.
 
 ## Bounds, cancellation and paths
@@ -118,11 +174,13 @@ buffer, not donor payloads. The existing encoder independently verifies each
 selected payload and its exact EOF. Metadata parsing and authority/graph state
 have separate bounded allocations.
 
-This path currently requires the Unix directory-identity profile. Source and
-donor leaf symlinks refuse. Canonical parent paths and held directory descriptors
-detect path aliases, directory replacement and mode changes. Donor, output and
-scratch cannot alias, contain one another, or reside inside the live source. The
-output and scratch may share a stable existing parent outside the source.
+This path currently requires the Unix directory-identity profile. Source, LFS
+custody and donor leaf symlinks refuse. Canonical parent paths and held directory
+descriptors detect path aliases, directory replacement and mode changes. Donor,
+outputs and scratch cannot alias, contain one another, or reside inside either
+read-only source root. The read-only source roots may nest. Outputs and scratch
+may share a stable existing parent outside both roots. The same guard runs
+before companion publication and again before source publication.
 Parents remain trusted operator-controlled paths; these checks are not a sandbox
 against an adversarial process with the same user identity.
 
@@ -146,9 +204,14 @@ objects whose local copies might still be healthy. It is not a damage count.
 remain damaged. The result is a new backup that can be restored and inspected in
 an isolated destination through the existing recovery workflow.
 
+Paired export also carries the unchanged `lfs_companion` object and reports
+`lfs_payloads_included: true`. Its object count describes the complete current
+pointer-selected payload set, independently of the donor-supplied Git count.
+
 The receipt does not approve service activation, routing, garbage collection or
-live-placement repair. External artifacts, credentials, signing keys, runner
-workspaces and other data outside the source-backup scope remain excluded. Review
+live-placement repair. External artifacts outside the explicitly selected LFS
+scope, credentials, signing keys, runner workspaces and other data outside the
+source-backup scope remain excluded. Review
 restored outbox state and external dependencies before starting workers or
 serving the recovered repository. See [repository source recovery](REPOSITORY_SOURCE_BACKUP.md)
 for the complete transport and restore contracts.

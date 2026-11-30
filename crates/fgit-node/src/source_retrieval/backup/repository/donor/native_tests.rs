@@ -492,6 +492,7 @@ fn an_explicitly_cancelled_native_request_never_begins_donor_or_local_payload_re
         .prepare(
             &source,
             &destination,
+            None,
             (parsed.tenant, parsed.repository, format),
             parsed.profile,
             deadline,

@@ -59,19 +59,22 @@ struct Location {
 
 pub(crate) struct Separation {
     source: Location,
+    lfs_source: Option<Location>,
     others: Vec<Location>,
     directories: Vec<Directory>,
 }
 
 impl Separation {
     /// Scratch and output are new paths. The donor is an existing regular file.
-    /// No source, input, output or scratch root may contain another. The output
-    /// and scratch may share an existing parent outside the live source.
+    /// Input, outputs and scratch must be mutually separate and outside both
+    /// read-only source roots. LFS custody may be nested in the node root. The
+    /// outputs and scratch may share an existing parent outside those roots.
     pub(crate) fn capture(
         source: &Path,
         input: &Path,
         output: &Path,
         scratch: &Path,
+        lfs: Option<(&Path, &Path)>,
         mut live: impl FnMut() -> Result<(), String>,
     ) -> Result<Self, String> {
         if !cfg!(unix) {
@@ -96,16 +99,47 @@ impl Separation {
             physical: physical_source,
         };
         let mut directories = vec![Directory::open(source.physical.clone())?];
-        let mut others: Vec<Location> = Vec::with_capacity(3);
-        for path in [input, output, scratch] {
+        let lfs_source = lfs
+            .map(|(root, _)| -> Result<Location, String> {
+                live()?;
+                if !fs::symlink_metadata(root)
+                    .map_err(|error| error.to_string())?
+                    .is_dir()
+                {
+                    return Err(
+                        "donor export LFS source must be an existing directory, not a symlink"
+                            .into(),
+                    );
+                }
+                let physical = fs::canonicalize(root).map_err(|error| error.to_string())?;
+                if !directories
+                    .iter()
+                    .any(|directory| directory.path == physical)
+                {
+                    directories.push(Directory::open(physical.clone())?);
+                }
+                Ok(Location {
+                    requested: root.to_path_buf(),
+                    physical,
+                })
+            })
+            .transpose()?;
+        let mut others: Vec<Location> = Vec::with_capacity(if lfs.is_some() { 4 } else { 3 });
+        for path in [input, output, scratch]
+            .into_iter()
+            .chain(lfs.map(|(_, output)| output))
+        {
             live()?;
             let physical = location(path)?;
             if overlaps(&source.physical, &physical)
+                || lfs_source
+                    .as_ref()
+                    .is_some_and(|root| overlaps(&root.physical, &physical))
                 || others
                     .iter()
                     .any(|other| overlaps(&other.physical, &physical))
             {
-                return Err("donor backup, output and scratch must be physically separate from each other and the live source".into());
+                return Err("donor backup, outputs and scratch must be physically separate from each other and both source roots".into());
             }
             let parent = physical.parent().ok_or("donor export path has no parent")?;
             if !directories.iter().any(|directory| directory.path == parent) {
@@ -118,6 +152,7 @@ impl Separation {
         }
         let separation = Self {
             source,
+            lfs_source,
             others,
             directories,
         };
@@ -135,6 +170,14 @@ impl Separation {
             != self.source.physical
         {
             return Err("donor export source alias changed".into());
+        }
+        if let Some(source) = &self.lfs_source {
+            live()?;
+            if fs::canonicalize(&source.requested).map_err(|error| error.to_string())?
+                != source.physical
+            {
+                return Err("donor export LFS source alias changed".into());
+            }
         }
         for other in &self.others {
             live()?;

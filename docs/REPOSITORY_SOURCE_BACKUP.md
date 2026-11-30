@@ -123,8 +123,17 @@ fg backup export ./fgit-data ./source-backup.fg \
   --lfs-root "$EXISTING_LFS_ROOT" --lfs-output ./source-backup.lfs
 ```
 
-LFS companion export and donor-assisted export are separate supported profiles;
-combining `--lfs-root`/`--lfs-output` with donor options is refused.
+These LFS options can be combined with the explicit donor options. A verified
+ancestor donor can supply a missing or corrupt historical Git pointer, while
+the complete **current** source archive still selects the LFS inventory and
+companion identity. Every selected LFS payload must remain intact in the current
+LFS custody root; Git pointer recovery cannot supply external payload bytes.
+Donor, both outputs and verification scratch must be mutually separate and
+outside both read-only source roots. LFS custody may be nested in the node root,
+as it is after a paired restore. The pinned source directories and output parents
+are rechecked before each publication. See [donor-assisted paired
+recovery](DONOR_BACKUP_EXPORT.md#recover-git-pointers-and-the-current-lfs-companion)
+for the combined command and independent checksum inputs.
 
 The inventory is derived from every verified Git blob in the complete native
 archive, including admitted historical objects no longer reachable from refs.
