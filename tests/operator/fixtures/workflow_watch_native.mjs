@@ -15,13 +15,14 @@ if (!dispatch) {
   if (args[0] !== 'refs') throw new Error('unexpected fixture command');
   if (control.read_delay) await sleep(control.read_delay);
   if (control.read_fail) { console.error('fixture read refusal'); process.exit(2); }
+  if (!args.includes('--ref-hex') || get('--ref-hex') !== control.ref_hex ||
+      args.includes('--after-hex') || args.includes('--limit')) throw new Error('expected one exact reference lookup');
   const all = control.references ?? [{ reference_hex: control.ref_hex, tip: `${control.format}:${control.commit}` }];
-  const cursor = args.includes('--after-hex') ? get('--after-hex') : '';
-  const remaining = all.filter(row => row.reference_hex > cursor), rows = remaining.slice(0, 100);
-  const value = { type: 'reference_page', schema_version: 1, tenant_id: control.tenant, repository_id: control.repository,
+  const tip = all.find(row => row.reference_hex === get('--ref-hex'))?.tip ?? null;
+  const value = { type: 'reference_lookup', schema_version: 1, tenant_id: control.tenant, repository_id: control.repository,
+    repository_incarnation: control.incarnation, reference_hex: control.ref_hex, tip,
     object_format: control.format, source_head: control.source_head, snapshot_token: control.snapshot,
-    references: rows, next_after_hex: remaining.length > 100 ? rows.at(-1).reference_hex : null,
-    has_more: remaining.length > 100, node_closed: true, ...(cursor ? control.later_page_patch : control.page_patch) };
+    node_closed: true, ...control.lookup_patch };
   if (control.change_after_read) await json(join(storage, 'control.json'), { ...control, ...control.change_after_read, change_after_read: null });
   console.log(JSON.stringify(value));
 } else {

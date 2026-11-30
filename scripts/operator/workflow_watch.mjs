@@ -192,42 +192,23 @@ function nativeFailure(result, label) {
   return error;
 }
 export async function observe(config, { signal, readTimeoutMs = 30_000 } = {}) {
-  let cursor = null, snapshot = null, sourceHead = null, total = 0;
-  const deadline = performance.now() + number(readTimeoutMs, 1, 30_000);
-  for (let page = 0; page < 256; page++) {
-    signal?.throwIfAborted();
-    const args = ['refs', config.storage_root, config.tenant_id, config.repository_id, '--trusted-local',
-      '--object-format', config.object_format, '--limit', '100'];
-    if (cursor !== null) args.push('--after-hex', cursor, '--expected-head', snapshot);
-    const remaining = Math.floor(deadline - performance.now());
-    if (remaining < 1) fail('Whole reference-observation deadline exceeded.');
-    const native = await runNative(config.fg, args, { signal, timeoutMs: remaining, maximum: 1024 * 1024 });
-    if (native.forced || native.code !== 0 || native.signal || native.spawn_error) throw nativeFailure(native, 'Native reference observation unavailable');
-    total += native.stdout.length;
-    if (total > 16 * 1024 * 1024) fail('Reference scan exceeds its aggregate byte limit.');
-    const value = parseJson(native.stdout, 1024 * 1024);
-    if (value.type !== 'reference_page' || value.schema_version !== 1 || value.node_closed !== true ||
-        value.tenant_id !== config.tenant_id || value.repository_id !== config.repository_id || value.object_format !== config.object_format ||
-        !Array.isArray(value.references) || value.references.length > 100 || typeof value.has_more !== 'boolean' ||
-        value.has_more !== (value.next_after_hex !== null)) fail('Invalid native reference page.');
-    head(value.snapshot_token); bounded(value.source_head, 256, 'source head');
-    if (snapshot !== null && (snapshot !== value.snapshot_token || sourceHead !== value.source_head)) fail('Native reference snapshot moved between pages.');
-    snapshot = value.snapshot_token; sourceHead = value.source_head;
-    let previous = cursor ?? '', found = null, passed = false;
-    for (const row of value.references) {
-      keys(row, ['reference_hex', 'tip']); bytes(row.reference_hex, 1024);
-      if (row.reference_hex <= previous) fail('Native reference ordering or cursor regressed.');
-      previous = row.reference_hex;
-      const commit = oid(row.tip, config.object_format);
-      if (row.reference_hex === config.ref_hex) found = commit;
-      if (row.reference_hex > config.ref_hex) passed = true;
-    }
-    if (value.has_more && (value.references.length !== 100 || value.next_after_hex !== previous)) fail('Invalid native reference continuation.');
-    if (found) return { commit: found, source_head: sourceHead, snapshot_token: snapshot };
-    if (passed || !value.has_more) return null;
-    cursor = value.next_after_hex;
-  }
-  fail('Reference scan page limit reached; branch absence is not established.');
+  signal?.throwIfAborted();
+  const args = ['refs', config.storage_root, config.tenant_id, config.repository_id, '--trusted-local',
+    '--object-format', config.object_format, '--ref-hex', config.ref_hex];
+  const maximum = 8 * 1024;
+  const native = await runNative(config.fg, args, { signal, timeoutMs: number(readTimeoutMs, 1, 30_000), maximum });
+  if (native.forced || native.code !== 0 || native.signal || native.spawn_error) throw nativeFailure(native, 'Native reference observation unavailable');
+  const value = parseJson(native.stdout, maximum);
+  keys(value, ['type', 'schema_version', 'node_closed', 'tenant_id', 'repository_id', 'repository_incarnation',
+    'object_format', 'reference_hex', 'source_head', 'snapshot_token', 'tip']);
+  if (value.type !== 'reference_lookup' || value.schema_version !== 1 || value.node_closed !== true ||
+      value.tenant_id !== config.tenant_id || value.repository_id !== config.repository_id ||
+      value.repository_incarnation !== config.repository_incarnation || value.object_format !== config.object_format ||
+      value.reference_hex !== config.ref_hex) fail('Invalid native reference lookup scope or closure.');
+  head(value.snapshot_token); bounded(value.source_head, 256, 'source head');
+  return value.tip === null ? null : {
+    commit: oid(value.tip, config.object_format), source_head: value.source_head, snapshot_token: value.snapshot_token,
+  };
 }
 function childId(batch, event, path) {
   const frame = part => { const length = Buffer.alloc(8); length.writeBigUInt64BE(BigInt(part.length)); return Buffer.concat([length, part]); };

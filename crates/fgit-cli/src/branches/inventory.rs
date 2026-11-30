@@ -3,18 +3,22 @@ use super::options::{Operation, Options, head_token, hex, parse_inventory};
 use super::{
     GitOid, HeadGeneration, NodeConfig, OneNode, RefName, RepositoryAuthorityHeadId, quote,
 };
+use fgit_types::RepositoryIncarnationId;
 use std::io::Write;
 
 const USAGE: &str = "usage: fg refs <storage-root> <tenant-id> <repository-id> --trusted-local
-  [--object-format sha1|sha256] [--limit <1..100>]
-  [(--after <full-ref> | --after-hex <bytes>) --expected-head <snapshot-token>]
+  [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+  [--limit <1..100>] [--after <full-ref> | --after-hex <bytes>]
+  or (--ref <full-ref> | --ref-hex <bytes>) with no paging options
 
 Lists all visible direct refs, including branches, remote-tracking refs and tags.
 Names are lossless lowercase hex; tips are exact native object IDs. Use a tip as
 an explicit expected-old value for a later fg bundle fetch. This read never
 updates a ref or silently refreshes a failed write expectation. Continue with
 next_after_hex and the same snapshot_token; if authority moved, restart the read.
-HEAD is not a synthetic ref row. Exit 0: complete page; 2: input/read/output failure.";
+HEAD is not a synthetic ref row. Exact lookup returns one reference_lookup
+receipt with the repository incarnation and a tip, or null for an unavailable
+ref. Exit 0: complete page or lookup; 2: input/read/output failure.";
 
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     if args == ["--help"] {
@@ -23,6 +27,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     }
     let options = parse_inventory(args)?;
     let Operation::List {
+        exact,
         after,
         limit,
         expected_head,
@@ -39,23 +44,37 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         node.bring_into_service(HeadGeneration::FIRST)
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
-        node.runtime()
-            .block_on(node.list_refs_in(
-                &request,
-                &Default::default(),
-                after.as_ref(),
-                *limit,
-                *expected_head,
-            ))
-            .map_err(|error| error.to_string())
+        let visibility = Default::default();
+        if let Some(reference) = exact {
+            node.runtime()
+                .block_on(node.lookup_ref_in(&request, &visibility, reference, *expected_head))
+                .map(|(head, tip)| {
+                    lookup_receipt(
+                        &options,
+                        node.repository_incarnation_id(),
+                        head,
+                        reference,
+                        tip,
+                    )
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            node.runtime()
+                .block_on(node.list_refs_in(
+                    &request,
+                    &visibility,
+                    after.as_ref(),
+                    *limit,
+                    *expected_head,
+                ))
+                .map(|(head, rows, next)| receipt(&options, head, &rows, next.as_ref()))
+                .map_err(|error| error.to_string())
+        }
     })();
     let cleanup = node.shutdown().err().map(|error| error.to_string());
     match (operation, cleanup) {
-        (Ok((head, rows, next)), None) => {
-            write_page(
-                &mut std::io::stdout().lock(),
-                &receipt(&options, head, &rows, next.as_ref()),
-            )?;
+        (Ok(receipt), None) => {
+            write_page(&mut std::io::stdout().lock(), &receipt)?;
             Ok(0)
         }
         (result, cleanup) => {
@@ -71,6 +90,30 @@ fn write_page(output: &mut impl Write, page: &str) -> Result<(), String> {
     writeln!(output, "{page}")
         .and_then(|()| output.flush())
         .map_err(|error| format!("reference page output incomplete: {error}"))
+}
+fn lookup_receipt(
+    options: &Options,
+    incarnation: RepositoryIncarnationId,
+    head: RepositoryAuthorityHeadId,
+    reference: &RefName,
+    tip: Option<GitOid>,
+) -> String {
+    format!(
+        concat!(
+            "{{\"type\":\"reference_lookup\",\"schema_version\":1,",
+            "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},",
+            "\"object_format\":{},\"source_head\":{},\"snapshot_token\":{},",
+            "\"reference_hex\":{},\"tip\":{},\"node_closed\":true}}"
+        ),
+        quote(&options.tenant.to_string()),
+        quote(&options.repository.to_string()),
+        quote(&incarnation.to_string()),
+        quote(options.format.as_str()),
+        quote(&head.to_string()),
+        quote(&head_token(head)),
+        quote(&hex(reference.as_bytes())),
+        tip.map_or_else(|| "null".into(), |tip| quote(&tip.to_string())),
+    )
 }
 fn receipt(
     options: &Options,
@@ -159,6 +202,38 @@ mod tests {
         let mut no_trust = args();
         no_trust.pop();
         assert!(parse_inventory(&no_trust).is_err());
+    }
+    #[test]
+    fn exact_lookup_uses_raw_names_and_rejects_pagination_or_mixed_selectors() {
+        let reference = b"refs/heads/non-utf8-\xff";
+        let mut values = args();
+        values.extend([
+            "--ref-hex".into(),
+            hex(reference),
+            "--expected-head".into(),
+            head_token(head()),
+        ]);
+        let options = parse_inventory(&values).unwrap();
+        let Operation::List {
+            exact,
+            expected_head,
+            ..
+        } = options.operation
+        else {
+            panic!("expected read-only reference lookup");
+        };
+        assert_eq!(exact.unwrap().as_bytes(), reference);
+        assert_eq!(expected_head, Some(head()));
+        for (flag, value) in [
+            ("--after", "refs/heads/other"),
+            ("--after-hex", "726566732f68656164732f6f74686572"),
+            ("--limit", "1"),
+            ("--ref", "refs/heads/other"),
+        ] {
+            let mut bad = values.clone();
+            bad.extend([flag.into(), value.into()]);
+            assert!(parse_inventory(&bad).is_err(), "accepted {flag}");
+        }
     }
     #[test]
     fn lossless_receipt_and_flush_failure_remain_distinct_from_complete_pages() {
