@@ -3,6 +3,7 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { prepareNativePackageRead, verifyNativePackageRead } from './source_package_native.mjs';
 import { contextProvenance } from './source_context_provenance.mjs';
+import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 import { isCredentialToken } from './credential_token.mjs';
 import { Transport, keys, oid, principal, rootFor, snapshot, integer } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 import { coordinates, selection as sourceSelection, pathHex, FILE_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/search-data.mjs';
@@ -81,8 +82,9 @@ function contextPlan(contextBytes, contextHash, selection, expected, limits, che
   let observed;
   if (provenance !== null) {
     const current = provenance.current;
-    if (['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref']
-      .some(key => current[key] !== selected[key])) fail('current source differs from independent selection.');
+    const selectedRef = sourceReference(selected.ref);
+    if (['tenant_id', 'repository_id', 'repository_incarnation', 'object_format'].some(key => current[key] !== selected[key]) ||
+        current.ref !== selectedRef.text || current.ref_hex !== selectedRef.hex) fail('current source differs from independent selection.');
     // Source-only coordinates are taken directly from the validated current
     // record. Do not relabel an original index or manufacture a strict envelope.
     observed = { scope, pin: { head: current.snapshot_token, sourceHead: current.source_head,

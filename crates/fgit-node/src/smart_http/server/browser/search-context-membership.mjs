@@ -1,6 +1,7 @@
 // Selected native blob membership below an independently supplied commit ID.
 // This is not repository authority, freshness, signature or search-coverage proof.
 import { binding, copy, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
+import { referenceField, sourceReference } from './source-reference.mjs';
 
 export const MEMBERSHIP_PROFILE = 'frankengit-context-membership-proof-v1';
 export const MEMBERSHIP_LIMITS = Object.freeze({ maxRequests: 512, maxTrees: 128,
@@ -309,16 +310,17 @@ export async function acquireContextMembership(result, reference, independentCom
   crypto = globalThis.crypto, check = () => {}, input = {}) {
   host(crypto, check); const limits = membershipLimits(input);
   const expected = contextMembershipSelection(result, independentCommit, limits), selected = selection(expected, limits);
-  if (typeof request !== 'function' || typeof reference !== 'string' || !reference.startsWith('refs/') || utf8.encode(reference).length > 1024) refuse('missing source reader or reference.');
+  if (typeof request !== 'function') refuse('missing source reader or reference.');
+  const selectedRef = sourceReference(reference);
   const scope = copy(result.scope), pin = copy(result.pin), generationVector = copy(result.vector); snapshot(pin.head);
-  const wantedRef = hex(utf8.encode(reference)), base = { ref: reference, object_format: selected.format,
+  const base = { ...referenceField('ref', reference), object_format: selected.format,
     expected_head: pin.head, expected_commit: selected.commit };
   let requests = 0, entries = 0, treeBytes = 0;
   const read = async (kind, fields, maximum) => {
     check(); if (++requests > limits.maxRequests) refuse('metadata request budget exceeded.');
     const response = await request(`source/${kind}`, { method: 'POST', body: form({ ...base, ...fields }), maximum });
     check(); const value = response.value; binding(value, scope);
-    if (value.ref_hex !== wantedRef || (Object.hasOwn(value, 'ref') && value.ref !== reference) ||
+    if (value.ref_hex !== selectedRef.hex || (Object.hasOwn(value, 'ref') && value.ref !== selectedRef.text) ||
         value.snapshot_token !== pin.head || value.source_head !== pin.sourceHead || oid(value.source_commit, scope.format) !== selected.commit ||
         value.read_only !== true || value.transaction_created !== false || value.published !== false) refuse('source or read scope changed.');
     if (value.source_rcr !== pin.rcr || oid(value.root_tree, scope.format) !== oid(pin.tree, scope.format)) refuse('source root changed.');

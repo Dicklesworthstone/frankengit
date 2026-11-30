@@ -1,6 +1,7 @@
 // Closed native search contracts. Search coverage and regex evaluation are server
 // claims; full-file navigation independently checks bytes against the native OID.
 import { binding, copy, fail, format, form, hex, integer, keys, oid, opaque, record, snapshot, text, unhex, utf8 } from './pulls-core.mjs';
+import { referenceField, sourceReference } from './source-reference.mjs';
 
 export const FILE_LIMIT = 8 * 1024 * 1024;
 export const TOTAL_LIMIT = 64 * 1024 * 1024;
@@ -33,9 +34,7 @@ export function pathHex(value) {
   return value;
 }
 export function selection(reference, algorithm) {
-  format(algorithm); text(reference, 1024, 'reference', true);
-  if (!reference.startsWith('refs/') || /[\s~^:?*\[\\]/u.test(reference) || reference.includes('..') || reference.includes('@{') ||
-      reference.endsWith('.') || reference.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) fail('Enter a full native reference.');
+  format(algorithm); sourceReference(reference);
   return { reference, format: algorithm };
 }
 export function query(input) {
@@ -74,7 +73,7 @@ export function query(input) {
     maxSteps: mode === 'regex' ? integer(input.maxSteps ?? STEP_LIMIT, 'VM steps', 1, STEP_LIMIT) : null };
 }
 export function fields(selected, pin = null) {
-  const result = { object_format: selected.format, ref: selected.reference };
+  const result = { object_format: selected.format, ...referenceField('ref', selected.reference) };
   if (pin) Object.assign(result, { expected_head: pin.head, expected_commit: pin.commit });
   return result;
 }
@@ -91,7 +90,8 @@ export function coordinates(reply, selected, previousScope = null, previousPin =
   // Symbol v2 keeps the exact v1 source envelope. The caller must first select
   // its closed v2 profile; only shared envelope validation uses this projection.
   const scope = binding(schemaVersion === 1 ? reply : { ...reply, schema_version: 1 }, previousScope);
-  if (scope.format !== selected.format || reply.ref !== selected.reference || reply.ref_hex !== hex(utf8.encode(selected.reference)) ||
+  const reference = sourceReference(selected.reference);
+  if (scope.format !== selected.format || reply.ref !== reference.text || reply.ref_hex !== reference.hex ||
       reply.read_only !== true || reply.transaction_created !== false || reply.published !== false) fail('Wrong source selection or non-read response.');
   const pin = { head: snapshot(reply.snapshot_token), sourceHead: opaque(reply.source_head), rcr: opaque(reply.source_rcr),
     commit: oid(reply.source_commit, selected.format), tree: oid(reply.root_tree, selected.format) };

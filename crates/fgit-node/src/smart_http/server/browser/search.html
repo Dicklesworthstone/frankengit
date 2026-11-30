@@ -14,10 +14,11 @@
     <p>Search one repository snapshot using literals, a shared batch of terms, bounded native byte regexes, persisted whole-word indexes, indexed Rust declarations, or a combined content/path/declaration view. Open a result to verify its complete file against the returned native blob identity.</p>
     <form id="connection" autocomplete="off">
       <label>Read token<input id="token" type="password" autocomplete="off" spellcheck="false" maxlength="72" required></label>
-      <label>Reference<input id="reference" value="refs/heads/main" autocomplete="off" spellcheck="false" maxlength="1024" required></label>
+      <label>Reference<input id="reference" value="refs/heads/main" autocomplete="off" spellcheck="false" maxlength="2052" aria-describedby="reference-hint" required></label>
       <label>Object format<select id="format"><option value="sha1">SHA-1</option><option value="sha256">SHA-256</option></select></label>
       <div class="actions"><button type="submit">Connect</button><button type="button" id="disconnect">Disconnect</button></div>
     </form>
+    <p id="reference-hint" class="hint">Enter a full reference, or <code>hex:</code> followed by its exact lowercase hex bytes for a non-UTF-8 name.</p>
     <p class="hint">The token stays in page memory, is cleared from its input on Connect, and is discarded on disconnect or page exit. HTTPS is required outside loopback. No writes or automatic retries are available here.</p>
     <form id="search-form" role="search" autocomplete="off">
       <div class="controls">

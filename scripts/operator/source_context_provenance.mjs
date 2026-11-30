@@ -1,6 +1,7 @@
 // Source-only projection shared by context acquisition, byte proofs and selected
 // packages. These are checked server claims, not authority or index verification.
 // Original index coordinates never become a replacement current-source receipt.
+import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 export const CURRENT_INDEX_SOURCE = 'current-native-v1';
 const SOURCE_FIELDS = ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format',
   'ref', 'ref_hex', 'source_head', 'snapshot_token', 'source_rcr', 'forge_position_root', 'source_commit', 'root_tree'];
@@ -36,10 +37,10 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
       if (typeof value[k] !== 'string' || !/^[0-9a-f]{32}$/.test(value[k])) fail('invalid_context_provenance_identity');
     }
     if (!['sha1', 'sha256'].includes(value.object_format)) fail('invalid_context_provenance_format');
-    if (typeof value.ref !== 'string' || !value.ref.startsWith('refs/') || Buffer.byteLength(value.ref) > 1024 ||
-        /[\x00-\x20\x7f~^:?*\[\\\uD800-\uDFFF]/u.test(value.ref) || value.ref.includes('..') || value.ref.includes('@{') ||
-        value.ref.endsWith('.') || value.ref.split('/').some(p => !p || p.startsWith('.') || p.endsWith('.lock')) ||
-        value.ref_hex !== Buffer.from(value.ref).toString('hex')) fail('invalid_context_provenance_reference');
+    let validReference = false;
+    try { validReference = typeof value.ref_hex === 'string' && value.ref === sourceReference(`hex:${value.ref_hex}`).text; }
+    catch { /* Refuse invalid native bytes below. */ }
+    if (!validReference) fail('invalid_context_provenance_reference');
     for (const k of ['source_commit', 'root_tree']) {
       const raw = typeof value[k] === 'string' && value[k].startsWith(`${value.object_format}:`)
         ? value[k].slice(value.object_format.length + 1) : value[k];

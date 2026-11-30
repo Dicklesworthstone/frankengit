@@ -47,6 +47,24 @@ Repository text is available through `untrusted_bytes()`. This output is not an
 Agent Protocol ContextPacket, run authorization, prompt-injection detector,
 compiler-resolved graph, signed proof, durable context archive, or retention pin.
 
+## Native reference bytes
+
+The browser search reference field and the operator query's `reference`
+accept a full native ref such as `refs/heads/main`, or `hex:` followed by its
+exact lowercase hex bytes. For example, `hex:726566732f68656164732fff`
+selects the non-UTF-8 ref whose last byte is `ff`. The same spelling works
+through literal, batch, regex, indexed, combined and progressive search, context
+acquisition, pinned membership proofs and source packages. Native package proof
+capture forwards hex spellings through `fg verify-read --ref-hex`.
+
+The limit is 1024 decoded bytes in either spelling. Names are never trimmed or
+Unicode-normalized. Requests contain exactly one of `ref` or `ref_hex`; source
+responses must return matching bytes and the exact UTF-8 text, or `null` when
+those bytes are not valid UTF-8. Operator selection files keep the existing
+`ref` field with the same text-or-`hex:` value; they do not gain a second
+`ref_hex` field. Keep the original reference spelling when replaying a saved
+sparse context proof, whose independent selection record is bound exactly.
+
 ## Result lineage and the original allowance
 
 Hydration retains each contributing original row label. Files expose ordered

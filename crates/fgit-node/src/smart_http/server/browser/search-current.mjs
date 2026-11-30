@@ -1,6 +1,7 @@
 // Closed presentation checks for explicit current-source index revalidation.
 // These compare native-server claims; they do not authenticate roots or grant
 // source access. BigInt is used only for comparisons, never stored in UI state.
+import { sourceReference } from './source-reference.mjs';
 const refuse = message => { throw new Error(message); };
 const U64_MAX = 18446744073709551615n;
 const utf8 = new TextEncoder();
@@ -96,8 +97,7 @@ export function symbolSources(reply) {
   const readSource = value => {
     if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'ref')) refuse('Missing declaration source reference.');
     const { ref, ...rest } = value, source = sourceRecord(rest);
-    if (typeof ref !== 'string' || !ref.length || utf8.encode(ref).length > 1024 ||
-        Array.from(utf8.encode(ref), byte => byte.toString(16).padStart(2, '0')).join('') !== source.ref_hex) {
+    if (ref !== sourceReference(`hex:${source.ref_hex}`).text) {
       refuse('Declaration source reference text and bytes disagree.');
     }
     nativeOid(source.source_commit, source.object_format); nativeOid(source.root_tree, source.object_format);

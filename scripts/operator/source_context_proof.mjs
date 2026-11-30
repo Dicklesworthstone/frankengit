@@ -4,6 +4,7 @@ import { archiveSelection, archiveLimits, captureSourcePaths, validatePathCaptur
   sourcePaths, oid, hexBytes, sha256, ARCHIVE_LIMITS, MAX_PATH_PROOF_FILES } from './source_archive.mjs';
 import { fail, fields, integer, parse } from './source_archive_transport.mjs';
 import { contextProvenance } from './source_context_provenance.mjs';
+import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 
 export const CONTEXT_PROOF_LIMIT = 160 * 1024 * 1024;
 export const CONTEXT_INPUT_LIMIT = 12 * 1024 * 1024;
@@ -21,7 +22,7 @@ function contextPlan(bytes, hash, selected, check) {
   try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), (_key, value, context) =>
     typeof value === 'number' && !Number.isSafeInteger(value) ? context.source : value); }
   catch { fail('Invalid saved context JSON.'); }
-  const expected = archiveSelection(selected);
+  const expected = archiveSelection(selected), reference = sourceReference(expected.ref);
   if (value?.schema === 'frankengit-source-context-capture-v1') {
     if (value.endpoint !== expected.endpoint) fail('Saved context endpoint differs from independent selection.');
     value = value.native_response;
@@ -33,7 +34,7 @@ function contextPlan(bytes, hash, selected, check) {
   if (!Array.isArray(value.files) ||
       value.files.length < 1 || value.files.length > MAX_PATH_PROOF_FILES || value.files.length !== value.returned_files) fail('Unsupported source context for byte proof.');
   if (['tenant_id', 'repository_id', 'repository_incarnation', 'object_format'].some(k => source[k] !== expected[k]) ||
-      source.ref !== expected.ref || source.ref_hex !== Buffer.from(expected.ref).toString('hex') ||
+      source.ref !== reference.text || source.ref_hex !== reference.hex ||
       oid(source.source_commit, expected.object_format) !== expected.expected_commit ||
       (expected.expected_head !== null && source.snapshot_token !== expected.expected_head)) fail('Context changed the independently selected source.');
   // The saved context's observed head narrows an optional caller pin. It never

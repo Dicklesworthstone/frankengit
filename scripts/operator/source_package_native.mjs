@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { executable, parseJson, readPrivate } from './workflow_watch_io.mjs';
 import { isCredentialToken } from './credential_token.mjs';
 import { runNativeProcess } from '../lib/native-process-owner.mjs';
+import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 
 // Test seam: keep filesystem calls on a mutable object so fault-injection tests
 // can replace them without depending on runtime builtin-export monkeypatching.
@@ -53,6 +54,8 @@ export async function prepareNativePackageRead(fg, plan, maximumRequests, check)
 }
 export async function verifyNativePackageRead(native, plan, value, verified, token, deadline, signal, check) {
   check();
+  const reference = sourceReference(plan.selected.ref);
+  const refArgs = reference.encoded ? ['--ref-hex', reference.hex] : ['--ref', reference.text];
   // Token spelling does not imply proof permission. The native request retains
   // this exact bearer and the server checks source-verified-read independently.
   if (!isCredentialToken(token)) fail('native_source_proof_invalid_token');
@@ -78,7 +81,7 @@ export async function verifyNativePackageRead(native, plan, value, verified, tok
       const remaining = Math.floor(deadline - performance.now()); check();
       const result = await runNativeProcess(native.fg, ['--timeout-secs', String(Math.max(1, Math.ceil(remaining / 1000))),
         'verify-read', '--url', plan.selected.endpoint, '--trusted-head', plan.selected.expected_head,
-        '--ref', plan.selected.ref, '--path-hex', wanted.pathHex, '--token-file', tokenFile, '--output', output],
+        ...refArgs, '--path-hex', wanted.pathHex, '--token-file', tokenFile, '--output', output],
       { timeoutMs: Math.max(1, remaining), signal, stdoutLimit: 65536, stderrLimit: 65536 });
       check(); await guard();
       if (result.code !== 0 || result.signal !== null) {

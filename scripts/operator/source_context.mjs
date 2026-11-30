@@ -5,6 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isCredentialToken } from './credential_token.mjs';
 import { CURRENT_INDEX_SOURCE, contextProvenance } from './source_context_provenance.mjs';
+import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 
 // Match the persistent symbol corpus profile without widening per-file tables
 // or any initial query, response, work, source-byte or excerpt allowance.
@@ -99,9 +100,7 @@ function path(value) {
   return value;
 }
 function reference(value) {
-  if (typeof value !== 'string' || !value.startsWith('refs/') || Buffer.byteLength(value) > 1024 ||
-      /[\x00-\x20\x7f~^:?*\[\\\uD800-\uDFFF]/u.test(value) || value.includes('..') || value.includes('@{') ||
-      value.endsWith('.') || value.split('/').some(p => !p || p.startsWith('.') || p.endsWith('.lock'))) fail('invalid_context_reference');
+  try { sourceReference(value); } catch { fail('invalid_context_reference'); }
   return value;
 }
 export function endpoint(value) {
@@ -166,7 +165,7 @@ export function query(input) {
     ...(Object.hasOwn(input, 'index_source') ? { index_source: input.index_source } : {}) };
 }
 export function command(input) {
-  const q = query(input), values = { object_format: q.scope.object_format, ref: q.reference, ...q.limits };
+  const q = query(input), values = { object_format: q.scope.object_format, ...referenceField('ref', q.reference), ...q.limits };
   if (q.expected_head !== null) values.expected_head = q.expected_head;
   if (q.expected_commit !== null) values.expected_commit = q.expected_commit;
   if (q.minimum_lexical) Object.assign(values, { minimum_lexical_token: q.minimum_lexical.token, minimum_lexical_number: q.minimum_lexical.number });
@@ -196,8 +195,9 @@ export function parse(bytes) {
 function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 function source(value, q, prior = null, checkHead = true) {
   record(value);
-  if (Object.keys(q.scope).some(k => value[k] !== q.scope[k]) || value.ref_hex !== Buffer.from(q.reference).toString('hex') ||
-      value.ref !== q.reference || value.read_only !== true || value.transaction_created !== false) fail('context_source_scope_changed');
+  const selectedRef = sourceReference(q.reference);
+  if (Object.keys(q.scope).some(k => value[k] !== q.scope[k]) || value.ref_hex !== selectedRef.hex ||
+      value.ref !== selectedRef.text || value.read_only !== true || value.transaction_created !== false) fail('context_source_scope_changed');
   const selected = { ...q.scope, reference: q.reference, snapshot_token: token(value.snapshot_token),
     source_rcr: opaque(value.source_rcr), source_commit: oid(value.source_commit, q.scope.object_format), root_tree: oid(value.root_tree, q.scope.object_format) };
   if ((checkHead && q.expected_head !== null && q.expected_head !== selected.snapshot_token) ||

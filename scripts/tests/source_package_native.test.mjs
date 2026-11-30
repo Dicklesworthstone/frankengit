@@ -66,7 +66,7 @@ async function run(dir, label, executable, args, expected = 0) {
   await writeFile(join(dir, `${label}.stderr`), r.stderr, { flag: 'wx', mode: 0o600 });
   assert.equal(r.signal, null); assert.equal(r.code, expected, r.stderr.toString()); return r;
 }
-async function native(t, format) {
+async function native(t, format, rawRef = false) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
   const f = fixture(format), source = join(dir, 'source'), storage = join(dir, 'node');
@@ -84,12 +84,15 @@ async function native(t, format) {
   for (const tree of f.trees.values()) assert.equal(await loose('tree', tree.bytes), tree.id);
   assert.equal(await loose('commit', f.commit), f.commitId);
   await writeFile(join(source, 'refs/heads/main'), `${f.commitId}\n`);
+  const rawReference = Buffer.concat([Buffer.from('refs/heads/'), Buffer.from([0xff])]);
+  if (rawRef) await writeFile(Buffer.concat([Buffer.from(`${source}/`), rawReference]), `${f.commitId}\n`);
   const ids = [f.envelope.tenant_id, f.envelope.repository_id], principal = '4'.repeat(32);
   await run(dir, 'init', FG, ['init', storage, ...ids, format, '--root-layout', 'ref-merkle-v2']);
   await run(dir, 'import', FG, ['import', storage, ...ids, principal, 'source-package-fixture', source]);
   const show = JSON.parse((await run(dir, 'pin', FG, ['show', storage, ...ids, '--trusted-local',
     '--ref', 'refs/heads/main', '--object-format', format, '--path', 'empty', '--max-bytes', '1'])).stdout);
   for (const name of Object.keys(f.envelope)) if (Object.hasOwn(show, name)) f.envelope[name] = show[name];
+  if (rawRef) Object.assign(f.envelope, { ref: null, ref_hex: rawReference.toString('hex') });
   f.context.retrieval = { ...f.context.retrieval, ...f.envelope, type: 'source_search_initial', profile: 'source-initial-retrieval-v1' };
   const tokenFile = join(dir, 'read-token'), credentials = join(dir, 'credentials'), stop = join(dir, 'stop');
   await writeFile(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
@@ -124,7 +127,8 @@ async function native(t, format) {
   f.envelope.repository_incarnation = ready.repository_incarnation;
   f.context.retrieval.repository_incarnation = ready.repository_incarnation;
   const selected = { endpoint: ready.url, tenant_id: f.envelope.tenant_id, repository_id: f.envelope.repository_id,
-    repository_incarnation: f.envelope.repository_incarnation, object_format: format, ref: f.envelope.ref,
+    repository_incarnation: f.envelope.repository_incarnation, object_format: format,
+    ref: rawRef ? `hex:${rawReference.toString('hex')}` : f.envelope.ref,
     expected_commit: f.commitId, expected_head: show.snapshot_token };
   const context = Buffer.from(JSON.stringify(f.context));
   return { dir, f, context, selected, contextHash: sha256(context), tokenFile, storage, ids };
@@ -205,4 +209,22 @@ for (const format of ['sha1', 'sha256']) test(`${format}: real native proofs gat
       '--ref', 'refs/heads/main', '--object-format', format, '--path', 'empty', '--max-bytes', '1'])).stdout);
     assert.equal(final.snapshot_token, p.selected.expected_head, 'read-only package acquisition leaves authority unchanged');
     assert.equal((await readdir(p.dir)).some(n => n.includes('.writing-')), false);
+  });
+
+for (const format of ['sha1', 'sha256']) test(format + ': real native proofs capture non-UTF-8 branch bytes',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, true);
+    assert.equal(p.f.context.retrieval.ref, null);
+    assert.equal(p.selected.ref, 'hex:' + p.f.context.retrieval.ref_hex);
+    const acquired = await captureSourcePackage(p.context, p.contextHash, p.selected, p.f.expected, TOKEN,
+      { nativeFg: FG, limits: { timeoutMs: 60000 } });
+    assert.equal(acquired.receipt.native_read.verified_at_capture, true);
+    assert.equal(acquired.receipt.native_read.files, p.f.rows.length);
+    assert.equal(acquired.metrics.nativeProofRequests, p.f.rows.length);
+    const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes),
+      p.context, p.contextHash, p.selected, p.f.expected);
+    assert.equal(replay.verified.commit, p.f.commitId);
+    assert.equal(replay.context_excerpt_bytes_verified, true);
+    assert.equal(replay.native_read, undefined);
+    assert.equal(replay.verified.authorityVerified, false);
   });

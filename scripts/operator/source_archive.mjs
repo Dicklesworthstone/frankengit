@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { outcomeEndpoint } from './transaction_outcome.mjs';
 import { SourceReader, fail, integer, fields } from './source_archive_transport.mjs';
+import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 
 export const ARCHIVE_LIMITS = Object.freeze({ maxEntries: 4096, maxTrees: 1024, maxDepth: 32,
   maxTreeBytes: 4 * 1024 * 1024, maxBlobBytes: 16 * 1024 * 1024, maxTotalBlobBytes: 64 * 1024 * 1024,
@@ -32,9 +33,7 @@ export function oid(value, algorithm) {
 }
 function snapshot(value) { if (typeof value !== 'string' || !/^alg:[1-9][0-9]{0,4}:(?:[0-9a-f]{2}){1,64}$/.test(value) || Number(value.split(':')[1]) > 65535) fail('Invalid snapshot token.'); return value; }
 function fullRef(value) {
-  if (typeof value !== 'string' || Buffer.byteLength(value) > 1024 || /[\x00-\x20\x7f~^:?*\[\\\uD800-\uDFFF]/u.test(value) ||
-      !value.startsWith('refs/') || value.includes('..') || value.includes('@{') || value.endsWith('.') ||
-      value.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) fail('A complete UTF-8 native reference is required.');
+  try { sourceReference(value); } catch { fail('A complete native reference or hex: byte spelling is required.'); }
   return value;
 }
 export function archiveSelection(value) {
@@ -129,12 +128,13 @@ function commitTree(commit, algorithm) {
   return { tree, parents };
 }
 function scope(reply, selection, head = null, sourceHead = null) {
+  const selectedRef = sourceReference(selection.ref);
   if (!reply || reply.schema_version !== 1 || ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format'].some(key => reply[key] !== selection[key]) ||
-      reply.ref_hex !== Buffer.from(selection.ref).toString('hex') || oid(reply.source_commit, selection.object_format) !== selection.expected_commit ||
+      reply.ref_hex !== selectedRef.hex || oid(reply.source_commit, selection.object_format) !== selection.expected_commit ||
       reply.read_only !== true || reply.transaction_created !== false || reply.published !== false) fail('Source read changed repository, commit or read-only scope.');
   snapshot(reply.snapshot_token); opaque(reply.source_head);
   if ((head !== null && reply.snapshot_token !== head) || (sourceHead !== null && reply.source_head !== sourceHead) ||
-      (Object.hasOwn(reply, 'ref') && reply.ref !== selection.ref)) fail('Source snapshot moved; no implicit refresh.');
+      (Object.hasOwn(reply, 'ref') && reply.ref !== selectedRef.text)) fail('Source snapshot moved; no implicit refresh.');
 }
 function add(value, amount, maximum, label) { if (amount > maximum - value) fail(`${label} budget exceeded.`); return value + amount; }
 
@@ -245,7 +245,7 @@ async function captureSelectedSource(selected, token, options, wanted) {
   const blobs = reusableBlobs(options.reuse, selection, () => reader.check());
   const reuse = { blob_requests: 0, downloaded_blob_bytes: 0, reused_files: 0,
     reused_blob_bytes: 0, deduplicated_files: 0, deduplicated_blob_bytes: 0 };
-  const base = { ref: selection.ref, object_format: algorithm, expected_commit: selection.expected_commit };
+  const base = { ...referenceField('ref', selection.ref), object_format: algorithm, expected_commit: selection.expected_commit };
   if (selection.expected_head !== null) base.expected_head = selection.expected_head;
   // The selected tip is sufficient for Git membership. Do not traverse its
   // ancestry or require a history grant to export current source bytes.
