@@ -93,66 +93,74 @@ impl OneNode {
                     && !selected.snapshot().hidden_refs.hides(name.as_bytes())
             })
         };
-        let (before_reference, after_reference, before, after, pull_request, history) = match selection {
-            ReviewSelection::References { before, after } => {
-                if !visible(before, after) {
-                    return Err(NodeReviewRefusal::Unavailable);
+        let (before_reference, after_reference, before, after, pull_request, history) =
+            match selection {
+                ReviewSelection::References { before, after } => {
+                    if !visible(before, after) {
+                        return Err(NodeReviewRefusal::Unavailable);
+                    }
+                    let a = *selected
+                        .snapshot()
+                        .refs
+                        .get(before)
+                        .ok_or(NodeReviewRefusal::Unavailable)?;
+                    let b = *selected
+                        .snapshot()
+                        .refs
+                        .get(after)
+                        .ok_or(NodeReviewRefusal::Unavailable)?;
+                    (before.clone(), after.clone(), a, b, None, None)
                 }
-                let a = *selected
-                    .snapshot()
-                    .refs
-                    .get(before)
-                    .ok_or(NodeReviewRefusal::Unavailable)?;
-                let b = *selected
-                    .snapshot()
-                    .refs
-                    .get(after)
-                    .ok_or(NodeReviewRefusal::Unavailable)?;
-                (before.clone(), after.clone(), a, b, None, None)
-            }
-            ReviewSelection::PullRequest {
-                number,
-                expected_version,
-            } => {
-                // Do not call read_pull_requests_in here: that would select a
-                // second head and could splice metadata from another snapshot.
-                let (page, history) = self
-                    .read_pull_request_page_at_in(
-                        request,
-                        selected.basis(),
-                        number.get() - 1,
-                        1,
-                        &[],
-                        &visible,
+                ReviewSelection::PullRequest {
+                    number,
+                    expected_version,
+                } => {
+                    // Do not call read_pull_requests_in here: that would select a
+                    // second head and could splice metadata from another snapshot.
+                    let (page, history) = self
+                        .read_pull_request_page_at_in(
+                            request,
+                            selected.basis(),
+                            number.get() - 1,
+                            1,
+                            &[],
+                            &visible,
+                        )
+                        .await
+                        .map_err(|error| NodeReviewRefusal::History(Box::new(error)))?;
+                    let view = page
+                        .pull_requests
+                        .first()
+                        .filter(|view| view.number == *number)
+                        .ok_or(NodeReviewRefusal::Unavailable)?;
+                    if expected_version.is_some_and(|version| version != view.event.version) {
+                        return Err(NodeReviewRefusal::VersionMoved);
+                    }
+                    let (a_ref, b_ref, a, b) = match &view.event.payload {
+                        ForgeEventPayload::PullRequestChangedNative(change) => (
+                            change.data.target_ref.clone(),
+                            change.data.source_ref.clone(),
+                            change.data.target_tip,
+                            change.data.source_tip,
+                        ),
+                        ForgeEventPayload::MergeCommittedNative(merge) => (
+                            merge.target_ref.clone(),
+                            merge.source_ref.clone(),
+                            merge.target_tip_before,
+                            merge.source_tip,
+                        ),
+                        _ => return Err(NodeReviewRefusal::Unavailable),
+                    };
+                    (
+                        a_ref,
+                        b_ref,
+                        a,
+                        b,
+                        Some((*number, view.event.version)),
+                        history,
                     )
-                    .await
-                    .map_err(|error| NodeReviewRefusal::History(Box::new(error)))?;
-                let view = page
-                    .pull_requests
-                    .first()
-                    .filter(|view| view.number == *number)
-                    .ok_or(NodeReviewRefusal::Unavailable)?;
-                if expected_version.is_some_and(|version| version != view.event.version) {
-                    return Err(NodeReviewRefusal::VersionMoved);
                 }
-                let (a_ref, b_ref, a, b) = match &view.event.payload {
-                    ForgeEventPayload::PullRequestChangedNative(change) => (
-                        change.data.target_ref.clone(),
-                        change.data.source_ref.clone(),
-                        change.data.target_tip,
-                        change.data.source_tip,
-                    ),
-                    ForgeEventPayload::MergeCommittedNative(merge) => (
-                        merge.target_ref.clone(),
-                        merge.source_ref.clone(),
-                        merge.target_tip_before,
-                        merge.source_tip,
-                    ),
-                    _ => return Err(NodeReviewRefusal::Unavailable),
-                };
-                (a_ref, b_ref, a, b, Some((*number, view.event.version)), history)
-            }
-        };
+            };
         let exhaustion = Cell::new(None);
         let source = SelectedSource {
             inner: VerifiedFabricPackSource {

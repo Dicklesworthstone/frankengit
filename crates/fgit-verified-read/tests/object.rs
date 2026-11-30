@@ -8,11 +8,12 @@ use fgit_authority::authority_head_identity;
 use fgit_codec::{
     CryptoBodyIdentity, RepositoryConfigurationBody, RepositoryIncarnationConfigurationBody,
     RepositoryIncarnationConfigurationBodyV2_1, RepositoryIncarnationConfigurationBodyV2_2,
-    body_id, harness::{commit_record, genesis_head},
+    body_id,
+    harness::{commit_record, genesis_head},
 };
 use fgit_crypto::{
-    MerkleProof, object_closure_membership_proof,
-    object_closure_merkle_root, object_closure_non_membership_proof, ref_state_merkle_root_v2,
+    MerkleProof, object_closure_membership_proof, object_closure_merkle_root,
+    object_closure_non_membership_proof, ref_state_merkle_root_v2,
 };
 use fgit_types::{
     Digest, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration, PolicyEpoch,
@@ -30,7 +31,9 @@ use fgit_verified_read::{
 
 struct Allow;
 impl ObjectDisclosurePolicy for Allow {
-    fn permits_object_disclosure(&self, _: &GitOid) -> bool { true }
+    fn permits_object_disclosure(&self, _: &GitOid) -> bool {
+        true
+    }
 }
 
 fn oid(format: GitHashAlgorithm, byte: u8) -> GitOid {
@@ -42,26 +45,49 @@ fn configuration(format: GitHashAlgorithm, schema: u8) -> (VerifiedReadConfigura
     let incarnation = RepositoryIncarnationId::from_bytes([0x53; 16]);
     let value = match schema {
         0 => VerifiedReadConfiguration::RepositoryV1(RepositoryConfigurationBody {
-            root_layout: layout, object_format: format, hidden_ref_rules: vec![],
+            root_layout: layout,
+            object_format: format,
+            hidden_ref_rules: vec![],
         }),
-        1 => VerifiedReadConfiguration::RepositoryIncarnationV2(RepositoryIncarnationConfigurationBody {
-            root_layout: layout, object_format: format, repository_incarnation_id: incarnation,
-        }),
-        2 => VerifiedReadConfiguration::RepositoryIncarnationV2_1(RepositoryIncarnationConfigurationBodyV2_1 {
-            root_layout: layout, object_format: format, repository_incarnation_id: incarnation,
-            policy_root: None,
-        }),
-        3 => VerifiedReadConfiguration::RepositoryIncarnationV2_2(RepositoryIncarnationConfigurationBodyV2_2 {
-            root_layout: layout, object_format: format, repository_incarnation_id: incarnation,
-            policy_root: None, capability_revocation_root: None,
-        }),
+        1 => VerifiedReadConfiguration::RepositoryIncarnationV2(
+            RepositoryIncarnationConfigurationBody {
+                root_layout: layout,
+                object_format: format,
+                repository_incarnation_id: incarnation,
+            },
+        ),
+        2 => VerifiedReadConfiguration::RepositoryIncarnationV2_1(
+            RepositoryIncarnationConfigurationBodyV2_1 {
+                root_layout: layout,
+                object_format: format,
+                repository_incarnation_id: incarnation,
+                policy_root: None,
+            },
+        ),
+        3 => VerifiedReadConfiguration::RepositoryIncarnationV2_2(
+            RepositoryIncarnationConfigurationBodyV2_2 {
+                root_layout: layout,
+                object_format: format,
+                repository_incarnation_id: incarnation,
+                policy_root: None,
+                capability_revocation_root: None,
+            },
+        ),
         _ => unreachable!(),
     };
     let id = match &value {
-        VerifiedReadConfiguration::RepositoryV1(body) => body_id(&CryptoBodyIdentity, body).unwrap(),
-        VerifiedReadConfiguration::RepositoryIncarnationV2(body) => body_id(&CryptoBodyIdentity, body).unwrap(),
-        VerifiedReadConfiguration::RepositoryIncarnationV2_1(body) => body_id(&CryptoBodyIdentity, body).unwrap(),
-        VerifiedReadConfiguration::RepositoryIncarnationV2_2(body) => body_id(&CryptoBodyIdentity, body).unwrap(),
+        VerifiedReadConfiguration::RepositoryV1(body) => {
+            body_id(&CryptoBodyIdentity, body).unwrap()
+        }
+        VerifiedReadConfiguration::RepositoryIncarnationV2(body) => {
+            body_id(&CryptoBodyIdentity, body).unwrap()
+        }
+        VerifiedReadConfiguration::RepositoryIncarnationV2_1(body) => {
+            body_id(&CryptoBodyIdentity, body).unwrap()
+        }
+        VerifiedReadConfiguration::RepositoryIncarnationV2_2(body) => {
+            body_id(&CryptoBodyIdentity, body).unwrap()
+        }
     };
     (value, Digest::new(id.algorithm(), *id.digest()))
 }
@@ -85,7 +111,8 @@ fn fixture(
         record.object_closure_root = object_closure_merkle_root(objects).unwrap();
         let id = RepositoryCommitId::from_internal_object_id(
             body_id(&CryptoBodyIdentity, &record).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         head.latest_committed_rcr_id = Some(id);
         head.latest_repository_sequence = Some(record.repository_sequence);
         ObjectClosureWitness::SelectedCommitRecord(Box::new(record))
@@ -108,13 +135,20 @@ fn fixture(
             proof: Box::new(proof),
         }
     };
-    (authority_head_identity(&head).unwrap(),
-     VerifiedReadEnvelopeV2::new_with_exact_configuration(head, Some(configuration), answer))
+    (
+        authority_head_identity(&head).unwrap(),
+        VerifiedReadEnvelopeV2::new_with_exact_configuration(head, Some(configuration), answer),
+    )
 }
 
-fn replace_answer(envelope: &VerifiedReadEnvelopeV2, answer: VerifiedReadAnswerV2) -> VerifiedReadEnvelopeV2 {
+fn replace_answer(
+    envelope: &VerifiedReadEnvelopeV2,
+    answer: VerifiedReadAnswerV2,
+) -> VerifiedReadEnvelopeV2 {
     VerifiedReadEnvelopeV2::new_with_exact_configuration(
-        envelope.head().clone(), envelope.exact_configuration().cloned(), answer,
+        envelope.head().clone(),
+        envelope.exact_configuration().cloned(),
+        answer,
     )
 }
 
@@ -139,7 +173,11 @@ fn both_object_domains_all_configuration_schemas_and_absence_intervals_verify() 
             for committed in [false, true] {
                 let query = oid(format, 0x55);
                 let (pin, envelope) = fixture(format, schema, &[], query, committed);
-                assert!(!verify_object_against_head(pin, query, &envelope).unwrap().present);
+                assert!(
+                    !verify_object_against_head(pin, query, &envelope)
+                        .unwrap()
+                        .present
+                );
             }
         }
     }
@@ -150,16 +188,30 @@ fn relay_cannot_choose_a_different_head_object_or_hash_domain() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for present in [false, true] {
             let query = oid(format, 0x22);
-            let objects = if present { vec![query] } else { vec![oid(format, 0x66)] };
+            let objects = if present {
+                vec![query]
+            } else {
+                vec![oid(format, 0x66)]
+            };
             let (pin, envelope) = fixture(format, 3, &objects, query, true);
             let wrong_pin = authority_head_identity(&genesis_head()).unwrap();
-            assert!(matches!(verify_object_against_head(wrong_pin, query, &envelope),
-                Err(VerifiedObjectRefusal::HeadMismatch)));
-            assert!(matches!(verify_object_against_head(pin, oid(format, 0x33), &envelope),
-                Err(VerifiedObjectRefusal::ObjectMismatch)));
-            let other = if format == GitHashAlgorithm::Sha1 { GitHashAlgorithm::Sha256 } else { GitHashAlgorithm::Sha1 };
-            assert!(matches!(verify_object_against_head(pin, oid(other, 0x22), &envelope),
-                Err(VerifiedObjectRefusal::ObjectMismatch)));
+            assert!(matches!(
+                verify_object_against_head(wrong_pin, query, &envelope),
+                Err(VerifiedObjectRefusal::HeadMismatch)
+            ));
+            assert!(matches!(
+                verify_object_against_head(pin, oid(format, 0x33), &envelope),
+                Err(VerifiedObjectRefusal::ObjectMismatch)
+            ));
+            let other = if format == GitHashAlgorithm::Sha1 {
+                GitHashAlgorithm::Sha256
+            } else {
+                GitHashAlgorithm::Sha1
+            };
+            assert!(matches!(
+                verify_object_against_head(pin, oid(other, 0x22), &envelope),
+                Err(VerifiedObjectRefusal::ObjectMismatch)
+            ));
         }
     }
 }
@@ -169,48 +221,86 @@ fn cryptographic_witnesses_configuration_and_commit_record_are_not_response_meta
     let format = GitHashAlgorithm::Sha256;
     let query = oid(format, 0x22);
     let (pin, envelope) = fixture(format, 3, &[query, oid(format, 0x66)], query, true);
-    let VerifiedReadAnswerV2::ObjectMembership { oid, witness, proof } = envelope.answer().clone() else { panic!() };
-    let ObjectClosureWitness::SelectedCommitRecord(mut record) = witness.clone() else { panic!() };
+    let VerifiedReadAnswerV2::ObjectMembership {
+        oid,
+        witness,
+        proof,
+    } = envelope.answer().clone()
+    else {
+        panic!()
+    };
+    let ObjectClosureWitness::SelectedCommitRecord(mut record) = witness.clone() else {
+        panic!()
+    };
     record.object_closure_root = object_closure_merkle_root(&[oid]).unwrap();
-    let forged = replace_answer(&envelope, VerifiedReadAnswerV2::ObjectMembership {
-        oid, witness: ObjectClosureWitness::SelectedCommitRecord(record), proof: proof.clone(),
-    });
+    let forged = replace_answer(
+        &envelope,
+        VerifiedReadAnswerV2::ObjectMembership {
+            oid,
+            witness: ObjectClosureWitness::SelectedCommitRecord(record),
+            proof: proof.clone(),
+        },
+    );
     assert!(matches!(verify_object_against_head(pin, query, &forged),
         Err(VerifiedObjectRefusal::Proof(error)) if *error == VerifiedReadRefusal::ObjectWitnessHeadMismatch));
-    let genesis = replace_answer(&envelope, VerifiedReadAnswerV2::ObjectMembership {
-        oid, witness: ObjectClosureWitness::GenesisEmpty, proof: proof.clone(),
-    });
+    let genesis = replace_answer(
+        &envelope,
+        VerifiedReadAnswerV2::ObjectMembership {
+            oid,
+            witness: ObjectClosureWitness::GenesisEmpty,
+            proof: proof.clone(),
+        },
+    );
     assert!(verify_object_against_head(pin, query, &genesis).is_err());
     let mut siblings = proof.siblings().to_vec();
     siblings[0] = DigestBytes::try_new(&[0x72; 32]).unwrap();
-    let altered = replace_answer(&envelope, VerifiedReadAnswerV2::ObjectMembership {
-        oid, witness, proof: Box::new(MerkleProof::new(proof.index(), proof.leaf_count(), siblings)),
-    });
+    let altered = replace_answer(
+        &envelope,
+        VerifiedReadAnswerV2::ObjectMembership {
+            oid,
+            witness,
+            proof: Box::new(MerkleProof::new(
+                proof.index(),
+                proof.leaf_count(),
+                siblings,
+            )),
+        },
+    );
     assert!(verify_object_against_head(pin, query, &altered).is_err());
     let missing = VerifiedReadEnvelopeV2::new_with_exact_configuration(
-        envelope.head().clone(), None, envelope.answer().clone(),
+        envelope.head().clone(),
+        None,
+        envelope.answer().clone(),
     );
     assert!(verify_object_against_head(pin, query, &missing).is_err());
     let (other_configuration, _) = configuration(GitHashAlgorithm::Sha1, 3);
     let substituted = VerifiedReadEnvelopeV2::new_with_exact_configuration(
-        envelope.head().clone(), Some(other_configuration), envelope.answer().clone(),
+        envelope.head().clone(),
+        Some(other_configuration),
+        envelope.answer().clone(),
     );
-    assert!(matches!(verify_object_against_head(pin, query, &substituted),
-        Err(VerifiedObjectRefusal::Proof(error)) if *error == VerifiedReadRefusal::ConfigurationRootMismatch));
+    assert!(
+        matches!(verify_object_against_head(pin, query, &substituted),
+        Err(VerifiedObjectRefusal::Proof(error)) if *error == VerifiedReadRefusal::ConfigurationRootMismatch)
+    );
 }
 
 #[test]
 fn query_and_every_absence_neighbour_must_match_the_authenticated_object_format() {
     let wrong = oid(GitHashAlgorithm::Sha256, 0x22);
     let (pin, envelope) = fixture(GitHashAlgorithm::Sha1, 3, &[], wrong, false);
-    assert!(matches!(verify_object_against_head(pin, wrong, &envelope),
-        Err(VerifiedObjectRefusal::ObjectFormatMismatch)));
+    assert!(matches!(
+        verify_object_against_head(pin, wrong, &envelope),
+        Err(VerifiedObjectRefusal::ObjectFormatMismatch)
+    ));
     // The lower-level sorted Merkle verifier admits mixed typed domains. This
     // product verifier additionally enforces the selected repository's domain.
     let query = oid(GitHashAlgorithm::Sha1, 0x11);
     let (pin, envelope) = fixture(GitHashAlgorithm::Sha1, 3, &[wrong], query, true);
-    assert!(matches!(verify_object_against_head(pin, query, &envelope),
-        Err(VerifiedObjectRefusal::ObjectFormatMismatch)));
+    assert!(matches!(
+        verify_object_against_head(pin, query, &envelope),
+        Err(VerifiedObjectRefusal::ObjectFormatMismatch)
+    ));
 }
 
 #[test]
@@ -224,34 +314,63 @@ fn complete_canonical_frames_and_object_answers_are_required() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode_verified_object_envelope(&trailing).is_err());
-    assert!(decode_verified_object_envelope(&vec![0; MAX_VERIFIED_OBJECT_FRAME_BYTES + 1]).is_err());
-    let ref_answer = replace_answer(&envelope, VerifiedReadAnswerV2::RefMembership {
-        name: fgit_types::RefName::try_new(b"refs/heads/main").unwrap(),
-        oid: query, proof: Box::new(MerkleProof::new(0, 1, vec![])),
-    });
-    assert!(matches!(decode_verified_object_envelope(&encode_verified_read_envelope_v2(&ref_answer).unwrap()),
-        Err(VerifiedObjectRefusal::ObjectAnswerRequired)));
+    assert!(
+        decode_verified_object_envelope(&vec![0; MAX_VERIFIED_OBJECT_FRAME_BYTES + 1]).is_err()
+    );
+    let ref_answer = replace_answer(
+        &envelope,
+        VerifiedReadAnswerV2::RefMembership {
+            name: fgit_types::RefName::try_new(b"refs/heads/main").unwrap(),
+            oid: query,
+            proof: Box::new(MerkleProof::new(0, 1, vec![])),
+        },
+    );
+    assert!(matches!(
+        decode_verified_object_envelope(&encode_verified_read_envelope_v2(&ref_answer).unwrap()),
+        Err(VerifiedObjectRefusal::ObjectAnswerRequired)
+    ));
 }
 
 #[test]
 fn in_memory_envelopes_obey_proof_depth_and_configuration_allocation_bounds() {
     let query = oid(GitHashAlgorithm::Sha256, 0x22);
     let (pin, envelope) = fixture(GitHashAlgorithm::Sha256, 0, &[query], query, true);
-    let VerifiedReadAnswerV2::ObjectMembership { oid, witness, .. } = envelope.answer().clone() else { panic!() };
-    let huge = replace_answer(&envelope, VerifiedReadAnswerV2::ObjectMembership {
-        oid, witness,
-        proof: Box::new(MerkleProof::new(0, 1, vec![DigestBytes::try_new(&[0x11; 32]).unwrap(); 65])),
-    });
-    assert!(matches!(verify_object_against_head(pin, query, &huge),
-        Err(VerifiedObjectRefusal::BoundExceeded("object proof depth"))));
-    for rules in [vec![vec![b'x']; 4097], vec![vec![b'x'; 4097]], vec![vec![b'x'; 4096]; 65]] {
+    let VerifiedReadAnswerV2::ObjectMembership { oid, witness, .. } = envelope.answer().clone()
+    else {
+        panic!()
+    };
+    let huge = replace_answer(
+        &envelope,
+        VerifiedReadAnswerV2::ObjectMembership {
+            oid,
+            witness,
+            proof: Box::new(MerkleProof::new(
+                0,
+                1,
+                vec![DigestBytes::try_new(&[0x11; 32]).unwrap(); 65],
+            )),
+        },
+    );
+    assert!(matches!(
+        verify_object_against_head(pin, query, &huge),
+        Err(VerifiedObjectRefusal::BoundExceeded("object proof depth"))
+    ));
+    for rules in [
+        vec![vec![b'x']; 4097],
+        vec![vec![b'x'; 4097]],
+        vec![vec![b'x'; 4096]; 65],
+    ] {
         let mut configuration = envelope.configuration().unwrap().clone();
         configuration.hidden_ref_rules = rules;
         let oversized = VerifiedReadEnvelopeV2::new(
-            envelope.head().clone(), Some(configuration), envelope.answer().clone(),
+            envelope.head().clone(),
+            Some(configuration),
+            envelope.answer().clone(),
         );
-        assert!(matches!(verify_object_against_head(pin, query, &oversized),
-            Err(VerifiedObjectRefusal::BoundExceeded(_))));
+        assert!(matches!(
+            verify_object_against_head(pin, query, &oversized),
+            Err(VerifiedObjectRefusal::BoundExceeded(_))
+        ));
     }
 }
 
@@ -264,12 +383,24 @@ fn policy_successor_and_retained_history_remain_bound_to_the_exact_independent_h
     successor.policy_epoch = PolicyEpoch::try_new(successor.policy_epoch.get() + 1).unwrap();
     let successor_pin = authority_head_identity(&successor).unwrap();
     let successor = VerifiedReadEnvelopeV2::new_with_exact_configuration(
-        successor, envelope.exact_configuration().cloned(), envelope.answer().clone(),
+        successor,
+        envelope.exact_configuration().cloned(),
+        envelope.answer().clone(),
     );
-    assert!(verify_object_against_head(successor_pin, query, &successor).unwrap().present);
-    assert!(matches!(verify_object_against_head(original_pin, query, &successor),
-        Err(VerifiedObjectRefusal::HeadMismatch)));
-    assert!(verify_object_against_head(original_pin, query, &envelope).unwrap().present);
+    assert!(
+        verify_object_against_head(successor_pin, query, &successor)
+            .unwrap()
+            .present
+    );
+    assert!(matches!(
+        verify_object_against_head(original_pin, query, &successor),
+        Err(VerifiedObjectRefusal::HeadMismatch)
+    ));
+    assert!(
+        verify_object_against_head(original_pin, query, &envelope)
+            .unwrap()
+            .present
+    );
 }
 
 #[test]
@@ -277,7 +408,11 @@ fn cancellation_at_every_checkpoint_refuses_without_a_verified_result() {
     let format = GitHashAlgorithm::Sha256;
     for present in [false, true] {
         let query = oid(format, 0x22);
-        let objects = if present { vec![query] } else { vec![oid(format, 0x66)] };
+        let objects = if present {
+            vec![query]
+        } else {
+            vec![oid(format, 0x66)]
+        };
         let (_, original) = fixture(format, 0, &objects, query, true);
         let mut configuration = original.configuration().unwrap().clone();
         configuration.hidden_ref_rules = vec![
@@ -286,20 +421,27 @@ fn cancellation_at_every_checkpoint_refuses_without_a_verified_result() {
         ];
         let configuration_id = body_id(&CryptoBodyIdentity, &configuration).unwrap();
         let mut head = original.head().clone();
-        head.configuration_root = Digest::new(configuration_id.algorithm(), *configuration_id.digest());
+        head.configuration_root =
+            Digest::new(configuration_id.algorithm(), *configuration_id.digest());
         let pin = authority_head_identity(&head).unwrap();
-        let envelope = VerifiedReadEnvelopeV2::new(
-            head, Some(configuration), original.answer().clone(),
-        );
+        let envelope =
+            VerifiedReadEnvelopeV2::new(head, Some(configuration), original.answer().clone());
         let total = Cell::new(0);
         verify_object_against_head_while(pin, query, &envelope, &|| {
-            total.set(total.get() + 1); true
-        }).unwrap();
+            total.set(total.get() + 1);
+            true
+        })
+        .unwrap();
         for allowed in 0..total.get() {
             let polls = Cell::new(0);
-            assert!(matches!(verify_object_against_head_while(pin, query, &envelope, &|| {
-                let previous = polls.get(); polls.set(previous + 1); previous < allowed
-            }), Err(VerifiedObjectRefusal::Cancelled)));
+            assert!(matches!(
+                verify_object_against_head_while(pin, query, &envelope, &|| {
+                    let previous = polls.get();
+                    polls.set(previous + 1);
+                    previous < allowed
+                }),
+                Err(VerifiedObjectRefusal::Cancelled)
+            ));
         }
     }
 }

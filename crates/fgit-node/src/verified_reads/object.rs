@@ -5,17 +5,102 @@
 //! complete repository, with no canonical or caller-supplied hide rules.
 
 use super::{DisclosureScope, VerifiedReadServingRefusal};
+use crate::upload_visibility::{BundleVisibleGraph, bundle_visible_graph_bounded};
 use crate::{
-    AdmissionMaterializationRefusal, NodeRequestContext, OneNode, PackContextCheckpoint,
-    checkpoint_pack_context,
+    AdmissionMaterializationRefusal, MaterializedAdmission, NodeRequestContext, OneNode,
+    PackContextCheckpoint, VerifiedFabricPackSource, checkpoint_pack_context,
 };
 use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 use fgit_verified_read::{
-    ReadResponse, VerifiedReadCapability, VerifiedReadEnvelopeV2, VerifiedReadRefusal,
+    ObjectDisclosurePolicy, ReadResponse, RefDisclosurePolicy, VerifiedReadCapability,
+    VerifiedReadEnvelopeV2, VerifiedReadRefusal,
     object::{VerifiedObjectRefusal, verify_object_against_head_while},
 };
 use fgit_wire::visibility::RefVisibility;
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+/// An unknown query and a hidden admitted object must be indistinguishable.
+/// A partial view therefore permits positive answers only for reachable OIDs.
+/// Absence can be disclosed when the complete admitted set is visible; its
+/// ordered neighbours still pass the same policy individually.
+pub(super) struct ObjectDisclosureScope<'a> {
+    visible: &'a BTreeSet<GitOid>,
+    complete: bool,
+}
+
+impl<'a> ObjectDisclosureScope<'a> {
+    pub(super) fn new(visible: &'a BTreeSet<GitOid>, admitted: &BTreeSet<GitOid>) -> Self {
+        Self {
+            visible,
+            complete: visible == admitted,
+        }
+    }
+}
+
+impl ObjectDisclosurePolicy for ObjectDisclosureScope<'_> {
+    fn permits_object_disclosure(&self, oid: &GitOid) -> bool {
+        self.complete || self.visible.contains(oid)
+    }
+}
+
+/// Reuse the production native graph owner, including its required edge kinds,
+/// gitlink exclusion, object-byte/entry/edge limits and request cancellation.
+/// The cumulative admitted set constrains every edge; storage is never searched
+/// merely because a caller knows an otherwise undisclosed object identifier.
+pub(super) fn visible_graph(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    materialized: &MaterializedAdmission,
+    scope: &DisclosureScope<'_>,
+) -> Result<BundleVisibleGraph, VerifiedReadServingRefusal> {
+    let live = || request.is_live();
+    let exhaustion = Cell::new(None);
+    let source = VerifiedFabricPackSource {
+        fabric: &node.fabric,
+        object_format: node.object_format,
+        maximum_object_bytes: node
+            .selected_pack_limits
+            .max_object_bytes
+            .min(usize::try_from(node.max_object_bytes).unwrap_or(usize::MAX)),
+        database_context: request.authority(),
+        database_exhaustion: &exhaustion,
+        session_is_live: Some(&live),
+    };
+    let roots = materialized
+        .snapshot()
+        .refs
+        .iter()
+        .filter(|(name, _)| scope.permits_ref_disclosure(name))
+        .map(|(_, oid)| *oid);
+    let graph = bundle_visible_graph_bounded(
+        &source,
+        materialized.selected_closure().closure(),
+        roots,
+        &node.selected_pack_limits,
+        usize::MAX,
+    )
+    .map_err(|error| VerifiedReadServingRefusal::ObjectDisclosure(Box::new(error)))?;
+    checkpoint_disclosure(request)?;
+    Ok(graph)
+}
+
+/// Generic current and snapshot object responses retain the original request
+/// through graph traversal and proof construction, including unrestricted reads.
+pub(super) fn checkpoint_disclosure(
+    request: &NodeRequestContext,
+) -> Result<(), VerifiedReadServingRefusal> {
+    if request.is_live() {
+        Ok(())
+    } else {
+        Err(VerifiedReadServingRefusal::ObjectDisclosure(Box::new(
+            crate::NodePackMaterializationRefusal::Pack(Box::new(
+                fgit_pack::PackError::DeadlineExceeded.into(),
+            )),
+        )))
+    }
+}
 
 /// A refusal before a standalone object proof can be disclosed.
 #[derive(Debug)]
@@ -114,7 +199,7 @@ impl OneNode {
         let scope = DisclosureScope {
             snapshot: &materialized.snapshot().hidden_refs,
             current: visibility,
-            snapshot_refs: &materialized.snapshot().refs,
+            current_canonical: None,
         };
         checkpoint(request)?;
         let proof = self

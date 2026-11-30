@@ -79,9 +79,7 @@ impl OneNode {
                 let pending = &pending;
                 async move {
                     let (page, index) = self
-                        .read_pull_request_page_at_in(
-                            request, selected, after, limit, &[], visible,
-                        )
+                        .read_pull_request_page_at_in(request, selected, after, limit, &[], visible)
                         .await
                         .map_err(|error| PullRequestReadRefusal::Admission(Box::new(error)))?;
                     if let Some(index) = index

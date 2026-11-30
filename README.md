@@ -1128,10 +1128,11 @@ Every supported FrankenGit read will derive from an authenticated
 `RepositoryAuthorityHead`. The verified-read protocol will let a ref,
 object-membership, PR-state, or outcome answer carry a Merkle proof connecting
 it to a head the client verifies independently. The authenticated roots and
-bounded proof/verifier slices exist; public API integration, complete proof
-coverage, mirror/CDN serving, and product UX do not. When those surfaces land, a
-verifying client will trust the head chain rather than the serving cell. (Plan
-§18.7, backlog FG-037.)
+bounded proof/verifier slices now include standalone native, HTTP and MCP
+object proofs plus offline `fg verify-object` verification against an
+independently retained head. Complete proof coverage, mirror/CDN serving, and
+general product UX remain open. A verifying client authenticates its selected
+head independently of the serving cell. (Plan §18.7, backlog FG-037.)
 
 ### Time travel as a product primitive
 

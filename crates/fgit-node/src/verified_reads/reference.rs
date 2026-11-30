@@ -88,7 +88,7 @@ impl OneNode {
         let scope = DisclosureScope {
             snapshot: &materialized.snapshot().hidden_refs,
             current: visibility,
-            snapshot_refs: &materialized.snapshot().refs,
+            current_canonical: None,
         };
         if !scope.permits_ref_disclosure(reference) {
             return Err(VerifiedRefReadRefusal::RefUnavailable);

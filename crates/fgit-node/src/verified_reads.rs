@@ -14,6 +14,7 @@ pub use blob::VerifiedBlobReadRefusal;
 mod reference;
 pub use reference::VerifiedRefReadRefusal;
 mod object;
+use object::ObjectDisclosureScope;
 pub use object::VerifiedObjectReadRefusal;
 
 #[cfg(test)]
@@ -142,6 +143,8 @@ pub enum VerifiedReadServingRefusal {
     Materialization(Box<AdmissionMaterializationRefusal>),
     /// The exact selected head or outcome stream was invalid or unavailable.
     Outcome(Box<OutcomeFailure>),
+    /// The bounded visible graph could not authenticate object disclosure.
+    ObjectDisclosure(Box<crate::NodePackMaterializationRefusal>),
     /// The selected configuration did not make ref Merkle proofs available.
     RefLayoutUnavailable { layout: RootLayoutVersion },
     /// The selected configuration did not make object closure Merkle proofs available.
@@ -193,6 +196,12 @@ impl fmt::Display for VerifiedReadServingRefusal {
                 )
             }
             Self::Outcome(refusal) => write!(formatter, "verified-read outcome refused: {refusal}"),
+            Self::ObjectDisclosure(refusal) => {
+                write!(
+                    formatter,
+                    "verified-read object disclosure refused: {refusal}"
+                )
+            }
             Self::RefLayoutUnavailable { layout } => write!(
                 formatter,
                 "the selected {layout:?} layout does not admit ref membership proofs"
@@ -230,29 +239,27 @@ impl std::error::Error for VerifiedReadServingRefusal {}
 struct DisclosureScope<'a> {
     snapshot: &'a RefVisibility,
     current: &'a RefVisibility,
-    snapshot_refs: &'a std::collections::BTreeMap<RefName, GitOid>,
+    current_canonical: Option<&'a RefVisibility>,
+}
+
+impl DisclosureScope<'_> {
+    /// An unrestricted repository proof reader may inspect the cumulative
+    /// admitted set, including objects no longer reachable from current refs.
+    /// Any deny-policy scope instead requires an authenticated visible graph.
+    fn is_unrestricted(&self) -> bool {
+        self.snapshot.is_empty()
+            && self.current.is_empty()
+            && self.current_canonical.is_none_or(RefVisibility::is_empty)
+    }
 }
 
 impl RefDisclosurePolicy for DisclosureScope<'_> {
     fn permits_ref_disclosure(&self, name: &RefName) -> bool {
-        !self.snapshot.hides(name.as_bytes()) && !self.current.hides(name.as_bytes())
-    }
-}
-
-impl ObjectDisclosurePolicy for DisclosureScope<'_> {
-    fn permits_object_disclosure(&self, oid: &GitOid) -> bool {
-        let mut pointed_to_by_hidden = false;
-        let mut pointed_to_by_visible = false;
-        for (name, target) in self.snapshot_refs {
-            if target == oid {
-                if self.permits_ref_disclosure(name) {
-                    pointed_to_by_visible = true;
-                } else {
-                    pointed_to_by_hidden = true;
-                }
-            }
-        }
-        !(pointed_to_by_hidden && !pointed_to_by_visible)
+        !self.snapshot.hides(name.as_bytes())
+            && !self.current.hides(name.as_bytes())
+            && self
+                .current_canonical
+                .is_none_or(|policy| !policy.hides(name.as_bytes()))
     }
 }
 
@@ -284,10 +291,15 @@ impl OneNode {
             .materialize_admission_in(request)
             .await
             .map_err(|refusal| VerifiedReadServingRefusal::Materialization(Box::new(refusal)))?;
+        let scope = DisclosureScope {
+            snapshot: &materialized.snapshot().hidden_refs,
+            current: current_visibility,
+            current_canonical: None,
+        };
         self.serve_materialized_verified_read_in(
             request,
-            materialized,
-            current_visibility,
+            &materialized,
+            &scope,
             label,
             capability,
             query,
@@ -365,10 +377,32 @@ impl OneNode {
             )
             .await
             .map_err(|refusal| VerifiedReadServingRefusal::Materialization(Box::new(refusal)))?;
+        // A historical object query must not revive descendants of a ref
+        // hidden by the canonical policy now selected by this repository.
+        // This current read supplies only an additional deny policy: the
+        // answer, admitted set and proof still come from the exact old head.
+        let current_policy = if matches!(query, VerifiedReadQuery::Object(_)) {
+            Some(
+                self.materialize_admission_in(request)
+                    .await
+                    .map_err(|refusal| {
+                        VerifiedReadServingRefusal::Materialization(Box::new(refusal))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let scope = DisclosureScope {
+            snapshot: &materialized.snapshot().hidden_refs,
+            current: current_visibility,
+            current_canonical: current_policy
+                .as_ref()
+                .map(|current| &current.snapshot().hidden_refs),
+        };
         self.serve_materialized_verified_read_in(
             request,
-            materialized,
-            current_visibility,
+            &materialized,
+            &scope,
             label,
             capability,
             query,
@@ -403,29 +437,24 @@ impl OneNode {
     async fn serve_materialized_verified_read_in(
         &self,
         request: &NodeRequestContext,
-        materialized: MaterializedAdmission,
-        current_visibility: &RefVisibility,
+        materialized: &MaterializedAdmission,
+        scope: &DisclosureScope<'_>,
         label: ReadLabel,
         capability: VerifiedReadCapability,
         query: VerifiedReadQuery,
     ) -> Result<ServedVerifiedRead, VerifiedReadServingRefusal> {
         let head = materialized.basis().body().clone();
-        let scope = DisclosureScope {
-            snapshot: &materialized.snapshot().hidden_refs,
-            current: current_visibility,
-            snapshot_refs: &materialized.snapshot().refs,
-        };
         let response = match query {
             VerifiedReadQuery::Ref(name) => {
-                self.serve_ref_verified_read_in(request, &materialized, &scope, capability, name)
+                self.serve_ref_verified_read_in(request, materialized, scope, capability, name)
                     .await?
             }
             VerifiedReadQuery::Outcome(tx_id) => {
-                self.serve_outcome_verified_read_in(request, &materialized, capability, tx_id)
+                self.serve_outcome_verified_read_in(request, materialized, capability, tx_id)
                     .await?
             }
             VerifiedReadQuery::Object(oid) => {
-                self.serve_object_verified_read_in(request, &materialized, &scope, capability, oid)
+                self.serve_object_verified_read_in(request, materialized, scope, capability, oid)
                     .await?
             }
         };
@@ -783,9 +812,22 @@ impl OneNode {
         capability: VerifiedReadCapability,
         oid: GitOid,
     ) -> Result<ReadResponse, VerifiedReadServingRefusal> {
-        // Membership is a disclosure too. Check the scope before reading the
-        // closure, just as `authorize_object_absence` does for a negative answer.
-        if !scope.permits_object_disclosure(&oid) {
+        object::checkpoint_disclosure(request)?;
+        // A whole-repository reader retains cumulative-admission semantics:
+        // no current reachability or object placement replay is required.
+        // A scoped reader must instead authenticate the complete transitive
+        // graph beneath permitted refs before asking whether this OID exists.
+        let admitted = materialized.selected_closure().closure().objects();
+        let graph = if scope.is_unrestricted() {
+            None
+        } else {
+            Some(object::visible_graph(self, request, materialized, scope)?)
+        };
+        let visible = graph
+            .as_ref()
+            .map_or(admitted, |graph| graph.closure().objects());
+        let disclosed = ObjectDisclosureScope::new(visible, admitted);
+        if oid.algorithm() != self.object_format || !disclosed.permits_object_disclosure(&oid) {
             return Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
                 VerifiedReadRefusal::ObjectNotFoundOrUnauthorized,
             )));
@@ -805,7 +847,7 @@ impl OneNode {
             .objects()
             .contains(&oid);
 
-        if is_present {
+        let response = if is_present {
             match negotiate_response_mode(capability) {
                 VerifiedReadResponseMode::Unproven => Ok(ReadResponse::Unproven(Box::new(
                     UnprovenReadAnswer::Object { oid, present: true },
@@ -845,7 +887,7 @@ impl OneNode {
                 }
             }
         } else {
-            let absence = authorize_object_absence(scope, oid, |requested| {
+            let absence = authorize_object_absence(&disclosed, oid, |requested| {
                 materialized
                     .selected_closure()
                     .closure()
@@ -881,7 +923,7 @@ impl OneNode {
                                 VerifiedReadRefusal::ObjectLayout(Box::new(refusal)),
                             ))
                         })?;
-                    authorize_disclosed_neighbours(scope, &proof)?;
+                    authorize_disclosed_neighbours(&disclosed, &proof)?;
                     Ok(ReadResponse::VerifiedV2(Box::new(
                         VerifiedReadEnvelopeV2::new_with_exact_configuration(
                             head,
@@ -895,7 +937,9 @@ impl OneNode {
                     )))
                 }
             }
-        }
+        };
+        object::checkpoint_disclosure(request)?;
+        response
     }
 }
 
@@ -1008,7 +1052,7 @@ mod tests {
     use fgit_wire::visibility::RefVisibility;
 
     use super::{
-        DisclosureScope, OneNode, VerifiedReadCapability, VerifiedReadQuery,
+        ObjectDisclosureScope, OneNode, VerifiedReadCapability, VerifiedReadQuery,
         VerifiedReadServingRefusal, authorize_disclosed_neighbours,
     };
     use crate::{
@@ -1538,18 +1582,29 @@ mod tests {
     /// without this guard a caller authorized for one object learns up to two
     /// others by asking about a gap beside them.
     ///
-    /// The policy here is the production [`DisclosureScope`], not a stand-in:
-    /// an object is disclosable unless every ref pointing at it is hidden. The
-    /// first two assertions establish that the policy actually discriminates
-    /// between these two objects, because a guard tested against a policy that
-    /// permits everything would pass while checking nothing.
+    /// The policy here is the production [`ObjectDisclosureScope`]. Its
+    /// selected visible set comes from the independently verified graph. This
+    /// unit case isolates every witness arm; the native graph regressions
+    /// separately prove that hidden ancestors, trees and blobs never enter it.
+    #[test]
+    fn object_disclosure_requires_a_visible_graph_and_complete_scope_for_absence() {
+        let visible = GitOid::Sha1(GitOidSha1::from_bytes([1; 20]));
+        let hidden = GitOid::Sha1(GitOidSha1::from_bytes([2; 20]));
+        let missing = GitOid::Sha1(GitOidSha1::from_bytes([3; 20]));
+        let admitted = BTreeSet::from([visible, hidden]);
+        let partial = BTreeSet::from([visible]);
+        let scope = ObjectDisclosureScope::new(&partial, &admitted);
+        assert!(scope.permits_object_disclosure(&visible));
+        assert!(!scope.permits_object_disclosure(&hidden));
+        assert!(!scope.permits_object_disclosure(&missing));
+        let complete = ObjectDisclosureScope::new(&admitted, &admitted);
+        assert!(complete.permits_object_disclosure(&missing));
+    }
+
     #[test]
     fn absence_proof_neighbours_are_authorized_before_they_are_disclosed() {
         fn oid(seed: u8) -> GitOid {
             GitOid::Sha1(GitOidSha1::from_bytes([seed; GitOidSha1::LEN]))
-        }
-        fn name(text: &str) -> RefName {
-            RefName::try_new(text.as_bytes()).expect("an admissible ref name")
         }
         fn neighbour(seed: u8, index: usize) -> Box<ObjectClosureNeighbour> {
             Box::new(ObjectClosureNeighbour::new(
@@ -1560,20 +1615,9 @@ mod tests {
 
         let open = oid(0x20);
         let closed = oid(0x30);
-        let mut refs = BTreeMap::new();
-        refs.insert(name("refs/heads/open"), open);
-        refs.insert(name("refs/secret/closed"), closed);
-
-        let mut snapshot = RefVisibility::new();
-        snapshot
-            .push_rule(b"refs/secret/closed", &WireLimits::default())
-            .expect("an exact name is a valid hide rule");
-        let current = RefVisibility::new();
-        let scope = DisclosureScope {
-            snapshot: &snapshot,
-            current: &current,
-            snapshot_refs: &refs,
-        };
+        let visible = BTreeSet::from([open]);
+        let admitted = BTreeSet::from([open, closed]);
+        let scope = ObjectDisclosureScope::new(&visible, &admitted);
 
         // The policy discriminates. Without this the rest proves nothing.
         assert!(

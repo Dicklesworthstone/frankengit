@@ -88,9 +88,7 @@ fn exact_basis_pr_reader_reuses_verified_payload_coordinates_and_preserves_the_r
         let cold_reads = immutable_reads(&node) - before;
         assert_eq!(cold, expected);
         let index = index.expect("cold complete replay can retain coordinates");
-        assert!(
-            index.retained_bytes() <= node.aggregate_history_index_cache().index_budget(&node)
-        );
+        assert!(index.retained_bytes() <= node.aggregate_history_index_cache().index_budget(&node));
         assert_eq!(node.aggregate_history_index_cache().test_builds(), 0);
         node.retain_pull_request_history_in(&request, Some(index));
         assert_eq!(node.aggregate_history_index_cache().test_builds(), 1);
@@ -110,7 +108,10 @@ fn exact_basis_pr_reader_reuses_verified_payload_coordinates_and_preserves_the_r
             .unwrap();
         let warm_reads = immutable_reads(&node) - before;
         assert_eq!(warm, expected);
-        assert!(index.is_none(), "same-head reuse does not rebuild coordinates");
+        assert!(
+            index.is_none(),
+            "same-head reuse does not rebuild coordinates"
+        );
         assert!(
             warm_reads < cold_reads,
             "warm {warm_reads} immutable reads must avoid unrelated cold payload reads {cold_reads}"
@@ -175,7 +176,11 @@ fn search_builds_and_extends_coordinates_without_moving_pinned_results_or_disclo
             .lookup(&node, HistoryKind::PullRequests, changed.source_head)
             .unwrap();
         assert_eq!(search(&node, &query, Some(old.source_head)), old);
-        assert_eq!(cache.test_builds(), 2, "old pages cannot evict the new head");
+        assert_eq!(
+            cache.test_builds(),
+            2,
+            "old pages cannot evict the new head"
+        );
 
         let compiled = query.clone().compile().unwrap();
         let parameters = SearchRequest {
@@ -191,9 +196,7 @@ fn search_builds_and_extends_coordinates_without_moving_pinned_results_or_disclo
         let request = node.request_context();
         let hidden_page = node
             .runtime()
-            .block_on(node.search_pull_requests_in(
-                &request, &hidden, &compiled, parameters,
-            ))
+            .block_on(node.search_pull_requests_in(&request, &hidden, &compiled, parameters))
             .unwrap();
         assert!(hidden_page.pull_requests.is_empty());
         assert_eq!(hidden_page.scanned, 0);
@@ -333,7 +336,9 @@ fn candidate_validation_reuses_existing_coordinates_without_installing_partial_w
         let cold = node
             .runtime()
             .block_on(node.validate_pull_request_preparation_in(
-                &node.request_context(), &subject, &RefVisibility::new(),
+                &node.request_context(),
+                &subject,
+                &RefVisibility::new(),
             ))
             .unwrap();
         let cold_reads = immutable_reads(&node) - before;
@@ -345,7 +350,9 @@ fn candidate_validation_reuses_existing_coordinates_without_installing_partial_w
         let warm = node
             .runtime()
             .block_on(node.validate_pull_request_preparation_in(
-                &node.request_context(), &subject, &RefVisibility::new(),
+                &node.request_context(),
+                &subject,
+                &RefVisibility::new(),
             ))
             .unwrap();
         let warm_reads = immutable_reads(&node) - before;
@@ -358,7 +365,9 @@ fn candidate_validation_reuses_existing_coordinates_without_installing_partial_w
         assert!(matches!(
             node.runtime()
                 .block_on(node.validate_pull_request_preparation_in(
-                    &node.request_context(), &stale, &RefVisibility::new(),
+                    &node.request_context(),
+                    &stale,
+                    &RefVisibility::new(),
                 )),
             Err(crate::NodeWorkspaceRefusal::StaleWorkspaceBase)
         ));
@@ -379,7 +388,12 @@ fn cancellation_after_a_valid_page_discards_its_uninstalled_coordinates() {
         let (expected, index) = node
             .runtime()
             .block_on(node.read_pull_request_page_at_in(
-                &request, selected.basis(), 0, 100, &[], &|_, _| true,
+                &request,
+                selected.basis(),
+                0,
+                100,
+                &[],
+                &|_, _| true,
             ))
             .unwrap();
         assert!(index.is_some());
@@ -399,7 +413,9 @@ fn zero_or_insufficient_optional_custody_preserves_native_search_results() {
         for bytes in [0, 1] {
             let scratch = Scratch::new();
             let (mut node, _) = OneNode::init(
-                scratch.config(format).with_aggregate_history_index_cache_bytes(bytes),
+                scratch
+                    .config(format)
+                    .with_aggregate_history_index_cache_bytes(bytes),
             )
             .unwrap();
             node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -410,7 +426,12 @@ fn zero_or_insufficient_optional_custody_preserves_native_search_results() {
             let (expected, index) = node
                 .runtime()
                 .block_on(node.read_pull_request_page_at_in(
-                    &request, selected.basis(), 0, 100, &[], &|_, _| true,
+                    &request,
+                    selected.basis(),
+                    0,
+                    100,
+                    &[],
+                    &|_, _| true,
                 ))
                 .unwrap();
             assert!(index.is_none());

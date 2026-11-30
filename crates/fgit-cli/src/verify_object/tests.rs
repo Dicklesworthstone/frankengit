@@ -12,7 +12,8 @@ impl Scratch {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "fg-verify-object-command-{}-{}", std::process::id(),
+            "fg-verify-object-command-{}-{}",
+            std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
@@ -20,17 +21,24 @@ impl Scratch {
     }
 }
 impl Drop for Scratch {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn arguments(proof: &Proof) -> Vec<String> {
     vec![
-        "--input".into(), "proof.bin".into(),
-        "--trusted-head".into(), head_token(proof.head),
-        "--oid".into(), format!("{}:{}", proof.oid.algorithm().as_str(), proof.oid),
+        "--input".into(),
+        "proof.bin".into(),
+        "--trusted-head".into(),
+        head_token(proof.head),
+        "--oid".into(),
+        format!("{}:{}", proof.oid.algorithm().as_str(), proof.oid),
     ]
 }
-fn selected(proof: &Proof) -> Options { options::parse(&arguments(proof)).unwrap() }
+fn selected(proof: &Proof) -> Options {
+    options::parse(&arguments(proof)).unwrap()
+}
 
 #[test]
 fn membership_and_absence_emit_exact_typed_object_receipts_in_both_hash_domains() {
@@ -55,7 +63,9 @@ fn membership_and_absence_emit_exact_typed_object_receipts_in_both_hash_domains(
                 "\"read_only\":true".to_owned(),
                 "\"freshness_verified\":false".to_owned(),
                 "\"reachability_verified\":false".to_owned(),
-            ] { assert!(text.contains(&field), "missing {field}: {text}"); }
+            ] {
+                assert!(text.contains(&field), "missing {field}: {text}");
+            }
         }
     }
 }
@@ -76,12 +86,19 @@ fn substituted_head_object_domain_or_frame_never_emits_claimed_metadata() {
         for present in [false, true] {
             let proof = proof(format, present);
             let mut options = selected(&proof);
-            options.head = fgit_authority::authority_head_identity(&fgit_codec::harness::genesis_head()).unwrap();
+            options.head =
+                fgit_authority::authority_head_identity(&fgit_codec::harness::genesis_head())
+                    .unwrap();
             refuses_without_output(&options, &proof.bytes, "verification_refused");
             options = selected(&proof);
-            options.object_id = GitOid::from_hex(format, &"55".repeat(format.digest_len())).unwrap();
+            options.object_id =
+                GitOid::from_hex(format, &"55".repeat(format.digest_len())).unwrap();
             refuses_without_output(&options, &proof.bytes, "verification_refused");
-            let other = if format == GitHashAlgorithm::Sha1 { GitHashAlgorithm::Sha256 } else { GitHashAlgorithm::Sha1 };
+            let other = if format == GitHashAlgorithm::Sha1 {
+                GitHashAlgorithm::Sha256
+            } else {
+                GitHashAlgorithm::Sha1
+            };
             options.object_id = GitOid::from_hex(other, &"37".repeat(other.digest_len())).unwrap();
             refuses_without_output(&options, &proof.bytes, "verification_refused");
             let options = selected(&proof);
@@ -91,11 +108,19 @@ fn substituted_head_object_domain_or_frame_never_emits_claimed_metadata() {
             assert!(publish_verified_while(&options, &altered, &|| true, &mut output).is_err());
             assert!(output.is_empty());
             refuses_without_output(&options, b"unproven object lookup", "invalid_envelope");
-            refuses_without_output(&options, &proof.bytes[..proof.bytes.len()-1], "invalid_envelope");
+            refuses_without_output(
+                &options,
+                &proof.bytes[..proof.bytes.len() - 1],
+                "invalid_envelope",
+            );
             let mut trailing = proof.bytes.clone();
             trailing.push(0);
             refuses_without_output(&options, &trailing, "invalid_envelope");
-            refuses_without_output(&options, &vec![0; MAX_VERIFIED_OBJECT_FRAME_BYTES+1], "invalid_envelope");
+            refuses_without_output(
+                &options,
+                &vec![0; MAX_VERIFIED_OBJECT_FRAME_BYTES + 1],
+                "invalid_envelope",
+            );
         }
     }
 }
@@ -107,30 +132,56 @@ fn input_pin_and_typed_query_are_mandatory_without_network_or_authority_override
     let parsed = options::parse(&base).unwrap();
     assert_eq!(parsed.head, proof.head);
     assert_eq!(parsed.object_id, proof.oid);
-    for (range, code) in [(0..2, "input_required"), (2..4, "trusted_head_required"), (4..6, "object_id_required")] {
+    for (range, code) in [
+        (0..2, "input_required"),
+        (2..4, "trusted_head_required"),
+        (4..6, "object_id_required"),
+    ] {
         let mut missing = base.clone();
         missing.drain(range);
         assert_eq!(options::parse(&missing).unwrap_err().kind, code);
         assert_eq!(run(&missing).unwrap_err().kind, code);
     }
     for tail in [
-        vec!["--input", "other.bin"], vec!["--trusted-head", "alg:1:ff"],
-        vec!["--oid", "sha1:ff"], vec!["--url", "http://127.0.0.1:8123/repo.git"],
-        vec!["--token-file", "credentials"], vec!["--output", "file"], vec!["--principal", "admin"],
+        vec!["--input", "other.bin"],
+        vec!["--trusted-head", "alg:1:ff"],
+        vec!["--oid", "sha1:ff"],
+        vec!["--url", "http://127.0.0.1:8123/repo.git"],
+        vec!["--token-file", "credentials"],
+        vec!["--output", "file"],
+        vec!["--principal", "admin"],
     ] {
         let mut invalid = base.clone();
         invalid.extend(tail.into_iter().map(str::to_owned));
         assert!(options::parse(&invalid).is_err());
     }
-    for invalid in ["sha1:ff", "sha256:zz", "SHA256:37", "sha256:", "sha256:0", "latest",
-        &format!("sha256:{}", "AB".repeat(32)), &format!("sha1:{}", "37".repeat(32)),
-        &"37".repeat(32), &format!("sha256:{}", "37".repeat(33))] {
+    for invalid in [
+        "sha1:ff",
+        "sha256:zz",
+        "SHA256:37",
+        "sha256:",
+        "sha256:0",
+        "latest",
+        &format!("sha256:{}", "AB".repeat(32)),
+        &format!("sha1:{}", "37".repeat(32)),
+        &"37".repeat(32),
+        &format!("sha256:{}", "37".repeat(33)),
+    ] {
         let mut args = base.clone();
         args[5] = invalid.into();
         assert_eq!(options::parse(&args).unwrap_err().kind, "invalid_object_id");
     }
-    for invalid in ["latest", "alg:0:ab", "alg:01:ab", "alg:+1:ab", "alg:1:AB", "alg:1:", "alg:1:abc"] {
-        let mut pin = base.clone(); pin[3] = invalid.into();
+    for invalid in [
+        "latest",
+        "alg:0:ab",
+        "alg:01:ab",
+        "alg:+1:ab",
+        "alg:1:AB",
+        "alg:1:",
+        "alg:1:abc",
+    ] {
+        let mut pin = base.clone();
+        pin[3] = invalid.into();
         assert!(options::parse(&pin).is_err());
     }
 }

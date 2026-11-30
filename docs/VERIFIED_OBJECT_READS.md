@@ -69,6 +69,33 @@ repository proof-read permission covers these witnesses and any ordered
 absence neighbours. Future witness fields must preserve that disclosure
 contract.
 
+### Generic scoped verified reads
+
+The lower-level `serve_current_verified_read_in` and
+`serve_snapshot_verified_read_in` APIs also accept deny-only visibility scopes.
+Their object answers keep the same cumulative-admission proof claim. An
+unrestricted scope can prove retained objects after refs move or disappear,
+without replaying Git objects or requiring readable local placements.
+
+When any intersected policy contains rules, those generic APIs authorize
+disclosure through the complete verified native graph beneath permitted refs.
+Hidden-only tips, ancestors, trees and blobs are unavailable; a shared ancestor
+remains eligible through a visible ref. Unknown IDs and undisclosed admitted
+IDs receive the same refusal when the visible graph is incomplete relative to
+the admitted set. Every neighbour in an absence witness passes the same gate.
+Graph limits, unreadable metadata and cancellation refuse rather than
+manufacturing absence. These checks apply to unproven object answers too.
+
+Historical generic object queries keep their original head, refs and admitted
+set, while intersecting their original policy with the caller's current deny
+scope and the current canonical deny policy. A newly hidden ref cannot be
+reopened by supplying its old receipt. A newly visible ref does not expand the
+old snapshot's roots. This is a server disclosure check, not an additional
+portable reachability claim in the envelope.
+
+The standalone native/HTTP/MCP profile above continues to reject every
+nonempty visibility policy before query, domain, head or layout comparisons.
+
 ## HTTP
 
 With the source service enabled and a permitted credential:

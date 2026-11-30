@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId,
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid,
+    RepositoryAuthorityHeadId,
 };
 
 use super::{Error, USAGE};
@@ -25,10 +26,8 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
     }
     let mut fields = BTreeMap::new();
     for pair in arguments.chunks_exact(2) {
-        if !matches!(
-            pair[0].as_str(),
-            "--input" | "--trusted-head" | "--oid"
-        ) || pair[1].is_empty()
+        if !matches!(pair[0].as_str(), "--input" | "--trusted-head" | "--oid")
+            || pair[1].is_empty()
             || fields.insert(pair[0].as_str(), pair[1].as_str()).is_some()
         {
             return Err(Error::new(
@@ -44,7 +43,10 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
         )
     })?)?;
     let object_id = object_id(fields.remove("--oid").ok_or_else(|| {
-        Error::new("object_id_required", "supply the exact typed --oid independently of the proof")
+        Error::new(
+            "object_id_required",
+            "supply the exact typed --oid independently of the proof",
+        )
     })?)?;
     let input = PathBuf::from(fields.remove("--input").ok_or_else(|| {
         Error::new(
@@ -119,7 +121,12 @@ fn head(text: &str) -> Result<RepositoryAuthorityHeadId, Error> {
 }
 
 fn object_id(text: &str) -> Result<GitOid, Error> {
-    let invalid = || Error::new("invalid_object_id", "expected sha1:<40 lowercase hex> or sha256:<64 lowercase hex>");
+    let invalid = || {
+        Error::new(
+            "invalid_object_id",
+            "expected sha1:<40 lowercase hex> or sha256:<64 lowercase hex>",
+        )
+    };
     let (format, digest) = text.split_once(':').ok_or_else(invalid)?;
     let format = match format {
         "sha1" => GitHashAlgorithm::Sha1,
@@ -127,7 +134,9 @@ fn object_id(text: &str) -> Result<GitOid, Error> {
         _ => return Err(invalid()),
     };
     if digest.len() != format.digest_len() * 2
-        || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         return Err(invalid());
     }

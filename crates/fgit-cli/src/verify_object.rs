@@ -123,15 +123,16 @@ fn publish_verified_while(
         ));
     }
     let envelope = decoded.map_err(|error| Error::new("invalid_envelope", error.to_string()))?;
-    let verified = verify_object_against_head_while(options.head, options.object_id, &envelope, live)
-        .map_err(|error| {
-            let kind = if matches!(error, VerifiedObjectRefusal::Cancelled) {
-                "deadline_exceeded"
-            } else {
-                "verification_refused"
-            };
-            Error::new(kind, error.to_string())
-        })?;
+    let verified =
+        verify_object_against_head_while(options.head, options.object_id, &envelope, live)
+            .map_err(|error| {
+                let kind = if matches!(error, VerifiedObjectRefusal::Cancelled) {
+                    "deadline_exceeded"
+                } else {
+                    "verification_refused"
+                };
+                Error::new(kind, error.to_string())
+            })?;
     if !live() {
         return Err(Error::after_verification(
             "deadline_exceeded",

@@ -191,9 +191,7 @@ impl OneNode {
             })
         };
         let (page, index) = self
-            .read_pull_request_page_at_in(
-                request, &selected, after, limit, labels, &visible,
-            )
+            .read_pull_request_page_at_in(request, &selected, after, limit, labels, &visible)
             .await
             .map_err(|error| PullRequestReadRefusal::Admission(Box::new(error)))?;
         self.retain_pull_request_history_in(request, index);

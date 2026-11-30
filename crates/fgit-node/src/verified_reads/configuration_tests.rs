@@ -794,3 +794,130 @@ fn scoped_http_proofs_support_exact_2_2_without_broadening_sponsored_routes() {
     );
     node.shutdown().unwrap();
 }
+
+#[test]
+fn current_canonical_hide_policy_closes_old_object_snapshots_after_cold_reopen() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let (node, _) = configured_node(&scratch, format, 2, false);
+        let source = publish_source(&node);
+        let old = authenticated(&node);
+        let original_head = old.body().unwrap();
+        let original_id = authority_head_id(&original_head).unwrap();
+        let retained = node
+            .runtime()
+            .block_on(node.verified_object_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                &source.blob,
+                original_id,
+            ))
+            .unwrap();
+        let request = node.request_context();
+        let policy = HiddenRefPolicyBody {
+            rules: vec![reference().as_bytes().to_vec()],
+        };
+        let hidden_head = node
+            .runtime()
+            .block_on(
+                fgit_admission::merge::native::protection::publish_hidden_ref_policy_async(
+                    &node.authority,
+                    request.authority(),
+                    &node.head_key,
+                    node.tenant_id(),
+                    Some(&policy),
+                    fgit_codec::harness::tx_id(),
+                ),
+            )
+            .unwrap();
+        assert_ne!(hidden_head, original_id);
+        let assert_closed = |node: &OneNode| {
+            let unknown = git_object_id(format, GitObjectKind::Blob, b"never admitted");
+            for oid in source.objects.iter().copied().chain([unknown]) {
+                assert!(matches!(
+                    node.runtime().block_on(node.verified_object_in(
+                        &node.request_context(),
+                        &RefVisibility::new(),
+                        &oid,
+                        hidden_head,
+                    )),
+                    Err(super::VerifiedObjectReadRefusal::ObjectUnavailable)
+                ));
+                let historical = node
+                    .runtime()
+                    .block_on(node.serve_snapshot_verified_read_in(
+                        &node.request_context(),
+                        old.receipt(),
+                        &RefVisibility::new(),
+                        ReadLabel::snapshot(),
+                        VerifiedReadCapability::EnvelopeV2,
+                        VerifiedReadQuery::Object(oid),
+                    ));
+                assert!(
+                    matches!(
+                        historical,
+                        Err(VerifiedReadServingRefusal::VerifiedRead(error))
+                            if *error == VerifiedReadRefusal::ObjectNotFoundOrUnauthorized
+                    ),
+                    "an old head receipt must not bypass the current canonical deny policy"
+                );
+            }
+            assert_eq!(
+                authority_head_id(&authenticated(node).body().unwrap()).unwrap(),
+                hidden_head
+            );
+        };
+        assert_closed(&node);
+        node.shutdown().unwrap();
+        let node = reopen(scratch.config(format));
+        assert_closed(&node);
+        // A policy change prevents a new disclosure; it cannot undo an
+        // already disclosed and independently retained cryptographic fact.
+        assert_eq!(
+            verify_envelope_v2(&PinnedAuthorityHead::new(original_head), &retained),
+            Ok(VerifiedMembership::Object)
+        );
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn standalone_object_proofs_carry_admission_through_metadata_and_checkpoint_reopen() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let (node, _) = configured_node(&scratch, format, 2, false);
+        let source = publish_source(&node);
+        let assert_member = |node: &OneNode| {
+            let selected = authenticated(node).body().unwrap();
+            let expected = authority_head_id(&selected).unwrap();
+            let proof = node
+                .runtime()
+                .block_on(node.verified_object_in(
+                    &node.request_context(),
+                    &RefVisibility::new(),
+                    &source.blob,
+                    expected,
+                ))
+                .unwrap();
+            assert_eq!(
+                verify_envelope_v2(&PinnedAuthorityHead::new(selected), &proof),
+                Ok(VerifiedMembership::Object)
+            );
+            expected
+        };
+        let original = assert_member(&node);
+        node.runtime()
+            .block_on(node.checkpoint_outcomes_in(&node.request_context(), Default::default()))
+            .unwrap();
+        let token = format!("fgagent_{}", "b".repeat(64));
+        let issued = grant(&node, SOURCE_READ);
+        credential(&node, &token, issued, false);
+        credential(&node, &token, issued, true);
+        let current = assert_member(&node);
+        assert_ne!(current, original);
+        node.shutdown().unwrap();
+        let node = reopen(scratch.config(format));
+        assert_eq!(assert_member(&node), current);
+        node.shutdown().unwrap();
+    }
+}
