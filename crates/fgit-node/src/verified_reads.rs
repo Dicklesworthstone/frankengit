@@ -13,6 +13,8 @@ mod blob;
 pub use blob::VerifiedBlobReadRefusal;
 mod reference;
 pub use reference::VerifiedRefReadRefusal;
+mod object;
+pub use object::VerifiedObjectReadRefusal;
 
 #[cfg(test)]
 mod configuration_tests;

@@ -41,6 +41,17 @@ Pinned stock Git 2.54.0 also mirrored this project’s 5.35 GB history over raw 
 
 For source search, `fg search --progressive` and the authenticated HTTP endpoint stream authorized lexical, path and symbol matches first, followed by ranked excerpts from the same snapshot. Clients retain the initial matches when refinement exhausts its budget. See [progressive source context](docs/SOURCE_CONTEXT.md#progressive-ranked-context) for the command, endpoint and response format.
 
+Standalone object proofs are available through authenticated HTTP and MCP for
+repositories initialized with `--root-layout authority-object-merkle-v2`.
+Clients supply an independently trusted authority head and exact SHA-1 or SHA-256
+object ID, then use `fg verify-object` to verify the original binary proof offline.
+The result establishes membership or absence in that head's cumulative admitted
+object set; it does not establish current ref reachability, stored content or
+freshness. Public proof reads refuse any hidden-ref policy because closure and
+absence-neighbor witnesses can reveal hidden object identities. See the
+[verified-object guide](docs/VERIFIED_OBJECT_READS.md) for enablement, limits,
+agent grants and the complete client flow.
+
 The checked-in `fgit-cli` library contains a narrow, configuration-free one-node
 surface for exercising the same authority, admission, and object-selection
 abstractions the finished system will use. It does not consult a configuration

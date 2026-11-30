@@ -424,4 +424,5 @@ fn sponsored_http_verified_blob_retains_operation_deadline_egress_and_current_re
     fixture.selected.nodes.close().unwrap();
 }
 
+mod verified_object;
 mod verified_ref;

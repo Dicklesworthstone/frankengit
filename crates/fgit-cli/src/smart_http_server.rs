@@ -291,6 +291,15 @@ Use fg verify-read with a separately trusted head to check the complete response
 Original tree witnesses include sibling entries within the authorized ref.
 See docs/VERIFIED_BLOB_READS.md for byte limits and the complete client flow.
 
+Standalone object membership/absence proofs use the same read gate:
+  GET /api/v1/source/verified-object?object_format=sha256&object_id=HEX&expected_head=PIN
+All three selectors are required. The exact native ID and independently trusted
+head bind a complete V2 binary proof of cumulative object admission, not current
+ref reachability or stored content. Only authority-object-merkle-v2 is supported;
+any hidden-ref policy refuses. Sponsored agents need source-verified-read.
+Use fg verify-object to verify the original response offline. See
+docs/VERIFIED_OBJECT_READS.md for limits, refusal behavior and the client flow.
+
 The independently enabled queue API uses queues-read/queues-write:
   GET /api/v1/queues[?limit=50&after=N&expected_head=TOKEN]
   GET /api/v1/queues/N[?expected_head=TOKEN]

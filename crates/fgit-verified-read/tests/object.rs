@@ -303,3 +303,64 @@ fn cancellation_at_every_checkpoint_refuses_without_a_verified_result() {
         }
     }
 }
+
+#[test]
+fn older_root_layouts_cannot_supply_standalone_authority_bound_object_proofs() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let query = oid(format, 0x22);
+        let (_, original) = fixture(format, 0, &[query], query, true);
+        for layout in [
+            RootLayoutVersion::LegacyWholeBody,
+            RootLayoutVersion::RefStateMerkleV1,
+            RootLayoutVersion::RefStateAndObjectClosureMerkleV1,
+            RootLayoutVersion::RefStateMerkleV2,
+            RootLayoutVersion::RefStateAndObjectClosureMerkleV2,
+        ] {
+            let mut configuration = original.configuration().unwrap().clone();
+            configuration.root_layout = layout;
+            let id = body_id(&CryptoBodyIdentity, &configuration).unwrap();
+            let mut head = original.head().clone();
+            head.configuration_root = Digest::new(id.algorithm(), *id.digest());
+            let pin = authority_head_identity(&head).unwrap();
+            let envelope =
+                VerifiedReadEnvelopeV2::new(head, Some(configuration), original.answer().clone());
+            assert!(verify_object_against_head(pin, query, &envelope).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_valid_ref_proof_cannot_satisfy_an_independently_pinned_object_query() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let query = oid(format, 0x22);
+        let (_, original) = fixture(format, 3, &[], query, false);
+        let name = fgit_types::RefName::try_new(b"refs/heads/main").unwrap();
+        let entries = [(name.clone(), query)];
+        let mut head = original.head().clone();
+        head.ref_root = ref_state_merkle_root_v2(&entries, Some(&name)).unwrap();
+        let pin = authority_head_identity(&head).unwrap();
+        let (tip, proof) =
+            fgit_crypto::ref_state_membership_proof_v2(&entries, Some(&name), &name).unwrap();
+        let envelope = VerifiedReadEnvelopeV2::new_with_exact_configuration(
+            head,
+            original.exact_configuration().cloned(),
+            VerifiedReadAnswerV2::RefMembership {
+                name,
+                oid: tip,
+                proof: Box::new(proof),
+            },
+        );
+        assert_eq!(
+            fgit_verified_read::verify_envelope_v2(
+                &fgit_verified_read::PinnedAuthorityHead::new(envelope.head().clone()),
+                &envelope,
+            )
+            .unwrap(),
+            fgit_verified_read::VerifiedMembership::Ref,
+        );
+        assert!(matches!(
+            verify_object_against_head(pin, query, &envelope),
+            Err(VerifiedObjectRefusal::ObjectAnswerRequired),
+        ));
+    }
+}

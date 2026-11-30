@@ -26,6 +26,7 @@ pub(super) mod review;
 mod symbols;
 mod tags;
 mod verified_blob;
+mod verified_object;
 mod verified_ref;
 
 use super::issues::{ApiError, Reply as JsonReply, read_form};
@@ -64,9 +65,13 @@ enum RequestKind<'a> {
     Bundle(bundles::Request<'a>),
     VerifiedBlob(verified_blob::Request<'a>),
     VerifiedRef(verified_ref::Request<'a>),
+    VerifiedObject(verified_object::Request<'a>),
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(envelope: &Envelope<'a>) -> Result<Self, ApiError> {
+        if let Some(request) = verified_object::Request::parse(envelope)? {
+            return Ok(Self(RequestKind::VerifiedObject(request)));
+        }
         if let Some(request) = verified_ref::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedRef(request)));
         }
@@ -139,7 +144,9 @@ impl<'a> Request<'a> {
             | RequestKind::Indexed(_)
             | RequestKind::Symbols(_)
             | RequestKind::Retrieval(_) => false,
-            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_) => false,
+            RequestKind::VerifiedBlob(_)
+            | RequestKind::VerifiedRef(_)
+            | RequestKind::VerifiedObject(_) => false,
             RequestKind::Bundle(request) => request.is_mutation(),
             RequestKind::Rebase(request) => request.is_mutation(),
             RequestKind::Change(request) => request.is_mutation(),
@@ -175,9 +182,9 @@ impl<'a> Request<'a> {
             } else {
                 SOURCE_CANDIDATES
             }),
-            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_) => {
-                Some(SOURCE_VERIFIED_READ)
-            }
+            RequestKind::VerifiedBlob(_)
+            | RequestKind::VerifiedRef(_)
+            | RequestKind::VerifiedObject(_) => Some(SOURCE_VERIFIED_READ),
             RequestKind::Initial(_)
             | RequestKind::Replay(_)
             | RequestKind::Rebase(_)
@@ -187,7 +194,9 @@ impl<'a> Request<'a> {
     fn requires_verified_read(&self) -> bool {
         matches!(
             &self.0,
-            RequestKind::VerifiedBlob(_) | RequestKind::VerifiedRef(_)
+            RequestKind::VerifiedBlob(_)
+                | RequestKind::VerifiedRef(_)
+                | RequestKind::VerifiedObject(_)
         )
     }
     fn is_branch_creation(&self) -> bool {
@@ -238,6 +247,7 @@ impl<'a> Request<'a> {
             RequestKind::Rebase(request) => request.repository_route,
             RequestKind::VerifiedBlob(request) => request.repository_route,
             RequestKind::VerifiedRef(request) => request.repository_route,
+            RequestKind::VerifiedObject(request) => request.repository_route,
         }
     }
 }
@@ -251,6 +261,7 @@ enum ReplyBody {
     BundleExport(bundles::Export),
     VerifiedBlob(verified_blob::Reply),
     VerifiedRef(verified_ref::Reply),
+    VerifiedObject(verified_object::Reply),
     Archive(archive::Reply),
 }
 impl Reply {
@@ -278,6 +289,7 @@ impl Reply {
             ReplyBody::BundleExport(reply) => reply.send(writer, version),
             ReplyBody::VerifiedBlob(reply) => reply.send(writer, version),
             ReplyBody::VerifiedRef(reply) => reply.send(writer, version),
+            ReplyBody::VerifiedObject(reply) => reply.send(writer, version),
             ReplyBody::Archive(reply) => reply.send(writer, version),
         }
     }
@@ -440,6 +452,17 @@ pub(super) fn execute(
     admission_deadline: &GitDaemonSessionDeadline,
 ) -> Result<Reply, ApiError> {
     let request = match &request.0 {
+        RequestKind::VerifiedObject(request) => {
+            return verified_object::execute(
+                node,
+                request,
+                session,
+                agent_request,
+                maximum_response,
+                admission_deadline,
+            )
+            .map(|reply| Reply(ReplyBody::VerifiedObject(reply)));
+        }
         RequestKind::VerifiedRef(request) => {
             return verified_ref::execute(node, request, session, agent_request, maximum_response)
                 .map(|reply| Reply(ReplyBody::VerifiedRef(reply)));

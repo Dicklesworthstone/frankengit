@@ -5,6 +5,10 @@ absence envelope against an independently obtained authority-head commitment
 and an exact typed Git object ID. It uses the same Rust V2 verifier as embedded
 clients and does not open repository storage or contact a server.
 
+See [standalone verified-object reads](VERIFIED_OBJECT_READS.md) for the
+authenticated HTTP and MCP producers, disclosure restrictions, and complete
+proof reconstruction before offline verification.
+
 ```bash
 fg verify-object \
   --input object-proof.bin \

@@ -240,8 +240,8 @@ pub use loose_import::{LooseGitImportRefusal, StagedLooseGitImport};
 pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{
-    ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedReadQuery, VerifiedReadServingRefusal,
-    VerifiedRefReadRefusal,
+    ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedObjectReadRefusal, VerifiedReadQuery,
+    VerifiedReadServingRefusal, VerifiedRefReadRefusal,
 };
 
 const OBJECT_CODEC_NAMESPACE: &[u8] = b"git-object-body/v1";
