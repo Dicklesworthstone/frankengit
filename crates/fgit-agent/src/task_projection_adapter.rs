@@ -492,6 +492,77 @@ impl TaskProjectionSnapshot {
         })
     }
 
+    /// Cleanup of a confirmed lease whose host may have died before activation.
+    /// This emits no active-claim cancellation proof and grants no new work.
+    /// Complete original claim/run/lease binding is required even after expiry.
+    pub(crate) fn release_confirmed_claim(
+        &self,
+        claim: &TaskClaimReceipt,
+        run: &IntentRun,
+        disposition: TaskReleaseDisposition,
+        resolved_at: LogicalTime,
+        adapter_identity: [u8; 32],
+        evidence_root: Digest,
+    ) -> Result<(Self, TaskProjectionTransition), TaskProjectionAdapterRefusal> {
+        let lease = self
+            .lease
+            .as_ref()
+            .ok_or(TaskProjectionAdapterRefusal::MissingActiveLease)?;
+        if self.assignment
+            != TaskProjectionAssignment::assigned(lease.assignee, lease.run_commitment)
+            || run.run_id() != lease.assignee
+            || run.commitment()? != lease.run_commitment
+            || claim.task_id() != self.task_id
+            || claim.plan_id() != lease.plan_id
+            || claim.assignee() != lease.assignee
+            || claim.run_commitment() != lease.run_commitment
+            || claim.previous_task_projection_generation() != &lease.previous_generation
+            || claim.claimed_task_projection_generation() != &self.generation
+            || lease.claimed_generation != self.generation
+            || claim.reserved_surfaces() != lease.reserved_surfaces
+            || claim.claimed_at() != lease.claimed_at
+            || claim.expires_at() != lease.expires_at
+            || resolved_at < lease.claimed_at
+        {
+            return Err(TaskProjectionAdapterRefusal::ConfirmedClaimLeaseMismatch);
+        }
+        if is_zero(&adapter_identity) {
+            return Err(TaskProjectionAdapterRefusal::ZeroAdapterIdentity);
+        }
+        let kind = TaskProjectionTransitionKind::Released {
+            next_phase: disposition.phase(),
+        };
+        // Distinct derived-state domain; activated release encodings stay intact.
+        let mut encoder = Encoder::with_capacity(256);
+        encoder.write_bytes(
+            "confirmed_claim_cleanup_domain",
+            b"frankengit.agent.confirmed-claim-cleanup/v1\0",
+        )?;
+        encoder.write_raw(self.snapshot_id.as_bytes());
+        encoder.write_raw(claim.claim_id().as_bytes());
+        encoder.write_raw(lease.run_commitment.as_bytes());
+        write_transition_kind(&mut encoder, kind);
+        encoder.write_scalar(resolved_at.value());
+        let generation = hash(&encoder.into_bytes());
+        validate_successor_generation(self.generation, generation)?;
+        let after = Self::from_parts(
+            self.task_id,
+            generation,
+            disposition.phase(),
+            TaskProjectionAssignment::Unassigned,
+            None,
+        )?;
+        let transition = TaskProjectionTransition::build(
+            self,
+            &after,
+            kind,
+            resolved_at,
+            adapter_identity,
+            evidence_root,
+        )?;
+        Ok((after, transition))
+    }
+
     /// Transfers assignment preference to another run and releases the source
     /// lease atomically at one projection generation.
     ///
@@ -1031,6 +1102,8 @@ pub enum TaskProjectionAdapterRefusal {
     ClaimReceiptGenerationMismatch,
     /// Claim receipt reserved another conflict surface.
     ClaimReceiptSurfaceMismatch,
+    /// Confirmed cleanup did not reproduce every original lease/claim field.
+    ConfirmedClaimLeaseMismatch,
     /// Active claim names another claim receipt.
     ActiveClaimReceiptMismatch,
     /// Active claim names another plan.

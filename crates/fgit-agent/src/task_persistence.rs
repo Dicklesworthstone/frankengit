@@ -133,7 +133,7 @@ impl TaskProjectionMutationEnvelope {
         )
     }
 
-    fn from_parts(
+    pub(crate) fn from_parts(
         before: AuthorityBoundTaskProjectionSnapshot,
         after: AuthorityBoundTaskProjectionSnapshot,
         transition: &AuthorityBoundTaskProjectionTransition,

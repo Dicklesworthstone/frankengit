@@ -36,6 +36,13 @@ const PLAN_DOMAIN: &[u8] = b"frankengit.agent.change-plan/v2\0";
 pub struct AgentChangePlanId([u8; 32]);
 
 impl AgentChangePlanId {
+    /// Decodes an identifier carried by a native derived record. This creates
+    /// no plan, approval, claim or capability; consumers revalidate the complete
+    /// control objects before a parsed identifier can participate in activation.
+    pub(crate) const fn from_record(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Raw commitment bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {

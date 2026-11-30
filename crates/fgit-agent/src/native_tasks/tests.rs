@@ -1,0 +1,590 @@
+use super::*;
+use crate::{
+    AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId,
+    TaskClaimPersistenceOutcome, TaskProjectionStoreExecution, TaskProjectionStoreWriteDisposition,
+    TaskReleaseDisposition,
+};
+use fgit_authority::{
+    AuthenticatedHead, AuthorityStore, HeadInit, HeadKey, MemoryAuthorityStore, StoreInstanceId,
+    initialize_repository, outcome_index_root,
+};
+use fgit_codec::RepositoryAuthorityHeadBody;
+use fgit_resource::{Grade, ResourceVector};
+use fgit_types::{HeadGeneration, PolicyEpoch, PrincipalId, RegistryEpoch, RepositoryId};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Fixture {
+    path: PathBuf,
+    store: MemoryAuthorityStore,
+    key: HeadKey,
+    authenticated: AuthenticatedHead,
+    authority: AuthorityReadReceipt,
+    sponsor: PrincipalId,
+}
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fgit-native-task-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self::at(path)
+    }
+    fn at(path: PathBuf) -> Self {
+        let root = outcome_index_root(&[]).unwrap();
+        let body = RepositoryAuthorityHeadBody {
+            repository_id: RepositoryId::from_bytes([0x27; 16]),
+            generation: HeadGeneration::FIRST,
+            predecessor_head_id: None,
+            decision_tail_id: None,
+            latest_decision_sequence: None,
+            latest_committed_rcr_id: None,
+            latest_repository_sequence: None,
+            ref_root: root,
+            forge_position_root: root,
+            outcome_index_root: root,
+            retention_root: root,
+            outbox_root: root,
+            configuration_root: digest(b"native-task-test-configuration"),
+            policy_epoch: PolicyEpoch::FIRST,
+            format_registry_epoch: RegistryEpoch::FIRST,
+            last_checkpoint_id: None,
+        };
+        let store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(919));
+        let key = HeadKey::new(b"native-task-test".to_vec()).unwrap();
+        let read = match initialize_repository(&store, &key, &body).unwrap() {
+            HeadInit::Created(read) => read,
+            _ => panic!("fresh authority"),
+        };
+        let authenticated = store.authenticate_head_receipt(&read).unwrap();
+        let authority = AuthorityReadReceipt::from_authenticated_head(
+            &authenticated,
+            LogicalTime::new(10),
+            [0x71; 32],
+        )
+        .unwrap();
+        Self {
+            path,
+            store,
+            key,
+            authenticated,
+            authority,
+            sponsor: PrincipalId::from_bytes([0x28; 16]),
+        }
+    }
+    fn run(&self, id: u128) -> IntentRun {
+        IntentRun::new_authenticated(
+            RunId::new(id),
+            self.authority.clone(),
+            ClassSet::from_classes(&[
+                OperationClass::TreeFsWorkspace,
+                OperationClass::SubmitEvidence,
+                OperationClass::ConsumeBudget,
+            ]),
+            ResourceVector::from_grades(&[(Grade::Bytes, 16_384), (Grade::CpuMicros, 20_000)]),
+            LogicalTime::new(100),
+        )
+        .unwrap()
+    }
+    fn create<'a>(&self, clock: Clock<'a>) -> NativeTaskStore<'a> {
+        NativeTaskStore::create(
+            &self.path,
+            &self.authority,
+            self.sponsor,
+            definition(),
+            clock,
+        )
+        .unwrap()
+    }
+    fn open<'a>(
+        &self,
+        anchor: Option<NativeTaskPosition>,
+        clock: Clock<'a>,
+    ) -> Result<NativeTaskStore<'a>, NativeTaskRefusal> {
+        NativeTaskStore::open(&self.path, &self.authority, self.sponsor, anchor, clock)
+    }
+    fn prepare(&self, store: &mut NativeTaskStore<'_>, run: &IntentRun) -> NativeTaskClaimRequest {
+        let generation = *store.view().unwrap().snapshot.generation();
+        store
+            .prepare_claim(
+                run,
+                &self.authenticated,
+                generation,
+                digest(b"explicit operator approval"),
+                LogicalTime::new(80),
+            )
+            .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+fn definition() -> NativeTaskDefinition {
+    NativeTaskDefinition::parse(br#"{"name":"fix-feed","objective":"Bound event append work","acceptance":"Preserve canonical pages","paths":["crates/feed.rs"],"checks":["cargo test event_feed"]}"#).unwrap()
+}
+
+#[test]
+fn native_claim_reopens_activates_and_release_retries_without_another_transition() {
+    let f = Fixture::new();
+    let at = AtomicU64::new(20);
+    let clock = || Ok(LogicalTime::new(at.load(Ordering::Relaxed)));
+    let run = f.run(1);
+    let mut store = f.create(&clock);
+    let request = f.prepare(&mut store, &run);
+    assert_eq!(store.position(), request.before_position());
+    let encoded = request.encode().unwrap();
+    let decoded = NativeTaskClaimRequest::decode(&encoded).unwrap();
+    assert_eq!(request, decoded);
+    let restored = decoded
+        .checkpoint()
+        .restore(&f.store, &f.key, &request.expected_run())
+        .unwrap();
+    assert_eq!(restored.commitment().unwrap(), run.commitment().unwrap());
+    drop(store);
+    at.store(30, Ordering::Relaxed);
+    let mut store = f.open(Some(request.before_position()), &clock).unwrap();
+    let result = store.persist_claim(&decoded, &restored).unwrap();
+    assert!(matches!(
+        result.persistence,
+        TaskClaimPersistenceOutcome::Persisted(_)
+    ));
+    assert!(result.activation.is_some());
+    assert_eq!(result.position, request.claimed_position());
+    let retry = store.persist_claim(&decoded, &restored).unwrap();
+    assert_eq!(retry.position, result.position);
+    let TaskClaimPersistenceOutcome::Persisted(persisted) = retry.persistence else {
+        panic!("confirmed retry")
+    };
+    assert_eq!(
+        persisted.write_disposition(),
+        TaskProjectionStoreWriteDisposition::NotAttempted
+    );
+    drop(store);
+    at.store(200, Ordering::Relaxed);
+    let mut store = f.open(Some(request.claimed_position()), &clock).unwrap();
+    let released = store
+        .release_claim(&request, &restored, TaskReleaseDisposition::ReturnToOpen)
+        .unwrap();
+    assert!(matches!(
+        released.persistence,
+        TaskProjectionStoreExecution::Confirmed { .. }
+    ));
+    let release_position = released.position;
+    assert_eq!(release_position.entries, 2);
+    let retry = store
+        .release_claim(&request, &restored, TaskReleaseDisposition::ReturnToOpen)
+        .unwrap();
+    assert_eq!(retry.position, release_position);
+    assert!(matches!(
+        retry.persistence,
+        TaskProjectionStoreExecution::Confirmed {
+            write: TaskProjectionStoreWriteDisposition::NotAttempted,
+            ..
+        }
+    ));
+    assert!(store.view().unwrap().snapshot.lease().is_none());
+    assert!(matches!(
+        store.release_claim(&request, &restored, TaskReleaseDisposition::RequireRework),
+        Err(NativeTaskRefusal::Generation)
+    ));
+}
+
+#[test]
+fn crash_after_confirmed_claim_before_activation_can_be_cleaned_up_after_expiry() {
+    let f = Fixture::new();
+    let at = AtomicU64::new(20);
+    let clock = || Ok(LogicalTime::new(at.load(Ordering::Relaxed)));
+    let run = f.run(2);
+    let mut store = f.create(&clock);
+    let request = f.prepare(&mut store, &run);
+    let control = super::control::build(&request, &run).unwrap();
+    let persisted = crate::persist_task_claim(
+        &mut store,
+        control.application,
+        &control.pulse,
+        &control.plan,
+        &run,
+    )
+    .unwrap();
+    assert!(matches!(
+        persisted,
+        TaskClaimPersistenceOutcome::Persisted(_)
+    ));
+    // No activate() call happened before the writer disappeared.
+    drop(store);
+    at.store(200, Ordering::Relaxed);
+    let mut store = f.open(Some(request.claimed_position()), &clock).unwrap();
+    let retry = store.persist_claim(&request, &run).unwrap();
+    assert!(matches!(
+        retry.persistence,
+        TaskClaimPersistenceOutcome::Persisted(_)
+    ));
+    assert!(retry.activation.is_none());
+    assert!(retry.activation_refusal.is_some());
+    let released = store
+        .release_claim(&request, &run, TaskReleaseDisposition::RequireRework)
+        .unwrap();
+    assert!(matches!(
+        released.persistence,
+        TaskProjectionStoreExecution::Confirmed { .. }
+    ));
+    assert_eq!(
+        store.view().unwrap().snapshot.phase(),
+        crate::TaskPhase::Rework
+    );
+}
+
+#[test]
+fn stale_generation_competing_run_and_mutated_request_cannot_replace_a_lease() {
+    let f = Fixture::new();
+    let clock = || Ok(LogicalTime::new(20));
+    let first = f.run(10);
+    let other = f.run(11);
+    let mut store = f.create(&clock);
+    let one = f.prepare(&mut store, &first);
+    let two = f.prepare(&mut store, &other);
+    assert!(
+        store
+            .persist_claim(&one, &first)
+            .unwrap()
+            .activation
+            .is_some()
+    );
+    let position = store.position();
+    let loser = store.persist_claim(&two, &other).unwrap();
+    assert!(matches!(
+        loser.persistence,
+        TaskClaimPersistenceOutcome::Conflict { .. }
+    ));
+    assert!(loser.activation.is_none());
+    assert_eq!(store.position(), position);
+    assert!(matches!(
+        store.persist_claim(&one, &other),
+        Err(NativeTaskRefusal::Binding)
+    ));
+    let mut bytes = one.encode().unwrap();
+    bytes[40] ^= 1;
+    let mutated = NativeTaskClaimRequest::decode(&bytes).unwrap();
+    assert!(matches!(
+        store.persist_claim(&mutated, &first),
+        Err(NativeTaskRefusal::Binding)
+    ));
+    assert_eq!(store.position(), position);
+    assert!(matches!(
+        store.prepare_claim(
+            &first,
+            &f.authenticated,
+            [0x55; 32],
+            digest(b"approval"),
+            LogicalTime::new(80)
+        ),
+        Err(NativeTaskRefusal::Generation)
+    ));
+}
+
+#[test]
+fn new_claim_refuses_expiry_but_confirmed_cleanup_rejects_substituted_lease_fields() {
+    let f = Fixture::new();
+    let at = AtomicU64::new(20);
+    let clock = || Ok(LogicalTime::new(at.load(Ordering::Relaxed)));
+    let run = f.run(4);
+    let mut store = f.create(&clock);
+    let request = f.prepare(&mut store, &run);
+    at.store(100, Ordering::Relaxed);
+    assert!(matches!(
+        store.persist_claim(&request, &run),
+        Err(NativeTaskRefusal::Expired)
+    ));
+    assert_eq!(store.position(), request.before_position());
+    at.store(30, Ordering::Relaxed);
+    let result = store.persist_claim(&request, &run).unwrap();
+    let TaskClaimPersistenceOutcome::Persisted(persisted) = result.persistence else {
+        panic!("persisted")
+    };
+    let snapshot = persisted.snapshot();
+    let lease = snapshot.lease().unwrap();
+    for field in 0..4 {
+        let mut previous = *lease.previous_generation();
+        if field == 0 {
+            previous[0] ^= 1;
+        }
+        let mut surfaces = lease.reserved_surfaces().to_vec();
+        if field == 1 {
+            surfaces.push(crate::PlanSurface::new(
+                crate::PlanSurfaceKind::RepositoryPath,
+                digest(b"other/path"),
+            ));
+        }
+        let changed = crate::TaskProjectionLease::observed(
+            lease.plan_id(),
+            lease.assignee(),
+            lease.run_commitment(),
+            previous,
+            *lease.claimed_generation(),
+            surfaces,
+            LogicalTime::new(lease.claimed_at().value() + u64::from(field == 2)),
+            LogicalTime::new(lease.expires_at().value() + u64::from(field == 3)),
+        )
+        .unwrap();
+        let replaced = crate::AuthorityBoundTaskProjectionSnapshot::observed_with_lease(
+            &f.authority,
+            snapshot.task_id(),
+            *snapshot.generation(),
+            snapshot.phase(),
+            changed,
+            LogicalTime::new(200),
+        )
+        .unwrap();
+        assert!(
+            replaced
+                .release_confirmed_claim(
+                    persisted.claim_receipt(),
+                    &run,
+                    TaskReleaseDisposition::ReturnToOpen,
+                    LogicalTime::new(200),
+                    adapter_identity(),
+                    digest(b"cleanup")
+                )
+                .is_err()
+        );
+    }
+    let later = AuthorityReadReceipt::from_authenticated_head(
+        &f.authenticated,
+        LogicalTime::new(11),
+        [0x71; 32],
+    )
+    .unwrap();
+    let substituted = IntentRun::new_authenticated(
+        run.run_id(),
+        later,
+        run.allowed_operation_classes(),
+        run.resource_budget(),
+        run.expiry(),
+    )
+    .unwrap();
+    assert!(
+        snapshot
+            .release_confirmed_claim(
+                persisted.claim_receipt(),
+                &substituted,
+                TaskReleaseDisposition::ReturnToOpen,
+                LogicalTime::new(200),
+                adapter_identity(),
+                digest(b"cleanup")
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn cancellation_after_durable_write_remains_reconciliation_debt_and_exact_retry_recovers() {
+    let f = Fixture::new();
+    let live = || Ok(LogicalTime::new(20));
+    let run = f.run(8);
+    let mut store = f.create(&live);
+    let request = f.prepare(&mut store, &run);
+    drop(store);
+    let clock = || {
+        if fs::metadata(f.path.join(JOURNAL_NAME)).unwrap().len() > request.before_position().bytes
+        {
+            Err(NativeTaskRefusal::Cancelled)
+        } else {
+            Ok(LogicalTime::new(30))
+        }
+    };
+    let mut store = f.open(Some(request.before_position()), &clock).unwrap();
+    let result = store.persist_claim(&request, &run).unwrap();
+    assert!(matches!(
+        result.persistence,
+        TaskClaimPersistenceOutcome::NeedsReconciliation { .. }
+    ));
+    assert!(result.activation.is_none());
+    drop(store);
+    let mut store = f.open(Some(request.claimed_position()), &live).unwrap();
+    assert!(
+        store
+            .persist_claim(&request, &run)
+            .unwrap()
+            .activation
+            .is_some()
+    );
+}
+
+#[test]
+fn interrupted_reads_torn_writes_bad_anchors_and_resource_exhaustion_fail_closed() {
+    let f = Fixture::new();
+    let live = || Ok(LogicalTime::new(20));
+    let mut store = f.create(&live);
+    let position = store.position();
+    let request = f.prepare(&mut store, &f.run(9));
+    drop(store);
+    let cancelled = || Err(NativeTaskRefusal::Cancelled);
+    assert!(matches!(
+        f.open(None, &cancelled),
+        Err(NativeTaskRefusal::Cancelled)
+    ));
+    assert_eq!(
+        fs::metadata(f.path.join(JOURNAL_NAME)).unwrap().len(),
+        position.bytes
+    );
+    let mut wrong = position;
+    wrong.digest[0] ^= 1;
+    assert!(matches!(
+        f.open(Some(wrong), &live),
+        Err(NativeTaskRefusal::Anchor)
+    ));
+    assert!(matches!(
+        f.open(Some(request.claimed_position()), &live),
+        Err(NativeTaskRefusal::Anchor)
+    ));
+    let path = f.path.join(JOURNAL_NAME);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&[0, 0]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(matches!(
+        f.open(None, &live),
+        Err(NativeTaskRefusal::Corrupt)
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().len(), position.bytes + 2);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_JOURNAL_BYTES as u64 + 1)
+        .unwrap();
+    assert!(matches!(f.open(None, &live), Err(NativeTaskRefusal::Limit)));
+}
+
+#[test]
+fn documents_are_bounded_exact_and_cannot_add_permissions() {
+    for bytes in [
+        br#"{"name":"x","name":"y","objective":"x","acceptance":"x","paths":["a"],"checks":["b"]}"#.as_slice(),
+        br#"{"name":"x","objective":"x","acceptance":"x","paths":["../a"],"checks":["b"]}"#.as_slice(),
+        br#"{"name":"x","objective":"x","acceptance":"x","paths":["a"],"checks":["b"],"allow":"everything"}"#.as_slice(),
+    ]{assert!(NativeTaskDefinition::parse(bytes).is_err());}
+    assert!(NativeTaskDefinition::parse(&vec![b' '; MAX_DEFINITION_BYTES + 1]).is_err());
+    let good = definition();
+    assert_eq!(NativeTaskDefinition::parse(good.encode()).unwrap(), good);
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_process_cannot_enter_while_native_writer_holds_the_lock() {
+    let f = Fixture::new();
+    let live = || Ok(LogicalTime::new(20));
+    let store = f.create(&live);
+    let run_child = |busy: bool| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_tasks::tests::native_lock_child",
+                "--nocapture",
+            ])
+            .env("FGIT_NATIVE_TASK_TEST_PATH", &f.path)
+            .env("FGIT_NATIVE_TASK_TEST_BUSY", if busy { "1" } else { "0" })
+            .status()
+            .unwrap()
+    };
+    assert!(run_child(true).success());
+    drop(store);
+    assert!(run_child(false).success());
+}
+#[cfg(unix)]
+#[test]
+fn native_lock_child() {
+    let Some(path) = std::env::var_os("FGIT_NATIVE_TASK_TEST_PATH") else {
+        return;
+    };
+    let f = Fixture::at(path.into());
+    let live = || Ok(LogicalTime::new(20));
+    let expected_busy = std::env::var_os("FGIT_NATIVE_TASK_TEST_BUSY").unwrap() == "1";
+    let result = f.open(None, &live);
+    if expected_busy {
+        assert!(matches!(result, Err(NativeTaskRefusal::Busy)))
+    } else {
+        assert!(result.is_ok());
+    }
+    drop(result);
+    std::mem::forget(f); // The parent owns this temporary directory.
+}
+
+#[cfg(unix)]
+#[test]
+fn releasing_writer_custody_does_not_wait_for_a_childs_inherited_descriptor() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let f = Fixture::new();
+    let live = || Ok(LogicalTime::new(20));
+    let store = f.create(&live);
+    let inherited = store.duplicate_descriptor_for_test();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_tasks::tests::native_inherited_descriptor_child",
+            "--nocapture",
+        ])
+        .env("FGIT_NATIVE_TASK_INHERITED_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // This child never writes stderr. Passing a real duplicate preserves
+        // the open-file description across exec without unsafe pre_exec code.
+        .stderr(Stdio::from(inherited))
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = false;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.contains("native task descriptor ready") {
+            ready = true;
+            break;
+        }
+    }
+    drop(store);
+    // The child still owns its duplicate here. Closing the parent's File alone
+    // leaves flock held; explicit guard unlock makes this immediate reopen work.
+    let reopened = f.open(None, &live);
+    let delivered = child.stdin.take().unwrap().write_all(b"x");
+    let status = child.wait().unwrap();
+    assert!(ready && delivered.is_ok() && status.success());
+    assert!(
+        reopened.is_ok(),
+        "local custody must end independently of inherited handles"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_inherited_descriptor_child() {
+    use std::io::Read;
+    if std::env::var_os("FGIT_NATIVE_TASK_INHERITED_CHILD").is_none() {
+        return;
+    }
+    // No assertion, panic, or diagnostic writes can touch the journal-backed
+    // stderr. The parent joins us before inspecting its captured reopen result.
+    let result = (|| -> std::io::Result<()> {
+        std::io::stdout().write_all(b"native task descriptor ready\n")?;
+        std::io::stdout().flush()?;
+        std::io::stdin().read_exact(&mut [0u8; 1])
+    })();
+    std::process::exit(if result.is_ok() { 0 } else { 1 });
+}

@@ -237,6 +237,36 @@ impl AuthorityBoundTaskProjectionSnapshot {
         self.wrap_resolution(application, resolved_at)
     }
 
+    /// Native cleanup cannot invent an activation when a host died immediately
+    /// after persistence. It produces only a release transition, never an active
+    /// claim or proof that effects/processes were settled.
+    pub(crate) fn release_confirmed_claim(
+        &self,
+        claim: &TaskClaimReceipt,
+        run: &IntentRun,
+        disposition: TaskReleaseDisposition,
+        resolved_at: LogicalTime,
+        adapter_identity: [u8; 32],
+        evidence_root: Digest,
+    ) -> Result<(Self, AuthorityBoundTaskProjectionTransition), TaskCoordinationRefusal> {
+        self.validate_run_authority(run)?;
+        self.validate_observation(resolved_at)?;
+        let (inner, transition) = self
+            .inner
+            .release_confirmed_claim(
+                claim,
+                run,
+                disposition,
+                resolved_at,
+                adapter_identity,
+                evidence_root,
+            )
+            .map_err(TaskCoordinationRefusal::Adapter)?;
+        let after = Self::from_inner(self.authority_read_receipt.clone(), resolved_at, inner)?;
+        let transition = AuthorityBoundTaskProjectionTransition::build(self, &after, &transition)?;
+        Ok((after, transition))
+    }
+
     fn validate_run_authority(&self, run: &IntentRun) -> Result<(), TaskCoordinationRefusal> {
         let authority = run
             .authority_read_receipt()

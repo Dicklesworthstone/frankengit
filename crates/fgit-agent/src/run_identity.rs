@@ -27,6 +27,12 @@ const RUN_DOMAIN: &[u8] = b"frankengit.agent.intent-run/v1\0";
 pub struct IntentRunCommitment([u8; 32]);
 
 impl IntentRunCommitment {
+    /// An untrusted identifier from a derived record, never an authenticated
+    /// run. Native recovery recomputes it from an independently restored run.
+    pub(crate) const fn from_record(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Raw commitment bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {

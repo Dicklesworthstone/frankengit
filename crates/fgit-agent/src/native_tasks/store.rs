@@ -1,0 +1,491 @@
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use super::codec::{self, Entry, Header, Input, Row};
+use super::{
+    Clock, JOURNAL_NAME, MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, MAX_RECORD_BYTES,
+    NativeTaskDefinition, NativeTaskPosition, NativeTaskRefusal, NativeTaskView, adapter_identity,
+    digest,
+};
+use crate::{
+    AuthorityReadReceipt, TaskProjectionMutationEnvelope, TaskProjectionPersistedState,
+    TaskProjectionStore, TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal,
+    TaskProjectionStoreKey, TaskProjectionStoreReadRefusal, TaskProjectionStoreWriteOutcome,
+    TaskProjectionStoreWriteRefusal,
+};
+use fgit_types::PrincipalId;
+
+// A forked child may briefly inherit the same open-file description before
+// close-on-exec runs. Explicitly releasing this guard's lock avoids extending
+// local writer custody until every unrelated inherited descriptor disappears.
+struct LockedFile(File);
+
+impl LockedFile {
+    fn acquire(file: File) -> Result<Self, NativeTaskRefusal> {
+        file.try_lock().map_err(|_| NativeTaskRefusal::Busy)?;
+        Ok(Self(file))
+    }
+}
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Failure still closes this descriptor. No append is asynchronous, so
+        // reaching Drop cannot leave a native write running behind the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Exclusive native scheduler custody. The lock belongs to the open descriptor
+/// and is released by the OS on process death; no stale lock-file override exists.
+/// A store never repairs/truncates an incomplete tail or retries an uncertain write.
+pub struct NativeTaskStore<'a> {
+    file: LockedFile,
+    pub(super) header: Header,
+    pub(super) authority: AuthorityReadReceipt,
+    pub(super) origin: [u8; 32],
+    pub(super) position: NativeTaskPosition,
+    pub(super) entries: Vec<Entry>,
+    pub(super) clock: Clock<'a>,
+    pub(super) failed: bool,
+    pub(super) last_error: Option<NativeTaskRefusal>,
+}
+
+impl<'a> NativeTaskStore<'a> {
+    pub fn create(
+        directory: &Path,
+        authority: &AuthorityReadReceipt,
+        sponsor: PrincipalId,
+        definition: NativeTaskDefinition,
+        clock: Clock<'a>,
+    ) -> Result<Self, NativeTaskRefusal> {
+        let created_at = clock()?;
+        if created_at < authority.verified_at_logical_time() {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        let directory = checked_directory(directory)?;
+        let dir = File::open(&directory).map_err(|_| NativeTaskRefusal::Path)?;
+        dir.sync_all()
+            .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
+        let header = Header {
+            repository: authority.repository_id(),
+            sponsor,
+            definition,
+            created_at,
+        };
+        let bytes = header.encode()?;
+        clock()?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(directory.join(JOURNAL_NAME)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                NativeTaskRefusal::Exists
+            } else {
+                NativeTaskRefusal::OutcomeUnknown
+            }
+        })?;
+        let mut file = LockedFile::acquire(file)?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| dir.sync_all())
+            .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
+        clock().map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
+        let (_, position) = Header::decode(&mut Input(&bytes))?;
+        Ok(Self {
+            file,
+            header,
+            authority: authority.clone(),
+            origin: position.digest,
+            position,
+            entries: Vec::new(),
+            clock,
+            failed: false,
+            last_error: None,
+        })
+    }
+
+    pub fn open(
+        directory: &Path,
+        authority: &AuthorityReadReceipt,
+        sponsor: PrincipalId,
+        expected_anchor: Option<NativeTaskPosition>,
+        clock: Clock<'a>,
+    ) -> Result<Self, NativeTaskRefusal> {
+        clock()?;
+        let directory = checked_directory(directory)?;
+        let path = directory.join(JOURNAL_NAME);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| NativeTaskRefusal::Read)?;
+        private_file(&metadata)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| NativeTaskRefusal::Read)?;
+        let mut file = LockedFile::acquire(file)?;
+        let opened = file.metadata().map_err(|_| NativeTaskRefusal::Read)?;
+        private_file(&opened)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current = std::fs::symlink_metadata(&path).map_err(|_| NativeTaskRefusal::Read)?;
+            private_file(&current)?;
+            if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino())
+                || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+            {
+                return Err(NativeTaskRefusal::Path);
+            }
+        }
+        let (header, origin, position, entries) = load(&mut file, expected_anchor, clock)?;
+        if header.repository != authority.repository_id() || header.sponsor != sponsor {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        // A prior writer may have lost its fsync response. Acquiring its lock
+        // proves quiescence; a successful new barrier makes complete visible
+        // bytes durable before this instance can confirm them.
+        file.sync_all()
+            .and_then(|()| File::open(&directory)?.sync_all())
+            .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
+        clock()?;
+        Ok(Self {
+            file,
+            header,
+            authority: authority.clone(),
+            origin,
+            position,
+            entries,
+            clock,
+            failed: false,
+            last_error: None,
+        })
+    }
+
+    pub fn view(&mut self) -> Result<NativeTaskView, NativeTaskRefusal> {
+        let observation = self.observation()?;
+        let snapshot = observation.snapshot().clone();
+        Ok(NativeTaskView {
+            definition: self.header.definition.clone(),
+            repository: self.header.repository,
+            sponsor: self.header.sponsor,
+            snapshot,
+            position: self.position,
+            origin: self.origin,
+        })
+    }
+    #[must_use]
+    pub const fn position(&self) -> NativeTaskPosition {
+        self.position
+    }
+    #[must_use]
+    pub fn last_error(&self) -> Option<&NativeTaskRefusal> {
+        self.last_error.as_ref()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn duplicate_descriptor_for_test(&self) -> File {
+        self.file
+            .try_clone()
+            .expect("duplicate owned test descriptor")
+    }
+
+    pub(super) fn row(&self) -> Row {
+        self.entries.last().map_or_else(
+            || self.header.initial(self.origin),
+            |entry| entry.after.clone(),
+        )
+    }
+    pub(super) fn reload(&mut self) -> Result<(), NativeTaskRefusal> {
+        if self.failed {
+            return Err(self
+                .last_error
+                .clone()
+                .unwrap_or(NativeTaskRefusal::OutcomeUnknown));
+        }
+        let (header, origin, position, entries) =
+            load(&mut self.file, Some(self.position), self.clock)?;
+        if origin != self.origin || header.encode()? != self.header.encode()? {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        self.position = position;
+        self.entries = entries;
+        Ok(())
+    }
+    pub(super) fn observation(
+        &mut self,
+    ) -> Result<TaskProjectionPersistedState, NativeTaskRefusal> {
+        self.reload()?;
+        let at = (self.clock)()?;
+        if at < self.header.created_at || at < self.authority.verified_at_logical_time() {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        match self.entries.last() {
+            Some(entry) => entry.observation(&self.authority, self.header.task_id(), at),
+            None => Ok(TaskProjectionPersistedState::new(
+                self.row()
+                    .snapshot(&self.authority, self.header.task_id(), at)?,
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+    fn append(&mut self, entry: Entry) -> Result<(), NativeTaskRefusal> {
+        self.reload()?;
+        if entry.before != self.row() {
+            return Err(NativeTaskRefusal::Generation);
+        }
+        let at = (self.clock)()?;
+        if entry.at > at || self.entries.last().is_some_and(|last| last.at > entry.at) {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        let (bytes, position) = codec::frame(self.position, &entry.encode()?)?;
+        if position.entries > MAX_JOURNAL_ENTRIES || position.bytes > MAX_JOURNAL_BYTES as u64 {
+            return Err(NativeTaskRefusal::Limit);
+        }
+        if self
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| NativeTaskRefusal::Read)?
+            != self.position.bytes
+        {
+            return Err(NativeTaskRefusal::Corrupt);
+        }
+        let before_write = (self.clock)()?;
+        if entry
+            .after
+            .lease
+            .as_ref()
+            .is_some_and(|lease| before_write >= lease.expires_at())
+        {
+            return Err(NativeTaskRefusal::Expired);
+        }
+        // From the first write onward, every error is an uncertain outcome.
+        if self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.file.sync_all())
+            .is_err()
+        {
+            self.failed = true;
+            self.last_error = Some(NativeTaskRefusal::OutcomeUnknown);
+            return Err(NativeTaskRefusal::OutcomeUnknown);
+        }
+        self.position = position;
+        self.entries.push(entry);
+        if (self.clock)().is_err() {
+            self.failed = true;
+            self.last_error = Some(NativeTaskRefusal::OutcomeUnknown);
+            return Err(NativeTaskRefusal::OutcomeUnknown);
+        }
+        Ok(())
+    }
+}
+
+impl TaskProjectionStore for NativeTaskStore<'_> {
+    fn adapter_identity(&self) -> [u8; 32] {
+        adapter_identity()
+    }
+    fn read(
+        &mut self,
+        key: TaskProjectionStoreKey,
+    ) -> Result<Option<TaskProjectionPersistedState>, TaskProjectionStoreReadRefusal> {
+        if key.repository_id() != self.header.repository || key.task_id() != self.header.task_id() {
+            return Err(TaskProjectionStoreReadRefusal::Policy);
+        }
+        self.observation().map(Some).map_err(|error| {
+            let refusal = if matches!(
+                error,
+                NativeTaskRefusal::Corrupt | NativeTaskRefusal::Anchor
+            ) {
+                TaskProjectionStoreReadRefusal::Corrupt
+            } else {
+                TaskProjectionStoreReadRefusal::Unavailable
+            };
+            self.last_error = Some(error);
+            refusal
+        })
+    }
+    fn compare_and_replace(
+        &mut self,
+        envelope: &TaskProjectionMutationEnvelope,
+    ) -> Result<TaskProjectionStoreWriteOutcome, TaskProjectionStoreWriteRefusal> {
+        let attempt = || -> Result<Entry, NativeTaskRefusal> {
+            if envelope.adapter_identity() != adapter_identity()
+                || envelope.repository_id() != self.header.repository
+                || envelope.task_id() != self.header.task_id()
+                || envelope.before_snapshot().authority_read_receipt() != &self.authority
+            {
+                return Err(NativeTaskRefusal::Binding);
+            }
+            Entry::from_envelope(envelope)
+        };
+        let entry = attempt().map_err(|error| {
+            self.last_error = Some(error);
+            TaskProjectionStoreWriteRefusal::Policy
+        })?;
+        self.reload().map_err(|error| {
+            self.last_error = Some(error);
+            TaskProjectionStoreWriteRefusal::Unavailable
+        })?;
+        if self
+            .entries
+            .last()
+            .is_some_and(|last| last.envelope == entry.envelope && last.after == entry.after)
+        {
+            return Ok(TaskProjectionStoreWriteOutcome::IdenticalRetry);
+        }
+        if self.row() != entry.before {
+            return Ok(TaskProjectionStoreWriteOutcome::PreconditionFailed);
+        }
+        match self.append(entry) {
+            Ok(()) => Ok(TaskProjectionStoreWriteOutcome::Applied),
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                if error == NativeTaskRefusal::OutcomeUnknown {
+                    Ok(TaskProjectionStoreWriteOutcome::Ambiguous {
+                        probe_root: digest(envelope.envelope_id().as_bytes()),
+                    })
+                } else {
+                    Err(TaskProjectionStoreWriteRefusal::Unavailable)
+                }
+            }
+        }
+    }
+    fn flush(
+        &mut self,
+        _: &TaskProjectionMutationEnvelope,
+    ) -> Result<TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal> {
+        if self.failed {
+            Err(TaskProjectionStoreFlushRefusal::Unavailable)
+        } else {
+            Ok(TaskProjectionStoreFlushOutcome::NotRequired)
+        }
+    }
+}
+
+fn checked_directory(path: &Path) -> Result<std::path::PathBuf, NativeTaskRefusal> {
+    if !path.is_absolute() {
+        return Err(NativeTaskRefusal::Path);
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| NativeTaskRefusal::Path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(NativeTaskRefusal::Path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(NativeTaskRefusal::Path);
+        }
+    }
+    path.canonicalize().map_err(|_| NativeTaskRefusal::Path)
+}
+fn private_file(metadata: &std::fs::Metadata) -> Result<(), NativeTaskRefusal> {
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(NativeTaskRefusal::Path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            return Err(NativeTaskRefusal::Path);
+        }
+    }
+    Ok(())
+}
+
+fn load(
+    file: &mut File,
+    anchor: Option<NativeTaskPosition>,
+    clock: Clock<'_>,
+) -> Result<(Header, [u8; 32], NativeTaskPosition, Vec<Entry>), NativeTaskRefusal> {
+    clock()?;
+    let metadata = file.metadata().map_err(|_| NativeTaskRefusal::Read)?;
+    private_file(&metadata)?;
+    let length = metadata.len();
+    if length > MAX_JOURNAL_BYTES as u64 {
+        return Err(NativeTaskRefusal::Limit);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| NativeTaskRefusal::Read)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length as usize)
+        .map_err(|_| NativeTaskRefusal::Limit)?;
+    let mut buffer = [0; 8192];
+    loop {
+        clock()?;
+        let n = file
+            .read(&mut buffer)
+            .map_err(|_| NativeTaskRefusal::Read)?;
+        if n == 0 {
+            break;
+        }
+        if bytes
+            .len()
+            .checked_add(n)
+            .is_none_or(|n| n > MAX_JOURNAL_BYTES)
+        {
+            return Err(NativeTaskRefusal::Limit);
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    if bytes.len() as u64 != length
+        || file.metadata().map_err(|_| NativeTaskRefusal::Read)?.len() != length
+    {
+        return Err(NativeTaskRefusal::Corrupt);
+    }
+    let mut input = Input(&bytes);
+    let (header, mut position) = Header::decode(&mut input)?;
+    let origin = position.digest;
+    let mut matched = anchor.is_none_or(|expected| expected == position);
+    let mut row = header.initial(origin);
+    let mut last_at = header.created_at;
+    let mut entries = Vec::new();
+    while !input.0.is_empty() {
+        clock()?;
+        if position.entries >= MAX_JOURNAL_ENTRIES {
+            return Err(NativeTaskRefusal::Limit);
+        }
+        let payload = input.bytes(MAX_RECORD_BYTES)?;
+        let previous = input.array::<32>()?;
+        let digest = input.array::<32>()?;
+        let (_, next) = codec::frame(position, payload)?;
+        if previous != position.digest || digest != next.digest {
+            return Err(NativeTaskRefusal::Corrupt);
+        }
+        let entry = Entry::decode(payload)?;
+        if entry.before != row || entry.at < last_at {
+            return Err(NativeTaskRefusal::Corrupt);
+        }
+        row = entry.after.clone();
+        last_at = entry.at;
+        entries.push(entry);
+        position = next;
+        matched |= anchor == Some(position);
+    }
+    if !matched {
+        return Err(NativeTaskRefusal::Anchor);
+    }
+    if position.bytes != length {
+        return Err(NativeTaskRefusal::Corrupt);
+    }
+    clock()?;
+    Ok((header, origin, position, entries))
+}
