@@ -8,6 +8,7 @@ import { backupError, backupLifetime, backupPath } from './repository-backup-io.
 import { backupDecimal, repositoryBackupDeclarations } from './repository-backup-approval.mjs';
 import { repositoryBackupExportReceipt, checkpointFromExport } from './repository-backup-export-receipt.mjs';
 import { approveVerifiedRepositoryBackup } from './repository-backup-verified-sign.mjs';
+import { BACKUP_DONOR_OPTIONS, backupDonorOptions, prepareBackupDonor, backupDonorArguments } from './repository-backup-donor.mjs';
 
 function fail(code) { throw backupError(code); }
 async function absent(path) {
@@ -34,10 +35,11 @@ async function privateDestination(path) {
  */
 export async function exportApprovedRepositoryBackup(raw) {
   const keys = ['fg', 'source', 'archive', 'output', 'privateKey', 'declarations', 'verificationInstance',
-    'trustedLocal', 'maximumBytes', 'timeoutMs', 'signal', 'lfsRoot', 'lfsOutput'];
+    'trustedLocal', 'maximumBytes', 'timeoutMs', 'signal', 'lfsRoot', 'lfsOutput', ...BACKUP_DONOR_OPTIONS];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))
     || raw.trustedLocal !== true) fail('backup_explicit_local_operation_required');
   const options = { ...raw };
+  let donor = backupDonorOptions(options);
   const includeLfs = options.lfsRoot !== undefined || options.lfsOutput !== undefined;
   if (includeLfs && (options.lfsRoot === undefined || options.lfsOutput === undefined)) fail('backup_lfs_pair_required');
   for (const field of ['fg', 'source', 'archive', 'output', 'privateKey']) options[field] = backupPath(options[field]);
@@ -69,14 +71,24 @@ export async function exportApprovedRepositoryBackup(raw) {
     if (new Set(outputs).size !== outputs.length || outputs.some(path => sources.some(source =>
       path === source || path.startsWith(source.endsWith(sep) ? source : source + sep)))) fail('backup_outputs_must_be_separate');
     for (const path of outputs) await absent(path);
+    donor = await prepareBackupDonor(donor, sources, outputs, options.privateKey, live);
     current();
     const args = ['backup', 'export', options.source, options.archive, declarations.tenant_id, declarations.repository_id,
       '--trusted-local', '--object-format', declarations.object_format, '--max-archive-bytes', String(live.maximumBytes),
       '--timeout-secs', String(Math.ceil(live.remaining() / 1000))];
     if (includeLfs) args.push('--lfs-root', options.lfsRoot, '--lfs-output', options.lfsOutput);
+    args.push(...backupDonorArguments(donor));
     state = 'export_attempted_unknown';
-    native = repositoryBackupExportReceipt(await runImportProcess(options.fg, args, live), declarations, live.maximumBytes, includeLfs);
+    native = repositoryBackupExportReceipt(await runImportProcess(options.fg, args, live), declarations, live.maximumBytes, includeLfs, donor);
     state = 'export_reported_complete'; current();
+    if (donor) {
+      // Successful native donor verification removes its own isolated store.
+      // Retain unexpected custody for inspection instead of signing or removing
+      // it based solely on an otherwise plausible export receipt.
+      try { await lstat(donor.donorScratch); fail('backup_donor_scratch_retained'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      current();
+    }
     const approval = await approveVerifiedRepositoryBackup({ fg: options.fg, input: options.archive, output: options.output,
       privateKey: options.privateKey, declarations, verificationInstance: instance, trustedLocal: true,
       maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal,
@@ -86,12 +98,13 @@ export async function exportApprovedRepositoryBackup(raw) {
     // Do not turn that confirmed result into an automatic retry on cancellation.
     return { type: 'approved_repository_backup_export', state: 'complete', archive: options.archive,
       approval: options.output, native, approval_result: approval, complete_capsule_exported: false,
-      external_artifacts_included: false, ...(includeLfs ? { lfs_archive: options.lfsOutput,
+      external_artifacts_included: false, ...(donor ? { donor_backup: native.donor_backup } : {}), ...(includeLfs ? { lfs_archive: options.lfsOutput,
         lfs_companion: native.lfs_companion, lfs_payloads_included: true, lfs_companion_signed: false } : {}) };
   } catch (error) {
     error.archive_state = state; error.archive_path = options.archive; error.approval_path = options.output;
     error.publication_state ??= 'not_created';
     if (includeLfs) { error.lfs_archive_path = options.lfsOutput; error.lfs_archive_state = state; }
+    if (donor) error.donor_scratch_path = donor.donorScratch;
     if (native) error.export_receipt = native;
     throw error;
   }
