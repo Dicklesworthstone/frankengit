@@ -17,6 +17,7 @@ use source_io::read_through_first_excess_byte;
 #[cfg(test)]
 mod cancellation_tests;
 mod control;
+mod fetch;
 pub mod graph;
 mod layout;
 mod metadata;
@@ -227,7 +228,25 @@ impl OneNode {
         control: &ImportControl<'_>,
         staging: Option<&ReceiveStaging>,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
+        self.stage_git_directory_controlled(source, max_refs, maximum_bytes, control, staging, None)
+    }
+
+    fn stage_git_directory_controlled(
+        &self,
+        source: &Path,
+        max_refs: usize,
+        maximum_bytes: u64,
+        control: &ImportControl<'_>,
+        staging: Option<&ReceiveStaging>,
+        mappings: Option<&[fgit_pack::full_bundle::fetch::BundleRefMapping]>,
+    ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
         control.checkpoint()?;
+        if let Some(mappings) = mappings {
+            let checked = fetch::validate(mappings, self.object_format, max_refs, &mut || {
+                control.is_live()
+            });
+            control.after(checked, fetch_refusal)?;
+        }
         if max_refs > MAX_IMPORT_REFS {
             return Err(LooseGitImportRefusal::RefLimitInvalid {
                 requested: max_refs,
@@ -253,16 +272,41 @@ impl OneNode {
         .with_received_pack_custody(std::sync::Arc::clone(
             &self.service_config.received_pack_cache,
         ));
-        let refs = layout.read_refs(self.object_format, max_refs, control)?;
+        // The source advertisement has its own bound. A mapped fetch can
+        // select a few destinations from a larger ordinary repository without
+        // importing every advertised ref or making its HEAD authoritative.
+        let source_ref_limit = if mappings.is_some() {
+            MAX_IMPORT_REFS
+        } else {
+            max_refs
+        };
+        let source_refs = layout.read_refs(self.object_format, source_ref_limit, control)?;
         let head_target = layout.read_head(control)?;
+        let (refs, roots) = if let Some(mappings) = mappings {
+            let selection = fetch::select(
+                &source_refs,
+                mappings,
+                self.object_format,
+                max_refs,
+                &mut || control.is_live(),
+            );
+            let selection = control.after(selection, fetch_refusal)?;
+            (selection.refs, selection.roots)
+        } else {
+            let roots = source_refs
+                .iter()
+                .map(|(name, id)| {
+                    (
+                        *id,
+                        fgit_git_object::required_ref_target_kind(name.as_bytes()),
+                    )
+                })
+                .collect();
+            (source_refs.clone(), roots)
+        };
         let mut spool = spool::Spool::create(self.storage_root(), maximum_bytes, control)?;
         let validated = graph::validate_typed_with_custody(
-            refs.iter().map(|(name, id)| {
-                (
-                    *id,
-                    fgit_git_object::required_ref_target_kind(name.as_bytes()),
-                )
-            }),
+            roots,
             self.object_format,
             &parse_limits(self.object_format, self.max_object_bytes),
             graph_limits,
@@ -279,6 +323,35 @@ impl OneNode {
             |identity, object| spool.retain(identity, object, control),
             control,
         )?;
+        // Read ancestry only from the already verified private spool. This
+        // must finish before either deferred or standalone placement begins.
+        if let Some(mappings) = mappings {
+            let proof = fetch::require_fast_forwards(
+                mappings,
+                &refs,
+                &parse_limits(self.object_format, self.max_object_bytes),
+                fetch::MAX_ANCESTRY_WORK,
+                |identity| {
+                    let entry = validated
+                        .objects
+                        .get(&identity)
+                        .copied()
+                        .ok_or(LooseGitImportRefusal::ObjectMissing(identity))?;
+                    spool.read(identity, entry, control)
+                },
+                &mut || control.is_live(),
+            );
+            control.after(proof, |failure| match failure {
+                fetch::AncestryFailure::Refused(reason) => fetch_refusal(reason),
+                fetch::AncestryFailure::Source(error) => error,
+            })?;
+        }
+        let source_refs = CanonicalRefState::new_with_head_target(source_refs, head_target.clone())
+            .map_err(|_| {
+                LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
+                    layout.git_directory().to_path_buf(),
+                ))
+            })?;
         let refs = CanonicalRefState::new_with_head_target(refs, head_target).map_err(|_| {
             LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
                 layout.git_directory().to_path_buf(),
@@ -308,7 +381,7 @@ impl OneNode {
         // Indirection is local input, never authority. Detect a changed
         // gitfile/commondir or selected worktree refs before installing any
         // objects; all subsequent bytes come from the verified private spool.
-        layout.revalidate(self.object_format, max_refs, &refs, control)?;
+        layout.revalidate(self.object_format, source_ref_limit, &source_refs, control)?;
         // All required local edges and object bodies have now verified. The
         // standalone API places immutable names; durable import retains only
         // private synced batches until admission prepares its first commit.
@@ -369,5 +442,14 @@ impl OneNode {
     }
 }
 
+fn fetch_refusal(reason: fetch::Refusal) -> LooseGitImportRefusal {
+    LooseGitImportRefusal::Fetch {
+        reason: reason.reason(),
+        code: reason.code(),
+    }
+}
+
+#[cfg(test)]
+mod mapped_native_tests;
 #[cfg(test)]
 mod tests;

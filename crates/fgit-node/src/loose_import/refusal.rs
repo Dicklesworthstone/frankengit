@@ -7,6 +7,13 @@ use super::{
 /// Refusal while reading a bounded ordinary local Git directory.
 #[derive(Debug)]
 pub enum LooseGitImportRefusal {
+    /// An explicit mapped local fetch failed before canonical admission.
+    Fetch {
+        /// Stable bounded profile reason.
+        reason: &'static str,
+        /// Semantic, interruption or resource classification.
+        code: fgit_types::RefusalCode,
+    },
     /// Preparation stopped under its caller-owned control. This is not proof
     /// of rollback or a canonical terminal decision. A runtime exhaustion keeps
     /// its exact dimension; no replacement budget is minted to continue.
@@ -213,6 +220,9 @@ impl LooseGitImportRefusal {
 impl Display for LooseGitImportRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Fetch { reason, code } => {
+                write!(formatter, "mapped local fetch refused ({code:?}): {reason}")
+            }
             Self::Interrupted { code, exhaustion } => write!(
                 formatter,
                 "source import interrupted: {code:?}; exhaustion={exhaustion:?}"
@@ -448,7 +458,8 @@ impl Error for LooseGitImportRefusal {
             Self::ObjectStructure(source) => Some(source.as_ref()),
             Self::PackedObject { source, .. } => Some(source.as_ref()),
             Self::Node(source) => Some(source.as_ref()),
-            Self::PublicationMetadataTooLarge { .. }
+            Self::Fetch { .. }
+            | Self::PublicationMetadataTooLarge { .. }
             | Self::Interrupted { .. }
             | Self::SymbolicLink(_)
             | Self::GitDirectoryMissing(_)

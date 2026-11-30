@@ -1,9 +1,12 @@
 //! Bounded local import through the existing native admission path.
 mod lifecycle;
+mod mapped;
 mod receipt;
 
 use fgit_authority::IdempotencyKey;
-use fgit_node::{GitDaemonSessionTimeout, NodeConfig, OneNode, RepositoryResolutionInput};
+use fgit_node::{
+    BundleRefMapping, GitDaemonSessionTimeout, NodeConfig, OneNode, RepositoryResolutionInput,
+};
 use fgit_types::{HeadGeneration, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -14,6 +17,13 @@ const MAX_EXPANDED_MIB: u64 = 16_384;
 
 const USAGE: &str = "usage: fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory>\n\
   [--expected-incarnation <id>] [--timeout-secs <positive-integer>] [--max-expanded-mib <1..16384>] [--json]\n\
+  [--map <source-ref> <destination-ref> <absent|exact-old-oid>] ...\n\
+  [--map-hex <source-ref-hex> <destination-ref-hex> <absent|exact-old-oid>] ...\n\
+Without mappings, import all source refs into absent same-name destinations.\n\
+With mappings, fetch only selected refs atomically: branches and remote-tracking\n\
+refs must fast-forward, and tags may only be created or reasserted. Exact old\n\
+identities are independently supplied, never inferred from current destinations.\n\
+No wildcard, force, prune, deletion or destination HEAD change is performed.\n\
 Without a local or leading global --timeout-secs, reserve the bounded import profile using the node's receive work budget.\n\
 A local or leading global --timeout-secs bounds source reading, validation, staging and publication; when both are supplied, the smaller ceiling wins.\n\
 The default reachable-body limit is 512 MiB; --max-expanded-mib selects a bounded disk-backed profile.\n\
@@ -37,11 +47,16 @@ struct Options {
     timeout: Option<GitDaemonSessionTimeout>,
     maximum_bytes: Option<u64>,
     json: bool,
+    mappings: Vec<BundleRefMapping>,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    if !(6..=13).contains(&args.len())
+    if !(6..=16_397).contains(&args.len())
         || args.iter().any(|value| value.len() > 4096)
+        || args
+            .iter()
+            .try_fold(0usize, |total, value| total.checked_add(value.len()))
+            .is_none_or(|total| total > 1024 * 1024)
         || args[0].is_empty()
         || args[5].is_empty()
     {
@@ -58,6 +73,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         timeout: None,
         maximum_bytes: None,
         json: false,
+        mappings: Vec::new(),
     };
     // Reject a bad retry identity before opening storage or reading a source.
     // An empty key would give every such import the same identity.
@@ -69,6 +85,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     while index < args.len() {
         let flag = args[index].as_str();
         index += 1;
+        if matches!(flag, "--map" | "--map-hex") {
+            let values = args
+                .get(index..index.saturating_add(3))
+                .ok_or("mapped local fetch needs source, destination and expected old")?;
+            mapped::push(&mut options.mappings, values, flag == "--map-hex")?;
+            index += 3;
+            continue;
+        }
         if flag == "--json" {
             if options.json {
                 return Err("duplicate --json".into());
@@ -111,6 +135,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             _ => return Err(format!("unknown or duplicate import option {flag:?}")),
         }
     }
+    options
+        .mappings
+        .sort_by(|left, right| left.destination.cmp(&right.destination));
     Ok(options)
 }
 
@@ -197,6 +224,8 @@ fn describe_failure(
     }
 }
 
+#[cfg(test)]
+mod mapped_tests;
 #[cfg(test)]
 mod tests;
 

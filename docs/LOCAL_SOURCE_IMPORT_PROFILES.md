@@ -6,6 +6,12 @@ placement. Exact spool bytes are re-identified before immutable placement;
 source object paths are never reread after validation. Ref publication still
 uses the original sealed admission and authority-head compare-and-swap path.
 
+For repeatable updates to an existing repository, supply explicit source,
+destination and expected-old mappings to the same command. The
+[mapped local fetch guide](LOCAL_GIT_FETCH.md) covers fast-forward tracking refs,
+atomic multiple-ref updates, immutable tags and original-key recovery. With no
+mappings, the initial-import behavior and receipt stay unchanged.
+
 ## Bare repositories, checkouts and linked worktrees
 
 The source argument accepts a bare Git directory, a checkout with a `.git`

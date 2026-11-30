@@ -72,7 +72,7 @@ pub(super) fn render(
     // does not change it. Cleanup is a separate lifecycle observation.
     format!(
         concat!(
-            "{{\"type\":\"source_import_outcome\",\"schema_version\":1,",
+            "{{\"type\":\"{}\",\"schema_version\":1,",
             "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation_id\":{},",
             "\"principal_id\":{},\"atomic\":true,\"command_count\":{},",
             "\"tx_id\":{},\"state\":{},\"terminal\":true,\"decision_sequence\":{},",
@@ -80,6 +80,11 @@ pub(super) fn render(
             "\"refusal_code\":{},\"refusal_code_point\":{},",
             "\"node_closed\":{},\"cleanup_error\":{}}}"
         ),
+        if options.mappings.is_empty() {
+            "source_import_outcome"
+        } else {
+            "local_git_fetch_outcome"
+        },
         quote(&options.tenant.to_string()),
         quote(&options.repository.to_string()),
         quote(&incarnation.to_string()),

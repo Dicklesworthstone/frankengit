@@ -200,3 +200,70 @@ fn interleaved_reads_cannot_overwrite_earlier_custody() {
     assert_eq!(spool.read(c.0, c.1, &control).unwrap(), third);
     spool.finish().unwrap();
 }
+
+#[test]
+fn mapped_fetch_ancestry_consumes_verified_disk_custody_and_refuses_tampering() {
+    use super::super::fetch::{AncestryFailure, require_fast_forwards};
+    use fgit_pack::full_bundle::fetch::BundleRefMapping;
+    use fgit_types::RefName;
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let mut live = || true;
+        let control = ImportControl::new(&mut live);
+        let tree = fgit_crypto::git_object_id(format, ObjectType::Tree, b"");
+        let make = |parent: Option<GitOid>, message: &str| {
+            let parents = parent.map_or_else(String::new, |id| format!("parent {id}\n"));
+            let body = format!(
+                "tree {tree}\n{parents}author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n{message}\n"
+            ).into_bytes();
+            let id = fgit_crypto::git_object_id(format, ObjectType::Commit, &body);
+            (
+                id,
+                LooseObject {
+                    object_type: ObjectType::Commit,
+                    declared_size: body.len(),
+                    body,
+                },
+            )
+        };
+        let (base, original) = make(None, "base");
+        let (tip, successor) = make(Some(base), "tip");
+        let mut spool = Spool::create(&scratch.0, 4096, &control).unwrap();
+        let base_entry = spool.retain(base, original, &control).unwrap();
+        let tip_entry = spool.retain(tip, successor, &control).unwrap();
+        let entries = BTreeMap::from([(base, base_entry), (tip, tip_entry)]);
+        let reference = RefName::try_new(b"refs/remotes/origin/main").unwrap();
+        let maps = [BundleRefMapping {
+            source: RefName::try_new(b"refs/heads/main").unwrap(),
+            destination: reference.clone(),
+            expected_old: Some(base),
+        }];
+        let selected = BTreeMap::from([(reference, tip)]);
+        let limits = ParseLimits {
+            tree_reference_bytes: format.digest_len(),
+            ..ParseLimits::default()
+        };
+        require_fast_forwards(
+            &maps,
+            &selected,
+            &limits,
+            16,
+            |id| spool.read(id, entries[&id], &control),
+            &mut || true,
+        )
+        .unwrap();
+        let file = spool.file.as_mut().unwrap();
+        file.seek(SeekFrom::Start(base_entry.offset)).unwrap();
+        file.write_all(b"X").unwrap();
+        assert!(matches!(
+            require_fast_forwards(
+                &maps, &selected, &limits, 16,
+                |id| spool.read(id, entries[&id], &control), &mut || true,
+            ),
+            Err(AncestryFailure::Source(LooseGitImportRefusal::ObjectIdentityMismatch { expected, .. }))
+                if expected == base
+        ));
+        spool.finish().unwrap();
+        assert!(scratch.empty());
+    }
+}

@@ -10,6 +10,7 @@ use fgit_admission::{
     SourceRefUpdate, ValidatedClosure, permitted_object_closure_root, validate_source_import,
 };
 use fgit_authority::IdempotencyKey;
+use fgit_pack::full_bundle::fetch::BundleRefMapping;
 use fgit_types::cell::admits_staging_intake;
 use fgit_types::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, PrincipalId, RefusalCode};
 use std::path::Path;
@@ -38,6 +39,25 @@ impl OneNode {
         maximum_bytes: u64,
         staging: Option<&ReceiveStaging>,
     ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
+        self.stage_selected_import_profile_in(
+            request,
+            source,
+            max_refs,
+            maximum_bytes,
+            staging,
+            None,
+        )
+    }
+
+    fn stage_selected_import_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &Path,
+        max_refs: usize,
+        maximum_bytes: u64,
+        staging: Option<&ReceiveStaging>,
+        mappings: Option<&[BundleRefMapping]>,
+    ) -> Result<StagedLooseGitImport, LooseGitImportRefusal> {
         let mut stopped = None;
         let mut live = || match checkpoint_request(request) {
             Ok(()) => true,
@@ -48,12 +68,13 @@ impl OneNode {
         };
         let result = {
             let control = ImportControl::new(&mut live);
-            let result = self.stage_loose_git_import_controlled(
+            let result = self.stage_git_directory_controlled(
                 source,
                 max_refs,
                 maximum_bytes,
                 &control,
                 staging,
+                mappings,
             );
             control.after(result, |error| error)
         };
@@ -82,6 +103,77 @@ impl OneNode {
         idempotency_key: &[u8],
         maximum_bytes: u64,
     ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
+        self.publish_local_git_directory_in(
+            request,
+            source,
+            principal_id,
+            idempotency_key,
+            maximum_bytes,
+            None,
+        )
+        .await
+    }
+
+    /// Fetch mapped refs under the same default native-body ceiling as import.
+    pub async fn fetch_loose_git_directory_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &Path,
+        principal_id: PrincipalId,
+        idempotency_key: &[u8],
+        mappings: &[BundleRefMapping],
+    ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
+        self.fetch_loose_git_directory_with_byte_limit_durable_in(
+            request,
+            source,
+            principal_id,
+            idempotency_key,
+            mappings,
+            graph::MAX_REACHABLE_OBJECT_BYTES,
+        )
+        .await
+    }
+
+    /// Fetch explicitly mapped refs from an ordinary local Git source. The
+    /// caller independently supplies every destination's expected old tip.
+    /// Branches and remote-tracking refs require real commit-parent fast
+    /// forwards; tags may only be created or reasserted. All mappings publish
+    /// atomically through the existing current-policy source-import admission.
+    ///
+    /// Only selected source closures enter private custody; the complete
+    /// original source layout and ref snapshot are rechecked before placement.
+    /// This trusted-local API authenticates neither the source operator nor a
+    /// remote peer. It does not change destination HEAD, force, prune or delete.
+    /// A lost response retains the ordinary original-key outcome responsibility.
+    pub async fn fetch_loose_git_directory_with_byte_limit_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &Path,
+        principal_id: PrincipalId,
+        idempotency_key: &[u8],
+        mappings: &[BundleRefMapping],
+        maximum_bytes: u64,
+    ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
+        self.publish_local_git_directory_in(
+            request,
+            source,
+            principal_id,
+            idempotency_key,
+            maximum_bytes,
+            Some(mappings),
+        )
+        .await
+    }
+
+    async fn publish_local_git_directory_in(
+        &self,
+        request: &NodeRequestContext,
+        source: &Path,
+        principal_id: PrincipalId,
+        idempotency_key: &[u8],
+        maximum_bytes: u64,
+        mappings: Option<&[BundleRefMapping]>,
+    ) -> Result<AdmissionResult, NodeSourceImportRefusal> {
         validate_limit(maximum_bytes)
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
         // The same intake question the receive transport asks, at the one
@@ -102,12 +194,13 @@ impl OneNode {
         let limits = AdmissionLimits::default();
         let staging = ReceiveStaging::default();
         let staged = self
-            .stage_import_profile_in(
+            .stage_selected_import_profile_in(
                 request,
                 source,
                 limits.command_limit(true),
                 maximum_bytes,
                 Some(&staging),
+                mappings,
             )
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
         let object_count = u32::try_from(staged.object_count()).map_err(|_| {
@@ -124,16 +217,41 @@ impl OneNode {
             GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::ZERO),
             GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::ZERO),
         };
-        let updates = staged
-            .refs()
-            .refs()
-            .iter()
-            .map(|(name, new)| SourceRefUpdate {
-                old: absent,
-                new: *new,
-                ref_name: name.as_bytes().to_vec(),
-            })
-            .collect::<Vec<_>>();
+        let mut updates = if let Some(mappings) = mappings {
+            mappings
+                .iter()
+                .map(|mapping| {
+                    let new = staged
+                        .refs()
+                        .refs()
+                        .get(&mapping.destination)
+                        .copied()
+                        .ok_or_else(|| {
+                            NodeSourceImportRefusal::Staging(Box::new(super::fetch_refusal(
+                                super::fetch::Refusal::IncompleteSelection,
+                            )))
+                        })?;
+                    Ok(SourceRefUpdate {
+                        old: mapping.expected_old.unwrap_or(absent),
+                        new,
+                        ref_name: mapping.destination.as_bytes().to_vec(),
+                    })
+                })
+                .collect::<Result<Vec<_>, NodeSourceImportRefusal>>()?
+        } else {
+            staged
+                .refs()
+                .refs()
+                .iter()
+                .map(|(name, new)| SourceRefUpdate {
+                    old: absent,
+                    new: *new,
+                    ref_name: name.as_bytes().to_vec(),
+                })
+                .collect()
+        };
+        // Equivalent reordered mappings keep the same canonical request.
+        updates.sort_by(|left, right| left.ref_name.cmp(&right.ref_name));
         let receipt = SourceImportReceipt {
             object_format: self.object_format,
             object_count,

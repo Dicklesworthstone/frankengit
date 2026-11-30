@@ -76,24 +76,47 @@ pub(super) fn execute(
         Err(error) => return (Err(Failure::Refused(error.to_string())), None),
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
-        let admission = match options.maximum_bytes {
-            None => node
-                .runtime()
-                .block_on(node.import_loose_git_directory_durable_in(
-                    request,
-                    &options.source,
-                    options.principal,
-                    &options.key,
-                )),
-            Some(maximum) => {
-                node.runtime()
-                    .block_on(node.import_loose_git_directory_with_byte_limit_durable_in(
+        let admission = if !options.mappings.is_empty() {
+            match options.maximum_bytes {
+                None => node
+                    .runtime()
+                    .block_on(node.fetch_loose_git_directory_durable_in(
+                        request,
+                        &options.source,
+                        options.principal,
+                        &options.key,
+                        &options.mappings,
+                    )),
+                Some(maximum) => node.runtime().block_on(
+                    node.fetch_loose_git_directory_with_byte_limit_durable_in(
+                        request,
+                        &options.source,
+                        options.principal,
+                        &options.key,
+                        &options.mappings,
+                        maximum,
+                    ),
+                ),
+            }
+        } else {
+            match options.maximum_bytes {
+                None => node
+                    .runtime()
+                    .block_on(node.import_loose_git_directory_durable_in(
+                        request,
+                        &options.source,
+                        options.principal,
+                        &options.key,
+                    )),
+                Some(maximum) => node.runtime().block_on(
+                    node.import_loose_git_directory_with_byte_limit_durable_in(
                         request,
                         &options.source,
                         options.principal,
                         &options.key,
                         maximum,
-                    ))
+                    ),
+                ),
             }
         }
         .map_err(|error| failure(&error, options.maximum_bytes))?;
