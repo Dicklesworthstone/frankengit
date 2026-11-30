@@ -12,7 +12,8 @@ workflow executor, check authority, or hostile-code sandbox. The Rust node still
 verifies original custody and evidence, selects repository authority, decides
 admission and publishes the observation and outbox obligation. This tool never
 runs a workflow, changes a ref, acknowledges the proposal journal or grants merge
-permission. It requires Node.js 22 or later and the native `fg` executable.
+permission. It requires Node.js 22 or later and the matching native `fg`
+executable with exact ref lookup.
 
 ## Run the execution-to-publication loop
 

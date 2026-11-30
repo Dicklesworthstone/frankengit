@@ -585,6 +585,33 @@ impl OneNode {
             .await
     }
 
+    /// Resolve a full direct ref at the same authority and disclosure boundary
+    /// as inventory. A hidden ref has the same observable result as absence.
+    pub async fn lookup_ref_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+    ) -> Result<(RepositoryAuthorityHeadId, Option<GitOid>), NodeWorkspaceRefusal> {
+        if !reference.as_bytes().starts_with(b"refs/") {
+            return Err(invalid("a full refs/ reference is required"));
+        }
+        let selected = self.ref_basis_in(request, expected_head).await?;
+        let snapshot = selected.snapshot();
+        let tip = if visibility.hides(reference.as_bytes())
+            || snapshot.hidden_refs.hides(reference.as_bytes())
+        {
+            None
+        } else {
+            snapshot.refs.get(reference).copied()
+        };
+        if !workspace_request_live(request) {
+            return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        Ok((selected.basis().id(), tip))
+    }
+
     /// List current visible tag refs in raw-byte order using the existing
     /// snapshot-bound pagination contract. No automatic dereference or trust.
     pub async fn list_tag_refs_in(
@@ -642,14 +669,7 @@ impl OneNode {
                 "cursor is outside the selected reference namespace",
             ));
         }
-        admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;
-        let selected = self
-            .materialize_admission_in(request)
-            .await
-            .map_err(|error| NodeWorkspaceRefusal::Authority(Box::new(error)))?;
-        if expected_head.is_some_and(|head| head != selected.basis().id()) {
-            return Err(invalid("reference snapshot moved"));
-        }
+        let selected = self.ref_basis_in(request, expected_head).await?;
         let mut rows = Vec::with_capacity(usize::from(limit));
         let mut next = None;
         for (name, oid) in &selected.snapshot().refs {
@@ -675,6 +695,22 @@ impl OneNode {
             return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
         }
         Ok((selected.basis().id(), rows, next))
+    }
+
+    async fn ref_basis_in(
+        &self,
+        request: &NodeRequestContext,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+    ) -> Result<crate::MaterializedAdmission, NodeWorkspaceRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;
+        let selected = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|error| NodeWorkspaceRefusal::Authority(Box::new(error)))?;
+        if expected_head.is_some_and(|head| head != selected.basis().id()) {
+            return Err(invalid("reference snapshot moved"));
+        }
+        Ok(selected)
     }
 }
 

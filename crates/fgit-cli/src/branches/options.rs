@@ -25,6 +25,7 @@ pub(super) enum Operation {
         commands: Vec<RefCommand>,
     },
     List {
+        exact: Option<RefName>,
         after: Option<RefName>,
         limit: u16,
         expected_head: Option<RepositoryAuthorityHeadId>,
@@ -77,7 +78,7 @@ fn parse_with_read_prefix(args: &[String], read_prefix: &[u8]) -> Result<Options
             matches!(
                 flag,
                 "--after" | "--after-hex" | "--limit" | "--expected-head"
-            )
+            ) || (read_prefix == b"refs/" && matches!(flag, "--ref" | "--ref-hex"))
         } else {
             matches!(
                 flag,
@@ -113,6 +114,22 @@ fn parse_with_read_prefix(args: &[String], read_prefix: &[u8]) -> Result<Options
         _ => return Err("object format must be sha1 or sha256".into()),
     };
     let operation = if action == "list" {
+        let exact = if flags.contains_key("--ref") || flags.contains_key("--ref-hex") {
+            if ["--after", "--after-hex", "--limit"]
+                .iter()
+                .any(|flag| flags.contains_key(flag))
+            {
+                return Err("an exact reference lookup cannot include paging options".into());
+            }
+            Some(reference_with_prefix(
+                &flags,
+                "--ref",
+                "--ref-hex",
+                read_prefix,
+            )?)
+        } else {
+            None
+        };
         let after = if flags.contains_key("--after") || flags.contains_key("--after-hex") {
             Some(reference_with_prefix(
                 &flags,
@@ -139,6 +156,7 @@ fn parse_with_read_prefix(args: &[String], read_prefix: &[u8]) -> Result<Options
             return Err("branch limit must be 1..100".into());
         }
         Operation::List {
+            exact,
             after,
             limit: limit as u16,
             expected_head,

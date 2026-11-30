@@ -245,16 +245,18 @@ test('missing branch is idle, whereas read refusal cannot be fabricated into abs
   assert.equal((await status(f.config)).records.length, 0);
 });
 
-test('bounded reference pagination retains exact head and raw ref coordinates', LINUX_WORKFLOW, async t => {
-  const ref = hex('refs/heads/zz\u00e9'), f = await fixture(t, 'sha1', {}, { ref_hex: ref });
-  const rows = Array.from({ length: 100 }, (_, i) => ({ reference_hex: hex(`refs/heads/a${String(i).padStart(3, '0')}`), tip: `sha1:${'c'.repeat(40)}` }));
+test('a branch behind the previous watcher page ceiling resolves in one call with the original source pin', LINUX_WORKFLOW, async t => {
+  const ref = `${hex('refs/heads/z-')}ff`, f = await fixture(t, 'sha1', {}, { ref_hex: ref });
+  const rows = Array.from({ length: 25_600 }, (_, i) => ({ reference_hex: hex(`refs/heads/a${String(i).padStart(5, '0')}`), tip: `sha1:${'c'.repeat(40)}` }));
   rows.push({ reference_hex: ref, tip: `sha1:${f.control.commit}` }); await f.set({ references: rows });
-  await once(f.config);
-  const calls = await f.lines('calls.ndjson'); assert.equal(calls.length, 3);
-  const second = calls[1]; assert.equal(second[second.indexOf('--expected-head') + 1], f.control.snapshot);
-  assert.equal(second[second.indexOf('--after-hex') + 1], rows[99].reference_hex);
-  const other = await fixture(t, 'sha1', { references: rows, later_page_patch: { snapshot_token: `alg:2:${'6'.repeat(64)}` } }, { ref_hex: ref });
-  await assert.rejects(once(other.config), /snapshot moved/); assert.equal((await other.lines('effects.ndjson')).length, 0);
+  assert.equal((await once(f.config)).outcome, 'observed_succeeded');
+  const calls = await f.lines('calls.ndjson'); assert.equal(calls.length, 2);
+  const [read, dispatch] = calls;
+  assert.deepEqual(read, ['refs', f.config.storage_root, f.config.tenant_id, f.config.repository_id,
+    '--trusted-local', '--object-format', 'sha1', '--ref-hex', ref]);
+  assert.equal(dispatch[dispatch.indexOf('--expected-head') + 1], f.control.snapshot);
+  assert.equal(dispatch[dispatch.indexOf('--expected-commit') + 1], f.control.commit);
+  assert.equal(dispatch[5], ref);
 });
 
 test('byte-only native ref/workflow names are passed as hex, never decoded into arguments', LINUX_WORKFLOW, async t => {
@@ -264,12 +266,15 @@ test('byte-only native ref/workflow names are passed as hex, never decoded into 
 });
 
 for (const patch of [
-  { page_patch: { tenant_id: '9'.repeat(32) } }, { page_patch: { node_closed: false } },
-  { page_patch: { has_more: true, next_after_hex: hex('refs/heads/main') } },
-  { page_patch: { references: [{ reference_hex: hex('refs/heads/main'), tip: `sha256:${'a'.repeat(64)}` }] } },
+  { tenant_id: '9'.repeat(32) }, { repository_id: '9'.repeat(32) },
+  { repository_incarnation: '9'.repeat(32) }, { repository_incarnation: '9'.repeat(32), tip: null },
+  { reference_hex: hex('refs/heads/main-neighbour') }, { object_format: 'sha256' },
+  { node_closed: false }, { type: 'reference_page' }, { snapshot_token: 'invalid' },
+  { tip: `sha256:${'a'.repeat(64)}` }, { tip: '0'.repeat(40) },
 ]) test(`malformed or foreign reference observation refuses before native execution: ${JSON.stringify(patch)}`, LINUX_WORKFLOW, async t => {
-  const f = await fixture(t, 'sha1', patch);
+  const f = await fixture(t, 'sha1', { lookup_patch: patch });
   await assert.rejects(once(f.config)); assert.equal((await f.lines('effects.ndjson')).length, 0);
+  assert.deepEqual((await status(f.config)).records, []);
 });
 
 for (const patch of [
@@ -596,13 +601,11 @@ test('offline status and report reconciliation survive loss of the native execut
   await assert.rejects(once(f.config));
 });
 
-test('pagination shares a whole-observation deadline rather than refreshing it per page', LINUX_WORKFLOW, async t => {
-  const f = await fixture(t, 'sha1', { read_delay: 100 }, { ref_hex: hex('refs/heads/zzzz') });
-  const rows = Array.from({ length: 500 }, (_, i) => ({ reference_hex: hex(`refs/heads/a${String(i).padStart(3, '0')}`), tip: `sha1:${'c'.repeat(40)}` }));
-  rows.push({ reference_hex: f.config.ref_hex, tip: `sha1:${f.control.commit}` }); await f.set({ references: rows });
-  await assert.rejects(once(f.config, { readTimeoutMs: 170 }), /deadline|observation unavailable/);
+test('a timed-out exact lookup leaves no original intent or execution', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { read_delay: 500 });
+  await assert.rejects(once(f.config, { readTimeoutMs: 170 }), /observation unavailable/);
   assert.equal((await f.lines('effects.ndjson')).length, 0);
-  assert.ok((await f.lines('calls.ndjson')).length < 6, 'deadline prevents a full six-page scan');
+  assert.deepEqual((await status(f.config)).records, []);
 });
 
 for (const reason of ['request_stopped', 'output_budget_exhausted', 'workflow_refused', 'workflow_timed_out', 'workflow_output_limit']) {
