@@ -328,15 +328,14 @@ async function sweep(config, options) {
   if (!options.resume && !cx.signal?.aborted) {
     let watched;
     try {
-      if (options.reconcileCompleted) {
+      watched = await watchStatus(config.watch, checkpoint);
+      if (options.reconcileCompleted && watched.records.some(row => row.state === 'execution_unknown')) {
         watched = await reconcileWatch(config.watch, {
           signal: cx.signal, timeoutMs: Math.min(cx.remaining(), 30_000),
         });
         if (watched.records.some(row => row.state === 'execution_unknown')) {
           fail('Original watcher execution is unresolved. Retain its custody and inspect native finalization.');
         }
-      } else {
-        watched = await watchStatus(config.watch, checkpoint);
       }
     } catch (error) {
       if (!cx.signal?.aborted || !Object.is(error, cx.signal.reason)) {

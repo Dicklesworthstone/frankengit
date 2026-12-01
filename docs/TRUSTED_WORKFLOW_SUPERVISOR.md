@@ -110,8 +110,10 @@ Other execution and publication errors and unknown publications quarantine the
 lane for the remainder of that service invocation.
 Healthy lanes continue; the affected lane is reported as `recovery_required`.
 When every lane is quarantined, the service exits rather than polling forever.
-Native custody survives process restart and remains the authority for explicit
-recovery. Restarting is not a way to clear uncertain work or bypass child locks.
+A fresh supervisor reconciles completed runs from retained native evidence in
+its publication pass before observing the branch again. An unresolved run with
+missing or invalid completion evidence keeps the lane blocked. Unknown check
+submissions and retained owner fences still require explicit recovery.
 Ordinary, safely observed workflow failures are still published and do not
 quarantine the lane. Known publication-budget backpressure can clear on a later
 cycle without automatically resuming an uncertain request.
@@ -148,10 +150,11 @@ Before writing its initial binding, it checks the combined native dispatch
 argument envelope for every lane. An oversized lane leaves the unused custody
 available for a corrected configuration.
 The watcher and publisher retain the original run identities, start records,
-native evidence, publication keys and outcomes. Restarting the supervisor never
-manufactures a new run namespace, removes history, passes `resume`, or changes
-an uncertain request into a successful one. Reordering lane definitions is safe;
-changing a bound branch, principal or path is rejected before native work.
+native evidence, publication keys and outcomes. If dispatch lost its reply, its
+original native finalization record must match the saved report before the
+supervisor can install a completion summary and publish its check proposals.
+Reordering lanes is safe. Changing a bound branch, principal or path is rejected
+before native work.
 
 One supervisor owner spans the entire pass or continuous service. SIGINT/SIGTERM stops admission of
 new work and lets the existing native owner drain the active operation.
@@ -198,7 +201,10 @@ The original failed input and conclusions are preserved. Relocating the private
 source store and retaining one completed summary outside its original pathname
 demonstrates read-side reconciliation from native reports without execution,
 publication, lock deletion or a canonical-head change. The source store and
-original summary bytes remain retained; this is not a hardware-crash drill.
+original summary bytes remain retained. The campaign also loses a real native
+reply after finalization. A fresh `once` publishes the original jobs and stays
+idle on the original commit. Temporarily hiding the finalization record leaves
+the run unresolved and the original PR checks empty.
 
 At client/harness source `649394e06290b49d126b30d37000e9502d903baa`, this campaign's
 17 assertions and the existing watcher/publisher campaign's 15 assertions all

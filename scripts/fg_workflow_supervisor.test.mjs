@@ -63,7 +63,8 @@ test('executes explicit branches in deterministic publication/execution/publicat
 test('forwards exact scope, original principal and per-stage budgets without resume', async t => {
   const f = await fixture(t, 1), signal = new AbortController().signal;
   await f.controller.once(f.config, { signal, maxPublications: 3, timeoutMs: 99, readTimeoutMs: 7, dispatchTimeoutMs: 100 });
-  assert.deepEqual(f.calls[0][2], { signal, timeoutMs: 99, maxPublications: 3 });
+  assert.deepEqual(f.calls[0][2], { signal, timeoutMs: 99, maxPublications: 3, reconcileCompleted: true });
+  assert.deepEqual(f.calls[2][2], { signal, timeoutMs: 99, maxPublications: 3 });
   assert.deepEqual(f.calls[1][2], { signal, readTimeoutMs: 7, dispatchTimeoutMs: 100 });
   assert.equal(Object.hasOwn(f.calls[0][2], 'resume'), false);
   assert.equal(f.calls[0][1], f.config.lanes[0].publisher.watch.ref_hex);

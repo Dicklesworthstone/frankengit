@@ -62,6 +62,11 @@ continue using its original execution and publication identities.
 
 ## Publish a recovered run
 
+When the supervisor owner is available, a normal `once` or `serve` reconciles
+completed runs during publication before it checks for new work. A lost
+dispatch reply requires a matching native finalization record. Unresolved
+execution and uncertain prior check submissions block new dispatch.
+
 When reconciliation installs the completed watcher summary, make the original
 native executable and repository storage available again. Run a single
 publication pass for the selected lane:

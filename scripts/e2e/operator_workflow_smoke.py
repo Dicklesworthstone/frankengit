@@ -64,6 +64,23 @@ def supervisor_selection(home, config):
     return selection
 
 
+def native_reply_loss_launcher(c, home, trigger=None):
+    # Run the real native binary with its direct dispatch stdout redirected.
+    # Other commands, including the pinned source read, use their normal pipes.
+    condition = 'True' if trigger is None else f'os.path.exists({str(trigger)!r})'
+    launcher = home / "native-stdout-loss"
+    launcher.write_text(
+        f"#!{Path(sys.executable).resolve()}\n"
+        "import os, sys\n"
+        f"if sys.argv[1:3] == ['workflow', 'dispatch'] and {condition}:\n"
+        "    with open('/dev/full', 'wb') as sink:\n"
+        "        os.dup2(sink.fileno(), 1)\n"
+        f"os.execv({str(c.fg)!r}, [{str(c.fg)!r}, *sys.argv[1:]])\n"
+    )
+    launcher.chmod(0o700)
+    return launcher
+
+
 def kill_active_dispatch(owner, fg, repository):
     children = Path(f"/proc/{owner.pid}/task/{owner.pid}/children")
     expected = [os.fsencode(fg), b"workflow", b"dispatch", os.fsencode(repository)]
@@ -87,6 +104,8 @@ def kill_active_dispatch(owner, fg, repository):
 def supervisor_case(c, home, repository, config, canonical, next_revision):
     fmt = config["object_format"]
     watch, publisher, state = Path(config["state_directory"]), home / "publisher", home / "supervisor"
+    drop_reply = home / "drop-native-dispatch-reply"
+    config = dict(config, fg=str(native_reply_loss_launcher(c, home, drop_reply)))
     selection = supervisor_selection(home, config)
     script = ROOT / "scripts/fg_workflow_supervisor.mjs"
 
@@ -197,8 +216,75 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
             and repaired["authoritative_check"] is False and current["merge_permission"] is None,
             "local workflow observation became merge authority")
     c.facts[fmt + "_native_authority_and_scope"] = True
-    blocked_tip = next_revision(tip, 9)
-    pending_page = canonical(9, blocked_tip)
+    lost_tip = next_revision(tip, 9)
+    empty_page = canonical(9, lost_tip)
+    before_loss = marker.read_bytes()
+    require(empty_page["checks"] == [], "new revision inherited old checks")
+    drop_reply.touch()
+    try:
+        lost = call("once", expected=1)[-1]
+    finally:
+        drop_reply.unlink()
+    lane = lost["lanes"][0]
+    observations = call("status", expected=2)[-1]
+    require(lost["containment_unknown"] is False and lane["error"]["stage"] == "execution"
+            and "Dispatch unresolved" in lane["error"]["message"]
+            and observations["owner_present"] is False
+            and observations["lanes"][0]["watcher"]["owner_present"] is False
+            and observations["lanes"][0]["watcher"]["execution_unknown"] == 1,
+            "lost native reply did not leave an unowned unresolved execution")
+    intent, = [value for path in watch.glob("intent-*.json") if
+               (value := json.loads(path.read_bytes()))["commit"] == lost_tip]
+    batch = Path(config["run_parent"]) / ("dispatch-" + intent["run_id"])
+    witness, report = batch / "finalization.json", batch / "report.json"
+    witness_bytes, report_bytes = witness.read_bytes(), report.read_bytes()
+    result = watch / f"result-{intent['id']}.json"
+    plan = publisher / f"plan-{intent['id']}.json"
+    require(json.loads(witness_bytes) == dict(type="workflow_dispatch_finalization", schema_version=1,
+            node_closed=True, report_sha256=hashlib.sha256(report_bytes).hexdigest())
+            and not (watch / f"reply-{intent['id']}.json").exists()
+            and not result.exists() and not plan.exists()
+            and marker.read_bytes() == before_loss + b"sfx" and canonical(9, lost_tip) == empty_page,
+            "lost reply did not preserve the original finalized report and outstanding checks")
+
+    saved_witness = home / "retained-native-finalization.json"
+    witness.rename(saved_witness)
+    try:
+        blocked = call("once", expected=1)[-1]
+        require("unresolved" in blocked["lanes"][0]["error"]["message"]
+                and not result.exists() and not plan.exists()
+                and marker.read_bytes() == before_loss + b"sfx" and canonical(9, lost_tip) == empty_page,
+                "restart used an unproved report for execution or check publication")
+    finally:
+        saved_witness.rename(witness)
+
+    restarted = call("once")[-1]
+    lane = restarted["lanes"][0]
+    require(restarted["failed"] is restarted["pending"] is restarted["containment_unknown"] is False
+            and lane["before"]["committed"] == lane["after"]["committed"] == 9
+            and lane["execution"]["reason"] == "commit_already_observed"
+            and result.exists() and plan.exists(),
+            "ordinary restart did not publish the recovered jobs before checking for work")
+    recovered_page = canonical(9, lost_tip)
+    checks(recovered_page, {name: "success" for name in CONCLUSIONS})
+    recovered_plan = json.loads(plan.read_bytes())
+    require(recovered_plan["report_sha256"] == json.loads(result.read_bytes())["report_sha256"]
+            and all(Path(job["directory"]).parent == batch for job in recovered_plan["jobs"]),
+            "publication did not use the original finalized report and attempt custody")
+    recovered_head = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    repeated = call("once")[-1]["lanes"][0]
+    require(repeated["before"]["committed"] == repeated["after"]["committed"] == 9
+            and marker.read_bytes() == before_loss + b"sfx"
+            and witness.read_bytes() == witness_bytes and report.read_bytes() == report_bytes
+            and canonical(9, lost_tip) == recovered_page
+            and c.run("at", repository, TENANT, REPOSITORY, "latest") == recovered_head,
+            "repeated restart changed custody, repeated execution or republished checks")
+    settled_status(call("status")[-1], 1, 2, 9)
+    c.facts[fmt + "_restart_reconciles_finalized_dispatch"] = True
+
+    blocked_tip = next_revision(lost_tip, 10)
+    pending_page = canonical(10, blocked_tip)
+    before_signal = marker.read_bytes()
     pending_head = c.run("at", repository, TENANT, REPOSITORY, "latest")
     require(pending_page["checks"] == [], "new interrupted run inherited checks")
     active = home / "dispatch-active"
@@ -247,14 +333,14 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
                                  error_reply=True, text_reply=True)
         require([lock.stat().st_ino for lock in locks] == identities
                 and "EEXIST" in refused
-                and marker.read_bytes() == b"sfsfxs"
-                and canonical(9, blocked_tip) == pending_page
+                and marker.read_bytes() == before_signal + b"s"
+                and canonical(10, blocked_tip) == pending_page
                 and c.run("at", repository, TENANT, REPOSITORY, "latest") == pending_head,
                 "native signal recovery changed locks, repeated work or advanced canonical state")
         c.facts[fmt + "_native_signal_keeps_execution_fences"] = True
     finally:
         release.touch()
-    print(f"OPERATOR_SUPERVISOR {fmt}: actual execution/publication, bounded service, dedup and offline reconciliation", flush=True)
+    print(f"OPERATOR_SUPERVISOR {fmt}: actual execution/publication, bounded service, dedup, offline reconciliation and finalized dispatch recovery", flush=True)
 
 
 def run_case(c, oracle_run, fmt, nested, supervised=False):
@@ -365,7 +451,7 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
             # A distinct permitted fixture revision; the original failing input,
             # execution and receipts remain retained and keep their conclusions.
             permitted_workflow = workflow.replace(b"exit 7", b"exit 0")
-            if number == 9:
+            if number == 10:
                 active = shlex.quote(str(home / "dispatch-active"))
                 release = shlex.quote(str(home / "dispatch-release"))
                 barrier = (f"printf active > {active}; n=0; "
@@ -378,7 +464,7 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
                     f"committer Workflow Fixture <workflow@example.invalid> {timestamp} +0000\n\nPermitted workflow twin\n").encode()
             next_tip = loose(source, fmt, "commit", body)
             (source / SOURCE).write_text(next_tip + "\n")
-            suffix = "" if number == 8 else "-native-signal"
+            suffix = "" if number == 8 else f"-{number}"
             bundle = f"permitted{suffix}.bundle"
             verify_fixture(c, source, oracle_run, fmt, "permitted" + suffix)
             verify_fixture(c, source, oracle_run, fmt, "permitted-bundle" + suffix, "bundle", "create", "../" + bundle, SOURCE)
@@ -554,18 +640,7 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
             "recovery changed keys, reran execution or changed canonical state")
     c.facts[f"{fmt}_recovery_no_execution_or_publication"] = True
 
-    # Run the real native binary with its direct dispatch stdout redirected.
-    # Other commands, including the pinned source read, use their normal pipes.
-    launcher = home / "native-stdout-loss"
-    launcher.write_text(
-        f"#!{Path(sys.executable).resolve()}\n"
-        "import os, sys\n"
-        "if sys.argv[1:3] == ['workflow', 'dispatch']:\n"
-        "    with open('/dev/full', 'wb') as sink:\n"
-        "        os.dup2(sink.fileno(), 1)\n"
-        f"os.execv({str(c.fg)!r}, [{str(c.fg)!r}, *sys.argv[1:]])\n"
-    )
-    launcher.chmod(0o700)
+    launcher = native_reply_loss_launcher(c, home)
     lost_state, lost_runs = home / "lost-native-watch", home / "lost-native-runs"
     lost_state.mkdir(mode=0o700)
     lost_runs.mkdir(mode=0o700)

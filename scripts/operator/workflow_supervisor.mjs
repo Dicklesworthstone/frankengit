@@ -150,7 +150,10 @@ export function createController(backend) {
     try {
       // Backpressure is deliberate: do not create fresh executions while an old
       // publication is uncertain or cannot fit in this bounded publication pass.
-      row.before = publication(await backend.publish(lane.publisher, publicationOptions));
+      // A prior dispatch may have finalized before losing its reply.
+      row.before = publication(await backend.publish(lane.publisher, {
+        ...publicationOptions, reconcileCompleted: true,
+      }));
       if (row.before.pending || row.before.unknown || row.before.limit_reached || row.before.stopped || !mayAdmit()) {
         row.blocked = true; return row;
       }
