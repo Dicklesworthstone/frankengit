@@ -14,10 +14,11 @@ use fgit_chronicle::{
     BackupProfile, CapsuleClosure, activate_frozen_capsule_async, freeze_capsule_async,
 };
 use fgit_crypto::IdentityDomain;
-use fgit_types::HeadGeneration;
+use fgit_types::{HeadGeneration, RootLayoutVersion};
 use std::sync::{Arc, Mutex, mpsc};
 
 mod checkpoints;
+mod cumulative;
 
 fn cache() -> DurableAdmissionMaterializer {
     DurableAdmissionMaterializer::new(admission_cache_scope().unwrap())
@@ -138,6 +139,7 @@ fn project(
             selected.basis(),
             &refs,
             prefix,
+            Some(selected.root_layout()),
             &|| false,
         )
         .await
@@ -190,7 +192,10 @@ fn original_walk(node: &OneNode, selected: &MaterializedAdmission) -> AuthorityS
             };
             let closure: PermittedObjectClosure =
                 decode_body(&bytes, fgit_codec::DecodeLimits::DEFAULT).unwrap();
-            assert_eq!(permitted_object_closure_root(&closure).unwrap(), root);
+            assert_eq!(
+                fgit_admission::object_closure_root(selected.root_layout(), &closure).unwrap(),
+                root
+            );
             objects.extend(closure.objects().iter().copied());
         }
     }
@@ -208,6 +213,9 @@ enum Fault {
     Missing,
     Corrupt,
     WrongClosure,
+    WrongRefState,
+    WrongConfiguration,
+    WrongBatch,
     Cancel,
 }
 
@@ -216,6 +224,8 @@ struct Observe<'a> {
     reads: Mutex<Vec<ImmutableKey>>,
     target: Option<ImmutableKey>,
     fault: Fault,
+    second_target: Option<ImmutableKey>,
+    second_fault: Fault,
     gate: Option<&'a ReadGate>,
 }
 
@@ -231,6 +241,8 @@ impl<'a> Observe<'a> {
             reads: Mutex::new(Vec::new()),
             target: None,
             fault: Fault::None,
+            second_target: None,
+            second_fault: Fault::None,
             gate: None,
         }
     }
@@ -269,24 +281,57 @@ impl AsyncAuthorityStore for Observe<'_> {
     ) -> Result<ImmutableRead, AuthorityFailure> {
         self.reads.lock().unwrap().push(key.clone());
         let result = AsyncAuthorityStore::read_immutable(&self.node.authority, cx, key).await;
-        if self.target.as_ref() == Some(key) {
-            if let Some(gate) = self.gate {
-                gate.reached.send(()).unwrap();
-                gate.release.lock().unwrap().recv().unwrap();
+        if self.target.as_ref() == Some(key)
+            && let Some(gate) = self.gate
+        {
+            gate.reached.send(()).unwrap();
+            gate.release.lock().unwrap().recv().unwrap();
+        }
+        let fault = if self.target.as_ref() == Some(key) {
+            self.fault
+        } else if self.second_target.as_ref() == Some(key) {
+            self.second_fault
+        } else {
+            Fault::None
+        };
+        match fault {
+            Fault::None => {}
+            Fault::Missing => return Ok(ImmutableRead::Absent),
+            Fault::Corrupt => {
+                return Ok(ImmutableRead::Present(b"invalid history bytes".to_vec()));
             }
-            match self.fault {
-                Fault::None => {}
-                Fault::Missing => return Ok(ImmutableRead::Absent),
-                Fault::Corrupt => {
-                    return Ok(ImmutableRead::Present(b"invalid history bytes".to_vec()));
-                }
-                Fault::WrongClosure => {
-                    return Ok(ImmutableRead::Present(
-                        fgit_codec::encode_body(&PermittedObjectClosure::default()).unwrap(),
-                    ));
-                }
-                Fault::Cancel => cx.cancel(),
+            Fault::WrongClosure => {
+                return Ok(ImmutableRead::Present(
+                    fgit_codec::encode_body(&PermittedObjectClosure::default()).unwrap(),
+                ));
             }
+            Fault::WrongRefState => {
+                return Ok(ImmutableRead::Present(
+                    fgit_codec::encode_body(&CanonicalRefState::default()).unwrap(),
+                ));
+            }
+            Fault::WrongConfiguration => {
+                return Ok(ImmutableRead::Present(
+                    fgit_codec::encode_body(&fgit_codec::RepositoryConfigurationBody {
+                        root_layout: RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+                        object_format: self.node.object_format(),
+                        hidden_ref_rules: vec![b"refs/heads/private".to_vec()],
+                    })
+                    .unwrap(),
+                ));
+            }
+            Fault::WrongBatch => {
+                let Ok(ImmutableRead::Present(bytes)) = &result else {
+                    panic!("the target decision batch exists");
+                };
+                let mut batch: fgit_codec::RepositoryDecisionBatchBody =
+                    decode_body(bytes, fgit_codec::DecodeLimits::DEFAULT).unwrap();
+                batch.committed_rcrs.last_mut().unwrap().object_closure_root = digest_of(0xef);
+                return Ok(ImmutableRead::Present(
+                    fgit_codec::encode_body(&batch).unwrap(),
+                ));
+            }
+            Fault::Cancel => cx.cancel(),
         }
         result
     }
@@ -795,7 +840,12 @@ fn cancelled_or_corrupt_suffix_reads_never_install_a_partial_prefix() {
                 error,
                 AdmissionMaterializationRefusal::DecisionHistory(_)
             )),
-            Fault::None | Fault::Missing | Fault::WrongClosure => unreachable!(),
+            Fault::None
+            | Fault::Missing
+            | Fault::WrongClosure
+            | Fault::WrongRefState
+            | Fault::WrongConfiguration
+            | Fault::WrongBatch => unreachable!(),
         }
         assert_eq!(
             materializer

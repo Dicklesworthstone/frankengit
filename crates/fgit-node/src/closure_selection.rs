@@ -4,8 +4,10 @@
 //! reached its exact authenticated basis. A matching generation, ref root, or
 //! latest commit alone cannot prove that two heads share a history. Cold reads
 //! may terminate at an exact, verified capsule which explicitly declares a
-//! cumulative admitted-membership closure. Legacy capsule profiles retain the
-//! bounded genesis walk; an opaque backup root is never a serving prefix.
+//! cumulative admitted-membership closure. Under layout 6, the latest committed
+//! RCR itself authenticates the cumulative set, after every intervening refusal
+//! and checkpoint edge has passed verification. Earlier layouts retain the
+//! bounded history walk; an opaque backup root is never a serving prefix.
 
 use fgit_chronicle::BackupProfile;
 use fgit_types::RepositoryCapsuleId;
@@ -90,8 +92,8 @@ impl ClosurePrefix {
     }
 }
 
-/// Selection precedes configuration validation; immutable closure reads remain
-/// after it, preserving the materializer's existing refusal precedence.
+/// Selection precedes reporting configuration failures; immutable closure reads
+/// remain after configuration validation, preserving refusal precedence.
 pub struct ClosureSelection {
     roots: BTreeSet<Digest>,
     pending: BTreeSet<Digest>,
@@ -193,11 +195,17 @@ pub async fn select_in<Authority>(
     current: &PublicationBasis,
     current_refs: &CanonicalRefState,
     mut prefix: Option<Arc<ClosurePrefix>>,
+    root_layout: Option<RootLayoutVersion>,
     is_cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<ClosureSelection, AdmissionMaterializationRefusal>
 where
     Authority: AsyncAuthorityStore + ?Sized,
 {
+    // A missing or invalid selected configuration never enables the short
+    // walk. The caller retains that error until the existing history guards
+    // have run, before materializing any selected closure body.
+    let cumulative_layout =
+        root_layout.is_some_and(RootLayoutVersion::commits_authority_object_closure_merkle);
     let mut successor = current.body().clone();
     let mut successor_id = current.id();
     let mut walked = 0_usize;
@@ -350,6 +358,39 @@ where
             }
             latest_record = Some(record_id);
             latest_committed_rcr = Some(Arc::new(record.clone()));
+            if cumulative_layout {
+                // The verified decision edge binds this exact record to the
+                // selected head. Layout 6 makes its closure cumulative, so
+                // reading earlier cumulative sets would only repeat work.
+                // The record must also have been published under that layout:
+                // a later configuration cannot reinterpret an older digest.
+                if basis.body().configuration_root != current.body().configuration_root
+                    && !read_publication_layout_in(
+                        authority,
+                        cx,
+                        &basis.body().configuration_root,
+                        is_cancelled,
+                    )
+                    .await?
+                    .commits_authority_object_closure_merkle()
+                {
+                    return Err(
+                        AdmissionMaterializationRefusal::SelectedCommitStateMismatch {
+                            field: "object_closure_layout",
+                        },
+                    );
+                }
+                roots.insert(record.object_closure_root);
+                ensure_materializer_catch_up_live(is_cancelled)?;
+                return Ok(ClosureSelection {
+                    pending: roots.clone(),
+                    roots,
+                    inherited: BTreeSet::new(),
+                    source: ClosureSelectionSource::RepositoryCommit(record_id),
+                    capsule_closure_root: None,
+                    latest_committed_rcr,
+                });
+            }
         }
         // Set insertion deduplicates repeated empty/event roots without the
         // old quadratic Vec::contains scan. Closure identities and the final
@@ -363,6 +404,24 @@ where
         successor_id = basis.id();
         successor = basis.body().clone();
     }
+}
+
+/// Resolve only a different publication-basis configuration. The common case
+/// reuses the caller's verified current layout without another immutable read.
+pub(super) async fn read_publication_layout_in<Authority>(
+    authority: &Authority,
+    cx: &Authority::Context,
+    configuration_root: &Digest,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<RootLayoutVersion, AdmissionMaterializationRefusal>
+where
+    Authority: AsyncAuthorityStore + ?Sized,
+{
+    ensure_materializer_catch_up_live(is_cancelled)?;
+    let layout =
+        fgit_authority::root_layout_for_proof_async(authority, cx, configuration_root).await;
+    ensure_materializer_catch_up_live(is_cancelled)?;
+    layout.map_err(|error| AdmissionMaterializationRefusal::DecisionHistory(Box::new(error)))
 }
 
 fn selection_source(

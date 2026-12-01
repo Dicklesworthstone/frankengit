@@ -342,7 +342,9 @@ fn missing_corrupt_wrong_root_or_cancelled_checkpoint_membership_never_uses_an_o
                 AdmissionMaterializationRefusal::CanonicalRoot(_)
             )),
             Fault::Cancel => assert!(matches!(error, AdmissionMaterializationRefusal::Cancelled)),
-            Fault::None => unreachable!(),
+            Fault::None | Fault::WrongRefState | Fault::WrongConfiguration | Fault::WrongBatch => {
+                unreachable!()
+            }
         }
         assert_eq!(
             materializer

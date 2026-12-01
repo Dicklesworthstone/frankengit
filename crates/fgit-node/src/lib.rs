@@ -2227,71 +2227,35 @@ impl DurableAdmissionMaterializer {
             let ref_state =
                 decode_body::<CanonicalRefState>(&frame, fgit_codec::DecodeLimits::DEFAULT)
                     .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
-            let prefix = self.closure_prefix_for(authority.instance_id(), authenticated, basis)?;
-            let selection = closure_selection::select_in(
-                authority,
-                cx,
-                basis,
-                &ref_state,
-                prefix,
-                is_cancelled,
-            )
-            .await?;
-            ensure_materializer_catch_up_live(is_cancelled)?;
-            // `body.ref_root` is already the immutable lookup key regardless
-            // of layout.  Keep the older structural guards above this
-            // configuration read: a missing ref frame, an unbound decision
-            // history, or a non-empty genesis has a more specific refusal
-            // than a configuration that cannot be resolved.
-            let (root_layout, hidden_refs) =
-                match fgit_authority::read_repository_configuration_async(
-                    authority,
-                    cx,
-                    &body.configuration_root,
-                )
-                .await
-                {
-                    Ok(configuration) => {
-                        let mut policy = RefVisibility::new();
-                        for rule in &configuration.hidden_ref_rules {
-                            policy
-                                .push_rule(rule, &WireLimits::default())
-                                .map_err(|_| {
-                                    AdmissionMaterializationRefusal::CanonicalRoot(
-                                        RefusalCode::EvidenceInvalid,
-                                    )
-                                })?;
-                        }
-                        (configuration.root_layout, policy)
-                    }
-                    // The incarnation configuration union owns the exact
-                    // 2.0/2.1 minor dispatch. Only the former major-one-reader
-                    // refusal selects this path; every other configuration
-                    // failure remains a refusal. A byte-stable 2.0 body
-                    // normalizes to no policy, while 2.1 supplies an immutable
-                    // policy root to resolve beside the authenticated
-                    // configuration root.
-                    Err(fgit_authority::OutcomeFailure::Codec(_)) => {
-                        let configuration = read_repository_incarnation_configuration_async(
-                            authority,
-                            cx,
-                            &body.configuration_root,
-                        )
-                        .await
-                        .map_err(|error| {
-                            AdmissionMaterializationRefusal::DecisionHistory(Box::new(error))
-                        })?;
-                        let mut policy = RefVisibility::new();
-                        if let Some(policy_root) = configuration.policy_root {
-                            let policy_body =
-                                read_hidden_ref_policy_async(authority, cx, &policy_root)
-                                    .await
-                                    .map_err(|error| {
-                                        AdmissionMaterializationRefusal::DecisionHistory(Box::new(
-                                            error,
-                                        ))
-                                    })?;
-                            for rule in &policy_body.rules {
+            // Resolve the selected layout once so a cumulative RCR can end
+            // the closure walk. Hold failures until after the same history
+            // guards as before; invalid configuration never enables a prefix.
+            let configuration = async {
+                Ok(
+                    match fgit_authority::read_repository_configuration_async(
+                        authority,
+                        cx,
+                        &body.configuration_root,
+                    )
+                    .await
+                    {
+                        Ok(configuration) => {
+                            // The legacy decoder does not re-identify its frame.
+                            // Layout-gated history selection requires the exact
+                            // configuration named by the authenticated head.
+                            let identity = body_id(&CryptoBodyIdentity, &configuration)
+                                .map_err(AdmissionMaterializationRefusal::CanonicalFrame)?;
+                            if Digest::new(identity.algorithm(), *identity.digest())
+                                != body.configuration_root
+                            {
+                                return Err(
+                                    AdmissionMaterializationRefusal::SelectedCommitStateMismatch {
+                                        field: "configuration_root",
+                                    },
+                                );
+                            }
+                            let mut policy = RefVisibility::new();
+                            for rule in &configuration.hidden_ref_rules {
                                 policy
                                     .push_rule(rule, &WireLimits::default())
                                     .map_err(|_| {
@@ -2300,15 +2264,70 @@ impl DurableAdmissionMaterializer {
                                         )
                                     })?;
                             }
+                            (configuration.root_layout, policy)
                         }
-                        (configuration.root_layout, policy)
-                    }
-                    Err(error) => {
-                        return Err(AdmissionMaterializationRefusal::DecisionHistory(Box::new(
-                            error,
-                        )));
-                    }
-                };
+                        // The incarnation configuration union owns the exact
+                        // 2.0/2.1 minor dispatch. Only the former major-one-reader
+                        // refusal selects this path; every other configuration
+                        // failure remains a refusal. A byte-stable 2.0 body
+                        // normalizes to no policy, while 2.1 supplies an immutable
+                        // policy root to resolve beside the authenticated
+                        // configuration root.
+                        Err(fgit_authority::OutcomeFailure::Codec(_)) => {
+                            let configuration = read_repository_incarnation_configuration_async(
+                                authority,
+                                cx,
+                                &body.configuration_root,
+                            )
+                            .await
+                            .map_err(|error| {
+                                AdmissionMaterializationRefusal::DecisionHistory(Box::new(error))
+                            })?;
+                            let mut policy = RefVisibility::new();
+                            if let Some(policy_root) = configuration.policy_root {
+                                let policy_body =
+                                    read_hidden_ref_policy_async(authority, cx, &policy_root)
+                                        .await
+                                        .map_err(|error| {
+                                            AdmissionMaterializationRefusal::DecisionHistory(
+                                                Box::new(error),
+                                            )
+                                        })?;
+                                for rule in &policy_body.rules {
+                                    policy.push_rule(rule, &WireLimits::default()).map_err(
+                                        |_| {
+                                            AdmissionMaterializationRefusal::CanonicalRoot(
+                                                RefusalCode::EvidenceInvalid,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                            (configuration.root_layout, policy)
+                        }
+                        Err(error) => {
+                            return Err(AdmissionMaterializationRefusal::DecisionHistory(
+                                Box::new(error),
+                            ));
+                        }
+                    },
+                )
+            }
+            .await;
+            let selected_layout = configuration.as_ref().ok().map(|(layout, _)| *layout);
+            let prefix = self.closure_prefix_for(authority.instance_id(), authenticated, basis)?;
+            let selection = closure_selection::select_in(
+                authority,
+                cx,
+                basis,
+                &ref_state,
+                prefix,
+                selected_layout,
+                is_cancelled,
+            )
+            .await?;
+            ensure_materializer_catch_up_live(is_cancelled)?;
+            let (root_layout, hidden_refs) = configuration?;
             require_authenticated_head_layout(root_layout)?;
             if ref_state_root(root_layout, &ref_state)
                 .map_err(AdmissionMaterializationRefusal::CanonicalRoot)?
