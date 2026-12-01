@@ -16,7 +16,7 @@ use super::{
     AtomicEdit, DiffAlgorithm, DiffError, DiffLimits, TokenStream, WorkBudget, hirschberg_atoms,
 };
 
-pub(super) fn minimal_atoms(
+pub fn minimal_atoms(
     old: &TokenStream<'_>,
     old_start: usize,
     old_end: usize,

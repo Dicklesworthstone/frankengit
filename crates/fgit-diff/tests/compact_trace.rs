@@ -9,7 +9,7 @@ use fgit_diff::{
 };
 use std::cell::Cell;
 
-fn options(granularity: SequenceGranularity) -> DiffOptions {
+const fn options(granularity: SequenceGranularity) -> DiffOptions {
     DiffOptions {
         profile: DiffProfile::MyersCompact,
         granularity,
@@ -76,7 +76,7 @@ fn exhaustive_byte_and_line_scripts_preserve_every_legacy_myers_tie() {
 
 struct Random(u64);
 impl Random {
-    fn next(&mut self) -> u64 {
+    const fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -253,7 +253,7 @@ fn file(lines: usize, changes: &[(usize, &str)]) -> Vec<u8> {
     result
 }
 
-fn native_limits() -> DiffLimits {
+const fn native_limits() -> DiffLimits {
     DiffLimits {
         max_input_bytes: 1024 * 1024,
         max_units: 16_384,

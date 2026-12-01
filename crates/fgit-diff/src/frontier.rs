@@ -33,7 +33,9 @@
 //! and it is popped as a candidate. The undominated candidates thus contain
 //! every best base and only common ancestors. One candidate is the answer. With
 //! several, an identical unexplored boundary below all surviving candidates
-//! proves them incomparable. Otherwise domination continues until one remains
+//! proves them incomparable. Boundary summaries share already-read ancestry
+//! across candidates and can use unread parent identities without loading
+//! their bodies. Otherwise domination continues until one remains
 //! or the queue empties, marking every proper ancestor of every candidate. No candidate means no common
 //! ancestor, since nothing was dominated and both closures were read in full.
 //!
@@ -173,7 +175,7 @@ impl<'g, G: CommitGraph> Frontier<'g, G> {
             self.expand(ordinal, paint, checkpoint)?;
         }
         // Every queued entry is dominated now and carries DOMINATED onward.
-        // Recheck the boundary as the explored graph grows. Doubling the work
+        // Recheck the boundary as the admitted graph grows. Doubling the work
         // between probes bounds their total cost by a constant times the
         // final admitted graph, even when no early proof is possible.
         let mut next_probe = 0;

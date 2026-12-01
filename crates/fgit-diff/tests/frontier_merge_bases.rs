@@ -731,6 +731,129 @@ fn crisscross_bases_on_deep_history_share_a_boundary_after_distinct_parent_paths
     }
 }
 
+fn shared_parent_frontier(count: u64, bases: usize, delayed: bool) -> (Graph, Vec<u64>, u64, u64) {
+    let mut graph = chain_with_topic(count, 3);
+    // Old commits look newer than every bridge. A proof must not depend on
+    // popping the shared old ancestry before the other candidates' bridges.
+    for hint in graph.hints.values_mut() {
+        *hint = i64::MAX;
+    }
+    let ids = (0..bases)
+        .map(|index| count + 1 + u64::try_from(index).unwrap())
+        .collect::<Vec<_>>();
+    for (index, &base) in ids.iter().enumerate() {
+        let upper = count + 1 + u64::try_from(bases + index).unwrap();
+        let lower = count + 1 + u64::try_from(2 * bases + index).unwrap();
+        let parents = if index % 2 == 0 {
+            [count - 2, count - 1]
+        } else {
+            [count - 1, count - 2]
+        };
+        graph.link(base, &[upper], 9);
+        if delayed {
+            graph.link(upper, &[lower], 0);
+            graph.link(lower, &parents, 1);
+        } else {
+            graph.link(upper, &parents, 0);
+        }
+    }
+    let left = count + 1 + u64::try_from(3 * bases).unwrap();
+    let right = left + 1;
+    graph.link(left, &ids, 10);
+    let reversed = ids.iter().rev().copied().collect::<Vec<_>>();
+    graph.link(right, &reversed, 10);
+    (graph, ids, left, right)
+}
+
+#[test]
+fn many_best_bases_share_unread_parent_identities_with_exact_read_limits() {
+    for count in [2, 3, 8, 32] {
+        let (graph, bases, left, right) = shared_parent_frontier(5000, count, false);
+        let expected = MergeBaseResult::Bases(bases);
+        assert_eq!(
+            merge_bases_all(&graph, left, right, generous()),
+            Ok(expected.clone())
+        );
+        for (left, right) in [(left, right), (right, left)] {
+            let (actual, work) = frontier(&graph, left, right, profile());
+            assert_eq!(actual, Ok(expected.clone()));
+            assert_eq!(
+                work,
+                AncestryQueryWork {
+                    visited_commits: 2 + 2 * count,
+                    examined_edges: 5 * count,
+                },
+                "old boundary bodies must remain unread for {count} bases"
+            );
+            let exact = MergeBaseLimits {
+                max_commits: work.visited_commits,
+                max_edges: work.examined_edges,
+            };
+            assert_eq!(
+                frontier(&graph, left, right, exact),
+                (Ok(expected.clone()), work)
+            );
+            assert_eq!(
+                frontier(
+                    &graph,
+                    left,
+                    right,
+                    MergeBaseLimits {
+                        max_commits: exact.max_commits - 1,
+                        ..exact
+                    }
+                )
+                .0,
+                Err(MergeBaseError::CommitLimitExceeded {
+                    limit: exact.max_commits - 1
+                })
+            );
+            assert_eq!(
+                frontier(
+                    &graph,
+                    left,
+                    right,
+                    MergeBaseLimits {
+                        max_edges: exact.max_edges - 1,
+                        ..exact
+                    }
+                )
+                .0,
+                Err(MergeBaseError::EdgeLimitExceeded {
+                    limit: exact.max_edges - 1
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_shared_boundary_reuses_the_old_ancestry_for_every_candidate() {
+    let (graph, bases, left, right) = shared_parent_frontier(5000, 3, true);
+    let expected = Ok(MergeBaseResult::Bases(bases));
+    assert_eq!(merge_bases_all(&graph, left, right, generous()), expected);
+    for (left, right) in [(left, right), (right, left)] {
+        let mut probes = 0;
+        let mut work = AncestryQueryWork::default();
+        graph.reads.set(0);
+        let actual = frontier_merge_bases_all(&graph, left, right, profile(), &mut work, || {
+            probes += 1;
+            Ok(())
+        });
+        assert_eq!(actual, expected);
+        assert_eq!(graph.reads.get(), work.visited_commits);
+        // Deliberately admit a shared prefix before the third bridge is read.
+        // Rewalking that prefix independently for all three bases must not
+        // exhaust the proof allowance and resume reading to the commit limit.
+        assert!(work.visited_commits > 64, "{work:?}");
+        assert!(work.visited_commits < 512, "{work:?}");
+        assert!(
+            probes <= 32 * (work.visited_commits + work.examined_edges) + 4,
+            "{probes} probes for {work:?}"
+        );
+    }
+}
+
 #[test]
 fn one_shared_parent_does_not_hide_a_path_to_another_candidate() {
     let mut graph = Graph::default();
@@ -834,6 +957,7 @@ fn defects_the_traversal_reads_refuse_and_the_same_defects_below_it_are_unread()
 #[test]
 fn every_checkpoint_propagates_its_stop_and_a_fresh_query_still_succeeds() {
     let graph = chain_with_topic(40, 6);
+    let (shared, _, shared_left, shared_right) = shared_parent_frontier(40, 3, false);
     let mut flat = chain_with_topic(120, 20);
     flat.hints.clear();
     let mut skewed = chain_with_topic(160, 8);
@@ -863,6 +987,7 @@ fn every_checkpoint_propagates_its_stop_and_a_fresh_query_still_succeeds() {
         (&graph, 39, 40),
         (&flat, 119, 120),
         (&skewed, 159, 160),
+        (&shared, shared_left, shared_right),
         (&random, dag.ids[pair.0], dag.ids[pair.1]),
     ] {
         let calls = Cell::new(0_usize);
