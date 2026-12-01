@@ -52,9 +52,11 @@ immutable observation, regardless of publication policy.
 The JSON receipt names `source_policy` as `current_tip` or
 `reachable_branch_ancestor`. A committed older check does not satisfy a required
 check for a newer commit. PR checks and protected publication continue to select
-the exact candidate, publisher, workflow graph and job. This option applies only
-to standalone branch check publication; candidate publication and automatic
-watcher check-set identities retain their existing contracts.
+the exact candidate, publisher, workflow graph and job. This policy applies to standalone
+branch check requests, including those from the explicitly configured
+[JavaScript publisher](TRUSTED_WORKFLOW_CHECK_AUTOMATION.md#publish-an-older-check-after-a-branch-advances).
+Candidate publication and native automatic watcher check sets keep their
+existing source and identity rules.
 
 Custody history and canonical publication have different result contracts.
 `fg workflow recover` preserves the original proposal: succeeded and skipped

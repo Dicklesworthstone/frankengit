@@ -30,6 +30,7 @@ export function pin(value) {
   if (typeof value !== 'string' || !/^[1-9][0-9]{1,9}:[0-9a-f]{64}$/.test(value)) fail('Invalid native journal pin.');
   integer(Number(value.split(':')[0]), 72, 4294967296); return value;
 }
+export const ANCESTOR_SOURCE_POLICY = 'reachable_branch_ancestor';
 const conclusions = Object.freeze({ succeeded: 'success', skipped: 'action_required', failed: 'failure',
   refused: 'failure', output_limit: 'failure', cancelled: 'cancelled', timed_out: 'timed_out' });
 // Journal custody still reports ActionRequired for local success. Publication
@@ -79,6 +80,8 @@ export function publication(reply, config, job, exitCode) {
       reply.scope !== 'trusted_workflow_observations' || reply.merge_permission !== null || reply.delivery_acknowledged !== null ||
       ['evidence_payload_included', 'authoritative_check', 'execution_retried', 'journal_acknowledged', 'refs_changed', 'current_refs_asserted'].some(key => reply[key] !== false) ||
       reply.historical_outcome !== true) fail('Native check publication changed scope, request or authority semantics.');
+  const sourcePolicy = Object.hasOwn(reply, 'source_policy') ? reply.source_policy : 'current_tip';
+  if (sourcePolicy !== (config.source_policy ?? 'current_tip')) fail('Native check publication source policy changed.');
   if (typeof reply.check_id !== 'string' || !/^check\/[0-9a-v]{51}[0g]$/.test(reply.check_id)) fail('Invalid native check identity.');
   integer(reply.evidence_bytes, 1, 1024 * 1024);
   if (typeof reply.decision_sequence !== 'string' || !/^[1-9][0-9]{0,19}$/.test(reply.decision_sequence) || BigInt(reply.decision_sequence) > 18446744073709551615n) fail('Invalid exact decision sequence.');

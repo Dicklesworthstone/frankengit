@@ -50,6 +50,7 @@ export async function handle(args) {
       tx_id: `fixture-tx-${hash(key)}`, outcome: refused ? 'refused' : 'committed', decision_sequence: '18446744073709551615',
       command_committed: !refused, repository_commit_id: refused ? null : `fixture-rcr-${hash(key)}`,
       refusal_record_id: refused ? `fixture-refusal-${hash(key)}` : null, refusal_code: refused ? 'EvidenceStale' : null,
+      ...(args.includes('--allow-ancestor') ? { source_policy: 'reachable_branch_ancestor' } : {}),
       scope: 'trusted_workflow_observations', merge_permission: null, authoritative_check: false, execution_retried: false,
       journal_acknowledged: false, refs_changed: false, historical_outcome: true, current_refs_asserted: false,
       delivery_acknowledged: null, node_closed: true, cleanup_error: null };

@@ -723,6 +723,85 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
     c.facts[f"{fmt}_finalized_reply_loss_publication"] = True
 
 
+    # Run a separately retained attempt, then advance the original branch.
+    historical_watch = home / "historical-watch.json"
+    hist_state, hist_runs = home / "historical-watch", home / "historical-runs"
+    strict_pub, unrelated_pub, ancestor_pub = (home / name for name in
+        ("historical-exact-pub", "historical-unrelated-pub", "historical-ancestor-pub"))
+    for directory in (hist_state, hist_runs, strict_pub, unrelated_pub, ancestor_pub):
+        directory.mkdir(mode=0o700)
+    historical_watch.write_text(json.dumps(dict(config, state_directory=str(hist_state), run_parent=str(hist_runs))))
+    original_jobs = canonical()["checks"]
+    prior_effects = marker.read_bytes()
+    observation = c.node_command(watch_cli, ["once", "--config", str(historical_watch), "--trusted-local"], 1)
+    require(observation["commit"] == tip and marker.read_bytes() == prior_effects + b"sf",
+            "historical fixture did not execute its original commit once")
+
+    advanced = commit([tip], "historical publication descendant")
+    (source / SOURCE).write_text(advanced + "\n")
+    verify_fixture(c, source, oracle_run, fmt, "historical-bundle", "bundle", "create", "../historical.bundle", SOURCE)
+    c.run("bundle", "sync-import", repository, TENANT, REPOSITORY, home / "historical.bundle",
+          "--trusted-local", "--object-format", fmt, "--principal", PRINCIPAL, "--key-stdin",
+          "--allow-ref-updates", "--expect", SOURCE + "=" + tip, input_bytes=b"historical-advance")
+    open_pull(8, advanced)
+    current = canonical(8, advanced)
+    require(current["checks"] == [], "new commit inherited old checks before publication")
+
+    def submit_at(state, expected, allow_ancestor=False):
+        return node_rows(c, check_cli, ["once", "--watch-config", str(historical_watch), "--state", str(state),
+            "--principal-id", PRINCIPAL, "--trusted-local", *(["--allow-ancestor"] if allow_ancestor else [])], expected)
+
+    def branch(action, name, key, *args):
+        c.run("branch", action, repository, TENANT, REPOSITORY, "--trusted-local", "--principal", PRINCIPAL,
+              "--object-format", fmt, "--idempotency-key", key, "--ref", name, *args)
+
+    # Keep the descendant independently reachable through the branch churn.
+    # Native updates require fast-forward, so use exact delete/absent-create.
+    branch("create", "refs/heads/historical-descendant", "historical-keep-descendant", "--target", advanced)
+
+    def move(old, new, key):
+        branch("delete", SOURCE, key + "-delete", "--expected-tip", old)
+        branch("create", SOURCE, key + "-create", "--target", new)
+
+    def moved_refused(rows):
+        return (len(rows) == 4 and rows[-1]["runs"][0]["refused"] == 3
+                and all(row["refusal_code"] == "TargetRefMoved" for row in rows[:-1]))
+
+    require(moved_refused(submit_at(strict_pub, 1)), "default current-tip publication accepted an older source")
+    move(advanced, target, "historical-unrelated-tip")
+    require(moved_refused(submit_at(unrelated_pub, 1, True)), "ancestor publication accepted a source absent from the branch")
+    move(target, advanced, "historical-restore-descendant")
+    refs_before = c.run("at", repository, TENANT, REPOSITORY, "latest", "refs")
+    *accepted, settled = submit_at(ancestor_pub, 0, True)
+    require(len(accepted) == settled["runs"][0]["committed"] == 3
+            and all(row["outcome"] == "committed" for row in accepted),
+            "ancestor policy did not publish the saved original jobs")
+    saved_plan = json.loads((ancestor_pub / f"plan-{observation['id']}.json").read_bytes())
+    jobs = {check_id(job): job for job in saved_plan["jobs"]}
+    require({row["check_id"] for row in accepted} == jobs.keys()
+            and all(job["source_commit"] == tip for job in jobs.values())
+            and canonical(8, advanced)["checks"] == []
+            and c.run("at", repository, TENANT, REPOSITORY, "latest", "refs") == refs_before,
+            "historical publication changed job identity, disclosed checks for the new commit, or changed refs")
+    authority = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    require(submit_at(ancestor_pub, 0, True)[-1]["publications"] == 0
+            and c.run("at", repository, TENANT, REPOSITORY, "latest") == authority
+            and marker.read_bytes() == prior_effects + b"sf",
+            "historical publication repeated execution or an authority decision")
+
+    # The PR read is source-current by contract. Restore its original tip with
+    # an explicit expected-tip change to read the exact historical checks.
+    move(advanced, tip, "historical-read-original-source")
+    recorded = {row["id"]: row for row in canonical()["checks"]}
+    require(recorded.keys() == {row["id"] for row in original_jobs} | jobs.keys()
+            and all(recorded[key]["conclusion"] == CONCLUSIONS[job["job"]]
+                    and all(recorded[key][field] == job[field] for field in
+                            ("run_id", "attempt_id", "graph_root", "evidence_sha256"))
+                    for key, job in jobs.items()),
+            "original-commit canonical check read disagrees with retained native evidence")
+    c.facts[f"{fmt}_historical_check_publication"] = True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fg", "node", "work", "summary", "oracle-run"):

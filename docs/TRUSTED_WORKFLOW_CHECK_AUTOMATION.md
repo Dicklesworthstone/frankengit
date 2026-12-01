@@ -178,6 +178,31 @@ known canonical terminal wins over late cancellation or native cleanup failure.
 Failure to save or print that terminal is reported separately; inspect retained
 custody and use the original request rather than constructing a replacement.
 
+## Publish an older check after a branch advances
+
+The default publisher requires the executed commit to be the current branch
+tip. Use `--allow-ancestor` with a standalone publisher to ask native admission
+to verify the original executed commit in the same branch's current ancestry.
+
+```sh
+node scripts/fg_workflow_checks.mjs once --allow-ancestor \
+  --watch-config /srv/watch.json --state /srv/historical-checks \
+  --principal-id 55555555555555555555555555555555 --trusted-local
+```
+
+In a supervisor lane, set `"source_policy": "reachable_branch_ancestor"` in
+its `publisher` object. Commands using `--supervisor-config` inherit the bound
+lane policy. Standalone `status`, `resume` and `recover` require the same
+selection as the original publisher. Start with an empty publication directory
+when choosing a different policy. For a supervisor, stop the existing service
+and choose a new supervisor custody directory too. The original directories
+keep their keys and outcomes.
+
+The native admission proof still requires the exact executed commit on the
+selected branch. Publication uses the original native journal and evidence.
+The check belongs to the commit that ran. A newer PR source needs checks
+for its own commit.
+
 ## Ownership and limits
 
 One exclusive owner covers discovery, publication, polling and progress output.

@@ -195,6 +195,40 @@ for (const format of ['sha1', 'sha256']) {
   });
 }
 
+test('ancestor publication binds the policy and reuses the original native request on resume', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { drop_publication: true });
+  await f.run();
+  assert.deepEqual(encode(configuration({ ...f.config, source_policy: 'current_tip' })), encode(f.config));
+  assert.throws(() => configuration({ ...f.config, source_policy: 'unsupported' }), /source policy/);
+  const config = configuration({ ...f.config, source_policy: 'reachable_branch_ancestor' });
+
+  const interrupted = await child(f, 'once', ['--allow-ancestor']).done;
+  assert.equal(interrupted.code, 3, interrupted.errors);
+  assert.equal((await status(config)).runs[0].unknown, 1);
+  const original = (await f.lines('calls.ndjson')).at(-1);
+  assert.ok(original.includes('--allow-ancestor'));
+
+  const changed = await child(f, 'resume').done;
+  assert.equal(changed.code, 2);
+  assert.match(JSON.parse(changed.errors).message, /configuration changed/);
+  assert.deepEqual((await f.lines('calls.ndjson')).at(-1), original);
+
+  await f.set({ drop_publication: false, publication_patch: { source_policy: 'current_tip' } });
+  await assert.rejects(once(config, { resume: true }), /source policy changed/);
+  assert.equal((await status(config)).runs[0].unknown, 1);
+
+  await f.set({ publication_patch: {} });
+  const resumed = await child(f, 'resume', ['--allow-ancestor']).done;
+  assert.equal(resumed.code, 0, resumed.errors);
+  const lines = resumed.output.trim().split('\n').map(JSON.parse);
+  assert.equal(lines.at(-1).runs[0].committed, 1);
+  const calls = (await f.lines('calls.ndjson')).filter(args => args[1] === 'publish');
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(args => JSON.stringify(args) === JSON.stringify(original)));
+  assert.equal((await f.lines('published.ndjson')).length, 1);
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
 test('multiple jobs are recovered through pinned pages and partial publication resumes without duplicate effects', LINUX_WORKFLOW, async t => {
   const f = await fixture(t, 'sha1', { ...multiple, recovery_page_size: 1, drop_job: 'second' }); await f.run();
   await assert.rejects(once(f.config));
@@ -556,7 +590,7 @@ test('CLI rejects implicit publication, duplicate options and invalid budgets be
   for (const [operation, extra] of [['once', ['--poll-millis', '100']], ['status', ['--max-publications', '1']],
     ['serve', ['--max-polls', '0']], ['serve', ['--max-polls', '01']], ['once', ['--max-publications', '129']],
     ['serve', ['--reconcile-completed']], ['resume', ['--reconcile-completed']], ['status', ['--reconcile-completed']],
-    ['once', ['--reconcile-completed', '--reconcile-completed']],
+    ['once', ['--reconcile-completed', '--reconcile-completed']], ['once', ['--allow-ancestor', '--allow-ancestor']],
     ['serve', ['--max-polls', '1', '--max-polls', '2']]]) {
     const result = await child(f, operation, extra).done; assert.equal(result.code, 2, result.errors);
   }

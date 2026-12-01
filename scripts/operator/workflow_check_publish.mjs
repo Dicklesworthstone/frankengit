@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { configuration as watchConfiguration, status as watchStatus, reconcile as reconcileWatch, dispatchReport } from './workflow_watch.mjs';
 import { absolute, contains, directory, executable, fail, lock, names, parseJson, readPrivate, runNative, writeNew } from './workflow_watch_io.mjs';
 import { encode, sha256, hex, record, keys, integer, text, digest, principal, oid, pin,
-  conclusion, journalConclusion, historyPage, jobKey, validateJob, publication, validateTerminal } from './workflow_check_protocol.mjs';
+  conclusion, journalConclusion, historyPage, jobKey, validateJob, publication, validateTerminal, ANCESTOR_SOURCE_POLICY } from './workflow_check_protocol.mjs';
 import { verifyPlannedConclusions } from './workflow_check_submission.mjs';
 import { markerMatches } from './workflow_attempt_report.mjs';
 import { lookupOutcome, outcomeEndpoint, OutcomeError } from './transaction_outcome.mjs';
@@ -14,14 +14,21 @@ import { recoveryScope, recoveryRecord, validateRecoveryRecord, recoveredTermina
 const MAX_RUNS = 128, MAX_JOBS = 128, MANIFEST_BYTES = 1024 * 1024, STATE_BYTES = 64 * 1024 * 1024;
 const PLAN_RECEIPT_BYTES = 32 * 1024 * 1024;
 export function configuration(value) {
-  keys(value, ['schema', 'watch', 'state_directory', 'principal_id']);
+  const fields = ['schema', 'watch', 'state_directory', 'principal_id'];
+  const hasSourcePolicy = Object.hasOwn(record(value), 'source_policy');
+  if (hasSourcePolicy) fields.push('source_policy');
+  keys(value, fields);
+  const sourcePolicy = hasSourcePolicy ? value.source_policy : 'current_tip';
+  if (!['current_tip', ANCESTOR_SOURCE_POLICY].includes(sourcePolicy)) fail('Unsupported workflow check source policy.');
   if (value.schema !== 'frankengit-workflow-check-publisher-v1') fail('Unsupported workflow publisher configuration.');
   const watch = watchConfiguration(value.watch), state = absolute(value.state_directory);
   principal(value.principal_id);
   for (const path of [watch.storage_root, watch.state_directory, watch.run_parent, watch.fg, ...(watch.artifacts ? [watch.artifacts.root] : [])]) {
     if (contains(state, path) || contains(path, state)) fail('Check publication custody must be disjoint from watcher, native storage, runs and executable.');
   }
-  const result = { schema: value.schema, watch, state_directory: state, principal_id: value.principal_id };
+  // Preserve the binding and job keys of all existing current-tip publishers.
+  const result = { schema: value.schema, watch, state_directory: state, principal_id: value.principal_id,
+    ...(sourcePolicy === ANCESTOR_SOURCE_POLICY ? { source_policy: sourcePolicy } : {}) };
   if (encode(result).length > 128 * 1024) fail('Workflow publisher configuration exceeds its byte budget.');
   return Object.freeze(result);
 }
@@ -244,6 +251,7 @@ async function submit(config, group, row, cx) {
     '--minimum-pin', job.minimum_pin, '--batch', job.batch_sha256, '--fact-index', String(job.fact_index),
     '--principal-id', config.principal_id, '--idempotency-key', job.key, '--expected-incarnation', watch.repository_incarnation,
     '--object-format', watch.object_format, '--timeout-ms', String(Math.min(cx.remaining(), 30000))];
+  if (config.source_policy === ANCESTOR_SOURCE_POLICY) args.push('--allow-ancestor');
   const nativeResult = await native(config, args, cx, false);
   const reply = parseJson(nativeResult.stdout, 128 * 1024);
   const terminal = publication(reply, config, job, nativeResult.code);

@@ -6,12 +6,14 @@ import { dirname } from 'node:path';
 import { absolute, directory, readPrivate } from './operator/workflow_watch_io.mjs';
 import { configuration, once, serve, status, recover } from './operator/workflow_check_publish.mjs';
 import { nativeController } from './operator/workflow_supervisor.mjs';
+import { ANCESTOR_SOURCE_POLICY } from './operator/workflow_check_protocol.mjs';
 
 const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|status|recover>
   --watch-config <absolute-private-watcher-config> --state <absolute-private-empty-directory>
   --principal-id <original-local-publisher-id> --trusted-local
   [--max-publications <1..128>] (once/resume/serve)
   [--reconcile-completed] (once only)
+  [--allow-ancestor] (standalone selection only)
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
   --endpoint <https-repository-url> --token-file <absolute-private-token> (recover)
   --supervisor-config <absolute-private-config> --lane <bound-name> --trusted-local
@@ -23,7 +25,10 @@ Publish completed watcher jobs through native fg workflow recover/publish.
 With --reconcile-completed, once verifies the interrupted watcher's original
 completion before planning new publications and leaves its owner lock in place.
 The original journal IDs, snapshots, facts and publication keys are saved before
-admission. Resume reuses them and NEVER runs a workflow. Uncertain publication
+admission. The default requires the exact current branch tip. Explicit
+--allow-ancestor lets native admission verify that the saved commit is still
+reachable from the same branch. Use the original selection on resume and recover.
+Resume reuses saved requests and NEVER runs a workflow. Uncertain publication
 stops automatic work; use resume explicitly with the original principal.
 Recover uses only the original saved keys and the remote outcome API. It needs
 no fg executable, local node, source checkout or workflow files, and sends no
@@ -60,7 +65,7 @@ function options(args) {
   const fields = new Map();
   const publisherFlags = ['--watch-config', '--state', '--principal-id'];
   const supervisorFlags = ['--supervisor-config', '--lane'];
-  const switches = ['--trusted-local', '--reconcile-completed'];
+  const switches = ['--trusted-local', '--reconcile-completed', '--allow-ancestor'];
   for (let index = 1; index < args.length;) {
     const flag = args[index++];
     if (![...publisherFlags, ...supervisorFlags, ...switches, '--max-publications', '--poll-millis', '--max-polls', '--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'].includes(flag) || fields.has(flag)) throw new Error(USAGE);
@@ -72,7 +77,7 @@ function options(args) {
   if (fields.has('--reconcile-completed') && args[0] !== 'once') throw new Error(USAGE);
   if (supervisorFlags.some(flag => fields.has(flag))) {
     if (!['once', 'resume', 'recover'].includes(args[0]) || !supervisorFlags.every(flag => fields.has(flag)) ||
-        publisherFlags.some(flag => fields.has(flag))) throw new Error(USAGE);
+        publisherFlags.some(flag => fields.has(flag)) || fields.has('--allow-ancestor')) throw new Error(USAGE);
   } else if (!publisherFlags.every(flag => fields.has(flag))) throw new Error(USAGE);
   if (args[0] !== 'serve' && (fields.has('--poll-millis') || fields.has('--max-polls')) || args[0] === 'status' && fields.has('--max-publications')) throw new Error(USAGE);
   const recoveryFlags = ['--endpoint', '--token-file', '--ca-file', '--max-lookups', '--timeout-ms', '--request-timeout-ms'];
@@ -101,7 +106,8 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
       config = await supervisor.loadBoundPublisher(fields.get('--supervisor-config'), fields.get('--lane'));
     } else {
       config = configuration({ schema: 'frankengit-workflow-check-publisher-v1',
-        watch: await loadConfiguration(fields.get('--watch-config')), state_directory: fields.get('--state'), principal_id: fields.get('--principal-id') });
+        watch: await loadConfiguration(fields.get('--watch-config')), state_directory: fields.get('--state'), principal_id: fields.get('--principal-id'),
+        ...(fields.has('--allow-ancestor') ? { source_policy: ANCESTOR_SOURCE_POLICY } : {}) });
     }
     const request = { ...loop, signal: stop.signal, onObservation: value => write(stdout, value) };
     let token, ca;
