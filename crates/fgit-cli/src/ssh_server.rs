@@ -34,7 +34,7 @@ const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-
   [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
-  [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
 
 Deploy-key files retain the three-column legacy format. To limit native ref writes,
 start the file with frankengit-ssh-deploy-keys-v2 and give every row a fourth field:
@@ -411,6 +411,77 @@ mod tests {
     impl Drop for HostKey {
         fn drop(&mut self) {
             fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn pack_compression_requires_one_explicit_supported_profile() {
+        let key = HostKey(std::env::temp_dir().join(format!(
+            "fg-serve-ssh-pack-compression-{}.key",
+            std::process::id()
+        )));
+        fs::write(&key.0, "11".repeat(32)).unwrap();
+        let arguments = |extra: &[&str]| -> Vec<String> {
+            [
+                "serve-ssh",
+                "not-opened",
+                &"11".repeat(16),
+                &"22".repeat(16),
+                "127.0.0.1:0",
+                "--host-key-file",
+                key.0.to_str().unwrap(),
+                "--deploy-key",
+                &"33".repeat(32),
+                "--principal",
+                &"44".repeat(16),
+                "--scopes",
+                "read,write",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect()
+        };
+        let baseline = parse(&arguments(&[])).unwrap();
+        assert!(!baseline.configuration.adaptive_pack_compression());
+        for (value, enabled) in [("default", false), ("adaptive", true)] {
+            let selected = parse(&arguments(&["--pack-compression", value])).unwrap();
+            assert_eq!(selected.configuration.adaptive_pack_compression(), enabled);
+            assert_eq!(
+                selected.configuration.selected_pack_blob_limit(),
+                baseline.configuration.selected_pack_blob_limit()
+            );
+            assert_eq!(
+                selected.configuration.pack_cache_bytes(),
+                baseline.configuration.pack_cache_bytes()
+            );
+            assert_eq!(
+                selected.configuration.received_pack_cache_bytes(),
+                baseline.configuration.received_pack_cache_bytes()
+            );
+            assert!(!selected.allow_receive);
+        }
+        for extra in [
+            vec!["--pack-compression"],
+            vec!["--pack-compression", ""],
+            vec!["--pack-compression", "ADAPTIVE"],
+            vec!["--pack-compression", "fixed"],
+            vec!["--pack-compression", "adaptive "],
+            vec![
+                "--pack-compression",
+                "default",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec![
+                "--pack-compression",
+                "adaptive",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec!["--pack-compression", "--pack-max-expanded-mib", "64"],
+        ] {
+            assert!(parse(&arguments(&extra)).is_err(), "{extra:?}");
         }
     }
 

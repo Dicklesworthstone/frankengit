@@ -8107,6 +8107,8 @@ pub struct NodeConfig {
     /// An explicit selected-blob ceiling, separate from the eager import and
     /// metadata ceiling. Explicit blob allowances widen the fabric's stored-file cap.
     selected_pack_blob_limit: Option<usize>,
+    /// Opt-in adaptive Huffman coding for newly constructed served/exported packs.
+    adaptive_pack_compression: bool,
     /// Explicit blob allowance for the private file-backed full-bundle importer.
     bundle_import_blob_limit: Option<usize>,
     /// Disposable deterministic pack computations, shared by this service's
@@ -8237,6 +8239,7 @@ impl NodeConfig {
             segment_limits: SegmentLimits::default(),
             selected_pack_limits: default_selected_pack_limits(),
             selected_pack_blob_limit: None,
+            adaptive_pack_compression: false,
             bundle_import_blob_limit: None,
             pack_computation_cache: Arc::new(PackComputationCache::new(DEFAULT_PACK_CACHE_BYTES)),
             received_pack_cache: Arc::new(received_pack::ReceivedPackCache::new(
@@ -8741,6 +8744,42 @@ impl NodeConfig {
     #[must_use]
     pub const fn selected_pack_blob_limit(&self) -> Option<usize> {
         self.selected_pack_blob_limit
+    }
+
+    /// Opts into versioned frequency-derived Huffman pack compression.
+    /// Selection, native identities, delta negotiation and size limits are
+    /// unchanged. Verified received-pack reuse may still bypass recompression.
+    /// The default retains the previously frozen compression profiles.
+    #[must_use]
+    pub const fn with_adaptive_pack_compression(mut self, enabled: bool) -> Self {
+        self.adaptive_pack_compression = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn adaptive_pack_compression(&self) -> bool {
+        self.adaptive_pack_compression
+    }
+
+    fn select_pack_compression(&self, profile: PackWriteProfile) -> PackWriteProfile {
+        if !self.adaptive_pack_compression {
+            return profile;
+        }
+        if profile == PackWriteProfile::COMPRESSED_V5 || profile == PackWriteProfile::COMPRESSED_V6
+        {
+            PackWriteProfile::ADAPTIVE_V1
+        } else if profile == PackWriteProfile::COMPRESSED_V5_THIN
+            || profile == PackWriteProfile::COMPRESSED_V6_THIN
+        {
+            PackWriteProfile::ADAPTIVE_V1_THIN
+        } else if profile == PackWriteProfile::COMPRESSED_NO_DELTA_V1
+            || profile == PackWriteProfile::COMPRESSED_NO_DELTA_V2
+        {
+            PackWriteProfile::ADAPTIVE_NO_DELTA_V1
+        } else {
+            // A caller-selected custom or historical policy keeps its identity.
+            profile
+        }
     }
 
     /// Selects the independent blob allowance for file-backed full-bundle
@@ -10998,6 +11037,7 @@ impl OneNode {
         } else {
             write_profile
         };
+        let write_profile = self.service_config.select_pack_compression(write_profile);
         let maximum_object_bytes = limits.max_object_bytes.min(configured_limit);
         (limits, write_profile, maximum_object_bytes)
     }
@@ -11255,6 +11295,8 @@ impl OneNode {
                 PackWriteProfile::COMPRESSED_V5
             } else if prepared.write_profile == PackWriteProfile::COMPRESSED_V6_THIN {
                 PackWriteProfile::COMPRESSED_V6
+            } else if prepared.write_profile == PackWriteProfile::ADAPTIVE_V1_THIN {
+                PackWriteProfile::ADAPTIVE_V1
             } else {
                 prepared.write_profile
             };
@@ -17354,6 +17396,63 @@ mod selected_pack_envelope_tests {
         assert_eq!(
             plain.max_object_bytes,
             PackLimits::default().max_object_bytes
+        );
+    }
+
+    #[test]
+    fn adaptive_pack_selection_preserves_negotiation_and_independent_limits() {
+        let baseline = NodeConfig::new(
+            PathBuf::from("/nonexistent"),
+            TenantId::from_bytes([0x41; 16]),
+            RepositoryId::from_bytes([0x42; 16]),
+        );
+        assert!(!baseline.adaptive_pack_compression());
+        let adaptive = baseline.clone().with_adaptive_pack_compression(true);
+        assert_eq!(adaptive.selected_pack_limits, baseline.selected_pack_limits);
+        assert_eq!(
+            adaptive.git_daemon_receive_limits,
+            baseline.git_daemon_receive_limits
+        );
+        assert_eq!(adaptive.max_object_bytes, baseline.max_object_bytes);
+        for (original, expected) in [
+            (
+                PackWriteProfile::COMPRESSED_V5,
+                PackWriteProfile::ADAPTIVE_V1,
+            ),
+            (
+                PackWriteProfile::COMPRESSED_V6,
+                PackWriteProfile::ADAPTIVE_V1,
+            ),
+            (
+                PackWriteProfile::COMPRESSED_V5_THIN,
+                PackWriteProfile::ADAPTIVE_V1_THIN,
+            ),
+            (
+                PackWriteProfile::COMPRESSED_V6_THIN,
+                PackWriteProfile::ADAPTIVE_V1_THIN,
+            ),
+            (
+                PackWriteProfile::COMPRESSED_NO_DELTA_V1,
+                PackWriteProfile::ADAPTIVE_NO_DELTA_V1,
+            ),
+            (
+                PackWriteProfile::COMPRESSED_NO_DELTA_V2,
+                PackWriteProfile::ADAPTIVE_NO_DELTA_V1,
+            ),
+            (PackWriteProfile::STORED_V1, PackWriteProfile::STORED_V1),
+        ] {
+            assert_eq!(baseline.select_pack_compression(original), original);
+            let selected = adaptive.select_pack_compression(original);
+            assert_eq!(selected, expected);
+            assert_eq!(selected.thin, original.thin);
+            assert_eq!(selected.delta_window, original.delta_window);
+            assert_eq!(selected.delta_window_bytes, original.delta_window_bytes);
+            assert_eq!(selected.max_delta_depth, original.max_delta_depth);
+        }
+        assert!(
+            !adaptive
+                .with_adaptive_pack_compression(false)
+                .adaptive_pack_compression()
         );
     }
 

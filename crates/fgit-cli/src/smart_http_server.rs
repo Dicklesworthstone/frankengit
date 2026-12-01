@@ -42,7 +42,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-expanded-mib <1..65536>] [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
@@ -491,6 +491,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--receive-max-expanded-mib"
                     | "--pack-max-expanded-mib"
                     | "--pack-max-blob-mib"
+                    | "--pack-compression"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--trusted-origin"
@@ -794,6 +795,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     if let Some(value) = flags.get("--pack-max-blob-mib") {
         config = config.with_selected_pack_blob_limit(
             fgit_cli::parse_pack_blob_mib(value).map_err(|error| error.to_string())?,
+        );
+    }
+    if let Some(value) = flags.get("--pack-compression") {
+        config = config.with_adaptive_pack_compression(
+            fgit_cli::parse_pack_compression(value).map_err(|error| error.to_string())?,
         );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {
@@ -1215,6 +1221,55 @@ mod tests {
         .map(str::to_owned)
         .collect()
     }
+    #[test]
+    fn pack_compression_requires_one_explicit_supported_profile() {
+        let baseline = parse(&arguments()).unwrap();
+        assert!(!baseline.config.adaptive_pack_compression());
+        for (value, enabled) in [("default", false), ("adaptive", true)] {
+            let mut args = arguments();
+            args.extend(["--pack-compression", value].map(str::to_owned));
+            let selected = parse(&args).unwrap();
+            assert_eq!(selected.config.adaptive_pack_compression(), enabled);
+            assert_eq!(
+                selected.config.selected_pack_blob_limit(),
+                baseline.config.selected_pack_blob_limit()
+            );
+            assert_eq!(
+                selected.config.pack_cache_bytes(),
+                baseline.config.pack_cache_bytes()
+            );
+            assert_eq!(
+                selected.config.received_pack_cache_bytes(),
+                baseline.config.received_pack_cache_bytes()
+            );
+            assert!(!selected.allow_receive);
+        }
+        for extra in [
+            vec!["--pack-compression"],
+            vec!["--pack-compression", ""],
+            vec!["--pack-compression", "ADAPTIVE"],
+            vec!["--pack-compression", "fixed"],
+            vec!["--pack-compression", "adaptive "],
+            vec![
+                "--pack-compression",
+                "default",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec![
+                "--pack-compression",
+                "adaptive",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec!["--pack-compression", "--pack-max-expanded-mib", "64"],
+        ] {
+            let mut args = arguments();
+            args.extend(extra.iter().copied().map(str::to_owned));
+            assert!(parse(&args).is_err(), "{extra:?}");
+        }
+    }
+
     #[test]
     fn optional_upload_pack_features_are_independent_and_do_not_enable_push() {
         for (extra, want_ref, object_info) in [

@@ -194,6 +194,8 @@ pub enum CliRefusal {
         /// The caller-supplied token.
         value: String,
     },
+    /// The selected pack compressor was not a supported explicit profile.
+    InvalidPackCompression(String),
     /// The authority-selected pack could not be materialized for export.
     ExportMaterialization(Box<fgit_node::NodePackMaterializationRefusal>),
     /// The export destination had no final filename component.
@@ -290,7 +292,7 @@ impl Display for CliRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
+                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
             ),
             Self::UnsupportedObjectFormat(token) => write!(
                 formatter,
@@ -333,6 +335,10 @@ impl Display for CliRefusal {
             Self::InvalidServeLimit { field, value } => {
                 write!(formatter, "invalid fg {field} `{value}`: expected a non-zero decimal integer")
             }
+            Self::InvalidPackCompression(value) => write!(
+                formatter,
+                "invalid --pack-compression `{value}`: expected default or adaptive"
+            ),
             Self::ExportMaterialization(error) => {
                 write!(formatter, "cannot materialize authority-selected export: {error}")
             }
@@ -441,6 +447,7 @@ impl Error for CliRefusal {
             | Self::ExportDestinationExists(_)
             | Self::ImportRefused(_)
             | Self::InvalidServeLimit { .. }
+            | Self::InvalidPackCompression(_)
             | Self::InvalidPosition(_) => None,
         }
     }
@@ -1031,6 +1038,8 @@ struct ServeEnvelope {
     /// Explicit selected-blob serving/export cap, independent of receive and
     /// aggregate pack limits. Values above 32 MiB select streaming profiles.
     pack_max_blob_bytes: Option<usize>,
+    /// Explicit encoder choice; absence preserves the node's configuration.
+    adaptive_pack_compression: Option<bool>,
     /// Shared, process-local pack computation cache; zero disables retention.
     pack_cache_bytes: Option<usize>,
     /// Shared received-pack representations, independent of computation cache.
@@ -1104,8 +1113,8 @@ impl ServeEnvelope {
         self.apply_pack_envelope(configuration)
     }
 
-    /// Applies the selected-pack write ceiling alone. `export` shares this
-    /// knob with `serve`; the receive/session envelopes are serve-only.
+    /// Applies selected-pack limits and compression. `export` shares these
+    /// options with `serve`; the receive/session envelopes are serve-only.
     fn apply_pack_envelope(self, mut configuration: NodeConfig) -> Result<NodeConfig, CliRefusal> {
         if let Some(mib) = self.pack_max_expanded_mib {
             let bytes = serve_mib_to_bytes(mib, "--pack-max-expanded-mib")?;
@@ -1113,6 +1122,9 @@ impl ServeEnvelope {
         }
         if let Some(bytes) = self.pack_max_blob_bytes {
             configuration = configuration.with_selected_pack_blob_limit(bytes);
+        }
+        if let Some(enabled) = self.adaptive_pack_compression {
+            configuration = configuration.with_adaptive_pack_compression(enabled);
         }
         Ok(configuration)
     }
@@ -1127,6 +1139,18 @@ fn serve_mib_to_bytes(mib: u64, field: &'static str) -> Result<usize, CliRefusal
             field,
             value: mib.to_string(),
         })
+}
+
+/// Parses the explicit pack compressor shared by export and every transport.
+///
+/// Only `default` and `adaptive` are accepted. Compression selection changes
+/// no object, receive, byte, or work limit.
+pub fn parse_pack_compression(value: &str) -> Result<bool, CliRefusal> {
+    match value {
+        "default" => Ok(false),
+        "adaptive" => Ok(true),
+        _ => Err(CliRefusal::InvalidPackCompression(value.to_owned())),
+    }
 }
 
 /// Parses the selected-blob serving/export flag shared by every transport.
@@ -1194,7 +1218,7 @@ fn parse_memory_cache_mib(value: &str, field: &'static str) -> Result<usize, Cli
 
 /// Extracts the envelope flags, which are optional and position-free but
 /// scoped: the receive/session flags are meaningful only for `serve`, and
-/// selected-pack size flags for `serve` and `export`; anywhere else they
+/// selected-pack size and compression flags for `serve` and `export`; anywhere else they
 /// stay in place and fall through to the usage refusal, so no other command
 /// silently accepts them.
 fn extract_serve_envelope(
@@ -1221,6 +1245,15 @@ fn extract_serve_envelope(
                 index += 1;
                 continue;
             }
+        }
+        if (is_serve || is_export) && argument == "--pack-compression" {
+            if envelope.adaptive_pack_compression.is_some() {
+                return Err(CliRefusal::Usage);
+            }
+            let value = arguments.get(index + 1).ok_or(CliRefusal::Usage)?;
+            envelope.adaptive_pack_compression = Some(parse_pack_compression(value)?);
+            index += 2;
+            continue;
         }
         if (is_serve || is_export) && argument == "--pack-max-blob-mib" {
             if envelope.pack_max_blob_bytes.is_some() {
@@ -2129,6 +2162,103 @@ mod tests {
         assert_eq!(envelope.session_max_extension_secs, Some(900));
         assert_eq!(envelope.receive_max_input_mib, Some(256));
         assert_eq!(envelope.receive_max_expanded_mib, Some(512));
+    }
+
+    #[test]
+    fn pack_compression_is_explicit_scoped_and_independent_of_limits() {
+        let configuration = || {
+            fgit_node::NodeConfig::new(
+                PathBuf::from("not-opened"),
+                fgit_types::TenantId::from_bytes([0x11; 16]),
+                fgit_types::RepositoryId::from_bytes([0x22; 16]),
+            )
+            .with_selected_pack_blob_limit(96 << 20)
+            .with_pack_cache_bytes(1 << 20)
+            .with_received_pack_cache_bytes(0)
+        };
+        for command in ["serve", "export"] {
+            let apply = |envelope: super::ServeEnvelope, configuration| {
+                if command == "export" {
+                    envelope.apply_pack_envelope(configuration)
+                } else {
+                    envelope.apply(configuration)
+                }
+                .unwrap()
+            };
+            let mut omitted = serve_argv(&[]);
+            omitted[0] = command.into();
+            let (retained, envelope) = super::extract_serve_envelope(&omitted).unwrap();
+            assert_eq!(retained, omitted);
+            assert_eq!(envelope.adaptive_pack_compression, None);
+            assert!(!apply(envelope, configuration()).adaptive_pack_compression());
+            assert!(
+                apply(
+                    envelope,
+                    configuration().with_adaptive_pack_compression(true),
+                )
+                .adaptive_pack_compression()
+            );
+            for (value, enabled) in [("default", false), ("adaptive", true)] {
+                assert_eq!(super::parse_pack_compression(value).unwrap(), enabled);
+                let mut argv = serve_argv(&["--pack-compression", value]);
+                argv[0] = command.into();
+                let (retained, envelope) = super::extract_serve_envelope(&argv).unwrap();
+                assert_eq!(retained.len(), 5);
+                assert_eq!(envelope.adaptive_pack_compression, Some(enabled));
+                let selected = apply(
+                    envelope,
+                    configuration().with_adaptive_pack_compression(!enabled),
+                );
+                assert_eq!(selected.adaptive_pack_compression(), enabled);
+                assert_eq!(selected.selected_pack_blob_limit(), Some(96 << 20));
+                assert_eq!(selected.pack_cache_bytes(), 1 << 20);
+                assert_eq!(selected.received_pack_cache_bytes(), 0);
+            }
+            for extra in [
+                vec!["--pack-compression"],
+                vec![
+                    "--pack-compression",
+                    "default",
+                    "--pack-compression",
+                    "adaptive",
+                ],
+                vec![
+                    "--pack-compression",
+                    "adaptive",
+                    "--pack-compression",
+                    "adaptive",
+                ],
+                vec!["--pack-compression", "--pack-max-expanded-mib", "64"],
+            ] {
+                let mut argv = serve_argv(&extra);
+                argv[0] = command.into();
+                assert!(super::extract_serve_envelope(&argv).is_err(), "{extra:?}");
+            }
+            for invalid in [
+                "",
+                "ADAPTIVE",
+                "Default",
+                "fixed",
+                "true",
+                " adaptive",
+                "adaptive ",
+            ] {
+                assert!(matches!(
+                    super::parse_pack_compression(invalid),
+                    Err(CliRefusal::InvalidPackCompression(_))
+                ));
+                let mut argv = serve_argv(&["--pack-compression", invalid]);
+                argv[0] = command.into();
+                assert!(super::extract_serve_envelope(&argv).is_err(), "{invalid:?}");
+            }
+        }
+        for command in ["init", "import", "doctor", "at"] {
+            let mut argv = serve_argv(&["--pack-compression", "adaptive"]);
+            argv[0] = command.into();
+            let (retained, envelope) = super::extract_serve_envelope(&argv).unwrap();
+            assert_eq!(retained, argv, "{command} must retain unsupported flags");
+            assert_eq!(envelope.adaptive_pack_compression, None);
+        }
     }
 
     #[test]

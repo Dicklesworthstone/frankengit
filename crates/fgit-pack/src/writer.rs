@@ -469,6 +469,30 @@ impl PackWriteProfile {
         ..Self::COMPRESSED_NO_DELTA_V1
     };
 
+    /// V6's bounded delta and streaming policy with frequency-derived Huffman
+    /// codes. This opt-in profile never changes a previously named profile's
+    /// bytes. The compressor chooses fixed, stored, or dynamic coding per block.
+    pub const ADAPTIVE_V1: Self = Self {
+        id: "git-pack-adaptive-v1",
+        compression: DeflateProfile::ADAPTIVE,
+        ..Self::COMPRESSED_V6
+    };
+
+    /// Adaptive compression with independently proven client-held thin bases.
+    pub const ADAPTIVE_V1_THIN: Self = Self {
+        id: "git-pack-adaptive-v1-thin",
+        thin: true,
+        ..Self::ADAPTIVE_V1
+    };
+
+    /// Adaptive compression without OFS or REF deltas. Used when the client
+    /// did not negotiate delta support; large blobs retain bounded streaming.
+    pub const ADAPTIVE_NO_DELTA_V1: Self = Self {
+        id: "git-pack-adaptive-no-delta-v1",
+        compression: DeflateProfile::ADAPTIVE,
+        ..Self::COMPRESSED_NO_DELTA_V2
+    };
+
     const fn streams_blob(self, kind: ObjectType, length: usize) -> bool {
         matches!(kind, ObjectType::Blob)
             && match self.stream_blob_threshold {
@@ -5052,6 +5076,8 @@ mod tests {
             PackWriteProfile::COMPRESSED_V2,
             PackWriteProfile::COMPRESSED_V3,
             PackWriteProfile::COMPRESSED_V4,
+            PackWriteProfile::ADAPTIVE_V1,
+            PackWriteProfile::ADAPTIVE_NO_DELTA_V1,
         ] {
             for corpus in delta_corpora() {
                 let ids: Vec<_> = corpus.iter().map(CanonicalPackObject::id).collect();
@@ -5081,6 +5107,7 @@ mod tests {
             PackWriteProfile::COMPRESSED_V3_THIN,
             PackWriteProfile::COMPRESSED_V4_THIN,
             PackWriteProfile::COMPRESSED_V5_THIN,
+            PackWriteProfile::ADAPTIVE_V1_THIN,
         ] {
             let planner = thin_planner(profile);
             let offer = ThinBase::new(target.id(), held.id());

@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
+const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
 
 struct Prepared {
     /// The operator explicitly accepted that any network peer can push as the
@@ -184,7 +184,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 11] = [
+pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 12] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
@@ -193,6 +193,7 @@ pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 11] = [
     "--receive-max-expanded-mib",
     "--pack-max-expanded-mib",
     "--pack-max-blob-mib",
+    "--pack-compression",
     "--pack-cache-mib",
     "--received-pack-cache-mib",
     "--require-lfs-payloads",
@@ -250,6 +251,11 @@ pub(crate) fn apply_session_and_envelope_flags(
     if let Some(value) = flags.get("--pack-max-blob-mib") {
         configuration = configuration.with_selected_pack_blob_limit(
             fgit_cli::parse_pack_blob_mib(value).map_err(|error| error.to_string())?,
+        );
+    }
+    if let Some(value) = flags.get("--pack-compression") {
+        configuration = configuration.with_adaptive_pack_compression(
+            fgit_cli::parse_pack_compression(value).map_err(|error| error.to_string())?,
         );
     }
     if let Some(value) = flags.get("--pack-cache-mib") {
@@ -422,6 +428,51 @@ mod tests {
         let mut arguments = arguments(extra);
         arguments[4] = listen.to_owned();
         arguments
+    }
+
+    #[test]
+    fn pack_compression_requires_one_explicit_supported_profile() {
+        let baseline = parse(&arguments(&[])).unwrap();
+        assert!(!baseline.configuration.adaptive_pack_compression());
+        for (value, enabled) in [("default", false), ("adaptive", true)] {
+            let selected = parse(&arguments(&["--pack-compression", value])).unwrap();
+            assert_eq!(selected.configuration.adaptive_pack_compression(), enabled);
+            assert_eq!(
+                selected.configuration.selected_pack_blob_limit(),
+                baseline.configuration.selected_pack_blob_limit()
+            );
+            assert_eq!(
+                selected.configuration.pack_cache_bytes(),
+                baseline.configuration.pack_cache_bytes()
+            );
+            assert_eq!(
+                selected.configuration.received_pack_cache_bytes(),
+                baseline.configuration.received_pack_cache_bytes()
+            );
+            assert!(!selected.receive_enabled);
+        }
+        for extra in [
+            vec!["--pack-compression"],
+            vec!["--pack-compression", ""],
+            vec!["--pack-compression", "ADAPTIVE"],
+            vec!["--pack-compression", "fixed"],
+            vec!["--pack-compression", "adaptive "],
+            vec![
+                "--pack-compression",
+                "default",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec![
+                "--pack-compression",
+                "adaptive",
+                "--pack-compression",
+                "adaptive",
+            ],
+            vec!["--pack-compression", "--pack-max-expanded-mib", "64"],
+        ] {
+            assert!(parse(&arguments(&extra)).is_err(), "{extra:?}");
+        }
     }
 
     #[test]
