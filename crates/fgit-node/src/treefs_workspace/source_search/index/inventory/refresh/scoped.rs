@@ -112,7 +112,11 @@ impl OneNode {
             reference.clone(),
             scope.clone(),
         )
-        .map_err(index_error)?;
+        .map_err(index_error)?
+        .with_read_cache(
+            std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+            self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+        );
         let mut request_live = || workspace_request_live(request);
         let previous = store
             .select_async(

@@ -85,6 +85,12 @@ pub(super) struct SegmentRef {
     postings: u32,
 }
 impl SegmentRef {
+    pub(super) const fn path_capacity(&self) -> usize {
+        self.first_path
+            .capacity()
+            .saturating_add(self.last_path.capacity())
+    }
+
     pub(super) fn new(
         segment: &LexicalSegment,
         root: Digest,

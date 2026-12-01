@@ -3,10 +3,12 @@
 //! selected manifest, catalogs and posting segments are checked on reads;
 //! neither object existence nor an interrupted write implies publication.
 
+mod cache;
 mod manifest;
 mod omissions;
 mod ranked;
 mod refresh;
+pub use cache::{DEFAULT_LEXICAL_CACHE_BYTES, LexicalReadCache};
 pub use ranked::{RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore};
 pub mod scoped;
 pub use omissions::{LexicalOmission, LexicalOmissionReason};
@@ -36,6 +38,7 @@ use fgit_types::{
     RefName, RepositoryAuthorityHeadId, RepositoryCommitId, SchemaFamily, SchemaId, TypeRefusal,
 };
 use manifest::{Manifest, Payload, SegmentRef};
+use std::sync::Arc;
 
 pub const MAX_SEGMENTS: usize = 128;
 pub const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -267,7 +270,9 @@ pub struct IndexedLexicalReport {
     pub coverage_complete: bool,
     pub omissions: Vec<LexicalOmission>,
     pub non_regular_entries: usize,
+    /// Logical segments materialized, including verified cache hits.
     pub segments_read: usize,
+    /// Logical encoded payload bytes charged, including verified cache hits.
     pub payload_bytes_read: usize,
     pub generation_bytes_read: usize,
 }
@@ -326,6 +331,7 @@ pub struct LexicalIndexStore<'a, S> {
     reference: RefName,
     head_key: HeadKey,
     view: GraphViewId,
+    cache: Option<cache::Binding<'a>>,
 }
 impl<'a, S> LexicalIndexStore<'a, S> {
     pub fn new(
@@ -343,7 +349,18 @@ impl<'a, S> LexicalIndexStore<'a, S> {
             reference,
             head_key: HeadKey::new(key)?,
             view: GraphViewId::try_new(VIEW)?,
+            cache: None,
         })
+    }
+    /// Reuse verified immutable material after each fresh authority selection.
+    /// `store_scope` must identify the backend endpoint/custody and credential
+    /// scope for the lifetime of this cache, independently of StoreInstanceId.
+    /// Distinct stores that reuse an instance number must use distinct scopes.
+    /// It is never an authorization grant. Oversized scope keys disable reuse.
+    #[must_use]
+    pub fn with_read_cache(mut self, cache: Arc<LexicalReadCache>, store_scope: &'a [u8]) -> Self {
+        self.cache = cache::bind(cache, store_scope);
+        self
     }
     fn check_source(&self, source: &LexicalSource) -> Result<(), IndexError> {
         if source.namespace != self.namespace || source.reference != self.reference {
@@ -513,6 +530,27 @@ fn before_read(
 }
 
 impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
+    fn read_segment(
+        &self,
+        selection: &LexicalSelection,
+        reference: &SegmentRef,
+        bytes: &mut usize,
+        limits: LexicalReadLimits,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Arc<LexicalSegment>, IndexError> {
+        if let Some(segment) = self.cached_segment(selection, reference, bytes, limits, live)? {
+            return Ok(segment);
+        }
+        let raw = payload(
+            self.store
+                .read_immutable(&payload_key(self.namespace, "segment", reference.root)?)?,
+            reference.root,
+            bytes,
+            limits,
+        )?;
+        self.verified_segment(selection, reference, &raw, live)
+    }
+
     /// Resolve the saved candidate ID on this scoped selected history. This
     /// never stages, retries, or infers publication from index payload bytes.
     pub fn recover(
@@ -579,6 +617,21 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
                 selected.bytes_read(),
             )
         };
+        if let Some((manifest, payload_bytes)) = self.cached_metadata(
+            self.store.instance_id(),
+            activation.generation_id,
+            limits,
+            live,
+        )? {
+            return Ok(LexicalSelection {
+                activation,
+                selected_head,
+                manifest,
+                payload_bytes,
+                generation_bytes,
+                store_instance: self.store.instance_id(),
+            });
+        }
         let mut bytes = 0;
         before_read(bytes, limits, live)?;
         let raw = payload(
@@ -591,6 +644,7 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
             &mut bytes,
             limits,
         )?;
+        let mut payload_lengths = vec![raw.len()];
         let (manifest, metadata) = self.begin_selection(&body, &raw, live)?;
         for expected in metadata.iter().filter(|p| p.kind != "manifest") {
             before_read(bytes, limits, live)?;
@@ -607,8 +661,16 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
             if raw != expected.bytes {
                 return Err(LexicalError::CommitmentMismatch.into());
             }
+            payload_lengths.push(raw.len());
         }
         check(live)?;
+        self.retain_metadata(
+            self.store.instance_id(),
+            activation.generation_id,
+            &manifest,
+            payload_lengths,
+            live,
+        )?;
         Ok(LexicalSelection {
             activation,
             selected_head,
@@ -639,25 +701,9 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
                 continue;
             }
             scan.before(reference, read_limits, live)?;
-            let bytes = payload(
-                self.store.read_immutable(&payload_key(
-                    self.namespace,
-                    "segment",
-                    reference.root,
-                )?)?,
-                reference.root,
-                &mut scan.bytes,
-                read_limits,
-            )?;
-            if scan.observe(
-                reference,
-                &bytes,
-                self.namespace,
-                &selection.manifest.omissions,
-                query,
-                after,
-                live,
-            )? {
+            let segment =
+                self.read_segment(selection, reference, &mut scan.bytes, read_limits, live)?;
+            if scan.observe(&segment, query, after, live)? {
                 break;
             }
         }
@@ -667,6 +713,29 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
 }
 
 impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
+    async fn read_segment_async(
+        &self,
+        cx: &S::Context,
+        selection: &LexicalSelection,
+        reference: &SegmentRef,
+        bytes: &mut usize,
+        limits: LexicalReadLimits,
+        live: &mut (impl FnMut() -> bool + Send),
+    ) -> Result<Arc<LexicalSegment>, IndexError> {
+        if let Some(segment) = self.cached_segment(selection, reference, bytes, limits, live)? {
+            return Ok(segment);
+        }
+        let raw = payload(
+            self.store
+                .read_immutable(cx, &payload_key(self.namespace, "segment", reference.root)?)
+                .await?,
+            reference.root,
+            bytes,
+            limits,
+        )?;
+        self.verified_segment(selection, reference, &raw, live)
+    }
+
     /// Production recovery retains per-invocation context and ambiguity.
     pub async fn recover_async(
         &self,
@@ -741,6 +810,21 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
                 selected.bytes_read(),
             )
         };
+        if let Some((manifest, payload_bytes)) = self.cached_metadata(
+            self.store.instance_id(),
+            activation.generation_id,
+            limits,
+            live,
+        )? {
+            return Ok(LexicalSelection {
+                activation,
+                selected_head,
+                manifest,
+                payload_bytes,
+                generation_bytes,
+                store_instance: self.store.instance_id(),
+            });
+        }
         let mut bytes = 0;
         before_read(bytes, limits, live)?;
         let raw = payload(
@@ -754,6 +838,7 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
             &mut bytes,
             limits,
         )?;
+        let mut payload_lengths = vec![raw.len()];
         let (manifest, metadata) = self.begin_selection(&body, &raw, live)?;
         for expected in metadata.iter().filter(|p| p.kind != "manifest") {
             before_read(bytes, limits, live)?;
@@ -771,8 +856,16 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
             if raw != expected.bytes {
                 return Err(LexicalError::CommitmentMismatch.into());
             }
+            payload_lengths.push(raw.len());
         }
         check(live)?;
+        self.retain_metadata(
+            self.store.instance_id(),
+            activation.generation_id,
+            &manifest,
+            payload_lengths,
+            live,
+        )?;
         Ok(LexicalSelection {
             activation,
             selected_head,
@@ -804,23 +897,10 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
                 continue;
             }
             scan.before(reference, read_limits, live)?;
-            let bytes = payload(
-                self.store
-                    .read_immutable(cx, &payload_key(self.namespace, "segment", reference.root)?)
-                    .await?,
-                reference.root,
-                &mut scan.bytes,
-                read_limits,
-            )?;
-            if scan.observe(
-                reference,
-                &bytes,
-                self.namespace,
-                &selection.manifest.omissions,
-                query,
-                after,
-                live,
-            )? {
+            let segment = self
+                .read_segment_async(cx, selection, reference, &mut scan.bytes, read_limits, live)
+                .await?;
+            if scan.observe(&segment, query, after, live)? {
                 break;
             }
         }
@@ -886,19 +966,11 @@ impl Scan {
     }
     fn observe(
         &mut self,
-        reference: &SegmentRef,
-        bytes: &[u8],
-        namespace: LexicalNamespace,
-        omissions: &[LexicalOmission],
+        segment: &LexicalSegment,
         query: &LexicalQuery,
         after: Option<u64>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<bool, IndexError> {
-        let segment = LexicalSegment::decode(bytes, reference.root, namespace, live)?;
-        if SegmentRef::new(&segment, reference.root, bytes.len())? != *reference {
-            return Err(LexicalError::CommitmentMismatch.into());
-        }
-        omissions::disjoint(omissions, segment.documents(), live)?;
         self.more = segment.search_into(query, after, &mut self.budget, &mut self.hits, live)?;
         Ok(self.more)
     }

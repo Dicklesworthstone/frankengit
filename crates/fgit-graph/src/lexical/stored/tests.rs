@@ -19,6 +19,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll, Waker};
 
+mod cache;
 mod ranked;
 
 struct Store {
@@ -28,6 +29,7 @@ struct Store {
     operations: Mutex<Vec<&'static str>>,
     contexts: Mutex<Vec<usize>>,
     stop_root: AtomicBool,
+    fail_head: AtomicBool,
     lose_root: AtomicBool,
     suspend: AtomicBool,
 }
@@ -40,6 +42,7 @@ impl Store {
             operations: Mutex::new(Vec::new()),
             contexts: Mutex::new(Vec::new()),
             stop_root: AtomicBool::new(false),
+            fail_head: AtomicBool::new(false),
             lose_root: AtomicBool::new(false),
             suspend: AtomicBool::new(false),
         }
@@ -115,6 +118,9 @@ impl AuthorityStore for Store {
     }
     fn read_head(&self, key: &HeadKey) -> Result<HeadRead, AuthorityFailure> {
         self.note("head");
+        if self.fail_head.load(Ordering::SeqCst) {
+            return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
+        }
         self.inner.read_head(key)
     }
     fn compare_exchange_head(

@@ -219,7 +219,11 @@ impl OneNode {
         )
         .map_err(index_error)?;
         let store = LexicalIndexStore::new(&self.authority, source.namespace, reference.clone())
-            .map_err(index_error)?;
+            .map_err(index_error)?
+            .with_read_cache(
+                std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+                self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+            );
         let candidate = store
             .candidate_id(&prepared, predecessor)
             .map_err(index_error)?;
@@ -309,7 +313,11 @@ impl OneNode {
         };
         let store =
             LexicalIndexStore::new(&self.authority, self.lexical_namespace(), reference.clone())
-                .map_err(index_error)?;
+                .map_err(index_error)?
+                .with_read_cache(
+                    std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+                    self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+                );
         let mut request_live = || workspace_request_live(request);
         let index = store
             .select_async(
@@ -370,7 +378,11 @@ impl OneNode {
         }
         let store =
             LexicalIndexStore::new(&self.authority, self.lexical_namespace(), reference.clone())
-                .map_err(index_error)?;
+                .map_err(index_error)?
+                .with_read_cache(
+                    std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+                    self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+                );
         store
             .recover_async(request.authority(), candidate, minimum, limits, &mut || {
                 workspace_request_live(request)

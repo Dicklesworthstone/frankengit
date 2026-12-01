@@ -15,10 +15,10 @@ mod encoding;
 mod stored;
 pub use stored::scoped;
 pub use stored::{
-    IndexError, IndexedLexicalReport, LexicalIndexStore, LexicalOmission, LexicalOmissionReason,
-    LexicalReadLimits, LexicalRefreshStats, LexicalReuse, LexicalSelection, LexicalSource,
-    PreparedLexicalIndex, RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore,
-    RefreshDocument,
+    DEFAULT_LEXICAL_CACHE_BYTES, IndexError, IndexedLexicalReport, LexicalIndexStore,
+    LexicalOmission, LexicalOmissionReason, LexicalReadCache, LexicalReadLimits,
+    LexicalRefreshStats, LexicalReuse, LexicalSelection, LexicalSource, PreparedLexicalIndex,
+    RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore, RefreshDocument,
 };
 #[cfg(test)]
 mod long_word_tests;

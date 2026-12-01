@@ -239,6 +239,16 @@ impl<'a, S> ScopedLexicalIndexStore<'a, S> {
         inner.view = scope.view()?;
         Ok(Self { scope, inner })
     }
+    /// Share verified material without merging full-tree and scoped generations.
+    #[must_use]
+    pub fn with_read_cache(
+        mut self,
+        cache: std::sync::Arc<super::LexicalReadCache>,
+        store_scope: &'a [u8],
+    ) -> Self {
+        self.inner = self.inner.with_read_cache(cache, store_scope);
+        self
+    }
     fn agrees(&self, scope: &LexicalScope) -> Result<(), IndexError> {
         if &self.scope != scope {
             return Err(IndexError::SourceMismatch);

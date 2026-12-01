@@ -8151,6 +8151,9 @@ pub struct NodeConfig {
     /// Verified historical closure prefix, shared across service children but
     /// revalidated against each request's exact authority basis before reuse.
     admission_closure_cache: Arc<closure_selection::AdmissionClosureCache>,
+    /// Verified lexical manifests/catalogs/postings. Every request still
+    /// authenticates current source authority and selects its own generation.
+    lexical_read_cache: Arc<fgit_graph::lexical::LexicalReadCache>,
     /// The last visible upload-pack projection, shared across service children
     /// and reused only at its exact authority basis (frankengit-8g42).
     upload_visibility_cache: Arc<upload_visibility::VisibleProjectionCache>,
@@ -8276,6 +8279,9 @@ impl NodeConfig {
                 ),
             ),
             admission_closure_cache: Arc::new(closure_selection::AdmissionClosureCache::default()),
+            lexical_read_cache: Arc::new(fgit_graph::lexical::LexicalReadCache::new(
+                fgit_graph::lexical::DEFAULT_LEXICAL_CACHE_BYTES,
+            )),
             upload_visibility_cache: Arc::default(),
             upload_pack_ref_in_want: false,
             upload_pack_object_info: false,
@@ -8923,10 +8929,39 @@ impl NodeConfig {
         self.aggregate_history_index_cache.max_bytes()
     }
 
+    /// Bounds verified lexical metadata and decoded postings shared by service
+    /// children. The default is 32 MiB; zero disables retention. This allowance
+    /// is separate from logical query payload/work budgets, which still apply
+    /// to warm reads. Replacing it creates a fresh cache for subsequent clones.
+    #[must_use]
+    pub fn with_lexical_read_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.lexical_read_cache = Arc::new(fgit_graph::lexical::LexicalReadCache::new(max_bytes));
+        self
+    }
+
+    /// Byte ceiling for retained verified lexical material.
+    #[must_use]
+    pub fn lexical_read_cache_bytes(&self) -> usize {
+        self.lexical_read_cache.max_bytes()
+    }
+
     /// The byte ceiling for verified received-pack representations.
     #[must_use]
     pub fn received_pack_cache_bytes(&self) -> usize {
         self.received_pack_cache.max_bytes()
+    }
+}
+
+// A relative config can be opened under a different host working directory.
+// Resolve its actual custody independently on every open, without rewriting
+// public storage paths. Scope failure disables this node's cache only.
+fn capture_lexical_cache_scope(config: &mut NodeConfig) -> PathBuf {
+    match std::fs::canonicalize(&config.storage_root) {
+        Ok(root) => root,
+        Err(_) => {
+            config.lexical_read_cache = Arc::new(fgit_graph::lexical::LexicalReadCache::new(0));
+            PathBuf::new()
+        }
     }
 }
 
@@ -9122,6 +9157,9 @@ pub struct OneNode {
     repository_id: RepositoryId,
     repository_incarnation_id: RepositoryIncarnationId,
     storage_root: PathBuf,
+    /// Resolved once after opening custody. An empty scope accompanies a
+    /// disabled cache when canonical path capture fails; public paths are kept.
+    lexical_read_cache_scope: PathBuf,
     namespace: Vec<u8>,
     object_format: GitHashAlgorithm,
     max_object_bytes: u64,
@@ -9549,7 +9587,7 @@ impl OneNode {
         }
     }
 
-    fn open_components(config: NodeConfig) -> Result<Self, NodeRefusal> {
+    fn open_components(mut config: NodeConfig) -> Result<Self, NodeRefusal> {
         if config.storage_root.as_os_str().is_empty() {
             return Err(NodeRefusal::EmptyStorageRoot);
         }
@@ -9590,6 +9628,7 @@ impl OneNode {
                 config.authority_limits,
             ))
             .map_err(authority_engine_refusal)?;
+        let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),
@@ -9608,6 +9647,7 @@ impl OneNode {
             repository_id: config.repository_id,
             repository_incarnation_id: config.creation_repository_incarnation_id,
             storage_root: config.storage_root,
+            lexical_read_cache_scope,
             namespace,
             object_format: config.object_format.unwrap_or(GitHashAlgorithm::Sha1),
             max_object_bytes: config.max_object_bytes,
@@ -13091,6 +13131,7 @@ mod tests {
     mod closure_selection;
     mod evidence_staging;
     mod fabric_read_budget;
+    mod lexical_cache;
     mod outcome_checkpoint;
     mod outcome_collection;
     mod policy_evidence;

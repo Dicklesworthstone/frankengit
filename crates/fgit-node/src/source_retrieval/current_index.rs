@@ -159,7 +159,11 @@ impl OneNode {
             current_source.namespace,
             query.reference.clone(),
         )
-        .map_err(index_error)?;
+        .map_err(index_error)?
+        .with_read_cache(
+            std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+            self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+        );
         let mut request_live = || live(request).is_ok();
         let index = store
             .search_async(
@@ -294,7 +298,11 @@ impl OneNode {
             current_source.namespace,
             query.reference.clone(),
         )
-        .map_err(index_error)?;
+        .map_err(index_error)?
+        .with_read_cache(
+            std::sync::Arc::clone(&self.service_config.lexical_read_cache),
+            self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
+        );
         let mut request_live = || live(request).is_ok();
         let selected_index = store
             .select_async(

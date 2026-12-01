@@ -538,6 +538,12 @@ For Initial, source-context and agent-context reads, explicit
 changes while retaining their original provenance and checking current visible
 commit/tree identity. The CLI equivalent is `fg agent context --index-source
 current-native-v1`; unchanged strict reads still require exact index positions.
+Native lexical readers share a bounded cache of verified index metadata and
+decoded postings across service children. Warm ordinary, scoped and ranked
+queries retain fresh generation and source authorization checks and the same
+logical budgets while avoiding repeated payload reads and decoding. See
+[verified lexical read caching](docs/VERIFIED_LEXICAL_READ_CACHE.md) for its
+32 MiB default allowance, configuration and physical-availability limits.
 Revocation is rechecked at the publication CAS basis, and outcome receipts retain
 the original agent/sponsor evidence across rotation and restart. See
 [sponsored agent credentials](docs/SPONSORED_AGENT_CREDENTIALS.md) for private token

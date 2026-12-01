@@ -9,10 +9,9 @@
 
 use super::{
     AsyncAuthorityStore, AuthorityStore, IndexError, IndexedLexicalReport, LexicalError,
-    LexicalHit, LexicalIndexStore, LexicalNamespace, LexicalOmission, LexicalQuery,
-    LexicalQueryLimits, LexicalReadLimits, LexicalSegment, LexicalSelection, MAX_INDEX_DOCUMENTS,
-    MAX_RESULT_BYTES, Postings, QueryBudget, Scan, SegmentRef, Term, bounded_add, check, omissions,
-    payload, payload_key,
+    LexicalHit, LexicalIndexStore, LexicalQuery, LexicalQueryLimits, LexicalReadLimits,
+    LexicalSegment, LexicalSelection, MAX_INDEX_DOCUMENTS, MAX_RESULT_BYTES, Postings, QueryBudget,
+    Scan, Term, bounded_add, check,
 };
 use crate::lexical::{LexicalSpan, under};
 use std::cmp::Ordering;
@@ -84,18 +83,10 @@ impl RankedScan {
 
     fn observe(
         &mut self,
-        reference: &SegmentRef,
-        bytes: &[u8],
-        namespace: LexicalNamespace,
-        omissions: &[LexicalOmission],
+        segment: &LexicalSegment,
         query: &LexicalQuery,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), IndexError> {
-        let segment = LexicalSegment::decode(bytes, reference.root, namespace, live)?;
-        if SegmentRef::new(&segment, reference.root, bytes.len())? != *reference {
-            return Err(LexicalError::CommitmentMismatch.into());
-        }
-        omissions::disjoint(omissions, segment.documents(), live)?;
         let mut lists = Vec::with_capacity(query.terms.len());
         for term in &query.terms {
             self.scan.budget.charge(1 + term.len() as u64, live)?;
@@ -278,24 +269,14 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
         }
         for reference in &selection.manifest.segments {
             scan.scan.before(reference, read_limits, live)?;
-            let bytes = payload(
-                self.store.read_immutable(&payload_key(
-                    self.namespace,
-                    "segment",
-                    reference.root,
-                )?)?,
-                reference.root,
+            let segment = self.read_segment(
+                selection,
+                reference,
                 &mut scan.scan.bytes,
                 read_limits,
-            )?;
-            scan.observe(
-                reference,
-                &bytes,
-                self.namespace,
-                &selection.manifest.omissions,
-                query,
                 live,
             )?;
+            scan.observe(&segment, query, live)?;
         }
         scan.finish(selection, query, live)
     }
@@ -320,22 +301,17 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
         }
         for reference in &selection.manifest.segments {
             scan.scan.before(reference, read_limits, live)?;
-            let bytes = payload(
-                self.store
-                    .read_immutable(cx, &payload_key(self.namespace, "segment", reference.root)?)
-                    .await?,
-                reference.root,
-                &mut scan.scan.bytes,
-                read_limits,
-            )?;
-            scan.observe(
-                reference,
-                &bytes,
-                self.namespace,
-                &selection.manifest.omissions,
-                query,
-                live,
-            )?;
+            let segment = self
+                .read_segment_async(
+                    cx,
+                    selection,
+                    reference,
+                    &mut scan.scan.bytes,
+                    read_limits,
+                    live,
+                )
+                .await?;
+            scan.observe(&segment, query, live)?;
         }
         scan.finish(selection, query, live)
     }
