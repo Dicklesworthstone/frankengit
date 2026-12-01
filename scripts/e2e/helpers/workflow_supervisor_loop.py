@@ -1,3 +1,4 @@
+from contextlib import ExitStack, contextmanager
 import hashlib, json, os, pathlib, shutil, signal, subprocess, sys, time, zlib
 
 fg, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -52,6 +53,14 @@ def private_json(path, value):
 def snapshot(directory):
     return {str(p.relative_to(directory)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in directory.rglob('*') if p.is_file()}
+
+@contextmanager
+def withhold_native(paths):
+    with ExitStack() as restore:
+        for path, hidden in paths:
+            path.rename(hidden)
+            restore.callback(hidden.rename, path)
+        yield
 
 def wait_for(predicate, seconds=20):
     end = time.monotonic() + seconds
@@ -327,10 +336,8 @@ for fmt in ('sha1', 'sha256'):
     assert pending_publication['publications'] == 0 and snapshot(base / 'publication') == publication_before
     assert canonical_checks('unreconciled-run-has-no-checks') == before_crash
     offline = [(source, base / 'source-offline'), (binary, base / 'fg-offline'), (store, base / 'node-offline')]
-    for path, hidden in offline:
-        path.rename(hidden)
     finalization = directory / 'finalization.json'
-    try:
+    with withhold_native(offline):
         finalization.rename(base / 'retained-finalization.json')
         try:
             still_pending = operator('reconcile', expected=2)
@@ -348,9 +355,6 @@ for fmt in ('sha1', 'sha256'):
         watcher_after = snapshot(base / 'watch')
         assert operator('reconcile', expected=2) == recovered
         assert snapshot(base / 'watch') == watcher_after
-    finally:
-        for path, hidden in reversed(offline):
-            hidden.rename(path)
     assert canonical_checks('reconciled-run-still-has-no-checks') == before_crash
 
     # Let native admission commit the first check, then lose its stdout. The
@@ -382,6 +386,20 @@ for fmt in ('sha1', 'sha256'):
     publisher_lock.mkdir(mode=0o700)
     try:
         publisher_inode = publisher_lock.stat().st_ino
+        with withhold_native(offline):
+            local, = publish_recovered('bound-status-offline', 'status', expected=3)
+            assert local['read_only'] and local['historical_observations']
+            assert local['owner_present'] and not local['recovery_owner_present']
+            assert not local['authoritative_check'] and not local['execution_retried']
+            original, = [run for run in local['runs'] if run['id'] == plan['watch_id']]
+            assert original == {'id': plan['watch_id'], 'jobs': 4, 'committed': 0,
+                                'refused': 0, 'pending': 4, 'unknown': 1}
+            assert snapshot(base / 'publication') == unresolved and snapshot(base / 'runs') == retained
+            assert snapshot(base / 'watch') == watcher_after
+            assert (supervisor_lock.stat().st_ino, watcher_lock.stat().st_ino) == original_locks
+        assert canonical_checks('bound-status-preserves-first-check') == lost_reply
+        assert call(fmt + '-authority-after-bound-status', [binary, 'at', store, tenant, repository, 'latest'],
+                    native=True) == committed_head
         assert publish_recovered('resume-refuses-held-publisher', 'resume', expected=2) == []
         assert publisher_lock.stat().st_ino == publisher_inode
         assert snapshot(base / 'publication') == unresolved
@@ -435,6 +453,10 @@ for fmt in ('sha1', 'sha256'):
     assert len(original_check_ids) == 4 and original_check_ids.isdisjoint(checks)
     authority = call(fmt + '-post-crash-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True)
     after_publication = snapshot(base / 'publication')
+    settled_status, = publish_recovered('bound-status-after-recovery', 'status')
+    assert settled_status['read_only'] and not settled_status['owner_present']
+    assert settled_status['runs'] == published['runs']
+    assert snapshot(base / 'publication') == after_publication
     repeated, = publish_recovered('repeat-recovered-publication')
     assert repeated['publications'] == 0
     assert sorted(repeated['runs'], key=lambda run: run['id']) == sorted(published['runs'], key=lambda run: run['id'])
@@ -454,6 +476,7 @@ for fmt in ('sha1', 'sha256'):
                   'publication_backpressure': True, 'supervisor_sigkill_reconciled': True, 'source_and_binary_free': True,
                   'retained_owner_preserved': True, 'no_reexecution_or_republication_during_reconciliation': True,
                   'bound_resume_preserved_first_check_and_authority': True,
+                  'bound_status_read_offline_pending_and_settled': True,
                   'reconciled_checks_published_once': len(original_check_ids), 'repeat_publications': repeated['publications']})
 (root / 'results.json').write_text(json.dumps({'top_level_commands': commands, 'direct_native_commands': native_commands,
     'operator_commands': operator_commands, 'cases': cases, 'native_peers_are_fixtures': False}, indent=2) + '\n')

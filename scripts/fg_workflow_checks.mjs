@@ -17,7 +17,7 @@ const USAGE = `usage: node scripts/fg_workflow_checks.mjs <once|serve|resume|sta
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
   --endpoint <https-repository-url> --token-file <absolute-private-token> (recover)
   --supervisor-config <absolute-private-config> --lane <bound-name> --trusted-local
-    (once/resume/recover only, replaces --watch-config, --state and --principal-id)
+    (once/resume/status/recover only, replaces --watch-config, --state and --principal-id)
   [--ca-file <absolute-private-PEM>] (recover; TLS verification stays enabled)
   [--max-lookups <1..128> --timeout-ms <1..660000> --request-timeout-ms <1..300000>] (recover)
 
@@ -76,7 +76,7 @@ function options(args) {
   if (!fields.has('--trusted-local')) throw new Error(USAGE);
   if (fields.has('--reconcile-completed') && args[0] !== 'once') throw new Error(USAGE);
   if (supervisorFlags.some(flag => fields.has(flag))) {
-    if (!['once', 'resume', 'recover'].includes(args[0]) || !supervisorFlags.every(flag => fields.has(flag)) ||
+    if (!['once', 'resume', 'status', 'recover'].includes(args[0]) || !supervisorFlags.every(flag => fields.has(flag)) ||
         publisherFlags.some(flag => fields.has(flag)) || fields.has('--allow-ancestor')) throw new Error(USAGE);
   } else if (!publisherFlags.every(flag => fields.has(flag))) throw new Error(USAGE);
   if (args[0] !== 'serve' && (fields.has('--poll-millis') || fields.has('--max-polls')) || args[0] === 'status' && fields.has('--max-publications')) throw new Error(USAGE);

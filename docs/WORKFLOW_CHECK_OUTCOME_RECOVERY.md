@@ -68,6 +68,11 @@ supervisor binding must match the complete configuration and contain the named
 lane. Recovery uses that lane's original publisher principal, paths, keys and
 receipts. It leaves the supervisor binding, owner locks and other lanes intact.
 
+Use `status --supervisor-config ... --lane ... --trusted-local` to inspect
+the named lane's saved run IDs, pending and unknown counts, and owner presence
+before contacting the outcome API. This works from the retained binding and
+publication directory. See the [operator guide](TRUSTED_WORKFLOW_CHECK_AUTOMATION.md#restart-and-uncertain-publication).
+
 HTTPS uses certificate verification. An optional `--ca-file` accepts a private
 PEM CA file of at most 128 KiB; it does not disable hostname or certificate
 checks. Cleartext HTTP is permitted only for numeric loopback addresses

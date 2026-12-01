@@ -172,6 +172,18 @@ node scripts/fg_workflow_checks.mjs resume \
 A held publisher lock blocks this operation. If only outcome-read credentials
 are available, use the [read-only recovery command](WORKFLOW_CHECK_OUTCOME_RECOVERY.md).
 
+Use the same bound lane to inspect each saved run's pending, unknown and
+settled publication counts.
+
+```sh
+node scripts/fg_workflow_checks.mjs status \
+  --supervisor-config /srv/ci/supervisor.json --lane main --trusted-local
+```
+
+The read works with held owner locks and with the native executable and store
+offline. It reports local custody, including an unknown count when the terminal
+reply is missing. Use outcome recovery to establish the canonical decision.
+
 A multi-job publication is not atomic: earlier jobs may be committed while later
 jobs remain unsent, unknown or refused. Status retains these distinctions. A
 known canonical terminal wins over late cancellation or native cleanup failure.

@@ -378,6 +378,8 @@ test('CLI recovers only the selected bound supervisor lane without separate watc
 test('CLI refuses unbound, altered, unknown or ambiguous supervisor lane selection before HTTP', LINUX_WORKFLOW, async t => {
   const f = await fixture(t), other = await fixture(t), server = await peer(t, f);
   const supervisor = await supervisorFixture(f, other), args = supervisor.args(server.address);
+  const selection = ['--supervisor-config', supervisor.path, '--lane', 'selected', '--trusted-local'];
+  const statusArgs = ['status', ...selection];
   const before = (await readdir(f.config.state_directory)).sort();
   const refused = async (argv, message) => {
     const result = await child(t, argv).done;
@@ -385,18 +387,27 @@ test('CLI refuses unbound, altered, unknown or ambiguous supervisor lane selecti
     if (message) assert.match(JSON.parse(result.stderr).message, message);
   };
   await refused(args, /original saved supervisor binding/);
+  await refused(statusArgs, /original saved supervisor binding/);
   assert.deepEqual(await readdir(supervisor.state), []);
   await supervisor.bind();
   await refused(supervisor.args(server.address, 'foreign'), /Unknown supervisor lane/);
+  await refused(statusArgs.map(arg => arg === 'selected' ? 'foreign' : arg), /Unknown supervisor lane/);
   await refused([...args, '--principal-id', f.config.principal_id]);
   await refused([...args, '--watch-config', f.watchFile]);
   await refused([...args, '--state', f.config.state_directory]);
-  await refused(['status', '--supervisor-config', supervisor.path, '--lane', 'selected', '--trusted-local']);
+  for (const extra of [['--endpoint', server.address], ['--max-publications', '1'], ['--allow-ancestor'],
+    ['--reconcile-completed'], ['--principal-id', f.config.principal_id], ['--watch-config', f.watchFile]]) {
+    await refused([...statusArgs, ...extra]);
+  }
+  const selected = await child(t, statusArgs).done;
+  assert.equal(selected.code, 3, selected.stderr);
+  assert.deepEqual(JSON.parse(selected.stdout), await status(f.config));
   await refused(args.filter(arg => arg !== '--lane' && arg !== 'selected'));
   const changed = structuredClone(supervisor.config);
   changed.lanes[1].publisher.principal_id = 'f'.repeat(32);
   await save(supervisor.path, changed);
   await refused(args, /Supervisor configuration changed/);
+  await refused(statusArgs, /Supervisor configuration changed/);
   assert.equal(server.calls.length, 0);
   assert.deepEqual((await readdir(f.config.state_directory)).sort(), before);
 });
