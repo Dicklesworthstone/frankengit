@@ -116,6 +116,25 @@ def run_case(fg, directory, fmt):
         return operation("release", *original(prepared),
                          "--disposition", disposition, expected=expected)
 
+    def recover(prepared, disposition=None, expected=0):
+        before = journal.read_bytes()
+        name = "recover-claim" if disposition is None else "recover-release"
+        flags = [] if disposition is None else ["--disposition", disposition]
+        report = operation(name, *original(prepared), *flags, expected=expected)
+        assert report["task_mutated"] is False
+        assert report["recovery_only"] is True
+        assert report["activation"] is None
+        assert journal.read_bytes() == before, "recovery must never append or replace a task row"
+        assert report["run"]["commitment"] == prepared["request"]["expected_run"]
+        assert report["run"]["expires_at_logical_time"] == prepared["run"]["expires_at_logical_time"]
+        if expected == 0:
+            assert report["status"] == "recovered"
+            assert report["original_outcome"]["status"] == "observed"
+        else:
+            assert report["status"] == "not_observed"
+            assert report["original_outcome"] is None
+        return report
+
     created = operation("create", "--definition", definition)
     journal = task / "task.journal"
     assert created["status"] == "created"
@@ -127,12 +146,20 @@ def run_case(fg, directory, fmt):
     first = prepare("first", observed)
     assert source()["snapshot_token"] == initial_source["snapshot_token"]
 
+    # A prepared identity is only a prediction, not evidence of a stored outcome.
+    recover(first, expected=2)
+    recover(first, "open", expected=2)
     claimed = claim(first)
     assert claimed["persistence"]["status"] == "confirmed"
     assert claimed["persistence"]["write"] == "applied"
     assert claimed["activation"]["receipt_only"] is True
     assert claimed["journal_position"] == first["request"]["claimed_position"]
     owned_bytes = journal.read_bytes()
+    recovered_claim = recover(first)
+    assert recovered_claim["original_is_current"] is True
+    assert recovered_claim["original_outcome"]["journal_position"] == claimed["journal_position"]
+    assert recovered_claim["original_outcome"]["envelope_id"] == claimed["persistence"]["envelope_id"]
+    recover(first, "open", expected=2)
     retried = claim(first)
     assert retried["persistence"]["write"] == "not_attempted"
     assert retried["activation"]["claim_id"] == claimed["activation"]["claim_id"]
@@ -144,6 +171,10 @@ def run_case(fg, directory, fmt):
     wrong[wrong.index("--expected-request") + 1] = "ff" * 32
     refused = operation("claim", *wrong, expected=2)
     assert "persistence" not in refused
+    recovery_refusal = operation("recover-claim", *wrong, expected=2)
+    assert recovery_refusal["task_mutated"] is False
+    assert recovery_refusal["activation"] is None
+    assert "original_outcome" not in recovery_refusal
     invoke(args("claim", *original(first), "--allow-operations", "consume_budget"),
            expected=2, decode=False)
     corrupt = directory / "corrupt.request"
@@ -200,10 +231,30 @@ def run_case(fg, directory, fmt):
     current_source = source()["snapshot_token"]
 
     current = prepare("current", operation("show"))
-    claim(current)
+    second_claimed = claim(current)
+    # Each invocation is a new process. The original claim/release remain
+    # observable after source changes and a different run takes ownership.
+    historical_claim = recover(first)
+    historical_release = recover(first, "open")
+    for report in (historical_claim, historical_release):
+        assert report["original_is_current"] is False
+        assert report["journal_position"] == second_claimed["journal_position"]
+        assert report["snapshot"]["generation"] == second_claimed["snapshot"]["generation"]
+        assert report["snapshot"]["lease"]["run_commitment"] == current["request"]["expected_run"]
+    assert historical_claim["original_outcome"] == recovered_claim["original_outcome"]
+    assert historical_release["original_claim"] == recovered_claim["original_outcome"]
+    assert historical_release["original_outcome"]["journal_position"] == released["journal_position"]
+    assert historical_release["original_outcome"]["envelope_id"] == released["persistence"]["envelope_id"]
+    assert historical_release["controller_cancellation_certified"] is False
+    recover(first, "rework", expected=2)
+    recover(unused, expected=2)
     rework = release(current, "rework")
     assert rework["snapshot"]["phase"] == "rework"
     assert rework["snapshot"]["lease"] is None
+    recovered_rework = recover(current, "rework")
+    assert recovered_rework["original_is_current"] is True
+    assert recovered_rework["original_outcome"]["journal_position"] == rework["journal_position"]
+    recover(current, "open", expected=2)
 
     # A fresh original request expires without ever acquiring custody. The
     # one-second wait observes a real CLI lease, not an invented test timestamp.
@@ -215,12 +266,17 @@ def run_case(fg, directory, fmt):
     assert expired_result["error"] == "native task refused: Expired"
     assert "persistence" not in expired_result
     assert journal.read_bytes() == before_expiry_attempt
+    recover(expired, expected=2)
+    assert recover(first)["original_outcome"] == recovered_claim["original_outcome"]
 
     wrong_anchor = dict(rework["journal_position"], digest="fe" * 32)
     operation("show", *anchor(wrong_anchor), expected=2)
     assert journal.read_bytes() == before_expiry_attempt
     journal.write_bytes(before_expiry_attempt + b"partial")
     operation("show", expected=2)
+    damaged = operation("recover-claim", *original(first), expected=2)
+    assert "original_outcome" not in damaged
+    assert damaged["activation"] is None
     assert journal.read_bytes() == before_expiry_attempt + b"partial"
     assert source()["snapshot_token"] == current_source, "task coordination must never publish authority"
     assert not marker.exists(), "untrusted check text must never execute"

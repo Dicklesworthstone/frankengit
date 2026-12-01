@@ -9,6 +9,7 @@
 mod codec;
 mod control;
 mod definition;
+mod recovery;
 mod request;
 mod store;
 #[cfg(test)]
@@ -16,6 +17,9 @@ mod tests;
 
 pub use control::{NativeTaskClaimOutcome, NativeTaskReleaseOutcome};
 pub use definition::NativeTaskDefinition;
+pub use recovery::{
+    NativeTaskClaimRecovery, NativeTaskReleaseRecovery, NativeTaskTransitionReceipt,
+};
 pub use request::NativeTaskClaimRequest;
 pub use store::NativeTaskStore;
 
@@ -55,6 +59,9 @@ pub enum NativeTaskRefusal {
     Binding,
     Anchor,
     Generation,
+    /// The exact original transition was not observed in the complete locked
+    /// journal. This observation neither mutates the task nor authorizes retry.
+    NotObserved,
     Claimed,
     Expired,
     Definition(&'static str),

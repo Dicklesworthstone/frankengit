@@ -41,6 +41,7 @@ pub(super) enum Action {
         request_file: PathBuf,
     },
     Claim(OriginalRequest),
+    RecoverClaim(OriginalRequest),
     PreparePatch {
         original: OriginalRequest,
         spec: PathBuf,
@@ -67,6 +68,10 @@ pub(super) enum Action {
         original: OriginalRequest,
         disposition: TaskReleaseDisposition,
     },
+    RecoverRelease {
+        original: OriginalRequest,
+        disposition: TaskReleaseDisposition,
+    },
 }
 
 impl Action {
@@ -76,6 +81,7 @@ impl Action {
             Self::Show { .. } => "show",
             Self::PrepareClaim { .. } => "prepare-claim",
             Self::Claim(_) => "claim",
+            Self::RecoverClaim(_) => "recover-claim",
             Self::PreparePatch { .. } => "prepare-patch",
             Self::RecoverPatch { .. } => "recover-patch",
             Self::CheckPatch(_) => "check-patch",
@@ -83,6 +89,7 @@ impl Action {
             Self::PublishPatch { .. } => "publish-patch",
             Self::RecoverPublication(_) => "recover-publication",
             Self::Release { .. } => "release",
+            Self::RecoverRelease { .. } => "recover-release",
         }
     }
 }
@@ -233,6 +240,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             request_file: absolute(required("--request-file")?, "request file")?,
         },
         "claim" => Action::Claim(original()?),
+        "recover-claim" => Action::RecoverClaim(original()?),
         "prepare-patch" => Action::PreparePatch {
             original: original()?,
             spec: absolute(required("--patch-spec")?, "patch specification")?,
@@ -255,14 +263,25 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             publication: publication()?,
         },
         "recover-publication" => Action::RecoverPublication(publication()?),
-        "release" => Action::Release {
-            original: original()?,
-            disposition: match required("--disposition")? {
+        "release" | "recover-release" => {
+            let original = original()?;
+            let disposition = match required("--disposition")? {
                 "open" => TaskReleaseDisposition::ReturnToOpen,
                 "rework" => TaskReleaseDisposition::RequireRework,
                 _ => return Err("--disposition must be open or rework".into()),
-            },
-        },
+            };
+            if operation == "release" {
+                Action::Release {
+                    original,
+                    disposition,
+                }
+            } else {
+                Action::RecoverRelease {
+                    original,
+                    disposition,
+                }
+            }
+        }
         _ => return Err(super::USAGE.into()),
     };
     let maximum = flags.get("--max-output-bytes").copied().unwrap_or("262144");
@@ -305,7 +324,9 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--approval-root",
             "--request-file",
         ]),
-        "claim" => Ok(&["--request-file", "--expected-request", "--expected-run"]),
+        "claim" | "recover-claim" => {
+            Ok(&["--request-file", "--expected-request", "--expected-run"])
+        }
         "prepare-patch" => Ok(&[
             "--request-file",
             "--expected-request",
@@ -369,7 +390,7 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-publication-spec",
             "--publication-approval-root",
         ]),
-        "release" => Ok(&[
+        "release" | "recover-release" => Ok(&[
             "--request-file",
             "--expected-request",
             "--expected-run",

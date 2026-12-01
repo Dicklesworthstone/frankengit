@@ -845,3 +845,485 @@ mod directory_binding {
         assert_eq!(fs::read(&named).unwrap(), persisted);
     }
 }
+
+mod historical_recovery {
+    use super::*;
+
+    fn claim(
+        store: &mut NativeTaskStore<'_>,
+        request: &NativeTaskClaimRequest,
+        run: &IntentRun,
+    ) -> Result<NativeTaskClaimRecovery, NativeTaskRefusal> {
+        store.recover_claim(request, run, &request.request_id(), &request.expected_run())
+    }
+
+    fn release(
+        store: &mut NativeTaskStore<'_>,
+        request: &NativeTaskClaimRequest,
+        run: &IntentRun,
+        disposition: TaskReleaseDisposition,
+    ) -> Result<NativeTaskReleaseRecovery, NativeTaskRefusal> {
+        store.recover_release(
+            request,
+            run,
+            &request.request_id(),
+            &request.expected_run(),
+            disposition,
+        )
+    }
+
+    #[test]
+    fn original_outcomes_survive_later_owners_restart_and_expiry_without_writes() {
+        let f = Fixture::new();
+        let at = AtomicU64::new(20);
+        let clock = || Ok(LogicalTime::new(at.load(Ordering::Relaxed)));
+        let first = f.run(31);
+        let second = f.run(32);
+        let mut store = f.create(&clock);
+        let request = f.prepare(&mut store, &first);
+        let path = f.path.join(JOURNAL_NAME);
+
+        at.store(30, Ordering::Relaxed);
+        let TaskClaimPersistenceOutcome::Persisted(persisted) =
+            store.persist_claim(&request, &first).unwrap().persistence
+        else {
+            panic!("first claim must persist");
+        };
+        let original_claim = persisted.envelope().clone();
+        let current = claim(&mut store, &request, &first).unwrap();
+        assert!(current.claim_is_current);
+        assert_eq!(current.original.envelope, original_claim);
+        assert_eq!(current.original.position, request.claimed_position());
+        let claimed_bytes = fs::read(&path).unwrap();
+        assert!(matches!(
+            release(
+                &mut store,
+                &request,
+                &first,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), claimed_bytes);
+
+        at.store(40, Ordering::Relaxed);
+        let released = store
+            .release_claim(&request, &first, TaskReleaseDisposition::ReturnToOpen)
+            .unwrap();
+        let original_release = released.envelope.clone();
+        let release_position = released.position;
+        let recovered = release(
+            &mut store,
+            &request,
+            &first,
+            TaskReleaseDisposition::ReturnToOpen,
+        )
+        .unwrap();
+        assert!(recovered.release_is_current);
+        assert_eq!(recovered.original.envelope, original_release);
+        assert_eq!(recovered.original.position, release_position);
+        assert!(
+            !claim(&mut store, &request, &first)
+                .unwrap()
+                .claim_is_current
+        );
+
+        at.store(50, Ordering::Relaxed);
+        let successor = f.prepare(&mut store, &second);
+        assert!(
+            store
+                .persist_claim(&successor, &second)
+                .unwrap()
+                .activation
+                .is_some()
+        );
+        let current_position = store.position();
+        assert_eq!(current_position.entries, 3);
+        let original_bytes = request.encode().unwrap();
+        drop(store);
+
+        // Restore the original request/run through authority after the original
+        // run expired. The native journal itself is reopened from its saved pin.
+        at.store(200, Ordering::Relaxed);
+        let request = NativeTaskClaimRequest::decode(&original_bytes).unwrap();
+        let restored = request
+            .checkpoint()
+            .restore(&f.store, &f.key, &request.expected_run())
+            .unwrap();
+        let mut store = f.open(Some(request.before_position()), &clock).unwrap();
+        let before = fs::read(&path).unwrap();
+        let recovered_claim = claim(&mut store, &request, &restored).unwrap();
+        assert_eq!(recovered_claim.original.envelope, original_claim);
+        assert_eq!(
+            recovered_claim.original.position,
+            request.claimed_position()
+        );
+        assert!(!recovered_claim.claim_is_current);
+        assert_eq!(recovered_claim.current.position, current_position);
+        assert_eq!(
+            recovered_claim.current.snapshot.lease().unwrap().assignee(),
+            second.run_id()
+        );
+        let recovered_release = release(
+            &mut store,
+            &request,
+            &restored,
+            TaskReleaseDisposition::ReturnToOpen,
+        )
+        .unwrap();
+        assert_eq!(recovered_release.original_claim.envelope, original_claim);
+        assert_eq!(recovered_release.original.envelope, original_release);
+        assert_eq!(recovered_release.original.position, release_position);
+        assert!(!recovered_release.release_is_current);
+        assert_eq!(recovered_release.current.position, current_position);
+        let expired_current = claim(&mut store, &successor, &second).unwrap();
+        assert!(expired_current.claim_is_current);
+        assert!(clock().unwrap() >= second.expiry());
+        assert!(matches!(
+            release(
+                &mut store,
+                &successor,
+                &second,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert_eq!(store.position(), current_position);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // A later release with the same unassigned phase must not masquerade
+        // as the original release's current generation.
+        at.store(210, Ordering::Relaxed);
+        store
+            .release_claim(&successor, &second, TaskReleaseDisposition::ReturnToOpen)
+            .unwrap();
+        let after_second_release = fs::read(&path).unwrap();
+        let recovered = release(
+            &mut store,
+            &request,
+            &restored,
+            TaskReleaseDisposition::ReturnToOpen,
+        )
+        .unwrap();
+        assert!(!recovered.release_is_current);
+        assert_eq!(recovered.original.envelope, original_release);
+        assert_eq!(recovered.original.position, release_position);
+        assert_eq!(recovered.current.position.entries, 4);
+        assert!(recovered.current.snapshot.lease().is_none());
+        assert_ne!(
+            recovered.current.snapshot.generation(),
+            recovered.original.envelope.after_snapshot().generation()
+        );
+        assert_eq!(fs::read(&path).unwrap(), after_second_release);
+    }
+
+    #[test]
+    fn missing_competing_and_wrong_disposition_outcomes_never_mutate_the_task() {
+        let f = Fixture::new();
+        let at = AtomicU64::new(20);
+        let clock = || Ok(LogicalTime::new(at.load(Ordering::Relaxed)));
+        let first = f.run(41);
+        let second = f.run(42);
+        let mut store = f.create(&clock);
+        let original = f.prepare(&mut store, &first);
+        let competing = f.prepare(&mut store, &second);
+        let path = f.path.join(JOURNAL_NAME);
+        let initial = fs::read(&path).unwrap();
+        assert!(matches!(
+            claim(&mut store, &original, &first),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert!(matches!(
+            release(
+                &mut store,
+                &original,
+                &first,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), initial);
+
+        at.store(30, Ordering::Relaxed);
+        assert!(
+            store
+                .persist_claim(&competing, &second)
+                .unwrap()
+                .activation
+                .is_some()
+        );
+        let claimed = fs::read(&path).unwrap();
+        assert!(matches!(
+            claim(&mut store, &original, &first),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert!(matches!(
+            release(
+                &mut store,
+                &original,
+                &first,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert!(
+            claim(&mut store, &competing, &second)
+                .unwrap()
+                .claim_is_current
+        );
+        assert_eq!(fs::read(&path).unwrap(), claimed);
+
+        at.store(40, Ordering::Relaxed);
+        store
+            .release_claim(&competing, &second, TaskReleaseDisposition::RequireRework)
+            .unwrap();
+        let released = fs::read(&path).unwrap();
+        assert!(matches!(
+            release(
+                &mut store,
+                &competing,
+                &second,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        let recovered = release(
+            &mut store,
+            &competing,
+            &second,
+            TaskReleaseDisposition::RequireRework,
+        )
+        .unwrap();
+        assert!(recovered.release_is_current);
+        assert_eq!(recovered.disposition, TaskReleaseDisposition::RequireRework);
+        assert_eq!(recovered.current.snapshot.phase(), crate::TaskPhase::Rework);
+        assert!(matches!(
+            claim(&mut store, &original, &first),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), released);
+    }
+
+    #[test]
+    fn recovery_checks_independent_pins_original_body_and_complete_run_before_disclosure() {
+        let f = Fixture::new();
+        let clock = || Ok(LogicalTime::new(20));
+        let run = f.run(51);
+        let mut store = f.create(&clock);
+        let request = f.prepare(&mut store, &run);
+        store.persist_claim(&request, &run).unwrap();
+        let original = fs::read(f.path.join(JOURNAL_NAME)).unwrap();
+        let mut wrong_request = request.request_id();
+        wrong_request[0] ^= 1;
+        let mut wrong_run = request.expected_run();
+        wrong_run[0] ^= 1;
+        for (request_pin, run_pin) in [
+            (wrong_request, request.expected_run()),
+            (request.request_id(), wrong_run),
+        ] {
+            assert!(matches!(
+                store.recover_claim(&request, &run, &request_pin, &run_pin),
+                Err(NativeTaskRefusal::Binding)
+            ));
+            assert!(matches!(
+                store.recover_release(
+                    &request,
+                    &run,
+                    &request_pin,
+                    &run_pin,
+                    TaskReleaseDisposition::ReturnToOpen,
+                ),
+                Err(NativeTaskRefusal::Binding)
+            ));
+        }
+        let changed_run = IntentRun::new_authenticated(
+            run.run_id(),
+            f.authority.clone(),
+            run.allowed_operation_classes(),
+            ResourceVector::single(Grade::Bytes, 1),
+            run.expiry(),
+        )
+        .unwrap();
+        assert!(matches!(
+            claim(&mut store, &request, &changed_run),
+            Err(NativeTaskRefusal::Binding)
+        ));
+        assert!(matches!(
+            release(
+                &mut store,
+                &request,
+                &changed_run,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::Binding)
+        ));
+        let mut altered = request.clone();
+        altered.expires_at = LogicalTime::new(79);
+        assert!(matches!(
+            claim(&mut store, &altered, &run),
+            Err(NativeTaskRefusal::Binding)
+        ));
+        let decoded = NativeTaskClaimRequest::decode(&altered.encode().unwrap()).unwrap();
+        assert!(matches!(
+            store.recover_claim(
+                &decoded,
+                &run,
+                &request.request_id(),
+                &request.expected_run(),
+            ),
+            Err(NativeTaskRefusal::Binding)
+        ));
+        assert!(claim(&mut store, &request, &run).unwrap().claim_is_current);
+        assert_eq!(fs::read(f.path.join(JOURNAL_NAME)).unwrap(), original);
+        drop(store);
+
+        // Even another authenticated read of the same repository head cannot
+        // substitute for the original authority event committed by this run.
+        let later_authority = AuthorityReadReceipt::from_authenticated_head(
+            &f.authenticated,
+            LogicalTime::new(11),
+            [0x72; 32],
+        )
+        .unwrap();
+        let mut rebound = NativeTaskStore::open(
+            &f.path,
+            &later_authority,
+            f.sponsor,
+            Some(request.before_position()),
+            &clock,
+        )
+        .unwrap();
+        assert!(matches!(
+            claim(&mut rebound, &request, &run),
+            Err(NativeTaskRefusal::Binding)
+        ));
+        assert_eq!(fs::read(f.path.join(JOURNAL_NAME)).unwrap(), original);
+    }
+
+    #[test]
+    fn historical_receipt_tampering_refuses_even_with_a_valid_frame_checksum() {
+        for recover_release in [false, true] {
+            for field in 0..3 {
+                let f = Fixture::new();
+                let clock = || Ok(LogicalTime::new(20));
+                let run = f.run(61);
+                let mut store = f.create(&clock);
+                let request = f.prepare(&mut store, &run);
+                store.persist_claim(&request, &run).unwrap();
+                let prefix = if recover_release {
+                    store
+                        .release_claim(&request, &run, TaskReleaseDisposition::ReturnToOpen)
+                        .unwrap();
+                    request.claimed_position()
+                } else {
+                    request.before_position()
+                };
+                let mut recorded = store.entries.last().unwrap().clone();
+                match field {
+                    0 => recorded.transition[0] ^= 1,
+                    1 => recorded.inner_transition[0] ^= 1,
+                    _ => recorded.evidence = digest(b"substituted recovery evidence"),
+                }
+                let (frame, _) = codec::frame(prefix, &recorded.encode().unwrap()).unwrap();
+                let path = f.path.join(JOURNAL_NAME);
+                let mut changed = fs::read(&path).unwrap();
+                changed.truncate(usize::try_from(prefix.bytes).unwrap());
+                changed.extend_from_slice(&frame);
+                drop(store);
+                fs::write(&path, &changed).unwrap();
+
+                // Structural checksums alone accept this well-framed history.
+                // Recovery must compare all original semantic commitments.
+                let mut reopened = f.open(Some(prefix), &clock).unwrap();
+                let result = if recover_release {
+                    release(
+                        &mut reopened,
+                        &request,
+                        &run,
+                        TaskReleaseDisposition::ReturnToOpen,
+                    )
+                    .map(|_| ())
+                } else {
+                    claim(&mut reopened, &request, &run).map(|_| ())
+                };
+                assert!(
+                    matches!(result, Err(NativeTaskRefusal::Binding)),
+                    "changed field {field}, release={recover_release}: {result:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), changed);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_or_truncated_recovery_never_synthesizes_a_release() {
+        let f = Fixture::new();
+        let at = AtomicU64::new(20);
+        let clock = || {
+            let value = at.load(Ordering::Relaxed);
+            if value == 0 {
+                Err(NativeTaskRefusal::Cancelled)
+            } else {
+                Ok(LogicalTime::new(value))
+            }
+        };
+        let run = f.run(71);
+        let mut store = f.create(&clock);
+        let request = f.prepare(&mut store, &run);
+        store.persist_claim(&request, &run).unwrap();
+        let path = f.path.join(JOURNAL_NAME);
+        let claimed = fs::read(&path).unwrap();
+
+        at.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            claim(&mut store, &request, &run),
+            Err(NativeTaskRefusal::Cancelled)
+        ));
+        assert!(matches!(
+            release(
+                &mut store,
+                &request,
+                &run,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::Cancelled)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), claimed);
+        at.store(30, Ordering::Relaxed);
+        assert!(claim(&mut store, &request, &run).unwrap().claim_is_current);
+        let released = store
+            .release_claim(&request, &run, TaskReleaseDisposition::ReturnToOpen)
+            .unwrap();
+        drop(store);
+
+        // An independently retained later anchor detects a removed complete
+        // release. With only the preparation anchor, recovery reports absence
+        // from the selected journal and never fabricates a released result.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(request.claimed_position().bytes)
+            .unwrap();
+        assert!(matches!(
+            f.open(Some(released.position), &clock),
+            Err(NativeTaskRefusal::Anchor)
+        ));
+        let mut reopened = f.open(Some(request.before_position()), &clock).unwrap();
+        assert!(matches!(
+            release(
+                &mut reopened,
+                &request,
+                &run,
+                TaskReleaseDisposition::ReturnToOpen,
+            ),
+            Err(NativeTaskRefusal::NotObserved)
+        ));
+        assert!(
+            claim(&mut reopened, &request, &run)
+                .unwrap()
+                .claim_is_current
+        );
+        assert_eq!(fs::read(&path).unwrap(), claimed);
+    }
+}

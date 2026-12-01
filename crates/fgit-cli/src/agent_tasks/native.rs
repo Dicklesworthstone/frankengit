@@ -3,6 +3,7 @@ mod files;
 mod options;
 mod output;
 mod patch;
+mod recovery;
 
 use super::Clock;
 use fgit_agent::native_tasks::{
@@ -36,7 +37,10 @@ Operations:
     --budget-bytes <1..1073741824> --budget-cpu-micros <1..3600000000>
     --lease-secs <1..86400> --approval-root HEX --request-file <new-absolute-file>
   claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
+  recover-claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
   release --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --disposition open|rework
+  recover-release --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --disposition open|rework
   prepare-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --patch-spec <absolute-private-json-file> --patch-file <absolute-patch-file>
@@ -63,6 +67,11 @@ any claim mutation. Independently retain request_id, expected_run, and tail pins
 claim/release reauthenticate the original run through the real authority store;
 they never refresh its scope, budget, expiry, or source receipt. New claims require
 the original source head to remain current; historical cleanup remains possible.
+recover-claim/recover-release only observe the exact original journal transition,
+including after later owners or source changes and original lease expiry. They
+report the original outcome separately from the current task snapshot, never
+write a task transition or activate a claim, and require the original request/run
+pins. An unobserved transition returns exit 2, not a successful recovery.
 Sponsor identity and approval-root are explicit local operator assertions, not
 remote identity authentication or independent authentication of an approver.
 prepare-patch requires a current claim with read_canonical_object, treefs_workspace,
@@ -323,6 +332,24 @@ fn perform(
             clock.check(request)?;
         }
         Action::Claim(original) => claim(node, request, clock, options, original, report, &now)?,
+        Action::RecoverClaim(original) => {
+            recovery::recover(node, request, clock, options, original, None, report, &now)?;
+        }
+        Action::RecoverRelease {
+            original,
+            disposition,
+        } => {
+            recovery::recover(
+                node,
+                request,
+                clock,
+                options,
+                original,
+                Some(*disposition),
+                report,
+                &now,
+            )?;
+        }
         Action::PreparePatch {
             original,
             spec,

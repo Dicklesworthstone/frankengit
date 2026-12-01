@@ -126,7 +126,7 @@ fn recovery(operation: &str) -> Vec<String> {
             &"55".repeat(32),
         ],
     );
-    if operation == "release" {
+    if matches!(operation, "release" | "recover-release") {
         add(&mut args, &["--disposition", "rework"]);
     }
     args
@@ -683,4 +683,50 @@ fn publication_flags_refuse_ambiguous_pins_retargeting_force_and_original_grant_
         add(&mut args, &["--publication-spec", "/private/grant.json"]);
         assert!(parse(&args).is_err(), "{operation}");
     }
+}
+
+#[test]
+fn passive_task_recovery_requires_original_pins_and_cannot_change_the_grant() {
+    for operation in ["recover-claim", "recover-release"] {
+        let args = recovery(operation);
+        let options = parse(&args).unwrap();
+        assert_eq!(options.action.name(), operation);
+        match options.action {
+            Action::RecoverClaim(original) => {
+                assert_eq!(original.request_id, [0x44; 32]);
+                assert_eq!(original.run, [0x55; 32]);
+            }
+            Action::RecoverRelease {
+                original,
+                disposition,
+            } => {
+                assert_eq!(original.request_id, [0x44; 32]);
+                assert_eq!(original.run, [0x55; 32]);
+                assert_eq!(disposition, TaskReleaseDisposition::RequireRework);
+            }
+            _ => panic!("recovery must never select a mutation"),
+        }
+        for required in ["--request-file", "--expected-request", "--expected-run"] {
+            assert!(
+                parse(&without(&args, required)).is_err(),
+                "{operation}: {required}"
+            );
+        }
+        for (flag, value) in [
+            ("--allow-operations", "consume_budget"),
+            ("--budget-bytes", "1000"),
+            ("--lease-secs", "60"),
+            ("--approval-root", &"66".repeat(32)),
+        ] {
+            let mut widened = args.clone();
+            add(&mut widened, &[flag, value]);
+            assert!(parse(&widened).is_err(), "{operation}: {flag}");
+        }
+    }
+    let release = recovery("recover-release");
+    assert!(parse(&without(&release, "--disposition")).is_err());
+    assert!(parse(&replace(&release, "--disposition", "closed")).is_err());
+    let mut claim = recovery("recover-claim");
+    add(&mut claim, &["--disposition", "open"]);
+    assert!(parse(&claim).is_err());
 }

@@ -237,6 +237,54 @@ Use the independently retained predecessor position for an anchored `show`, or
 the saved request for exact claim/release recovery; never synthesize new pins
 from a journal whose identity is in question.
 
+
+## Recover an earlier claim or release
+
+Use the original request file and independently retained request/run pins even
+after another run has acquired the task. These commands authenticate the original
+run through the repository authority backend, verify the complete bounded journal,
+and observe the exact original transition:
+
+```sh
+fg agent task native recover-claim "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+  --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
+  --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN"
+
+fg agent task native recover-release "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+  --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
+  --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN" \
+  --disposition open
+```
+
+Use the original release disposition: `open` or `rework`. Recovery accepts no
+replacement scope, budget, lease, or approval. It remains available after source
+advancement and original lease expiry. It never persists a claim or release,
+activates a controller, or certifies that processes or other effects were cleaned
+up. Both commands emit `task_mutated: false`, `recovery_only: true`, and
+`activation: null`.
+
+A successful response uses `status: "recovered"` and exit 0. Its
+`original_outcome` contains the exact envelope ID, original before/after
+snapshots, and the journal position immediately after that transition.
+`recover-release` also includes `original_claim`. The top-level `snapshot`
+and `journal_position` describe the current task observation, which may belong
+to a later run. `original_is_current` compares the exact task row only; it does
+not establish an unexpired lease, a current repository grant, or execution
+permission.
+
+A prepared request may never have won its claim. An exact release may not have
+been recorded, or may have used a different disposition. These cases return
+`status: "not_observed"`, `original_outcome: null`, and exit 2. This observation
+does not authorize repeating an uncertain mutation or substituting a new request.
+Altered pins, a missing independently pinned prefix, and corrupt or incomplete
+journals refuse without fabricating an outcome.
+
+The library exposes `NativeTaskStore::recover_claim` and
+`NativeTaskStore::recover_release` with explicit request/run pins. Their
+historical receipt types deliberately contain no `ActiveTaskClaim` or
+current-state persistence confirmation. Recovery uses the existing journal
+format and bounds; it needs no migration and appends no new frame.
+
 ## Persistence and interruption
 
 The store holds an operating-system lock on the journal descriptor for the

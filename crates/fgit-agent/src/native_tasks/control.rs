@@ -177,7 +177,7 @@ fn situation(
 }
 
 impl NativeTaskStore<'_> {
-    fn checked_control(
+    pub(super) fn checked_control(
         &mut self,
         request: &NativeTaskClaimRequest,
         run: &IntentRun,
