@@ -34,6 +34,10 @@ pub mod workflow;
 /// Workflow execution coordinator, runner obligations, and check publication.
 pub mod coordinator;
 
+/// Private, durable custody of exact-capsule output reuse and quarantine.
+#[cfg(unix)]
+pub mod output_store;
+
 pub use coordinator::{
     ActiveRun, AttemptId, CancellationReason, CheckRunConclusion, CheckRunFact, CheckRunStatus,
     ConcurrencyGroup, CoordinatorLimits, CoordinatorRefusal, DrainReason, IdempotencyKey,
@@ -2784,19 +2788,28 @@ fn receipt_evidence(
     outcome: CheckOutcome,
     observation: &SubstrateObservation,
 ) -> Result<EvidenceRecord, RunnerRefusal> {
+    receipt_evidence_parts(&plan.capsule, plan.logical_order, outcome, observation)
+}
+
+fn receipt_evidence_parts(
+    capsule: &BuildInputCapsule,
+    logical_order: u64,
+    outcome: CheckOutcome,
+    observation: &SubstrateObservation,
+) -> Result<EvidenceRecord, RunnerRefusal> {
     let sources = vec![
-        evidence_text("capsule", format!("capsule-{}", plan.capsule.id()))?,
+        evidence_text("capsule", format!("capsule-{}", capsule.id()))?,
         evidence_text(
             "authority",
-            format!("authority-{}", plan.capsule.authority_head()),
+            format!("authority-{}", capsule.authority_head()),
         )?,
         evidence_text(
             "dependency",
-            format!("dependency-{}", plan.capsule.dependency_lock()),
+            format!("dependency-{}", capsule.dependency_lock()),
         )?,
         evidence_text(
             "command",
-            format!("command-{}", plan.capsule.command().commitment()),
+            format!("command-{}", capsule.command().commitment()),
         )?,
     ];
     let sources = canonical_evidence_text_set(sources, "source_input")?;
@@ -2820,9 +2833,9 @@ fn receipt_evidence(
     let context = EvidenceContext::new(
         sources,
         evidence_text("implementation", "fgit-runner-v1".to_owned())?,
-        evidence_text("toolchain", plan.capsule.toolchain().as_str().to_owned())?,
+        evidence_text("toolchain", capsule.toolchain().as_str().to_owned())?,
         evidence_text("selection", "exact-capsule".to_owned())?,
-        evidence_text("window", format!("logical-{}", plan.logical_order))?,
+        evidence_text("window", format!("logical-{logical_order}"))?,
         evidence_text("policy", outcome.token().to_owned())?,
         assumptions,
         evidence_text("verifier", "containment-substrate".to_owned())?,

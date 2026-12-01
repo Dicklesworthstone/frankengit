@@ -624,6 +624,19 @@ This read path grants no durable agent credential, effect or publication right.
 - cancellation/reaping/containment campaign;
 - artifact/provenance/signature policy before canonical check/publication.
 
+The Unix [durable build-output store](docs/DURABLE_BUILD_OUTPUT_STORE.md)
+reconstructs exact capsules and original receipt evidence, then replays reuse
+operations within a caller-selected tenant/repository/store scope. It retains
+class quarantine and its freshness fence across reopen. A structural refusal
+does not append. A write or sync failure, or failure to retain a validated adverse
+observation, disables the handle's reuse reads and requires caller reconciliation.
+Private single-link custody, exclusive ownership, bounded records and current
+lookup policy protect this local profile. An independently retained minimum pin
+detects rollback of known records; an unpinned open or an in-file pin cannot
+establish freshness. This is derived metadata, not a hostile same-account
+boundary, payload authorization, signed remote attestation, or canonical check.
+Trusted shell-workflow receipts do not acquire BuildInputCapsule reuse rights.
+
 The native HTTP PR-collection controller is an explicit trusted-host profile.
 Its execution acknowledgement covers every current and future visible
 same-repository PR targeting the configured branch. Neither an HTTP token nor

@@ -1165,9 +1165,13 @@ evidence will be allowed to tighten local checks and will never bypass them.
 
 FrankenGit will treat deterministic CI outputs like other profile-identified
 derived artifacts: trust-scoped, content-addressed, and keyed by the exact
-`BuildInputCapsule`. Internal reuse and poisoning-evidence slices exist, while
-the production workflow coordinator, hostile-execution substrate, and deployed
-cache service remain incomplete. (Plan §29.8, backlog FG-040.)
+`BuildInputCapsule`. The Unix
+[durable output store](docs/DURABLE_BUILD_OUTPUT_STORE.md) now retains exact
+producer receipts, capsule inputs and class quarantine across restarts by
+replaying validated reuse operations. Current declaration and policy still
+control every lookup. Production workflow reuse integration, a hostile-execution
+substrate and a deployed payload-cache service remain incomplete.
+(Plan §29.8, backlog FG-040.)
 
 ### Formal verification of the tiny core
 

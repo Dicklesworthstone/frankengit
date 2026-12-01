@@ -1,0 +1,943 @@
+//! Real private-file custody; fixture substrates exercise provenance only.
+use super::*;
+use crate::{
+    BuildCommand, ContainmentSubstrate, DeterminismDeclaration, EnvironmentBinding, JobRequest,
+    LogRedactionReceipt, ResourceCeilings, ResourceUsage, ReuseMiss, RunnerControlPlane,
+    RunnerPolicy, RunnerText, SecretBroker, SourceObject, SpotCheckSchedule, SubstrateObservation,
+    SubstrateRefusal, WorkflowStepDeclaration,
+};
+use fgit_resource::kinds::{
+    ContainmentClass, ExitClass, NetworkPolicy, RunnerReaped, SandboxProfile,
+};
+use std::cell::Cell;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fgit-output-custody-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("outputs.journal")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn root(label: &str) -> Commitment {
+    Commitment::of_bytes(label.as_bytes())
+}
+fn text(value: &str) -> RunnerText {
+    RunnerText::parse("fixture", value).unwrap()
+}
+fn trust() -> TrustDomain {
+    TrustDomain::new(text("trusted-fixture"))
+}
+fn scope() -> OutputStoreScope {
+    OutputStoreScope {
+        tenant: TenantId::from_bytes([1; 16]),
+        repository: RepositoryId::from_bytes([2; 16]),
+        store_id: root("retained-instance"),
+    }
+}
+fn capsule(mode: &str) -> BuildInputCapsule {
+    BuildInputCapsule::new(
+        root("head"),
+        vec![SourceObject::new(root("source"), 37)],
+        root("lockfile"),
+        text("pinned-toolchain"),
+        BuildCommand::new(text("compiler"), vec![text("--locked")]).unwrap(),
+        vec![EnvironmentBinding::new(text("MODE"), text(mode)).unwrap()],
+    )
+    .unwrap()
+}
+fn step() -> LoweredWorkflowStep {
+    WorkflowStepDeclaration::new(
+        text("compile"),
+        DeterminismDeclaration::DeclaredDeterministic,
+    )
+    .lower()
+}
+fn policy(sample: bool) -> ReusePolicy {
+    ReusePolicy::new(
+        vec![step().step_id().clone()],
+        SpotCheckSchedule::new(u16::from(sample), 1, root("sample-seed")).unwrap(),
+    )
+    .unwrap()
+}
+fn run(id: &str) -> ExecutionRunId {
+    ExecutionRunId::parse(id).unwrap()
+}
+fn create(temp: &Temp) -> FileOutputStore {
+    FileOutputStore::create(&temp.path(), scope(), OutputStoreLimits::default()).unwrap()
+}
+fn open(temp: &Temp, pin: Option<OutputStorePin>) -> Result<FileOutputStore, OutputStoreRefusal> {
+    FileOutputStore::open(
+        &temp.path(),
+        scope(),
+        OutputStoreLimits::default(),
+        pin,
+        &|| true,
+    )
+}
+struct Substrate(Result<SubstrateObservation, SubstrateRefusal>);
+impl ContainmentSubstrate for Substrate {
+    fn launch(
+        &mut self,
+        _plan: &crate::SandboxPlan,
+    ) -> Result<SubstrateObservation, SubstrateRefusal> {
+        self.0.clone()
+    }
+}
+fn observation(artifacts: &[&str], exit: ExitClass) -> SubstrateObservation {
+    SubstrateObservation {
+        exit,
+        usage: ResourceUsage {
+            cpu_micros: 7,
+            memory_bytes: 11,
+            disk_bytes: 13,
+            network_bytes: 0,
+            processes: 2,
+            wall_clock_millis: 17,
+        },
+        reaped: RunnerReaped {
+            processes_reaped: 3,
+            containment: ContainmentClass::NonCooperative,
+        },
+        log_redaction: LogRedactionReceipt::new(root("redacted-log"), 123, 2),
+        artifacts: artifacts.iter().map(|value| root(value)).collect(),
+    }
+}
+fn execute(
+    capsule: &BuildInputCapsule,
+    order: u64,
+    observed: Result<SubstrateObservation, SubstrateRefusal>,
+) -> CheckReceipt {
+    let ceilings = ResourceCeilings::new(100, 100, 100, 0, 4, 100).unwrap();
+    let mut control = RunnerControlPlane::new(ceilings, 1).unwrap();
+    let mut broker = SecretBroker::default();
+    let admitted = control
+        .admit(
+            capsule.clone(),
+            RunnerPolicy::new(
+                trust(),
+                SandboxProfile::ProcessIsolated,
+                NetworkPolicy::Denied,
+                ceilings,
+            )
+            .unwrap(),
+            JobRequest::new(false, Vec::new(), Vec::new(), order).unwrap(),
+            &mut broker,
+            order,
+        )
+        .unwrap();
+    control
+        .execute(admitted, &mut Substrate(observed), &mut broker)
+        .unwrap()
+}
+fn receipt(capsule: &BuildInputCapsule, order: u64, artifacts: &[&str]) -> CheckReceipt {
+    execute(
+        capsule,
+        order,
+        Ok(observation(artifacts, ExitClass::Succeeded)),
+    )
+}
+fn record(
+    store: &mut FileOutputStore,
+    capsule: &BuildInputCapsule,
+    id: &str,
+    receipt: &CheckReceipt,
+) -> Result<(), OutputStoreRefusal> {
+    store.record_execution(
+        trust(),
+        capsule,
+        &step(),
+        &policy(false),
+        run(id),
+        receipt,
+        &|| true,
+    )
+}
+fn hit(store: &FileOutputStore, capsule: &BuildInputCapsule) -> ReuseReceipt {
+    let ReuseDecision::Reuse(value) = store
+        .decide(trust(), capsule, &step(), &policy(true))
+        .unwrap()
+    else {
+        panic!("exact fixture should be reusable")
+    };
+    *value
+}
+fn negative(store: &FileOutputStore, capsule: &BuildInputCapsule) -> ReuseNegativeEvidence {
+    let ReuseDecision::Execute(miss) = store
+        .decide(trust(), capsule, &step(), &policy(true))
+        .unwrap()
+    else {
+        panic!("class should be quarantined")
+    };
+    let ReuseMiss::ClassQuarantined { evidence, .. } = *miss else {
+        panic!("wrong reuse miss")
+    };
+    *evidence
+}
+
+#[test]
+fn original_capsule_receipt_and_policy_survive_reopen_without_new_execution() {
+    let temp = Temp::new();
+    let input = capsule("release");
+    let original = receipt(&input, 10, &["library", "symbols"]);
+    let mut store = create(&temp);
+    record(&mut store, &input, "producer", &original).unwrap();
+    let pin = store.pin();
+    let bytes = fs::read(temp.path()).unwrap();
+    record(&mut store, &input, "producer", &original).unwrap();
+    assert_eq!(store.pin(), pin);
+    assert_eq!(fs::read(temp.path()).unwrap(), bytes);
+    assert_eq!(
+        record(&mut store, &input, "different-producer", &original),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::ConflictingExactOutput
+        ))
+    );
+    // Even receipt fields outside the compact execution evidence cannot replace
+    // an original producer's full retained observation on an idempotent call.
+    let mut changed_observation = original.clone();
+    changed_observation.usage.cpu_micros += 1;
+    assert_eq!(
+        record(&mut store, &input, "producer", &changed_observation),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::ConflictingExactOutput
+        ))
+    );
+    drop(store);
+    let store = open(&temp, Some(pin)).unwrap();
+    let selected = hit(&store, &input);
+    assert_eq!(selected.original_execution().run_id(), &run("producer"));
+    assert_eq!(
+        selected.original_execution().evidence(),
+        original.evidence()
+    );
+    assert_eq!(selected.artifacts(), original.artifacts());
+    let retained = store
+        .retained_execution(&trust(), &input, &step())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.capsule(), &input);
+    assert_eq!(retained.run_id(), &run("producer"));
+    assert_eq!(retained.receipt(), &original);
+    assert_eq!(fs::read(temp.path()).unwrap(), bytes);
+
+    let changed = capsule("debug");
+    assert!(
+        matches!(store.decide(trust(), &changed, &step(), &policy(false)).unwrap(),
+        ReuseDecision::Execute(miss) if matches!(*miss, ReuseMiss::ExactOutputAbsent { .. }))
+    );
+    assert!(
+        matches!(store.decide(TrustDomain::new(text("fork")), &input, &step(), &policy(false)).unwrap(),
+        ReuseDecision::Execute(miss) if matches!(*miss, ReuseMiss::ExactOutputAbsent { .. }))
+    );
+    let denied = ReusePolicy::new(Vec::new(), policy(false).spot_checks()).unwrap();
+    for denied in [
+        denied,
+        ReusePolicy::release_verification(policy(false).spot_checks()),
+    ] {
+        assert!(
+            matches!(store.decide(trust(), &input, &step(), &denied).unwrap(),
+            ReuseDecision::Execute(miss) if matches!(*miss, ReuseMiss::PolicyDenied))
+        );
+    }
+    let random = WorkflowStepDeclaration::new(
+        text("compile"),
+        DeterminismDeclaration::DeclaredNondeterministic,
+    )
+    .lower();
+    assert!(
+        matches!(store.decide(trust(), &input, &random, &policy(false)).unwrap(),
+        ReuseDecision::Execute(miss) if matches!(*miss, ReuseMiss::NondeterministicDeclaration))
+    );
+}
+
+#[test]
+fn quarantine_and_failed_reverification_are_durable_and_complete_recovery_preserves_producers() {
+    let temp = Temp::new();
+    let inputs = [capsule("one"), capsule("two")];
+    let originals = [
+        receipt(&inputs[0], 1, &["one"]),
+        receipt(&inputs[1], 2, &["two"]),
+    ];
+    let mut store = create(&temp);
+    for index in 0..2 {
+        record(
+            &mut store,
+            &inputs[index],
+            &format!("producer-{index}"),
+            &originals[index],
+        )
+        .unwrap();
+    }
+    let selected = hit(&store, &inputs[0]);
+    let mismatch = receipt(&inputs[0], 3, &["poison"]);
+    assert!(matches!(
+        store
+            .complete_spot_check(&selected, run("sample"), &inputs[0], &mismatch, &|| true)
+            .unwrap(),
+        SpotCheckResult::Mismatch(_)
+    ));
+    let first_negative = negative(&store, &inputs[0]);
+    assert_eq!(negative(&store, &inputs[1]), first_negative);
+    let pin = store.pin();
+    drop(store);
+    let mut store = open(&temp, Some(pin)).unwrap();
+    assert_eq!(negative(&store, &inputs[0]), first_negative);
+    let one = receipt(&inputs[0], 4, &["one"]);
+    let failure = execute(&inputs[1], 5, Ok(observation(&["two"], ExitClass::Failed)));
+    let coverage = [ReuseReverification::new(
+        &inputs[0],
+        run("reverify-0"),
+        &one,
+    )];
+    assert_eq!(
+        store.reverify_class(&first_negative, &step(), &policy(false), &coverage, &|| {
+            true
+        }),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::ReverificationCoverageMismatch
+        ))
+    );
+    assert_eq!(store.pin(), pin);
+    let failed = [
+        ReuseReverification::new(&inputs[0], run("reverify-0"), &one),
+        ReuseReverification::new(&inputs[1], run("reverify-1"), &failure),
+    ];
+    assert_eq!(
+        store.reverify_class(&first_negative, &step(), &policy(false), &failed, &|| true),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::ExecutionDidNotSucceed
+        ))
+    );
+    let advanced = negative(&store, &inputs[0]);
+    assert_eq!(advanced.reexecution_run_id(), &run("reverify-1"));
+    let pin = store.pin();
+    drop(store);
+    let mut store = open(&temp, Some(pin)).unwrap();
+    assert_eq!(negative(&store, &inputs[1]), advanced);
+    let fresh = [
+        receipt(&inputs[0], 6, &["one"]),
+        receipt(&inputs[1], 7, &["two"]),
+    ];
+    let observations = [
+        ReuseReverification::new(&inputs[0], run("fresh-0"), &fresh[0]),
+        ReuseReverification::new(&inputs[1], run("fresh-1"), &fresh[1]),
+    ];
+    assert_eq!(
+        store.reverify_class(
+            &first_negative,
+            &step(),
+            &policy(false),
+            &observations,
+            &|| true
+        ),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::QuarantineEvidenceMismatch
+        ))
+    );
+    store
+        .reverify_class(&advanced, &step(), &policy(false), &observations, &|| true)
+        .unwrap();
+    let pin = store.pin();
+    drop(store);
+    let store = open(&temp, Some(pin)).unwrap();
+    for index in 0..2 {
+        assert_eq!(
+            hit(&store, &inputs[index]).original_execution().run_id(),
+            &run(&format!("producer-{index}"))
+        );
+        assert_eq!(
+            store
+                .retained_execution(&trust(), &inputs[index], &step())
+                .unwrap()
+                .unwrap()
+                .receipt(),
+            &originals[index]
+        );
+    }
+}
+
+#[test]
+fn equal_evidence_different_negative_run_requires_the_exact_current_witness_after_restart() {
+    let temp = Temp::new();
+    let input = capsule("one");
+    let original = receipt(&input, 1, &["good"]);
+    let mismatch = receipt(&input, 2, &["bad"]);
+    let mut store = create(&temp);
+    record(&mut store, &input, "producer", &original).unwrap();
+    let selected = hit(&store, &input);
+    store
+        .complete_spot_check(&selected, run("a"), &input, &mismatch, &|| true)
+        .unwrap();
+    let stale = negative(&store, &input);
+    store
+        .complete_spot_check(&selected, run("z"), &input, &mismatch, &|| true)
+        .unwrap();
+    let current = negative(&store, &input);
+    assert_eq!(stale.evidence(), current.evidence());
+    assert_ne!(stale, current);
+    assert_ne!(negative_commitment(&stale), negative_commitment(&current));
+    let pin = store.pin();
+    drop(store);
+    let mut store = open(&temp, Some(pin)).unwrap();
+    let matching = receipt(&input, 3, &["good"]);
+    let observations = [ReuseReverification::new(&input, run("fresh"), &matching)];
+    assert_eq!(
+        store.reverify_class(&stale, &step(), &policy(false), &observations, &|| true),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::QuarantineEvidenceMismatch
+        ))
+    );
+    assert_eq!(store.pin(), pin);
+    // Replay independently refuses a validly encoded operation carrying the
+    // stale complete witness, even if its frame checksum is recomputed.
+    let forged = Operation::Reverify {
+        class: stale.class().clone(),
+        expected_negative: negative_commitment(&stale),
+        step: step(),
+        policy: policy(false),
+        executions: vec![RetainedOutputExecution {
+            capsule: input.clone(),
+            run_id: run("fresh"),
+            receipt: matching.clone(),
+        }],
+    };
+    let mut clone = clone_store(&store.store);
+    assert!(matches!(
+        apply(&mut clone, &forged, store.limits, &|| true),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::QuarantineEvidenceMismatch
+        ))
+    ));
+    store
+        .reverify_class(&current, &step(), &policy(false), &observations, &|| true)
+        .unwrap();
+    assert_eq!(
+        hit(&store, &input).original_execution().run_id(),
+        &run("producer")
+    );
+}
+
+#[test]
+fn foreign_producer_and_unscheduled_checks_cannot_quarantine_an_instance() {
+    let first = Temp::new();
+    let second = Temp::new();
+    let input = capsule("one");
+    let original = receipt(&input, 1, &["good"]);
+    let mut a = create(&first);
+    let mut b = create(&second);
+    record(&mut a, &input, "producer-a", &original).unwrap();
+    record(&mut b, &input, "producer-b", &original).unwrap();
+    let pin = b.pin();
+    let mismatch = receipt(&input, 2, &["bad"]);
+    assert_eq!(
+        b.complete_spot_check(&hit(&a, &input), run("sample"), &input, &mismatch, &|| true),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::ReceiptBindingMismatch
+        ))
+    );
+    let ReuseDecision::Reuse(unscheduled) =
+        b.decide(trust(), &input, &step(), &policy(false)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        b.complete_spot_check(&unscheduled, run("sample"), &input, &mismatch, &|| true),
+        Err(OutputStoreRefusal::Reuse(
+            ReuseRefusal::SpotCheckNotScheduled
+        ))
+    );
+    assert_eq!(b.pin(), pin);
+    assert_eq!(
+        hit(&b, &input).original_execution().run_id(),
+        &run("producer-b")
+    );
+}
+
+#[test]
+fn independent_pin_detects_lost_quarantine_and_damaged_tails_are_not_repaired() {
+    let temp = Temp::new();
+    let input = capsule("one");
+    let mut store = create(&temp);
+    record(
+        &mut store,
+        &input,
+        "producer",
+        &receipt(&input, 1, &["good"]),
+    )
+    .unwrap();
+    let producer_bytes = fs::read(temp.path()).unwrap();
+    let producer_pin = store.pin();
+    let selected = hit(&store, &input);
+    store
+        .complete_spot_check(
+            &selected,
+            run("sample"),
+            &input,
+            &receipt(&input, 2, &["bad"]),
+            &|| true,
+        )
+        .unwrap();
+    let quarantine_pin = store.pin();
+    let all = fs::read(temp.path()).unwrap();
+    drop(store);
+    fs::write(temp.path(), &producer_bytes).unwrap();
+    assert!(matches!(
+        open(&temp, Some(quarantine_pin)),
+        Err(OutputStoreRefusal::CheckpointMismatch)
+    ));
+    assert_eq!(fs::read(temp.path()).unwrap(), producer_bytes);
+    // An unanchored older complete history is locally valid, as documented.
+    drop(open(&temp, Some(producer_pin)).unwrap());
+    for length in [all.len() - 1, producer_bytes.len() + 2] {
+        fs::write(temp.path(), &all[..length]).unwrap();
+        assert!(matches!(
+            open(&temp, None),
+            Err(OutputStoreRefusal::CorruptJournal)
+        ));
+        assert_eq!(fs::read(temp.path()).unwrap(), all[..length]);
+    }
+    fs::write(temp.path(), &all).unwrap();
+    let mut wrong = scope();
+    wrong.store_id = root("wrong-instance");
+    assert!(matches!(
+        FileOutputStore::open(
+            &temp.path(),
+            wrong,
+            OutputStoreLimits::default(),
+            None,
+            &|| true
+        ),
+        Err(OutputStoreRefusal::ScopeMismatch)
+    ));
+    let reopened = open(&temp, Some(quarantine_pin)).unwrap();
+    assert_eq!(
+        negative(&reopened, &input).reexecution_run_id(),
+        &run("sample")
+    );
+}
+
+#[test]
+fn receipt_tampering_with_recomputed_frame_hash_still_refuses_semantic_replay() {
+    let temp = Temp::new();
+    let input = capsule("one");
+    let original = receipt(&input, 1, &["original-artifact"]);
+    let mut store = create(&temp);
+    let initial = store.pin();
+    record(&mut store, &input, "producer", &original).unwrap();
+    drop(store);
+    let mut bytes = fs::read(temp.path()).unwrap();
+    let length = u32::from_be_bytes(
+        bytes[HEADER_BYTES as usize..HEADER_BYTES as usize + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let start = HEADER_BYTES as usize + 4;
+    let payload = &mut bytes[start..start + length];
+    let digest = original.artifacts()[0].digest();
+    let position = payload
+        .windows(32)
+        .position(|window| window == digest.bytes().as_bytes())
+        .unwrap();
+    payload[position] ^= 1;
+    let hash = frame_hash(initial.tail(), payload);
+    bytes[start + length..].copy_from_slice(hash.digest().bytes().as_bytes());
+    fs::write(temp.path(), &bytes).unwrap();
+    assert!(matches!(
+        open(&temp, None),
+        Err(OutputStoreRefusal::CorruptJournal | OutputStoreRefusal::ReceiptBindingMismatch)
+    ));
+    assert_eq!(fs::read(temp.path()).unwrap(), bytes);
+}
+
+#[test]
+fn conflicting_duplicate_original_observation_is_rejected_during_actual_reopen() {
+    let temp = Temp::new();
+    let input = capsule("one");
+    let original = receipt(&input, 1, &["good"]);
+    let mut store = create(&temp);
+    record(&mut store, &input, "producer", &original).unwrap();
+    let pin = store.pin();
+    drop(store);
+    // Usage is retained faithfully, but is not part of the existing compact
+    // producer reference or evidence. A checksum-correct duplicate must not
+    // exploit that distinction to bypass the public full-observation check.
+    let mut changed = original;
+    changed.usage.cpu_micros += 1;
+    let operation = Operation::Record {
+        trust: trust(),
+        step: step(),
+        policy: policy(false),
+        execution: RetainedOutputExecution {
+            capsule: input,
+            run_id: run("producer"),
+            receipt: changed,
+        },
+    };
+    let payload = codec::encode(&operation, OutputStoreLimits::default(), &|| true).unwrap();
+    let hash = frame_hash(pin.tail(), &payload);
+    let mut file = OpenOptions::new().append(true).open(temp.path()).unwrap();
+    write_frame(&mut file, &payload, hash, |file| file.sync_all()).unwrap();
+    drop(file);
+    let bytes = fs::read(temp.path()).unwrap();
+    assert!(matches!(
+        open(&temp, Some(pin)),
+        Err(OutputStoreRefusal::CorruptJournal)
+    ));
+    assert_eq!(fs::read(temp.path()).unwrap(), bytes);
+}
+
+#[test]
+fn cancellation_capacity_and_failed_append_never_return_an_unconfirmed_hit() {
+    let temp = Temp::new();
+    let input = capsule("one");
+    let original = receipt(&input, 1, &["good"]);
+    let mut store = create(&temp);
+    let empty_pin = store.pin();
+    assert_eq!(
+        store.record_execution(
+            trust(),
+            &input,
+            &step(),
+            &policy(false),
+            run("producer"),
+            &original,
+            &|| false
+        ),
+        Err(OutputStoreRefusal::Cancelled)
+    );
+    assert_eq!(store.pin(), empty_pin);
+    store.limits.record_bytes = 16;
+    assert_eq!(
+        record(&mut store, &input, "producer", &original),
+        Err(OutputStoreRefusal::JournalFull)
+    );
+    assert_eq!(store.pin(), empty_pin);
+    store.limits = OutputStoreLimits::default();
+    // A read-only descriptor injects an actual write failure without changing
+    // the original file's contents or manufacturing a successful fsync.
+    store.file = File::open(temp.path()).unwrap();
+    assert_eq!(
+        record(&mut store, &input, "producer", &original),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    );
+    assert!(store.is_failed());
+    assert_eq!(
+        store.decide(trust(), &input, &step(), &policy(false)),
+        Err(OutputStoreRefusal::FailedJournal)
+    );
+    drop(store);
+    let mut store = open(&temp, Some(empty_pin)).unwrap();
+    record(&mut store, &input, "producer", &original).unwrap();
+    let pin = store.pin();
+    drop(store);
+    let before = fs::read(temp.path()).unwrap();
+    let ticks = Cell::new(0usize);
+    assert!(matches!(
+        FileOutputStore::open(
+            &temp.path(),
+            scope(),
+            OutputStoreLimits::default(),
+            Some(pin),
+            &|| {
+                ticks.set(ticks.get() + 1);
+                ticks.get() < 8
+            }
+        ),
+        Err(OutputStoreRefusal::Cancelled)
+    ));
+    assert_eq!(fs::read(temp.path()).unwrap(), before);
+    let mut store = open(&temp, Some(pin)).unwrap();
+    store.limits.entries = 1;
+    let other = capsule("two");
+    assert_eq!(
+        record(&mut store, &other, "other", &receipt(&other, 2, &["two"])),
+        Err(OutputStoreRefusal::JournalFull)
+    );
+    assert_eq!(store.pin(), pin);
+}
+
+#[test]
+fn unretained_valid_adverse_results_disable_hits_and_old_fence_reverification() {
+    for reverify in [false, true] {
+        for failure in 0..3 {
+            let temp = Temp::new();
+            let input = capsule("one");
+            let original = receipt(&input, 1, &["good"]);
+            let mut store = create(&temp);
+            record(&mut store, &input, "producer", &original).unwrap();
+            let selected = hit(&store, &input);
+            let expected = if reverify {
+                store
+                    .complete_spot_check(
+                        &selected,
+                        run("first-sample"),
+                        &input,
+                        &receipt(&input, 2, &["bad"]),
+                        &|| true,
+                    )
+                    .unwrap();
+                Some(negative(&store, &input))
+            } else {
+                None
+            };
+            let pin = store.pin();
+            let bytes = fs::read(temp.path()).unwrap();
+            match failure {
+                0 => store.limits.record_bytes = 1,
+                1 => store.limits.journal_bytes = pin.byte_len(),
+                _ => {}
+            }
+            // Structural refusal remains distinct from recognized adverse
+            // evidence, even when byte capacity would also refuse retention.
+            if let Some(expected) = &expected {
+                assert_eq!(
+                    store.reverify_class(expected, &step(), &policy(false), &[], &|| true),
+                    Err(OutputStoreRefusal::Reuse(
+                        ReuseRefusal::ReverificationCoverageMismatch
+                    ))
+                );
+            } else {
+                assert_eq!(
+                    store.complete_spot_check(
+                        &selected,
+                        run("producer"),
+                        &input,
+                        &original,
+                        &|| true
+                    ),
+                    Err(OutputStoreRefusal::Reuse(
+                        ReuseRefusal::ReexecutionUsesOriginalRun
+                    ))
+                );
+            }
+            assert!(!store.is_failed());
+            let adverse = if failure == 1 {
+                execute(&input, 3, Ok(observation(&["good"], ExitClass::Failed)))
+            } else {
+                receipt(&input, 3, &["new-mismatch"])
+            };
+            let calls = Cell::new(0usize);
+            let live = || {
+                calls.set(calls.get() + 1);
+                failure != 2 || calls.get() < if reverify { 3 } else { 2 }
+            };
+            let result = if let Some(expected) = &expected {
+                let observations = [ReuseReverification::new(&input, run("adverse"), &adverse)];
+                store.reverify_class(expected, &step(), &policy(false), &observations, &live)
+            } else {
+                store
+                    .complete_spot_check(&selected, run("adverse"), &input, &adverse, &live)
+                    .map(|_| ())
+            };
+            assert_eq!(
+                result,
+                Err(if failure == 2 {
+                    OutputStoreRefusal::Cancelled
+                } else {
+                    OutputStoreRefusal::JournalFull
+                }),
+                "reverify={reverify} failure={failure}"
+            );
+            assert!(store.is_failed());
+            assert_eq!(store.pin(), pin);
+            assert_eq!(fs::read(temp.path()).unwrap(), bytes);
+            store.limits = OutputStoreLimits::default();
+            assert_eq!(
+                store.decide(trust(), &input, &step(), &policy(false)),
+                Err(OutputStoreRefusal::FailedJournal)
+            );
+            assert!(matches!(
+                store.retained_execution(&trust(), &input, &step()),
+                Err(OutputStoreRefusal::FailedJournal)
+            ));
+            if let Some(expected) = expected {
+                let older_fence_match = receipt(&input, 3, &["good"]);
+                let observations = [ReuseReverification::new(
+                    &input,
+                    run("recovery"),
+                    &older_fence_match,
+                )];
+                assert_eq!(
+                    store.reverify_class(
+                        &expected,
+                        &step(),
+                        &policy(false),
+                        &observations,
+                        &|| true
+                    ),
+                    Err(OutputStoreRefusal::FailedJournal)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_writer_reports_partial_writes_and_sync_failure_without_success() {
+    struct FailingWriter {
+        bytes: Vec<u8>,
+        remaining: usize,
+    }
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::other("injected partial write"));
+            }
+            let count = bytes.len().min(self.remaining);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            self.remaining -= count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let payload = b"bounded-record";
+    let hash = frame_hash(root("previous"), payload);
+    let synchronized = Cell::new(false);
+    let mut partial = FailingWriter {
+        bytes: Vec::new(),
+        remaining: 7,
+    };
+    assert!(
+        write_frame(&mut partial, payload, hash, |_| {
+            synchronized.set(true);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(partial.bytes.len(), 7);
+    assert!(!synchronized.get());
+    assert_eq!(&partial.bytes[..4], &(payload.len() as u32).to_be_bytes());
+    let mut complete = Vec::new();
+    assert!(
+        write_frame(&mut complete, payload, hash, |_| {
+            synchronized.set(true);
+            Err(io::Error::other("injected fsync failure"))
+        })
+        .is_err()
+    );
+    assert!(synchronized.get());
+    assert_eq!(complete.len(), 4 + payload.len() + 32);
+    assert_eq!(&complete[4..4 + payload.len()], payload);
+    assert_eq!(
+        &complete[4 + payload.len()..],
+        hash.digest().bytes().as_bytes()
+    );
+}
+
+#[test]
+fn private_single_owner_paths_reject_aliases_permissions_and_competing_locks() {
+    let temp = Temp::new();
+    let store = create(&temp);
+    assert!(matches!(
+        open(&temp, None),
+        Err(OutputStoreRefusal::LockUnavailable)
+    ));
+    assert!(FileOutputStore::create(&temp.path(), scope(), OutputStoreLimits::default()).is_err());
+    drop(store);
+    let alias = temp.0.join("alias");
+    symlink(temp.path(), &alias).unwrap();
+    assert!(matches!(
+        FileOutputStore::open(&alias, scope(), OutputStoreLimits::default(), None, &|| {
+            true
+        }),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    ));
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(temp.path(), &alias).unwrap();
+    assert!(matches!(
+        open(&temp, None),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    ));
+    fs::remove_file(&alias).unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        open(&temp, None),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    ));
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        open(&temp, None),
+        Err(OutputStoreRefusal::StorageUnavailable)
+    ));
+    fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(open(&temp, None).unwrap());
+}
+
+#[test]
+fn all_terminal_observations_roundtrip_without_changing_original_receipt_fields() {
+    let input = capsule("one");
+    let mut observations = vec![
+        Ok(observation(&["output"], ExitClass::Succeeded)),
+        Ok(observation(&["failed-output"], ExitClass::Failed)),
+        Ok(observation(&[], ExitClass::Cancelled)),
+        Ok(observation(&[], ExitClass::ResourceCeiling)),
+        Err(SubstrateRefusal::UnsupportedPolicy),
+        Err(SubstrateRefusal::TrustedHostOnly),
+        Err(SubstrateRefusal::NoCapacity),
+        Err(SubstrateRefusal::IsolationUnavailable),
+        Err(SubstrateRefusal::ReapingUnverifiable),
+        Err(SubstrateRefusal::OutputCaptureLimitExceeded),
+    ];
+    for dimension in 0..6 {
+        for exit in [ExitClass::Succeeded, ExitClass::ResourceCeiling] {
+            let mut measured = observation(&[], exit);
+            match dimension {
+                0 => measured.usage.cpu_micros = 101,
+                1 => measured.usage.memory_bytes = 101,
+                2 => measured.usage.disk_bytes = 101,
+                3 => measured.usage.network_bytes = 1,
+                4 => measured.usage.processes = 5,
+                _ => measured.usage.wall_clock_millis = 101,
+            }
+            observations.push(Ok(measured));
+        }
+    }
+    for kind in [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::Other,
+    ] {
+        observations.push(Err(SubstrateRefusal::SpawnFailed { kind }));
+    }
+    for (index, observed) in observations.into_iter().enumerate() {
+        let original = execute(&input, index as u64 + 1, observed);
+        let operation = Operation::SpotCheck {
+            key: ReuseKey::new(trust(), input.id(), step().step_id().clone()),
+            execution: RetainedOutputExecution {
+                capsule: input.clone(),
+                run_id: run("original"),
+                receipt: original.clone(),
+            },
+        };
+        let bytes = codec::encode(&operation, OutputStoreLimits::default(), &|| true).unwrap();
+        let Operation::SpotCheck { execution, .. } =
+            codec::decode(&bytes, OutputStoreLimits::default(), &|| true).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(execution.receipt, original);
+        assert_eq!(execution.capsule, input);
+    }
+}
