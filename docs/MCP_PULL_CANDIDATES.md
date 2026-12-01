@@ -31,10 +31,13 @@ All commit metadata is explicit: `author`, `committer`, `timestamp` (an exact
 positive decimal string) and `message_hex`. These strings never authenticate a
 principal. An optional `expected_head` pins the returned native snapshot.
 
-`merge_profile` is either `path-merge-v1` (default) or `exact-renames-v1`.
-The latter recognizes only the native planner's unique exact-content regular-file
-moves, not similarity heuristics, copies or directory rename inference. Neither
-profile executes hooks, attributes or external merge drivers.
+`merge_profile` defaults to `path-merge-v1`. Explicit alternatives are
+`exact-renames-v1` for unique exact-content regular-file moves,
+`builtin-attributes-v1` for the closed built-in attribute drivers,
+`recursive-path-merge-v1` for clean recursive comparison trees, and
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md) for bounded compact Myers
+line alignment during exact-path merges. The selected profile is echoed in
+preparation metadata. None executes external merge drivers or hooks.
 
 `method` independently selects `merge-commit` (the default) or `squash`. The
 first records the ordered target/source parents; squash records exactly the

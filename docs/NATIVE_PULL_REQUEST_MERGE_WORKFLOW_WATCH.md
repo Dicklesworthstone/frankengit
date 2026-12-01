@@ -37,7 +37,9 @@ The entire merge option group requires `--pull-request` and
 publication principal and CI branch are mandatory. There is no ambient Git
 identity or current-time default. `--merge-method` defaults to `merge-commit`
 and also accepts `squash`; `--merge-profile` defaults to `path` and also accepts
-`exact-renames`. These are the existing bounded native preparation algorithms.
+`exact-renames`, `builtin-attributes-v1`, `recursive-path-merge-v1`, or
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). These select bounded native
+preparation algorithms and have distinct durable watch identities.
 Use `--merge-candidate-ref-hex` instead of the text ref option for raw branch
 bytes. The branch must differ from both source and target PR refs.
 

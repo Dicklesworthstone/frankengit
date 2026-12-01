@@ -117,6 +117,7 @@ fn build_bound(
             MergeProfile::ExactRenamesV1 => "exact-renames-v1",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+            MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
         }),
         number.get(),
         expected_version.get(),

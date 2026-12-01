@@ -16,7 +16,12 @@ use fgit_types::{DecisionOutcome, GitHashAlgorithm, PolicyEpoch};
 
 #[test]
 fn remote_exact_queue_head_yields_large_unstaged_artifact_then_reviewed_atomic_landing() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, profile) in [
+        (GitHashAlgorithm::Sha1, "path-merge-v1"),
+        (GitHashAlgorithm::Sha256, "exact-renames-v1"),
+        (GitHashAlgorithm::Sha1, "compact-path-merge-v1"),
+        (GitHashAlgorithm::Sha256, "compact-path-merge-v1"),
+    ] {
         let mut f = QueueFixture::new(format, true, true, true);
         let original_generation = generation(f.node());
         let original = f
@@ -28,10 +33,6 @@ fn remote_exact_queue_head_yields_large_unstaged_artifact_then_reviewed_atomic_l
         let original_outbox = original.snapshot().outbox.len();
         let original_objects = original.selected_closure().closure().objects().clone();
         let expected_tree = f.expected_tree();
-        let profile = match format {
-            GitHashAlgorithm::Sha1 => "path-merge-v1",
-            GitHashAlgorithm::Sha256 => "exact-renames-v1",
-        };
         let command = f.form(&large_message()) + &format!("&profile={profile}");
         let server = f.start(4, true);
         let selected = get(&server.client, "/api/v1/queues/1", 'a');

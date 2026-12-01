@@ -551,6 +551,13 @@ watch, and browser review. Conflicting ancestor merges refuse without a
 candidate. See [native recursive merge preparation](docs/NATIVE_RECURSIVE_MERGE.md)
 for selection, evidence, bounds, and compatibility limits.
 
+The explicit `compact-path-merge-v1` profile uses compact Myers traces for
+exact-path content merges. It can construct sparse changes in larger files
+within the existing trace and work budgets, with the legacy profiles unchanged.
+Merge and squash preparation, queues, HTTP/MCP, workflow watch and browser
+review expose the profile. See [compact merge preparation](docs/NATIVE_COMPACT_MERGE.md)
+for selection, deterministic refinement rules and bounded regression coverage.
+
 ### Native merge queues
 
 `fg queue enqueue|dequeue|reorder|show|list` manages durable queue membership and

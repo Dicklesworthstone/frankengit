@@ -535,9 +535,10 @@ fn preparation(
         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
         "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
+        "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
         _ => {
             return Err(
-                "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1 or recursive-path-merge-v1".into(),
+                "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1".into(),
             );
         }
     };

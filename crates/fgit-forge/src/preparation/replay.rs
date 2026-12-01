@@ -197,6 +197,7 @@ fn prepare_replay_inner<S: MergeObjectSource>(
         source: &source,
         format,
         limits,
+        content_diff_profile: fgit_diff::DiffProfile::MyersMinimal,
         entries: 0,
         content_merges: 0,
         emitted_objects: 0,

@@ -163,8 +163,10 @@ The CI branch, writer, author, committer, timestamp and message are mandatory
 when any merge option is supplied. This exact-ref group also requires an explicit native
 PR and repository incarnation. Collection mode uses its explicit prefix option
 as described above. `--workflow-merge-method` accepts `merge-commit`
-(default) or `squash`; `--workflow-merge-profile` accepts `path` (default) or
-`exact-renames`. Use `--workflow-merge-candidate-ref-hex` instead of the text
+(default) or `squash`; `--workflow-merge-profile` accepts `path` (default),
+`exact-renames`, `builtin-attributes-v1`, `recursive-path-merge-v1`, or
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The selected algorithm is
+part of the durable watch identity. Use `--workflow-merge-candidate-ref-hex` instead of the text
 reference flag for exact raw branch bytes. Literal merge messages beginning
 with `--` remain data and are preserved exactly.
 

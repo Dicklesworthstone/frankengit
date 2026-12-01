@@ -172,6 +172,26 @@ fn clean_prefix_keeps_original_subjects_separate_from_the_projected_chain_and_ex
 }
 
 #[test]
+fn compact_prefix_reports_the_selected_profile_with_unchanged_subjects_and_bundle() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let baseline = render(format, fixture(format), 64 * 1024, &mut || true).unwrap();
+        let mut prepared = fixture(format);
+        prepared.profile = MergeProfile::CompactPathMergeV1;
+        let wire = render(format, prepared, 64 * 1024, &mut || true).unwrap();
+        let mut document = metadata(&wire);
+        assert_eq!(
+            field(&document, "profile").text(),
+            Some("compact-path-merge-v1")
+        );
+        let Value::Object(fields) = &mut document else {
+            panic!("object metadata");
+        };
+        fields.insert("profile".into(), Value::String("path-merge-v1".into()));
+        assert_eq!(document, metadata(&baseline));
+    }
+}
+
+#[test]
 fn recursive_prefix_reports_each_effective_base_without_changing_original_subjects() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut prepared = fixture(format);
@@ -187,7 +207,10 @@ fn recursive_prefix_reports_each_effective_base_without_changing_original_subjec
         }
         let wire = render(format, prepared, 64 * 1024, &mut || true).unwrap();
         let document = metadata(&wire);
-        assert_eq!(field(&document, "profile").text(), Some("recursive-path-merge-v1"));
+        assert_eq!(
+            field(&document, "profile").text(),
+            Some("recursive-path-merge-v1")
+        );
         for (index, step) in array(&document, "projected_steps").iter().enumerate() {
             let recursive = field(step, "recursive_base");
             assert_eq!(
@@ -202,8 +225,12 @@ fn recursive_prefix_reports_each_effective_base_without_changing_original_subjec
                 field(recursive, "tree").text().unwrap(),
                 oid(format, 10 + index as u8).to_string()
             );
-            assert!(!array(&document, "original_subjects")[index]
-                .object().unwrap().contains_key("recursive_base"));
+            assert!(
+                !array(&document, "original_subjects")[index]
+                    .object()
+                    .unwrap()
+                    .contains_key("recursive_base")
+            );
         }
     }
 }

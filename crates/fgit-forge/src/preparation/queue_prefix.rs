@@ -101,7 +101,7 @@ pub fn prepare_queue_prefix<S: MergeObjectSource>(
     }
     source.checkpoint()?;
 
-    let mut planner = Planner::new(source, format, limits);
+    let mut planner = Planner::with_profile(source, format, limits, profile);
     let mut generated = BTreeMap::new();
     let mut steps = Vec::new();
     steps
@@ -186,7 +186,9 @@ pub fn prepare_queue_prefix<S: MergeObjectSource>(
         let our_tree = overlay.commit(target)?.tree;
         let their_tree = overlay.commit(input.source)?.tree;
         let tree = match profile {
-            MergeProfile::PathMergeV1 | MergeProfile::RecursivePathMergeV1 => {
+            MergeProfile::PathMergeV1
+            | MergeProfile::RecursivePathMergeV1
+            | MergeProfile::CompactPathMergeV1 => {
                 planner.directory(Some(base_tree), our_tree, their_tree, &[], 0, false)?
             }
             MergeProfile::ExactRenamesV1 => {

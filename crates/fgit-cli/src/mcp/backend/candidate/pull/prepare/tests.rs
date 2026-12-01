@@ -80,7 +80,7 @@ fn preparation_requires_every_subject_coordinate_and_independent_commit_metadata
     }
 }
 #[test]
-fn builtin_attributes_selection_is_advertised_and_preserves_pinned_input() {
+fn opt_in_selection_is_advertised_and_preserves_pinned_input() {
     let properties = properties(PREPARE);
     let profile = properties["merge_profile"].object().unwrap();
     assert_eq!(profile["default"].text(), Some("path-merge-v1"));
@@ -88,19 +88,25 @@ fn builtin_attributes_selection_is_advertised_and_preserves_pinned_input() {
         panic!("merge profile schema must enumerate supported versions")
     };
     assert!(choices.contains(&text("builtin-attributes-v1")));
+    assert!(choices.contains(&text("compact-path-merge-v1")));
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut args = input(format);
         let baseline = parse(&args, format).unwrap();
-        args.insert("merge_profile".into(), text("builtin-attributes-v1"));
-        let selected = parse(&args, format).unwrap();
-        assert_eq!(selected.profile, MergeProfile::BuiltinAttributesV1);
-        assert_eq!(selected.selection.subject, baseline.selection.subject);
-        assert_eq!(
-            selected.selection.expected_head,
-            baseline.selection.expected_head
-        );
-        assert_eq!(selected.metadata, baseline.metadata);
-        assert_eq!(selected.style, baseline.style);
+        for (name, profile) in [
+            ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
+            ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
+        ] {
+            args.insert("merge_profile".into(), text(name));
+            let selected = parse(&args, format).unwrap();
+            assert_eq!(selected.profile, profile);
+            assert_eq!(selected.selection.subject, baseline.selection.subject);
+            assert_eq!(
+                selected.selection.expected_head,
+                baseline.selection.expected_head
+            );
+            assert_eq!(selected.metadata, baseline.metadata);
+            assert_eq!(selected.style, baseline.style);
+        }
         args.insert("merge_profile".into(), text("builtin-attributes-v2"));
         assert_eq!(
             parse(&args, format).unwrap_err().code,
@@ -123,7 +129,10 @@ fn recursive_receipts_keep_real_ancestry_and_refuse_missing_or_mismatched_eviden
         let mut parsed = parse(&args, format).unwrap();
         assert_eq!(parsed.profile, MergeProfile::RecursivePathMergeV1);
         assert_eq!(parsed.selection.subject, baseline.selection.subject);
-        assert_eq!(parsed.selection.expected_head, baseline.selection.expected_head);
+        assert_eq!(
+            parsed.selection.expected_head,
+            baseline.selection.expected_head
+        );
         assert_eq!(parsed.metadata, baseline.metadata);
         let oid = |byte: &str| GitOid::from_hex(format, &byte.repeat(format.digest_len())).unwrap();
         let base = oid("33");
@@ -164,7 +173,10 @@ fn recursive_receipts_keep_real_ancestry_and_refuse_missing_or_mismatched_eviden
         assert_eq!(
             result["recursive_base"],
             object([
-                ("bases", Value::Array(vec![text(raw_oid(base)), text(raw_oid(second))])),
+                (
+                    "bases",
+                    Value::Array(vec![text(raw_oid(base)), text(raw_oid(second))])
+                ),
                 ("tree", text(raw_oid(tree))),
             ])
         );
@@ -172,16 +184,38 @@ fn recursive_receipts_keep_real_ancestry_and_refuse_missing_or_mismatched_eviden
             GitHashAlgorithm::Sha1 => GitHashAlgorithm::Sha256,
             GitHashAlgorithm::Sha256 => GitHashAlgorithm::Sha1,
         };
-        let foreign = GitOid::from_hex(other_format, &"55".repeat(other_format.digest_len())).unwrap();
+        let foreign =
+            GitOid::from_hex(other_format, &"55".repeat(other_format.digest_len())).unwrap();
         for invalid in [
             None,
-            Some(RecursiveMergeBase { bases: vec![], tree }),
-            Some(RecursiveMergeBase { bases: vec![second], tree }),
-            Some(RecursiveMergeBase { bases: vec![second, base], tree }),
-            Some(RecursiveMergeBase { bases: vec![base, base], tree }),
-            Some(RecursiveMergeBase { bases: vec![base, foreign], tree }),
-            Some(RecursiveMergeBase { bases: vec![base, second], tree: foreign }),
-            Some(RecursiveMergeBase { bases: vec![base, second], tree: oid("00") }),
+            Some(RecursiveMergeBase {
+                bases: vec![],
+                tree,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![second],
+                tree,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![second, base],
+                tree,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![base, base],
+                tree,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![base, foreign],
+                tree,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![base, second],
+                tree: foreign,
+            }),
+            Some(RecursiveMergeBase {
+                bases: vec![base, second],
+                tree: oid("00"),
+            }),
         ] {
             assert!(render(format, &parsed, &outcome(invalid), None).is_err());
         }
@@ -193,7 +227,10 @@ fn recursive_receipts_keep_real_ancestry_and_refuse_missing_or_mismatched_eviden
         );
         parsed.limits.max_commits = 1;
         assert!(render(format, &parsed, &outcome(Some(receipt)), None).is_err());
-        let singleton = RecursiveMergeBase { bases: vec![base], tree };
+        let singleton = RecursiveMergeBase {
+            bases: vec![base],
+            tree,
+        };
         assert!(render(format, &parsed, &outcome(Some(singleton)), None).is_ok());
     }
 }
@@ -203,14 +240,29 @@ fn recursive_ancestor_conflicts_and_work_refusals_remain_distinct_errors() {
     use fgit_forge::preparation::MergeSourceError;
     for (error, code) in [
         (
-            PreparationError::RecursiveBaseConflict { bases: vec![], conflicts: vec![] },
+            PreparationError::RecursiveBaseConflict {
+                bases: vec![],
+                conflicts: vec![],
+            },
             "recursive_merge_base_conflict",
         ),
-        (PreparationError::Source(MergeSourceError::Cancelled), "preparation_cancelled"),
-        (PreparationError::Source(MergeSourceError::BudgetExceeded), "resource_limit"),
-        (PreparationError::Budget("recursive construction"), "resource_limit"),
+        (
+            PreparationError::Source(MergeSourceError::Cancelled),
+            "preparation_cancelled",
+        ),
+        (
+            PreparationError::Source(MergeSourceError::BudgetExceeded),
+            "resource_limit",
+        ),
+        (
+            PreparationError::Budget("recursive construction"),
+            "resource_limit",
+        ),
         (PreparationError::NoCommonAncestor, "no_common_ancestor"),
-        (PreparationError::MultipleMergeBases(vec![]), "multiple_merge_bases"),
+        (
+            PreparationError::MultipleMergeBases(vec![]),
+            "multiple_merge_bases",
+        ),
         (PreparationError::InvalidTree, "pull_preparation_failed"),
     ] {
         assert_eq!(
@@ -229,6 +281,7 @@ fn explicit_profiles_and_native_work_limits_are_closed_before_io() {
         "exact-renames-v1",
         "builtin-attributes-v1",
         "recursive-path-merge-v1",
+        "compact-path-merge-v1",
     ] {
         let mut args = good.clone();
         args.insert("merge_profile".into(), text(profile));
@@ -445,6 +498,7 @@ fn merge_methods_are_closed_and_independent_of_tree_profiles() {
             for (profile, expected_profile) in [
                 ("path-merge-v1", MergeProfile::PathMergeV1),
                 ("exact-renames-v1", MergeProfile::ExactRenamesV1),
+                ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
             ] {
                 let mut args = good.clone();
                 args.insert("method".into(), text(method));

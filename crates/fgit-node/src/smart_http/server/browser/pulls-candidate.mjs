@@ -45,7 +45,7 @@ export function mergeMethod(value) {
   return value;
 }
 export function mergeProfile(value) {
-  if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
+  if (!['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1'].includes(value)) fail('Choose a supported native merge profile.');
   return value;
 }
 // Preparation evidence, not publication authority. The native inspector checks

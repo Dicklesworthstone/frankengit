@@ -81,6 +81,7 @@ impl PullRequestMergeWatchConfig {
             MergeProfile::ExactRenamesV1 => "exact-renames",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+            MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
         }
     }
     pub(super) const fn style_name(&self) -> &'static str {
@@ -570,7 +571,7 @@ mod profile_binding_tests {
     use super::*;
 
     #[test]
-    fn builtin_attributes_has_a_distinct_durable_config_identity() {
+    fn merge_profiles_have_distinct_durable_config_identities() {
         let config = |profile| {
             PullRequestMergeWatchConfig::try_new(
                 RefName::try_new(b"refs/heads/ci/pr-1").unwrap(),
@@ -590,10 +591,19 @@ mod profile_binding_tests {
         let renames = config(MergeProfile::ExactRenamesV1);
         let attributes = config(MergeProfile::BuiltinAttributesV1);
         let recursive = config(MergeProfile::RecursivePathMergeV1);
+        let compact = config(MergeProfile::CompactPathMergeV1);
         assert_eq!(path.profile_name(), "path");
         assert_eq!(renames.profile_name(), "exact-renames");
         assert_eq!(attributes.profile_name(), "builtin-attributes-v1");
         assert_eq!(recursive.profile_name(), "recursive-path-merge-v1");
+        assert_eq!(compact.profile_name(), "compact-path-merge-v1");
+        for previous in [&path, &renames, &attributes, &recursive] {
+            assert_ne!(compact.identity(), previous.identity());
+        }
+        assert_eq!(
+            compact.identity(),
+            config(MergeProfile::CompactPathMergeV1).identity()
+        );
         assert_ne!(recursive.identity(), path.identity());
         assert_ne!(recursive.identity(), renames.identity());
         assert_ne!(recursive.identity(), attributes.identity());

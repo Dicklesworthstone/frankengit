@@ -112,7 +112,7 @@ fn builtin_attributes_selection_retains_the_original_queue_landing_guard() {
 }
 
 #[test]
-fn recursive_preparation_keeps_both_hash_domains_and_exact_queue_subject() {
+fn opt_in_preparation_keeps_both_hash_domains_and_exact_queue_subject() {
     for (format, width) in [("sha1", 20), ("sha256", 32)] {
         let mut args = candidate_args("prepare");
         args.extend(["--object-format", format].map(str::to_owned));
@@ -121,16 +121,24 @@ fn recursive_preparation_keeps_both_hash_domains_and_exact_queue_subject() {
         let Operation::Prepare(expected) = options::parse(&args).unwrap().operation else {
             panic!()
         };
-        replace(&mut args, "--profile", "recursive-path-merge-v1");
-        let Operation::Prepare(selected) = options::parse(&args).unwrap().operation else {
-            panic!()
-        };
-        assert_eq!(selected.profile, MergeProfile::RecursivePathMergeV1);
-        assert_eq!(selected.number, expected.number);
-        assert_eq!(selected.expected_version, expected.expected_version);
-        assert_eq!(selected.subject, expected.subject);
-        assert_eq!(selected.metadata, expected.metadata);
-        assert_eq!(selected.output, expected.output);
+        for (name, profile) in [
+            (
+                "recursive-path-merge-v1",
+                MergeProfile::RecursivePathMergeV1,
+            ),
+            ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
+        ] {
+            replace(&mut args, "--profile", name);
+            let Operation::Prepare(selected) = options::parse(&args).unwrap().operation else {
+                panic!()
+            };
+            assert_eq!(selected.profile, profile);
+            assert_eq!(selected.number, expected.number);
+            assert_eq!(selected.expected_version, expected.expected_version);
+            assert_eq!(selected.subject, expected.subject);
+            assert_eq!(selected.metadata, expected.metadata);
+            assert_eq!(selected.output, expected.output);
+        }
     }
 }
 

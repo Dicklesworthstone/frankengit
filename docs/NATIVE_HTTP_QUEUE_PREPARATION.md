@@ -75,7 +75,11 @@ bytes, including non-UTF-8 content. Decoded messages are bounded to 64 KiB and
 cannot contain NUL. Author/committer metadata is commit content and never an
 authenticated principal or authorization claim.
 
-Optional `profile` is `path-merge-v1` (the default) or `exact-renames-v1`.
+Optional `profile` defaults to `path-merge-v1`; explicit alternatives are
+`exact-renames-v1`, `builtin-attributes-v1`, `recursive-path-merge-v1`, and
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile selects
+bounded compact Myers line alignment without changing the pinned queue/PR
+subject or the two-parent requirement. The response echoes the profile.
 Optional `method` can only be `merge-commit`, also the default. Squash,
 fast-forward, automatic conflict resolution and arbitrary parent shapes are
 not queue preparation methods. The ordered parents are target then source.

@@ -6,7 +6,7 @@
 //! in this crate. A future `fgit-git-object` adapter is therefore mechanical and
 //! cannot redefine the ordering or refusal semantics established here.
 //!
-//! The three text profiles have observable, closed tie rules:
+//! The text profiles have observable, closed tie rules:
 //!
 //! * `MyersMinimal` uses Myers' O(ND) frontier rule. At a frontier tie it takes
 //!   the deletion/right branch; equal tokens are consumed greedily as a snake.
@@ -14,6 +14,12 @@
 //!   same profile uses a deterministic linear-space LCS refinement. That
 //!   refinement chooses the lowest new-side split and then the earliest matching
 //!   new-side token.
+//! * `MyersCompact` uses the same Myers frontier and deletion tie as
+//!   `MyersMinimal`, retaining only the reachable diagonals in each trace row.
+//!   Its trace therefore needs O(D²) cells for edit distance D, independent of
+//!   unchanged input length. The declared cell bound selects the same linear
+//!   refinement when exceeded. This is an explicit profile: the three existing
+//!   profiles keep their original trace thresholds, edits and work accounting.
 //! * `Patience` anchors tokens that occur exactly once in each compared region,
 //!   chooses the earliest-ending longest increasing sequence of those anchors
 //!   (with the earliest predecessor at every equal-length choice), and
@@ -32,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod ancestry;
 pub use ancestry::{AncestryQueryScratch, AncestryQueryWork, CommitAncestryIndex};
+mod compact;
 mod frontier;
 pub use frontier::frontier_merge_bases_all;
 
@@ -41,6 +48,8 @@ pub enum DiffProfile {
     MyersMinimal,
     Patience,
     Histogram,
+    /// Deletion-preferred minimal edits with a compact, bounded Myers trace.
+    MyersCompact,
 }
 
 /// Whether bytes are compared independently or as newline-inclusive lines.
@@ -89,6 +98,15 @@ impl DiffOptions {
     }
 
     #[must_use]
+    pub const fn myers_compact_lines(limits: DiffLimits) -> Self {
+        Self {
+            profile: DiffProfile::MyersCompact,
+            granularity: SequenceGranularity::Lines,
+            limits,
+        }
+    }
+
+    #[must_use]
     pub const fn patience_lines(limits: DiffLimits) -> Self {
         Self {
             profile: DiffProfile::Patience,
@@ -114,6 +132,8 @@ pub enum DiffAlgorithm {
     MyersLinearRefinement,
     PatienceAnchored,
     HistogramAnchored,
+    /// Only the D + 1 reachable parity diagonals are retained in trace row D.
+    MyersCompactTrace,
 }
 
 /// An exact byte and unit interval in one input sequence.
@@ -265,6 +285,10 @@ pub enum DiffError {
     Cancelled,
     ArithmeticOverflow,
     MalformedScript,
+    /// A bounded scratch allocation could not reserve the requested elements.
+    AllocationFailed {
+        requested: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -480,6 +504,16 @@ fn diff_inner(
     budget.checkpoint()?;
     let (atoms, algorithm) = match options.profile {
         DiffProfile::MyersMinimal => minimal_atoms(
+            &old_tokens,
+            0,
+            old_tokens.tokens.len(),
+            &new_tokens,
+            0,
+            new_tokens.tokens.len(),
+            &options.limits,
+            &mut budget,
+        )?,
+        DiffProfile::MyersCompact => compact::minimal_atoms(
             &old_tokens,
             0,
             old_tokens.tokens.len(),

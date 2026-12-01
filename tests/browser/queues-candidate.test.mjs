@@ -79,7 +79,7 @@ test('preparation requires the exact recorded first queue entry and preserves ex
 });
 
 test('explicit merge profiles bind queue preparation through inspection', async () => {
-  for (const algorithm of ['sha1', 'sha256']) for (const profile of ['exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1']) {
+  for (const algorithm of ['sha1', 'sha256']) for (const profile of ['exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1']) {
     const f = queueFixture(algorithm, true);
     f.metadata.profile = profile; f.commitMetadata.profile = profile;
     if (profile === 'recursive-path-merge-v1') f.metadata.recursive_base = {
@@ -96,7 +96,7 @@ test('explicit merge profiles bind queue preparation through inspection', async 
     assert.ok(h.calls.every(value => value.headers['Idempotency-Key'] === undefined));
     const staged = await h.stage(); assert.equal(staged.body, f.commandForm);
     assert.equal(h.calls.some(value => value.path.endsWith('/land-candidate')), false);
-    for (const substituted of ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1'].filter(value => value !== profile)) {
+    for (const substituted of ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1'].filter(value => value !== profile)) {
       await assert.rejects(queuePreparationReply(response(f, { ...f.metadata, profile: substituted }), request(f), f.scope, webcrypto), /profile/);
     }
     h.client.disconnect();

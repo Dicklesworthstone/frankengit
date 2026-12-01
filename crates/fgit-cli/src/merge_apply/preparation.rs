@@ -18,7 +18,7 @@ use fgit_types::{GitHashAlgorithm, HeadGeneration, RefName, RepositoryId, Tenant
 
 use super::super::publication_support::{quote, set_once};
 
-pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local --profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1 --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
+pub(super) const USAGE: &str = "usage: fg merge prepare <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle> --trusted-local --profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1 --source-ref <branch> --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds> --message <message> [--method merge-commit|squash] [--object-format sha1|sha256]";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct Options {
@@ -40,7 +40,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     }
     if arguments == ["prepare", "--help"] {
         println!(
-            "{USAGE}\n\nSelect path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, or builtin-attributes-v1 for path merging with stable, bounded built-in .gitattributes rules. Applicable external drivers and unsupported attribute syntax refuse. Select recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses; conflicting ancestor merges refuse. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
+            "{USAGE}\n\nSelect path-v1 for the legacy path merge, exact-renames-v1 for unique content-identical moves, or builtin-attributes-v1 for path merging with stable, bounded built-in .gitattributes rules. Applicable external drivers and unsupported attribute syntax refuse. Select recursive-path-merge-v1 for clean recursive comparison trees with real ancestry witnesses; conflicting ancestor merges refuse. Select compact-path-merge-v1 for exact-path merging with bounded compact Myers line alignment. No Git ort equivalence, rename heuristics, external programs or hooks are implied. Conflicts produce JSON and no bundle. Repository state is never changed."
         );
         return Ok(());
     }
@@ -209,6 +209,7 @@ const fn profile_name(profile: MergeProfile) -> &'static str {
         MergeProfile::ExactRenamesV1 => "exact-renames-v1",
         MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
         MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+        MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
     }
 }
 pub(crate) fn render_recursive_base(base: &RecursiveMergeBase) -> String {
@@ -285,8 +286,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
                         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
                         "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
+                        "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
                         _ => return Err(
-                            "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1 or recursive-path-merge-v1"
+                            "--profile must be path-v1, exact-renames-v1, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1"
                                 .to_owned(),
                         ),
                     };
@@ -333,7 +335,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         );
     }
     let profile = profile.ok_or(
-        "--profile is required; select path-v1, exact-renames-v1, builtin-attributes-v1 or recursive-path-merge-v1 explicitly",
+        "--profile is required; select path-v1, exact-renames-v1, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1 explicitly",
     )?;
     let incoming = incoming.ok_or("--source-ref is required")?;
     if target == incoming
@@ -525,7 +527,11 @@ mod tests {
             ("path-v1", MergeProfile::PathMergeV1),
             ("exact-renames-v1", MergeProfile::ExactRenamesV1),
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
-            ("recursive-path-merge-v1", MergeProfile::RecursivePathMergeV1),
+            (
+                "recursive-path-merge-v1",
+                MergeProfile::RecursivePathMergeV1,
+            ),
+            ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
         ] {
             let mut selected = args();
             let at = selected.iter().position(|arg| arg == "--profile").unwrap();
@@ -544,6 +550,8 @@ mod tests {
             "attributes",
             "builtin-attributes-v2",
             "builtin-attributes-v1 ",
+            "compact-path-merge-v2",
+            "compact-path-merge-v1 ",
         ] {
             let mut invalid = args();
             let at = invalid.iter().position(|arg| arg == "--profile").unwrap();

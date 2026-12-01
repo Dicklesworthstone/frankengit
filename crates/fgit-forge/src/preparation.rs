@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_diff::{
     AncestryQueryWork, CommitGraph, ContentMergeError, ContentMergeOptions, ContentMergeOutcome,
-    MergeBaseError, MergeBaseLimits, MergeBaseQueryResult, MergeBaseResult, MergeCancellation,
-    ParentSet, frontier_merge_bases_all, merge_content_with_cancellation,
+    DiffProfile, MergeBaseError, MergeBaseLimits, MergeBaseQueryResult, MergeBaseResult,
+    MergeCancellation, ParentSet, frontier_merge_bases_all, merge_content_with_cancellation,
 };
 use fgit_types::{GitHashAlgorithm, GitOid};
 
@@ -44,6 +44,10 @@ pub enum MergeProfile {
     /// of multiple best common ancestors. The other profiles keep their unique
     /// base requirement. Never uses an empty or arbitrarily chosen ancestor.
     RecursivePathMergeV1,
+    /// Exact-path merging with compact active-diagonal Myers traces. This has
+    /// the same trace tie-break as PathMergeV1, but its trace budget selects a
+    /// different refinement boundary, so callers must opt into this profile.
+    CompactPathMergeV1,
 }
 
 /// Parent shape is independent of the tree merge profile. Squash retains the
@@ -433,7 +437,7 @@ pub fn prepare_merge_with_options<S: MergeObjectSource>(
     {
         return Err(PreparationError::ObjectFormat);
     }
-    let mut planner = Planner::new(source, format, limits);
+    let mut planner = Planner::with_profile(source, format, limits, profile);
     let recursive_base = if profile == MergeProfile::RecursivePathMergeV1 {
         Some(recursive_base::select(
             source,
@@ -481,7 +485,9 @@ pub fn prepare_merge_with_options<S: MergeObjectSource>(
     let our_tree = source.commit(target)?.tree;
     let their_tree = source.commit(incoming)?.tree;
     let tree = match profile {
-        MergeProfile::PathMergeV1 | MergeProfile::RecursivePathMergeV1 => {
+        MergeProfile::PathMergeV1
+        | MergeProfile::RecursivePathMergeV1
+        | MergeProfile::CompactPathMergeV1 => {
             planner.directory(Some(base_tree), our_tree, their_tree, &[], 0, false)?
         }
         MergeProfile::ExactRenamesV1 => {
@@ -596,6 +602,7 @@ struct Planner<'a, S> {
     source: &'a S,
     format: GitHashAlgorithm,
     limits: PreparationLimits,
+    content_diff_profile: DiffProfile,
     entries: usize,
     content_merges: usize,
     // Construction work is never refunded when rename alignment discards a
@@ -613,10 +620,23 @@ struct Planner<'a, S> {
 
 impl<'a, S: MergeObjectSource> Planner<'a, S> {
     const fn new(source: &'a S, format: GitHashAlgorithm, limits: PreparationLimits) -> Self {
+        Self::with_profile(source, format, limits, MergeProfile::PathMergeV1)
+    }
+
+    const fn with_profile(
+        source: &'a S,
+        format: GitHashAlgorithm,
+        limits: PreparationLimits,
+        profile: MergeProfile,
+    ) -> Self {
         Self {
             source,
             format,
             limits,
+            content_diff_profile: match profile {
+                MergeProfile::CompactPathMergeV1 => DiffProfile::MyersCompact,
+                _ => DiffProfile::MyersMinimal,
+            },
             entries: 0,
             content_merges: 0,
             emitted_objects: 0,
@@ -948,6 +968,7 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
                 return self.conflict(path, ConflictKind::Binary, base, ours, theirs);
             }
             let mut options = ContentMergeOptions::default();
+            options.profile.diff_options.profile = self.content_diff_profile;
             options.limits.max_input_bytes = self.limits.max_text_bytes;
             options.limits.max_output_bytes = self.limits.max_text_bytes;
             options.limits.max_hunks = 4096;

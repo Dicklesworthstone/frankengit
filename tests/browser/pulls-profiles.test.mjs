@@ -11,7 +11,7 @@ import { token, reviewer, page, show, json, options, webcrypto, deferred } from 
 import { fakeDocument, until } from './helpers/pulls-workflow-fixture.mjs';
 
 const recursiveProfile = 'recursive-path-merge-v1';
-const profiles = ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', recursiveProfile];
+const profiles = ['path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1', recursiveProfile, 'compact-path-merge-v1'];
 const commitMetadata = { author: 'Test <test@example.invalid>', committer: 'Test <test@example.invalid>', timestamp: 1, message: 'Exact candidate\n' };
 const response = (f, metadata) => ({ status: 200, type: f.type, value: f.mixed(metadata) });
 function preparationMetadata(f, profile, singleton = false) {
@@ -196,6 +196,7 @@ test('recursive profile is selectable in both served pages and retains preparati
   for (const name of ['pulls', 'queues']) {
     const html = await readFile(new URL(`../../crates/fgit-node/src/smart_http/server/browser/${name}.html`, import.meta.url), 'utf8');
     assert.match(html, /<option value="recursive-path-merge-v1">Recursive path merge \(multiple merge bases\)<\/option>/);
+    assert.match(html, /<option value="compact-path-merge-v1">Compact Myers path merge<\/option>/);
   }
   const h = await mounted(); h.select(recursiveProfile); h.submit();
   await until(() => h.ui.client.candidate && !h.node('prepare-candidate').disabled);
@@ -213,27 +214,31 @@ test('recursive profile is selectable in both served pages and retains preparati
 });
 
 test('mounted selector sends the chosen profile and changing it invalidates inspected work', async () => {
-  const h = await mounted(); assert.equal(h.node('candidate-profile').value, 'path-merge-v1');
-  h.select('builtin-attributes-v1'); h.submit();
-  await until(() => h.ui.client.candidate && !h.node('prepare-candidate').disabled);
-  assert.equal(new URLSearchParams(h.calls.find(call => call.path.endsWith('/prepare')).body).get('profile'), 'builtin-attributes-v1');
-  assert.equal(h.node('review-stage').disabled, false); assert.equal(h.ui.client.pending, null);
-  h.select('path-merge-v1');
-  assert.equal(h.ui.client.candidate, null); assert.equal(h.node('review-stage').disabled, true);
-  h.ui.disconnect();
+  for (const profile of ['builtin-attributes-v1', 'compact-path-merge-v1']) {
+    const h = await mounted(); assert.equal(h.node('candidate-profile').value, 'path-merge-v1');
+    h.select(profile); h.submit();
+    await until(() => h.ui.client.candidate && !h.node('prepare-candidate').disabled);
+    assert.equal(new URLSearchParams(h.calls.find(call => call.path.endsWith('/prepare')).body).get('profile'), profile);
+    assert.equal(h.node('review-stage').disabled, false); assert.equal(h.ui.client.pending, null);
+    h.select('path-merge-v1');
+    assert.equal(h.ui.client.candidate, null); assert.equal(h.node('review-stage').disabled, true);
+    h.ui.disconnect();
+  }
 });
 
 test('mounted non-path conflicts hide resolution until a new direct-path preparation is requested', async () => {
-  const h = await mounted({ conflicted: true }); h.select('builtin-attributes-v1'); h.submit();
-  await until(() => h.node('candidate').textContent.includes('Preparation: conflicted') && !h.node('prepare-candidate').disabled);
-  assert.equal(h.ui.client.conflict, null); assert.equal(h.node('resolution').hidden, true);
-  assert.equal(h.node('resolve-candidate').disabled, true); assert.equal(h.node('resolution-paths').textContent, '');
-  assert.match(h.node('status').textContent, /resolution is unavailable/);
-  h.select('path-merge-v1'); assert.equal(h.ui.client.conflict, null); h.submit();
-  await until(() => h.ui.client.conflict && !h.node('prepare-candidate').disabled);
-  assert.equal(h.node('resolution').hidden, false); assert.equal(h.node('resolve-candidate').disabled, false);
-  assert.equal(h.calls.filter(call => call.path.endsWith('/prepare')).length, 2);
-  assert.equal(h.calls.some(call => call.path.endsWith('/resolve')), false); h.ui.disconnect();
+  for (const profile of ['builtin-attributes-v1', 'compact-path-merge-v1']) {
+    const h = await mounted({ conflicted: true }); h.select(profile); h.submit();
+    await until(() => h.node('candidate').textContent.includes('Preparation: conflicted') && !h.node('prepare-candidate').disabled);
+    assert.equal(h.ui.client.conflict, null); assert.equal(h.node('resolution').hidden, true);
+    assert.equal(h.node('resolve-candidate').disabled, true); assert.equal(h.node('resolution-paths').textContent, '');
+    assert.match(h.node('status').textContent, /resolution is unavailable/);
+    h.select('path-merge-v1'); assert.equal(h.ui.client.conflict, null); h.submit();
+    await until(() => h.ui.client.conflict && !h.node('prepare-candidate').disabled);
+    assert.equal(h.node('resolution').hidden, false); assert.equal(h.node('resolve-candidate').disabled, false);
+    assert.equal(h.calls.filter(call => call.path.endsWith('/prepare')).length, 2);
+    assert.equal(h.calls.some(call => call.path.endsWith('/resolve')), false); h.ui.disconnect();
+  }
 });
 
 test('changing the mounted profile aborts pending inspection and rejects its late completion', async () => {

@@ -78,7 +78,11 @@ fn opt_in_profiles_apply_to_the_exact_ordered_prefix() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for (name, profile) in [
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
-            ("recursive-path-merge-v1", MergeProfile::RecursivePathMergeV1),
+            (
+                "recursive-path-merge-v1",
+                MergeProfile::RecursivePathMergeV1,
+            ),
+            ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
         ] {
             let bytes = form(format, 2);
             let mut expected = parse(bytes.as_bytes(), format, incarnation()).unwrap();

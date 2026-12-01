@@ -77,9 +77,12 @@ identity.
 `method` defaults to `merge-commit`, the only accepted queue preparation method.
 The candidate records target then source as its two ordered parents. Squash and
 fast-forward selectors are refused. `merge_profile` defaults to `path-merge-v1`;
-`exact-renames-v1` is also available and recognizes the native planner's unique
-exact-content regular-file moves. Neither profile runs external merge drivers,
-hooks or repository commands.
+the explicit alternatives are `exact-renames-v1`, `builtin-attributes-v1`,
+`recursive-path-merge-v1`, and
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile uses
+bounded compact Myers line alignment while preserving the exact queue and PR
+coordinates. Preparation metadata retains the selected profile. None runs
+external merge drivers, hooks or repository commands.
 
 After the MCP initialization handshake, the following is a complete preparation
 call template. Replace every angle-bracket placeholder with actual observations

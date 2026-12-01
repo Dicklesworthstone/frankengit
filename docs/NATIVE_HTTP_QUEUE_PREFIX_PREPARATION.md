@@ -40,7 +40,7 @@ Content type is `application/x-www-form-urlencoded`, optionally with
 | `entry_count` | Canonical decimal integer from 1 through 16. |
 | `author`, `committer`, `timestamp` | Explicit native commit identities and positive timestamp; offset is `+0000`. |
 | `message` or `message_hex` | Exactly one encoding of the nonempty message, at most 64 KiB decoded, without NUL. |
-| `profile` | Optional `path-merge-v1` or `exact-renames-v1`; default is `path-merge-v1`. |
+| `profile` | Optional `path-merge-v1`, `exact-renames-v1`, `builtin-attributes-v1`, `recursive-path-merge-v1`, or [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md); default is `path-merge-v1`. |
 | `method` | Optional `merge-commit`, the only supported method. |
 
 For each zero-based index `i`, supply all four coordinates below. For two PRs,

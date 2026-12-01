@@ -208,6 +208,36 @@ fn real_two_pr_prefix_preserves_original_subjects_and_exports_one_deterministic_
         assert_ne!(recursive.preparation_id, Some(id));
         assert_ne!(recursive.preparation_id, renamed.preparation_id);
         assert_ne!(recursive.preparation_id, attributes.preparation_id);
+        let compact = prepare(
+            &f,
+            2,
+            &entries,
+            &RefVisibility::new(),
+            MergeProfile::CompactPathMergeV1,
+        )
+        .unwrap();
+        assert_eq!(compact.outcome, prepared.outcome);
+        assert_eq!(compact.bundle, prepared.bundle);
+        for previous in [
+            Some(id),
+            renamed.preparation_id,
+            attributes.preparation_id,
+            recursive.preparation_id,
+        ] {
+            assert_ne!(compact.preparation_id, previous);
+        }
+        assert_eq!(
+            prepare(
+                &f,
+                2,
+                &entries,
+                &RefVisibility::new(),
+                MergeProfile::CompactPathMergeV1,
+            )
+            .unwrap()
+            .preparation_id,
+            compact.preparation_id
+        );
         assert_eq!(
             prepare(
                 &f,

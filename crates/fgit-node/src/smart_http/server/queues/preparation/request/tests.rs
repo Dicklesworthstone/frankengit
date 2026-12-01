@@ -57,7 +57,11 @@ fn opt_in_profiles_keep_exact_queue_and_pull_coordinates() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for (name, profile) in [
             ("builtin-attributes-v1", MergeProfile::BuiltinAttributesV1),
-            ("recursive-path-merge-v1", MergeProfile::RecursivePathMergeV1),
+            (
+                "recursive-path-merge-v1",
+                MergeProfile::RecursivePathMergeV1,
+            ),
+            ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
         ] {
             let bytes = form(format);
             let mut expected = parse(bytes.as_bytes(), format, incarnation()).unwrap();

@@ -47,6 +47,11 @@ path-specific attribute rules. Select
 ancestors when their recursive comparison merges are clean. These are separate
 profiles; none implies another engine's merge semantics.
 
+Select [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md) for exact-path merging
+with compact Myers traces. It admits larger sparse edits within the existing
+trace and work ceilings while retaining the unique-base requirement. The
+legacy path profile remains available with its original refinement threshold.
+
 The target and source must be distinct fully qualified branch names. Missing
 and hidden refs share one refusal, and caller visibility can only narrow the
 authenticated repository policy. Every original object read must belong to

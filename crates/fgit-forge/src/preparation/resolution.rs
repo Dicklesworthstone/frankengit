@@ -264,6 +264,7 @@ pub fn prepare_resolved_merge_with_style<S: MergeObjectSource>(
         source,
         format,
         limits,
+        content_diff_profile: fgit_diff::DiffProfile::MyersMinimal,
         entries: 0,
         content_merges: 0,
         emitted_objects: 0,

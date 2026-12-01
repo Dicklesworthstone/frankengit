@@ -133,6 +133,7 @@ impl<'a> Request<'a> {
             Some("exact-renames-v1") => MergeProfile::ExactRenamesV1,
             Some("builtin-attributes-v1") => MergeProfile::BuiltinAttributesV1,
             Some("recursive-path-merge-v1") => MergeProfile::RecursivePathMergeV1,
+            Some("compact-path-merge-v1") => MergeProfile::CompactPathMergeV1,
             Some(_) => return Err(ApiError::bad("unsupported_merge_profile")),
         };
         let style = match fields.remove("method").as_deref() {
@@ -672,6 +673,8 @@ mod tests {
                 "exact-renames-v1+",
                 "exact-renames-v1%00",
                 "exact-renames-v1%2Cpath-merge-v1",
+                "compact-path-merge-v2",
+                "compact-path-merge-v1+",
             ] {
                 let invalid = base.clone() + "&profile=" + value;
                 let error = request(false)
@@ -724,7 +727,12 @@ mod tests {
                 "duplicate_field"
             );
         }
-        for profile in ["path-merge-v1", "exact-renames-v1", "recursive-path-merge-v1"] {
+        for profile in [
+            "path-merge-v1",
+            "exact-renames-v1",
+            "recursive-path-merge-v1",
+            "compact-path-merge-v1",
+        ] {
             let bytes = form(format)
                 + &format!(
                     "&merge_base={}&resolution=61:ours&profile={profile}",
@@ -751,7 +759,11 @@ mod tests {
                 for (profile, expected_profile) in [
                     ("path-merge-v1", MergeProfile::PathMergeV1),
                     ("exact-renames-v1", MergeProfile::ExactRenamesV1),
-                    ("recursive-path-merge-v1", MergeProfile::RecursivePathMergeV1),
+                    (
+                        "recursive-path-merge-v1",
+                        MergeProfile::RecursivePathMergeV1,
+                    ),
+                    ("compact-path-merge-v1", MergeProfile::CompactPathMergeV1),
                 ] {
                     let bytes = form(format) + &format!("&profile={profile}&method={method}");
                     let parsed = request(false).command(bytes.as_bytes(), format).unwrap();

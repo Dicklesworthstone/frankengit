@@ -78,6 +78,7 @@ pub(super) fn configuration(args: &Object, format: GitHashAlgorithm) -> Result<I
         "exact-renames-v1" => MergeProfile::ExactRenamesV1,
         "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
         "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
+        "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
         _ => return Err(ToolError::invalid("invalid_merge_profile")),
     };
     let style = match string(args, "method")?.unwrap_or("merge-commit") {
@@ -124,6 +125,7 @@ pub(super) fn properties(operation: &str) -> Object {
                     text("exact-renames-v1"),
                     text("builtin-attributes-v1"),
                     text("recursive-path-merge-v1"),
+                    text("compact-path-merge-v1"),
                 ]),
             ),
         ]),
@@ -201,6 +203,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 MergeProfile::ExactRenamesV1 => "exact-renames-v1",
                 MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
                 MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+                MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
             }),
         ),
         ("method".into(), text(merge_method_name(input.style))),
@@ -429,7 +432,12 @@ fn render_recursive_base(
     {
         return Err(invalid_report());
     }
-    for id in receipt.bases.iter().copied().chain(std::iter::once(receipt.tree)) {
+    for id in receipt
+        .bases
+        .iter()
+        .copied()
+        .chain(std::iter::once(receipt.tree))
+    {
         check_oid(id, format)?;
     }
     result.insert(
@@ -491,9 +499,9 @@ pub(super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
         NodeWorkspaceRefusal::MergePreparation(PreparationError::MultipleMergeBases(_)) => {
             ToolError::failed("multiple_merge_bases")
         }
-        NodeWorkspaceRefusal::MergePreparation(PreparationError::RecursiveBaseConflict { .. }) => {
-            ToolError::failed("recursive_merge_base_conflict")
-        }
+        NodeWorkspaceRefusal::MergePreparation(PreparationError::RecursiveBaseConflict {
+            ..
+        }) => ToolError::failed("recursive_merge_base_conflict"),
         NodeWorkspaceRefusal::MergePreparation(error) if error.is_resource_limit() => {
             ToolError::failed("resource_limit")
         }

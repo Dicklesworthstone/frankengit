@@ -23,16 +23,17 @@ const FORMATS: [GitHashAlgorithm; 2] = [GitHashAlgorithm::Sha1, GitHashAlgorithm
 
 #[test]
 fn http_prefix_exports_large_exact_native_artifacts_without_staging_or_landing() {
-    for format in FORMATS {
+    for (format, profile) in [
+        (GitHashAlgorithm::Sha1, "path-merge-v1"),
+        (GitHashAlgorithm::Sha256, "exact-renames-v1"),
+        (GitHashAlgorithm::Sha1, "compact-path-merge-v1"),
+        (GitHashAlgorithm::Sha256, "compact-path-merge-v1"),
+    ] {
         let mut f = Fixture::new(format, false, true);
         let message = large_message();
         for entry in &mut f.entries {
             entry.metadata.message = message.clone();
         }
-        let profile = match format {
-            GitHashAlgorithm::Sha1 => "path-merge-v1",
-            GitHashAlgorithm::Sha256 => "exact-renames-v1",
-        };
         let body = f.form(&f.entries, 2, profile);
         let before = native::state(f.native.node());
         let server = f.start(2, true);

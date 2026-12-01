@@ -121,8 +121,11 @@ subject decoder. The metadata open/update routes keep their separate grammar.
 Two optional fields select independent construction semantics. `method` accepts
 `merge-commit` (the default) or `squash`. A merge commit records the ordered
 target/source parents; a squash commit records only the exact target parent and
-keeps the merged tree. `profile` accepts `path-merge-v1` (the default) or
-`exact-renames-v1`. Either tree profile supports either method. Unknown methods,
+keeps the merged tree. `profile` defaults to `path-merge-v1`; explicit alternatives
+are `exact-renames-v1`, `builtin-attributes-v1`, `recursive-path-merge-v1`, and
+[`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile uses
+bounded compact Myers line alignment for exact-path merges. Each tree profile
+supports either method, and the response retains the selected profile. Unknown methods,
 empty values and duplicate selectors are refused. Neither method silently
 becomes a fast-forward. The separate `/resolve` endpoint accepts the same
 optional `method` and retains the existing `PathMergeV1` conflict oracle;

@@ -57,9 +57,11 @@ pub(super) fn finish(
                     plan.objects.len(),
                     bundle.len(),
                     quote(&preparation.output.to_string_lossy()),
-                    plan.recursive_base.as_ref().map_or_else(String::new, |base| {
-                        format!(",{}", render_recursive_base(base))
-                    }),
+                    plan.recursive_base
+                        .as_ref()
+                        .map_or_else(String::new, |base| {
+                            format!(",{}", render_recursive_base(base))
+                        }),
                 ),
                 Some(bundle),
             )
@@ -129,6 +131,7 @@ pub(super) fn finish(
             MergeProfile::ExactRenamesV1 => "exact-renames-v1",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+            MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
         }),
         quote(outcome),
         bundle.is_some(),

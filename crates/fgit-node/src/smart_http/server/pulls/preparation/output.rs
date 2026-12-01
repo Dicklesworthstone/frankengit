@@ -363,6 +363,7 @@ fn build_inner(
             MergeProfile::ExactRenamesV1 => "exact-renames-v1",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
+            MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
         }),
         quote(match style {
             MergeCommitStyle::TwoParent => "merge-commit",
@@ -662,7 +663,8 @@ mod tests {
         use fgit_types::GitHashAlgorithm;
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
             let oid = |byte: u8| {
-                GitOid::from_hex(format, &format!("{byte:02x}").repeat(format.digest_len())).unwrap()
+                GitOid::from_hex(format, &format!("{byte:02x}").repeat(format.digest_len()))
+                    .unwrap()
             };
             let base = oid(1);
             let receipt = RecursiveMergeBase {
@@ -671,30 +673,62 @@ mod tests {
             };
             let mut out = String::from("{");
             append_recursive_base(
-                &mut out, MergeProfile::RecursivePathMergeV1, base, Some(&receipt), &mut || true,
-            ).unwrap();
-            assert_eq!(out, format!(
-                "{{\"recursive_base\":{{\"bases\":[\"{}\",\"{}\"],\"tree\":\"{}\"}},",
-                base, oid(2), oid(3),
-            ));
+                &mut out,
+                MergeProfile::RecursivePathMergeV1,
+                base,
+                Some(&receipt),
+                &mut || true,
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "{{\"recursive_base\":{{\"bases\":[\"{}\",\"{}\"],\"tree\":\"{}\"}},",
+                    base,
+                    oid(2),
+                    oid(3),
+                )
+            );
             for profile in [
                 MergeProfile::PathMergeV1,
                 MergeProfile::ExactRenamesV1,
                 MergeProfile::BuiltinAttributesV1,
+                MergeProfile::CompactPathMergeV1,
             ] {
                 let mut legacy = String::from("original prefix");
                 append_recursive_base(&mut legacy, profile, base, None, &mut || true).unwrap();
                 assert_eq!(legacy, "original prefix");
-                assert!(append_recursive_base(
-                    &mut String::new(), profile, base, Some(&receipt), &mut || true,
-                ).is_err());
+                assert!(
+                    append_recursive_base(
+                        &mut String::new(),
+                        profile,
+                        base,
+                        Some(&receipt),
+                        &mut || true,
+                    )
+                    .is_err()
+                );
             }
-            assert!(append_recursive_base(
-                &mut String::new(), MergeProfile::RecursivePathMergeV1, base, None, &mut || true,
-            ).is_err());
-            assert!(append_recursive_base(
-                &mut String::new(), MergeProfile::RecursivePathMergeV1, base, Some(&receipt), &mut || false,
-            ).is_err());
+            assert!(
+                append_recursive_base(
+                    &mut String::new(),
+                    MergeProfile::RecursivePathMergeV1,
+                    base,
+                    None,
+                    &mut || true,
+                )
+                .is_err()
+            );
+            assert!(
+                append_recursive_base(
+                    &mut String::new(),
+                    MergeProfile::RecursivePathMergeV1,
+                    base,
+                    Some(&receipt),
+                    &mut || false,
+                )
+                .is_err()
+            );
             for bases in [
                 vec![],
                 vec![oid(2)],
@@ -702,11 +736,20 @@ mod tests {
                 vec![base, base],
                 vec![base; PreparationLimits::default().max_commits + 1],
             ] {
-                let malformed = RecursiveMergeBase { bases, tree: receipt.tree };
-                assert!(append_recursive_base(
-                    &mut String::new(), MergeProfile::RecursivePathMergeV1, base,
-                    Some(&malformed), &mut || true,
-                ).is_err());
+                let malformed = RecursiveMergeBase {
+                    bases,
+                    tree: receipt.tree,
+                };
+                assert!(
+                    append_recursive_base(
+                        &mut String::new(),
+                        MergeProfile::RecursivePathMergeV1,
+                        base,
+                        Some(&malformed),
+                        &mut || true,
+                    )
+                    .is_err()
+                );
             }
             let other_format = if format == GitHashAlgorithm::Sha1 {
                 GitHashAlgorithm::Sha256
@@ -715,12 +758,19 @@ mod tests {
             };
             let wrong_tree = RecursiveMergeBase {
                 bases: receipt.bases.clone(),
-                tree: GitOid::from_hex(other_format, &"01".repeat(other_format.digest_len())).unwrap(),
+                tree: GitOid::from_hex(other_format, &"01".repeat(other_format.digest_len()))
+                    .unwrap(),
             };
-            assert!(append_recursive_base(
-                &mut String::new(), MergeProfile::RecursivePathMergeV1, base,
-                Some(&wrong_tree), &mut || true,
-            ).is_err());
+            assert!(
+                append_recursive_base(
+                    &mut String::new(),
+                    MergeProfile::RecursivePathMergeV1,
+                    base,
+                    Some(&wrong_tree),
+                    &mut || true,
+                )
+                .is_err()
+            );
         }
     }
 
