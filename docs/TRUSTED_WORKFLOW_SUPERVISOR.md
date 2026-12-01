@@ -172,6 +172,17 @@ with the explicit endpoint, credential and trust options in the
 [check-outcome recovery guide](WORKFLOW_CHECK_OUTCOME_RECOVERY.md). The recovery
 command selects the original publisher from the saved supervisor binding.
 
+After publisher ownership is available, explicit `resume` can finish the
+original saved requests with the original principal and keys.
+
+```sh
+node scripts/fg_workflow_checks.mjs resume \
+  --supervisor-config /srv/ci/supervisor.json --lane main --trusted-local
+```
+
+Resume leaves supervisor and watcher locks in place. It uses the saved
+publication plan and keeps the original workflow execution and journal pins.
+
 Changing the lane set requires stopping the old supervisor and selecting a new,
 empty supervisor directory while retaining the original lane directories and
 configuration. Do not run a second watcher or publisher service for the same

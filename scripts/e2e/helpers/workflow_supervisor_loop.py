@@ -150,7 +150,18 @@ for fmt in ('sha1', 'sha256'):
         return outcome['repository_incarnation_id']
     call(fmt + '-init', [binary, 'init', store, tenant, repository, fmt], native=True)
     incarnation = import_revision(GOOD, 1)
-    watch = {'schema': 'frankengit-workflow-watch-v1', 'fg': str(binary), 'storage_root': str(store),
+    drop_publish_reply = base / 'drop-publish-reply'
+    launcher = base / 'fg-publication-reply-fault'
+    launcher.write_text(
+        f"#!{pathlib.Path(sys.executable).resolve()}\n"
+        "import os, sys\n"
+        f"if sys.argv[1:3] == ['workflow', 'publish'] and os.path.exists({str(drop_publish_reply)!r}):\n"
+        "    with open('/dev/full', 'wb') as sink:\n"
+        "        os.dup2(sink.fileno(), 1)\n"
+        f"os.execv({str(binary)!r}, [{str(binary)!r}, *sys.argv[1:]])\n"
+    )
+    launcher.chmod(0o700)
+    watch = {'schema': 'frankengit-workflow-watch-v1', 'fg': str(launcher), 'storage_root': str(store),
              'tenant_id': tenant, 'repository_id': repository, 'repository_incarnation': incarnation, 'object_format': fmt,
              'ref_hex': b'refs/heads/main'.hex(), 'workflow_directory_hex': b'.github/workflows'.hex(),
              'input_prefixes_hex': [b'.github'.hex(), b'src'.hex()], 'event': 'push', 'state_directory': str(base / 'watch'),
@@ -273,10 +284,10 @@ for fmt in ('sha1', 'sha256'):
         assert page['found'] and page['complete'] and page['source_current'] and page['source_tip'] == tip
         assert page['repository_incarnation'] == incarnation
         return page
-    def publish_recovered(label):
+    def publish_recovered(label, action='once', expected=0, extra=()):
         return [json.loads(line) for line in call(fmt + '-' + label, [
-            'node', publisher_cli, 'once', '--supervisor-config', config_path, '--lane', 'main', '--trusted-local'
-        ]).splitlines()]
+            'node', publisher_cli, action, '--supervisor-config', config_path, '--lane', 'main', '--trusted-local', *extra
+        ], expected=expected).splitlines()]
     before_crash = canonical_checks('before-supervisor-crash')
     assert before_crash['checks'] == []
     commands += 1
@@ -342,13 +353,54 @@ for fmt in ('sha1', 'sha256'):
             hidden.rename(path)
     assert canonical_checks('reconciled-run-still-has-no-checks') == before_crash
 
-    *observations, published = publish_recovered('publish-reconciled-run')
-    assert published['publications'] == len(observations) == 4
+    # Let native admission commit the first check, then lose its stdout. The
+    # existing publisher start record must preserve exactly that request.
+    drop_publish_reply.touch()
+    try:
+        rejected_reply = publish_recovered('lose-original-publication-reply', expected=3)
+        assert rejected_reply == []
+    finally:
+        drop_publish_reply.unlink()
+    lost_reply = canonical_checks('committed-check-without-reply')
+    first_check, = lost_reply['checks']
+    committed_head = call(fmt + '-authority-before-resume', [binary, 'at', store, tenant, repository, 'latest'], native=True)
+    original_plan, = [path for path in (base / 'publication').glob('plan-*.json') if path.name not in publication_before]
+    plan_bytes = original_plan.read_bytes()
+    plan = json.loads(plan_bytes)
+    assert directory.name == 'dispatch-' + plan['watch_id'][:32]
+    first_job = plan['jobs'][0]
+    assert first_check['job'] == first_job['job'] and first_check['publisher'] == principal
+    pending = operator('status', expected=2)['lanes'][0]['publication']
+    assert pending['committed'] == 12 and pending['pending'] == 4 and pending['unknown'] == 1
+    start_path = base / 'publication' / f'started-{plan["watch_id"]}-000.json'
+    start_bytes = start_path.read_bytes()
+    assert not (base / 'publication' / f'terminal-{plan["watch_id"]}-000.json').exists()
+
+    assert publish_recovered('once-refuses-unresolved-publication', expected=3) == []
+    unresolved = snapshot(base / 'publication')
+    publisher_lock = base / 'publication/owner.lock'
+    publisher_lock.mkdir(mode=0o700)
+    try:
+        publisher_inode = publisher_lock.stat().st_ino
+        assert publish_recovered('resume-refuses-held-publisher', 'resume', expected=2) == []
+        assert publisher_lock.stat().st_ino == publisher_inode
+        assert snapshot(base / 'publication') == unresolved
+    finally:
+        publisher_lock.rmdir()
+
+    resumed, progress = publish_recovered('resume-original-publication', 'resume', expected=3,
+                                         extra=['--max-publications', '1'])
+    assert resumed['outcome'] == 'committed' and resumed['check_id'] == first_check['id']
+    assert resumed['watch_id'] == plan['watch_id'] and resumed['job'] == first_job['job']
+    assert progress['publications'] == 1 and progress['limit_reached']
+    assert canonical_checks('exact-retry-preserves-first-check') == lost_reply
+    assert call(fmt + '-authority-after-exact-retry', [binary, 'at', store, tenant, repository, 'latest'], native=True) == committed_head
+
+    *observations, published = publish_recovered('resume-remaining-saved-jobs', 'resume')
+    assert published['publications'] == len(observations) == 3
     assert sum(run['committed'] for run in published['runs']) == 16
     assert not published['execution_retried'] and all(row['outcome'] == 'committed' for row in observations)
-    original_plan, = [path for path in (base / 'publication').glob('plan-*.json') if path.name not in publication_before]
-    plan = json.loads(original_plan.read_bytes())
-    assert directory.name == 'dispatch-' + plan['watch_id'][:32]
+    assert original_plan.read_bytes() == plan_bytes and start_path.read_bytes() == start_bytes
     original_report = json.loads((directory / 'report.json').read_bytes())
     original_run, = original_report['runs']
     job_outcomes = {job['id']: job['outcome'] for job in original_run['execution']['jobs']}
@@ -401,6 +453,7 @@ for fmt in ('sha1', 'sha256'):
                   'required_native_finalization_under_retained_owner': True,
                   'publication_backpressure': True, 'supervisor_sigkill_reconciled': True, 'source_and_binary_free': True,
                   'retained_owner_preserved': True, 'no_reexecution_or_republication_during_reconciliation': True,
+                  'bound_resume_preserved_first_check_and_authority': True,
                   'reconciled_checks_published_once': len(original_check_ids), 'repeat_publications': repeated['publications']})
 (root / 'results.json').write_text(json.dumps({'top_level_commands': commands, 'direct_native_commands': native_commands,
     'operator_commands': operator_commands, 'cases': cases, 'native_peers_are_fixtures': False}, indent=2) + '\n')

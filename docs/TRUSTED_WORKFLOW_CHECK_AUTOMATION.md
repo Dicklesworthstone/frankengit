@@ -160,6 +160,18 @@ Original native markers, journals and referenced evidence must remain available.
 The original principal and watcher/publication configuration must remain stable.
 Changing them cannot silently create another retry namespace.
 
+For a supervised lane, select the original saved supervisor configuration and
+lane directly. The publisher acquires its own lock and uses the lane's retained
+principal, plans and journal pins.
+
+```sh
+node scripts/fg_workflow_checks.mjs resume \
+  --supervisor-config /srv/ci/supervisor.json --lane main --trusted-local
+```
+
+A held publisher lock blocks this operation. If only outcome-read credentials
+are available, use the [read-only recovery command](WORKFLOW_CHECK_OUTCOME_RECOVERY.md).
+
 A multi-job publication is not atomic: earlier jobs may be committed while later
 jobs remain unsent, unknown or refused. Status retains these distinctions. A
 known canonical terminal wins over late cancellation or native cleanup failure.
