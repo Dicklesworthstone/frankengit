@@ -57,6 +57,12 @@ pub(super) enum Action {
         check: CheckRequest,
         receipt: [u8; 32],
     },
+    PublishPatch {
+        check: CheckRequest,
+        receipt: [u8; 32],
+        publication: PublicationRequest,
+    },
+    RecoverPublication(PublicationRequest),
     Release {
         original: OriginalRequest,
         disposition: TaskReleaseDisposition,
@@ -74,6 +80,8 @@ impl Action {
             Self::RecoverPatch { .. } => "recover-patch",
             Self::CheckPatch(_) => "check-patch",
             Self::RecoverCheck { .. } => "recover-check",
+            Self::PublishPatch { .. } => "publish-patch",
+            Self::RecoverPublication(_) => "recover-publication",
             Self::Release { .. } => "release",
         }
     }
@@ -91,6 +99,14 @@ pub(super) struct CheckRequest {
     pub original: OriginalRequest,
     pub input: [u8; 32],
     pub tail: EffectJournalPosition,
+    pub spec: PathBuf,
+    pub expected_spec: [u8; 32],
+    pub approval: [u8; 32],
+}
+
+/// Separate operator approval for an exact checked source update.
+/// The independently retained specification also supplies passive recovery.
+pub(super) struct PublicationRequest {
     pub spec: PathBuf,
     pub expected_spec: [u8; 32],
     pub approval: [u8; 32],
@@ -181,6 +197,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             approval: commitment(required("--check-approval-root")?)?,
         })
     };
+    let publication = || -> Result<PublicationRequest, String> {
+        Ok(PublicationRequest {
+            spec: absolute(required("--publication-spec")?, "publication specification")?,
+            expected_spec: commitment(required("--expected-publication-spec")?)?,
+            approval: commitment(required("--publication-approval-root")?)?,
+        })
+    };
     let action = match operation {
         "create" => Action::Create {
             definition: absolute(required("--definition")?, "definition file")?,
@@ -226,6 +249,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             check: check()?,
             receipt: commitment(required("--expected-check-receipt")?)?,
         },
+        "publish-patch" => Action::PublishPatch {
+            check: check()?,
+            receipt: commitment(required("--expected-check-receipt")?)?,
+            publication: publication()?,
+        },
+        "recover-publication" => Action::RecoverPublication(publication()?),
         "release" => Action::Release {
             original: original()?,
             disposition: match required("--disposition")? {
@@ -318,6 +347,27 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-check-spec",
             "--check-approval-root",
             "--expected-check-receipt",
+        ]),
+        "publish-patch" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--check-spec",
+            "--expected-check-spec",
+            "--check-approval-root",
+            "--expected-check-receipt",
+            "--publication-spec",
+            "--expected-publication-spec",
+            "--publication-approval-root",
+        ]),
+        "recover-publication" => Ok(&[
+            "--publication-spec",
+            "--expected-publication-spec",
+            "--publication-approval-root",
         ]),
         "release" => Ok(&[
             "--request-file",

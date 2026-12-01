@@ -328,3 +328,11 @@ executed in this session**: the compiler was terminated with SIGKILL while
 building the pinned Asupersync dependency, before node/CLI type checking
 completed. Complete CLI/`OneNode` integration therefore remains unqualified.
 The passing module results do not substitute for this gate.
+
+## Publish a successfully checked candidate
+
+Use [native task publication](NATIVE_AGENT_TASK_PUBLICATION.md) for an explicitly
+approved source update of the exact checked candidate. `publish-patch` uses
+ordinary native admission; `recover-publication` resolves the original decision
+without rerunning checks or requiring the old execution artifacts. This separate
+operator approval does not resume the original run or close the task.

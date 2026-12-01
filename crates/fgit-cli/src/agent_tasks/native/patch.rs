@@ -4,8 +4,10 @@
 mod artifact;
 mod checks;
 mod custody;
+mod publication;
 mod spec;
 pub(super) use checks::{check, recover_check};
+pub(super) use publication::{publish, recover_publication};
 
 use super::options::{Options, OriginalRequest};
 use super::{Clock, Report, files, output};
@@ -31,9 +33,9 @@ use fgit_node::{
 use fgit_resource::{Grade, RegionId};
 use fgit_schema::json::{self, Value, number, object, text};
 use fgit_treefs::{TreeCapability, WorkspaceId};
-use fgit_types::{ByteCount, GitHashAlgorithm as Format};
 #[cfg(target_os = "linux")]
 use fgit_types::GitOid;
+use fgit_types::{ByteCount, GitHashAlgorithm as Format};
 use fgit_wire::visibility::RefVisibility;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -562,12 +564,24 @@ pub(super) fn recover(
     report: &mut Report,
 ) -> Result<(), String> {
     with_recovered_candidate(
-        node, request, clock, options, original, input, tail, report,
+        node,
+        request,
+        clock,
+        options,
+        original,
+        input,
+        tail,
+        report,
         |candidate, report| {
             let destination = files::Destination::prepare(bundle_output, &options.directory)?;
-            let node_root = node.storage_root().canonicalize().map_err(|error| error.to_string())?;
+            let node_root = node
+                .storage_root()
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
             if destination.path().starts_with(&node_root) {
-                return Err("recovered bundle must be exported outside the node's custody root".into());
+                return Err(
+                    "recovered bundle must be exported outside the node's custody root".into(),
+                );
             }
             clock.check(request)?;
             candidate.directory.check()?;
@@ -712,24 +726,28 @@ fn with_recovered_candidate(
     directory.check()?;
     task.verify_directory_binding(&options.directory)
         .map_err(|error| error.to_string())?;
-    let result = consume(RetainedCandidate {
-        #[cfg(target_os = "linux")]
-        original: &saved,
-        #[cfg(target_os = "linux")]
-        run: &run,
-        #[cfg(target_os = "linux")]
-        spec: &spec,
-        directory: &directory,
-        #[cfg(target_os = "linux")]
-        candidate: archive.candidate,
-        #[cfg(target_os = "linux")]
-        tree: archive.tree,
-        bundle: archive.bundle,
-        #[cfg(target_os = "linux")]
-        effect_receipt: *observed.commitment(),
-    }, report);
+    let result = consume(
+        RetainedCandidate {
+            #[cfg(target_os = "linux")]
+            original: &saved,
+            #[cfg(target_os = "linux")]
+            run: &run,
+            #[cfg(target_os = "linux")]
+            spec: &spec,
+            directory: &directory,
+            #[cfg(target_os = "linux")]
+            candidate: archive.candidate,
+            #[cfg(target_os = "linux")]
+            tree: archive.tree,
+            bundle: archive.bundle,
+            #[cfg(target_os = "linux")]
+            effect_receipt: *observed.commitment(),
+        },
+        report,
+    );
     if let Err(error) = directory.check().and_then(|()| {
-        task.verify_directory_binding(&options.directory).map_err(|error| error.to_string())
+        task.verify_directory_binding(&options.directory)
+            .map_err(|error| error.to_string())
     }) {
         report.finish("task_custody_requires_reconciliation", 4);
         return Err(error);

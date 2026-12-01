@@ -300,3 +300,11 @@ here**. Python syntax checks and the actual tests of the smaller typed
 agent/resource packages do not qualify the complete CLI/node integration.
 The campaign uses real `fg` processes and native loose Git fixtures; it does not
 replace a failed native build with a simulated command, evaluator or transport.
+
+## Publish a successfully checked candidate
+
+Use [native task publication](NATIVE_AGENT_TASK_PUBLICATION.md) for an explicitly
+approved source update of the exact checked candidate. `publish-patch` uses
+ordinary native admission; `recover-publication` resolves the original decision
+without rerunning checks or requiring the old execution artifacts. This separate
+operator approval does not resume the original run or close the task.

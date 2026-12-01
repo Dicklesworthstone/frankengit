@@ -403,10 +403,7 @@ fn check_arguments(operation: &str) -> Vec<String> {
         ],
     );
     if operation == "recover-check" {
-        add(
-            &mut args,
-            &["--expected-check-receipt", &"bb".repeat(32)],
-        );
+        add(&mut args, &["--expected-check-receipt", &"bb".repeat(32)]);
     }
     args
 }
@@ -510,7 +507,11 @@ fn malformed_check_approval_pins_and_execution_selectors_refuse_before_io() {
             assert!(parse(&replace(&args, field, invalid)).is_err(), "{field}");
         }
     }
-    for path in ["relative.json", "/private/../check.json", "/private/check\n.json"] {
+    for path in [
+        "relative.json",
+        "/private/../check.json",
+        "/private/check\n.json",
+    ] {
         assert!(parse(&replace(&args, "--check-spec", path)).is_err());
     }
     for operation in ["prepare-patch", "recover-patch", "claim", "release"] {
@@ -541,5 +542,145 @@ fn check_execution_uses_the_finite_command_limit_without_extending_other_task_co
                 Duration::from_secs(seconds.min(30))
             );
         }
+    }
+}
+
+fn publication_arguments(operation: &str) -> Vec<String> {
+    let mut args = if operation == "publish-patch" {
+        let mut checked = check_arguments("recover-check");
+        checked[0] = operation.to_owned();
+        checked
+    } else {
+        base(operation)
+    };
+    add(
+        &mut args,
+        &[
+            "--publication-spec",
+            "/private/approved-publication.json",
+            "--expected-publication-spec",
+            &"cc".repeat(32),
+            "--publication-approval-root",
+            &"dd".repeat(32),
+        ],
+    );
+    args
+}
+
+#[test]
+fn publication_requires_independent_approval_and_passive_recovery_needs_no_execution_inputs() {
+    let args = publication_arguments("publish-patch");
+    let parsed = parse(&args).unwrap();
+    assert_eq!(parsed.action.name(), "publish-patch");
+    let Action::PublishPatch {
+        check,
+        receipt,
+        publication,
+    } = parsed.action
+    else {
+        panic!("checked publication")
+    };
+    assert_eq!(check.original.run, [0x55; 32]);
+    assert_eq!(receipt, [0xbb; 32]);
+    assert_eq!(publication.expected_spec, [0xcc; 32]);
+    assert_eq!(publication.approval, [0xdd; 32]);
+    assert_eq!(
+        publication.spec,
+        PathBuf::from("/private/approved-publication.json")
+    );
+    for required in [
+        "--request-file",
+        "--expected-request",
+        "--expected-run",
+        "--expected-input",
+        "--expected-effect-entries",
+        "--expected-effect-bytes",
+        "--expected-effect-digest",
+        "--check-spec",
+        "--expected-check-spec",
+        "--check-approval-root",
+        "--expected-check-receipt",
+        "--publication-spec",
+        "--expected-publication-spec",
+        "--publication-approval-root",
+    ] {
+        assert!(parse(&without(&args, required)).is_err(), "{required}");
+    }
+    let recovery = publication_arguments("recover-publication");
+    let parsed = parse(&recovery).unwrap();
+    assert_eq!(parsed.action.name(), "recover-publication");
+    let Action::RecoverPublication(publication) = parsed.action else {
+        panic!("passive publication recovery")
+    };
+    assert_eq!(publication.expected_spec, [0xcc; 32]);
+    assert_eq!(publication.approval, [0xdd; 32]);
+    // The task path is only a syntactic base selector for this read: parsing
+    // cannot require the old task directory or execution artifacts to exist.
+    let mut unavailable_task = recovery.clone();
+    unavailable_task[4] = "/unavailable/task".to_owned();
+    assert!(parse(&unavailable_task).is_ok());
+    for required in [
+        "--publication-spec",
+        "--expected-publication-spec",
+        "--publication-approval-root",
+    ] {
+        assert!(parse(&without(&recovery, required)).is_err(), "{required}");
+    }
+    for (flag, value) in [
+        ("--request-file", "/unavailable/request.json"),
+        ("--check-spec", "/unavailable/check.json"),
+        ("--expected-check-receipt", &"bb".repeat(32)),
+        ("--bundle-output", "/unavailable/bundle"),
+    ] {
+        let mut invalid = recovery.clone();
+        add(&mut invalid, &[flag, value]);
+        assert!(parse(&invalid).is_err(), "{flag}");
+    }
+}
+
+#[test]
+fn publication_flags_refuse_ambiguous_pins_retargeting_force_and_original_grant_changes() {
+    for operation in ["publish-patch", "recover-publication"] {
+        let args = publication_arguments(operation);
+        for field in ["--expected-publication-spec", "--publication-approval-root"] {
+            for invalid in ["00".repeat(32), "AA".repeat(32), "1".repeat(63)] {
+                assert!(parse(&replace(&args, field, &invalid)).is_err(), "{field}");
+            }
+            let mut duplicate = args.clone();
+            add(&mut duplicate, &[field, &"ee".repeat(32)]);
+            assert!(parse(&duplicate).is_err(), "duplicate {field}");
+        }
+        for path in [
+            "relative.json",
+            "/private/../grant.json",
+            "/private/grant\n.json",
+        ] {
+            assert!(parse(&replace(&args, "--publication-spec", path)).is_err());
+        }
+        for (flag, value) in [
+            ("--force", "true"),
+            ("--ref", "refs/heads/other"),
+            ("--principal", SPONSOR),
+            ("--idempotency-key", "replacement"),
+            ("--budget-bytes", "1073741824"),
+            ("--lease-secs", "86400"),
+            ("--allow-operations", "publish_repository"),
+        ] {
+            let mut invalid = args.clone();
+            add(&mut invalid, &[flag, value]);
+            assert!(parse(&invalid).is_err(), "{operation}: {flag}");
+        }
+        assert_eq!(
+            super::super::command_lifetime(
+                &parse(&args).unwrap().action,
+                std::time::Duration::from_secs(600)
+            ),
+            std::time::Duration::from_secs(30),
+        );
+    }
+    for operation in ["check-patch", "recover-check"] {
+        let mut args = check_arguments(operation);
+        add(&mut args, &["--publication-spec", "/private/grant.json"]);
+        assert!(parse(&args).is_err(), "{operation}");
     }
 }

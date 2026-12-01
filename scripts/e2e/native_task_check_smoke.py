@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real native task candidate checks and pinned, execution-free recovery.
+"""Real native task checks, separately approved publication and passive recovery.
 
 This campaign invokes the supplied fg binary against real imported native
 repositories. Git identities are computed independently from the fixture bytes.
@@ -411,6 +411,225 @@ def run_case(fg, directory, fmt):
     require(source_token() == advanced_source and refs() == initial_refs
             and not inert_marker.exists(), "checks preserve canonical authority and never execute task text")
     print(f"NATIVE_TASK_CHECK format={fmt} passed commands={calls}", flush=True)
+
+    # Publication has its own exact grant. Neither the spent original task
+    # budget nor a successful check receipt is publication authority.
+    publication_approval = "77" * 32
+    publication_grant = dict(
+        schema="native-task-publication-v1", publisher=SPONSOR,
+        source_ref_hex=REFERENCE.encode().hex(), expected_base=source_fixture["base"],
+        candidate_commit=candidate_commit, candidate_tree=source_fixture["candidate_tree"],
+        bundle_sha256=sha256(bundle), check_receipt_sha256=successful["check_receipt_sha256"],
+        dispatch_before_unix_nanos=time.time_ns() + 600_000_000_000,
+        idempotency_nonce="88" * 32,
+    )
+
+    def publication_file(label, value):
+        path = directory / f"{label}-publication.json"
+        private_json(path, value)
+        return path, sha256(path.read_bytes())
+
+    def publication_flags(path, digest, approval=publication_approval):
+        return ["--publication-spec", path, "--expected-publication-spec", digest,
+                "--publication-approval-root", approval]
+
+    def publish_flags(report=successful, check_file=check_path, digest=check_hash):
+        return [*input_flags(), *check_flags(check_file, digest),
+                "--expected-check-receipt", report["check_receipt_sha256"]]
+
+    def publication_operation(name, flags, code=0, dispatched=False, authorized=False):
+        report = invoke([
+            "agent", "task", "native", name, node, TENANT, REPOSITORY, task,
+            "--trusted-local", "--sponsor", SPONSOR,
+            "--expected-incarnation", incarnation, "--object-format", fmt, *flags,
+        ], code)
+        require(report["type"] == "native_agent_task" and report["schema_version"] == 1
+                and report["operation"] == name and report["complete"] is (code == 0),
+                "publication keeps the native command envelope")
+        require(report["publication_authorized"] is authorized
+                and report.get("publication_dispatched", False) is dispatched,
+                "only separately approved fresh publication can dispatch admission")
+        require(report["agent_execution_started"] is False
+                and report.get("original_run_resumed", False) is False
+                and report.get("process_execution_started", False) is False,
+                "publication and recovery cannot resume a spent run or execute a process")
+        require("node_cleanup_error" not in report and "signal_cleanup_error" not in report,
+                "publication command drains its owners")
+        return report
+
+    original_marker = marker.read_bytes()
+    publication_inputs = directory_bytes(attempt_dir)
+    refused_grants = [
+        ("spec-pin", dict(publication_grant)),
+        ("expired", dict(publication_grant, dispatch_before_unix_nanos=time.time_ns() - 1)),
+        ("candidate", dict(publication_grant, candidate_commit=different_digest(candidate_commit))),
+        ("bundle", dict(publication_grant, bundle_sha256=different_digest(sha256(bundle)))),
+        ("unknown-field", dict(publication_grant, command=f"touch {inert_marker}")),
+    ]
+    for label, grant in refused_grants:
+        path, digest = publication_file(label, grant)
+        if label == "spec-pin":
+            digest = different_digest(digest)
+        refused = publication_operation(
+            "publish-patch", [*publish_flags(), *publication_flags(path, digest)], code=2)
+        require(refused.get("publication_outcome_known") is not True
+                and refused.get("repository_published") is not True,
+                "invalid publication grant cannot claim a canonical outcome")
+        require(source_token() == advanced_source and refs() == initial_refs
+                and directory_bytes(attempt_dir) == publication_inputs
+                and journal.read_bytes() == task_after_release
+                and marker.read_bytes() == original_marker and not inert_marker.exists(),
+                "publication preflight refusal leaves source, custody and execution untouched")
+
+    failed_publication, failed_publication_hash = publication_file(
+        "failed-check", dict(publication_grant,
+                             check_receipt_sha256=failed["check_receipt_sha256"]))
+    rejected_check = publication_operation(
+        "publish-patch", [*publish_flags(failed, failed_path, failed_hash),
+                          *publication_flags(failed_publication, failed_publication_hash)], code=2)
+    require(rejected_check.get("publication_outcome_known") is not True
+            and source_token() == advanced_source and refs() == initial_refs
+            and directory_bytes(attempt_dir) == publication_inputs
+            and marker.read_bytes() == original_marker,
+            "a real completed exit-7 check cannot authorize source publication")
+
+    # This exact approval's latest-dispatch cutoff passes after publication.
+    # Passive recovery must resolve history without granting a new dispatch.
+    publication_grant["dispatch_before_unix_nanos"] = time.time_ns() + 30_000_000_000
+    publication_path, publication_hash = publication_file("successful", publication_grant)
+    grant_flags = publication_flags(publication_path, publication_hash)
+    before_unknown = source_token()
+    for _ in range(2):
+        unknown = publication_operation("recover-publication", grant_flags, code=4)
+        require(unknown["status"] == "publication_needs_reconciliation"
+                and unknown["publication_outcome_known"] is False
+                and unknown["repository_published"] is None,
+                "an unknown publication is unresolved rather than an invented non-commit")
+    require(source_token() == before_unknown and refs() == initial_refs
+            and directory_bytes(attempt_dir) == publication_inputs
+            and journal.read_bytes() == task_after_release,
+            "passive unknown lookup cannot reserve a key or mutate any authority")
+    publication = publication_operation(
+        "publish-patch", [*publish_flags(), *grant_flags], dispatched=True, authorized=True)
+    require(publication["status"] == "patch_published"
+            and publication["publication_outcome_known"] is True
+            and publication["publication_recovered"] is False
+            and publication["repository_published"] is True
+            and publication["publication_authority"] == "trusted-local-operator",
+            "independent publication approval reaches real ordinary admission")
+    terminal = publication["publication_terminal"]
+    require(terminal["outcome"] == "committed" and terminal["repository_commit_id"]
+            and terminal["tx_id"] and terminal["decision_sequence"],
+            "a canonical committed transaction supplies the publication result")
+    published_source, published_refs = source_token(), refs()
+    require(published_source != advanced_source and published_refs != initial_refs
+            and candidate_commit.encode() in published_refs,
+            "the actual source ref advances to the independently hashed candidate")
+    for path, expected_bytes in [(TARGET, AFTER), (WORKFLOW, source_fixture["candidate_workflow"])]:
+        visible = invoke([
+            "show", node, TENANT, REPOSITORY, "--trusted-local", "--object-format", fmt,
+            "--ref", REFERENCE, "--path", path, "--expected-commit", candidate_commit,
+        ])
+        require(visible["source_commit"] == candidate_commit
+                and visible["root_tree"] == source_fixture["candidate_tree"]
+                and bytes.fromhex(visible["bytes_hex"]) == expected_bytes
+                and visible["has_more"] is False,
+                "published source bytes are exactly the checked candidate")
+    require(marker.read_bytes() == original_marker
+            and directory_bytes(attempt_dir) == publication_inputs
+            and journal.read_bytes() == task_after_release,
+            "publication preserves the original spent run and never reruns a workflow")
+
+    # Advance the real source ref again through native import. Build the tiny
+    # Git fixture independently; production still uses no external Git process.
+    def store_successor_object(kind, body):
+        oid = native_oid(fmt, kind, body)
+        path = source / "objects" / oid[:2] / oid[2:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.compress(f"{kind} {len(body)}\0".encode() + body))
+        return oid
+
+    after_blob = store_successor_object("blob", AFTER)
+    checked_workflow_blob = store_successor_object("blob", source_fixture["candidate_workflow"])
+    keep_blob = native_oid(fmt, "blob", b"Untouched nested sibling.\n")
+    nested = store_successor_object("tree", tree_body([
+        ("100644", "keep.txt", keep_blob), ("100644", "target.txt", after_blob)]))
+    root_tree = store_successor_object("tree", tree_body([
+        ("100644", "README.md", native_oid(fmt, "blob", b"Untouched root sibling.\n")),
+        ("100644", FAILED_WORKFLOW, source_fixture["failure_blob"]),
+        ("40000", "src", nested), ("100644", WORKFLOW, checked_workflow_blob)]))
+    require(root_tree == source_fixture["candidate_tree"]
+            and store_successor_object("commit", body) == candidate_commit,
+            "independent successor fixture retains the exact published parent")
+    successor = store_successor_object("commit", commit_body(
+        root_tree, [candidate_commit], spec["author"], spec["committer"],
+        spec["timestamp"] + 1, "Successor after checked task publication\n"))
+    (source / REFERENCE).write_text(successor + "\n")
+    invoke(["import", node, TENANT, REPOSITORY, SPONSOR,
+            "task-publication-successor", source], decode=False)
+    successor_source, successor_refs = source_token(), refs()
+    require(successor_source != published_source and successor_refs != published_refs
+            and successor.encode() in successor_refs,
+            "the real repository has advanced beyond the historical task publication")
+
+    # A new exact key can still carry valid checked provenance while losing its
+    # branch lease. Exercise the real canonical refusal, distinct from preflight.
+    stale_grant = dict(publication_grant, idempotency_nonce="99" * 32,
+                       dispatch_before_unix_nanos=time.time_ns() + 30_000_000_000)
+    stale_path, stale_hash = publication_file("stale-base", stale_grant)
+    stale_flags = publication_flags(stale_path, stale_hash)
+    canonical_refusal = publication_operation(
+        "publish-patch", [*publish_flags(), *stale_flags], code=2,
+        dispatched=True, authorized=True)
+    require(canonical_refusal["status"] == "publication_refused"
+            and canonical_refusal["publication_outcome_known"] is True
+            and canonical_refusal["repository_published"] is False
+            and canonical_refusal["publication_recovered"] is False,
+            "ordinary admission records a terminal refusal for the stale exact-old lease")
+    refused_terminal = canonical_refusal["publication_terminal"]
+    require(refused_terminal["outcome"] == "refused"
+            and refused_terminal["refusal_code"] and refused_terminal["refusal_record_id"]
+            and refused_terminal["repository_commit_id"] is None,
+            "the refusal comes from native canonical evidence")
+    settled_source = source_token()
+    require(refs() == successor_refs and marker.read_bytes() == original_marker
+            and directory_bytes(attempt_dir) == publication_inputs
+            and journal.read_bytes() == task_after_release,
+            "a recorded refusal preserves the successor ref and original task/check custody")
+
+    # A recovery consumer has only the independent publication grant/pin and
+    # node selectors. Remove every historical task/check input from its original
+    # location while retaining the bytes under other names for failure analysis.
+    for path in [task, request_file, patch_spec, patch_file, check_path, failed_path, attempt_dir]:
+        path.rename(path.with_name("unavailable-" + path.name))
+    cutoff = max(publication_grant["dispatch_before_unix_nanos"],
+                 stale_grant["dispatch_before_unix_nanos"])
+    remaining = (cutoff - time.time_ns()) / 1_000_000_000
+    if remaining >= 0:
+        time.sleep(remaining + 0.05)
+    require(time.time_ns() > cutoff, "both publication dispatch cutoffs have passed")
+    for original, flags, code, status in [
+        (publication, grant_flags, 0, "publication_recovered"),
+        (canonical_refusal, stale_flags, 2, "refused_publication_recovered"),
+    ]:
+        for name, selectors in [
+            ("recover-publication", flags),
+            ("recover-publication", flags),
+            ("publish-patch", [*publish_flags(), *flags]),
+        ]:
+            recovered = publication_operation(name, selectors, code=code)
+            require(recovered["status"] == status
+                    and recovered["publication_outcome_known"] is True
+                    and recovered["publication_recovered"] is True
+                    and recovered["repository_published"] is original["repository_published"]
+                    and recovered["publication_terminal"] == original["publication_terminal"]
+                    and recovered["publication_idempotency_key"] == original["publication_idempotency_key"],
+                    "after-cutoff, artifact-free recovery returns the exact original canonical outcome")
+    require(source_token() == settled_source and refs() == successor_refs
+            and marker.read_bytes() == original_marker and not inert_marker.exists()
+            and not task.exists() and not attempt_dir.exists(),
+            "historical recovery cannot reopen task custody, rerun or roll back the successor ref")
+    print(f"NATIVE_TASK_PUBLICATION format={fmt} passed commands={calls}", flush=True)
 
 
 def main():

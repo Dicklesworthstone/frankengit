@@ -18,6 +18,7 @@ use fgit_node::{
     GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode, TerminationSignals,
 };
 use fgit_schema::json::{Value, object, text};
+use fgit_types::HeadGeneration;
 use options::{Action, Options, OriginalRequest};
 use output::Report;
 use std::io::Write;
@@ -48,6 +49,11 @@ Operations:
     --expected-check-spec HEX --check-approval-root HEX
   recover-check <same original candidate and check selectors>
     --expected-check-receipt HEX
+  publish-patch <same original candidate and check selectors>
+    --expected-check-receipt HEX --publication-spec <absolute-private-json-file>
+    --expected-publication-spec HEX --publication-approval-root HEX
+  recover-publication --publication-spec <absolute-private-json-file>
+    --expected-publication-spec HEX --publication-approval-root HEX
 
 The existing task directory and the request-file parent must be private (0700).
 The definition contains exactly name, objective, acceptance, paths, and checks.
@@ -80,6 +86,16 @@ The spec pins workflow/read selection, expiry and finite time/output limits;
 the local operator's separate approval. Retain check_receipt_sha256 for recovery.
 recover-check verifies retained execution custody and never starts a process.
 Checks do not publish a ref, canonical check, ECC, or task completion.
+publish-patch separately approves ordinary source publication by a local operator.
+Its private specification pins the publisher, exact branch/base/candidate/tree,
+bundle and check receipt, dispatch cutoff and nonce; pin its exact SHA-256
+and separate approval root. A new update requires verified successful checks and
+uses ordinary current policy and exact-old admission. It cannot force or retarget.
+The same specification and approval derive one stable native idempotency key.
+recover-publication only observes the original canonical outcome. It needs no
+old task, candidate, check or request files and never starts or submits work.
+Unknown outcomes remain unresolved; changing a key is not a recovery method.
+Operator publication does not mint agent ECC or close the original task.
 Global --timeout-secs bounds check-patch (at most 3600 seconds) and may shorten
 the shared 30-second lifetime of every other native task command.
 Exit 0: complete successful operation; 1: completed non-green check;
@@ -96,17 +112,34 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
     let lifetime = command_lifetime(&options.action, crate::command_timeout_duration());
     let clock = Clock::start(lifetime)?;
     let signals = TerminationSignals::install().map_err(|error| error.to_string())?;
-    let node = OneNode::open_existing(
+    let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
             .with_object_format(options.format)
             .with_expected_repository_incarnation(options.incarnation),
     )
     .map_err(|error| error.to_string())?;
+    // Only the explicitly submitting operation enables native receive intake.
+    // Passive recovery opens the existing node without bringing it into service.
+    let publication_activation_error = if matches!(&options.action, Action::PublishPatch { .. }) {
+        node.bring_into_service(HeadGeneration::FIRST)
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
     let request = node.command_request_context(Some(
         GitDaemonSessionTimeout::try_new(lifetime).map_err(|error| error.to_string())?,
     ));
     let outcome = signals.run_request_with_liveness(node.runtime(), &request, |request| {
         let mut report = Report::new(&options);
+        // Failed new-intake activation cannot erase an original canonical
+        // decision. The native apply owner still refuses fresh unserving work.
+        if let Some(error) = &publication_activation_error {
+            report.put(
+                "publication_activation_error",
+                text(output::bounded_error(error)),
+            );
+        }
         if let Err(error) = perform(&node, request, &clock, &options, &mut report) {
             report.error(&error);
         }
@@ -345,6 +378,25 @@ fn perform(
                 *receipt,
                 report,
             )?;
+        }
+        Action::PublishPatch {
+            check,
+            receipt,
+            publication,
+        } => {
+            patch::publish(
+                node,
+                request,
+                clock,
+                options,
+                check,
+                *receipt,
+                publication,
+                report,
+            )?;
+        }
+        Action::RecoverPublication(publication) => {
+            patch::recover_publication(node, request, clock, options, publication, report)?;
         }
         Action::Release {
             original,

@@ -195,3 +195,11 @@ but **have not executed in this session**. The offline build with the pinned
 compiler was terminated with SIGKILL while compiling the libc dependency, before
 project type checking; the execution environment subsequently became unavailable.
 Source review does not qualify a successful native build or execution.
+
+## Publish a successfully checked candidate
+
+Use [native task publication](NATIVE_AGENT_TASK_PUBLICATION.md) for an explicitly
+approved source update of the exact checked candidate. `publish-patch` uses
+ordinary native admission; `recover-publication` resolves the original decision
+without rerunning checks or requiring the old execution artifacts. This separate
+operator approval does not resume the original run or close the task.

@@ -22,4 +22,6 @@ fn retained_task_candidates_run_explicit_checks_and_recover_without_reexecution(
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("NATIVE_TASK_CHECK format=sha1 passed"));
     assert!(report.contains("NATIVE_TASK_CHECK format=sha256 passed"));
+    assert!(report.contains("NATIVE_TASK_PUBLICATION format=sha1 passed"));
+    assert!(report.contains("NATIVE_TASK_PUBLICATION format=sha256 passed"));
 }
