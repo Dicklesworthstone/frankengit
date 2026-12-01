@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
+mod adaptive;
+
 /// The RFC 1951 maximum backwards-copy distance.
 pub const RFC1951_MAX_WINDOW_BYTES: usize = 32_768;
 const MAX_HUFFMAN_BITS: u8 = 15;
@@ -285,7 +287,9 @@ impl DeflateLimits {
             {
                 return Err(DeflateRefusal::InvalidProfile);
             }
-            DeflateBlockKind::Fixed | DeflateBlockKind::FixedOrStored
+            DeflateBlockKind::Fixed
+            | DeflateBlockKind::FixedOrStored
+            | DeflateBlockKind::Adaptive
                 if profile.window_bytes == 0 || profile.max_match_chain == 0 =>
             {
                 return Err(DeflateRefusal::InvalidProfile);
@@ -293,7 +297,8 @@ impl DeflateLimits {
             DeflateBlockKind::Stored
             | DeflateBlockKind::Fixed
             | DeflateBlockKind::FixedOrStored
-            | DeflateBlockKind::Dynamic => {}
+            | DeflateBlockKind::Dynamic
+            | DeflateBlockKind::Adaptive => {}
         }
         Ok(())
     }
@@ -313,6 +318,10 @@ pub enum DeflateBlockKind {
     /// (frankengit-uf91). Incompressible blocks are stored, neither expanded
     /// nor bit-encoded; every other block is byte-identical to `Fixed`.
     FixedOrStored,
+    /// Frequency-derived, length-limited dynamic Huffman coding of the same
+    /// bounded greedy matches as `FixedOrStored`, selected only when its exact
+    /// block cost beats both fixed and stored coding. Final padding counts.
+    Adaptive,
 }
 
 /// A frozen deterministic compression policy.
@@ -373,6 +382,23 @@ impl DeflateProfile {
     pub const FIXED_OR_STORED: Self = Self {
         id: "fixed-or-stored-v1",
         block_kind: DeflateBlockKind::FixedOrStored,
+        block_bytes: RFC1951_MAX_WINDOW_BYTES,
+        window_bytes: RFC1951_MAX_WINDOW_BYTES,
+        max_match_chain: 64,
+        lazy_matching: false,
+    };
+
+    /// Adaptive Huffman emission with the same 32 KiB blocks, history window,
+    /// and 64-candidate greedy matcher as [`Self::FIXED_OR_STORED`].
+    ///
+    /// Each block chooses its smallest fixed, stored, or frequency-derived
+    /// dynamic representation. Dynamic trees use deterministic package-merge
+    /// with 15-bit data codes, 7-bit code-length codes, and RFC 1951 run-length
+    /// coding. Equal costs retain the fixed/stored decision. Existing profiles
+    /// remain byte-for-byte unchanged; callers opt in through this new ID.
+    pub const ADAPTIVE: Self = Self {
+        id: "adaptive-huffman-v1",
+        block_kind: DeflateBlockKind::Adaptive,
         block_bytes: RFC1951_MAX_WINDOW_BYTES,
         window_bytes: RFC1951_MAX_WINDOW_BYTES,
         max_match_chain: 64,
@@ -2186,6 +2212,7 @@ impl Deflater {
             DeflateBlockKind::FixedOrStored => {
                 self.encode_fixed_or_stored_block(block, final_block, control)
             }
+            DeflateBlockKind::Adaptive => self.encode_adaptive_block(block, final_block, control),
         }
     }
 
