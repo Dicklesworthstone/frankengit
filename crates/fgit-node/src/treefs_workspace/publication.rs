@@ -475,19 +475,102 @@ impl OneNode {
         .map_err(receive_error)
     }
 
-    /// Recover only the canonical single-ref receive decision. Shared by
-    /// reviewed source-only publication adapters, never coupled forge effects.
-    /// An unresolved attempt acquires no seal here: normal admission remains
-    /// responsible for validation, sealing and publication of new work.
-    pub(super) async fn recover_source_publication_in(
+    /// Observe the original terminal outcome of one reviewed workspace update.
+    ///
+    /// This is an explicitly authorized local-owner read. The caller supplies
+    /// the original principal, key, branch, base and candidate independently;
+    /// neither local artifact bytes nor a current branch tip select them.
+    /// The exact same semantic request as ordinary workspace admission derives
+    /// the transaction. Its authenticated outcome and original immutable seal
+    /// must agree before a terminal result is returned.
+    ///
+    /// No bundle, candidate objects, serving state or current policy is needed
+    /// to recover an existing decision. This method never binds a key, creates
+    /// a seal, stages objects, admits a transaction or executes a workflow.
+    /// `None` means no terminal outcome was established for these selectors; it
+    /// is not evidence of non-commit and never authorizes another submission.
+    pub async fn recover_workspace_bundle_publication_in(
         &self,
         request: &NodeRequestContext,
+        principal_id: PrincipalId,
+        idempotency_key: &[u8],
+        reference: &RefName,
+        expected_base: GitOid,
+        expected_candidate: GitOid,
+    ) -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+        if !workspace_request_live(request) {
+            return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        if expected_base.algorithm() != self.object_format
+            || expected_candidate.algorithm() != self.object_format
+        {
+            return Err(NodeWorkspaceRefusal::ObjectFormatMismatch);
+        }
+        if !reference.as_bytes().starts_with(b"refs/heads/")
+            || expected_base.is_zero()
+            || expected_candidate.is_zero()
+            || expected_base == expected_candidate
+        {
+            return Err(invalid("invalid original workspace publication selectors"));
+        }
+        if idempotency_key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(invalid("invalid bounded idempotency key"));
+        }
+        let key = IdempotencyKey::new(idempotency_key.to_vec())
+            .map_err(|_| invalid("invalid bounded idempotency key"))?;
+        let attempt = self.source_publication_attempt(
+            principal_id,
+            &key,
+            reference,
+            expected_base,
+            expected_candidate,
+        )?;
+        let failure =
+            |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        let (tx_id, expected_seal) = attempt.derive().map_err(|error| failure(error.into()))?;
+        let outcome = self
+            .resolve_outcome_checkpointed_in(request, tx_id)
+            .await
+            .map_err(|error| failure(error.into()))?;
+        let OutcomeLookup::Decided(terminal) = outcome else {
+            return Ok(None);
+        };
+        let stored = fgit_authority::read_seal_async(
+            &self.authority,
+            request.authority(),
+            self.tenant_id,
+            self.repository_id,
+            tx_id,
+        )
+        .await
+        .map_err(|error| failure(error.into()))?;
+        if stored.as_ref() != Some(&expected_seal) {
+            return Err(invalid(
+                "original workspace publication seal is unavailable or differs",
+            ));
+        }
+        if !workspace_request_live(request) {
+            return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        Ok(Some(AdmissionResult {
+            session: SessionMapping {
+                atomic: true,
+                tx_ids: vec![tx_id],
+            },
+            commands: vec![CommandOutcome { tx_id, terminal }],
+        }))
+    }
+
+    // Both submitting retries and passive observation must derive the same
+    // ordinary request. Agent/check provenance cannot split its identity.
+    fn source_publication_attempt(
+        &self,
         principal_id: PrincipalId,
         key: &IdempotencyKey,
         reference: &RefName,
         expected_old: GitOid,
         candidate: GitOid,
-    ) -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+    ) -> Result<SealAttempt, NodeWorkspaceRefusal> {
         let semantic = SemanticRequest::build(
             RECEIVE_ADMISSION_SCHEMA,
             self.object_format,
@@ -502,13 +585,30 @@ impl OneNode {
             vec![],
         )
         .map_err(|_| invalid("invalid source publication request"))?;
-        let attempt = SealAttempt {
+        Ok(SealAttempt {
             tenant_id: self.tenant_id,
             repository_id: self.repository_id,
             authenticated_principal_id: principal_id,
             idempotency_key: key.clone(),
             request: semantic,
-        };
+        })
+    }
+
+    /// Recover only the canonical single-ref receive decision. Shared by
+    /// reviewed source-only publication adapters, never coupled forge effects.
+    /// An unresolved attempt acquires no seal here: normal admission remains
+    /// responsible for validation, sealing and publication of new work.
+    pub(super) async fn recover_source_publication_in(
+        &self,
+        request: &NodeRequestContext,
+        principal_id: PrincipalId,
+        key: &IdempotencyKey,
+        reference: &RefName,
+        expected_old: GitOid,
+        candidate: GitOid,
+    ) -> Result<Option<AdmissionResult>, NodeWorkspaceRefusal> {
+        let attempt =
+            self.source_publication_attempt(principal_id, key, reference, expected_old, candidate)?;
         let failure =
             |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
         let (tx_id, _) = attempt.derive().map_err(|error| failure(error.into()))?;
