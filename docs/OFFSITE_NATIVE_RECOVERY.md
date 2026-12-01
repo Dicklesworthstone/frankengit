@@ -1,6 +1,7 @@
 # Offsite acquisition through signed native recovery
 
 Related bead: `frankengit-root-doctrine-x2mv.4.21` remains partial.
+Selected local-companion integration: `frankengit-srxn`.
 Comprehensive plan sections 21.3, 21.6 and 21.8 require verified recovery materials,
 independently retained checkpoint constraints, and a native restore boundary.
 
@@ -50,6 +51,38 @@ signed preflight only. The cache can be populated in either mode. The native
 adapter validates the exact signed identity and the complete native receipt.
 `verify` never submits a native restore.
 
+## Include an independently retained LFS companion
+
+Add both flags when recovering the signed source together with its LFS payloads:
+
+```sh
+--lfs-archive /independent/repository.fglfs \
+--expected-lfs-sha256 "$ORIGINAL_LFS_SHA256"
+```
+
+These flags work with `verify` and `restore`, and with HTTPS, local-copy,
+reconstructed or cached source acquisition. The companion is an explicit local
+read-only input, kept separate from the source cache, witness, native destination,
+approval record and original control files. The recovery command does not download,
+reconstruct, publish into the cache or remove this companion. The existing paired
+acquisition tools can prepare it separately before recovery.
+
+The checksum is an independent equality constraint, not authority to add arbitrary
+LFS objects. The existing signed approval authenticates the source archive. Native
+preflight derives that source's exact LFS inventory and verifies the complete
+source/companion pair before native restore may publish. Its validated receipt
+includes `lfs_companion` and `lfs_payloads_verified` or `lfs_payloads_restored`.
+
+For explicit highest-checkpoint selection, put the companion flags inside the
+corresponding `--candidate APPROVAL_FILE` group, along with that candidate's source
+acquisition flags. Every supplied approval authenticates before selection. Only the
+selected candidate's companion path or parent is resolved; unavailable companions
+belonging to losing candidates are never opened. A missing, oversized, corrupt or
+mismatched selected companion fails closed after the higher signed source has been
+retained by the witness. It never triggers a lower checkpoint or a different
+candidate's companion. An exact source pin can select an equivalent highest
+approval serialization, but cannot override newer retained evidence.
+
 ## Native handoff and retained trust
 
 All options, policy fields and paths are snapshotted before the first await.
@@ -76,8 +109,9 @@ No native failure triggers a different mirror, checkpoint or automatic native re
 
 Lexical and resolved physical paths separate the witness, cache, native
 destination and approval record from one another and from original input/control
-files and the native executable. The cache directory remains open and its identity
-is checked across phases. Parent redirection and cache-directory replacement are
+files, the optional LFS companion and the native executable. Companion hard-link
+aliases to original controls and any supplied approval are also refused. The cache
+directory remains open and its identity is checked across phases. Parent redirection and cache-directory replacement are
 rechecked after trusted observers. This detects observed changes, not malicious
 same-user writes between arbitrary filesystem operations: stable owner-controlled
 ancestors and a trusted executable remain requirements.
@@ -106,19 +140,23 @@ instance, approval record and policy, adding:
 ```
 
 Take the pins from the original complete/partial receipt or the
-`checkpoint_pinned` progress record. The existing version-2 native approval record
-must match exactly; neither destination changes nor re-signed input are a resume.
+`checkpoint_pinned` progress record. The existing native approval record must
+match exactly: version 2 for source-only recovery, version 3 when a companion is
+included. Paired resume requires the original companion bytes and checksum as well
+as the original source pins; omitting the companion or substituting other bytes is
+not a resume. The local companion remains required even when source acquisition is
+fully offline. Neither destination changes nor re-signed input are a resume.
 A repeated native command is an explicit original-intent resume, not an inferred
 rollback or a new-key retry. The native adapter still runs preflight and verifies
 its `already_published` result. The operator adds no second restore engine or
 parallel persistent job database.
 
 If no native restore was attempted and no approval record exists, a fresh restore
-can consume the verified cache. A missing archive requires an explicit URL source
-file; there is no directory listing, remote discovery or trust in an abandoned
-partial download. The command processes one signed approval, not a global latest
-checkpoint search. Independently retained observations cannot reveal newer
-checkpoints the operator has never observed.
+can consume the verified cache. A cache miss requires an explicit HTTPS, local-copy
+or repair source plan; there is no directory listing, remote discovery or trust in
+an abandoned partial download. Selection considers the supplied approvals and
+independently retained observations. It cannot reveal newer checkpoints the
+operator has never observed.
 
 ## Failure, drain and result delivery
 
@@ -149,11 +187,12 @@ not proof that remote work or a separately grouped native child has stopped.
 
 The per-archive limit (default 1 GiB, maximum 1 TiB) remains distinct from the
 acquisition payload limit (default four times the archive limit, maximum 19 TiB).
-The latter covers the existing downloader/publisher or cache publisher only. For
+The per-archive limit applies independently to the source and local LFS companion.
+The acquisition limit covers the existing downloader/publisher or cache publisher only. For
 a healthy N-byte source, fresh acquisition uses 4N payload work; verified cached
-reuse uses 2N. Native preflight and restore retain their existing engine limits and
-are **not** included in acquisition read accounting. One monotonic cooperative
-deadline covers the whole operation; child drain retains the process owner's
+reuse uses 2N. Companion hashing, native preflight and restore retain their existing
+limits and are **not** included in acquisition read accounting. One monotonic
+cooperative deadline covers the whole operation; child drain retains the process owner's
 separate bounded shutdown phase. Filesystem calls, trusted observers and output
 consumers must themselves make progress; they are not forcibly preempted.
 
@@ -163,6 +202,7 @@ Run focused verification:
 node --test --test-concurrency=1 \
   scripts/tests/repository-backup-recovery.test.mjs \
   scripts/tests/repository-backup-recovery-cli.test.mjs \
+  scripts/tests/repository-backup-recovery-lfs.test.mjs \
   scripts/tests/repository-backup-download.test.mjs \
   scripts/tests/repository-backup-download-cli.test.mjs \
   scripts/tests/repository-backup-replication.test.mjs
@@ -170,8 +210,9 @@ node --test --test-concurrency=1 \
 
 Tests use actual TLS, Ed25519 signatures, files and reaped command/child processes.
 The executable native-schema peer is explicitly **not fg** and does not parse
-archives or implement authority. Its output directory is labelled as a fixture,
-not a restored repository. Tests establish operator composition, exact bindings,
+native archives or implement authority. Its companion oracle uses an opaque
+test-only source marker, not an FGLF inventory implementation. Its output directory
+is labelled as a fixture, not a restored repository. Tests establish operator composition, exact bindings,
 owned lifetimes and preservation of observed results; they do not establish Rust
 compilation, native Git/forge restore, actual authorization/CAS, full-workspace
 acceptance, public-provider interoperability, hardware power-loss behavior,

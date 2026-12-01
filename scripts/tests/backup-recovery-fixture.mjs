@@ -49,9 +49,18 @@ export async function runNativeRecoveryPeer(configPath, args) {
   const authentication = (await verifyRepositoryBackupApproval(envelope, key, policy)).authentication;
   const statement = authentication.statement, bytes = await readFile(input);
   if (digest(bytes) !== statement.artifact.sha256 || String(bytes.length) !== statement.artifact.bytes) process.exit(91);
+  let lfs;
+  if (flags['--lfs-archive'] !== undefined) {
+    // An opaque test-only source marker supplies this peer's pair oracle. This
+    // is deliberately not an implementation of the native FGLF inventory.
+    lfs = await readFile(flags['--lfs-archive']);
+    if (digest(lfs) !== flags['--expected-lfs-sha256']
+      || JSON.parse(bytes).TEST_ONLY_EXPECTED_COMPANION !== digest(lfs)) process.exit(96);
+  }
   await lstat(join(config.witness, '.witness-lock')); // must be held through BOTH native commands
   const record = { operation, input, output, pid: process.pid, resume: Boolean(flags['--resume']),
-    approval: flags['--approval'], trustKey: flags['--trust-key'], envelope_sha256: digest(envelope) };
+    approval: flags['--approval'], trustKey: flags['--trust-key'], envelope_sha256: digest(envelope),
+    ...(lfs ? { lfs_archive: flags['--lfs-archive'], lfs_sha256: digest(lfs) } : {}) };
   // Publishing the entered-operation record lets the parent send SIGTERM.
   // Own that signal before exposing readiness, including while append drains.
   const stopped = config.mode === `hold_${operation}` ? new Promise(resolve => {
@@ -67,9 +76,13 @@ export async function runNativeRecoveryPeer(configPath, args) {
   if (config.mode === `refuse_${operation}`) process.exit(93);
   let already = false;
   if (operation === 'restore') {
-    try { await mkdir(output, { mode: 0o700 }); await writeFile(join(output, 'TEST_ONLY_NOT_A_NATIVE_REPOSITORY'), envelope); }
+    try {
+      await mkdir(output, { mode: 0o700 }); await writeFile(join(output, 'TEST_ONLY_NOT_A_NATIVE_REPOSITORY'), envelope);
+      if (lfs) await writeFile(join(output, 'TEST_ONLY_COMPANION_BYTES'), lfs);
+    }
     catch (e) {
       if (e.code !== 'EEXIST' || !flags['--resume'] || !(await readFile(join(output, 'TEST_ONLY_NOT_A_NATIVE_REPOSITORY'))).equals(envelope)) process.exit(94);
+      if (lfs && !(await readFile(join(output, 'TEST_ONLY_COMPANION_BYTES'))).equals(lfs)) process.exit(97);
       already = true;
     }
     if (config.mode === 'lose_restore_response' && !already) process.exit(95);
@@ -93,6 +106,11 @@ export async function runNativeRecoveryPeer(configPath, args) {
         resume_requested: Boolean(flags['--resume']), already_published: already }),
     approval: { type: 'repository_backup_approval_authentication', signature_verified: true, ...pins,
       minimum_head_generation: policy.minimum_head_generation, statement, newest_checkpoint_verified: false, complete_capsule_verified: false } };
+  if (lfs) {
+    v.lfs_companion = { sha256: digest(lfs), bytes: lfs.length, objects: 1,
+      payload_bytes: lfs.length, exact_snapshot: config.mode !== 'wrong_lfs_receipt' };
+    v[operation === 'verify' ? 'lfs_payloads_verified' : 'lfs_payloads_restored'] = true;
+  }
   if (config.mode === `wrong_digest_${operation}`) v.sha256 = '0'.repeat(64);
   if (config.mode === 'wrong_restore_counts' && operation === 'restore') v.objects++;
   process.stdout.write(stringify(v) + '\n');

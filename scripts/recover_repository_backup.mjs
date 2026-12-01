@@ -23,6 +23,8 @@ export const RECOVERY_USAGE = `Usage: node scripts/recover_repository_backup.mjs
   --ca-file FILE                   Independent TLS CA; needed only for remote acquisition
   --repair-catalog FILE            Derived chunk hints for explicit local reconstruction
   --repair-replica FILE            Repeat for 1..64 damaged/truncated local copies
+  --lfs-archive FILE               Separate retained local LFS companion for this candidate
+  --expected-lfs-sha256 HEX        Required independent checksum with --lfs-archive
   --max-archive-bytes N            Individual archive bound (default 1 GiB, max 1 TiB)
   --max-acquisition-bytes N        Cache/download/publication payload work (default 4 x archive bound)
   --timeout-secs N                 One cooperative operation lifetime, 1..3600
@@ -34,8 +36,9 @@ Restore additionally requires:
                                   Required with --resume; optional fresh equality pin
 
 Use --approval for one checkpoint, or --candidate to begin each candidate group.
-In grouped mode, following --sources, --ca-file, --repair-catalog and repeated
---input/--repair-replica options belong to that candidate until the next --candidate.
+In grouped mode, following --sources, --ca-file, --repair-catalog, --lfs-archive,
+--expected-lfs-sha256 and repeated --input/--repair-replica options belong to that
+candidate until the next --candidate.
 All other options are global; singleton acquisition options cannot be mixed in.
 A candidate without acquisition flags is cache-only. Every approval authenticates
 before the highest unique signed checkpoint is selected; only that candidate's
@@ -60,13 +63,19 @@ preflight. Damaged inputs and conflicting cache files are never overwritten.
 A verified cache skips both HTTPS and repair; repair inputs may be omitted on resume.
 The witness lease spans acquisition, native work and all owned cleanup. Crashed
 witness leases are not stolen/reset. No routing or external effects are replayed.
+Local LFS companions are not downloaded, copied into the cache or reconstructed
+by this command. Only the selected candidate's companion is opened; missing or
+invalid higher-checkpoint companions refuse without trying a lower checkpoint.
+Native preflight proves the exact source/companion pair. Paired --resume requires
+the original companion checksum and bytes as well as the original source pins.
 Exit 0: native operation completed and report delivered. Exit 1: refused/unknown.
 Exit 4: native completion observed, but local cleanup/report delivery failed.
 Acquisition accounting excludes native engine reads, which retain native limits.
 `;
 const FIELDS = { '--cache-directory': 'cacheDirectory', '--sources': 'sourceFile', '--approval': 'approval',
   '--trust-key': 'trustKey', '--witness': 'witness', '--fg': 'fg', '--verification-instance': 'verificationInstance',
-  '--destination': 'destination', '--destination-instance': 'destinationInstance', '--approval-record': 'approvalRecord', '--ca-file': 'caFile', '--repair-catalog': 'repairCatalog' };
+  '--destination': 'destination', '--destination-instance': 'destinationInstance', '--approval-record': 'approvalRecord', '--ca-file': 'caFile', '--repair-catalog': 'repairCatalog',
+  '--lfs-archive': 'lfsArchive', '--expected-lfs-sha256': 'expectedLfsSha256' };
 const POLICY = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
 const fail = code => { throw backupError(code); };
@@ -85,7 +94,7 @@ export function recoveryArguments(args) {
       candidate = { approval: next(++at) }; result.candidates.push(candidate); candidateSeen = new Set();
       continue;
     }
-    const grouped = ['--input', '--sources', '--ca-file', '--repair-catalog', '--repair-replica'].includes(flag);
+    const grouped = ['--input', '--sources', '--ca-file', '--repair-catalog', '--repair-replica', '--lfs-archive', '--expected-lfs-sha256'].includes(flag);
     const target = grouped && candidate ? candidate : result;
     if (flag === '--input') {
       target.localInputs ??= [];
