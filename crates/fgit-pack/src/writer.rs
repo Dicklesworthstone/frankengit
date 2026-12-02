@@ -31,8 +31,9 @@ use prefix_suffix::{PrefixSuffixDelta, common_prefix};
 use fgit_crypto::{DigestHasher, Sha1Hasher, Sha256Hasher};
 use fgit_deflate::{
     CancellationProbe, DeflateLimits, DeflateProfile, DeflateReceipt, DeflateRefusal, Deflater,
+    InflateRefusal,
 };
-use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits};
+use fgit_git_object::{AcceptanceProfile, ObjectError, ObjectType, ParseLimits};
 
 use crate::{
     Deadline, ObjectFormat, ObjectId, PackError, PackLimits, checkpoint, object_id_from_bytes,
@@ -1382,6 +1383,52 @@ pub enum PackWriteError {
         /// The offered client-held base.
         base: ObjectId,
     },
+}
+
+impl PackWriteError {
+    /// Whether an explicit pack, codec or object-parser resource bound refused
+    /// the artifact. Invalid bytes and unavailable sources retain their own
+    /// failure class instead of being reported as resource exhaustion.
+    #[must_use]
+    pub const fn is_resource_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::OutputLimit { .. }
+                | Self::WindowCacheLimit { .. }
+                | Self::Deflate(DeflateRefusal::ResourceLimit { .. })
+                | Self::Pack(
+                    PackError::InputLimit { .. }
+                        | PackError::EntryCountLimit { .. }
+                        | PackError::ObjectSizeLimit { .. }
+                        | PackError::TotalExpandedLimit { .. }
+                        | PackError::DeltaResultSizeLimit { .. }
+                        | PackError::DeltaDepthLimit { .. }
+                        | PackError::DeltaFanoutLimit { .. }
+                        | PackError::DeltaWorkLimit { .. }
+                        | PackError::AllocationFailed { .. }
+                        | PackError::Inflate(InflateRefusal::ResourceLimit { .. })
+                        | PackError::ObjectParse(
+                            ObjectError::ObjectTooLarge { .. }
+                                | ObjectError::LooseHeaderTooLarge { .. }
+                                | ObjectError::TooManyTreeEntries { .. }
+                                | ObjectError::HeaderLimitExceeded { .. }
+                                | ObjectError::AllocationFailure,
+                        ),
+                )
+        )
+    }
+
+    /// Whether a deadline or codec cancellation stopped artifact preparation.
+    /// This does not classify a sink's uncertain promotion or generic refusal
+    /// as cancellation.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Pack(PackError::DeadlineExceeded | PackError::Inflate(InflateRefusal::Cancelled))
+                | Self::Deflate(DeflateRefusal::Cancelled)
+        )
+    }
 }
 
 impl From<PackError> for PackWriteError {
@@ -3444,6 +3491,115 @@ mod tests {
         true
     }
 
+    #[test]
+    fn pack_write_refusals_preserve_resource_limits_through_nested_errors() {
+        for error in [
+            PackWriteError::OutputLimit {
+                attempted: 2,
+                limit: 1,
+            },
+            PackWriteError::WindowCacheLimit {
+                resident: 2,
+                limit: 1,
+            },
+            PackWriteError::Pack(PackError::InputLimit {
+                actual: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::EntryCountLimit {
+                actual: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::ObjectSizeLimit {
+                actual: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::TotalExpandedLimit {
+                actual: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::DeltaResultSizeLimit {
+                declared: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::DeltaDepthLimit { depth: 2, limit: 1 }),
+            PackWriteError::Pack(PackError::DeltaFanoutLimit {
+                fanout: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::DeltaWorkLimit {
+                attempted: 2,
+                limit: 1,
+            }),
+            PackWriteError::Pack(PackError::AllocationFailed { requested: 2 }),
+            PackWriteError::Deflate(DeflateRefusal::ResourceLimit {
+                resource: fgit_deflate::Resource::WorkUnits,
+                limit: 1,
+                observed: 2,
+            }),
+            PackWriteError::Pack(PackError::Inflate(InflateRefusal::ResourceLimit {
+                resource: fgit_deflate::Resource::OutputBytes,
+                limit: 1,
+                observed: 2,
+            })),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::ObjectTooLarge {
+                limit: 1,
+            })),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::LooseHeaderTooLarge {
+                limit: 1,
+            })),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::TooManyTreeEntries {
+                limit: 1,
+            })),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::HeaderLimitExceeded {
+                limit: 1,
+            })),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::AllocationFailure)),
+        ] {
+            assert!(error.is_resource_limit(), "{error:?}");
+            assert!(!error.is_cancelled(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn pack_write_refusals_preserve_cancellation_without_hiding_invalid_data() {
+        for error in [
+            PackWriteError::Pack(PackError::DeadlineExceeded),
+            PackWriteError::Deflate(DeflateRefusal::Cancelled),
+            PackWriteError::Pack(PackError::Inflate(InflateRefusal::Cancelled)),
+        ] {
+            assert!(error.is_cancelled(), "{error:?}");
+            assert!(!error.is_resource_limit(), "{error:?}");
+        }
+        for error in [
+            PackWriteError::Pack(PackError::TrailerChecksumMismatch),
+            PackWriteError::Pack(PackError::NativeObjectIdMismatch),
+            PackWriteError::Pack(PackError::IntegerOverflow {
+                context: "entry length",
+            }),
+            PackWriteError::Pack(PackError::ObjectParse(ObjectError::MalformedHeader)),
+            PackWriteError::Pack(PackError::Inflate(InflateRefusal::Adler32Mismatch {
+                expected: 1,
+                actual: 2,
+            })),
+            PackWriteError::Deflate(DeflateRefusal::InvalidProfile),
+            PackWriteError::TemporaryArtifactRefused,
+            PackWriteError::TemporaryWriteRefused,
+            PackWriteError::PromotionRefused,
+            PackWriteError::TemporaryReadRefused,
+            PackWriteError::MissingCompressionReceipt,
+            PackWriteError::CompressionReceiptMismatch,
+            PackWriteError::StreamingEncoderUnsupported,
+            PackWriteError::SourceReadOverflow {
+                count: 2,
+                capacity: 1,
+            },
+        ] {
+            assert!(!error.is_resource_limit(), "{error:?}");
+            assert!(!error.is_cancelled(), "{error:?}");
+        }
+    }
+
     /// The delta planner exactly as it was before the bounded scan and the
     /// fingerprint pre-check (76dd133f): the oracle both optimizations must
     /// match byte for byte.
@@ -4891,10 +5047,13 @@ mod tests {
                 &mut sink,
             );
             assert!(matches!(
-                result,
+                &result,
                 Err(PackWriteError::Pack(PackError::DeadlineExceeded)
                     | PackWriteError::Deflate(DeflateRefusal::Cancelled))
             ));
+            let error = result.expect_err("cancelled pack must refuse");
+            assert!(error.is_cancelled(), "{error:?}");
+            assert!(!error.is_resource_limit(), "{error:?}");
             assert!(sink.promoted.is_none());
             assert_eq!(sink.aborts, 1);
         }
@@ -4933,10 +5092,12 @@ mod tests {
         let plan = planned(vec![valid]);
         let mut tiny_limits = limits();
         tiny_limits.max_input_bytes = PACK_HEADER_BYTES;
-        assert!(matches!(
-            PackWriter::new(tiny_limits).write(&plan, &mut always),
-            Err(PackWriteError::OutputLimit { .. })
-        ));
+        let error = PackWriter::new(tiny_limits)
+            .write(&plan, &mut always)
+            .expect_err("pack exceeds output budget");
+        assert!(matches!(error, PackWriteError::OutputLimit { .. }));
+        assert!(error.is_resource_limit());
+        assert!(!error.is_cancelled());
 
         let mut shallower = limits();
         shallower.max_delta_depth = PackWriteProfile::STORED_V1.max_delta_depth - 1;

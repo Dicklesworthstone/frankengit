@@ -201,12 +201,19 @@ pub(in crate::smart_http::server) fn preparation_error(error: &NodeWorkspaceRefu
             ApiError::bad("invalid_preparation_request")
         }
         NodeWorkspaceRefusal::Cancelled { .. } => ApiError::from_status(Status::Timeout, false),
-        NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
-            RefusalCode::ResourceBudgetExceeded,
-        )) => ApiError::too_large(),
+        NodeWorkspaceRefusal::MergeValidation(
+            ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
+            | ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded),
+        ) => ApiError::too_large(),
         NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
             RefusalCode::CancellationInProgress,
         )) => ApiError::from_status(Status::Timeout, false),
+        NodeWorkspaceRefusal::MergePack(error) if error.is_resource_limit() => {
+            ApiError::too_large()
+        }
+        NodeWorkspaceRefusal::MergePack(error) if error.is_cancelled() => {
+            ApiError::from_status(Status::Timeout, false)
+        }
         NodeWorkspaceRefusal::MergePreparation(error) => native_preparation_error(error),
         _ => ApiError::unavailable(),
     }
@@ -303,6 +310,154 @@ mod tests {
         )));
         assert_eq!(error.status, Status::Timeout);
         assert!(!error.outcome_unknown);
+    }
+
+    #[test]
+    fn content_refusals_keep_their_transport_classification_through_resolution() {
+        use fgit_diff::{ContentMergeError, DiffError};
+
+        for (content, expected) in [
+            (
+                ContentMergeError::InputBytesExceeded {
+                    limit: 1,
+                    actual: 2,
+                },
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::WorkExceeded { limit: 1 }),
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Cancelled,
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::Cancelled),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::MalformedDiffHunk,
+                ApiError::unavailable(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::MalformedScript),
+                ApiError::unavailable(),
+            ),
+        ] {
+            let cause = PreparationError::Content {
+                path: b"private-pull-path".to_vec(),
+                error: content,
+            };
+            let direct = native_preparation_error(&cause);
+            let resolved = resolution_error(&ResolutionError::Preparation(cause));
+            for error in [direct, resolved] {
+                assert_eq!(error.status, expected.status);
+                assert_eq!(error.code, expected.code);
+                assert!(!error.outcome_unknown);
+                let mut response = Vec::new();
+                error
+                    .send_named(
+                        &mut response,
+                        fgit_wire::smart_http::HttpVersion::Http11,
+                        "pull_request_error",
+                    )
+                    .unwrap();
+                let response = String::from_utf8(response).unwrap();
+                assert_eq!(
+                    response.split_once("\r\n\r\n").unwrap().1,
+                    format!(
+                        "{{\"type\":\"pull_request_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
+                        expected.code
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_pack_and_validation_refusals_preserve_read_status_and_public_envelope() {
+        use fgit_pack::{InflateRefusal, PackError, PackWriteError};
+        use fgit_types::{GitHashAlgorithm, GitOid};
+
+        let missing = GitOid::from_hex(GitHashAlgorithm::Sha1, &"ab".repeat(20)).unwrap();
+        let assert_response = |cause, expected: ApiError| {
+            let error = preparation_error(&cause);
+            assert_eq!(error.status, expected.status);
+            assert_eq!(error.code, expected.code);
+            assert!(!error.outcome_unknown);
+            let mut response = Vec::new();
+            error
+                .send_named(
+                    &mut response,
+                    fgit_wire::smart_http::HttpVersion::Http11,
+                    "pull_request_error",
+                )
+                .unwrap();
+            let response = String::from_utf8(response).unwrap();
+            assert_eq!(
+                response.split_once("\r\n\r\n").unwrap().1,
+                format!(
+                    "{{\"type\":\"pull_request_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
+                    expected.code
+                )
+            );
+        };
+        for (cause, expected) in [
+            (
+                PackWriteError::OutputLimit {
+                    attempted: 2,
+                    limit: 1,
+                },
+                ApiError::too_large(),
+            ),
+            (
+                PackWriteError::Pack(PackError::ObjectSizeLimit {
+                    actual: 2,
+                    limit: 1,
+                }),
+                ApiError::too_large(),
+            ),
+            (
+                PackWriteError::Pack(PackError::DeadlineExceeded),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                PackWriteError::Pack(PackError::Inflate(InflateRefusal::Cancelled)),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                PackWriteError::Pack(PackError::NativeObjectIdMismatch),
+                ApiError::unavailable(),
+            ),
+            (
+                PackWriteError::MissingCanonicalObject(missing),
+                ApiError::unavailable(),
+            ),
+            (PackWriteError::PromotionRefused, ApiError::unavailable()),
+        ] {
+            assert_response(NodeWorkspaceRefusal::MergePack(Box::new(cause)), expected);
+        }
+        for (cause, expected) in [
+            (
+                ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded),
+                ApiError::too_large(),
+            ),
+            (
+                ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded),
+                ApiError::too_large(),
+            ),
+            (
+                ProjectionFailure::Unavailable(RefusalCode::CancellationInProgress),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid),
+                ApiError::unavailable(),
+            ),
+        ] {
+            assert_response(NodeWorkspaceRefusal::MergeValidation(cause), expected);
+        }
     }
 
     #[test]

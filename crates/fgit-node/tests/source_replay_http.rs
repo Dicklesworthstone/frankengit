@@ -121,6 +121,71 @@ fn native_cherry_pick_and_inverse_are_reproducible_read_only_and_target_complete
 }
 
 #[test]
+fn nested_content_byte_limits_return_resource_refusal_without_publication() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let config = root.config(format);
+        let (node, data) = non_clean_fixture(&root, format, true);
+        let before = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .unwrap();
+        let path = root.0.join("credentials");
+        configure(&node, &path);
+        let server = SourceServer::start(node, &path, 8);
+        let pick = form(
+            &data.target_ref,
+            &data.source_ref,
+            data.target_tip,
+            data.source_tip,
+            data.source_tip,
+        );
+        // Each blob fits every ceiling. The combined content comparison needs
+        // 16 bytes; MarkerV1 adds 49 bytes to retain the three conflicting sides.
+        // Check input exhaustion, output exhaustion and the exact output bound.
+        let mut replies = Vec::new();
+        for action in ["cherry-pick/prepare", "revert/prepare"] {
+            for limit in [15, 16, 64, 65] {
+                replies.push((
+                    limit,
+                    post_form(
+                        &server.client,
+                        action,
+                        'a',
+                        &format!("{pick}&max_text_bytes={limit}"),
+                        true,
+                    ),
+                ));
+            }
+        }
+        assert_eq!(server.finish().accepted_sessions(), 8);
+        for (limit, reply) in replies {
+            if limit < 65 {
+                status(&reply, 413);
+                assert_eq!(
+                    json(&reply),
+                    "{\"type\":\"source_error\",\"schema_version\":1,\"code\":\"resource_limit\",\"outcome_unknown\":false}"
+                );
+            } else {
+                status(&reply, 409);
+                assert_eq!(field(json(&reply), "state"), "conflicted");
+                assert!(json(&reply).contains(&hex(b"file\xff.txt")));
+                assert!(json(&reply).contains("\"candidate_commit\":null"));
+                assert!(json(&reply).contains("\"bundle\":null"));
+            }
+        }
+        let node = reopen(&config);
+        let after = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .unwrap();
+        assert_eq!(after.receipt().generation(), before.receipt().generation());
+        assert_eq!(after.receipt().body(), before.receipt().body());
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn replay_artifact_is_inspected_and_published_only_by_explicit_recoverable_write() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();

@@ -216,8 +216,8 @@ fn preparation_error(error: &PreparationError) -> ApiError {
         | PreparationError::InvalidLimits
         | PreparationError::InvalidMetadata
         | PreparationError::ObjectFormat => ApiError::bad("invalid_replay_inputs"),
-        PreparationError::Budget(_) => ApiError::too_large(),
-        PreparationError::Source(error) => source_error(error),
+        error if error.is_resource_limit() => ApiError::too_large(),
+        error if error.is_cancelled() => ApiError::from_status(Status::Timeout, false),
         _ => ApiError::unavailable(),
     }
 }
@@ -294,6 +294,74 @@ mod tests {
             let wire = String::from_utf8(wire).unwrap();
             assert!(!wire.contains("no_change") && !wire.contains("not disclosed"));
         }
+    }
+    #[test]
+    fn direct_and_resolved_content_refusals_preserve_status_without_disclosing_paths() {
+        use fgit_diff::{ContentMergeError, DiffError};
+        use fgit_forge::preparation::resolution::ResolutionError;
+
+        for (content, expected) in [
+            (
+                ContentMergeError::OutputBytesExceeded { limit: 1 },
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::UnitsExceeded {
+                    limit: 1,
+                    actual: 2,
+                }),
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Cancelled,
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::Cancelled),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::MalformedDiffHunk,
+                ApiError::unavailable(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::ArithmeticOverflow),
+                ApiError::unavailable(),
+            ),
+        ] {
+            let cause = PreparationError::Content {
+                path: b"private-replay-path".to_vec(),
+                error: content,
+            };
+            let direct = preparation_error(&cause);
+            let resolved = replay_error(&ReplayError::Resolution(Box::new(
+                ResolutionError::Preparation(cause),
+            )));
+            for error in [direct, resolved] {
+                assert_eq!(error.status, expected.status);
+                assert_eq!(error.code, expected.code);
+                assert!(!error.outcome_unknown);
+                let mut response = Vec::new();
+                error
+                    .send_named(
+                        &mut response,
+                        fgit_wire::smart_http::HttpVersion::Http11,
+                        "source_error",
+                    )
+                    .unwrap();
+                let response = String::from_utf8(response).unwrap();
+                assert_eq!(
+                    response.split_once("\r\n\r\n").unwrap().1,
+                    format!(
+                        "{{\"type\":\"source_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
+                        expected.code
+                    )
+                );
+            }
+        }
+        let invalid = preparation_error(&PreparationError::InvalidLimits);
+        assert_eq!(invalid.status, Status::BadRequest);
+        assert_eq!(invalid.code, "invalid_replay_inputs");
     }
     #[test]
     fn file_uploads_are_only_accepted_for_explicit_resolution_reads() {

@@ -274,8 +274,8 @@ fn preparation_error(error: &PreparationError) -> ApiError {
         | PreparationError::InvalidLimits
         | PreparationError::InvalidMetadata
         | PreparationError::ObjectFormat => ApiError::bad("invalid_rebase_inputs"),
-        PreparationError::Budget(_) => ApiError::too_large(),
-        PreparationError::Source(error) => source_error(error),
+        error if error.is_resource_limit() => ApiError::too_large(),
+        error if error.is_cancelled() => ApiError::from_status(Status::Timeout, false),
         _ => ApiError::unavailable(),
     }
 }
@@ -394,5 +394,73 @@ mod tests {
         assert!(
             publication_error(NodeWorkspaceRefusal::Cancelled { exhaustion: None }).outcome_unknown
         );
+    }
+
+    #[test]
+    fn direct_and_resolved_content_refusals_preserve_status_without_disclosing_subjects() {
+        use fgit_diff::{ContentMergeError, DiffError};
+        use fgit_types::{GitHashAlgorithm, GitOid};
+
+        let original = GitOid::from_hex(GitHashAlgorithm::Sha1, &"de".repeat(20)).unwrap();
+        for (content, expected) in [
+            (
+                ContentMergeError::WorkLimitExceeded { limit: 1 },
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::AllocationFailed { requested: 2 }),
+                ApiError::too_large(),
+            ),
+            (
+                ContentMergeError::Cancelled,
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::Cancelled),
+                ApiError::from_status(Status::Timeout, false),
+            ),
+            (
+                ContentMergeError::ArithmeticOverflow,
+                ApiError::unavailable(),
+            ),
+            (
+                ContentMergeError::Diff(DiffError::MalformedScript),
+                ApiError::unavailable(),
+            ),
+        ] {
+            let cause = PreparationError::Content {
+                path: b"private-rebase-path".to_vec(),
+                error: content,
+            };
+            let direct = preparation_error(&cause);
+            let resolved = rebase_error(&RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(cause),
+            });
+            for error in [direct, resolved] {
+                assert_eq!(error.status, expected.status);
+                assert_eq!(error.code, expected.code);
+                assert!(!error.outcome_unknown);
+                let mut response = Vec::new();
+                error
+                    .send_named(
+                        &mut response,
+                        fgit_wire::smart_http::HttpVersion::Http11,
+                        "source_error",
+                    )
+                    .unwrap();
+                let response = String::from_utf8(response).unwrap();
+                assert_eq!(
+                    response.split_once("\r\n\r\n").unwrap().1,
+                    format!(
+                        "{{\"type\":\"source_error\",\"schema_version\":1,\"code\":\"{}\",\"outcome_unknown\":false}}",
+                        expected.code
+                    )
+                );
+            }
+        }
+        let invalid = preparation_error(&PreparationError::InvalidLimits);
+        assert_eq!(invalid.status, Status::BadRequest);
+        assert_eq!(invalid.code, "invalid_rebase_inputs");
     }
 }

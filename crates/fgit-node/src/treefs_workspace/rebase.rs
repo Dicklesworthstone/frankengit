@@ -1,4 +1,5 @@
 //! Read-only, exact-snapshot linear rebase and complete onto-only artifacts.
+use super::read_refusal::{self, ReadRefusalClass};
 use super::{CandidateFrontierHeaders, CandidateSource, SelectedSource};
 use crate::{
     AdmissionMaterializationRefusal, NodeRequestContext, OneNode, VerifiedFabricPackSource,
@@ -62,24 +63,28 @@ impl RebasePreparationRefusal {
     pub const fn is_invalid_input(&self) -> bool {
         matches!(self, Self::InvalidInput(_))
     }
-    pub const fn is_resource_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::BudgetExceeded
-                | Self::Source(MergeSourceError::BudgetExceeded)
-                | Self::Validation(ProjectionFailure::Unavailable(
-                    fgit_types::RefusalCode::ResourceBudgetExceeded
-                ))
-        )
+    pub fn is_resource_refusal(&self) -> bool {
+        self.read_refusal_class() == Some(ReadRefusalClass::Resource)
     }
-    pub const fn is_cancelled(&self) -> bool {
-        matches!(
-            self,
-            Self::Source(MergeSourceError::Cancelled)
-                | Self::Validation(ProjectionFailure::Unavailable(
-                    fgit_types::RefusalCode::CancellationInProgress
-                ))
-        )
+    pub fn is_cancelled(&self) -> bool {
+        self.read_refusal_class() == Some(ReadRefusalClass::Cancelled)
+    }
+    fn read_refusal_class(&self) -> Option<ReadRefusalClass> {
+        match self {
+            Self::BudgetExceeded | Self::Source(MergeSourceError::BudgetExceeded) => {
+                Some(ReadRefusalClass::Resource)
+            }
+            Self::Source(MergeSourceError::Cancelled) => Some(ReadRefusalClass::Cancelled),
+            Self::Validation(error) => read_refusal::projection(error),
+            Self::Pack(error) => read_refusal::pack(error),
+            Self::Authority(error) => read_refusal::materialization(error),
+            Self::Preparation(error) => match error.as_ref() {
+                RebaseError::Preparation(error) => read_refusal::preparation(error),
+                RebaseError::Resolution { error, .. } => read_refusal::resolution(error),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     pub fn preparation_refusal(&self) -> Option<&RebaseError> {
         match self {
@@ -574,3 +579,166 @@ fn rebase_bundle(
 #[cfg(test)]
 #[path = "rebase/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use fgit_diff::{ContentMergeError, DiffError};
+    use fgit_forge::preparation::PreparationError;
+    use fgit_forge::preparation::resolution::ResolutionError;
+
+    #[test]
+    fn rebase_preparation_preserves_resource_and_cancellation_classification() {
+        let original = fgit_crypto::git_object_id(
+            GitHashAlgorithm::Sha1,
+            fgit_crypto::GitObjectKind::Blob,
+            b"source",
+        );
+        for error in [
+            RebaseError::Preparation(PreparationError::Budget("rebase history commits")),
+            RebaseError::Preparation(PreparationError::Source(MergeSourceError::BudgetExceeded)),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Budget,
+            },
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(PreparationError::Budget("resolved output")),
+            },
+            RebaseError::Preparation(PreparationError::Content {
+                path: b"large.txt".to_vec(),
+                error: ContentMergeError::WorkLimitExceeded { limit: 1 },
+            }),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(PreparationError::Content {
+                    path: b"resolved.txt".to_vec(),
+                    error: ContentMergeError::Diff(DiffError::AllocationFailed { requested: 2 }),
+                }),
+            },
+        ] {
+            let refused = preparation(error);
+            assert!(refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+        for error in [
+            RebaseError::Preparation(PreparationError::Source(MergeSourceError::Cancelled)),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(PreparationError::Source(
+                    MergeSourceError::Cancelled,
+                )),
+            },
+            RebaseError::Preparation(PreparationError::Content {
+                path: b"large.txt".to_vec(),
+                error: ContentMergeError::Diff(DiffError::Cancelled),
+            }),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(PreparationError::Content {
+                    path: b"resolved.txt".to_vec(),
+                    error: ContentMergeError::Cancelled,
+                }),
+            },
+        ] {
+            let refused = preparation(error);
+            assert!(refused.is_cancelled(), "{refused:?}");
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn rebase_invalid_objects_and_resolution_choices_keep_their_own_refusal() {
+        let original = fgit_crypto::git_object_id(
+            GitHashAlgorithm::Sha1,
+            fgit_crypto::GitObjectKind::Blob,
+            b"source",
+        );
+        for error in [
+            RebaseError::Preparation(PreparationError::InvalidMetadata),
+            RebaseError::Preparation(PreparationError::Source(MergeSourceError::InvalidObject(
+                original,
+            ))),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::InvalidResolution { index: 0 },
+            },
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::ReconstructionMismatch,
+            },
+            RebaseError::UpstreamOutsideLinearHistory,
+            RebaseError::InvalidOriginalMetadata(original),
+            RebaseError::Preparation(PreparationError::Content {
+                path: b"invalid.txt".to_vec(),
+                error: ContentMergeError::MalformedDiffHunk,
+            }),
+            RebaseError::Resolution {
+                original,
+                error: ResolutionError::Preparation(PreparationError::Content {
+                    path: b"invalid.txt".to_vec(),
+                    error: ContentMergeError::Diff(DiffError::ArithmeticOverflow),
+                }),
+            },
+        ] {
+            let refused = preparation(error);
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn rebase_read_artifact_refusals_keep_pack_authority_and_validation_causes() {
+        use fgit_authority::{AmbiguityReason, AuthorityFailure, AuthorityRefusal};
+        use fgit_pack::PackError;
+        use fgit_types::RefusalCode;
+
+        for refused in [
+            RebasePreparationRefusal::Pack(Box::new(PackWriteError::OutputLimit {
+                attempted: 2,
+                limit: 1,
+            })),
+            RebasePreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::Authority(AuthorityFailure::Refused(
+                    AuthorityRefusal::Throttled,
+                )),
+            )),
+            RebasePreparationRefusal::Validation(ProjectionFailure::Unavailable(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+        ] {
+            assert!(refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+        for refused in [
+            RebasePreparationRefusal::Pack(Box::new(PackWriteError::Pack(
+                PackError::DeadlineExceeded,
+            ))),
+            RebasePreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::Timeout,
+                )),
+            )),
+            RebasePreparationRefusal::Validation(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress,
+            )),
+        ] {
+            assert!(refused.is_cancelled(), "{refused:?}");
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+        }
+        for refused in [
+            RebasePreparationRefusal::Pack(Box::new(PackWriteError::TemporaryReadRefused)),
+            RebasePreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::NoResponse,
+                )),
+            )),
+            RebasePreparationRefusal::Validation(ProjectionFailure::Refuse(
+                RefusalCode::EvidenceInvalid,
+            )),
+        ] {
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+    }
+}

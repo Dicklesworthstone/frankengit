@@ -69,6 +69,15 @@ independent native-closure validator remain in force. Limits may be narrowed,
 not disabled. When resolving all conflicts to the target leaves no net change,
 the result is `no_change` with resolution receipts and no empty commit or bundle.
 
+Read preparation preserves resource and cancellation causes through content
+merging, explicit resolution, native validation and pack construction. The
+HTTP replay and rebase endpoints report an explicit resource limit as HTTP 413
+and cancellation as a request timeout, without exposing internal paths or
+object identities in the error envelope. Missing objects and invalid evidence
+retain their separate unavailable result. These classifications apply before
+publication; an interrupted apply still requires recovery of its original
+transaction outcome.
+
 The node follows the
 [complete target-only bundle contract](NATIVE_COMMIT_REPLAY.md#complete-target-only-bundles),
 including source-only blobs and subtrees selected by a resolution. Dependencies

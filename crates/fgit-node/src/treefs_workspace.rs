@@ -31,6 +31,7 @@ mod protection;
 mod publication;
 mod pull_request;
 mod queue;
+mod read_refusal;
 pub use discussions::DiscussionReadRefusal;
 pub use events::{ForgeEventDisclosureProfile, ForgeEventReadGrants};
 pub use issues::IssueReadRefusal;

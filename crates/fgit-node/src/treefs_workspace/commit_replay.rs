@@ -20,6 +20,7 @@ use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{GitHashAlgorithm, RefName, RepositoryAuthorityHeadId};
 use fgit_wire::visibility::RefVisibility;
 
+use super::read_refusal::{self, ReadRefusalClass};
 use super::{CandidateFrontierHeaders, CandidateSource, SelectedSource};
 use crate::{
     AdmissionMaterializationRefusal, NodeRequestContext, OneNode, VerifiedFabricPackSource,
@@ -78,24 +79,28 @@ impl ReplayPreparationRefusal {
     pub const fn is_invalid_input(&self) -> bool {
         matches!(self, Self::InvalidInput(_))
     }
-    pub const fn is_resource_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::BudgetExceeded
-                | Self::Source(MergeSourceError::BudgetExceeded)
-                | Self::Validation(ProjectionFailure::Unavailable(
-                    fgit_types::RefusalCode::ResourceBudgetExceeded
-                ))
-        )
+    pub fn is_resource_refusal(&self) -> bool {
+        self.read_refusal_class() == Some(ReadRefusalClass::Resource)
     }
-    pub const fn is_cancelled(&self) -> bool {
-        matches!(
-            self,
-            Self::Source(MergeSourceError::Cancelled)
-                | Self::Validation(ProjectionFailure::Unavailable(
-                    fgit_types::RefusalCode::CancellationInProgress
-                ))
-        )
+    pub fn is_cancelled(&self) -> bool {
+        self.read_refusal_class() == Some(ReadRefusalClass::Cancelled)
+    }
+    fn read_refusal_class(&self) -> Option<ReadRefusalClass> {
+        match self {
+            Self::BudgetExceeded | Self::Source(MergeSourceError::BudgetExceeded) => {
+                Some(ReadRefusalClass::Resource)
+            }
+            Self::Source(MergeSourceError::Cancelled) => Some(ReadRefusalClass::Cancelled),
+            Self::Validation(error) => read_refusal::projection(error),
+            Self::Pack(error) => read_refusal::pack(error),
+            Self::Authority(error) => read_refusal::materialization(error),
+            Self::Preparation(error) => match error.as_ref() {
+                ReplayError::Preparation(error) => read_refusal::preparation(error),
+                ReplayError::Resolution(error) => read_refusal::resolution(error),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     pub const fn source_refusal(&self) -> Option<&MergeSourceError> {
         if let Self::Source(error) = self {
@@ -424,3 +429,145 @@ mod tests;
 #[cfg(test)]
 #[path = "commit_replay/resolution_tests.rs"]
 mod resolution_tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use fgit_diff::{ContentMergeError, DiffError};
+    use fgit_forge::preparation::PreparationError;
+    use fgit_forge::preparation::resolution::ResolutionError;
+
+    #[test]
+    fn replay_preparation_preserves_resource_and_cancellation_classification() {
+        for error in [
+            ReplayError::Preparation(PreparationError::Budget("history commits")),
+            ReplayError::Preparation(PreparationError::Source(MergeSourceError::BudgetExceeded)),
+            ReplayError::Resolution(Box::new(ResolutionError::Budget)),
+            ReplayError::Resolution(Box::new(ResolutionError::Preparation(
+                PreparationError::Budget("resolved output"),
+            ))),
+            ReplayError::Preparation(PreparationError::Content {
+                path: b"large.txt".to_vec(),
+                error: ContentMergeError::Diff(DiffError::WorkExceeded { limit: 1 }),
+            }),
+            ReplayError::Resolution(Box::new(ResolutionError::Preparation(
+                PreparationError::Content {
+                    path: b"resolved.txt".to_vec(),
+                    error: ContentMergeError::OutputBytesExceeded { limit: 1 },
+                },
+            ))),
+        ] {
+            let refused = preparation(error);
+            assert!(refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+        for error in [
+            ReplayError::Preparation(PreparationError::Source(MergeSourceError::Cancelled)),
+            ReplayError::Resolution(Box::new(ResolutionError::Preparation(
+                PreparationError::Source(MergeSourceError::Cancelled),
+            ))),
+            ReplayError::Preparation(PreparationError::Content {
+                path: b"large.txt".to_vec(),
+                error: ContentMergeError::Cancelled,
+            }),
+            ReplayError::Resolution(Box::new(ResolutionError::Preparation(
+                PreparationError::Content {
+                    path: b"resolved.txt".to_vec(),
+                    error: ContentMergeError::Diff(DiffError::Cancelled),
+                },
+            ))),
+        ] {
+            let refused = preparation(error);
+            assert!(refused.is_cancelled(), "{refused:?}");
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn replay_invalid_objects_and_resolution_choices_keep_their_own_refusal() {
+        let id = fgit_crypto::git_object_id(
+            GitHashAlgorithm::Sha1,
+            fgit_crypto::GitObjectKind::Blob,
+            b"source",
+        );
+        for error in [
+            ReplayError::Preparation(PreparationError::InvalidMetadata),
+            ReplayError::Preparation(PreparationError::Source(MergeSourceError::InvalidObject(
+                id,
+            ))),
+            ReplayError::Resolution(Box::new(ResolutionError::InvalidResolution { index: 0 })),
+            ReplayError::Resolution(Box::new(ResolutionError::ReconstructionMismatch)),
+            ReplayError::CommitOutsideSourceHistory,
+            ReplayError::MainlineRequired { parents: 2 },
+            ReplayError::Preparation(PreparationError::Content {
+                path: b"invalid.txt".to_vec(),
+                error: ContentMergeError::ArithmeticOverflow,
+            }),
+            ReplayError::Resolution(Box::new(ResolutionError::Preparation(
+                PreparationError::Content {
+                    path: b"invalid.txt".to_vec(),
+                    error: ContentMergeError::Diff(DiffError::MalformedScript),
+                },
+            ))),
+        ] {
+            let refused = preparation(error);
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn replay_read_artifact_refusals_keep_pack_authority_and_validation_causes() {
+        use fgit_authority::{AmbiguityReason, AuthorityFailure};
+        use fgit_pack::PackError;
+        use fgit_types::RefusalCode;
+
+        for refused in [
+            ReplayPreparationRefusal::Pack(Box::new(PackWriteError::Pack(
+                PackError::ObjectSizeLimit {
+                    actual: 2,
+                    limit: 1,
+                },
+            ))),
+            ReplayPreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::CanonicalRoot(RefusalCode::ResourceBudgetExceeded),
+            )),
+            ReplayPreparationRefusal::Validation(ProjectionFailure::Refuse(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+        ] {
+            assert!(refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+        for refused in [
+            ReplayPreparationRefusal::Pack(Box::new(PackWriteError::Pack(
+                PackError::DeadlineExceeded,
+            ))),
+            ReplayPreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::Authority(AuthorityFailure::Ambiguous(
+                    AmbiguityReason::Cancelled,
+                )),
+            )),
+            ReplayPreparationRefusal::Validation(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress,
+            )),
+        ] {
+            assert!(refused.is_cancelled(), "{refused:?}");
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+        }
+        for refused in [
+            ReplayPreparationRefusal::Pack(Box::new(PackWriteError::Pack(
+                PackError::NativeObjectIdMismatch,
+            ))),
+            ReplayPreparationRefusal::Authority(Box::new(
+                AdmissionMaterializationRefusal::ExactBasisMismatch,
+            )),
+            ReplayPreparationRefusal::Validation(ProjectionFailure::Refuse(
+                RefusalCode::EvidenceInvalid,
+            )),
+        ] {
+            assert!(!refused.is_resource_refusal(), "{refused:?}");
+            assert!(!refused.is_cancelled(), "{refused:?}");
+        }
+    }
+}
