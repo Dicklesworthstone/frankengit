@@ -280,7 +280,7 @@ for (const patch of [
 for (const patch of [
   { plan_patch: { repository_incarnation: '9'.repeat(32) } }, { plan_patch: { source_head: 'different' } },
   { plan_patch: { published: true } }, { plan_patch: { read_prefixes_hex: [] } },
-  { report_patch: { executed_count: 0 } }, { report_patch: { stop_reason: 'containment_unproved' } },
+  { report_patch: { executed_count: 0 } },
   { run_patch: { workspaces_closed: false } }, { run_patch: { authoritative_check: true } },
   { run_patch: { request_interrupted: true } }, { run_patch: { run_id: '8'.repeat(32) } },
   { exit_code: 1 },
@@ -289,6 +289,18 @@ for (const patch of [
   await assert.rejects(once(f.config));
   assert.equal((await status(f.config)).records[0].state, 'execution_unknown');
   await assert.rejects(once(f.config), /unresolved/);
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
+test('explicit unproved native containment keeps the owner across status and reconcile', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { report_patch: { stop_reason: 'containment_unproved', succeeded: false },
+    run_patch: { workspaces_closed: false } });
+  await assert.rejects(once(f.config), error => error.containment_unknown === true);
+  const lock = join(f.config.state_directory, 'owner.lock'), identity = await lstat(lock);
+  assert.equal((await status(f.config)).records[0].state, 'execution_unknown');
+  await assert.rejects(reconcile(f.config), { code: 'containment_unproved' });
+  await assert.rejects(once(f.config), { code: 'EEXIST' });
+  assert.equal((await lstat(lock)).ino, identity.ino);
   assert.equal((await f.lines('effects.ndjson')).length, 1);
 });
 
