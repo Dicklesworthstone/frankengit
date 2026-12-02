@@ -335,6 +335,11 @@ export function dispatchReport(config, intent, report) {
   // Native stopped reports distinguish intentionally unstarted children from
   // ambiguous execution. Only known stop reasons plus closed workspaces settle
   // this batch. Containment-unproved or missing reports still block all work.
+  if (report.stop_reason === 'containment_unproved') {
+    const error = new Error('Native dispatch containment is unresolved; inspect original child journals.');
+    error.code = report.stop_reason;
+    throw error;
+  }
   const stopped = SETTLED_STOPS.includes(report.stop_reason);
   if ((report.stop_reason !== null && !stopped) || (!stopped && report.runs.length !== selected.length)) fail('Native dispatch stopped or is incomplete; inspect original child journals, do not replay.');
   const totals = { jobs: 0, steps: 0, output: 0 };
@@ -512,7 +517,13 @@ async function owned(config, signal, work) {
   const release = await lock(join(config.state_directory, 'owner.lock'));
   let containmentUnknown = false;
   try { return await work(); }
-  catch (error) { containmentUnknown = error.containment_unknown === true; throw error; }
+  catch (error) {
+    // Only the watcher that admitted this dispatch must retain an execution
+    // fence. Readers of the same report still refuse to settle it.
+    if (error.code === 'containment_unproved') error.containment_unknown = true;
+    containmentUnknown = error.containment_unknown === true;
+    throw error;
+  }
   finally { if (!containmentUnknown) await release(); }
 }
 async function sweep(config, options) {
