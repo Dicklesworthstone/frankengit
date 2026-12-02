@@ -26,11 +26,11 @@ for (const algorithm of ['sha1', 'sha256']) for (const action of PULL_ACTIONS) f
     }
     assert.equal(before.url, '/repo.git/api/v1/outcomes'); assert.equal(after.url, before.url);
     assert.equal(before.body, ''); assert.equal(after.body, '');
-    assert.equal(post.url, `/repo.git/api/v1/pulls/${p.intent.number}/${action === 'comment' ? 'comments' : action === 'append-comment' ? 'comments/append' : action}`);
+    assert.equal(post.url, `/repo.git/api/v1/pulls/${p.intent.number}/${action === 'comment' ? 'comments' : action === 'append-comment' ? 'comments/append' : action === 'set-labels' ? 'labels' : action}`);
     assert.equal(post.body, p.intent.body);
     const f = new URLSearchParams(post.body);
     assert.equal(f.get('principal'), null); assert.equal(f.get('force'), null);
-    assert.equal(f.get('object_format'), ['comment', 'append-comment'].includes(action) ? null : algorithm);
+    assert.equal(f.get('object_format'), ['comment', 'append-comment', 'set-labels'].includes(action) ? null : algorithm);
     if (action === 'append-comment') {
       assert.deepEqual([...f.keys()], ['body']);
       assert.equal(result.publication.expected_version, null); assert.equal(result.publication.comment_version, null);
@@ -171,9 +171,9 @@ test('append-comment retains a valid publication when confirmation fails and sup
     !e.dispatched && e.publication?.tx_id === retained.tx_id);
   assert.equal(p.requests.filter(r => !r.url.endsWith('/outcomes')).length, 1);
 });
-test('append-comment accepts the existing agent metadata credential profile with exact token binding', async t => {
-  const p = await peer(t, { action: 'append-comment' }), token = `fgagent_${TOKEN}`;
-  p.intent = preparePull(input(p.endpoint, 'append-comment'), token);
+for (const action of ['append-comment', 'set-labels']) test(`${action} binds the agent metadata credential`, async t => {
+  const p = await peer(t, { action }), token = `fgagent_${TOKEN}`;
+  p.intent = preparePull(input(p.endpoint, action), token);
   await assert.rejects(submitPull(p.intent, TOKEN, consent(p.intent)));
   assert.equal(p.requests.length, 0);
   assert.equal((await submitPull(p.intent, token, consent(p.intent))).outcome.state, 'committed');
@@ -331,5 +331,22 @@ test('private CA succeeds; untrusted and wrong-name certificates refuse without 
     assert.equal(p.requests.length, 0);
     if (name === 'local') assert.equal((await submitPull(p.intent, TOKEN, consent(p.intent, { ca: cert }))).outcome.state, 'committed');
     else { await assert.rejects(submitPull(p.intent, TOKEN, consent(p.intent, { ca: cert }))); assert.equal(p.requests.length, 0); }
+  }
+});
+
+test('label replacement binds the original stream, exact UTF-8 set and explicit clear', () => {
+  const value = input('https://forge.test/repo.git', 'set-labels');
+  const prepare = labels => preparePull({ ...value, fields: { expected_version: '0', labels } }, TOKEN);
+  const intent = prepare(['𐀀', '\ue000', '  fine  ', '\ufeff']);
+  assert.deepEqual(intent.fields.labels, ['  fine  ', '\ue000', '\ufeff', '𐀀']);
+  assert.deepEqual(new URLSearchParams(intent.body).getAll('label'), intent.fields.labels);
+  assert.equal(prepare([]).body, 'expected_version=0&clear_labels=true');
+  for (const labels of [[''], ['\u0085'], ['a\nb'], ['é'.repeat(33)], ['same', 'same'], Array(33).fill('x')]) {
+    assert.throws(() => prepare(labels));
+  }
+  const receipt = publication(intent);
+  for (const change of [{ labels: [...intent.fields.labels].reverse() }, { expected_version: '1' },
+    { refs_changed: true }, { pull_request_version_changed: true }, { labels_version: '2' }]) {
+    assert.throws(() => validatePullPublication({ ...receipt, ...change }, intent, 200));
   }
 });

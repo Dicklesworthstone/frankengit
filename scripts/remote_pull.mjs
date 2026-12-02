@@ -30,6 +30,8 @@ exact request while the native service assigns the conversation position.
 Either comment action may include an optional complete source anchor, with its
 exact PR metadata version, raw ref/path hex, native OIDs and whole-line span.
 Anchor counters are decimal strings; anchor coordinates are never refreshed.
+set-labels requires the label stream's expected_version and a complete labels array.
+An empty array clears the labels.
 fast-forward requires pull_request_version and exact source/target refs and tips.
 approve/request-changes/withdraw require exact PR version, policy epoch, refs,
 tips, merge base and candidate commit, plus reviewer-stream expected_version/reason.

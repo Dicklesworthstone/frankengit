@@ -6,14 +6,14 @@ import { isCredentialToken, isAgentCredentialToken } from './credential_token.mj
 import { normalizePullCommentAnchor, pullBranchHex, pullCommentAnchorFields, PullAnchorError } from './pull_comment_anchor.mjs';
 
 export const PULL_LIMITS = Object.freeze({ form: 256 * 1024, reply: 32 * 1024, intent: 1024 * 1024, bundle: 16 * 1024 * 1024 });
-export const PULL_ACTIONS = Object.freeze(['open', 'update', 'close', 'reopen', 'retarget', 'comment', 'append-comment', 'fast-forward']);
+export const PULL_ACTIONS = Object.freeze(['open', 'update', 'close', 'reopen', 'retarget', 'comment', 'append-comment', 'set-labels', 'fast-forward']);
 // Form-only operations retain their saved-intent schema. Candidate operations
 // are a distinct profile with independently bound bundle bytes.
 export const PULL_REVIEW_ACTIONS = Object.freeze(['approve', 'request-changes', 'withdraw', 'merge']);
 export const isPullReview = action => PULL_REVIEW_ACTIONS.includes(action);
 const REVIEW_SCHEMA = 'frankengit-remote-pull-candidate-intent-v1';
 const U64 = 18446744073709551615n, SCHEMA = 'frankengit-remote-pull-intent-v1';
-const COUNTERS = ['number', 'expected_version', 'pull_request_version', 'comment_version', 'decision_sequence', 'policy_epoch', 'review_expected_version',
+const COUNTERS = ['number', 'expected_version', 'pull_request_version', 'comment_version', 'labels_version', 'decision_sequence', 'policy_epoch', 'review_expected_version',
   'byte_start', 'byte_end', 'line_start', 'line_count'];
 export class PullError extends Error {
   constructor(code, { phase = 'validation', dispatched = false, publication = null, outcome = null, status = null } = {}) {
@@ -66,7 +66,7 @@ export function pullTokenFingerprint(value) {
   return pullHash(value);
 }
 export function requireAgentMetadataOperation(action, token) {
-  if (isAgentCredentialToken(token) && !['open', 'update', 'close', 'reopen', 'retarget', 'comment', 'append-comment'].includes(action)) {
+  if (isAgentCredentialToken(token) && !['open', 'update', 'close', 'reopen', 'retarget', 'comment', 'append-comment', 'set-labels'].includes(action)) {
     failPull('agent_metadata_operation_unsupported');
   }
 }
@@ -155,10 +155,26 @@ export function parsePullJson(bytes, { wire = false, maximum = PULL_LIMITS.inten
     });
   } catch (error) { if (error instanceof PullError) throw error; failPull('invalid_pull_json'); }
 }
+function setLabelsCommand(number, input) {
+  pullFields(input, ['expected_version', 'labels']);
+  const version = pullU64(input.expected_version, 0n, U64 - 1n);
+  if (!Array.isArray(input.labels) || input.labels.length > 32) failPull('invalid_pull_labels');
+  const labels = Array.from(input.labels, label => {
+    text(label, 64);
+    if (/^\p{White_Space}*$/u.test(label) || /\p{Cc}/u.test(label)) failPull('invalid_pull_label');
+    return label;
+  }).sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+  if (new Set(labels).size !== labels.length) failPull('duplicate_pull_label');
+  const form = new URLSearchParams({ expected_version: version });
+  for (const label of labels) form.append('label', label);
+  if (!labels.length) form.set('clear_labels', 'true');
+  return { number, action: 'set-labels', fields: { expected_version: version, labels }, body: form.toString() };
+}
 export function pullCommand(number, action, input, format) {
   pullU64(number, 1n);
   if (isPullReview(action)) return candidateCommand(number, action, input, format);
   if (!PULL_ACTIONS.includes(action) || !['sha1', 'sha256'].includes(format)) failPull('unsupported_pull_command');
+  if (action === 'set-labels') return setLabelsCommand(number, input);
   const ff = action === 'fast-forward', append = action === 'append-comment', comment = action === 'comment' || append;
   const references = referenceNames(input);
   const names = comment ? [...(append ? [] : ['expected_version']), 'body'] :
@@ -235,23 +251,29 @@ export function validatePullIntent(value) {
 export function validatePullPublication(value, input, status) {
   const intent = validatePullIntent(input), ff = intent.action === 'fast-forward', append = intent.action === 'append-comment';
   const comment = intent.action === 'comment' || append, review = isPullReview(intent.action);
+  const labels = intent.action === 'set-labels';
   const names = ['type', 'schema_version', ...Object.keys(intent.scope), ...(review ? [] : ['number']), 'action', 'tx_id', 'outcome', 'decision_sequence',
     'repository_commit_id', 'refusal_record_id', 'refusal_code', 'refusal_code_point', 'delivery_acknowledged',
     ...(review ? ['subject', 'merge_base', 'candidate_commit', 'required_reviewers', 'review_expected_version',
       ...(intent.action === 'merge' || intent.fields.method === 'rebase' ? ['method'] : [])]
       : ff ? ['pull_request_version', 'source_ref', 'source_ref_hex', 'target_ref', 'target_ref_hex', 'source_tip', 'target_tip']
+      : labels ? ['expected_version', 'labels', 'labels_version', 'refs_changed', 'pull_request_version_changed']
       : ['expected_version', ...(comment ? ['comment_version', 'refs_changed',
         ...(Object.hasOwn(intent.fields, 'anchor') ? ['anchor'] : [])] : [])])];
   pullFields(value, names);
   const committed = value.outcome === 'committed', f = intent.fields;
   if (value.type !== (review ? (intent.action === 'merge' ? 'reviewed_merge_publication' : 'candidate_review_publication')
-        : ff ? 'fast_forward_merge_publication' : comment ? 'pull_request_comment_publication' : 'pull_request_publication') ||
+        : labels ? 'pull_request_labels_publication' : ff ? 'fast_forward_merge_publication' : comment ? 'pull_request_comment_publication' : 'pull_request_publication') ||
       value.schema_version !== 1 || Object.keys(intent.scope).some(key => value[key] !== intent.scope[key]) ||
       (!review && value.number !== intent.number) || value.action !== intent.action || !['committed', 'refused'].includes(value.outcome) ||
       status !== (committed ? 200 : 409) || value.delivery_acknowledged !== null) failPull('pull_publication_mismatch');
   const version = ff ? 'pull_request_version' : 'expected_version';
   if (review) checkCandidatePublication(value, intent);
   if (!review && value[version] !== (append ? null : f[version])) failPull('pull_publication_version');
+  if (labels && (value.refs_changed !== false || value.pull_request_version_changed !== false ||
+      !Array.isArray(value.labels) || value.labels.length !== f.labels.length ||
+      !f.labels.every((label, index) => value.labels[index] === label) ||
+      value.labels_version !== (committed ? String(BigInt(f.expected_version) + 1n) : null))) failPull('pull_labels_receipt');
   if (ff) {
     if (!matchingReferences(value, f)) failPull('pull_publication_coordinates');
     for (const side of ['source', 'target']) {

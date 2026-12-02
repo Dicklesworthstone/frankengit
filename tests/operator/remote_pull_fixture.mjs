@@ -23,6 +23,7 @@ function nativeAnchor(anchor, algorithm) {
 export function input(endpoint, action = 'open', algorithm = 'sha1') {
   const fields = ['comment', 'append-comment'].includes(action) ? {
     ...(action === 'comment' ? { expected_version: '0' } : {}), body: 'Discussion, not approval.\n🦀' }
+    : action === 'set-labels' ? { expected_version: '9007199254740993', labels: ['🦀', 'release+notes'] }
     : { [action === 'fast-forward' ? 'pull_request_version' : 'expected_version']: action === 'open' ? '0' : '9007199254740993',
       source_ref: 'refs/heads/topic', target_ref: 'refs/heads/main',
       source_tip: 'a'.repeat(algorithm === 'sha1' ? 40 : 64), target_tip: 'b'.repeat(algorithm === 'sha1' ? 40 : 64),
@@ -32,7 +33,8 @@ export function input(endpoint, action = 'open', algorithm = 'sha1') {
 export function publication(intent, state = 'committed') {
   const ff = intent.action === 'fast-forward', append = intent.action === 'append-comment';
   const comment = intent.action === 'comment' || append, committed = state === 'committed';
-  return { type: ff ? 'fast_forward_merge_publication' : comment ? 'pull_request_comment_publication' : 'pull_request_publication',
+  const labels = intent.action === 'set-labels';
+  return { type: labels ? 'pull_request_labels_publication' : ff ? 'fast_forward_merge_publication' : comment ? 'pull_request_comment_publication' : 'pull_request_publication',
     schema_version: 1, ...intent.scope, number: intent.number, action: intent.action,
     ...(ff ? { pull_request_version: intent.fields.pull_request_version,
       ...Object.fromEntries(['source', 'target'].flatMap(side => [[`${side}_ref`, intent.fields[`${side}_ref`]],
@@ -40,6 +42,8 @@ export function publication(intent, state = 'committed') {
         [`${side}_tip`, `${intent.scope.object_format}:${intent.fields[`${side}_tip`]}`]])) }
       : { expected_version: append ? null : intent.fields.expected_version, ...(comment ? { refs_changed: false,
         comment_version: committed && !append ? String(BigInt(intent.fields.expected_version) + 1n) : null } : {}) }),
+    ...(labels ? { labels: intent.fields.labels, labels_version: committed ? String(BigInt(intent.fields.expected_version) + 1n) : null,
+      refs_changed: false, pull_request_version_changed: false } : {}),
     tx_id: 'native-transaction', outcome: state, decision_sequence: '18446744073709551615',
     repository_commit_id: committed ? 'native-rcr' : null, refusal_record_id: committed ? null : 'native-refusal',
     refusal_code: committed ? null : 'PolicyDenied', refusal_code_point: committed ? null : 17, delivery_acknowledged: null,
@@ -57,7 +61,7 @@ export function outcome(intent, state = 'key_not_observed') {
     read_only: true, request_reexecuted: false, absence_proves_non_commit: false, session_completeness_established: false };
 }
 export function wire(value) {
-  const counters = ['number', 'expected_version', 'pull_request_version', 'comment_version', 'decision_sequence',
+  const counters = ['number', 'expected_version', 'pull_request_version', 'comment_version', 'labels_version', 'decision_sequence',
     'byte_start', 'byte_end', 'line_start', 'line_count'];
   return JSON.stringify(value, (key, data) => counters.includes(key) && typeof data === 'string' ? JSON.rawJSON(data) : data);
 }

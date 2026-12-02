@@ -67,6 +67,16 @@ a stale version. Neither action is automatically converted into the other, and
 their saved keys bind the distinct action. This operator supports plain
 discussion bodies and exact source-anchored comments through either action.
 
+### Replace PR labels
+
+Use `action: "set-labels"` and fields such as
+`{"expected_version":"0","labels":["needs review","release"]}`.
+Supply the current label-stream version from the PR labels read. Version zero
+creates the stream. An empty array clears it. Labels are case-sensitive, sorted
+by their exact UTF-8 bytes, and bounded to 32 distinct names of 64 bytes each.
+The receipt reports the resulting label version on commit. A stale predecessor
+refuses and can be recovered with the original key.
+
 ## Exact source comments
 
 An optional `fields.anchor` binds a discussion entry to the PR's recorded source

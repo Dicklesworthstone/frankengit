@@ -39,7 +39,7 @@ function postPull(intent, token, options, envelope) {
     if (signal?.aborted) { abort(); return; }
     try {
       const suffix = intent.action === 'comment' ? 'comments' : intent.action === 'append-comment' ? 'comments/append' :
-        isPullReview(intent.action) && intent.action !== 'merge' ? `reviews/${intent.action}` : intent.action;
+        intent.action === 'set-labels' ? 'labels' : isPullReview(intent.action) && intent.action !== 'merge' ? `reviews/${intent.action}` : intent.action;
       const url = new URL(`${intent.endpoint}/api/v1/pulls/${intent.number}/${suffix}`);
       request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
         method: 'POST', agent: false, maxHeaderSize: 16384, rejectUnauthorized: true, ...(options.ca ? { ca: options.ca } : {}),
