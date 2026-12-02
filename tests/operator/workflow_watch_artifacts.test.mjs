@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { configuration, dispatchReport, once, reconcile, serve, status } from '../../scripts/operator/workflow_watch.mjs';
 import { configuration as publisherConfiguration } from '../../scripts/operator/workflow_check_publish.mjs';
 import { createController, nativeController } from '../../scripts/operator/workflow_supervisor.mjs';
+import { artifactArguments, verifyArtifactContract, verifyArtifactWorkflows } from '../../scripts/operator/workflow_watch_artifacts.mjs';
 const LINUX_WORKFLOW = { skip: process.platform !== 'linux' && 'requires explicit trusted-local Linux workflow profile' };
 
 const hex = value => Buffer.from(value).toString('hex');
@@ -69,6 +70,30 @@ test('legacy configurations keep their exact serialized field order and no artif
   const captureOnly = configured('/fixture', 'sha1', { inputs: [] });
   assert.equal(Object.hasOwn(captureOnly.artifacts, 'inputs'), false);
   assert.equal(Object.hasOwn(captureOnly.artifacts, 'total_delivery_mib'), false);
+});
+
+test('retained inputs work without new captures and pin both artifact identities on the native command', LINUX_WORKFLOW, () => {
+  const retained = { workflow_path_hex: workflow, consumer_job_id: 'test', producer_manifest_id_sha256: 'a'.repeat(64),
+    artifact_id_sha256: 'b'.repeat(64), output_path_hex: hex('dist/result'), destination_hex: hex('prior/result') };
+  const config = configured('/fixture', 'sha256', { selections: [], inputs: [], retained_inputs: [retained], total_delivery_mib: 2 });
+  const args = artifactArguments(config.artifacts);
+  assert.deepEqual(args.slice(-4), ['--artifact-retained-input-hex', Object.values(retained).join(':'), '--max-artifact-input-total-mib', '2']);
+  assert.equal(JSON.stringify(configuration(config)), JSON.stringify(config));
+  const contract = { schema_version: 1, root_hex: hex('/fixture/artifacts'), trust_domain: 'trusted-workflow-local-owner',
+    maximum_file_bytes: 16 * 1024 * 1024, total_payload_bytes: 64 * 1024 * 1024,
+    retention_ttl_seconds: 86400, selections: [], retained_input_delivery: { schema_version: 1,
+      namespace_hex: hex('.fgit-artifacts'), total_delivery_bytes: 2 * 1024 * 1024, producer_success_required: false,
+      selections: [{ workflow_path_hex: workflow, consumer_job_id_hex: hex('test'),
+        producer_manifest_id_sha256: retained.producer_manifest_id_sha256, artifact_id_sha256: retained.artifact_id_sha256,
+        output_path_hex: retained.output_path_hex, destination_hex: retained.destination_hex }] } };
+  verifyArtifactContract(config.artifacts, { artifact_contract: contract });
+  contract.retained_input_delivery.selections[0].artifact_id_sha256 = 'c'.repeat(64);
+  assert.throws(() => verifyArtifactContract(config.artifacts, { artifact_contract: contract }), /differs/);
+  assert.throws(() => verifyArtifactWorkflows(config.artifacts, [{ selected: false, path_hex: workflow }]), /not selected/);
+  assert.throws(() => configured('/fixture', 'sha1', { retained_inputs: [{ ...retained, destination_hex: delivery()[0].destination_hex }] }), /overlap/);
+  assert.throws(() => configured('/fixture', 'sha1', { retained_inputs: [{ ...retained, artifact_id_sha256: 'B'.repeat(64) }] }), /SHA-256/);
+  const many = Array.from({ length: 64 }, (_, i) => ({ ...retained, destination_hex: hex(`prior/${i}`) }));
+  assert.throws(() => configured('/fixture', 'sha1', { retained_inputs: many }), /64 explicit/);
 });
 
 test('artifact selectors canonicalize raw bytes and order without command or path interpolation', LINUX_WORKFLOW, () => {

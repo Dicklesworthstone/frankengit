@@ -1,4 +1,4 @@
-// Operator-selected custody and same-attempt input delivery. Rust verifies and
+// Operator-selected custody and artifact input delivery. Rust verifies and
 // copies payloads; this adapter binds its exact requested native contract.
 import { absolute, fail } from './workflow_watch_io.mjs';
 
@@ -29,11 +29,18 @@ function order(keys) {
 }
 
 export function artifactConfiguration(value, validatePath, workflowDirectory) {
-  fields(value, ['root', 'selections'], ['maximum_file_mib', 'total_payload_mib', 'inputs', 'total_delivery_mib', 'capture_logs']);
+  fields(value, ['root', 'selections'], ['maximum_file_mib', 'total_payload_mib', 'inputs', 'retained_inputs', 'total_delivery_mib', 'capture_logs']);
   absolute(value.root);
   if (Object.hasOwn(value, 'capture_logs') && typeof value.capture_logs !== 'boolean') fail('Log capture requires an explicit boolean.');
-  if (!Array.isArray(value.selections) || (!value.selections.length && value.capture_logs !== true) || value.selections.length > 64) {
-    fail('Artifact capture requires 1..64 explicit selections or opt-in log capture.');
+  const requested = Object.hasOwn(value, 'inputs') ? value.inputs : [];
+  const retained = Object.hasOwn(value, 'retained_inputs') ? value.retained_inputs : [];
+  if (!Array.isArray(requested) || !Array.isArray(retained) || requested.length + retained.length > 64 ||
+      (!requested.length && !retained.length && Object.hasOwn(value, 'total_delivery_mib'))) {
+    fail('Artifact input allowance requires 1..64 explicit inputs across both delivery kinds.');
+  }
+  if (!Array.isArray(value.selections) || value.selections.length > 64 ||
+      (!value.selections.length && value.capture_logs !== true && !retained.length)) {
+    fail('Artifact configuration requires capture selections, log capture or retained inputs.');
   }
   const path = (text, maximum = 4096, supplemental = false) => {
     validatePath(text);
@@ -66,9 +73,6 @@ export function artifactConfiguration(value, validatePath, workflowDirectory) {
     return Object.freeze({ workflow_path_hex: workflow(row.workflow_path_hex), job_id: job(row.job_id), output_path_hex: path(row.output_path_hex) });
   }).sort(selectionOrder);
   if (selections.some((row, index) => index && selectionOrder(row, selections[index - 1]) === 0)) fail('Artifact captures must be distinct.');
-  const requested = Object.hasOwn(value, 'inputs') ? value.inputs : [];
-  if (!Array.isArray(requested) || requested.length > 64 ||
-      (!requested.length && Object.hasOwn(value, 'total_delivery_mib'))) fail('Artifact input allowance requires 1..64 explicit inputs.');
   const inputs = requested.map(row => {
     fields(row, ['workflow_path_hex', 'consumer_job_id', 'producer_job_id', 'output_path_hex', 'destination_hex']);
     const input = { workflow_path_hex: workflow(row.workflow_path_hex), consumer_job_id: job(row.consumer_job_id),
@@ -79,20 +83,33 @@ export function artifactConfiguration(value, validatePath, workflowDirectory) {
     }
     return Object.freeze(input);
   }).sort(order(['workflow_path_hex', 'consumer_job_id', 'producer_job_id', 'output_path_hex', 'destination_hex']));
-  for (let index = 0; index < inputs.length; index++) {
-    const input = inputs[index];
-    if (inputs.slice(0, index).some(previous => previous.workflow_path_hex === input.workflow_path_hex &&
+  const retainedKeys = ['workflow_path_hex', 'consumer_job_id', 'producer_manifest_id_sha256', 'artifact_id_sha256', 'output_path_hex', 'destination_hex'];
+  const retainedInputs = retained.map(row => {
+    fields(row, retainedKeys);
+    for (const id of [row.producer_manifest_id_sha256, row.artifact_id_sha256]) {
+      if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) fail('Retained artifact identities must be lowercase SHA-256.');
+    }
+    return Object.freeze({ workflow_path_hex: workflow(row.workflow_path_hex), consumer_job_id: job(row.consumer_job_id),
+      producer_manifest_id_sha256: row.producer_manifest_id_sha256, artifact_id_sha256: row.artifact_id_sha256,
+      output_path_hex: path(row.output_path_hex), destination_hex: path(row.destination_hex, 4000, true) });
+  }).sort(order(retainedKeys));
+  const deliveries = [...inputs, ...retainedInputs];
+  for (let index = 0; index < deliveries.length; index++) {
+    const input = deliveries[index];
+    if (deliveries.slice(0, index).some(previous => previous.workflow_path_hex === input.workflow_path_hex &&
         previous.consumer_job_id === input.consumer_job_id && overlap(previous.destination_hex, input.destination_hex))) {
       fail('Artifact input destinations overlap within a consumer.');
     }
   }
   const pathBytes = selections.reduce((n, row) => n + (row.workflow_path_hex.length + row.output_path_hex.length) / 2, 0) +
-    inputs.reduce((n, row) => n + (row.workflow_path_hex.length + row.output_path_hex.length + row.destination_hex.length) / 2, 0);
+    deliveries.reduce((n, row) => n + (row.workflow_path_hex.length + row.output_path_hex.length + row.destination_hex.length) / 2, 0);
   if (pathBytes > 64 * 1024) fail('Combined watcher artifact paths exceed 64 KiB.');
   const result = { root: value.root,
     maximum_file_mib: budget(Object.hasOwn(value, 'maximum_file_mib') ? value.maximum_file_mib : 16, 64),
     total_payload_mib: budget(Object.hasOwn(value, 'total_payload_mib') ? value.total_payload_mib : 64, 512), selections: Object.freeze(selections),
-    ...(inputs.length ? { inputs: Object.freeze(inputs), total_delivery_mib: budget(Object.hasOwn(value, 'total_delivery_mib') ? value.total_delivery_mib : 64, 512) } : {}),
+    ...(inputs.length ? { inputs: Object.freeze(inputs) } : {}),
+    ...(retainedInputs.length ? { retained_inputs: Object.freeze(retainedInputs) } : {}),
+    ...(deliveries.length ? { total_delivery_mib: budget(Object.hasOwn(value, 'total_delivery_mib') ? value.total_delivery_mib : 64, 512) } : {}),
     // Disabled capture keeps the historical serialized configuration and keys.
     ...(value.capture_logs === true ? { capture_logs: true } : {}) };
   if (artifactArguments(result).some(argument => Buffer.byteLength(argument) > 8192)) fail('Artifact selector exceeds the native argument envelope.');
@@ -108,7 +125,10 @@ export function artifactArguments(value) {
   for (const row of value.inputs ?? []) {
     args.push('--artifact-input-hex', `${row.workflow_path_hex}:${row.consumer_job_id}:${row.producer_job_id}:${row.output_path_hex}:${row.destination_hex}`);
   }
-  if (value.inputs?.length) args.push('--max-artifact-input-total-mib', String(value.total_delivery_mib));
+  for (const row of value.retained_inputs ?? []) {
+    args.push('--artifact-retained-input-hex', `${row.workflow_path_hex}:${row.consumer_job_id}:${row.producer_manifest_id_sha256}:${row.artifact_id_sha256}:${row.output_path_hex}:${row.destination_hex}`);
+  }
+  if (value.inputs?.length || value.retained_inputs?.length) args.push('--max-artifact-input-total-mib', String(value.total_delivery_mib));
   return args;
 }
 
@@ -121,6 +141,11 @@ function nativeContract(value) {
       total_delivery_bytes: value.total_delivery_mib * MIB,
       selections: value.inputs.map(row => ({ workflow_path_hex: row.workflow_path_hex, consumer_job_id_hex: hex(row.consumer_job_id),
         producer_job_id_hex: hex(row.producer_job_id), output_path_hex: row.output_path_hex, destination_hex: row.destination_hex })) } } : {}),
+    ...(value.retained_inputs?.length ? { retained_input_delivery: { schema_version: 1, namespace_hex: hex('.fgit-artifacts'),
+      total_delivery_bytes: value.total_delivery_mib * MIB, producer_success_required: false,
+      selections: value.retained_inputs.map(row => ({ workflow_path_hex: row.workflow_path_hex, consumer_job_id_hex: hex(row.consumer_job_id),
+        producer_manifest_id_sha256: row.producer_manifest_id_sha256, artifact_id_sha256: row.artifact_id_sha256,
+        output_path_hex: row.output_path_hex, destination_hex: row.destination_hex })) } } : {}),
     ...(value.capture_logs === true ? { log_capture: { schema_version: 1, streams: ['stdout', 'stderr'] } } : {}) };
 }
 
@@ -133,7 +158,8 @@ export function verifyArtifactContract(value, record) {
 }
 
 export function verifyArtifactWorkflows(value, definitions) {
-  if (value && value.selections.some(row => !definitions.some(definition => definition.selected && definition.path_hex === row.workflow_path_hex))) {
+  if (value && [...value.selections, ...(value.retained_inputs ?? [])].some(
+    row => !definitions.some(definition => definition.selected && definition.path_hex === row.workflow_path_hex))) {
     fail('Native artifact workflow was absent or not selected by the dispatch.');
   }
 }

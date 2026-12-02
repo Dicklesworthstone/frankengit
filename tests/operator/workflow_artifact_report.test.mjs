@@ -122,3 +122,29 @@ test('delivery has the native 16 MiB workspace-file bound even with larger captu
 test('receipt field order does not change their meaning', () => {
   const f = fixture(); f.run.artifact_inputs[0].inputs[0].output = Object.fromEntries(Object.entries(f.run.artifact_inputs[0].inputs[0].output).reverse()); check(f);
 });
+
+test('retained delivery binds the original manifest and artifact and charges the same budget as fresh inputs', () => {
+  const f = fixture({ size: MIB });
+  const existing = f.run.artifact_inputs[0].inputs[0], retained = {
+    producer_job_id_hex: hex('previous-build'), producer_manifest_id_sha256: hash('e'),
+    output: { ...existing.output, artifact_id_sha256: hash('f') }, destination_path_hex: hex('.fgit-artifacts/prior/program'),
+    retained_producer: { source: 'retained_artifact', run_id: 'a'.repeat(32), attempt_sha256: hash('b'),
+      workflow_path_hex: hex('ci/previous.yml'), source_rcr: 'original-source-record', executed_commit: 'b'.repeat(40),
+      producer_success_asserted: false },
+  };
+  f.run.object_format = 'sha1';
+  f.config.retained_inputs = [{ workflow_path_hex: f.run.workflow_path_hex, consumer_job_id: 'test',
+    producer_manifest_id_sha256: hash('e'), artifact_id_sha256: hash('f'), output_path_hex: retained.output.path_hex,
+    destination_hex: hex('prior/program') }];
+  f.run.artifact_inputs[0].inputs.push(retained);
+  assert.deepEqual(check(f), { artifactPayload: MIB, artifactDelivery: 2 * MIB });
+  for (const change of [x => { x.output.artifact_id_sha256 = hash('4'); },
+    x => { x.producer_manifest_id_sha256 = hash('4'); }, x => { delete x.retained_producer; },
+    x => { x.retained_producer.executed_commit = hash('a'); },
+    x => { x.retained_producer.producer_success_asserted = true; }]) {
+    const wrong = structuredClone(f);
+    change(wrong.run.artifact_inputs[0].inputs[1]); assert.throws(() => check(wrong));
+  }
+  f.config.total_delivery_mib = 1;
+  assert.throws(() => check(f), /shared dispatch allowance/);
+});

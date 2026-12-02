@@ -138,6 +138,24 @@ supervisor custody must be disjoint from all artifact roots. Multiple lanes may
 use the exact same artifact root, relying on the native tenant/repository/trust
 namespaces; partly overlapping roots are refused.
 
+### Use an artifact from an earlier run
+
+Set `artifacts.retained_inputs` to select an immutable output from the same
+repository incarnation and artifact root. Each entry names `workflow_path_hex`
+and `consumer_job_id`, the original `producer_manifest_id_sha256` and
+`artifact_id_sha256` from the producing receipt, and the byte-exact
+`output_path_hex` and `destination_hex`. The destination is relative to
+`.fgit-artifacts/` in the consumer workspace. Use `selections: []` when the
+consumer only needs prior outputs.
+
+The watcher passes both IDs to native dispatch through
+`--artifact-retained-input-hex`. The native verifier reads the immutable manifest
+and checks the selected output bytes and mode before the consumer starts, even
+when the old execution directory has been removed. Both delivery kinds share
+the input count, delivery budget and collision rules. The supervisor publishes
+checks for the consumer's actual execution. The retained producer lineage keeps
+its original run and commit and carries no assertion of producer success.
+
 Native execution still verifies producer success, provenance, payload digests,
 copy budgets, cancellation and workspace cleanup as described in
 [`TRUSTED_WORKFLOW_ARTIFACTS.md`](TRUSTED_WORKFLOW_ARTIFACTS.md). Watcher status and
