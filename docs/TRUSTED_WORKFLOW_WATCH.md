@@ -247,7 +247,11 @@ cancellation checkpoints. An in-flight filesystem read settles before the next
 checkpoint. Stopping preserves original reports and custody.
 
 SIGTERM/SIGINT stop new work at the checkpoint before writing a start record.
-Once that record is durable, the watcher **drains** the exact dispatch under
+A branch lookup already admitted drains under its original read watchdog. A
+successfully drained lookup leaves no run intent on stop and releases the
+watcher owner for restart. A watchdog failure retains the owner fence.
+
+Once the start record is durable, the watcher **drains** the exact dispatch under
 its original watchdog, even if a stop arrived during the write. Killing the native
 owner immediately would undermine its own step cleanup. The native
 600-second deadline remains in force; the external last-resort watchdog is 660
@@ -279,9 +283,9 @@ custody, and these filesystem contracts do not establish power-loss recovery.
 
 ## Bounds and exit codes
 
-At most 256 ref pages, 100 rows/page, 1 MiB/page and 16 MiB aggregate ref output
-are read, sharing one 30-second observation deadline rather than resetting the
-deadline on every page. Native stdout is bounded to 40 MiB; diagnostics to 256 KiB. There are
+Each observation reads the exact branch at one authenticated head, with an 8 KiB
+reply limit and at most 30 seconds to complete. Native dispatch stdout is
+bounded to 40 MiB, and native diagnostics to 256 KiB. There are
 1–4096 retained commits, selected by `max_runs`, with no automatic eviction.
 Native limits still apply: 32 definitions, 128 selected jobs, 512 selected steps,
 600-second execution and 16 MiB captured output. Native run directories can be

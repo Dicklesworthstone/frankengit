@@ -337,6 +337,39 @@ test('signal cancellation drains a started native process and keeps its terminal
   assert.equal((await status(f.config)).owner_present, false);
 });
 
+test('a stop during the branch lookup drains the read and permits a fresh watcher', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { read_delay: 400 }), stop = new AbortController();
+  const run = serve(f.config, { signal: stop.signal, maxPolls: 1 });
+  const checked = assert.doesNotReject(run);
+  await waitFor(async () => (await f.lines('calls.ndjson')).length === 1);
+  stop.abort();
+  await checked;
+  const summary = await run;
+  assert.equal(summary.stopped, true);
+  assert.equal(summary.runs, 0);
+  assert.equal(summary.read_failures, 0);
+  assert.deepEqual(await readdir(f.config.state_directory), ['binding.json']);
+  assert.deepEqual(await readdir(f.config.run_parent), []);
+  assert.equal((await f.lines('effects.ndjson')).length, 0);
+  await f.set({ read_delay: 0 });
+  assert.equal((await once(f.config)).outcome, 'observed_succeeded');
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
+test('a stopped branch lookup that exceeds its watchdog retains the owner fence', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { read_delay: 3000 }), stop = new AbortController();
+  const run = once(f.config, { signal: stop.signal, readTimeoutMs: 750 });
+  const checked = assert.rejects(run, error => error.containment_unknown === true && /native_deadline_exceeded/.test(error.message));
+  await waitFor(async () => (await f.lines('calls.ndjson')).length === 1);
+  stop.abort();
+  await checked;
+  const state = await status(f.config);
+  assert.equal(state.owner_present, true);
+  assert.deepEqual(state.records, []);
+  assert.deepEqual(await readdir(f.config.run_parent), []);
+  await assert.rejects(once(f.config), { code: 'EEXIST' });
+});
+
 test('watchdog failure retains owner lock and cannot be mistaken for child containment', LINUX_WORKFLOW, async t => {
   const f = await fixture(t, 'sha1', { dispatch_delay: 1000 });
   await assert.rejects(once(f.config, { dispatchTimeoutMs: 100 }), error => error.containment_unknown === true);
