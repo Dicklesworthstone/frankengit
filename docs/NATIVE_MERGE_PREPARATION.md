@@ -209,6 +209,17 @@ of constructed object bytes. The node's selected-source reads also have a
 capped at 32 MiB. Runtime cancellation and finite request budgets remain
 additional limits; none are silently extended.
 
+Within each content comparison, one assembly allowance covers both diff edit
+streams, every visit while collecting overlapping changes, and the edits kept
+as conflict evidence. A large connected conflict therefore spends work for its
+individual changes. Assembly consumes the existing edit streams directly and
+borrows contiguous conflict ranges, avoiding a second complete hunk copy.
+Each inner loop checks cancellation, and conflict-side bytes are checked against
+the output limit before they are copied. The pairwise diff computations retain
+their separate diff-work allowances. These checks can refuse a request that
+previously overran its assembly allowance; completed results preserve the same
+edit grouping, conflict ordering, source spans and candidate bytes.
+
 These are acceptance ceilings, not a peak-memory or performance guarantee.
 Programmatic callers may narrow `PreparationLimits`, not exceed its v1 maxima.
 

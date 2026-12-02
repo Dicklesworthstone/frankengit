@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    CommitGraph, DiffError, DiffHunk, DiffOptions, DiffProfile, Edit, MergeBaseError,
+    CommitGraph, DiffError, DiffOptions, DiffProfile, DiffResult, Edit, MergeBaseError,
     MergeBaseLimits, MergeBaseResult, Span, TreeEntry, TreeMode, diff_with_cancellation,
     merge_bases_all,
 };
@@ -61,6 +61,9 @@ pub struct ContentMergeLimits {
     pub max_output_bytes: usize,
     pub max_hunks: usize,
     pub max_conflicts: usize,
+    /// Shared assembly allowance for each three-way comparison. Diff edit
+    /// visits, hunk-cluster visits and retained evidence edits all spend it;
+    /// the two input diff computations retain their own `DiffLimits`.
     pub max_work_steps: usize,
     pub max_depth: usize,
 }
@@ -383,8 +386,15 @@ where
     let theirs_diff =
         diff_with_cancellation(base, theirs, options.profile.diff_options, &is_cancelled)?;
     check_cancelled(cancellation)?;
-    let ours_changes = changes_from_hunks(ours_diff.hunks(), options.limits.max_hunks)?;
-    let theirs_changes = changes_from_hunks(theirs_diff.hunks(), options.limits.max_hunks)?;
+    let mut work = WorkBudget::new(options.limits.max_work_steps);
+    let ours_changes =
+        changes_from_diff(ours_diff, options.limits.max_hunks, &mut work, cancellation)?;
+    let theirs_changes = changes_from_diff(
+        theirs_diff,
+        options.limits.max_hunks,
+        &mut work,
+        cancellation,
+    )?;
     merge_change_lists(
         base,
         &ours_changes,
@@ -392,6 +402,7 @@ where
         options,
         cancellation,
         receipt,
+        &mut work,
     )
 }
 
@@ -451,11 +462,11 @@ fn merge_change_lists<Cancellation>(
     options: ContentMergeOptions,
     cancellation: &Cancellation,
     receipt: ContentMergeReceipt,
+    work: &mut WorkBudget,
 ) -> Result<ContentMergeResult, ContentMergeError>
 where
     Cancellation: MergeCancellation,
 {
-    let mut work = WorkBudget::new(options.limits.max_work_steps);
     let mut ours_index = 0;
     let mut theirs_index = 0;
     let mut cursor = 0;
@@ -468,7 +479,14 @@ where
             (Some(ours_change), Some(theirs_change))
                 if changes_overlap(ours_change, theirs_change) =>
             {
-                let cluster = collect_cluster(ours, theirs, &mut ours_index, &mut theirs_index)?;
+                let cluster = collect_cluster(
+                    ours,
+                    theirs,
+                    &mut ours_index,
+                    &mut theirs_index,
+                    work,
+                    cancellation,
+                )?;
                 append_base(
                     &mut output,
                     base,
@@ -476,9 +494,24 @@ where
                     cluster.start,
                     options.limits.max_output_bytes,
                 )?;
-                let ours_evidence = render_side(base, cluster.start, cluster.end, &cluster.ours)?;
-                let theirs_evidence =
-                    render_side(base, cluster.start, cluster.end, &cluster.theirs)?;
+                let ours_evidence = render_side(
+                    base,
+                    cluster.start,
+                    cluster.end,
+                    cluster.ours,
+                    options.limits.max_output_bytes,
+                    work,
+                    cancellation,
+                )?;
+                let theirs_evidence = render_side(
+                    base,
+                    cluster.start,
+                    cluster.end,
+                    cluster.theirs,
+                    options.limits.max_output_bytes,
+                    work,
+                    cancellation,
+                )?;
                 if ours_evidence.bytes == theirs_evidence.bytes {
                     append_bytes(
                         &mut output,
@@ -575,6 +608,7 @@ where
             (None, None) => break,
         }
     }
+    check_cancelled(cancellation)?;
     append_base(
         &mut output,
         base,
@@ -582,6 +616,7 @@ where
         base.len(),
         options.limits.max_output_bytes,
     )?;
+    check_cancelled(cancellation)?;
     let outcome = if conflicts.is_empty() {
         ContentMergeOutcome::Clean { bytes: output }
     } else {
@@ -597,8 +632,8 @@ struct Cluster<'a> {
     start: usize,
     end: usize,
     base_span: Option<Span>,
-    ours: Vec<&'a Change>,
-    theirs: Vec<&'a Change>,
+    ours: &'a [Change],
+    theirs: &'a [Change],
 }
 
 fn collect_cluster<'a>(
@@ -606,6 +641,8 @@ fn collect_cluster<'a>(
     theirs: &'a [Change],
     ours_index: &mut usize,
     theirs_index: &mut usize,
+    work: &mut WorkBudget,
+    cancellation: &impl MergeCancellation,
 ) -> Result<Cluster<'a>, ContentMergeError> {
     let ours_first = ours
         .get(*ours_index)
@@ -615,44 +652,43 @@ fn collect_cluster<'a>(
         .ok_or(ContentMergeError::MalformedDiffHunk)?;
     let mut start = ours_first.old.byte_start.min(theirs_first.old.byte_start);
     let mut end = ours_first.old.byte_end.max(theirs_first.old.byte_end);
-    let mut ours_cluster = Vec::new();
-    let mut theirs_cluster = Vec::new();
+    let ours_start = *ours_index;
+    let theirs_start = *theirs_index;
+    let mut base_span = None;
     let mut consumed = true;
     while consumed {
         consumed = false;
         while let Some(change) = ours.get(*ours_index) {
+            check_cancelled(cancellation)?;
+            work.consume(1)?;
             if !change_touches_range(change, start, end) {
                 break;
             }
             start = start.min(change.old.byte_start);
             end = end.max(change.old.byte_end);
-            ours_cluster.push(change);
+            extend_span(&mut base_span, change.old);
             *ours_index += 1;
             consumed = true;
         }
         while let Some(change) = theirs.get(*theirs_index) {
+            check_cancelled(cancellation)?;
+            work.consume(1)?;
             if !change_touches_range(change, start, end) {
                 break;
             }
             start = start.min(change.old.byte_start);
             end = end.max(change.old.byte_end);
-            theirs_cluster.push(change);
+            extend_span(&mut base_span, change.old);
             *theirs_index += 1;
             consumed = true;
         }
     }
-    let base_span = merge_spans(
-        ours_cluster
-            .iter()
-            .chain(&theirs_cluster)
-            .map(|change| change.old),
-    );
     Ok(Cluster {
         start,
         end,
         base_span,
-        ours: ours_cluster,
-        theirs: theirs_cluster,
+        ours: &ours[ours_start..*ours_index],
+        theirs: &theirs[theirs_start..*theirs_index],
     })
 }
 
@@ -660,56 +696,102 @@ fn render_side(
     base: &[u8],
     start: usize,
     end: usize,
-    changes: &[&Change],
+    changes: &[Change],
+    limit: usize,
+    work: &mut WorkBudget,
+    cancellation: &impl MergeCancellation,
 ) -> Result<ConflictSideEvidence, ContentMergeError> {
+    if start > end || end > base.len() {
+        return Err(ContentMergeError::MalformedDiffHunk);
+    }
     let mut cursor = start;
     let mut bytes = Vec::new();
     let mut edits = Vec::new();
+    let mut source_span = None;
     for change in changes {
+        check_cancelled(cancellation)?;
+        work.consume(1)?;
         if change.old.byte_start < cursor || change.old.byte_end > end {
             return Err(ContentMergeError::MalformedDiffHunk);
         }
-        bytes.extend_from_slice(&base[cursor..change.old.byte_start]);
-        bytes.extend_from_slice(&change.replacement);
+        append_base(&mut bytes, base, cursor, change.old.byte_start, limit)?;
+        append_bytes(&mut bytes, &change.replacement, limit)?;
         cursor = change.old.byte_end;
-        edits.extend(change.edits.iter().cloned());
+        for edit in &change.edits {
+            check_cancelled(cancellation)?;
+            work.consume(1)?;
+            edits.push(edit.clone());
+        }
+        extend_span(&mut source_span, change.new);
     }
-    bytes.extend_from_slice(&base[cursor..end]);
+    append_base(&mut bytes, base, cursor, end, limit)?;
     Ok(ConflictSideEvidence {
         byte_range: ByteRange { start, end },
-        source_span: merge_spans(changes.iter().map(|change| change.new)),
+        source_span,
         bytes,
         edits,
     })
 }
 
-fn changes_from_hunks(
-    hunks: Vec<DiffHunk>,
+/// Consume the original edit stream rather than cloning all hunks before their
+/// count, work and cancellation checks. Grouping is identical to `hunks()`.
+fn changes_from_diff(
+    diff: DiffResult,
     limit: usize,
+    work: &mut WorkBudget,
+    cancellation: &impl MergeCancellation,
 ) -> Result<Vec<Change>, ContentMergeError> {
-    if hunks.len() > limit {
-        return Err(ContentMergeError::HunkLimitExceeded { limit });
-    }
     let mut previous_end = 0;
-    let mut changes = Vec::with_capacity(hunks.len());
-    for hunk in hunks {
-        if hunk.old.byte_start < previous_end || hunk.old.byte_start > hunk.old.byte_end {
+    let mut changes = Vec::new();
+    let mut active: Option<Change> = None;
+    for edit in diff.edits {
+        check_cancelled(cancellation)?;
+        work.consume(1)?;
+        if edit.is_equal() {
+            if let Some(change) = active.take() {
+                if change.old.byte_start > change.old.byte_end {
+                    return Err(ContentMergeError::MalformedDiffHunk);
+                }
+                previous_end = change.old.byte_end;
+                changes.push(change);
+            }
+            continue;
+        }
+        let old = edit.old_span();
+        let new = edit.new_span();
+        if old.byte_start < previous_end || old.byte_start > old.byte_end {
             return Err(ContentMergeError::MalformedDiffHunk);
         }
-        previous_end = hunk.old.byte_end;
-        let mut replacement = Vec::new();
-        for edit in &hunk.edits {
-            if let Edit::Insert { bytes, .. } = edit {
-                replacement.extend_from_slice(bytes);
+        if active.is_none() {
+            if changes.len() == limit {
+                return Err(ContentMergeError::HunkLimitExceeded { limit });
             }
+            active = Some(Change {
+                old,
+                new,
+                replacement: Vec::new(),
+                edits: Vec::new(),
+            });
         }
-        changes.push(Change {
-            old: hunk.old,
-            new: hunk.new,
-            replacement,
-            edits: hunk.edits,
-        });
+        let change = active
+            .as_mut()
+            .ok_or(ContentMergeError::MalformedDiffHunk)?;
+        change.old.byte_end = old.byte_end;
+        change.old.unit_end = old.unit_end;
+        change.new.byte_end = new.byte_end;
+        change.new.unit_end = new.unit_end;
+        if let Edit::Insert { bytes, .. } = &edit {
+            change.replacement.extend_from_slice(bytes);
+        }
+        change.edits.push(edit);
     }
+    if let Some(change) = active {
+        if change.old.byte_start > change.old.byte_end {
+            return Err(ContentMergeError::MalformedDiffHunk);
+        }
+        changes.push(change);
+    }
+    check_cancelled(cancellation)?;
     Ok(changes)
 }
 
@@ -729,18 +811,16 @@ fn compare_change_position(left: &Change, right: &Change) -> Ordering {
     (left.old.byte_start, left.old.byte_end).cmp(&(right.old.byte_start, right.old.byte_end))
 }
 
-fn merge_spans<I>(spans: I) -> Option<Span>
-where
-    I: IntoIterator<Item = Span>,
-{
-    let mut spans = spans.into_iter();
-    let first = spans.next()?;
-    Some(spans.fold(first, |merged, span| Span {
-        byte_start: merged.byte_start.min(span.byte_start),
-        byte_end: merged.byte_end.max(span.byte_end),
-        unit_start: merged.unit_start.min(span.unit_start),
-        unit_end: merged.unit_end.max(span.unit_end),
-    }))
+fn extend_span(accumulated: &mut Option<Span>, span: Span) {
+    *accumulated = Some(match *accumulated {
+        None => span,
+        Some(merged) => Span {
+            byte_start: merged.byte_start.min(span.byte_start),
+            byte_end: merged.byte_end.max(span.byte_end),
+            unit_start: merged.unit_start.min(span.unit_start),
+            unit_end: merged.unit_end.max(span.unit_end),
+        },
+    });
 }
 
 fn append_base(
@@ -835,6 +915,10 @@ where
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
 }
+
+#[cfg(test)]
+#[path = "merge/resource_tests.rs"]
+mod resource_tests;
 
 /// Lossless conflict evidence carried into one `TreeFS` marker intent.
 #[derive(Clone, Debug, Eq, PartialEq)]
