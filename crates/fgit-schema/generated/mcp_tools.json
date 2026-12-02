@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 109,
-  "active_count": 105,
+  "total_count": 111,
+  "active_count": 107,
   "unsupported_count": 4,
   "tools": [
     {
@@ -286,6 +286,62 @@
       "refusal_codes": ["predecessor_tip_mismatch", "non_fast_forward", "protected_branch", "idempotency_key_reused"],
       "cli_command": "fg branch update",
       "rest_api_path": "PATCH /repos/{id}/branches/{ref}"
+    },
+    {
+      "name": "frankengit_default_branch",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Read the exact canonical symbolic HEAD and its visible direct tip under the independent source-read grant. Preserves absent and unborn targets and raw branch bytes; native hidden-ref filtering and an optional exact current snapshot pin apply. Sponsored source-read credentials grant observation only.",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "principal": "none",
+      "idempotency": "not_applicable",
+      "authority_root": "exact_snapshot_token",
+      "budget": {
+        "max_input_bytes": 16384,
+        "max_output_bytes": 32768,
+        "max_depth": 8,
+        "max_items": 1,
+        "max_fan_out": 1,
+        "max_duration_ms": 300000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "none",
+      "cancellation": "serial_graceful_drain",
+      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "invalid_snapshot_token", "invalid_hex_bytes", "agent_request_required", "agent_operation_not_granted", "default_branch_unavailable", "snapshot_moved", "invalid_default_branch_report", "read_cancelled", "resource_limit", "default_branch_read_failed"],
+      "cli_command": "fg branch default",
+      "rest_api_path": "GET /{repository}/api/v1/default-branch"
+    },
+    {
+      "name": "frankengit_default_branch_set",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Select the canonical symbolic HEAD through existing trusted-local native admission under its independent --allow-default-branch-writes grant, launch-bound operator and exact incarnation. Seals the exact old target or explicit absence, new branch, native target tip and original key. Current administrator policy, hidden refs and native commit validation remain mandatory. Source writes grant no administration; sponsored and declared agents are refused. Exact terminal retries remain historical decisions.",
+      "read_mutation": "mutation",
+      "capability": "prepare_publication",
+      "principal": "operator_bound",
+      "idempotency": "required_durable_key",
+      "authority_root": "server_selected_head",
+      "budget": {
+        "max_input_bytes": 16384,
+        "max_output_bytes": 32768,
+        "max_depth": 8,
+        "max_items": 1,
+        "max_fan_out": 1,
+        "max_duration_ms": 300000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "canonical_decision_digest",
+      "cancellation": "non_preemptive_terminal_commit",
+      "refusal_codes": ["tool_not_granted", "repository_incarnation_not_bound", "principal_not_bound", "unknown_argument", "expected_string", "required_argument_missing", "exact_default_expectation_required", "exactly_one_branch_encoding_required", "full_branch_required", "invalid_branch", "invalid_hex_bytes", "invalid_native_oid", "invalid_idempotency_key", "default_branch_mutation_outcome_unknown"],
+      "cli_command": "fg branch set-default",
+      "rest_api_path": "POST /{repository}/api/v1/default-branch"
     },
     {
       "name": "frankengit_discussion_append_comment",

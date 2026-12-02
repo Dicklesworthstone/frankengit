@@ -292,7 +292,7 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 #[test]
 fn test_registry_is_valid_and_sorted() {
     assert!(validate_registry(REGISTRY).is_ok());
-    assert_eq!(REGISTRY.len(), 109);
+    assert_eq!(REGISTRY.len(), 111);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -625,8 +625,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 109"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 105"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 111"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 107"));
     assert!(
         mcp_tools
             .contents
@@ -649,7 +649,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 109"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 111"));
 }
 
 #[test]
@@ -659,7 +659,7 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 105);
+    assert_eq!(active_names.len(), 107);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));
@@ -1110,4 +1110,61 @@ fn queue_refresh_keeps_both_grants_and_the_complete_immutable_original_command()
         tool.description
             .contains("agent-token MCP profile remains ineligible")
     );
+}
+
+#[test]
+fn default_branch_contract_reuses_native_read_and_operator_publication_boundaries() {
+    let read = find_tool("frankengit_default_branch").unwrap();
+    let write = find_tool("frankengit_default_branch_set").unwrap();
+    for entry in [read, write] {
+        validate_tool_entry(entry).unwrap();
+        assert_eq!(entry.support_profile, SupportProfile::Active);
+        assert_eq!(entry.pagination, PaginationRules::Unpaginated);
+        assert_eq!(entry.budget.max_fan_out, 1);
+        assert!(!entry.input_fields.iter().any(|field| {
+            matches!(
+                field.name,
+                "principal" | "principal_id" | "sponsor" | "force" | "allow_write"
+            )
+        }));
+    }
+    assert_eq!(read.capability, CapabilityRequirement::READ_CANONICAL_OBJECT);
+    assert_eq!(read.principal, PrincipalRequirement::None);
+    assert_eq!(read.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(read.idempotency, IdempotencyRequirement::NotApplicable);
+    assert_eq!(read.input_fields.len(), 1);
+    assert_eq!(read.input_fields[0].name, "expected_head");
+    assert!(!read.input_fields[0].required);
+    assert_eq!(read.cli_command, "fg branch default");
+    assert_eq!(read.rest_api_path, "GET /{repository}/api/v1/default-branch");
+    assert_eq!(write.capability, CapabilityRequirement::PREPARE_PUBLICATION);
+    assert_eq!(write.principal, PrincipalRequirement::OperatorBound);
+    assert_eq!(write.read_mutation, ReadMutationClass::Mutation);
+    assert_eq!(write.idempotency, IdempotencyRequirement::RequiredDurableKey);
+    assert_eq!(write.authority_root, InputAuthorityRootRequirement::ServerSelectedHead);
+    assert_eq!(write.receipt, EvidenceReceiptClass::CanonicalDecisionDigest);
+    assert_eq!(write.cancellation, CancellationBehavior::NonPreemptiveTerminalCommit);
+    assert_eq!(write.cli_command, "fg branch set-default");
+    assert_eq!(write.rest_api_path, "POST /{repository}/api/v1/default-branch");
+    assert!(write.description.contains("--allow-default-branch-writes"));
+    assert!(write.description.contains("Current administrator policy"));
+    assert!(write.description.contains("sponsored and declared agents are refused"));
+    assert_eq!(
+        write
+            .input_fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.name)
+            .collect::<Vec<_>>(),
+        ["expected_tip", "idempotency_key"]
+    );
+    assert!(write.refusal_codes.contains(&"default_branch_mutation_outcome_unknown"));
+    for name in [
+        "historical_outcome",
+        "current_default_asserted",
+        "direct_refs_changed",
+        "expected_default_reference_hex",
+    ] {
+        assert!(write.output_fields.iter().any(|field| field.name == name));
+    }
 }

@@ -45,6 +45,7 @@ fn agent_profile_requires_its_own_credential_and_incarnation_without_operator_id
 fn agent_profile_rejects_every_operator_only_group_and_keeps_grants_independent() {
     for flag in [
         "--allow-review-writes",
+        "--allow-default-branch-writes",
         "--allow-reviewed-merges",
         "--allow-notification-writes",
         "--allow-queues",
@@ -103,6 +104,7 @@ fn agent_source_and_context_grants_have_independent_closed_tool_inventories() {
         "frankengit_source_search_index",
         "frankengit_source_symbols",
         "frankengit_ref_list",
+        "frankengit_default_branch",
         "frankengit_source_initial",
         "frankengit_source_context",
         "frankengit_source_log",

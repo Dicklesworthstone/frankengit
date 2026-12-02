@@ -111,6 +111,10 @@ Rename submits one atomic transaction: delete the exact old tip AND create the
 absent destination at that SAME tip. It cannot overwrite a destination or leave
 only half the rename published. A default-branch delete/rename refuses rather
 than silently rewriting HEAD. Branch operations do not retarget PR metadata.
+Use [MCP default-branch management](MCP_DEFAULT_BRANCH.md) to observe and explicitly
+select another existing default before deleting or renaming the former one.
+That setter requires its independent `--allow-default-branch-writes` grant;
+`--allow-source-writes` alone does not authorize repository administration.
 Unknown fields, force flags, caller principals and implicit latest-tip selectors
 are rejected before native admission.
 
@@ -233,8 +237,8 @@ PR opening and code review, stale/corrupt inputs, occupied rename destinations,
 default-branch refusal, non-fast-forward refusal, rename/delete/reopen recovery,
 independent grants and a lost-stdout reply followed by original-key recovery.
 
-Run `cargo test --locked -p fgit-cli --bin fg-mcp` using the pinned toolchain.
-The focused source suite also runs under `--bin fg mcp::`. The transaction
+Run `cargo test --locked -p fgit-cli --lib mcp::` using the pinned toolchain.
+The focused source suite uses `--lib mcp::backend::source_writes`. The transaction
 campaign in `MCP_BRANCH_TRANSACTIONS.md` drives real stdio clients through the
 new atomic tool. These checks are not a full Git compatibility result, release
 gate, or completed broker-backed FG-096 acceptance.

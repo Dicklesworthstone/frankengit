@@ -469,6 +469,87 @@
       },
       "additionalProperties": false
     },
+    "frankengit_default_branch": {
+      "title": "frankengit_default_branch",
+      "description": "Read the exact canonical symbolic HEAD and its visible direct tip under the independent source-read grant. Preserves absent and unborn targets and raw branch bytes; native hidden-ref filtering and an optional exact current snapshot pin apply. Sponsored source-read credentials grant observation only.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expected_head": {
+              "type": "string",
+              "description": "Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "frankengit_default_branch_set": {
+      "title": "frankengit_default_branch_set",
+      "description": "Select the canonical symbolic HEAD through existing trusted-local native admission under its independent --allow-default-branch-writes grant, launch-bound operator and exact incarnation. Seals the exact old target or explicit absence, new branch, native target tip and original key. Current administrator policy, hidden refs and native commit validation remain mandatory. Source writes grant no administration; sponsored and declared agents are refused. Exact terminal retries remain historical decisions.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expected_default": {
+              "type": "string",
+              "description": "Exact old full UTF-8 refs/heads/* symbolic target. Supply exactly one of expected_default, expected_default_hex or expect_no_default:true.",
+              "x-classification": "selector_position",
+              "maxLength": 1024
+            },
+            "expected_default_hex": {
+              "type": "string",
+              "description": "Exact old full symbolic target as lowercase raw-byte hex. An unborn HEAD still has a target and is not absent.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "expect_no_default": {
+              "type": "boolean",
+              "description": "Exactly true requires absent symbolic HEAD; mutually exclusive with both expected_default encodings.",
+              "x-classification": "selector_position"
+            },
+            "reference": {
+              "type": "string",
+              "description": "Exact full UTF-8 target refs/heads/* branch. Supply exactly one of reference and reference_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Exact full target refs/heads/* name as lowercase raw-byte hex; mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "expected_tip": {
+              "type": "string",
+              "description": "Exact nonzero native commit OID currently held by the target branch, in the launch-bound SHA-1 or SHA-256 domain.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "Original client-selected 1..256 printable ASCII bytes. Retry only the identical complete command; new JSON-RPC IDs do not replace this durable key.",
+              "x-classification": "selector_position",
+              "maxLength": 256,
+              "pattern": "^[!-~]+$"
+            }
+          },
+          "required": ["expected_tip", "idempotency_key"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_discussion_append_comment": {
       "title": "frankengit_discussion_append_comment",
       "description": "Append literal comment text to an existing standalone discussion without expected_version under discussions-write. Admission selects the exact predecessor at each head-CAS attempt and rechecks the current discussion lock. Closed unlocked discussions permit replies. Retry the identical number, body and original durable key for the original terminal outcome.",

@@ -6,6 +6,7 @@ mod artifacts;
 mod candidate;
 mod check_evidence;
 mod checks;
+mod default_branch;
 mod discussions;
 mod events;
 mod history;
@@ -261,6 +262,7 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
             candidate::tool()
         });
         tools.push(refs::tool());
+        tools.push(default_branch::read_tool());
         tools.extend(retrieval::tools());
         tools.push(tags::read_tool());
     }
@@ -286,6 +288,9 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
             tools.extend(source_writes::tools());
             tools.extend(tags::write_tools());
         }
+    }
+    if options.writes.default_branch && options.agent_token_file.is_none() {
+        tools.push(default_branch::write_tool());
     }
     if options.writes.reviews {
         tools.extend(review_writes::tools());
@@ -335,6 +340,7 @@ pub(super) fn all_registered_tool_names() -> Vec<&'static str> {
             notifications: true,
             pulls: true,
             source: true,
+            default_branch: true,
             reviews: true,
             merges: true,
         },
@@ -401,6 +407,7 @@ impl ReadTools for NodeTools {
                 ))
             || (self.options.writes.source && source_writes::is_tool(name))
             || (self.options.writes.source && tags::is_write(name))
+            || (self.options.writes.default_branch && name == default_branch::WRITE)
             || (self.options.writes.reviews && name == review_writes::NAME)
             || (self.options.writes.merges && merge_writes::is_tool(name))
             || queues::is_mutation(self.options.queues, self.options.writes.pulls, name)
@@ -469,6 +476,9 @@ impl NodeTools {
         }
         if self.options.writes.source && tags::is_write(name) {
             return tags::write(self, name, args);
+        }
+        if self.options.writes.default_branch && name == default_branch::WRITE {
+            return default_branch::write(self, args);
         }
         if self.options.writes.reviews && name == review_writes::NAME {
             return review_writes::call(self, args);
@@ -547,6 +557,9 @@ impl NodeTools {
         }
         if self.options.source && name == candidate::NAME {
             return candidate::call(self, args);
+        }
+        if self.options.source && name == default_branch::READ {
+            return default_branch::read(self, args);
         }
         if self.options.source && name == refs::NAME {
             return refs::call(self, args);
@@ -765,7 +778,15 @@ mod tests {
     #[test]
     fn server_tool_catalog_matches_fgit_schema_registry_and_refuses_planted_drift() {
         let server_names = all_registered_tool_names();
-        assert_eq!(server_names.len(), 104);
+        assert_eq!(
+            server_names.len(),
+            REGISTRY
+                .iter()
+                .filter(|entry| entry.support_profile == SupportProfile::Active)
+                .count()
+        );
+        assert!(server_names.contains(&default_branch::READ));
+        assert!(server_names.contains(&default_branch::WRITE));
         assert!(server_names.contains(&pull_labels::READ));
         assert!(server_names.contains(&pull_labels::WRITE));
         assert!(server_names.contains(&pull_labels::ADD));

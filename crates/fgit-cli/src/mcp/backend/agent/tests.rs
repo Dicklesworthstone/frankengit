@@ -35,12 +35,17 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
     options.queues.write = true;
     options.queues.land = true;
     options.writes.source = true;
+    options.writes.default_branch = true;
     options.writes.notifications = true;
     options.writes.reviews = true;
     options.writes.merges = true;
     options.principal = Some(SPONSOR);
     let tools = super::super::tools_for_options(&options);
-    assert_eq!(tools.len(), 72);
+    assert_eq!(tools.len(), 74);
+    assert_eq!(
+        operation(&options, super::super::default_branch::READ),
+        Some(SOURCE_READ)
+    );
     assert!(
         tools
             .iter()
@@ -101,6 +106,7 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
         "frankengit_branch_rename",
         "frankengit_protection_show",
         "frankengit_protection_set",
+        "frankengit_default_branch_set",
         "shell",
         "unknown_metadata_tool",
     ] {
@@ -111,6 +117,12 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
             "{name}"
         );
     }
+    assert_eq!(
+        super::super::default_branch::write(&backend, &Object::new())
+            .unwrap_err()
+            .code,
+        "tool_not_granted"
+    );
     assert!(backend.agent.as_ref().unwrap().request.is_none());
     assert!(backend.agent.as_ref().unwrap().response.is_none());
     backend.close().unwrap();
@@ -384,4 +396,52 @@ fn completed_request_guards_disclosure_but_never_becomes_another_calls_authority
         .call("frankengit_issue_list", &Object::new())
         .unwrap();
     backend.close().unwrap();
+}
+
+#[test]
+fn declared_agents_cannot_select_defaults_using_local_operator_provenance() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new(format);
+        let mut options = fixture.options.clone();
+        options.agent_token_file = None;
+        options.principal = Some(AGENT);
+        options.source = true;
+        options.writes = Default::default();
+        options.writes.default_branch = true;
+        let mut backend = NodeTools::open(options).unwrap();
+        for (key, revoke_first) in [
+            ("declared-agent-default", false),
+            ("revoked-agent-default", true),
+        ] {
+            if revoke_first {
+                revoke(&backend.node, fixture.credential_id, "revoke-before-default");
+            }
+            let command = object([
+                ("expected_default", text("refs/heads/main")),
+                ("reference", text("refs/heads/agent/topic")),
+                ("expected_tip", text(fixture.tip.to_string())),
+                ("idempotency_key", text(key)),
+            ]);
+            let result = backend
+                .call(
+                    super::super::default_branch::WRITE,
+                    command.object().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(result.object().unwrap()["outcome"], text("refused"));
+            assert_eq!(
+                result.object().unwrap()["refusal_code"],
+                text("CapabilityScopeViolation")
+            );
+            assert!(backend.result_is_error(super::super::default_branch::WRITE, &result));
+            let observed = backend
+                .call(super::super::default_branch::READ, &Object::new())
+                .unwrap();
+            assert_eq!(
+                observed.object().unwrap()["default_reference_hex"],
+                text(super::super::hex(b"refs/heads/main"))
+            );
+        }
+        backend.close().unwrap();
+    }
 }

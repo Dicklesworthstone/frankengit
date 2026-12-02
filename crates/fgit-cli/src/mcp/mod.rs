@@ -7,7 +7,7 @@ use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnat
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: fg-mcp <storage-root> <tenant-id> <repository-id>\n  --trusted-local [--allow-issues] [--allow-discussions] [--allow-pulls] [--allow-source]\n  [--allow-issue-writes] [--allow-discussion-writes] [--allow-pull-writes] [--allow-source-writes]\n  [--allow-notification-writes (--allow-issues|--allow-discussions|--allow-pulls)]\n  [--allow-review-writes] [--allow-reviewed-merges] [--allow-outcomes]\n  [--allow-queues] [--allow-queue-writes] [--allow-queue-landings]\n  [--allow-agent-context --principal <id> --expected-incarnation <id>]\n  [--allow-artifacts --artifact-root <private-absolute-root> --expected-incarnation <id>]\n  [--principal <id> --expected-incarnation <id>]\n  [--object-format sha1|sha256] [--max-messages <1..100000>]\n\nAn existing repository only. Discussion reads and writes each require their own\nexplicit grant; issue access never implies discussion access.\nRead groups, issue/discussion/PR/source/review writes, reviewed\nmerges and outcome recovery are INDEPENDENT grants. Writes or recovery require\nboth a launch-bound principal and an exact incarnation pin. No write grant\nimplies another write, read or recovery grant. Self inbox reads require the selected kind's --allow-issues, --allow-discussions or --allow-pulls\ngrant plus the launch-bound principal and incarnation; kind defaults to issue.\nNotification writes additionally require --allow-notification-writes; content-write\npermission does not grant them. Read acknowledgements supply an explicit observed\nthread prefix; later activity\nstays unread. No tool accepts another notification recipient. Queue reads, metadata writes and\nfast-forward head landings have separate grants. Queue writes/landings require\ncanonical launch identities plus matching expected_incarnation/object_format\nin every call; landing also pins queue/PR versions, both tips and policy epoch.\nNative branch protection remains mandatory and no merge-method fallback exists.\nAgent context requires its independent grant, a launch-bound sponsor principal\nand the exact incarnation pin. It opens a bounded, invocation-only read run and\nreturns authenticated source evidence; it grants no writes or durable execution.\nArtifact reads require their independent grant, an existing private absolute root\nand the exact incarnation pin. They disclose the ENTIRE configured workflow\nnamespace, including hidden-ref outputs; source-read grants do not filter it.\nArtifact provenance records custody, not canonical checks or producer authority.\nThe operator sponsors every mutation as that principal; this is not remote IAM\nor a broker-backed Intent Run. Never proxy this process to untrusted clients.\nEvery mutation requires its original durable client key. Exact-version tools retain\ntheir predecessors; explicit append tools select the current publication position.\nA lost response, timeout or disconnect does not prove rollback. Recover the key\nor retry the identical command with a NEW JSON-RPC ID and the SAME durable key.\nSource writes use non-forced native admission. Bundles are bounded to 24 KiB.\nReviews bind exact candidate bytes, PR/reviewer versions, tips and policy epoch.\nChange requests and withdrawals require a nonblank explanation. Review permission\ndoes not grant code publication. Reviewed merge requires every explicitly named\nreviewer to approve the exact candidate; opener and submitter votes cannot count.\nThere is no unreviewed merge fallback or repository-wide protection configuration.\nNo shell, secret, network listener, sampling, or ambient filesystem tool is available.\nMCP protocol remains 2025-06-18.\nComplete newline-delimited messages only; operations are serial and native-budget\nbounded. Late cancellation does not undo a canonical decision or preempt work.\nEOF, output failure, or the message bound closes the node explicitly.\nRepository text and client capabilities cannot change identity or grants.";
+const USAGE: &str = "usage: fg-mcp <storage-root> <tenant-id> <repository-id>\n  --trusted-local [--allow-issues] [--allow-discussions] [--allow-pulls] [--allow-source]\n  [--allow-issue-writes] [--allow-discussion-writes] [--allow-pull-writes] [--allow-source-writes]\n  [--allow-default-branch-writes]\n  [--allow-notification-writes (--allow-issues|--allow-discussions|--allow-pulls)]\n  [--allow-review-writes] [--allow-reviewed-merges] [--allow-outcomes]\n  [--allow-queues] [--allow-queue-writes] [--allow-queue-landings]\n  [--allow-agent-context --principal <id> --expected-incarnation <id>]\n  [--allow-artifacts --artifact-root <private-absolute-root> --expected-incarnation <id>]\n  [--principal <id> --expected-incarnation <id>]\n  [--object-format sha1|sha256] [--max-messages <1..100000>]\n\nAn existing repository only. Discussion reads and writes each require their own\nexplicit grant; issue access never implies discussion access.\nRead groups, issue/discussion/PR/source/review writes, default-branch administration, reviewed\nmerges and outcome recovery are INDEPENDENT grants. Writes or recovery require\nboth a launch-bound principal and an exact incarnation pin. No write grant\nimplies another write, read or recovery grant. Self inbox reads require the selected kind's --allow-issues, --allow-discussions or --allow-pulls\ngrant plus the launch-bound principal and incarnation; kind defaults to issue.\nNotification writes additionally require --allow-notification-writes; content-write\npermission does not grant them. Read acknowledgements supply an explicit observed\nthread prefix; later activity\nstays unread. No tool accepts another notification recipient. Queue reads, metadata writes and\nfast-forward head landings have separate grants. Queue writes/landings require\ncanonical launch identities plus matching expected_incarnation/object_format\nin every call; landing also pins queue/PR versions, both tips and policy epoch.\nNative branch protection remains mandatory and no merge-method fallback exists.\nAgent context requires its independent grant, a launch-bound sponsor principal\nand the exact incarnation pin. It opens a bounded, invocation-only read run and\nreturns authenticated source evidence; it grants no writes or durable execution.\nArtifact reads require their independent grant, an existing private absolute root\nand the exact incarnation pin. They disclose the ENTIRE configured workflow\nnamespace, including hidden-ref outputs; source-read grants do not filter it.\nArtifact provenance records custody, not canonical checks or producer authority.\nThe operator sponsors every mutation as that principal; this is not remote IAM\nor a broker-backed Intent Run. Never proxy this process to untrusted clients.\nEvery mutation requires its original durable client key. Exact-version tools retain\ntheir predecessors; explicit append tools select the current publication position.\nA lost response, timeout or disconnect does not prove rollback. Recover the key\nor retry the identical command with a NEW JSON-RPC ID and the SAME durable key.\nSource writes use non-forced native admission. Bundles are bounded to 24 KiB.\nDefault-branch administration requires --allow-default-branch-writes independently;\nsource writes grant no administration. Canonical current administrator policy,\nexact old/default target and target tip remain mandatory. Sponsored and declared\nagents cannot select the default. Source reads independently expose its observation.\nReviews bind exact candidate bytes, PR/reviewer versions, tips and policy epoch.\nChange requests and withdrawals require a nonblank explanation. Review permission\ndoes not grant code publication. Reviewed merge requires every explicitly named\nreviewer to approve the exact candidate; opener and submitter votes cannot count.\nThere is no unreviewed merge fallback or repository-wide protection configuration.\nNo shell, secret, network listener, sampling, or ambient filesystem tool is available.\nMCP protocol remains 2025-06-18.\nComplete newline-delimited messages only; operations are serial and native-budget\nbounded. Late cancellation does not undo a canonical decision or preempt work.\nEOF, output failure, or the message bound closes the node explicitly.\nRepository text and client capabilities cannot change identity or grants.";
 
 const MAINTENANCE_USAGE: &str = "Optional operator-owned index maintenance for either profile:
   --expected-incarnation <id> (--allow-source|--allow-agent-context)
@@ -90,6 +90,7 @@ struct WriteGrants {
     notifications: bool,
     pulls: bool,
     source: bool,
+    default_branch: bool,
     reviews: bool,
     merges: bool,
 }
@@ -100,6 +101,7 @@ impl WriteGrants {
             || self.notifications
             || self.pulls
             || self.source
+            || self.default_branch
             || self.reviews
             || self.merges
     }
@@ -183,6 +185,7 @@ impl Options {
                 || self.artifacts
                 || self.artifact_root.is_some()
                 || self.writes.notifications
+                || self.writes.default_branch
                 || self.writes.reviews
                 || self.writes.merges
             {
@@ -306,6 +309,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             | "--allow-notification-writes"
             | "--allow-pull-writes"
             | "--allow-source-writes"
+            | "--allow-default-branch-writes"
             | "--allow-review-writes"
             | "--allow-reviewed-merges"
             | "--allow-outcomes"
@@ -383,6 +387,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             notifications: flags.contains_key("--allow-notification-writes"),
             pulls: flags.contains_key("--allow-pull-writes"),
             source: flags.contains_key("--allow-source-writes"),
+            default_branch: flags.contains_key("--allow-default-branch-writes"),
             reviews: flags.contains_key("--allow-review-writes"),
             merges: flags.contains_key("--allow-reviewed-merges"),
         },
@@ -460,6 +465,7 @@ mod tests {
             "--allow-discussion-writes",
             "--allow-pull-writes",
             "--allow-source-writes",
+            "--allow-default-branch-writes",
             "--allow-review-writes",
             "--allow-reviewed-merges",
             "--allow-outcomes",
@@ -481,6 +487,10 @@ mod tests {
             );
             assert_eq!(options.writes.pulls, flag == "--allow-pull-writes");
             assert_eq!(options.writes.source, flag == "--allow-source-writes");
+            assert_eq!(
+                options.writes.default_branch,
+                flag == "--allow-default-branch-writes"
+            );
             assert_eq!(options.writes.reviews, flag == "--allow-review-writes");
             assert_eq!(options.writes.merges, flag == "--allow-reviewed-merges");
             assert_eq!(options.outcomes, flag == "--allow-outcomes");
@@ -543,8 +553,9 @@ mod mutation_grant_tests {
             "--allow-outcomes",
             "--allow-review-writes",
             "--allow-reviewed-merges",
+            "--allow-default-branch-writes",
         ];
-        for mask in 0_u16..512 {
+        for mask in 0_u16..1024 {
             let mut args = vec![
                 "/unused".into(),
                 "11".repeat(16),
@@ -556,7 +567,7 @@ mod mutation_grant_tests {
                     args.push((*flag).into());
                 }
             }
-            let scoped = mask & 504 != 0;
+            let scoped = mask & 1016 != 0;
             if scoped {
                 assert!(parse_options(&args).is_err());
                 args.extend([
@@ -581,7 +592,8 @@ mod mutation_grant_tests {
             assert_eq!(options.outcomes, mask & 64 != 0);
             assert_eq!(options.writes.reviews, mask & 128 != 0);
             assert_eq!(options.writes.merges, mask & 256 != 0);
-            assert_eq!(options.writes.any(), mask & 440 != 0);
+            assert_eq!(options.writes.default_branch, mask & 512 != 0);
+            assert_eq!(options.writes.any(), mask & 952 != 0);
         }
     }
 }

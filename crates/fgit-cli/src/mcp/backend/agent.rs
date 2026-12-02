@@ -134,6 +134,7 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | "frankengit_source_search_index"
         | "frankengit_source_symbols"
         | "frankengit_ref_list"
+        | super::default_branch::READ
         | "frankengit_source_initial"
         | "frankengit_source_context"
             if options.source =>

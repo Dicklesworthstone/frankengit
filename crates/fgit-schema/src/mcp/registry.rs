@@ -7,6 +7,7 @@ mod artifacts;
 mod assignees;
 mod check_evidence;
 mod core;
+mod default_branch;
 mod discussions;
 mod historical;
 mod indexed_search;
@@ -93,6 +94,8 @@ const ADDITIONS: &[McpToolEntry] = &[
     artifacts::INSPECT,
     artifacts::READ,
     TRANSACTION,
+    default_branch::READ,
+    default_branch::WRITE,
     discussions::APPEND_COMMENT,
     discussions::CLOSE,
     discussions::COMMENT,
