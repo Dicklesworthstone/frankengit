@@ -219,7 +219,12 @@ for its own commit.
 
 One exclusive owner covers discovery, publication, polling and progress output.
 SIGTERM/SIGINT stop new jobs at the checkpoint before writing a start record.
-A stop during that write drains the admitted publication using the original key
+An admitted native journal read drains within its original deadline. After
+that read, a requested stop prevents further discovery and new publication
+plans. The publisher reports a stopped sweep and releases its owner lock. A
+restart can publish the original completed jobs from the retained journals.
+
+A stop while writing a start record drains the admitted publication using the original key
 and the sweep's remaining deadline. A final
 watchdog enforces the selected whole-operation deadline; forced termination
 retains the owner lock and makes no process-containment claim. SIGKILL can leave

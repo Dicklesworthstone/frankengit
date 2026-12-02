@@ -197,8 +197,13 @@ credentials and output failure.
 
 The native campaign uses a prebuilt `fg` and pinned Node to exercise split
 grants, mismatched writers and readers, exact byte-named effects, a truncated
-native response, restart recovery, and an atomic stale-lease refusal in both formats.
-The suite retains the native terminal decisions and canonical ref map.
+native response, and an atomic stale-lease refusal in both formats. It reopens
+the same repository after both graceful shutdown and native process loss. In
+the process-loss case, a second principal deletes a branch created by the
+original transaction. Both the operator's key lookup and an exact native
+resubmission recover the original decision while leaving that branch deleted.
+Resubmitting a different mutation with the same key receives a typed refusal.
+The suite retains the terminal decisions, process exit and canonical ref map.
 
 ~~~sh
 FG_BIN=/absolute/path/to/fg FGE_NODE=/absolute/path/to/node \

@@ -432,7 +432,23 @@ response or cancellation before publication leaves no new destination. There is
 no redirect, retry, alternate-ID or local-custody fallback. Once verified file
 publication begins it completes through cleanup; a late stop or output/sync
 failure cannot erase a visible file. Error output conservatively reports that
-the destination may exist; inspect it before choosing another output.
+the destination may exist.
+
+Use `artifact-verify` with the same private selector and receipt to check the
+existing destination after a lost CLI reply:
+
+```sh
+node scripts/fg_workflow_watch.mjs artifact-verify \
+  --input /private/operator/selection.json \
+  --receipt /private/operator/job-000-artifacts.json \
+  --output /private/operator/downloaded-file
+```
+
+Verification works offline and reads the owner-private `0600` file in bounded
+blocks. It checks the exact length and SHA-256, confirms the opened file still
+occupies the selected path, and emits a `workflow_artifact_verification` receipt.
+The receipt reports a local byte match against the saved expectation. The same
+command works with a selected log stream and preserves its observed completeness.
 
 The saved receipt is an operator-selected expectation, not authenticated
 provenance or proof that a job succeeded. This client verifies raw payload

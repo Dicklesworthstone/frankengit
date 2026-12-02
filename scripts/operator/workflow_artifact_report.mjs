@@ -7,6 +7,7 @@ import { verifyArtifactLogs } from './workflow_artifact_logs.mjs';
 const MIB = 1024 * 1024;
 const NAMESPACE = Buffer.from('.fgit-artifacts/').toString('hex');
 const OUTPUT = ['path_hex', 'artifact_id_sha256', 'payload_sha256', 'payload_bytes', 'executable'];
+const INPUT = ['producer_job_id_hex', 'producer_manifest_id_sha256', 'output', 'destination_path_hex'];
 const hex = text => Buffer.from(text).toString('hex');
 function fields(value, expected) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -42,6 +43,23 @@ function byJob(rows, field) {
   return result;
 }
 
+function verifyRetainedProducer(input, requested, format) {
+  const producer = input.retained_producer;
+  fields(producer, ['source', 'run_id', 'attempt_sha256', 'workflow_path_hex', 'source_rcr', 'executed_commit', 'producer_success_asserted']);
+  digest(producer.attempt_sha256);
+  const commit = format === 'sha1' ? /^[0-9a-f]{40}$/ : /^[0-9a-f]{64}$/;
+  if (input.producer_manifest_id_sha256 !== requested.producer_manifest_id_sha256 ||
+      input.output.artifact_id_sha256 !== requested.artifact_id_sha256 ||
+      typeof input.producer_job_id_hex !== 'string' || !/^(?:[0-9a-f]{2}){1,256}$/.test(input.producer_job_id_hex) ||
+      producer.source !== 'retained_artifact' || producer.producer_success_asserted !== false ||
+      typeof producer.run_id !== 'string' || !/^[0-9a-f]{32}$/.test(producer.run_id) ||
+      typeof producer.workflow_path_hex !== 'string' || !/^(?:[0-9a-f]{2}){1,4096}$/.test(producer.workflow_path_hex) ||
+      typeof producer.source_rcr !== 'string' || !producer.source_rcr.length || Buffer.byteLength(producer.source_rcr) > 256 ||
+      typeof producer.executed_commit !== 'string' || !commit.test(producer.executed_commit) || /^0+$/.test(producer.executed_commit)) {
+    fail('Native retained artifact delivery changed its selected identity or producer provenance.');
+  }
+}
+
 // Called only after the immutable contract and execution report are validated.
 // totals is owned by one dispatch, not reset between workflow children.
 export function verifyArtifactReceipts(config, run, totals) {
@@ -53,7 +71,8 @@ export function verifyArtifactReceipts(config, run, totals) {
   }
   const jobs = new Map(run.execution.jobs.map((job, index) => [hex(job.id), { job, index }]));
   const outputs = byJob(config.selections.filter(row => row.workflow_path_hex === run.workflow_path_hex), 'job_id');
-  const inputs = byJob((config.inputs ?? []).filter(row => row.workflow_path_hex === run.workflow_path_hex), 'consumer_job_id');
+  const deliveries = [...(config.inputs ?? []), ...(config.retained_inputs ?? [])];
+  const inputs = byJob(deliveries.filter(row => row.workflow_path_hex === run.workflow_path_hex), 'consumer_job_id');
   for (const key of [...outputs.keys(), ...inputs.keys()]) {
     if (!jobs.has(key)) fail('Configured artifact job is absent from the native execution report.');
   }
@@ -82,7 +101,7 @@ export function verifyArtifactReceipts(config, run, totals) {
     }
   }
   verifyArtifactLogs(config, run, totals);
-  if (!config.inputs?.length) {
+  if (!deliveries.length) {
     if (Object.hasOwn(run, 'artifact_inputs')) fail('Native execution introduced unrequested artifact deliveries.');
     return;
   }
@@ -98,20 +117,26 @@ export function verifyArtifactReceipts(config, run, totals) {
     const destinations = new Set();
     let workspaceBytes = 0;
     for (const input of receipt.inputs) {
-      fields(input, ['producer_job_id_hex', 'producer_manifest_id_sha256', 'output', 'destination_path_hex']);
-      const requested = selected.find(row => hex(row.producer_job_id) === input.producer_job_id_hex &&
-        row.output_path_hex === input.output?.path_hex && NAMESPACE + row.destination_hex === input.destination_path_hex);
-      const producer = jobs.get(input.producer_job_id_hex), source = captured.get(input.producer_job_id_hex);
-      const file = source?.files.get(input.output?.path_hex);
-      if (!requested || destinations.has(input.destination_path_hex) || !producer || producer.index >= consumer.index ||
-          producer.job.outcome !== 'succeeded' || !source || input.producer_manifest_id_sha256 !== source.manifest || !file) {
-        fail('Native artifact input is not bound to a successful earlier producer from this attempt.');
+      const requested = selected.find(row => row.output_path_hex === input?.output?.path_hex &&
+        NAMESPACE + row.destination_hex === input.destination_path_hex);
+      if (!requested || destinations.has(input.destination_path_hex)) fail('Unexpected or duplicate native artifact destination.');
+      const retained = Object.hasOwn(requested, 'artifact_id_sha256');
+      fields(input, retained ? [...INPUT, 'retained_producer'] : INPUT);
+      output(input.output, requested.output_path_hex, Math.min(config.maximum_file_mib, 16) * MIB);
+      if (retained) {
+        verifyRetainedProducer(input, requested, run.object_format);
+      } else {
+        const producer = jobs.get(input.producer_job_id_hex), source = captured.get(input.producer_job_id_hex);
+        const file = source?.files.get(requested.output_path_hex);
+        if (hex(requested.producer_job_id) !== input.producer_job_id_hex || !producer || producer.index >= consumer.index ||
+            producer.job.outcome !== 'succeeded' || !source || input.producer_manifest_id_sha256 !== source.manifest || !file) {
+          fail('Native artifact input is not bound to a successful earlier producer from this attempt.');
+        }
+        if (OUTPUT.some(key => input.output[key] !== file[key])) fail('Native delivered artifact differs from its producing receipt.');
       }
-      output(input.output, requested.output_path_hex, 16 * MIB);
-      if (OUTPUT.some(key => input.output[key] !== file[key])) fail('Native delivered artifact differs from its producing receipt.');
       destinations.add(input.destination_path_hex);
-      charge(totals, 'artifactDelivery', file.payload_bytes, config.total_delivery_mib * MIB);
-      workspaceBytes += file.payload_bytes;
+      charge(totals, 'artifactDelivery', input.output.payload_bytes, config.total_delivery_mib * MIB);
+      workspaceBytes += input.output.payload_bytes;
       if (workspaceBytes > 64 * MIB) fail('Native artifact deliveries exceed one workspace payload allowance.');
     }
     delivered.add(receipt.job_id_hex);

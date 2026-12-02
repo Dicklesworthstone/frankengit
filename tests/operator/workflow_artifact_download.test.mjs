@@ -2,14 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, realpath, writeFile, readFile, rm, stat, readdir } from 'node:fs/promises';
+import { mkdtemp, realpath, writeFile, readFile, rm, stat, readdir, chmod, link, symlink, open, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer as tlsServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
-import { downloadArtifact, selectArtifact } from '../../scripts/operator/workflow_artifact_download.mjs';
+import { artifactVerifyCommand, downloadArtifact, selectArtifact } from '../../scripts/operator/workflow_artifact_download.mjs';
 const hash = b => createHash('sha256').update(b).digest('hex');
 const token = 'ab'.repeat(32), id = '45'.repeat(32), job = Buffer.from('build').toString('hex'), path = '646973742fff';
 const scope = { tenant_id: '11'.repeat(16), repository_id: '22'.repeat(16),
@@ -59,9 +59,13 @@ async function fixture(t, options = {}) {
   const send = opts => downloadArtifact(input, receipt, token, output, opts);
   async function invoke(extra = [], control = {}) {
     for (const [name, value] of [['input', input], ['receipt', receipt]]) await writeFile(join(dir, name), JSON.stringify(value), { mode: 0o600 });
-    await writeFile(join(dir, 'token'), token + '\n', { mode: 0o600 });
-    const child = spawn(process.execPath, [cli.pathname, 'artifact-download', '--input', join(dir, 'input'),
-      '--receipt', join(dir, 'receipt'), '--token-file', join(dir, 'token'), '--output', output, ...extra]);
+    const auth = [];
+    if (!control.verify) {
+      await writeFile(join(dir, 'token'), token + '\n', { mode: 0o600 });
+      auth.push('--token-file', join(dir, 'token'));
+    }
+    const child = spawn(process.execPath, [cli.pathname, control.verify ? 'artifact-verify' : 'artifact-download', '--input', join(dir, 'input'),
+      '--receipt', join(dir, 'receipt'), ...auth, '--output', control.output ?? output, ...extra]);
     control.spawned?.(child);
     const out = [], err = []; child.stdout.on('data', b => out.push(b)); child.stderr.on('data', b => err.push(b));
     const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
@@ -70,6 +74,84 @@ async function fixture(t, options = {}) {
   }
   return { dir, bytes, output, file, log, receipt, metadata, input, calls, send, invoke };
 }
+
+for (const [label, options] of [
+  ['multi-block binary artifact', { bytes: Buffer.alloc(131073, 0xff) }],
+  ['empty failed log', { bytes: Buffer.alloc(0), log: { stream: 'stderr', output_complete: false } }],
+]) test(`offline artifact verification reads an existing ${label} and preserves the file`, async t => {
+  const f = await fixture(t, options);
+  await f.send();
+  const before = await stat(f.output, { bigint: true });
+  const result = await f.invoke(['--timeout-ms', '5000'], { verify: true });
+  assert.equal(result.code, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.type, 'workflow_artifact_verification');
+  assert.equal(report.read_only, true);
+  assert.equal(report.payload_sha256_verified, true);
+  assert.equal(report.payload_sha256, hash(f.bytes));
+  assert.equal(report.payload_bytes, f.bytes.length);
+  assert.equal(report.manifest_id_sha256, f.receipt.manifest_id_sha256);
+  assert.equal(report.provenance_authenticated, false);
+  if (options.log) assert.equal(report.log_observation.output_complete, false);
+  const after = await stat(f.output, { bigint: true });
+  for (const key of ['ino', 'mode', 'size', 'mtimeNs', 'ctimeNs']) assert.equal(after[key], before[key]);
+  assert.deepEqual(await readFile(f.output), f.bytes);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual((await readdir(f.dir)).sort(), ['input', 'output', 'receipt']);
+});
+
+test('offline artifact verification refuses mismatched bytes, missing files and aliased custody', async t => {
+  const f = await fixture(t), verify = (output, extra = []) => f.invoke(extra, { verify: true, output });
+  const wrong = join(f.dir, 'wrong'), alias = join(f.dir, 'alias'), linked = join(f.dir, 'linked');
+  const bytes = Buffer.from(f.bytes); bytes[0] ^= 1;
+  await writeFile(wrong, bytes, { mode: 0o600 });
+  await writeFile(f.output, f.bytes, { mode: 0o600 });
+  await symlink(f.output, alias);
+  await link(f.output, linked);
+  await chmod(wrong, 0o644);
+  for (const [path, code, extra] of [
+    [alias, 'artifact_existing_output_invalid'], [linked, 'artifact_existing_output_invalid'],
+    [join(f.dir, 'missing'), 'artifact_existing_output_invalid'], [wrong, 'artifact_existing_output_invalid'],
+    [f.output, 'artifact_arguments_invalid', ['--token-file', join(f.dir, 'token')]],
+  ]) {
+    const result = await verify(path, extra); assert.equal(result.code, 2, result.stderr);
+    assert.equal(result.stdout, ''); assert.equal(JSON.parse(result.stderr).code, code);
+  }
+  await chmod(wrong, 0o600);
+  const mismatch = await verify(wrong);
+  assert.equal(mismatch.code, 2, mismatch.stderr);
+  assert.equal(JSON.parse(mismatch.stderr).code, 'artifact_payload_mismatch');
+  assert.deepEqual(await readFile(wrong), bytes);
+  assert.deepEqual(await readFile(f.output), f.bytes);
+  assert.equal(f.calls.length, 0);
+});
+
+test('offline artifact verification detects replacement by identical bytes during the read', async t => {
+  const f = await fixture(t);
+  await f.send();
+  const inputPath = join(f.dir, 'input'), receiptPath = join(f.dir, 'receipt');
+  await writeFile(inputPath, JSON.stringify(f.input), { mode: 0o600 });
+  await writeFile(receiptPath, JSON.stringify(f.receipt), { mode: 0o600 });
+  const probe = await open(f.output, 'r'), prototype = Object.getPrototypeOf(probe);
+  const { ino } = await probe.stat({ bigint: true }); await probe.close();
+  const previous = join(f.dir, 'original'), original = prototype.read;
+  let replaced = false;
+  t.mock.method(prototype, 'read', async function (...args) {
+    const result = await original.apply(this, args);
+    if (!replaced && (await this.stat({ bigint: true })).ino === ino) {
+      replaced = true;
+      await rename(f.output, previous);
+      await writeFile(f.output, f.bytes, { mode: 0o600 });
+    }
+    return result;
+  });
+  await assert.rejects(artifactVerifyCommand(['--input', inputPath, '--receipt', receiptPath, '--output', f.output]),
+    { code: 'artifact_existing_output_changed' });
+  assert.equal(replaced, true);
+  assert.deepEqual(await readFile(previous), f.bytes);
+  assert.deepEqual(await readFile(f.output), f.bytes);
+  assert.equal(f.calls.length, 2);
+});
 for (const bytes of [Buffer.alloc(0), Buffer.from([0, 255, 13, 10, 38, 0xc3, 0xa9])]) {
   test(`API downloads selected complete binary payload (${bytes.length} bytes), never applies executable mode`, async t => {
     const f = await fixture(t, { bytes }); const result = await f.send();

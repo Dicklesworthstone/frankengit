@@ -162,14 +162,20 @@ for fmt in ('sha1', 'sha256'):
     drop_publish_reply = base / 'drop-publish-reply'
     pause_ref_lookup = base / 'pause-ref-lookup'
     lookup_ready = base / 'ref-lookup-ready'
+    pause_history_read = base / 'pause-history-read'
+    history_ready = base / 'history-read-ready'
     launcher = base / 'fg-publication-reply-fault'
     launcher.write_text(
         f"#!{pathlib.Path(sys.executable).resolve()}\n"
         "import os, sys, time\n"
-        f"if sys.argv[1] == 'refs' and os.path.exists({str(pause_ref_lookup)!r}):\n"
-        f"    with open({str(lookup_ready)!r}, 'w') as ready:\n"
+        "def pause(ready_path):\n"
+        "    with open(ready_path, 'w') as ready:\n"
         "        ready.write(str(os.getpid()))\n"
         "    time.sleep(2)\n"
+        f"if sys.argv[1] == 'refs' and os.path.exists({str(pause_ref_lookup)!r}):\n"
+        f"    pause({str(lookup_ready)!r})\n"
+        f"if sys.argv[1:3] == ['workflow', 'recover'] and os.path.exists({str(pause_history_read)!r}):\n"
+        f"    pause({str(history_ready)!r})\n"
         f"if sys.argv[1:3] == ['workflow', 'publish'] and os.path.exists({str(drop_publish_reply)!r}):\n"
         "    with open('/dev/full', 'wb') as sink:\n"
         "        os.dup2(sink.fileno(), 1)\n"
@@ -189,39 +195,54 @@ for fmt in ('sha1', 'sha256'):
     private_json(config_path, config)
     def operator(action='once', expected=0, extra=()):
         return json.loads(call(fmt + '-' + action, ['node', supervisor, action, '--config', config_path, '--trusted-local', *extra], expected))
-    # Stop after the lookup launcher takes the native child slot and before it
-    # execs fg. A cooperative stop must allow that exact child to return the
-    # real ref observation, then release both owners without starting a run.
-    pause_ref_lookup.touch()
+    def stop_during_native_read(label, pause, ready, owner_directory):
+        global commands, operator_commands
+        pause.touch()
+        output_path, error_path = base / f'{label}.out', base / f'{label}.err'
+        commands += 1
+        operator_commands += 1
+        with output_path.open('wb') as output, error_path.open('wb') as errors:
+            with subprocess.Popen(['node', str(supervisor), 'once', '--config', str(config_path), '--trusted-local'],
+                                  stdout=output, stderr=errors) as owner:
+                try:
+                    wait_for(lambda: ready.exists() and ready.stat().st_size > 0)
+                    children = pathlib.Path(f'/proc/{owner.pid}/task/{owner.pid}/children').read_text().split()
+                    assert ready.read_text() in children
+                    assert (base / owner_directory / 'owner.lock').is_dir()
+                    owner.send_signal(signal.SIGTERM)
+                    assert owner.wait(timeout=35) == 2, (fmt, output_path.read_text(), error_path.read_text())
+                finally:
+                    pause.unlink()
+                    if owner.poll() is None:
+                        owner.kill()
+                        owner.wait(timeout=10)
+        stopped = json.loads(output_path.read_bytes())
+        assert stopped['stopped'] and not stopped['failed'] and not stopped['containment_unknown'], stopped
+        assert not stopped['execution_retried']
+        assert all(not (base / name / 'owner.lock').exists() for name in ('supervisor', 'watch', 'publication'))
+        lane, = stopped['lanes']
+        assert lane['blocked'] and 'error' not in lane
+        return lane
+
+    # Deliver the stop once the launcher occupies the native child slot, before
+    # it execs fg. The stopped pass still waits for the original native read.
     authority_before_read_stop = call(fmt + '-pre-read-stop-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True)
-    read_stop_output = base / 'lookup-stop.out'
-    read_stop_errors = base / 'lookup-stop.err'
-    commands += 1
-    operator_commands += 1
-    with read_stop_output.open('wb') as output, read_stop_errors.open('wb') as errors:
-        with subprocess.Popen(['node', str(supervisor), 'once', '--config', str(config_path), '--trusted-local'],
-                              stdout=output, stderr=errors) as owner:
-            try:
-                wait_for(lambda: lookup_ready.exists() and lookup_ready.stat().st_size > 0)
-                children = pathlib.Path(f'/proc/{owner.pid}/task/{owner.pid}/children').read_text().split()
-                assert lookup_ready.read_text() in children
-                assert (base / 'watch/owner.lock').is_dir()
-                owner.send_signal(signal.SIGTERM)
-                assert owner.wait(timeout=35) == 2, (fmt, read_stop_output.read_text(), read_stop_errors.read_text())
-            finally:
-                pause_ref_lookup.unlink()
-                if owner.poll() is None:
-                    owner.kill()
-                    owner.wait(timeout=10)
-    stopped = json.loads(read_stop_output.read_bytes())
-    assert stopped['stopped'] and not stopped['failed'] and not stopped['containment_unknown'], stopped
-    assert stopped['lanes'][0]['blocked'] and 'error' not in stopped['lanes'][0] and 'after' not in stopped['lanes'][0]
+    lookup = stop_during_native_read('lookup-stop', pause_ref_lookup, lookup_ready, 'watch')
+    assert 'execution' not in lookup and 'after' not in lookup
     assert set(snapshot(base / 'watch')) == {'binding.json'} and list((base / 'runs').iterdir()) == []
-    assert all(not (base / name / 'owner.lock').exists() for name in ('supervisor', 'watch', 'publication'))
     assert call(fmt + '-post-read-stop-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True) == authority_before_read_stop
-    first = operator()
-    assert first['lanes'][0]['execution']['outcome'] == 'observed_succeeded'
-    assert first['lanes'][0]['after']['committed'] == 4 and not first['pending']
+    unpublished = snapshot(base / 'publication')
+    history = stop_during_native_read('history-stop', pause_history_read, history_ready, 'publication')
+    assert history['execution']['outcome'] == 'observed_succeeded' and history['execution']['commit'] == tip
+    assert history['after']['stopped'] and history['after']['jobs'] == 0 and not history['after']['unknown']
+    assert snapshot(base / 'publication') == unpublished
+    assert call(fmt + '-post-history-stop-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True) == authority_before_read_stop
+    saved_run = (snapshot(base / 'watch'), snapshot(base / 'runs'))
+    assert len(list((base / 'runs').glob('dispatch-*'))) == 1
+    resumed_history = operator()
+    assert resumed_history['lanes'][0]['execution']['reason'] == 'commit_already_observed'
+    assert resumed_history['lanes'][0]['before']['committed'] == 4 and not resumed_history['pending']
+    assert saved_run == (snapshot(base / 'watch'), snapshot(base / 'runs'))
     previous = (snapshot(base / 'watch'), snapshot(base / 'runs'), snapshot(base / 'publication'))
     idle = operator()
     assert idle['lanes'][0]['execution']['reason'] == 'commit_already_observed'
@@ -592,6 +613,7 @@ for fmt in ('sha1', 'sha256'):
     assert call(fmt + '-after-cancellation-authority', [binary, 'at', store, tenant, repository, 'latest'],
                 native=True) == pending_head
     cases.append({'format': fmt, 'automatic_runs': 3, 'distinct_checks': len(checks), 'failed_matrix_published': True,
+                  'drained_history_read_restarted_and_published_without_reexecution': True,
                   'drained_ref_lookup_restarted_and_published': True,
                   'read_only_observation_recovered': True,
                   'required_native_finalization_under_retained_owner': True,

@@ -801,6 +801,85 @@ def run_case(c, oracle_run, fmt, nested, supervised=False):
             "original-commit canonical check read disagrees with retained native evidence")
     c.facts[f"{fmt}_historical_check_publication"] = True
 
+    # Consume immutable custody after the original producing run is unavailable
+    # at its execution path. The new branch contains only the packaging job.
+    receipt_path, = (home / "artifact-receipts").glob("job-*-artifacts.json")
+    producer_receipt = json.loads(receipt_path.read_bytes())
+    produced, = producer_receipt["manifest"]["outputs"]
+    producer = producer_receipt["manifest"]["producer"]
+    original_run = Path(watched["native_directory"])
+    original_run.rename(home / "archived-producer-dispatch")
+    consumer_marker = home / "retained-artifact-consumed"
+    consumer_workflow = ("name: retained-package\non: push\njobs:\n"
+        "  package:\n    runs-on: fgit-trusted-local\n    steps:\n"
+        "      - run: set -eu; printf 'artifact\\000bytes\\377' > expected.bin; "
+        "test -x .fgit-artifacts/prior/program; cmp expected.bin .fgit-artifacts/prior/program; "
+        f"printf p >> {shlex.quote(str(consumer_marker))}\n").encode()
+    consumer_path = (workflow_dir + "/workflow.yml").encode()
+    tree, _ = file_tree(fmt, {**files, consumer_path: (b"100644", consumer_workflow)},
+                        lambda kind, body: loose(source, fmt, kind, body))
+    consumer_tip = commit([tip], "consume retained producer output")
+    (source / SOURCE).write_text(consumer_tip + "\n")
+    verify_fixture(c, source, oracle_run, fmt, "retained-consumer-bundle", "bundle", "create", "../retained-consumer.bundle", SOURCE)
+    c.run("bundle", "sync-import", repository, TENANT, REPOSITORY, home / "retained-consumer.bundle",
+          "--trusted-local", "--object-format", fmt, "--principal", PRINCIPAL, "--key-stdin",
+          "--allow-ref-updates", "--expect", SOURCE + "=" + tip, input_bytes=b"retained-consumer")
+    open_pull(9, consumer_tip)
+
+    retained = dict(workflow_path_hex=consumer_path.hex(), consumer_job_id="package",
+        producer_manifest_id_sha256=producer_receipt["manifest_id_sha256"],
+        artifact_id_sha256=produced["artifact_id_sha256"], output_path_hex=produced["path_hex"],
+        destination_hex=b"prior/program".hex())
+
+    def consumer_configuration(label, selection):
+        state = home / label
+        state.mkdir(mode=0o700)
+        for name in ("watch", "runs", "publisher"):
+            (state / name).mkdir(mode=0o700)
+        return dict(config, state_directory=str(state / "watch"), run_parent=str(state / "runs"),
+            artifacts=dict(root=config["artifacts"]["root"], selections=[], retained_inputs=[selection]))
+
+    wrong_dir = home / "wrong-retained-consumer"
+    wrong_consumer = consumer_configuration(wrong_dir.name, dict(retained, artifact_id_sha256=retained["producer_manifest_id_sha256"]))
+    wrong_path = wrong_dir / "config.json"
+    wrong_path.write_text(json.dumps(wrong_consumer))
+    authority = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    rejected = c.node_command(watch_cli, ["once", "--config", str(wrong_path), "--trusted-local"], 1)
+    failed_report = json.loads((Path(rejected["native_directory"]) / "report.json").read_bytes())
+    failed_job, = failed_report["runs"][0]["execution"]["jobs"]
+    require(rejected["outcome"] == "observed_stopped" and rejected["stop_reason"] == "workflow_refused"
+            and failed_job["outcome"] == "refused" and failed_job["steps"] == []
+            and failed_job["failure"]["detail"] == "artifact input delivery: selected retained artifact differs from the original output"
+            and failed_report["runs"][0]["artifact_inputs"] == []
+            and not consumer_marker.exists() and canonical(9, consumer_tip)["checks"] == []
+            and c.run("at", repository, TENANT, REPOSITORY, "latest") == authority,
+            "a substituted retained artifact entered the consumer or published a result")
+
+    consumer = consumer_configuration("retained-consumer", retained)
+    selection = supervisor_selection(home / "retained-consumer", consumer)
+    supervisor_cli = ROOT / "scripts/fg_workflow_supervisor.mjs"
+    supervisor_args = ["once", "--config", str(selection), "--trusted-local"]
+    cycle = c.node_command(supervisor_cli, supervisor_args)
+    lane, = cycle["lanes"]
+    require(lane["execution"]["outcome"] == "observed_succeeded" and lane["after"]["committed"] == 1
+            and consumer_marker.read_bytes() == b"p" and not original_run.exists(),
+            "supervisor failed to use the pinned prior output after removing its run path")
+    report_path, = Path(consumer["run_parent"]).glob("dispatch-*/report.json")
+    report = json.loads(report_path.read_bytes())
+    delivery, = report["runs"][0]["artifact_inputs"][0]["inputs"]
+    origin = delivery["retained_producer"]
+    require(delivery["output"] == produced and delivery["producer_manifest_id_sha256"] == retained["producer_manifest_id_sha256"]
+            and origin["run_id"] == producer["run_id"] and origin["producer_success_asserted"] is False
+            and origin["executed_commit"] == producer["executed_commit"] == tip,
+            "consumer delivery lost the original manifest or production lineage")
+    check, = canonical(9, consumer_tip)["checks"]
+    require(check["job"] == "package" and check["conclusion"] == "success", "canonical check did not identify the actual consumer")
+    repeated = c.node_command(supervisor_cli, supervisor_args)
+    require(repeated["lanes"][0]["execution"]["reason"] == "commit_already_observed"
+            and consumer_marker.read_bytes() == b"p" and canonical(9, consumer_tip)["checks"] == [check],
+            "restart duplicated the retained consumer's execution or publication")
+    c.facts[f"{fmt}_retained_artifact_supervised_consumption"] = True
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -59,7 +59,7 @@ def check_connections(server, expected):
     require(drain["accepted"] == expected, "unexpected HTTP request count after native drain")
 
 
-def run_case(campaign, directory, fmt):
+def run_case(campaign, directory, fmt, abrupt_restart=False):
     repository = directory / "repository"
     origin = directory / "origin"
     git = fixture(origin, fmt)
@@ -91,14 +91,14 @@ def run_case(campaign, directory, fmt):
         return {row["reference_hex"]: row["tip"] for row in page["branches"]}
 
     def server(name):
-        gateway = HttpServer(campaign, repository, credentials, fmt + "-" + name)
+        gateway = HttpServer(campaign, repository, credentials, directory.name + "-" + name)
         gateway.command.extend(("--allow-source", "--allow-receive", "--allow-outcomes"))
         return gateway
 
-    def prepare(name, endpoint, changes, writer):
+    def prepare(name, endpoint, changes, writer, principal=PRINCIPAL):
         path = write_private(directory / (name + ".json"), json.dumps({
             "endpoint": endpoint, "scope": {"tenant_id": TENANT, "repository_id": REPOSITORY,
-                "repository_incarnation": incarnation, "principal_id": PRINCIPAL, "object_format": fmt},
+                "repository_incarnation": incarnation, "principal_id": principal, "object_format": fmt},
             "bind_writer_scope": True, "changes": changes,
         }))
         job = directory / (name + "-job")
@@ -123,6 +123,7 @@ def run_case(campaign, directory, fmt):
         dict(operation="create", ref_hex=RAW, new_commit=git["source"]),
     ]
     before = snapshot()
+    crash = None
     with server("initial") as gateway:
         endpoint = gateway.url
         job, intent = prepare("mixed", endpoint, changes, "writer")
@@ -145,12 +146,12 @@ def run_case(campaign, directory, fmt):
         require(denied["error"]["status"] == 403 and denied["error"]["phase"] == "publication"
                 and denied["dispatched"] and denied["publication"] is None and snapshot() == before,
                 "expected a request-level 403 for the mismatched writer with the canonical branch page intact")
-        status, refused_scope = native_request(campaign, gateway, fmt + "-wrong-writer-reply",
+        status, refused_scope = native_request(campaign, gateway, directory.name + "-wrong-writer-reply",
                 "/api/v1/source/branches/transaction", tokens["other_writer"], wrong_intent["key"],
                 wrong_intent["body"])
         require(status == 403 and refused_scope["code"] == "branch_transaction_scope_mismatch",
                 "native gateway did not identify the exact writer mismatch")
-        status, observation = native_request(campaign, gateway, fmt + "-wrong-writer-outcome",
+        status, observation = native_request(campaign, gateway, directory.name + "-wrong-writer-outcome",
                 "/api/v1/outcomes", tokens["other_reader"], wrong_intent["key"])
         require(status == 200 and observation["state"] == "key_not_observed"
                 and observation["transaction"] is None, "the mismatched writer registered a native transaction")
@@ -187,14 +188,25 @@ syncBuiltinESMExports();
         wanted.update({UPDATE: git["target"], RAW: git["source"]})
         require(refs(after) == wanted and after["source_head"] != before["source_head"],
                 "native atomic publication did not produce the three reviewed effects")
-        status, terminal = native_request(campaign, gateway, fmt + "-published-before-restart",
+        status, terminal = native_request(campaign, gateway, directory.name + "-published-before-restart",
                 "/api/v1/outcomes", tokens["outcomes"], intent["key"])
         require(status == 200 and terminal["terminal"] and terminal["state"] == "committed",
                 "independent native lookup could not recover the original decision before restart")
         sequence = terminal["decision"]["decision_sequence"]
         require(type(sequence) is int and 0 < sequence < 2**64, "native outcome sequence was not an exact u64")
         terminal["decision"]["decision_sequence"] = str(sequence)
-    check_connections(gateway, 9)
+        if abrupt_restart:
+            process = gateway.process
+            require(process is not None and process.poll() is None and not gateway.stop.exists(),
+                    "original native listener is no longer running")
+            process.kill()
+            code = process.wait(timeout=10)
+            require(code == -signal.SIGKILL, "the original listener did not exit from SIGKILL")
+            gateway.process = None
+            crash = dict(pid=process.pid, exit=code)
+            campaign.record(kind="service_crash", **crash)
+    if not abrupt_restart:
+        check_connections(gateway, 9)
 
     restarted = server("restarted")
     restarted.command[5] = f"127.0.0.1:{urlsplit(endpoint).port}"
@@ -218,8 +230,47 @@ syncBuiltinESMExports();
                 and refused["outcome"]["decision"]["code"] == "ExpectedOldRefMismatch"
                 and refused["outcome"] == recovered_refusal["outcome"] and refs(snapshot()) == wanted,
                 "the stale lease published a partial effect or lost its terminal refusal")
-    check_connections(restarted, 6)
-    return {"publication": terminal, "refusal": refused["outcome"], "refs": wanted}
+        if abrupt_restart:
+            before_successor = snapshot()
+            successor_job, successor_intent = prepare("successor", endpoint, [
+                dict(operation="delete", ref_hex=RAW, expected_commit=git["source"]),
+            ], "other_writer", principal=OTHER)
+            successor = invoke("send", successor_job, "successor", "other_writer", "other_reader")
+            require(successor["dispatched"] and successor["outcome"]["state"] == "committed"
+                    and successor["outcome"]["principal_id"] == OTHER
+                    and successor_intent["key"] != intent["key"]
+                    and int(successor["outcome"]["decision"]["decision_sequence"]) > sequence,
+                    "second principal did not commit a distinct later transaction")
+            later = snapshot()
+            del wanted[RAW]
+            require(refs(later) == wanted and later["source_head"] != before_successor["source_head"],
+                    "the second principal did not remove only the originally created branch")
+
+            reread = invoke("recover", job, "after-successor", "rotated")
+            repeated = invoke("send", job, "repeat-after-successor", "writer", "rotated")
+            require(all(not row["dispatched"] and row["outcome"] == terminal for row in (reread, repeated)),
+                    "original-key restart recovery changed after a later writer published")
+            status, replay = native_request(campaign, restarted, directory.name + "-exact-native-replay",
+                    "/api/v1/source/branches/transaction", tokens["writer"], intent["key"], intent["body"])
+            require(status == 200 and replay["outcome"] == "committed"
+                    and replay["principal_id"] == PRINCIPAL
+                    and replay["tx_id"] == terminal["transaction"]["tx_id"]
+                    and replay["repository_commit_id"] == terminal["decision"]["repository_commit_id"]
+                    and replay["decision_sequence"] == sequence,
+                    "exact native replay did not return the original committed identity")
+            require(snapshot() == later, "replay changed canonical state or recreated the deleted branch")
+            _, changed = prepare("different-meaning", endpoint, [
+                dict(operation="create", ref_hex=RAW, new_commit=git["base"]),
+            ], "writer")
+            status, collision = native_request(campaign, restarted, directory.name + "-changed-key-replay",
+                    "/api/v1/source/branches/transaction", tokens["writer"], intent["key"], changed["body"])
+            require(status == 409 and collision["code"] == "idempotency_key_reuse" and snapshot() == later,
+                    "a changed body under the original key altered authority or lost the binding refusal")
+            crash.update(reopened_pid=restarted.process.pid, successor=successor["outcome"],
+                         native_replay=replay, changed_key_refusal=collision)
+
+    check_connections(restarted, 13 if abrupt_restart else 6)
+    return {"publication": terminal, "refusal": refused["outcome"], "refs": wanted, "abrupt_restart": crash}
 
 
 def main():
@@ -233,12 +284,15 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     for fmt in ("sha1", "sha256"):
-        directory = args.work / fmt
-        directory.mkdir(mode=0o700)
-        result = run_case(campaign, directory, fmt)
-        # Keep both terminal proofs and the canonical raw-byte ref map.
-        (args.work / (fmt + "-terminal.json")).write_text(json.dumps(result, sort_keys=True) + "\n")
-        print(json.dumps({"object_format": fmt, "native_split_grant_campaign": "complete"}), flush=True)
+        for abrupt_restart in (False, True):
+            profile = fmt + "-abrupt" if abrupt_restart else fmt
+            directory = args.work / profile
+            directory.mkdir(mode=0o700)
+            result = run_case(campaign, directory, fmt, abrupt_restart=abrupt_restart)
+            # Keep the terminal decisions and canonical raw-byte ref map.
+            (args.work / (profile + "-terminal.json")).write_text(json.dumps(result, sort_keys=True) + "\n")
+            print(json.dumps({"object_format": fmt, "restart": "abrupt" if abrupt_restart else "graceful",
+                              "native_split_grant_campaign": "complete"}), flush=True)
 
 
 if __name__ == "__main__":
