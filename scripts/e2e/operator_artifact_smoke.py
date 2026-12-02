@@ -157,7 +157,7 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
     # Output loss follows actual create-only file publication. Cover an output
     # file, binary stderr and empty failed stderr beside their normal downloads.
     retained_outputs = 0
-    for index, (_, receipt, selector, expected) in enumerate(selections):
+    for index, (receipt_path, receipt, selector, expected) in enumerate(selections):
         if "stream" in selector and selector["stream"] != "stderr":
             continue
         lost = home / f"unreported-artifact-{index}"
@@ -183,6 +183,32 @@ def artifact_case(c, home, repository, config, credentials, incarnation, token, 
                 and (home / "executions").read_bytes() == b"sf"
                 and c.run("at", repository, TENANT, REPOSITORY, "latest") == before,
                 "offline retry changed original output, receipts, execution or canonical state")
+        verify_args = ["artifact-verify", "--input", str(descriptor), "--receipt", str(receipt_path), "--output"]
+        before_verification = lost.stat()
+        verified = c.node_command(cli, [*verify_args, str(lost)])
+        after_verification = lost.stat()
+        row = selected_row(receipt, selector)
+        require(verified["type"] == "workflow_artifact_verification" and verified["read_only"]
+                and verified["artifact_id"] == row["artifact_id_sha256"]
+                and verified["manifest_id_sha256"] == receipt["manifest_id_sha256"]
+                and verified["payload_sha256"] == row["payload_sha256"] and verified["payload_bytes"] == len(expected)
+                and verified["payload_sha256_verified"] and verified["receipt_scope_matches_expected"]
+                and verified["provenance_authenticated"] is False and verified["job_success_asserted"] is False
+                and lost.read_bytes() == expected
+                and all(getattr(before_verification, key) == getattr(after_verification, key)
+                        for key in ("st_dev", "st_ino", "st_mode", "st_mtime_ns", "st_ctime_ns")),
+                "offline verification failed to recover the exact saved artifact bytes and observation")
+        if "stream" in selector:
+            require(verified["log_observation"]["output_complete"] == row["output_complete"]
+                    and verified["log_observation"]["observed_step_outcome"] == row["observed_step_outcome"],
+                    "offline log verification changed its original execution observation")
+        else:
+            tampered = home / "changed-saved-artifact"
+            changed = bytes([expected[0] ^ 1]) + expected[1:]
+            tampered.write_bytes(changed)
+            rejected = c.node_command(cli, [*verify_args, str(tampered)], 2, error_reply=True)
+            require(rejected["code"] == "artifact_payload_mismatch" and tampered.read_bytes() == changed,
+                    "offline verifier accepted or modified a same-length artifact substitution")
         retained_outputs += 1
     require(retained_outputs == 3, "report-loss coverage must include output, binary log and empty failed log")
     c.facts[fmt + "_artifact_output_loss_retains_bytes"] = True

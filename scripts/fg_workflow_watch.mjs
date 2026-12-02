@@ -2,7 +2,7 @@
 // Repository code is executed only after the operator selects the trusted-host profile.
 import { pathToFileURL } from 'node:url';
 import { loadConfiguration, once, reconcile, serve, status } from './operator/workflow_watch.mjs';
-import { artifactDownloadCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
+import { artifactDownloadCommand, artifactVerifyCommand, ArtifactDownloadError } from './operator/workflow_artifact_download.mjs';
 
 const USAGE = `usage: node scripts/fg_workflow_watch.mjs <once|serve|status|reconcile> --config <absolute-private-file> --trusted-local
   [--poll-millis <100..60000> --max-polls <1..1000000>] (serve only)
@@ -19,6 +19,10 @@ Retained log completeness/outcomes remain receipt observations, never check auth
 Whole bytes, length, SHA256 and scope must match before create-only 0600 publication.
 No local storage root or native executable is required for this read-only command.
 Artifacts and receipt assertions do not prove job success or authorize execution.
+
+node scripts/fg_workflow_watch.mjs artifact-verify --input PRIVATE_JSON
+  --receipt PRIVATE_JOB_ARTIFACTS_JSON --output EXISTING_PRIVATE_FILE [--timeout-ms 1..300000]
+Checks the existing file's exact length and SHA256 against the original receipt while offline.
 
 Observe one selected branch and dispatch its previously unseen commit through fg.
 The configuration must explicitly trust selected branch code with host-user privileges.
@@ -51,16 +55,20 @@ function write(stream, value) {
 }
 export async function main(args, { stdout = process.stdout, stderr = process.stderr } = {}) {
   if (args.length === 1 && args[0] === '--help') { await write(stdout, { usage: USAGE }); return 0; }
-  if (args[0] === 'artifact-download') {
+  if (['artifact-download', 'artifact-verify'].includes(args[0])) {
+    const verify = args[0] === 'artifact-verify';
+    const command = verify ? artifactVerifyCommand : artifactDownloadCommand;
     const stop = new AbortController(), abort = () => stop.abort();
     process.on('SIGTERM', abort); process.on('SIGINT', abort);
     try {
-      const value = await artifactDownloadCommand(args.slice(1), { signal: stop.signal });
+      const value = await command(args.slice(1), { signal: stop.signal });
       await write(stdout, value); return 0;
     } catch (error) {
-      const code = error instanceof ArtifactDownloadError ? error.code : 'artifact_download_local_or_output_failure';
-      try { await write(stderr, { type: 'workflow_artifact_download_error', schema_version: 1, code,
-        output_may_exist: true, execution_performed: false, canonical_repository_published: false }); } catch { /* Preserve any published file. */ }
+      const kind = verify ? 'verification' : 'download';
+      const code = error instanceof ArtifactDownloadError ? error.code : `artifact_${kind}_local_or_output_failure`;
+      try { await write(stderr, { type: `workflow_artifact_${kind}_error`, schema_version: 1, code,
+        ...(verify ? { read_only: true } : { output_may_exist: true }),
+        execution_performed: false, canonical_repository_published: false }); } catch { /* Preserve any published file. */ }
       return /cancelled|timeout|local_or_output/.test(code) ? 3 : 2;
     } finally { process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
   }

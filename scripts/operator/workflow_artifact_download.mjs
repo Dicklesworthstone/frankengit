@@ -246,6 +246,16 @@ export async function publishArtifactStream(destination, expected, source, check
   if (failed) throw failure;
   return received;
 }
+function deadlineCheckpoint(signal, timeout, operation) {
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 300000) refuse('artifact_deadline_invalid');
+  const deadline = performance.now() + timeout;
+  return () => {
+    if (signal?.aborted) refuse(`artifact_${operation}_cancelled`);
+    const left = Math.floor(deadline - performance.now());
+    if (left < 1) refuse(`artifact_${operation}_timeout`);
+    return left;
+  };
+}
 export async function downloadArtifact(input, receipt, token, destination, options = {}) {
   const selected = selectArtifact(input, receipt);
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) refuse('artifact_token_invalid');
@@ -254,14 +264,8 @@ export async function downloadArtifact(input, receipt, token, destination, optio
       (options.ca !== undefined && (!Buffer.isBuffer(options.ca) || !options.ca.length || options.ca.length > 128 * 1024))) {
     refuse('artifact_transport_options_invalid');
   }
-  const timeout = options.timeoutMs ?? 30000;
-  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 300000) refuse('artifact_deadline_invalid');
   const transport = { ...options, ...(options.ca ? { ca: Buffer.from(options.ca) } : {}) };
-  const deadline = performance.now() + timeout;
-  const checkpoint = () => {
-    if (transport.signal?.aborted) refuse('artifact_download_cancelled');
-    const left = Math.floor(deadline - performance.now()); if (left < 1) refuse('artifact_download_timeout'); return left;
-  };
+  const checkpoint = deadlineCheckpoint(transport.signal, options.timeoutMs ?? 30000, 'download');
   absolute(destination); await directory(dirname(destination)); await absent(destination); checkpoint();
   const url = `${selected.endpoint}/api/v1/artifacts/${selected.output.artifact_id_sha256}`;
   const raw = await getMetadata(url, token, transport, checkpoint);
@@ -276,26 +280,77 @@ export async function downloadArtifact(input, receipt, token, destination, optio
     execution_performed: false, executable_mode_applied: false, retention_enforced: false,
     ...(selected.log_observation ? { log_observation: selected.log_observation } : {}) };
 }
-export async function artifactDownloadCommand(args, { signal } = {}) {
+async function verifyExistingOutput(destination, expected, checkpoint) {
+  checkpoint();
+  await directory(dirname(absolute(destination)));
+  checkpoint();
+  const handle = await open(destination, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK).catch(error => {
+    if (['ENOENT', 'ELOOP', 'EACCES'].includes(error.code)) refuse('artifact_existing_output_invalid');
+    throw error;
+  });
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.uid !== BigInt(process.getuid()) || before.nlink !== 1n ||
+        (before.mode & 0o7777n) !== 0o600n) refuse('artifact_existing_output_invalid');
+    if (before.size !== BigInt(expected.payload_bytes)) refuse('artifact_payload_mismatch');
+    const hash = createHash('sha256'), buffer = Buffer.alloc(Math.min(64 * 1024, expected.payload_bytes));
+    let offset = 0;
+    while (offset < expected.payload_bytes) {
+      checkpoint();
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, expected.payload_bytes - offset), offset);
+      if (!bytesRead) refuse('artifact_payload_mismatch');
+      hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead;
+    }
+    const after = await handle.stat({ bigint: true });
+    const selected = await lstat(destination, { bigint: true }).catch(error => {
+      if (error.code === 'ENOENT') refuse('artifact_existing_output_changed');
+      throw error;
+    });
+    const fields = ['dev', 'ino', 'uid', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'];
+    if (fields.some(key => before[key] !== after[key] || before[key] !== selected[key])) refuse('artifact_existing_output_changed');
+    if (hash.digest('hex') !== expected.payload_sha256) refuse('artifact_payload_mismatch');
+    checkpoint();
+  } finally { await handle.close(); }
+  checkpoint();
+}
+async function privateBytes(path, max) { absolute(path); await directory(dirname(path)); return readPrivate(path, max); }
+async function artifactCommandSelection(args, downloading) {
+  const required = ['--input', '--receipt', '--output', ...(downloading ? ['--token-file'] : [])];
+  const allowed = [...required, '--timeout-ms', ...(downloading ? ['--ca-file'] : [])];
   const flags = {};
   for (let i = 0; i < args.length; i += 2) {
-    if (!['--input', '--receipt', '--token-file', '--output', '--timeout-ms', '--ca-file'].includes(args[i]) ||
+    if (!allowed.includes(args[i]) ||
         Object.hasOwn(flags, args[i]) || typeof args[i + 1] !== 'string' || args[i + 1].length === 0 ||
         args[i + 1].startsWith('--')) refuse('artifact_arguments_invalid');
     flags[args[i]] = args[i + 1];
   }
-  if (['--input', '--receipt', '--token-file', '--output'].some(k => !flags[k]) ||
+  if (required.some(k => !flags[k]) ||
       (flags['--timeout-ms'] && !/^[1-9][0-9]{0,5}$/.test(flags['--timeout-ms']))) refuse('artifact_arguments_invalid');
-  async function privateBytes(path, max) { absolute(path); await directory(dirname(path)); return readPrivate(path, max); }
   const input = parseJson(await privateBytes(flags['--input'], 16384));
   const receipt = parseJson(await privateBytes(flags['--receipt'], RECEIPT_MAX), RECEIPT_MAX);
+  const timeoutMs = flags['--timeout-ms'] ? Number(flags['--timeout-ms']) : 30000;
+  return { flags, input, receipt, timeoutMs };
+}
+export async function artifactDownloadCommand(args, { signal } = {}) {
+  const { flags, input, receipt, timeoutMs } = await artifactCommandSelection(args, true);
   const bytes = await privateBytes(flags['--token-file'], 65);
   let token;
   try {
     if (bytes.length !== 64 && !(bytes.length === 65 && bytes[64] === 10)) refuse('artifact_token_invalid');
     token = bytes.subarray(0, 64).toString('utf8');
   } finally { bytes.fill(0); }
-  return downloadArtifact(input, receipt, token, flags['--output'], { signal,
-    ...(flags['--timeout-ms'] ? { timeoutMs: Number(flags['--timeout-ms']) } : {}),
+  return downloadArtifact(input, receipt, token, flags['--output'], { signal, timeoutMs,
     ...(flags['--ca-file'] ? { ca: await privateBytes(flags['--ca-file'], 128 * 1024) } : {}) });
+}
+export async function artifactVerifyCommand(args, { signal } = {}) {
+  const { flags, input, receipt, timeoutMs } = await artifactCommandSelection(args, false);
+  const selected = selectArtifact(input, receipt), destination = flags['--output'];
+  const checkpoint = deadlineCheckpoint(signal, timeoutMs, 'verification');
+  await verifyExistingOutput(destination, selected.output, checkpoint);
+  return { type: 'workflow_artifact_verification', schema_version: 1, read_only: true,
+    artifact_id: selected.output.artifact_id_sha256, manifest_id_sha256: selected.manifest_id_sha256,
+    payload_sha256: selected.output.payload_sha256, payload_bytes: selected.output.payload_bytes, output: destination,
+    payload_sha256_verified: true, receipt_scope_matches_expected: true, artifact_identity_independently_verified: false,
+    provenance_authenticated: false, canonical_repository_published: false, job_success_asserted: false, execution_performed: false,
+    ...(selected.log_observation ? { log_observation: selected.log_observation } : {}) };
 }
