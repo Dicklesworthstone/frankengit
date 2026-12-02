@@ -68,6 +68,9 @@ pub(super) fn parse(
     if flags.contains_key("--workflow-ordered-branch-updates") {
         config = config.with_ordered_branch_updates();
     }
+    if flags.contains_key("--workflow-allow-ancestor-checks") {
+        config = config.with_ancestor_checks();
+    }
     if flags.contains_key("--workflow-publish-checks") != flags.contains_key("--workflow-principal")
     {
         return Err(
@@ -421,6 +424,76 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn ancestor_checks_require_ordered_publication_before_opening_the_http_service() {
+        assert!(
+            !parse_server(&server_arguments())
+                .unwrap()
+                .workflow_service
+                .unwrap()
+                .allows_ancestor_checks()
+        );
+        let mut complete = server_arguments();
+        complete.extend([
+            "--workflow-ordered-branch-updates".into(),
+            "--workflow-publish-checks".into(),
+            "--workflow-principal".into(),
+            "77".repeat(16),
+            "--expected-incarnation".into(),
+            "88".repeat(16),
+        ]);
+        assert!(
+            !parse_server(&complete)
+                .unwrap()
+                .workflow_service
+                .unwrap()
+                .allows_ancestor_checks()
+        );
+        complete.push("--workflow-allow-ancestor-checks".into());
+        let config = parse_server(&complete).unwrap().workflow_service.unwrap();
+        assert!(config.allows_ancestor_checks());
+        assert_eq!(
+            config.publisher(),
+            Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
+        );
+        for (flag, count) in [
+            ("--workflow-ordered-branch-updates", 1),
+            ("--workflow-publish-checks", 1),
+            ("--workflow-principal", 2),
+            ("--expected-incarnation", 2),
+        ] {
+            let mut invalid = complete.clone();
+            let at = invalid.iter().position(|value| value == flag).unwrap();
+            invalid.drain(at..at + count);
+            assert!(
+                parse_server(&invalid).is_err(),
+                "accepted ancestor checks without {flag}"
+            );
+        }
+        for suffix in [
+            vec!["--workflow-allow-ancestor-checks".to_owned()],
+            vec!["false".to_owned()],
+            vec!["--workflow-pull-request".to_owned(), "7".to_owned()],
+            vec!["--workflow-pull-requests".to_owned()],
+            vec!["--workflow-merge-queue".to_owned(), "7".to_owned()],
+        ] {
+            assert!(parse_server(&[complete.clone(), suffix].concat()).is_err());
+        }
+        let mut tag = complete.clone();
+        let at = tag
+            .iter()
+            .position(|value| value == "--workflow-ref")
+            .unwrap();
+        tag[at + 1] = "refs/tags/release".into();
+        assert!(parse_server(&tag).is_err());
+        let mut raw = complete;
+        raw[at] = "--workflow-ref-hex".into();
+        raw[at + 1] = "726566732f68656164732f746f7069632dff".into();
+        let config = parse_server(&raw).unwrap().workflow_service.unwrap();
+        assert_eq!(config.reference().as_bytes(), b"refs/heads/topic-\xff");
+        assert!(config.allows_ancestor_checks());
     }
 
     #[test]

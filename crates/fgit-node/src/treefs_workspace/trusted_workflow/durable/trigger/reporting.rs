@@ -4,6 +4,7 @@ use super::{
     RefName, TrustedWorkflowDispatch, TrustedWorkflowFailure, check_directory, commitment, fs, hex,
     invalid, io, lower_hash, merge_queue, pull_request_merge, settled, sha256_digest, write_new,
 };
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes};
 use fgit_types::{DecisionOutcome, PrincipalId};
 use std::fmt::Write as _;
@@ -20,6 +21,7 @@ const ORDERED_BRANCH_BINDING: &str = "ordered-branch-updates";
 /// Previously reported events are suppression records, never passing checks.
 #[derive(Debug, Default)]
 pub struct TrustedRefCheckPublication {
+    pub source_policy: WorkflowCheckSourcePolicy,
     pub events_reported: usize,
     pub previously_reported: usize,
     pub committed: usize,
@@ -35,7 +37,11 @@ pub struct TrustedRefCheckPublication {
 impl TrustedRefCheckPublication {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"type\":\"workflow_watch_publication\",\"schema_version\":1,\"events_reported\":{},\"previously_reported\":{},\"committed_decisions\":{},\"refused_decisions\":{},\"pending_execution\":{},\"request_stopped\":{},\"error\":{},\"execution_retried\":false,\"refs_changed\":false}}",
+            "{{\"type\":\"workflow_watch_publication\",\"schema_version\":1,\"source_policy\":{},\"events_reported\":{},\"previously_reported\":{},\"committed_decisions\":{},\"refused_decisions\":{},\"pending_execution\":{},\"request_stopped\":{},\"error\":{},\"execution_retried\":false,\"refs_changed\":false}}",
+            quote(match self.source_policy {
+                WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
+                WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
+            }),
             self.events_reported,
             self.previously_reported,
             self.committed,
@@ -66,8 +72,44 @@ impl OneNode {
         publisher: PrincipalId,
         observe: impl FnMut(&str) -> Result<(), String>,
     ) -> TrustedRefCheckPublication {
+        self.publish_trusted_ref_workflow_checks_with_source_policy_in(
+            request,
+            reference,
+            directory,
+            parent,
+            publisher,
+            WorkflowCheckSourcePolicy::CurrentTip,
+            observe,
+        )
+        .await
+    }
+
+    /// Publish settled branch jobs under one permanently selected source
+    /// policy. The ancestor profile binds ordered branch custody, then verifies
+    /// the original executed commit from the currently visible reporting branch
+    /// during each ordinary check admission. Switching policies or publishers
+    /// in the same custody scope refuses before any check is submitted.
+    pub async fn publish_trusted_ref_workflow_checks_with_source_policy_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        directory: &[u8],
+        parent: &Path,
+        publisher: PrincipalId,
+        source_policy: WorkflowCheckSourcePolicy,
+        observe: impl FnMut(&str) -> Result<(), String>,
+    ) -> TrustedRefCheckPublication {
         self.publish_selected_workflow_checks_in(
-            request, reference, directory, parent, publisher, None, None, None, observe,
+            request,
+            reference,
+            directory,
+            parent,
+            publisher,
+            None,
+            None,
+            None,
+            source_policy,
+            observe,
         )
         .await
     }
@@ -93,6 +135,7 @@ impl OneNode {
             Some(number),
             None,
             None,
+            WorkflowCheckSourcePolicy::CurrentTip,
             observe,
         )
         .await
@@ -120,6 +163,7 @@ impl OneNode {
             Some(number),
             None,
             Some(merge),
+            WorkflowCheckSourcePolicy::CurrentTip,
             observe,
         )
         .await
@@ -149,6 +193,7 @@ impl OneNode {
             None,
             Some(number),
             Some(merge),
+            WorkflowCheckSourcePolicy::CurrentTip,
             observe,
         )
         .await
@@ -164,9 +209,13 @@ impl OneNode {
         pull_number: Option<u64>,
         queue_number: Option<u64>,
         merge_config: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
+        source_policy: WorkflowCheckSourcePolicy,
         mut observe: impl FnMut(&str) -> Result<(), String>,
     ) -> TrustedRefCheckPublication {
-        let mut result = TrustedRefCheckPublication::default();
+        let mut result = TrustedRefCheckPublication {
+            source_policy,
+            ..Default::default()
+        };
         let work: Result<(), TrustedWorkflowFailure> = async {
             if pull_number == Some(0) { return Err(invalid("pull-request number must be positive")); }
             merge_queue::validate_selection(reference, pull_number, queue_number, merge_config)?;
@@ -193,7 +242,13 @@ impl OneNode {
                 config.bind(&root)?;
             }
             let reporting_reference = merge_config.map_or(reference, |config| config.reference());
-            let reporter = commitment(&[b"frankengit/watch-reporter/v1", &scope, publisher.as_bytes()]);
+            let reporter = reporter_identity(&scope, publisher, source_policy);
+            // Validate the existing reporter before adding ordered custody, so
+            // a refused policy change cannot alter an older watch's mode.
+            check_reporter(&root, &reporter)?;
+            if source_policy == WorkflowCheckSourcePolicy::ReachableBranchAncestor {
+                bind_branch_order(&root, &scope)?;
+            }
             bind_reporter(&root, &reporter)?;
             for entry in event_entries(&root)? {
                 if !request.checkpoint_is_live() {
@@ -226,9 +281,10 @@ impl OneNode {
                 for source in &sources.runs {
                     let child = path.join(format!("dispatch-{}", &key[..32]))
                         .join(format!("workflow-{}", hex(&source.run)));
-                    let set = self.prepare_trusted_workflow_check_set(request, &child,
+                    let set = self.prepare_trusted_workflow_check_set_with_source_policy(request, &child,
                         digest(source.journal)?, (source.bytes, digest(source.tail)?),
-                        publisher, reporting_reference.clone(), (jobs_left.max(1), bytes_left.max(1)))?;
+                        publisher, reporting_reference.clone(), source_policy,
+                        (jobs_left.max(1), bytes_left.max(1)))?;
                     if !set.targets_commit(sources.commit) { return Err(invalid("watch checks name another executed commit")); }
                     jobs_left = jobs_left.checked_sub(set.len()).ok_or_else(||invalid("watch check job limit exceeded"))?;
                     bytes_left = bytes_left.checked_sub(set.evidence_bytes()).ok_or_else(||invalid("watch check evidence limit exceeded"))?;
@@ -315,6 +371,33 @@ pub(super) fn capture(
 }
 fn bind_reporter(root: &Path, expected: &[u8; 32]) -> Result<(), TrustedWorkflowFailure> {
     bind_identity(root, "publisher", expected)
+}
+
+fn reporter_identity(
+    scope: &[u8; 32],
+    publisher: PrincipalId,
+    source_policy: WorkflowCheckSourcePolicy,
+) -> [u8; 32] {
+    // Existing exact-tip scopes retain their original persisted bytes.
+    let domain: &[u8] = match source_policy {
+        WorkflowCheckSourcePolicy::CurrentTip => b"frankengit/watch-reporter/v1",
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor => {
+            b"frankengit/watch-reporter/reachable-branch-ancestor/v1"
+        }
+    };
+    commitment(&[domain, scope, publisher.as_bytes()])
+}
+
+fn check_reporter(root: &Path, expected: &[u8; 32]) -> Result<(), TrustedWorkflowFailure> {
+    let path = root.join("publisher");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io(error)),
+        Ok(_) if read_private(&path, 32)? == *expected => Ok(()),
+        Ok(_) => Err(invalid(
+            "watch publisher differs from original reporting identity (including source policy)",
+        )),
+    }
 }
 
 fn branch_order_identity(scope: &[u8; 32]) -> [u8; 32] {

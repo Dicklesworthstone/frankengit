@@ -3,6 +3,7 @@
 mod continuous;
 
 use super::Options;
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ const USAGE: &str =
    --merge-timestamp <positive-unix-seconds> --merge-message <text>
    [--merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1] [--merge-method merge-commit|squash]]
   [--expected-incarnation <id>] [--polls <1..10000>] [--interval-ms <10..60000>]
-  [--ordered-branch-updates]
+  [--ordered-branch-updates [--allow-ancestor-checks]]
   [--land-queue-head --landing-principal <id>]
   [--refresh-queue-head --refresh-principal <id>]
   [--continuous --stop-file <initially-absent-path> [--attempt-timeout-secs <1..3600>]]
@@ -47,6 +48,11 @@ and executes one retained, currently reachable branch transition in order per
 poll. It runs locally and retains results in the run parent. This option requires
 a plain branch. With --publish-checks the normal current-tip guard applies.
 Superseded results receive a canonical refusal, which counts as non-green.
+Add --allow-ancestor-checks with --ordered-branch-updates and --publish-checks
+to publish a settled result while its original executed commit remains a verified
+ancestor of that same visible branch. This never satisfies checks for a newer
+commit. Unreachable sources still refuse. Keep the same source policy and
+reporting identity across restart; changing them refuses existing custody.
 Ordinary push watches accept explicit refs/heads/* or refs/tags/* references.
 Commit tags execute their peeled commit; a tag does not select a PR, merge queue
 or merge candidate and cannot publish canonical checks in this profile.
@@ -125,6 +131,7 @@ struct WatchOptions {
     stop_file: Option<PathBuf>,
     attempt_timeout: Duration,
     ordered_branch_updates: bool,
+    check_source_policy: WorkflowCheckSourcePolicy,
 }
 fn number(text: &str, minimum: u32, maximum: u32) -> Result<u32, String> {
     if text.is_empty()
@@ -160,6 +167,7 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
     let mut merge_fields = std::collections::BTreeMap::new();
     let mut continuous = false;
     let mut ordered_branch_updates = false;
+    let mut allow_ancestor_checks = false;
     let mut stop_file = None;
     let mut attempt_timeout = None;
     let mut i = 5;
@@ -182,6 +190,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
                 return Err("duplicate --ordered-branch-updates".into());
             }
             ordered_branch_updates = true;
+        } else if flag == "--allow-ancestor-checks" {
+            if allow_ancestor_checks {
+                return Err("duplicate --allow-ancestor-checks".into());
+            }
+            allow_ancestor_checks = true;
         } else if flag == "--stop-file" {
             let value = args.get(i).ok_or("missing --stop-file path")?;
             i += 1;
@@ -327,6 +340,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
     if publish && execution.incarnation.is_none() {
         return Err("automatic check publication requires --expected-incarnation".into());
     }
+    if allow_ancestor_checks && (!ordered_branch_updates || !publish) {
+        return Err(
+            "--allow-ancestor-checks requires --ordered-branch-updates and --publish-checks".into(),
+        );
+    }
     if land != landing_principal.is_some() {
         return Err("--land-queue-head and --landing-principal must be supplied together".into());
     }
@@ -372,6 +390,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         stop_file,
         attempt_timeout: Duration::from_secs(u64::from(attempt_timeout.unwrap_or(300))),
         ordered_branch_updates,
+        check_source_policy: if allow_ancestor_checks {
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor
+        } else {
+            WorkflowCheckSourcePolicy::CurrentTip
+        },
     })
 }
 
@@ -400,6 +423,7 @@ struct Summary {
     stopped: bool,
     reconcile: bool,
     publication_enabled: bool,
+    check_source_policy: WorkflowCheckSourcePolicy,
     checks_committed: usize,
     checks_refused: usize,
     queue_landing_enabled: bool,
@@ -444,6 +468,7 @@ fn execute(options: WatchOptions, output: &mut impl Write) -> Result<u8, String>
     .map_err(|e| e.to_string())?;
     let mut summary = Summary {
         publication_enabled: options.publisher.is_some(),
+        check_source_policy: options.check_source_policy,
         queue_landing_enabled: options.landing_principal.is_some(),
         queue_refresh_enabled: options.queue_refresh_principal.is_some(),
         continuous: stop_file.is_some(),
@@ -563,6 +588,7 @@ fn poll_once(
             request,
             opt,
             publisher,
+            options.check_source_policy,
             options.pull_request,
             options.merge_queue,
             merge.as_ref(),
@@ -698,6 +724,7 @@ fn poll_once(
             request,
             opt,
             publisher,
+            options.check_source_policy,
             options.pull_request,
             options.merge_queue,
             merge.as_ref(),
@@ -902,6 +929,7 @@ fn publish_pending(
     request: &fgit_node::NodeRequestContext,
     options: &Options,
     publisher: fgit_types::PrincipalId,
+    source_policy: WorkflowCheckSourcePolicy,
     pull_number: Option<u64>,
     queue_number: Option<u64>,
     merge: Option<&fgit_node::workflow_watch::PullRequestMergeWatchConfig>,
@@ -962,12 +990,13 @@ fn publish_pending(
                 .await
             }
             (None, _) => {
-                node.publish_trusted_ref_workflow_checks_in(
+                node.publish_trusted_ref_workflow_checks_with_source_policy_in(
                     request,
                     &options.reference,
                     &options.workflow,
                     &options.parent,
                     publisher,
+                    source_policy,
                     observe,
                 )
                 .await
@@ -1014,7 +1043,7 @@ fn finish(
             "{{\"type\":\"workflow_watch_result\",\"schema_version\":1,",
             "\"continuous\":{},\"operator_stopped\":{},\"polls\":{},\"dispatched\":{},",
             "\"non_green\":{},\"request_stopped\":{},\"requires_reconciliation\":{},",
-            "\"publication_enabled\":{},\"committed_check_decisions\":{},",
+            "\"publication_enabled\":{},\"check_source_policy\":{},\"committed_check_decisions\":{},",
             "\"refused_check_decisions\":{},",
             "\"queue_landing_enabled\":{},\"landings_committed\":{},\"landings_refused\":{},",
             "\"landings_previously_decided\":{},\"landings_waiting\":{},\"landings_stale\":{},",
@@ -1030,6 +1059,14 @@ fn finish(
         summary.stopped,
         summary.reconcile,
         summary.publication_enabled,
+        if summary.publication_enabled {
+            super::quote(match summary.check_source_policy {
+                WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
+                WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
+            })
+        } else {
+            "null".into()
+        },
         summary.checks_committed,
         summary.checks_refused,
         summary.queue_landing_enabled,

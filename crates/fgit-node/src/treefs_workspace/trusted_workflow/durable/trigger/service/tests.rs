@@ -331,3 +331,72 @@ fn refresh_configuration_cannot_enable_tag_or_fixed_pr_mutations() {
         );
     }
 }
+
+#[test]
+fn ancestor_checks_require_explicit_ordered_branch_publication() {
+    let publisher = PrincipalId::from_bytes([7; 16]);
+    let branch = config(b"refs/heads/main").unwrap();
+    assert!(!branch.allows_ancestor_checks());
+    for selection in [
+        branch.clone().with_ancestor_checks(),
+        branch
+            .clone()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+        branch
+            .clone()
+            .with_ordered_branch_updates()
+            .with_ancestor_checks(),
+        config(b"refs/tags/v1")
+            .unwrap()
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+        branch
+            .clone()
+            .with_pull_request(7)
+            .unwrap()
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+        branch
+            .clone()
+            .with_pull_requests(16)
+            .unwrap()
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+        branch
+            .clone()
+            .with_merge_queue(3)
+            .unwrap()
+            .with_merge_candidate(candidate())
+            .unwrap()
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+    ] {
+        assert_eq!(
+            selection.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for selection in [
+        branch
+            .clone()
+            .with_ancestor_checks()
+            .with_publisher(publisher)
+            .with_ordered_branch_updates(),
+        branch
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
+    ] {
+        assert!(selection.validate().is_ok());
+        assert!(selection.allows_ancestor_checks());
+        assert_eq!(
+            selection.check_source_policy(),
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor
+        );
+    }
+}

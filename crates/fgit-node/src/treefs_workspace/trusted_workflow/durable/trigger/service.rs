@@ -12,6 +12,7 @@ use super::{
 };
 use crate::treefs_workspace::TrustedWorkflowArtifactConfig;
 use crate::{GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode};
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{GitHashAlgorithm, PrincipalId, RefName};
 use std::fs;
@@ -49,6 +50,7 @@ pub struct WorkflowWatchConfig {
     merge_queue: Option<u64>,
     merge_candidate: Option<PullRequestMergeWatchConfig>,
     ordered_branch_updates: bool,
+    ancestor_checks: bool,
     limits: WorkflowLimits,
     artifacts: Option<TrustedWorkflowArtifactConfig>,
 }
@@ -93,6 +95,7 @@ impl WorkflowWatchConfig {
             merge_queue: None,
             merge_candidate: None,
             ordered_branch_updates: false,
+            ancestor_checks: false,
             limits: WorkflowLimits::default(),
             artifacts: None,
         })
@@ -123,10 +126,22 @@ impl WorkflowWatchConfig {
     }
 
     /// Use the settled branch events to resume ordered execution on a plain
-    /// branch. An explicit publisher still uses current-tip check admission.
+    /// branch. Check publication remains current-tip unless the operator also
+    /// selects [`Self::with_ancestor_checks`].
     #[must_use]
     pub const fn with_ordered_branch_updates(mut self) -> Self {
         self.ordered_branch_updates = true;
+        self
+    }
+
+    /// Allow settled ordered branch jobs to publish after that same visible
+    /// branch advances. Each check must prove the executed commit is still an
+    /// ancestor at admission. The first publisher binds this source policy to
+    /// the custody scope permanently; existing exact-tip scopes cannot switch.
+    /// [`Self::validate`] requires ordered plain-branch mode and a publisher.
+    #[must_use]
+    pub const fn with_ancestor_checks(mut self) -> Self {
+        self.ancestor_checks = true;
         self
     }
 
@@ -260,6 +275,11 @@ impl WorkflowWatchConfig {
     /// acquiring custody or admitting execution. Call after composing operator
     /// options; this final check also guards infallible publisher selection.
     pub fn validate(&self) -> io::Result<()> {
+        if self.ancestor_checks && (!self.ordered_branch_updates || self.publisher.is_none()) {
+            return Err(invalid(
+                "ancestor check publication requires ordered branch updates and a check publisher",
+            ));
+        }
         if self.ordered_branch_updates
             && (!self.reference.as_bytes().starts_with(b"refs/heads/")
                 || self.pull_request.is_some()
@@ -362,6 +382,17 @@ impl WorkflowWatchConfig {
         self.publisher
     }
     #[must_use]
+    pub const fn allows_ancestor_checks(&self) -> bool {
+        self.ancestor_checks
+    }
+    const fn check_source_policy(&self) -> WorkflowCheckSourcePolicy {
+        if self.ancestor_checks {
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor
+        } else {
+            WorkflowCheckSourcePolicy::CurrentTip
+        }
+    }
+    #[must_use]
     pub const fn landing_principal(&self) -> Option<PrincipalId> {
         self.landing_principal
     }
@@ -410,6 +441,7 @@ impl WorkflowWatchControl {
 /// Canonical check decisions and original execution custody remain authoritative.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkflowWatchReceipt {
+    pub source_policy: WorkflowCheckSourcePolicy,
     pub polls: u64,
     pub dispatched: u64,
     pub checks_committed: u64,
@@ -443,6 +475,7 @@ impl WorkflowWatchReceipt {
         format!(
             concat!(
                 "{{\"type\":\"workflow_service_drained\",\"schema_version\":1,",
+                "\"source_policy\":\"{}\",",
                 "\"polls\":{},\"dispatched\":{},\"checks_committed\":{},",
                 "\"checks_refused\":{},\"refreshes_committed\":{},\"refreshes_refused\":{},",
                 "\"refreshes_previously_decided\":{},\"refreshes_waiting\":{},\"refresh_pending\":{},",
@@ -452,6 +485,10 @@ impl WorkflowWatchReceipt {
                 "\"requires_reconciliation\":{},\"publication_pending\":{},\"pending_execution\":{},",
                 "\"node_closed\":{},\"service_failed\":{},\"execution_retried\":false}}"
             ),
+            match self.source_policy {
+                WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
+                WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
+            },
             self.polls,
             self.dispatched,
             self.checks_committed,
@@ -583,7 +620,10 @@ pub fn run_service_with_ready(
     let mut node = OneNode::open_existing(node_config.with_object_format(config.format))
         .map_err(|error| WorkflowWatchError::Open(error.to_string()))?;
     let mut custody = None;
-    let mut receipt = WorkflowWatchReceipt::default();
+    let mut receipt = WorkflowWatchReceipt {
+        source_policy: config.check_source_policy(),
+        ..Default::default()
+    };
     let result = (|| {
         let head = node
             .runtime()
@@ -971,12 +1011,13 @@ fn publish(
                 .await
             }
             (None, None, _) => {
-                node.publish_trusted_ref_workflow_checks_in(
+                node.publish_trusted_ref_workflow_checks_with_source_policy_in(
                     request,
                     &config.reference,
                     &config.directory,
                     &config.run_parent,
                     publisher,
+                    config.check_source_policy(),
                     |_| Ok(()),
                 )
                 .await

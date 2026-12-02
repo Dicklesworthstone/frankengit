@@ -3,6 +3,7 @@
 use super::TrustedWorkflowFailure;
 use super::inspect::{checked_pin, checked_scope, failure};
 use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_crypto::{Digest, DigestHasher, Sha256Hasher, sha256_digest};
 use fgit_forge::event::workflow_check::{
@@ -38,6 +39,7 @@ pub struct TrustedWorkflowCheckSet {
     repository: RepositoryId,
     incarnation: RepositoryIncarnationId,
     publisher: PrincipalId,
+    source_policy: WorkflowCheckSourcePolicy,
     journal: String,
     snapshot: String,
     identity: [u8; 32],
@@ -65,6 +67,9 @@ impl TrustedWorkflowCheckSet {
     pub const fn identity(&self) -> [u8; 32] {
         self.identity
     }
+    pub const fn source_policy(&self) -> WorkflowCheckSourcePolicy {
+        self.source_policy
+    }
     pub(crate) fn all_succeeded(&self) -> bool {
         !self.checks.is_empty()
             && self.checks.iter().all(|check| {
@@ -82,7 +87,7 @@ impl TrustedWorkflowCheckSet {
             quote(&hex(&sha256_digest(&c.observation.record.evidence))), c.observation.record.evidence.len(),
         )).collect::<Vec<_>>().join(",");
         format!(
-            "{{\"type\":\"workflow_check_set\",\"schema_version\":1,\"set_sha256\":{},\"journal_id\":{},\"snapshot\":{},\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},\"principal_id\":{},\"selected_checks\":{},\"historical_nonterminal_facts\":{},\"execution_complete\":null,\"checks\":[{checks}]}}",
+            "{{\"type\":\"workflow_check_set\",\"schema_version\":1,\"set_sha256\":{},\"journal_id\":{},\"snapshot\":{},\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},\"principal_id\":{},\"source_policy\":{},\"selected_checks\":{},\"historical_nonterminal_facts\":{},\"execution_complete\":null,\"checks\":[{checks}]}}",
             quote(&hex(&self.identity)),
             quote(&self.journal),
             quote(&self.snapshot),
@@ -90,6 +95,7 @@ impl TrustedWorkflowCheckSet {
             quote(&self.repository.to_string()),
             quote(&self.incarnation.to_string()),
             quote(&self.publisher.to_string()),
+            quote(source_policy_name(self.source_policy)),
             self.checks.len(),
             self.nonterminal_facts
         )
@@ -180,6 +186,33 @@ impl OneNode {
         snapshot: (u64, Digest),
         publisher: PrincipalId,
         source_ref: RefName,
+        limits: (usize, usize),
+    ) -> Result<TrustedWorkflowCheckSet, TrustedWorkflowFailure> {
+        self.prepare_trusted_workflow_check_set_with_source_policy(
+            request,
+            directory,
+            journal_id,
+            snapshot,
+            publisher,
+            source_ref,
+            WorkflowCheckSourcePolicy::CurrentTip,
+            limits,
+        )
+    }
+
+    /// Select the source eligibility of every job in the immutable set. The
+    /// ancestor profile verifies each executed commit against the same current
+    /// visible branch during ordinary admission. Original child keys remain
+    /// stable, so changing this sealed policy cannot reinterpret a prior check.
+    pub fn prepare_trusted_workflow_check_set_with_source_policy(
+        &self,
+        request: &NodeRequestContext,
+        directory: &Path,
+        journal_id: Digest,
+        snapshot: (u64, Digest),
+        publisher: PrincipalId,
+        source_ref: RefName,
+        source_policy: WorkflowCheckSourcePolicy,
         limits: (usize, usize),
     ) -> Result<TrustedWorkflowCheckSet, TrustedWorkflowFailure> {
         let invalid = TrustedWorkflowFailure::InvalidInput;
@@ -312,6 +345,7 @@ impl OneNode {
             repository: self.repository_id(),
             incarnation: self.repository_incarnation_id(),
             publisher,
+            source_policy,
             journal: hex(journal_id.bytes().as_bytes()),
             snapshot: format!(
                 "{}:{}",
@@ -335,6 +369,14 @@ impl OneNode {
         ] {
             manifest.update(&(part.len() as u64).to_be_bytes());
             manifest.update(part);
+        }
+        // Preserve every byte of the legacy exact-tip manifest identity. The
+        // additive profile must still distinguish a differently sealed set.
+        if source_policy == WorkflowCheckSourcePolicy::ReachableBranchAncestor {
+            let policy =
+                b"frankengit/workflow-check-set/source-policy/reachable-branch-ancestor/v1";
+            manifest.update(&(policy.len() as u64).to_be_bytes());
+            manifest.update(policy);
         }
         manifest.update(&(set.checks.len() as u64).to_be_bytes());
         for check in &set.checks {
@@ -389,8 +431,12 @@ impl OneNode {
                 idempotency_key: check.key.clone(),
                 object_format: self.object_format(),
             };
-            let (_, attempt) = workflow_checks::proposal(&context, &check.observation.record)
-                .map_err(|error| invalid_owned(error.to_string()))?;
+            let (_, attempt) = workflow_checks::proposal_with_source_policy(
+                &context,
+                &check.observation.record,
+                set.source_policy,
+            )
+            .map_err(|error| invalid_owned(error.to_string()))?;
             let tx = attempt
                 .derive()
                 .map_err(|error| invalid_owned(error.to_string()))?
@@ -451,10 +497,11 @@ impl OneNode {
             }
             let session = LoopbackReceiveSession::authenticated(set.publisher, check.key.clone());
             let (tx_id, terminal) = match self
-                .admit_trusted_workflow_check_in(
+                .admit_trusted_workflow_check_with_source_policy_in(
                     request,
                     &session,
                     &check.observation.record,
+                    set.source_policy,
                     Default::default(),
                 )
                 .await
@@ -506,8 +553,9 @@ fn child_key(
         h.update(&(part.len() as u64).to_be_bytes());
         h.update(part);
     }
-    // Key excludes evidence/graph/result, so changing a report cannot evade the
-    // ordinary seal's same-key/different-request refusal. No truncated digests.
+    // Key excludes evidence/graph/result/source policy, so changing a report
+    // cannot evade the ordinary seal's same-key/different-request refusal.
+    // No truncated digests.
     IdempotencyKey::new(h.finish().to_vec())
         .map_err(|_| TrustedWorkflowFailure::InvalidInput("check-set child identity refused"))
 }
@@ -543,5 +591,12 @@ fn invalid_owned(detail: String) -> TrustedWorkflowFailure {
     TrustedWorkflowFailure::Io {
         operation: "verify original workflow check decisions",
         source: std::io::Error::other(detail),
+    }
+}
+
+const fn source_policy_name(policy: WorkflowCheckSourcePolicy) -> &'static str {
+    match policy {
+        WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
     }
 }

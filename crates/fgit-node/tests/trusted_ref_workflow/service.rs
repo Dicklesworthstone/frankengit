@@ -145,6 +145,68 @@ fn pending_original_checks_reconcile_before_readiness_without_reexecution() {
 }
 
 #[test]
+fn ancestor_source_policy_reconciles_before_service_readiness_and_survives_restart() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut f = Fixture::new(format, "push", "true");
+        assert!(poll!(f).unwrap().dispatch().unwrap().succeeded());
+        f.advance();
+        let base = config(&f)
+            .with_ordered_branch_updates()
+            .with_publisher(PrincipalId::from_bytes([0xb3; 16]));
+        let watch = base.clone().with_ancestor_checks();
+        let control = WorkflowWatchControl::default();
+        let receipt =
+            run_service_with_ready(f.config.clone(), watch.clone(), control.clone(), || {
+                assert_eq!(reported(&f), 1);
+                control.request_stop();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((receipt.checks_committed, receipt.checks_refused), (1, 0));
+        assert_eq!(receipt.polls, 0);
+        assert!(!receipt.non_green);
+        assert_eq!(receipt.source_policy, fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy::ReachableBranchAncestor);
+        assert!(
+            receipt
+                .to_json()
+                .contains("\"source_policy\":\"reachable_branch_ancestor\"")
+        );
+        assert_eq!(f.count(), "x");
+        f.reopen();
+        let before = f
+            .node()
+            .runtime()
+            .block_on(f.node().authenticate_authority_head())
+            .unwrap();
+        let changed = run_service_with_ready(
+            f.config.clone(),
+            base,
+            WorkflowWatchControl::default(),
+            || panic!("a different check source policy cannot become ready"),
+        )
+        .unwrap_err();
+        assert!(changed.to_string().contains("publisher differs"));
+        assert_eq!(f.count(), "x");
+        let control = WorkflowWatchControl::default();
+        let repeated = run_service_with_ready(f.config.clone(), watch, control.clone(), || {
+            control.request_stop();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((repeated.checks_committed, repeated.checks_refused), (0, 0));
+        assert_eq!(repeated.polls, 0);
+        assert!(!repeated.publication_pending);
+        assert_eq!(f.count(), "x");
+        let after = f
+            .node()
+            .runtime()
+            .block_on(f.node().authenticate_authority_head())
+            .unwrap();
+        assert_eq!(before.body().unwrap(), after.body().unwrap());
+    }
+}
+
+#[test]
 fn readiness_failure_and_preexisting_stop_never_execute_a_script() {
     let f = Fixture::new(GitHashAlgorithm::Sha1, "push", "true");
     let error = run_service_with_ready(

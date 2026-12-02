@@ -95,10 +95,30 @@ Execution alone does not publish checks. Supply **both**
 The original reporting identity remains permanently bound to its custody scope.
 Pending publication recovers under original identities before new execution;
 failed or skipped job observations are never promoted to success.
-Ordered replay can use the same publisher. A superseded job receives the
-ordinary `TargetRefMoved` decision and counts as non-green. The controller
+Ordered replay can use the same publisher. By default, a superseded job receives
+the ordinary `TargetRefMoved` decision and counts as non-green. The controller
 continues through settled events and can publish the exact current tip. A
 graceful stop exits 1 if the service observed a refusal.
+
+For a plain branch controller, add `--workflow-allow-ancestor-checks` together
+with `--workflow-ordered-branch-updates`, `--workflow-publish-checks`,
+`--workflow-principal PUBLISHER` and `--expected-incarnation INCARNATION` to
+publish an older execution when its commit remains a verified ancestor of that
+same visible branch. Tags, fixed PRs, PR collections and merge-queue/candidate
+profiles cannot select this option. The existing native proof bounds still
+apply; a force push that removes an undecided check's source from the branch
+refuses that publication. A check remains tied to the exact executed commit
+and cannot satisfy required checks for a newer tip.
+
+Choose the policy when first configuring the scope's check publisher. Its
+private custody identity binds both publisher and source policy, and a restart
+that adds or removes the flag from an established publisher refuses before
+HTTP readiness or new execution. Saved check retries use the original policy,
+keys and evidence; already-decided keys recover their original canonical
+outcomes. The default current-tip identity remains unchanged. Check-set,
+publication and `workflow_service_drained` receipts name `source_policy` as
+`current_tip` or `reachable_branch_ancestor`. See the
+[native historical-check contract](NATIVE_WATCH_CHECK_PUBLICATION.md#historical-checks-for-ordered-branch-replay).
 
 Optional `--workflow-pull-request NUMBER` selects the native same-repository PR
 profile. The PR must be open and its source branch must match `--workflow-ref`.

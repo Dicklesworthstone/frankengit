@@ -27,6 +27,7 @@ macro_rules! report {
             ))
     }};
 }
+mod ancestors;
 #[test]
 fn settled_jobs_publish_once_and_publisher_substitution_cannot_rekey_them() {
     for fmt in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

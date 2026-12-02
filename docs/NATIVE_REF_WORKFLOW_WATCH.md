@@ -174,8 +174,17 @@ Use `fg serve-http --workflow-ordered-branch-updates` for the same profile
 on the [HTTP-owned controller](NATIVE_HTTP_WORKFLOW_SERVICE.md#replay-missed-branch-updates).
 Add `--publish-checks` with the explicit publisher and incarnation to report
 through [ordinary check admission](NATIVE_WATCH_CHECK_PUBLICATION.md#interrupted-publication-and-source-movement).
-A superseded commit receives a canonical refusal and the watch retains its
-original execution. PR, queue and tag selection use their own profiles.
+By default, a superseded commit receives a canonical refusal and the watch
+retains its original execution. To report those older executions while their
+commits remain reachable from the same visible branch, also select
+`--allow-ancestor-checks`. This option requires `--ordered-branch-updates`,
+`--publish-checks`, `--principal-id` and `--expected-incarnation`; it is available
+only for a plain branch watch. Select the source policy when first configuring
+the scope's check publisher and retain it on restart. An established publisher
+cannot switch policies by adding or removing the flag. See
+[historical check publication](NATIVE_WATCH_CHECK_PUBLICATION.md#historical-checks-for-ordered-branch-replay)
+for the bounded ancestry proof, exact-commit check identity and retry contract.
+PR, queue and tag selection use their own profiles.
 
 ### Continuous service
 

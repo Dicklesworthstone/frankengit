@@ -55,7 +55,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    --workflow-input <repository-path> [--workflow-input <repository-path> ...]
    --workflow-run-parent <absolute-private-directory>
    [--workflow-interval-ms <10..60000>] [--workflow-attempt-timeout-secs <1..3600>]
-   [--workflow-ordered-branch-updates]
+   [--workflow-ordered-branch-updates [--workflow-allow-ancestor-checks]]
    [--workflow-publish-checks --workflow-principal <id>]
    [--workflow-land-queue-head --workflow-landing-principal <id>]
    [--workflow-refresh-queue-head --workflow-refresh-principal <id>]
@@ -112,6 +112,10 @@ follows exclusive workflow custody; execution begins after readiness is flushed.
 --workflow-ordered-branch-updates replays reachable branch changes after settlement.
 It requires a plain branch. An explicit check publisher still uses the current-tip
 guard, and refusals for superseded results count as non-green.
+Add --workflow-allow-ancestor-checks with ordered updates and an explicit publisher
+to publish historical results while their executed commit remains a verified
+ancestor of that same visible branch. Older results cannot satisfy a newer
+commit's required check. Preserve this policy with the original custody on restart.
 Stopping drains execution and reports workflow_service_drained before HTTP drain.
 Select up to 64 exact workflow/job/output files with --workflow-artifact or its
 byte-safe hex form. Logs and files share the capture allowance: 16 MiB per payload
@@ -461,6 +465,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 | "--continuous"
                 | "--workflow-trusted-local"
                 | "--workflow-ordered-branch-updates"
+                | "--workflow-allow-ancestor-checks"
                 | "--workflow-publish-checks"
                 | "--workflow-land-queue-head"
                 | "--workflow-refresh-queue-head"

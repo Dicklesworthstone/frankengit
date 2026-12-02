@@ -582,6 +582,109 @@ fn check_reporting_requires_explicit_opt_in_publisher_and_incarnation_together()
         assert!(options(&[complete.clone(), extra].concat()).is_err());
     }
 }
+
+#[test]
+fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_policy() {
+    assert_eq!(
+        options(&args()).unwrap().check_source_policy,
+        WorkflowCheckSourcePolicy::CurrentTip
+    );
+    let mut complete = args();
+    complete.extend([
+        "--ordered-branch-updates".into(),
+        "--publish-checks".into(),
+        "--principal-id".into(),
+        "77".repeat(16),
+        "--expected-incarnation".into(),
+        "88".repeat(16),
+    ]);
+    assert_eq!(
+        options(&complete).unwrap().check_source_policy,
+        WorkflowCheckSourcePolicy::CurrentTip
+    );
+    complete.push("--allow-ancestor-checks".into());
+    let selected = options(&complete).unwrap();
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor
+    );
+    assert!(selected.ordered_branch_updates && selected.publisher.is_some());
+    for (flag, count) in [
+        ("--ordered-branch-updates", 1),
+        ("--publish-checks", 1),
+        ("--principal-id", 2),
+        ("--expected-incarnation", 2),
+    ] {
+        let mut invalid = complete.clone();
+        let at = invalid.iter().position(|value| value == flag).unwrap();
+        invalid.drain(at..at + count);
+        assert!(
+            options(&invalid).is_err(),
+            "accepted ancestor checks without {flag}"
+        );
+    }
+    for suffix in [
+        vec!["--allow-ancestor-checks".to_owned()],
+        vec!["false".to_owned()],
+        vec!["--pull-request".to_owned(), "7".to_owned()],
+        vec!["--merge-queue".to_owned(), "7".to_owned()],
+    ] {
+        assert!(options(&[complete.clone(), suffix].concat()).is_err());
+    }
+    let mut tag = complete.clone();
+    tag[4] = "refs/tags/release".into();
+    assert!(options(&tag).is_err());
+    let mut candidate = merge_args();
+    candidate.extend([
+        "--ordered-branch-updates".into(),
+        "--publish-checks".into(),
+        "--principal-id".into(),
+        "77".repeat(16),
+        "--allow-ancestor-checks".into(),
+    ]);
+    assert!(options(&candidate).is_err());
+    let mut raw = complete;
+    raw[4] = "726566732f68656164732f746f7069632dff".into();
+    raw.push("--ref-hex".into());
+    let selected = options(&raw).unwrap();
+    assert_eq!(
+        selected.execution.reference.as_bytes(),
+        b"refs/heads/topic-\xff"
+    );
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor
+    );
+}
+
+#[test]
+fn ancestor_check_summary_names_policy_without_implying_automatic_publication() {
+    for (enabled, policy, expected) in [
+        (false, WorkflowCheckSourcePolicy::CurrentTip, "null"),
+        (
+            true,
+            WorkflowCheckSourcePolicy::CurrentTip,
+            "\"current_tip\"",
+        ),
+        (
+            true,
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor,
+            "\"reachable_branch_ancestor\"",
+        ),
+    ] {
+        let summary = Summary {
+            publication_enabled: enabled,
+            check_source_policy: policy,
+            ..Summary::default()
+        };
+        let mut output = Vec::new();
+        assert_eq!(finish(&mut output, &summary, None, None).unwrap(), 0);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(&format!("\"check_source_policy\":{expected}")));
+        assert!(output.contains("\"committed_check_decisions\":0"));
+    }
+}
+
 #[test]
 fn publisher_is_not_parsed_from_an_option_value_or_workflow_name() {
     let mut input = args();

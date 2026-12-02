@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 //! Real saved jobs -> snapshot preflight -> canonical checks -> restart recovery.
+use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{Digest, GitObjectKind, git_object_id};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
@@ -524,5 +525,105 @@ fn journal_append_requires_new_explicit_snapshot_and_never_changes_child_keys() 
     for (a, b) in a.decisions.iter().zip(b.decisions) {
         assert_eq!(a.tx_id, b.tx_id);
         assert_eq!(a.terminal, b.terminal);
+    }
+}
+
+#[test]
+fn ancestor_check_set_resumes_original_jobs_and_refuses_source_policy_substitution() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut f = Fixture::new(format);
+        let exact = prepare!(f).unwrap();
+        let prepare_ancestor = |f: &Fixture| {
+            f.n()
+                .prepare_trusted_workflow_check_set_with_source_policy(
+                    &f.n().command_request_context(None),
+                    &f.directory,
+                    f.journal,
+                    f.pin,
+                    publisher(),
+                    branch(),
+                    WorkflowCheckSourcePolicy::ReachableBranchAncestor,
+                    (128, 16 * 1024 * 1024),
+                )
+                .unwrap()
+        };
+        let ancestor = prepare_ancestor(&f);
+        assert_ne!(exact.identity(), ancestor.identity());
+        assert_eq!(exact.source_policy(), WorkflowCheckSourcePolicy::CurrentTip);
+        assert_eq!(
+            ancestor.source_policy(),
+            WorkflowCheckSourcePolicy::ReachableBranchAncestor
+        );
+        assert!(
+            ancestor
+                .to_json()
+                .contains("\"source_policy\":\"reachable_branch_ancestor\"")
+        );
+        let evidence = fs::read(f.directory.join("check-proposals.journal")).unwrap();
+        f.advance();
+        let partial = f
+            .n()
+            .runtime()
+            .block_on(f.n().publish_trusted_workflow_check_set_in(
+                &f.n().command_request_context(None),
+                &ancestor,
+                |_| Err("lost receipt".into()),
+            ));
+        assert_eq!(partial.decisions.len(), 1);
+        assert!(matches!(
+            partial.decisions[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert!(partial.error.is_some());
+        f.reopen();
+        let recovered = prepare_ancestor(&f);
+        assert_eq!(recovered.identity(), ancestor.identity());
+        assert_eq!(recovered.to_json(), ancestor.to_json());
+        let result = f
+            .n()
+            .runtime()
+            .block_on(f.n().publish_trusted_workflow_check_set_in(
+                &f.n().command_request_context(None),
+                &recovered,
+                |_| Ok(()),
+            ));
+        assert!(result.all_committed(), "{result:?}");
+        assert_eq!(result.decisions.len(), 3);
+        assert_eq!(result.decisions[0].tx_id, partial.decisions[0].tx_id);
+        assert_eq!(result.decisions[0].terminal, partial.decisions[0].terminal);
+        let head = f.head();
+        let changed = f
+            .n()
+            .runtime()
+            .block_on(f.n().publish_trusted_workflow_check_set_in(
+                &f.n().command_request_context(None),
+                &exact,
+                |_| panic!("changed policy cannot decide"),
+            ));
+        assert!(
+            changed.error.is_some(),
+            "original keys must bind their source policy"
+        );
+        assert!(changed.decisions.is_empty());
+        assert_eq!(f.head(), head);
+        assert_eq!(
+            fs::read(f.directory.join("check-proposals.journal")).unwrap(),
+            evidence
+        );
+        assert_eq!(fs::read_to_string(f.root.join("effect")).unwrap(), "x");
+        let again = f
+            .n()
+            .runtime()
+            .block_on(f.n().publish_trusted_workflow_check_set_in(
+                &f.n().command_request_context(None),
+                &recovered,
+                |_| Ok(()),
+            ));
+        assert!(again.all_committed());
+        assert_eq!(f.head(), head);
+        for (original, repeated) in result.decisions.iter().zip(&again.decisions) {
+            assert_eq!(original.tx_id, repeated.tx_id);
+            assert_eq!(original.terminal, repeated.terminal);
+        }
     }
 }
