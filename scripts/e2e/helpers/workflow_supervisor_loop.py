@@ -1,5 +1,5 @@
 from contextlib import ExitStack, contextmanager
-import hashlib, json, os, pathlib, shutil, signal, subprocess, sys, time, zlib
+import hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, time, zlib
 
 fg, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 repo_root = pathlib.Path(__file__).resolve().parents[3]
@@ -286,9 +286,9 @@ for fmt in ('sha1', 'sha256'):
         '--title', 'Recovered workflow run', '--body', 'Post-crash canonical check fixture', '--object-format', fmt
     ], native=True))
     assert opened['command_committed'] and opened['node_closed']
-    def canonical_checks(label):
+    def canonical_checks(label, number='7'):
         page = json.loads(call(fmt + '-' + label, [
-            binary, 'pr', 'checks', store, tenant, repository, '7', '--trusted-local', '--object-format', fmt
+            binary, 'pr', 'checks', store, tenant, repository, number, '--trusted-local', '--object-format', fmt
         ], native=True))
         assert page['found'] and page['complete'] and page['source_current'] and page['source_tip'] == tip
         assert page['repository_incarnation'] == incarnation
@@ -470,6 +470,91 @@ for fmt in ('sha1', 'sha256'):
         'node', supervisor, 'once', '--config', config_path, '--trusted-local'
     ], expected=1)
     assert not blocked and snapshot(base / 'runs') == retained
+
+    # The same supervisor code receives a native report after SIGTERM. The
+    # native process exits normally, but the cancelled step retains custody.
+    control = base / 'containment'
+    control.mkdir(mode=0o700)
+    for name in ('watch', 'runs', 'publication', 'supervisor'):
+        (control / name).mkdir(mode=0o700)
+    selection = control / 'supervisor.json'
+    selected_watch = dict(watch, state_directory=str(control / 'watch'), run_parent=str(control / 'runs'))
+    selected_publisher = dict(publisher, watch=selected_watch, state_directory=str(control / 'publication'))
+    selected = dict(config, state_directory=str(control / 'supervisor'),
+                    lanes=[{'name': 'main', 'publisher': selected_publisher}])
+    private_json(selection, selected)
+    def containment_command(action):
+        return ['node', supervisor, action, '--config', selection, '--trusted-local']
+    def containment_status(action, expected):
+        return json.loads(call(fmt + '-containment-' + action, containment_command(action), expected=expected))
+
+    def script_with_step(command):
+        return GOOD.replace("printf '%s' \"$MODE\"; test \"$MODE\" != never-fails", command, 1)
+    import_revision(script_with_step('exec sleep 0.05'), 5)
+    permitted = containment_status('once', 0)
+    assert permitted['lanes'][0]['execution']['outcome'] == 'observed_succeeded'
+    assert permitted['lanes'][0]['after']['committed'] == 4
+
+    started_marker = control / 'step-started'
+    import_revision(script_with_step(f'printf ready > {shlex.quote(str(started_marker))}; exec sleep 45'), 6)
+    opened_cancel = json.loads(call(fmt + '-open-containment-pr', [
+        binary, 'pr', 'open', store, tenant, repository, '8', '--trusted-local', '--principal', principal,
+        '--idempotency-key', f'{fmt}-containment-pr', '--expected-version', '0', '--source-ref', 'refs/heads/main',
+        '--target-ref', 'refs/heads/revision-3', '--expected-source', tip, '--expected-target', prior_tip,
+        '--title', 'Unproved workflow containment', '--body', 'Original cancelled-native execution fixture',
+        '--object-format', fmt
+    ], native=True))
+    assert opened_cancel['command_committed']
+    pending_page = canonical_checks('before-active-cancellation', '8')
+    pending_head = call(fmt + '-before-cancellation-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True)
+    commands += 1
+    operator_commands += 1
+    out, err = control / 'cancellation.out', control / 'cancellation.err'
+    with out.open('wb') as output, err.open('wb') as errors:
+        with subprocess.Popen(list(map(str, containment_command('once'))), stdout=output, stderr=errors) as owner:
+            wait_for(lambda: started_marker.exists() or owner.poll() is not None)
+            assert owner.poll() is None and started_marker.exists()
+            pid, process_start = wait_for(lambda: active_dispatch(binary, store))
+            fd = os.pidfd_open(pid)
+            try:
+                children = pathlib.Path(f'/proc/{owner.pid}/task/{owner.pid}/children').read_text().split()
+                identity = process_identity(pid)
+                assert str(pid) in children and identity and identity[1] == process_start
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            finally:
+                os.close(fd)
+            assert owner.wait(timeout=15) == 1
+    if err.read_bytes():
+        sys.stderr.buffer.write(err.read_bytes())
+    report_path, = [path for path in (control / 'runs').glob('dispatch-*/report.json')
+                    if json.loads(path.read_bytes())['stop_reason'] == 'containment_unproved']
+    report = json.loads(report_path.read_bytes())
+    assert any(step['outcome'] == 'cancelled' and step['workspace_retained']
+               for run in report['runs'] for job in run['execution']['jobs'] for step in job['steps'])
+    seal = json.loads((report_path.parent / 'finalization.json').read_bytes())
+    assert seal['node_closed'] and seal['report_sha256'] == hashlib.sha256(report_path.read_bytes()).hexdigest()
+    cycle = json.loads(out.read_bytes())
+    assert cycle['containment_unknown'] and cycle['lanes'][0]['error']['containment_unknown'], cycle
+    assert cycle['lanes'][0]['error']['stage'] == 'execution'
+    fences = [control / name / 'owner.lock' for name in ('watch', 'supervisor')]
+    held = [lock.stat().st_ino for lock in fences]
+    saved = snapshot(control)
+    pending = containment_status('status', 2)
+    assert pending['owner_present'] and pending['lanes'][0]['watcher']['owner_present']
+    assert pending['lanes'][0]['watcher']['execution_unknown'] == 1
+    unresolved = containment_status('reconcile', 1)
+    assert unresolved['owner_present'] and 'containment is unresolved' in unresolved['lanes'][0]['error']['message']
+    assert call(fmt + '-containment-refuses-publication', [
+        'node', publisher_cli, 'once', '--supervisor-config', selection, '--lane', 'main',
+        '--trusted-local', '--reconcile-completed'
+    ], expected=3) == b''
+    assert not (control / 'publication/owner.lock').exists()
+    assert call(fmt + '-containment-fenced-restart', containment_command('once'), expected=1) == b''
+    assert [lock.stat().st_ino for lock in fences] == held and snapshot(control) == saved
+    assert canonical_checks('unproved-containment-published-no-checks', '8') == pending_page
+    assert pending_page['checks'] == []
+    assert call(fmt + '-after-cancellation-authority', [binary, 'at', store, tenant, repository, 'latest'],
+                native=True) == pending_head
     cases.append({'format': fmt, 'automatic_runs': 3, 'distinct_checks': len(checks), 'failed_matrix_published': True,
                   'read_only_observation_recovered': True,
                   'required_native_finalization_under_retained_owner': True,
@@ -477,6 +562,7 @@ for fmt in ('sha1', 'sha256'):
                   'retained_owner_preserved': True, 'no_reexecution_or_republication_during_reconciliation': True,
                   'bound_resume_preserved_first_check_and_authority': True,
                   'bound_status_read_offline_pending_and_settled': True,
+                  'unproved_containment_retains_supervisor_and_watcher': True,
                   'reconciled_checks_published_once': len(original_check_ids), 'repeat_publications': repeated['publications']})
 (root / 'results.json').write_text(json.dumps({'top_level_commands': commands, 'direct_native_commands': native_commands,
     'operator_commands': operator_commands, 'cases': cases, 'native_peers_are_fixtures': False}, indent=2) + '\n')
