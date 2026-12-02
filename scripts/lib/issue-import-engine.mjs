@@ -5,8 +5,10 @@ import { open, lstat, mkdir, realpath, unlink } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
 import { IssueClient, mutationRequest, natural, MAX_RECEIPT_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/issues.mjs';
 import { MilestoneClient, milestoneMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/milestones.mjs';
+import { DiscussionClient, discussionMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/discussions.mjs';
 import { issueConnectionOptions, connectIssueToken, runIssueOperation } from './forge-issue-operator.mjs';
 import { runMilestoneOperation } from './forge-milestone-operator.mjs';
+import { runDiscussionOperation } from './forge-discussion-operator.mjs';
 import { operatorError, operatorPath, privateRecordPath, readPrivateOperatorFile,
   readSynchronizedOperatorRecord, saveOperatorRecord, recordDigest, parseOperatorJson } from './forge-operator-io.mjs';
 
@@ -15,22 +17,24 @@ import { operatorError, operatorPath, privateRecordPath, readPrivateOperatorFile
 export function createIssueImportEngine({ kind, entity = 'issue', parseCapture, issueImportSteps, CAPTURE_LIMIT }) {
 if (!['github', 'native'].includes(kind) || typeof parseCapture !== 'function' ||
     typeof issueImportSteps !== 'function' || CAPTURE_LIMIT !== 1024 * 1024 ||
-    !['issue', 'milestone'].includes(entity) || (entity === 'milestone' && kind !== 'native')) {
+    !['issue', 'milestone', 'discussion'].includes(entity) || (entity !== 'issue' && kind !== 'native')) {
   throw operatorError('issue_import_adapter');
 }
-const milestone = entity === 'milestone';
-const Client = milestone ? MilestoneClient : IssueClient;
-const request = milestone ? milestoneMutationRequest : mutationRequest;
-const operation = milestone ? runMilestoneOperation : runIssueOperation;
+const milestone = entity === 'milestone', discussion = entity === 'discussion';
+const Client = discussion ? DiscussionClient : milestone ? MilestoneClient : IssueClient;
+const request = discussion ? discussionMutationRequest : milestone ? milestoneMutationRequest : mutationRequest;
+const operation = discussion ? runDiscussionOperation : milestone ? runMilestoneOperation : runIssueOperation;
+const collection = discussion ? 'discussions' : 'issues';
 const OPERATOR_SCHEMA = `frankengit-${entity}-operator-v1`;
 const SCHEMA = `frankengit-${kind}-${entity}-import-v1`, LIMIT = 256 * 1024;
 const MAPPED_SCHEMA = 'frankengit-native-issue-import-v2';
 function captureSchema(capture) {
-  return kind === 'native' && !milestone && capture.schema === 'frankengit-native-issue-capture-v3' ? MAPPED_SCHEMA : SCHEMA;
+  return kind === 'native' && entity === 'issue' && capture.schema === 'frankengit-native-issue-capture-v3' ? MAPPED_SCHEMA : SCHEMA;
 }
 const RECORD_BYTES_LIMIT = 16 * 1024 * 1024;
 const encode = value => Buffer.from(JSON.stringify(value) + '\n');
-const fail = code => { throw operatorError(`${kind}${milestone ? '_milestone' : ''}_import_${code}`); };
+const profile = milestone ? '_milestone' : discussion ? '_discussion' : '';
+const fail = code => { throw operatorError(`${kind}${profile}_import_${code}`); };
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
@@ -38,7 +42,7 @@ function options(raw, preparing) {
   const allowed = ['workdir', 'href', 'tenant', 'repository', 'tokenFile', 'timeoutMs', 'signal', 'onProgress',
     ...(preparing ? ['captureFile', 'offset', 'maxRequestBytes'] : ['operation', 'confirm', 'retryUnresolved', 'maxMutations'])];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('destination_options');
-  const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 });
+  const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 }, discussion ? 'discussion' : 'issue');
   o.workdir = operatorPath(raw.workdir);
   if (preparing) {
     o.captureFile = operatorPath(raw.captureFile); o.offset = natural(raw.offset ?? 0, 'number offset');
@@ -75,7 +79,7 @@ async function tokenFingerprint(path, check) {
   } finally { bytes.fill(0); }
 }
 function canonical(bytes) {
-  const value = parseOperatorJson(bytes, `${kind}${milestone ? '_milestone' : ''}_import_json`);
+  const value = parseOperatorJson(bytes, `${kind}${profile}_import_json`);
   if (!encode(value).equals(bytes)) fail('journal_encoding');
   return value;
 }
@@ -130,7 +134,7 @@ async function prepare(raw) {
     return { type: `${kind}_${entity}_import_prepared`, workdir, plan_sha256: saved.sha256,
       source: source.source, steps: steps.length, mapping: milestone
         ? source.milestones.map(row => ({ source: row.source_number, target: row.destination_number }))
-        : source.issues.map(issue => ({ source: issue.number, target: issue.number + o.offset })),
+        : source[collection].map(row => ({ source: row.number, target: row.number + o.offset })),
       ...(milestone ? { phase: source.phase } : {}),
       mutation_submitted: false, atomic_batch: false };
   } finally { life.close(); }
@@ -141,7 +145,7 @@ async function load(o, check) {
   const digest = recordDigest(bytes), m = canonical(bytes);
   if (digest !== o.confirm || !exact(m, ['schema', 'href', 'tenant', 'repository', 'credential_fingerprint',
     'source_sha256', 'steps_sha256', 'offset', 'step_count', 'request_sha256', 'request_bytes']) ||
-    !(m.schema === SCHEMA || (kind === 'native' && !milestone && m.schema === MAPPED_SCHEMA)) ||
+    !(m.schema === SCHEMA || (kind === 'native' && entity === 'issue' && m.schema === MAPPED_SCHEMA)) ||
     m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository ||
     !hash(m.credential_fingerprint) || !hash(m.source_sha256) || !hash(m.steps_sha256)) fail('plan_mismatch');
   const sourceBytes = await readPrivateOperatorFile(join(root, 'capture.json'), CAPTURE_LIMIT, check);
@@ -180,7 +184,7 @@ async function inspect(raw) {
       source: selected.capture.source, source_sha256: m.source_sha256, offset: m.offset,
       ...(milestone ? { phase: selected.capture.phase,
         milestones: selected.capture.milestones.map(row => ({ source: row.source_number, destination: row.destination_number })) }
-        : { issues: selected.capture.issues.map(({ number, id }) => ({ number, id })) }),
+        : { [collection]: selected.capture[collection].map(({ number, id }) => ({ number, id })) }),
       steps: selected.steps.length, request_bytes: m.request_bytes,
       network_accessed: false, mutation_submitted: false };
   } finally { life.close(); }

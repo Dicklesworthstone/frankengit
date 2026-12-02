@@ -145,6 +145,16 @@ canonical transaction receipts are not included. Stable owner-controlled POSIX
 parents and Node.js 22.16 or later are required. The filesystem contract does not
 claim a hostile same-UID sandbox or physical power-loss proof.
 
+## Import the archived discussions
+
+A complete archive can feed the explicit [native discussion data importer](NATIVE_DISCUSSION_IMPORT.md).
+It prepares independently pinned ordinary destination open/comment/close/lock
+requests, preserves source text with labelled provenance, and resumes using the
+original keys and credential. The destination credential authorizes every new
+command; the archive does not grant restore or actor authority. The importer
+has its own bounded envelope, so an exportable archive is not automatically
+importable. Keep the original archive for the original history.
+
 ## Verification
 
 ```sh

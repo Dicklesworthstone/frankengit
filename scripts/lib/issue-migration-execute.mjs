@@ -6,12 +6,14 @@ import { open, lstat, realpath, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
-export function createIssueMigrationExecutor(backend, kind) {
-if (!['github', 'native'].includes(kind)) throw new Error('issue_migration_adapter');
+export function createIssueMigrationExecutor(backend, kind, entity = 'issue') {
+if (!['github', 'native'].includes(kind) || !['issue', 'discussion'].includes(entity) ||
+    (entity === 'discussion' && kind !== 'native')) throw new Error('issue_migration_adapter');
+const profile = entity === 'discussion' ? `${kind}_discussion` : kind;
 const ROOT_BYTES = 256 * 1024, MAX_BATCHES = 128, MAX_STEPS = 10000;
 const encode = value => Buffer.from(JSON.stringify(value) + '\n');
 const digest = value => createHash('sha256').update(value).digest('hex');
-const fail = code => { const error = new Error(`${kind}_migration_${code}`); error.code = `${kind}_migration_${code}`; throw error; };
+const fail = code => { const error = new Error(`${profile}_migration_${code}`); error.code = `${profile}_migration_${code}`; throw error; };
 const integer = (value, min, max, name) => {
   if (!Number.isSafeInteger(value) || value < min || value > max) fail(name);
   return value;
@@ -68,7 +70,7 @@ async function senderLock(root, identity, plan) {
   let selected;
   try {
     selected = await file.stat();
-    await file.writeFile(encode({ schema: `frankengit-${kind}-issue-migration-sender-v1`, plan_sha256: plan }));
+    await file.writeFile(encode({ schema: `frankengit-${kind}-${entity}-migration-sender-v1`, plan_sha256: plan }));
     await file.sync(); await syncDirectory(root); await rootIdentity(root, identity);
   } catch (error) { await file.close(); throw error; } // Keep a suspect lock, never steal it.
   return async () => {
@@ -83,19 +85,19 @@ async function senderLock(root, identity, plan) {
 function lifetime(milliseconds, parent) {
   const stop = new AbortController(), signal = parent ? AbortSignal.any([parent, stop.signal]) : stop.signal;
   const deadline = performance.now() + milliseconds;
-  const timer = setTimeout(() => stop.abort(new Error(`${kind}_migration_deadline`)), milliseconds);
+  const timer = setTimeout(() => stop.abort(new Error(`${profile}_migration_deadline`)), milliseconds);
   const check = () => {
-    if (performance.now() >= deadline) stop.abort(new Error(`${kind}_migration_deadline`));
+    if (performance.now() >= deadline) stop.abort(new Error(`${profile}_migration_deadline`));
     signal.throwIfAborted();
   };
   return { signal, check, remaining() { check(); return Math.max(1, Math.min(300000, Math.floor(deadline - performance.now()))); },
     close() { clearTimeout(timer); stop.abort(); } };
 }
 function inspection(value, confirm) {
-  if (value?.type !== `${kind}_issue_migration_verified` || value.plan_sha256 !== confirm ||
+  if (value?.type !== `${kind}_${entity}_migration_verified` || value.plan_sha256 !== confirm ||
       value.network_accessed !== false || value.mutation_submitted !== false || value.atomic_migration !== false ||
       !Array.isArray(value.batches)) fail('inspection_result');
-  const mapped = kind === 'native' && value.schema_version === 2;
+  const mapped = kind === 'native' && entity === 'issue' && value.schema_version === 2;
   if (value.schema_version !== undefined && value.schema_version !== 1 && !mapped) fail('inspection_profile');
   integer(value.batches.length, 1, MAX_BATCHES, 'batch_count');
   integer(value.steps, 1, MAX_STEPS, 'step_count');
@@ -114,7 +116,7 @@ function inspection(value, confirm) {
 }
 function childProgress(value, row, operation, allowance, partial = false) {
   const milestone = row.kind === 'milestone';
-  if (value?.type !== `${kind}_${milestone ? 'milestone' : 'issue'}_import_progress` || value.plan_sha256 !== row.plan_sha256 ||
+  if (value?.type !== `${kind}_${milestone ? 'milestone' : entity}_import_progress` || value.plan_sha256 !== row.plan_sha256 ||
       value.operation !== operation || value.atomic_batch !== false || value.absence_proves_non_commit !== false) fail('batch_result');
   const committed = integer(value.committed_observed, 0, row.steps, 'batch_committed');
   const calls = integer(value.mutation_calls, 0, operation === 'status' ? 0 : Math.min(allowance, row.steps), 'batch_mutations');
@@ -162,7 +164,7 @@ function buildExecutor(backend) {
     if (typeof o.retryUnresolved !== 'boolean' || (o.operation === 'status' && (o.retryUnresolved || raw.maxMutations !== undefined)) ||
         (o.signal !== undefined && !(o.signal instanceof AbortSignal)) || typeof o.onProgress !== 'function') fail('execution_options');
     const life = lifetime(timeout, o.signal);
-    const summary = { type: `${kind}_issue_migration_progress`, schema_version: 1, plan_sha256: o.confirm,
+    const summary = { type: `${kind}_${entity}_migration_progress`, schema_version: 1, plan_sha256: o.confirm,
       operation: o.operation, batches: [], total_batches: null, total_steps: null,
       committed_observed: 0, mutation_calls: 0, mutation_count_complete: true, complete: false, stop_reason: null,
       remote_read_only: o.operation === 'status', atomic_migration: false, canonical_snapshot: false,
@@ -229,7 +231,7 @@ function buildExecutor(backend) {
       if (!summary.complete && summary.stop_reason === null) summary.stop_reason = summary.batches.some(row => row.stop_reason === 'terminal_refusal')
         ? 'terminal_refusal' : summary.batches.some(row => row.stop_reason === 'unresolved_original_request') ? 'unresolved_original_request' : 'not_started_locally';
     } catch (cause) {
-      failure = cause instanceof Error ? cause : new Error(`${kind}_migration_execution_failed`);
+      failure = cause instanceof Error ? cause : new Error(`${profile}_migration_execution_failed`);
       if (active && failure.import_progress) {
         try { summary.batches.push(childProgress(failure.import_progress, active, childOperation, Math.min(allowance, 2200), true)); }
         catch (invalid) { summary.mutation_count_complete = false; failure.batch_progress_error = invalid.message; }
