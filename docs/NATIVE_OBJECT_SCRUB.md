@@ -193,3 +193,114 @@ session unusable rather than resetting its cursor or minting a fresh budget.
 The session owns no write authority or retention pin. Its per-page reports
 cannot certify an unobserved prefix; only the CLI's completed full-sweep
 accounting and successful shutdown permit the terminal receipt.
+
+## Referenced LFS payload scrub
+
+`fg scrub lfs` inventories multiple missing, damaged or otherwise unverifiable
+LFS payloads in one bounded operation:
+
+```sh
+fg scrub lfs /srv/node "$TENANT_ID" "$REPOSITORY_ID" \
+  --trusted-local --lfs-root /srv/lfs \
+  --object-format sha256 --max-findings 100
+```
+
+The custody root must already exist and satisfy the private local artifact
+store's path and ownership requirements. The command does not create or repair
+it. The API is
+`OneNode::audit_selected_lfs_local_in`, with `LfsAuditQuery` and
+`SelectedLfsAudit` in `source_retrieval::integrity::scrub::lfs`.
+This interface is available on Unix and requires authorization to inspect the
+entire repository, including hidden objects and retained admitted history.
+It is not a remotely filtered disclosure endpoint.
+
+The operation selects the authenticated native closure once and streams each
+selected native object through its identity and payload-commitment checks.
+Only verified native blob bytes can supply LFS pointers. Pointer recognition
+shares the receive admission classifier, including legacy version candidates,
+leading whitespace and extension-before-version forms. The strict native
+profile still accepts only supported canonical, extension-free pointers.
+Client-recognizable unsupported syntax becomes a finding; it cannot silently
+disappear from the inventory.
+
+Each unique supported LFS object is verified in the selected repository's
+actual incarnation and custody namespace. Presence of a file with the expected
+name is insufficient: framing, scope, exact size and the full SHA-256 must
+verify. Reads stream into a sink without copying complete payloads to a
+temporary file. Duplicate pointers with the same identity are checked once.
+Conflicting size declarations become findings and prevent a complete pointer
+inventory. The per-object size cap applies to every declaration, including
+conflicting declarations, before deduplication.
+
+Unlike the all-or-error `fg lfs verify` command, this scrub continues after an
+individual object failure until it reaches its finding ceiling or exhausts the
+selection. Stable finding codes distinguish native-object verification or
+framing failures, unsupported or conflicting pointers, and missing or
+unverifiable LFS payloads. They identify the native pointer object and, when
+known, the LFS identity. A finding is an observation of failed verification, not
+necessarily a diagnosis of corruption.
+
+### Coverage and exit status
+
+The `repository_lfs_scrub` receipt keeps three distinct statements:
+
+- `complete`: the bounded scan reached the end without finding-limit
+  truncation.
+- `pointer_inventory_complete`: all selected native bytes needed for pointer
+  discovery were verified and every recognized pointer was supported and
+  unambiguous.
+- `healthy` and `all_referenced_lfs_payloads_verified`: the scan and pointer
+  inventory are complete, and no finding remains.
+
+A complete scan can still report missing payloads. A native object that cannot
+be read or verified makes the pointer inventory incomplete, since it might
+conceal another pointer. A clean suffix or a clean subset cannot certify the
+whole selection. The receipt includes selected, attempted and verified object
+counts, payload accounting, findings, the exact selected head and incarnation,
+and whether coverage was complete.
+
+Exit 0 requires healthy complete coverage. Exit 3 means findings were observed,
+including a scan stopped at its finding ceiling. Exit 4 is reserved for
+incomplete coverage without findings. Exit 2 means invalid input, an authority,
+request or resource refusal, unsafe custody root, shutdown failure, or output
+failure. No receipt is emitted before exact-head revalidation and successful
+node shutdown. Failed output delivery also fails the command.
+
+`--expected-head` accepts the native snapshot token, and
+`--expected-generation` optionally pins its generation. Authority movement
+during the operation refuses the receipt, even if object identities are
+unchanged. The `fg lfs inventory` head-body SHA-256 is a different label; do not
+pass it as a native snapshot token.
+
+### Bounds
+
+The limits are independent; increasing one never increases another.
+
+| Option | Default | Maximum |
+| --- | ---: | ---: |
+| `--max-selected-objects` | 1,000,000 | 1,000,000 |
+| `--max-lfs-objects` | 4,096 | 1,000,000 |
+| `--max-findings` | 100 | 1,000 |
+| `--max-native-bytes` | 4 GiB | 16 GiB |
+| `--max-object-bytes` | 32 MiB | 16 GiB |
+| `--max-lfs-object-bytes` | 512 MiB | 512 MiB |
+| `--max-lfs-bytes` | 16 GiB | 16 GiB |
+| `--timeout-secs` | 300 seconds | 3,600 seconds |
+
+Native payload accounting reserves a bounded object length before its body
+read, including reads that subsequently fail verification. LFS payload
+accounting reserves each unique declared size before custody verification.
+These are conservative work bounds, not a measurement of physical storage I/O.
+Exhausting an aggregate budget is a typed refusal, not a successful partial
+certificate. A native object over the node's per-object read ceiling becomes
+an unverifiable-object finding and prevents complete pointer discovery.
+
+One inherited request and one cooperative operation deadline cover selection,
+native reads, LFS verification and final authority authentication. An optional
+global command timeout can narrow that deadline. Chunk-boundary cancellation
+cannot interrupt an OS read until the read returns.
+
+The LFS scrub has no cursor, `--all`, or native page/sweep options. Re-run it
+with sufficient bounds after restoring custody or resolving findings. It
+does not repair or delete objects, inspect physical orphans, prove native graph
+connectivity, install retention roots, or authorize garbage collection.

@@ -193,6 +193,10 @@ fn exact_native_blob_inventory_streams_all_bytes_and_refuses_unsupported_pointer
         let records = [
             (GitObjectKind::Blob, pointer.pointer().into_bytes()),
             (GitObjectKind::Blob, vec![b'x'; 2 * CHUNK_BYTES + 1]),
+            (
+                GitObjectKind::Blob,
+                format!("ordinary source\n{}", pointer.pointer()).into_bytes(),
+            ),
             // Selection by raw substring or any native object kind is invalid.
             (GitObjectKind::Tag, pointer.pointer().into_bytes()),
         ];
@@ -206,10 +210,28 @@ fn exact_native_blob_inventory_streams_all_bytes_and_refuses_unsupported_pointer
         assert_eq!(found.objects, [pointer]);
         assert_eq!(found.payload_bytes, pointer.size);
 
+        let canonical = pointer.pointer();
+        let mut invalid_extension = b"ext-0-a\xff sha256:".to_vec();
+        invalid_extension.extend_from_slice(format!("{}\n{canonical}", pointer.oid).as_bytes());
         for invalid in [
             pointer.pointer().replace("spec/v1", "spec/v2").into_bytes(),
             format!("{}extra field\n", pointer.pointer()).into_bytes(),
             format!("{}{}", pointer.pointer(), "x".repeat(POINTER_BYTES)).into_bytes(),
+            canonical
+                .replace(
+                    "https://git-lfs.github.com/spec/v1",
+                    "https://hawser.github.com/spec/v1",
+                )
+                .into_bytes(),
+            canonical
+                .replace(
+                    "https://git-lfs.github.com/spec/v1",
+                    "http://git-media.io/v/2",
+                )
+                .into_bytes(),
+            format!("\u{2003}{canonical}").into_bytes(),
+            format!("ext-0-crypt sha256:{}\n{canonical}", pointer.oid).into_bytes(),
+            invalid_extension,
         ] {
             let mut archive = pinned(source(format, &[(GitObjectKind::Blob, invalid)]));
             let error = Inventory::collect(

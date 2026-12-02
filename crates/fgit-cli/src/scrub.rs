@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Trusted-local, bounded native object inventories. No sidecar authority.
 
+#[cfg(unix)]
+mod lfs;
 mod sweep;
 
 use std::collections::BTreeSet;
@@ -61,7 +63,10 @@ applies. Cancellation is checked between chunks; a blocking OS read cannot be
 interrupted until it returns.
 Exit 0: all selected object bytes verified in a complete page or --all sweep;
 3: this page has findings; 4: a clean page without a whole-selection certificate;
-2: invalid input, systemic failure, incomplete shutdown, or output failure.";
+2: invalid input, systemic failure, incomplete shutdown, or output failure.
+
+Use fg scrub lfs --help for a bounded, multi-finding audit of referenced LFS
+payloads and the native objects needed to discover their pointers.";
 
 #[derive(Debug)]
 struct Options {
@@ -365,6 +370,12 @@ fn finish(
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
+    if args.first().is_some_and(|argument| argument == "lfs") {
+        #[cfg(unix)]
+        return lfs::run(&args[1..]);
+        #[cfg(not(unix))]
+        return Err("LFS scrub requires the supported Unix artifact-store profile".into());
+    }
     if args == ["--help"] {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{USAGE}")

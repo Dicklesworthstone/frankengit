@@ -24,6 +24,10 @@ use fgit_types::{
 mod session;
 pub use session::SelectedObjectScrubSession;
 
+/// Trusted-local inventories of native pointer and Git LFS payload failures.
+#[cfg(unix)]
+pub mod lfs;
+
 const MAX_SELECTED_OBJECTS: usize = 1_000_000;
 const MAX_PAGE_OBJECTS: usize = 100_000;
 const MAX_FINDINGS: usize = 1_000;

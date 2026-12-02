@@ -21,7 +21,9 @@ use fgit_object_fabric::artifact::storage::lfs::transfer::Seal;
 use fgit_object_fabric::artifact::storage::lfs::transfer::{
     self, Encoder, SourceIdentity, TransferLimits, VerifiedArchive,
 };
-use fgit_object_fabric::artifact::storage::lfs::{LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES};
+use fgit_object_fabric::artifact::storage::lfs::{
+    LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES, is_pointer_candidate,
+};
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactPut};
 use fgit_types::{
     GitHashAlgorithm, HeadGeneration, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -312,7 +314,7 @@ fn observe_pointer(
     objects: &mut BTreeMap<LfsOid, u64>,
     limits: TransferLimits,
 ) -> Result<(), String> {
-    if !prefix.starts_with(b"version https://git-lfs.github.com/spec/") {
+    if !is_pointer_candidate(prefix) {
         return Ok(());
     }
     if length > 1024 || prefix.len() as u64 != length {

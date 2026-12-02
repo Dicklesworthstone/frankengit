@@ -61,11 +61,14 @@ small prefix is retained for pointer recognition. An unverified header cannot
 silently remove a pointer from the inventory. Physical orphan objects are not
 selected.
 
-This profile recognizes canonical, extension-free Git LFS v1 pointers. A blob
-beginning with the LFS specification version prefix but carrying an unsupported
-version, extension, malformed fields, or excess bytes refuses the operation.
-Conflicting lengths for one OID also refuse. Such input is never silently
-reported as a complete supported inventory.
+This profile recognizes canonical, extension-free Git LFS v1 pointers. Candidate
+recognition also covers historical Git LFS version URLs, leading Unicode
+whitespace, and extension headers before the version, including malformed UTF-8
+in an extension name. The original bytes still pass through the strict parser:
+unsupported versions, extensions, malformed fields or excess bytes refuse the
+operation. Conflicting lengths for one OID also refuse. These forms cannot
+silently disappear from a supposedly complete supported inventory. Standalone
+portability and paired source-backup companions share this recognition rule.
 
 ## Verify referenced payloads without an archive
 
@@ -112,6 +115,12 @@ scrub unreferenced physical files, repair corruption, validate backup coverage
 outside the selected native pointers, or replace the native repository's own
 integrity checks. A lost or partial output receipt should be resolved by rerunning
 the read-only command.
+
+For a bounded damage inventory that continues after individual native or LFS
+object failures, use [`fg scrub lfs`](NATIVE_OBJECT_SCRUB.md#referenced-lfs-payload-scrub).
+It reports multiple findings and separates scan completion, pointer-inventory
+coverage and verified custody. The all-or-error `verify` command above retains
+its existing receipt and refusal behavior.
 
 ## Export the source's referenced payloads
 

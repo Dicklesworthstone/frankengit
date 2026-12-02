@@ -11,7 +11,9 @@ use fgit_object_fabric::artifact::storage::ArtifactOperation;
 use fgit_object_fabric::artifact::storage::lfs::transfer::{
     self, Encoder, SourceIdentity, VerifiedArchive,
 };
-use fgit_object_fabric::artifact::storage::lfs::{LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES};
+use fgit_object_fabric::artifact::storage::lfs::{
+    LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES, is_pointer_candidate,
+};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -109,7 +111,7 @@ fn observe_pointer(
     payload_bytes: &mut u64,
     limits: transfer::TransferLimits,
 ) -> Result<(), String> {
-    if !prefix.starts_with(b"version https://git-lfs.github.com/spec/") {
+    if !is_pointer_candidate(prefix) {
         return Ok(());
     }
     if length > POINTER_BYTES as u64 || prefix.len() as u64 != length {

@@ -193,6 +193,14 @@ fn native_pointer_inventory_deduplicates_exact_identities_and_refuses_unsupporte
         observe_pointer(pointer.as_bytes(), pointer.len() as u64, &mut found, limits).unwrap();
     }
     observe_pointer(b"ordinary source", 15, &mut found, limits).unwrap();
+    let ordinary = format!("ordinary source\n{pointer}");
+    observe_pointer(
+        ordinary.as_bytes(),
+        ordinary.len() as u64,
+        &mut found,
+        limits,
+    )
+    .unwrap();
     assert_eq!(found, BTreeMap::from([(expected.oid, expected.size)]));
     let conflicting = LfsObject {
         size: expected.size + 1,
@@ -208,20 +216,30 @@ fn native_pointer_inventory_deduplicates_exact_identities_and_refuses_unsupporte
         )
         .is_err()
     );
+    let mut invalid_extension = b"ext-0-a\xff sha256:".to_vec();
+    invalid_extension.extend_from_slice(format!("{}\n{pointer}", expected.oid).as_bytes());
     for invalid in [
         pointer.replace("/spec/v1", "/spec/v2"),
         pointer.trim_end().to_owned(),
         format!("{pointer}ext-0-crypt x\n"),
         pointer.replace("size ", "size 0"),
-    ] {
+        pointer.replace(
+            "https://git-lfs.github.com/spec/v1",
+            "https://hawser.github.com/spec/v1",
+        ),
+        pointer.replace(
+            "https://git-lfs.github.com/spec/v1",
+            "http://git-media.io/v/2",
+        ),
+        format!("\u{2003}{pointer}"),
+        format!("ext-0-crypt sha256:{}\n{pointer}", expected.oid),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .chain([invalid_extension])
+    {
         assert!(
-            observe_pointer(
-                invalid.as_bytes(),
-                invalid.len() as u64,
-                &mut BTreeMap::new(),
-                limits
-            )
-            .is_err()
+            observe_pointer(&invalid, invalid.len() as u64, &mut BTreeMap::new(), limits).is_err()
         );
     }
     assert!(observe_pointer(pointer.as_bytes(), 1025, &mut found, limits).is_err());
