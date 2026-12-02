@@ -21,6 +21,46 @@ const CHUNK_BYTES: usize = 8 * 1024;
 const MAX_CHUNKS: usize = 3;
 const MAX_BUNDLE_BYTES: usize = CHUNK_BYTES * MAX_CHUNKS;
 
+/// Preserve bounded read-only construction failures across the candidate
+/// adapters. Publication failures deliberately do not match: they retain their
+/// original outcome-recovery obligations in the mutation adapters.
+fn preparation_work_refusal(
+    error: &fgit_node::NodeWorkspaceRefusal,
+    cancelled_code: &'static str,
+) -> Option<ToolError> {
+    use fgit_admission::ProjectionFailure;
+    use fgit_node::NodeWorkspaceRefusal;
+    use fgit_types::RefusalCode;
+
+    let (resource, cancelled) = match error {
+        NodeWorkspaceRefusal::Cancelled { .. } => (false, true),
+        NodeWorkspaceRefusal::MergePreparation(error) => {
+            (error.is_resource_limit(), error.is_cancelled())
+        }
+        NodeWorkspaceRefusal::RebasePreparation(error) => {
+            (error.is_resource_refusal(), error.is_cancelled())
+        }
+        NodeWorkspaceRefusal::MergePack(error) => {
+            (error.is_resource_limit(), error.is_cancelled())
+        }
+        NodeWorkspaceRefusal::MergeValidation(
+            ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
+            | ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded),
+        ) => (true, false),
+        NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+            RefusalCode::CancellationInProgress,
+        )) => (false, true),
+        _ => return None,
+    };
+    if resource {
+        Some(ToolError::failed("resource_limit"))
+    } else if cancelled {
+        Some(ToolError::failed(cancelled_code))
+    } else {
+        None
+    }
+}
+
 pub(super) fn tool() -> Tool {
     Tool {
         name: NAME,

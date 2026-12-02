@@ -406,3 +406,57 @@ fn resolution_method_is_closed_optional_and_preserves_the_exact_subject() {
     }
     assert!(json::parse(br#"{"method":"merge-commit","method":"squash"}"#).is_err());
 }
+
+#[test]
+fn resolution_source_failures_keep_resource_cancellation_and_disclosure_boundaries() {
+    use fgit_admission::ProjectionFailure;
+    use fgit_pack::{PackError, PackWriteError};
+    use fgit_types::RefusalCode;
+
+    for (error, expected) in [
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::OutputLimit {
+                attempted: 2,
+                limit: 1,
+            })),
+            "resource_limit",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::Pack(
+                PackError::DeadlineExceeded,
+            ))),
+            "resolution_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+            "resource_limit",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress,
+            )),
+            "resolution_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::Pack(
+                PackError::TrailerChecksumMismatch,
+            ))),
+            "pull_resolution_failed",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::TemporaryReadRefused)),
+            "pull_resolution_failed",
+        ),
+        (NodeWorkspaceRefusal::RefUnavailable, "reference_unavailable"),
+        (NodeWorkspaceRefusal::StaleWorkspaceBase, "pull_subject_moved"),
+    ] {
+        let public = source_error(Some(&error));
+        assert_eq!(public.code, expected);
+        assert!(!public.invalid);
+    }
+    assert_eq!(source_error(None).code, "pull_resolution_failed");
+}
+
+mod work_refusals;

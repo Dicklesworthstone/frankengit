@@ -182,3 +182,76 @@ fn rebase_discovery_is_closed_and_output_requires_live_bounded_work() {
     );
     assert_eq!(bounded(Value::Null, &mut || true).unwrap(), Value::Null);
 }
+
+#[test]
+fn pr_rebase_preserves_direct_and_wrapped_work_refusals() {
+    use fgit_admission::ProjectionFailure;
+    use fgit_node::RebasePreparationRefusal;
+    use fgit_pack::{PackError, PackWriteError};
+    use fgit_types::RefusalCode;
+
+    for wrapped in [false, true] {
+        for (error, expected) in [
+            (
+                PackWriteError::OutputLimit {
+                    attempted: 2,
+                    limit: 1,
+                },
+                "resource_limit",
+            ),
+            (
+                PackWriteError::Pack(PackError::DeadlineExceeded),
+                "rebase_cancelled",
+            ),
+            (
+                PackWriteError::Pack(PackError::TrailerChecksumMismatch),
+                "pull_preparation_failed",
+            ),
+            (
+                PackWriteError::TemporaryReadRefused,
+                "pull_preparation_failed",
+            ),
+        ] {
+            let error = if wrapped {
+                NodeWorkspaceRefusal::RebasePreparation(Box::new(
+                    RebasePreparationRefusal::Pack(Box::new(error)),
+                ))
+            } else {
+                NodeWorkspaceRefusal::MergePack(Box::new(error))
+            };
+            let public = preparation_error(error, true);
+            assert_eq!(public.code, expected);
+            assert!(!public.invalid);
+        }
+    }
+    for (error, expected) in [
+        (
+            NodeWorkspaceRefusal::Cancelled { exhaustion: None },
+            "rebase_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress,
+            )),
+            "rebase_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::RebasePreparation(Box::new(
+                RebasePreparationRefusal::SnapshotMoved,
+            )),
+            "pull_subject_moved",
+        ),
+        (
+            NodeWorkspaceRefusal::RebasePreparation(Box::new(
+                RebasePreparationRefusal::TipMoved,
+            )),
+            "pull_subject_moved",
+        ),
+    ] {
+        assert_eq!(preparation_error(error, true).code, expected);
+    }
+    assert_eq!(
+        preparation_error(NodeWorkspaceRefusal::StaleWorkspaceBase, false).code,
+        "rebase_cancelled",
+    );
+}

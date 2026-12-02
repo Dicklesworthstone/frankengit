@@ -486,13 +486,12 @@ pub(super) fn entry(
     ]))
 }
 pub(super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
+    if let Some(error) = preparation_work_refusal(&error, "preparation_cancelled") {
+        return error;
+    }
     match error {
         NodeWorkspaceRefusal::StaleWorkspaceBase => ToolError::failed("pull_subject_moved"),
         NodeWorkspaceRefusal::RefUnavailable => ToolError::failed("reference_unavailable"),
-        NodeWorkspaceRefusal::Cancelled { .. } => ToolError::failed("preparation_cancelled"),
-        NodeWorkspaceRefusal::MergePreparation(error) if error.is_cancelled() => {
-            ToolError::failed("preparation_cancelled")
-        }
         NodeWorkspaceRefusal::MergePreparation(PreparationError::NoCommonAncestor) => {
             ToolError::failed("no_common_ancestor")
         }
@@ -502,9 +501,6 @@ pub(super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
         NodeWorkspaceRefusal::MergePreparation(PreparationError::RecursiveBaseConflict {
             ..
         }) => ToolError::failed("recursive_merge_base_conflict"),
-        NodeWorkspaceRefusal::MergePreparation(error) if error.is_resource_limit() => {
-            ToolError::failed("resource_limit")
-        }
         _ => ToolError::failed("pull_preparation_failed"),
     }
 }

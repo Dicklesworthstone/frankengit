@@ -262,3 +262,51 @@ fn publication_arguments_fit_the_input_envelope_and_never_choose_a_retry_key() {
         assert!(json::parse(wire.as_bytes()).is_ok());
     }
 }
+
+#[test]
+fn source_candidate_pack_failures_keep_work_causes_and_hide_backend_details() {
+    use fgit_node::NodeWorkspaceRefusal;
+    use fgit_pack::{PackError, PackWriteError};
+
+    for (error, expected) in [
+        (
+            PackWriteError::OutputLimit {
+                attempted: 2,
+                limit: 1,
+            },
+            "resource_limit",
+        ),
+        (
+            PackWriteError::Pack(PackError::AllocationFailed { requested: 2 }),
+            "resource_limit",
+        ),
+        (
+            PackWriteError::Pack(PackError::ObjectParse(
+                fgit_git_object::ObjectError::ObjectTooLarge { limit: 1 },
+            )),
+            "resource_limit",
+        ),
+        (
+            PackWriteError::Pack(PackError::DeadlineExceeded),
+            "preparation_cancelled",
+        ),
+        (
+            PackWriteError::TemporaryReadRefused,
+            "source_preparation_failed",
+        ),
+        (
+            PackWriteError::PromotionRefused,
+            "source_preparation_failed",
+        ),
+        (
+            PackWriteError::Pack(PackError::ObjectParse(
+                fgit_git_object::ObjectError::MalformedHeader,
+            )),
+            "source_preparation_failed",
+        ),
+    ] {
+        let public = prepare::preparation_error(NodeWorkspaceRefusal::MergePack(Box::new(error)));
+        assert_eq!(public.code, expected);
+        assert!(!public.invalid);
+    }
+}

@@ -374,10 +374,12 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
 }
 
 pub(super) fn preparation_error(error: NodeWorkspaceRefusal) -> ToolError {
+    if let Some(error) = preparation_work_refusal(&error, "preparation_cancelled") {
+        return error;
+    }
     match error {
         NodeWorkspaceRefusal::StaleWorkspaceBase => ToolError::failed("source_commit_moved"),
         NodeWorkspaceRefusal::RefUnavailable => ToolError::failed("reference_unavailable"),
-        NodeWorkspaceRefusal::Cancelled { .. } => ToolError::failed("preparation_cancelled"),
         NodeWorkspaceRefusal::InvalidWorkspaceCandidate(_) => {
             ToolError::invalid("invalid_source_patch")
         }

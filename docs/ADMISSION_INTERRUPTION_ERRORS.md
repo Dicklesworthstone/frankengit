@@ -42,6 +42,24 @@ budget checks before this conversion, so a source that stops at a runtime
 checkpoint does not replace the more precise context reason. An actual absent
 canonical object keeps its existing `EvidenceMissing` classification.
 
+## Read-only candidate tools
+
+The MCP source-candidate adapters preserve the same work classifications during
+PR merge and queue preparation, PR rebase, explicit conflict resolution, and
+source patch or initial-commit preparation. Native pack output/parse limits and
+selected-validation resource refusals return `resource_limit`. Cancellation
+returns the operation's existing `preparation_cancelled`,
+`resolution_cancelled`, or `rebase_cancelled` code. Nested content and graph
+preparation failures use their typed predicates, including combined-input and
+conflict-marker output limits.
+
+The shared candidate classifier handles only read-only construction variants.
+It does not inspect error text or expose private paths, object IDs or storage
+details. Missing/corrupt source data retains the existing generic error, and
+moved or unavailable refs keep their existing public classes. Publication
+wrappers are excluded so a lost write response retains outcome recovery rather
+than acquiring a claim of non-commit.
+
 ## Publication and retry
 
 This conversion applies only while preparing a projection, before a new head CAS.

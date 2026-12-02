@@ -261,23 +261,8 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
             ))
             .map(|prepared| (prepared, Vec::new()))
     };
-    let (prepared, resolved) = result.map_err(|error| {
-        if !context.is_live() {
-            return ToolError::failed("rebase_cancelled");
-        }
-        if let NodeWorkspaceRefusal::RebasePreparation(error) = &error {
-            if error.is_cancelled() {
-                return ToolError::failed("rebase_cancelled");
-            }
-            if error.is_resource_refusal() {
-                return ToolError::failed("resource_limit");
-            }
-            if error.is_tip_moved() || error.is_snapshot_moved() {
-                return ToolError::failed("pull_subject_moved");
-            }
-        }
-        prepare::preparation_error(error)
-    })?;
+    let (prepared, resolved) =
+        result.map_err(|error| preparation_error(error, context.is_live()))?;
     check_selection(&input.selection, &prepared.subject, prepared.source_head)?;
     if prepared.preparation.source_head != prepared.source_head {
         return Err(invalid_report());
@@ -285,6 +270,21 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     render(backend, &input, &prepared, &resolved, &mut || {
         context.is_live()
     })
+}
+
+fn preparation_error(error: NodeWorkspaceRefusal, live: bool) -> ToolError {
+    if !live {
+        return ToolError::failed("rebase_cancelled");
+    }
+    if let Some(error) = preparation_work_refusal(&error, "rebase_cancelled") {
+        return error;
+    }
+    if let NodeWorkspaceRefusal::RebasePreparation(error) = &error {
+        if error.is_tip_moved() || error.is_snapshot_moved() {
+            return ToolError::failed("pull_subject_moved");
+        }
+    }
+    prepare::preparation_error(error)
 }
 
 fn arguments(

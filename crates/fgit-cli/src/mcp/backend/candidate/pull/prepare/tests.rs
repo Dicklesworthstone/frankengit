@@ -616,3 +616,66 @@ fn clean_rendering_rejects_a_plan_with_a_different_parent_method() {
         );
     }
 }
+
+#[test]
+fn merge_and_queue_pack_or_validation_work_refusals_remain_actionable() {
+    use fgit_admission::ProjectionFailure;
+    use fgit_pack::{PackError, PackWriteError};
+    use fgit_types::RefusalCode;
+
+    for (error, expected) in [
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::OutputLimit {
+                attempted: 2,
+                limit: 1,
+            })),
+            "resource_limit",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::Pack(
+                PackError::DeadlineExceeded,
+            ))),
+            "preparation_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Refuse(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+            "resource_limit",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+            "resource_limit",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress,
+            )),
+            "preparation_cancelled",
+        ),
+        (
+            NodeWorkspaceRefusal::MergeValidation(ProjectionFailure::Unavailable(
+                RefusalCode::EvidenceInvalid,
+            )),
+            "pull_preparation_failed",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::Pack(
+                PackError::TrailerChecksumMismatch,
+            ))),
+            "pull_preparation_failed",
+        ),
+        (
+            NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::TemporaryReadRefused)),
+            "pull_preparation_failed",
+        ),
+        (NodeWorkspaceRefusal::RefUnavailable, "reference_unavailable"),
+        (NodeWorkspaceRefusal::StaleWorkspaceBase, "pull_subject_moved"),
+    ] {
+        let public = preparation_error(error);
+        assert_eq!(public.code, expected);
+        assert!(!public.invalid);
+    }
+}

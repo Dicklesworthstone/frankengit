@@ -9,7 +9,6 @@ use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::resolution::{
     ConflictResolution, ResolutionChoice, ResolutionError, ResolutionKind, ResolvedPath,
 };
-use fgit_forge::preparation::{MergeSourceError, PreparationError};
 use fgit_node::NodeWorkspaceRefusal;
 use std::collections::BTreeMap;
 
@@ -44,18 +43,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
             } else if let Some(error) = error.resolution_refusal() {
                 resolution_error(error)
             } else {
-                match error.source_refusal() {
-                    Some(NodeWorkspaceRefusal::RefUnavailable) => {
-                        ToolError::failed("reference_unavailable")
-                    }
-                    Some(NodeWorkspaceRefusal::StaleWorkspaceBase) => {
-                        ToolError::failed("pull_subject_moved")
-                    }
-                    Some(NodeWorkspaceRefusal::Cancelled { .. }) => {
-                        ToolError::failed("resolution_cancelled")
-                    }
-                    _ => ToolError::failed("pull_resolution_failed"),
-                }
+                source_error(error.source_refusal())
             }
         })?;
     let subject = &input.selection.subject;
@@ -206,6 +194,20 @@ fn receipts(
     Ok(Value::Array(result))
 }
 
+fn source_error(error: Option<&NodeWorkspaceRefusal>) -> ToolError {
+    let Some(error) = error else {
+        return ToolError::failed("pull_resolution_failed");
+    };
+    if let Some(error) = preparation_work_refusal(error, "resolution_cancelled") {
+        return error;
+    }
+    match error {
+        NodeWorkspaceRefusal::RefUnavailable => ToolError::failed("reference_unavailable"),
+        NodeWorkspaceRefusal::StaleWorkspaceBase => ToolError::failed("pull_subject_moved"),
+        _ => ToolError::failed("pull_resolution_failed"),
+    }
+}
+
 fn resolution_error(error: &ResolutionError) -> ToolError {
     match error {
         ResolutionError::Unresolved(_) => ToolError::failed("unresolved_conflicts"),
@@ -215,12 +217,11 @@ fn resolution_error(error: &ResolutionError) -> ToolError {
         ResolutionError::MissingSide { .. } => ToolError::invalid("resolution_side_missing"),
         ResolutionError::BaseMismatch { .. } => ToolError::failed("merge_base_mismatch"),
         ResolutionError::NoConflicts => ToolError::failed("no_conflicts_to_resolve"),
-        ResolutionError::Budget
-        | ResolutionError::Preparation(PreparationError::Budget(_))
-        | ResolutionError::Preparation(PreparationError::Source(
-            MergeSourceError::BudgetExceeded,
-        )) => ToolError::failed("resource_limit"),
-        ResolutionError::Preparation(PreparationError::Source(MergeSourceError::Cancelled)) => {
+        ResolutionError::Budget => ToolError::failed("resource_limit"),
+        ResolutionError::Preparation(error) if error.is_resource_limit() => {
+            ToolError::failed("resource_limit")
+        }
+        ResolutionError::Preparation(error) if error.is_cancelled() => {
             ToolError::failed("resolution_cancelled")
         }
         _ => ToolError::failed("pull_resolution_failed"),
