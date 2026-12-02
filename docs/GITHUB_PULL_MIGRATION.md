@@ -95,6 +95,16 @@ node scripts/migrate_github_pulls.mjs inspect \
   --workdir /srv/import/github-pr-job --confirm "$PLAN_SHA256"
 ```
 
+To preserve source labels as searchable destination labels, include
+`"labels": "native"` in the destination selection. For each newly opened PR
+with labels, the importer applies the complete set of names at label-stream
+version zero. A concurrent label edit causes a refusal. PRs with no source
+labels need only the open operation. Source colors, descriptions and GitHub
+label IDs remain in the historical metadata. Planning checks every name
+against the native limits of 32 distinct labels and 64 UTF-8 bytes per label
+before sending any requests. Omitting this option retains labels solely in
+historical metadata and preserves previously prepared plans.
+
 Both operations are offline. Keep the new `plan_sha256` independently. Preparation
 fully validates the original capture and compiles every native command before
 creating any request keys. It checks native title/body/form limits without
@@ -211,7 +221,7 @@ with batch execution or regenerate a plan to escape an unresolved request.
 
 ## Imported provenance representation
 
-Only native `open`, `comment` and `close` operations are generated. Full selected
+The default plan generates native `open`, `comment` and `close` operations. Full selected
 PR metadata, each discussion comment, each submitted review and each inline
 review comment become clearly labeled ordinary native comments. No review API
 is called. Each observation is serialized as JSON and split into at most 32 KiB

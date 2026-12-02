@@ -1,5 +1,4 @@
-// Foreign aliases remain provenance. Only native open/comment/close commands are
-// compiled; never synthesize native snapshots, actors, approvals or merge events.
+// Foreign aliases remain provenance. Every step goes through a native command.
 import { pullFields,pullScope,pullU64,pullCommand,pullHash,preparePullWithIdentity,pullCanonical } from '../operator/pull_command.mjs';
 import { outcomeEndpoint } from '../operator/transaction_outcome.mjs';
 import { githubPullCaptureBytes,parseGithubPullCapture,encodeGithubPulls,pullSourceNumber,githubPullFail as fail } from './github-pull-source.mjs';
@@ -9,7 +8,7 @@ export const GITHUB_PULL_IMPORT_LIMITS=Object.freeze({steps:8192,requestBytes:64
 const L=GITHUB_PULL_IMPORT_LIMITS;
 export function githubPullImportSelection(raw){
   const required=['endpoint','scope','number_start','namespace'];
-  pullFields(raw,[...required,'merged','drafts','max_steps','max_request_bytes'],required);
+  pullFields(raw,[...required,'merged','drafts','labels','max_steps','max_request_bytes'],required);
   const scope=pullScope(raw.scope),endpoint=outcomeEndpoint(raw.endpoint),number_start=pullU64(raw.number_start,1n);
   if(scope.object_format!=='sha1')fail('destination_hash_domain');
   // This deliberately narrow generated-name namespace has no escaping or lossy
@@ -17,7 +16,10 @@ export function githubPullImportSelection(raw){
   if(typeof raw.namespace!=='string'||raw.namespace.length>900||!/^refs\/heads\/(?:[A-Za-z0-9_-]+\/)+$/.test(raw.namespace))fail('destination_namespace');
   const merged=raw.merged??'refuse',drafts=raw.drafts??'refuse';
   if(!['refuse','as-closed'].includes(merged)||!['refuse','as-ordinary'].includes(drafts))fail('lifecycle_consent');
+  if (Object.hasOwn(raw, 'labels') && raw.labels !== 'native') fail('label_profile');
+  // Preserve the canonical bytes of selection manifests prepared before label import.
   return {endpoint,scope,number_start,namespace:raw.namespace,merged,drafts,
+    ...(raw.labels === 'native' ? { labels: 'native' } : {}),
     max_steps:pullSourceNumber(raw.max_steps??L.steps,1,L.steps),
     max_request_bytes:pullSourceNumber(raw.max_request_bytes??L.requestBytes,1,L.requestBytes)};
 }
@@ -59,6 +61,9 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     const source_ref=`${selection.namespace}pr-${p.number}/head`,target_ref=`${selection.namespace}pr-${p.number}/base`;
     const fields={source_ref,target_ref,source_tip:p.head.sha,target_tip:p.base.sha,title:p.title,body:p.body??''};
     add(p.number,number,'open',{expected_version:'0',...fields});
+    if (selection.labels === 'native' && p.labels.length > 0) {
+      add(p.number, number, 'set-labels', { expected_version: '0', labels: p.labels.map(label => label.name) });
+    }
     refs.push({ref:source_ref,new_commit:p.head.sha},{ref:target_ref,new_commit:p.base.sha});
     mapping.push({source:p.number,source_id:p.id,destination:number,source_state:p.merged?'merged':p.state,
       source_draft:p.draft,destination_state:p.state,source_ref,target_ref});

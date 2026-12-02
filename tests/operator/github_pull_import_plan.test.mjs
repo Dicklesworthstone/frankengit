@@ -61,3 +61,22 @@ test('compile rejects unknown fields, authorization overrides, domain translatio
  const bad=structuredClone(c);bad.pulls[0].reviews[0].authority=true;assert.throws(()=>compileGithubPullImport(bad,target()));
  assert.deepEqual(parseGithubPullCapture(encodeGithubPulls(c)),c);assert.equal(githubPullImportSelection(target()).namespace,target().namespace);
 });
+
+test('native labels are opt-in, canonical and independently bounded during offline planning', async t => {
+  const source = await githubPeer(t);
+  const { capture } = await captureGithubPulls(source.options);
+  const row = capture.pulls[0].pull;
+  row.labels.push({ ...row.labels[0], id: '12', name: 'Area / UI' });
+  const optIn = { ...target(), labels: 'native' };
+  const plan = compileGithubPullImport(capture, optIn);
+  assert.deepEqual(plan.steps[1].fields, { expected_version: '0', labels: ['Area / UI', 'bug'] });
+  assert.deepEqual(restored(plan.steps)[0].record.labels, row.labels);
+  assert.throws(() => compileGithubPullImport(capture, { ...target(), labels: false }), /label_profile/);
+  for (const name of ['bug', '雪'.repeat(22)]) {
+    row.labels[1].name = name;
+    assert.throws(() => compileGithubPullImport(capture, optIn));
+    assert.equal(compileGithubPullImport(capture, target()).steps.length, 5);
+  }
+  row.labels = [];
+  assert.equal(compileGithubPullImport(capture, optIn).steps.length, 5);
+});

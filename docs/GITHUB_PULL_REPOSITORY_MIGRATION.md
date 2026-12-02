@@ -200,9 +200,10 @@ through the existing native transfer/bootstrap workflows. Unknown, hidden-only,
 fork-only or deleted tips do not become reachable merely because an archive
 contains their OIDs. Branch creation and subsequent PR admission remain native
 policy decisions. Source titles/bodies, explicit merged/draft consent and
-attribution-only reviews retain the existing compiler's semantics. Only open,
-comment and close requests are generated: no approval, merge, actor impersonation
-or backdated native audit history.
+attribution-only reviews retain the existing compiler's semantics. The destination selection also accepts
+`"labels": "native"` to preserve captured label names on each newly opened
+PR. Each label write consumes one operation from the shared budget and uses
+the same original-key recovery as other steps.
 
 ## Bounds and verification
 

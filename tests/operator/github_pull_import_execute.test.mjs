@@ -112,3 +112,25 @@ test('raw fields cannot select a loader, sender, current tip or replacement prin
  const f=await migrationFixture(t);for(const delta of [{loader:'evil'},{sourceKind:'native'},{endpoint:'https://evil.test'},{force:true},{principal:'alice'}])
  await assert.rejects(executeGithubPullImport({...f.run,...delta}));assert.equal(f.peer.calls.length,0);
 });
+
+test('native label migration recovers a lost reply and continues the original comment stream', async t => {
+  const fixture = await migrationFixture(t, {
+    select: { labels: 'native' },
+    destination: { alter(call) {
+      if (call.action === 'set-labels') {
+        call.res.destroy();
+        return false;
+      }
+    } },
+  });
+  const pending = await executeGithubPullImport(fixture.run);
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.current.action, 'set-labels');
+  const recovered = await executeGithubPullImport({ ...fixture.run, operation: 'recover' });
+  assert.equal(recovered.committed_steps, 2);
+  assert.equal((await executeGithubPullImport(fixture.run)).complete, true);
+  const writes = fixture.peer.mutations;
+  assert.deepEqual(writes.map(write => write.action), ['open', 'set-labels', 'comment', 'comment', 'comment', 'comment']);
+  assert.equal(writes[1].body, 'expected_version=0&label=bug');
+  assert.equal(writes[2].fields.expected_version, '0');
+});
