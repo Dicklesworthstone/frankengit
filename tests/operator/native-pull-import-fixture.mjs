@@ -34,7 +34,7 @@ export async function importFixture(t, { format = 'sha1', rows = [row(1, format)
   const common = () => ({ schema_version: 1, ...SRC, object_format: format, source_head: 'source-head-1', snapshot_token: HEAD });
   const send = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json' });
     // Match Rust's unquoted u64 spellings, including above Number.MAX_SAFE_INTEGER.
-    res.end(JSON.stringify(value).replace(/"(number|expected_version|comment_version|decision_sequence)":"([0-9]+)"/g, '"$1":$2')); };
+    res.end(JSON.stringify(value).replace(/"(number|expected_version|comment_version|labels_version|decision_sequence)":"([0-9]+)"/g, '"$1":$2')); };
   function outcome(key) {
     const terminal = outcomes.get(key);
     return { type: 'transaction_outcome', schema_version: 1, ...DST, selector: 'transaction', command_index: null,
@@ -86,24 +86,29 @@ export async function importFixture(t, { format = 'sha1', rows = [row(1, format)
       if (await beforeDestination?.({ request, req, res }) === false) return;
       if (parts[4] === 'outcomes') { if (body) throw new Error('outcome body'); const result = outcome(request.key);
         if (await mutate?.(request, res, result) === false) return; send(res, 200, result); return; }
-      const number = parts[5], action = parts[6] === 'comments' ? 'comment' : parts[6], f = Object.fromEntries(new URLSearchParams(body));
-      if (!['open', 'close', 'comment'].includes(action)) throw new Error('migration escalated authority');
+      const number = parts[5], action = parts[6] === 'comments' ? 'comment' : parts[6] === 'labels' ? 'set-labels' : parts[6];
+      const form = new URLSearchParams(body), f = Object.fromEntries(form);
+      if (!['open', 'close', 'comment', 'set-labels'].includes(action)) throw new Error('migration escalated authority');
       let receipt = outcomes.get(request.key);
       if (receipt && receipt.body_sha256 !== hash(body)) throw new Error('changed original key body');
       if (!receipt) {
         const previous = pulls.get(number);
         const moved = action === 'open' && (refs.get(f.source_ref) !== f.source_tip || refs.get(f.target_ref) !== f.target_tip);
         const bad = moved || refuse?.({ number, action, f }) || (action === 'open' ? Boolean(previous) || f.expected_version !== '0'
-          : !previous || (action === 'comment' ? f.expected_version !== String(previous.comments.length) : f.expected_version !== String(previous.version)));
+          : !previous || (action === 'comment' ? f.expected_version !== String(previous.comments.length)
+            : action === 'set-labels' ? f.expected_version !== String(previous.labelsVersion ?? 0) : f.expected_version !== String(previous.version)));
         const seq = String(++sequence), committed = !bad;
-        receipt = { type: action === 'comment' ? 'pull_request_comment_publication' : 'pull_request_publication',
+        receipt = { type: action === 'set-labels' ? 'pull_request_labels_publication' : action === 'comment' ? 'pull_request_comment_publication' : 'pull_request_publication',
           schema_version: 1, ...scope, number, action, tx_id: `tx-${seq}`, outcome: committed ? 'committed' : 'refused',
           decision_sequence: seq, repository_commit_id: committed ? `rcr-${seq}` : null,
           refusal_record_id: committed ? null : `refusal-${seq}`, refusal_code: committed ? null : moved ? 'TargetRefMoved' : 'ExpectedVersionMismatch',
           refusal_code_point: committed ? null : 42, delivery_acknowledged: null, expected_version: f.expected_version,
+          ...(action === 'set-labels' ? { labels: form.getAll('label'), labels_version: committed ? String(BigInt(f.expected_version) + 1n) : null,
+            refs_changed: false, pull_request_version_changed: false } : {}),
           ...(action === 'comment' ? { comment_version: committed ? String(BigInt(f.expected_version) + 1n) : null, refs_changed: false } : {}) };
         if (committed) {
           if (action === 'open') pulls.set(number, { fields: f, version: 1, state: 'open', comments: [] });
+          else if (action === 'set-labels') { previous.labels = form.getAll('label'); previous.labelsVersion = Number(receipt.labels_version); }
           else if (action === 'comment') previous.comments.push(f.body);
           else { previous.state = 'closed'; previous.version++; }
         }

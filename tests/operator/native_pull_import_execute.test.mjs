@@ -236,3 +236,25 @@ test('changed destination branch tips cause native refusal without an implicit r
   assert.equal(sends(f).length, 1); assert.equal(new URLSearchParams(sends(f)[0].body).get('source_tip'), 'a'.repeat(40));
   assert.equal(f.refs.get(branch), 'f'.repeat(40)); assert.equal(f.pulls.size, 0);
 });
+
+for (const format of ['sha1', 'sha256']) test(`native migration preserves published, cleared and uninitialized label sets: ${format}`, async t => {
+  const rows = [row(1, format), row(2, format, 'closed'), row(3, format)];
+  for (const [index, labels] of [['Bug', 'bug'], [], []].entries()) {
+    Object.assign(rows[index], { labels, labels_version: index < 2 ? 9 : 0, labels_actor: index < 2 ? rows[index].opened_by : null });
+  }
+  const fixture = await migration(t, { format, rows, comments: 0, reviews: 0 }, { labels: 'native' });
+  assert.equal((await fixture.run()).complete, true);
+  assert.deepEqual(fixture.pulls.get('100').labels, ['Bug', 'bug']);
+  assert.deepEqual(fixture.pulls.get('101').labels, []);
+  assert.equal(fixture.pulls.get('102').labelsVersion, undefined);
+  const writes = sends(fixture).filter(request => request.path.endsWith('/labels'));
+  assert.deepEqual(writes.map(request => request.body), ['expected_version=0&label=Bug&label=bug', 'expected_version=0&clear_labels=true']);
+  const provenance = JSON.parse(fixture.pulls.get('100').comments[0].split('\n\n')[1]);
+  assert.deepEqual(provenance.source_labels, { labels: ['Bug', 'bug'], version: 9, actor: rows[0].opened_by });
+});
+test('native label selection refuses an archive without observed labels before preparing or sending', async t => {
+  const fixture = await importFixture(t);
+  await assert.rejects(preparePullImport({ ...fixture.prepare, selection: { ...fixture.selection, labels: 'native' } }), /source_labels_unavailable/);
+  assert(!(await readdir(fixture.root)).includes('migration'));
+  assert.equal(sends(fixture).length, 0);
+});

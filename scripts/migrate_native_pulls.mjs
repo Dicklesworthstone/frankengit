@@ -10,7 +10,7 @@ export const HELP = `Usage: node scripts/migrate_native_pulls.mjs prepare --arch
        node scripts/migrate_native_pulls.mjs run|recover --workdir ABS --confirm PLAN_SHA256 [--token-file PRIVATE_TOKEN] [--max-operations 1..8192] [--timeout-ms 1..300000] [--ca-file PRIVATE_PEM]
        run only: [--retry-key ORIGINAL_PENDING_KEY]
 Selection: endpoint, scope {tenant_id, repository_id, repository_incarnation, principal_id, object_format}, number_start (decimal string).
-Optional: merged (refuse|as-closed), ref_map [{source_hex,destination}], pull_ref_map [{source_number,source_ref,target_ref}], max_steps, max_source_bytes, max_request_bytes.
+Optional: merged (refuse|as-closed), labels ("native" to apply observed labels), ref_map [{source_hex,destination}], pull_ref_map [{source_number,source_ref,target_ref}], max_steps, max_source_bytes, max_request_bytes.
 Preparation, inspection and status are offline. Only open/comment/close requests are produced; votes never become destination approvals.
 Destination Git objects and branch coordinates must already exist. Existing PR numbers refuse; there is no automatic renumbering.
 Run commits sequentially through the existing native sender, at most 100 operations by default. A reservation is synchronized before a possible send.

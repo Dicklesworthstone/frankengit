@@ -1,8 +1,8 @@
 // Deterministic PR portability compilation over an independently pinned archive.
-// Only open/comment/close are emitted. Source votes and actors remain attribution.
+// Source votes and actors remain attribution. Label writes use the destination stream.
 import { pullFields, pullScope, pullU64, pullCommand, pullHash } from '../operator/pull_command.mjs';
 import { outcomeEndpoint } from '../operator/transaction_outcome.mjs';
-import { branch, oid } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
+import { branch, oid, pullLabelState } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 
 export const PULL_IMPORT_LIMITS = Object.freeze({ steps: 8192, sourceBytes: 64 * 1024 * 1024,
   requestBytes: 64 * 1024 * 1024, recordBytes: 32 * 1024 * 1024, attempts: 32 });
@@ -13,10 +13,11 @@ const bounded = (n, max) => {
 };
 export function pullImportSelection(raw) {
   const required = ['endpoint', 'scope', 'number_start'];
-  pullFields(raw, [...required, 'merged', 'ref_map', 'pull_ref_map', 'max_steps', 'max_source_bytes', 'max_request_bytes'], required);
+  pullFields(raw, [...required, 'merged', 'labels', 'ref_map', 'pull_ref_map', 'max_steps', 'max_source_bytes', 'max_request_bytes'], required);
   const endpoint = outcomeEndpoint(raw.endpoint), scope = pullScope(raw.scope);
   const number_start = pullU64(raw.number_start, 1n), merged = raw.merged ?? 'refuse', refs = raw.ref_map ?? [];
   if (!['refuse', 'as-closed'].includes(merged) || !Array.isArray(refs) || refs.length > 8192) importFail('selection');
+  if (Object.hasOwn(raw, 'labels') && raw.labels !== 'native') importFail('label_profile');
   const ref_map = [], seen = new Set();
   for (const item of refs) {
     pullFields(item, ['source_hex', 'destination']);
@@ -38,7 +39,8 @@ export function pullImportSelection(raw) {
   }
   // Omit the new optional field for legacy selections so existing manifests,
   // step commitments and original keys continue to validate unchanged.
-  return { endpoint, scope, number_start, merged, ref_map, ...(pull_ref_map === undefined ? {} : { pull_ref_map }),
+  return { endpoint, scope, number_start, merged, ref_map, ...(raw.labels === 'native' ? { labels: 'native' } : {}),
+    ...(pull_ref_map === undefined ? {} : { pull_ref_map }),
     max_steps: bounded(raw.max_steps ?? PULL_IMPORT_LIMITS.steps, PULL_IMPORT_LIMITS.steps),
     max_source_bytes: bounded(raw.max_source_bytes ?? PULL_IMPORT_LIMITS.sourceBytes, PULL_IMPORT_LIMITS.sourceBytes),
     max_request_bytes: bounded(raw.max_request_bytes ?? PULL_IMPORT_LIMITS.requestBytes, PULL_IMPORT_LIMITS.requestBytes) };
@@ -92,6 +94,14 @@ export function compilePullImport(source, rawSelection, { validateDestinationBas
     mapping.push({ source: row.number, destination: target, source_state: row.state,
       destination_state: row.state === 'open' ? 'open' : 'closed' });
     add(row.number, target, 'open', { expected_version: '0', ...fields });
+    let sourceLabels = null;
+    if (s.labels === 'native') {
+      sourceLabels = pullLabelState(row, { optional: true });
+      if (sourceLabels === null) importFail('source_labels_unavailable');
+      if (sourceLabels.version > 0) {
+        add(row.number, target, 'set-labels', { expected_version: '0', labels: sourceLabels.labels });
+      }
+    }
     let discussion = 0;
     const comment = body => add(row.number, target, 'comment', { expected_version: String(discussion++), body });
     const provenance = { archive_sha256: source.archiveSha256, href: m.href, tenant_id: m.tenant_id,
@@ -100,6 +110,7 @@ export function compilePullImport(source, rawSelection, { validateDestinationBas
       metadata_version: row.version, source_state: row.state, opened_by: row.opened_by,
       last_metadata_actor: row.last_metadata_actor, source_ref_hex: data.source_ref_hex,
       target_ref_hex: data.target_ref_hex, source_tip: data.source_tip, target_tip: data.target_tip,
+      ...(sourceLabels ? { source_labels: sourceLabels } : {}),
       merge: row.merge, destination_state: row.state === 'open' ? 'open' : 'closed' };
     comment(`Imported PR provenance. Source identities are attribution only; no approval or merge authority is imported.\n\n${JSON.stringify(provenance)}`);
     const attributed = (kind, metadata, text) => {

@@ -151,6 +151,15 @@ provided: earlier committed operations survive a later refusal.
 
 ## Preserved data and explicit boundaries
 
+Include `"labels": "native"` in the selection to preserve each archived PR’s
+label set. The archive must contain label observations for every selected PR.
+A source with a published label stream contributes one destination write at
+label-stream version zero, including an explicitly cleared set. A source that
+never published labels contributes no label write. The origin comment records
+the source labels, actor and version. The destination records its own writer
+and version. Older archives without label observations still support the
+default migration profile.
+
 Titles and bodies are retained exactly. An origin comment records the source
 repository, snapshot, PR number/state/version, actors, raw refs, Git tips and
 merge observation. Original conversation bodies are appended in order with
@@ -160,7 +169,7 @@ no review or approval API is invoked. Long bodies are split at UTF-8 boundaries
 with part numbers and a commitment to the original body; concatenating their
 payloads preserves BOM, CRLF and final-newline bytes.
 
-Only `open`, `comment` and `close` requests are generated. Closed source PRs end
+The default plan generates `open`, `comment` and `close` requests. Closed source PRs end
 closed. A merged source PR refuses unless `merged: "as-closed"` explicitly
 consents to importing it as closed with merge provenance, not recreating a merge.
 Metadata-less legacy merge records refuse the whole preparation rather than
