@@ -409,6 +409,46 @@ test('an externally signalled read-only history command still permits a fresh pu
   assert.equal((await once(f.config)).runs[0].committed, 1);
 });
 
+test('a stop during native history discovery drains the read and permits publication on restart', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha256', { ...multiple, recovery_page_size: 1, recovery_delay: 500 });
+  await f.run();
+  const stop = new AbortController(), running = once(f.config, { signal: stop.signal });
+  const checked = assert.doesNotReject(running);
+  const historyCalls = async () => (await f.lines('calls.ndjson')).filter(args => args[0] === 'workflow' && args[1] === 'recover');
+  await waitFor(async () => (await historyCalls()).length === 1);
+  stop.abort();
+  await checked;
+  const stopped = await running;
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.publications, 0);
+  assert.deepEqual(stopped.runs, []);
+  assert.equal((await historyCalls()).length, 1);
+  assert.deepEqual(await readdir(f.config.state_directory), ['binding.json']);
+  assert.deepEqual(await f.lines('published.ndjson'), []);
+
+  await f.set({ recovery_delay: 0 });
+  assert.equal((await once(f.config)).runs[0].committed, 2);
+  assert.deepEqual((await f.lines('published.ndjson')).map(row => row.job), ['first', 'second']);
+  assert.equal((await once(f.config)).publications, 0);
+  assert.equal((await f.lines('effects.ndjson')).length, 1);
+});
+
+test('a stopped native history read that exceeds its deadline retains the publisher fence', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t, 'sha1', { recovery_delay: 3000 });
+  await f.run();
+  const stop = new AbortController(), running = once(f.config, { signal: stop.signal, timeoutMs: 900 });
+  const checked = assert.rejects(running, error => error.containment_unknown === true &&
+    /native_deadline_exceeded/.test(error.message) && !error.publication_unknown);
+  await waitFor(async () => (await f.lines('calls.ndjson')).some(args => args[0] === 'workflow' && args[1] === 'recover'));
+  stop.abort();
+  await checked;
+  const retained = await status(f.config);
+  assert.equal(retained.owner_present, true);
+  assert.deepEqual(retained.runs, []);
+  assert.deepEqual(await f.lines('published.ndjson'), []);
+  await assert.rejects(once(f.config), { code: 'EEXIST' });
+});
+
 test('an expired idle publication sweep refuses before initializing publisher custody', LINUX_WORKFLOW, async t => {
   const f = await fixture(t);
   let times = 0;

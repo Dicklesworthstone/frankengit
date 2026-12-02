@@ -148,13 +148,16 @@ function context(options = {}) {
 }
 async function native(config, args, cx, reading) {
   if (reading) cx.check();
-  const value = await runNative(config.watch.fg, args, { signal: reading ? cx.signal : undefined,
+  // A requested stop drains an admitted read. The existing watchdog still
+  // owns genuine timeout, output and process failures.
+  const value = await runNative(config.watch.fg, args, { signal: reading ? cx.signal : undefined, drain: reading,
     timeoutMs: Math.min(cx.remaining(), reading ? 30_000 : 660_000), maximum: reading ? 8 * 1024 * 1024 : 128 * 1024 });
   if (value.forced || value.signal || value.spawn_error || (reading && value.code !== 0)) {
     const error = new Error(`Native workflow ${reading ? 'recovery' : 'publication'} unresolved; retain original custody and keys. Exit=${value.code}, signal=${value.signal}, reason=${value.reason ?? value.spawn_error ?? 'unavailable'}.`);
     error.containment_unknown = value.forced || (!reading && value.signal !== null);
     error.native_stderr_hex = hex(value.stderr); throw error;
   }
+  if (reading) cx.signal?.throwIfAborted();
   return value;
 }
 async function completedJobs(config, intent, report, cx) {
@@ -299,6 +302,7 @@ async function sweep(config, options) {
   const observer = options.onObservation ?? (() => {});
   if (typeof observer !== 'function') fail('Invalid publication observer.');
   let calls = 0, lastTerminal;
+  const requestedStop = error => cx.signal?.aborted && Object.is(error, cx.signal.reason);
   const checkpoint = () => {
     try { cx.check(); }
     catch (error) {
@@ -346,7 +350,7 @@ async function sweep(config, options) {
         }
       }
     } catch (error) {
-      if (!cx.signal?.aborted || !Object.is(error, cx.signal.reason)) {
+      if (!requestedStop(error)) {
         if (options.reconcileCompleted && lastTerminal) error.retained_terminal = lastTerminal;
         throw error;
       }
@@ -355,7 +359,10 @@ async function sweep(config, options) {
       if (['execution_unknown', 'queued'].includes(row.state) || groups.some(group => group.plan.watch_id === row.id)) continue;
       if (groups.length === MAX_RUNS) fail('Workflow publication run capacity reached; no history is evicted.');
       if (cx.signal?.aborted || calls === cx.maxPublications) return stopped();
-      const group = await prepare(config, row, cx, groups); groups.push(group);
+      let group;
+      try { group = await prepare(config, row, cx, groups); }
+      catch (error) { if (requestedStop(error)) return stopped(); throw error; }
+      groups.push(group);
       if (!await processGroup(group)) return stopped();
     }
   }
