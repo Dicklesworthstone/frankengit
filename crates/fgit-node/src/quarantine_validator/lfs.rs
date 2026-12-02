@@ -13,7 +13,9 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use fgit_object_fabric::ObjectKind;
-use fgit_object_fabric::artifact::storage::lfs::{LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES};
+use fgit_object_fabric::artifact::storage::lfs::{
+    LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES, is_pointer_candidate,
+};
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactStorageError};
 
 use super::{
@@ -23,11 +25,6 @@ use super::{
 };
 
 const POINTER_BYTES: usize = 1024;
-const POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/";
-const LEGACY_POINTER_PREFIXES: [&str; 2] = [
-    "version https://hawser.github.com/spec/",
-    "version http://git-media.io/v/",
-];
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -343,7 +340,7 @@ fn observe_pointer(
     payload_bytes: &mut u64,
     limits: Limits,
 ) -> Result<(), RefusalCode> {
-    if !pointer_candidate(body) {
+    if !is_pointer_candidate(body) {
         return Ok(());
     }
     let object = LfsObject::parse_pointer(body).map_err(|_| RefusalCode::ObjectHeaderInvalid)?;
@@ -366,46 +363,6 @@ fn observe_pointer(
         .ok_or(RefusalCode::ResourceBudgetExceeded)?;
     pointers.insert(object.oid, object.size);
     Ok(())
-}
-
-/// Upstream Git LFS recognizes two historical version URLs and trims Unicode
-/// whitespace before decoding. It also permits extension lines before version.
-/// They are candidates here, but the canonical parser still receives ORIGINAL
-/// bytes and refuses those unsupported forms.
-/// Otherwise a stock client could treat a blob as a pointer while this guard
-/// silently classified it as ordinary content. Retain any valid UTF-8 prefix
-/// so trailing malformed bytes do not hide an otherwise recognizable header.
-fn pointer_candidate(body: &[u8]) -> bool {
-    let text = match std::str::from_utf8(body) {
-        Ok(text) => text,
-        Err(error) => std::str::from_utf8(&body[..error.valid_up_to()]).unwrap_or(""),
-    }
-    .trim_start();
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        if line.as_bytes().starts_with(POINTER_PREFIX)
-            || LEGACY_POINTER_PREFIXES
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        {
-            return true;
-        }
-        let Some((key, _)) = line.split_once(' ') else {
-            return false;
-        };
-        let key = key.as_bytes();
-        // Match only the upstream extension-key prefix that may precede the
-        // expected version key. Other leading text makes this an ordinary blob.
-        if !key.starts_with(b"ext-")
-            || !key.get(4).is_some_and(u8::is_ascii_digit)
-            || key.get(5) != Some(&b'-')
-            || !key
-                .get(6)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
-            return false;
-        }
-    }
-    false
 }
 
 fn native_refusal(error: StoreRefusal) -> RefusalCode {

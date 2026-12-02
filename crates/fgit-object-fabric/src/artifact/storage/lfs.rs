@@ -18,10 +18,59 @@ pub mod transfer;
 mod upload;
 pub use upload::{MAX_ACTIVE_UPLOADS, MAX_RESERVED_UPLOAD_BYTES, UploadError, UploadState};
 
+#[cfg(test)]
+mod candidate_tests;
+
 pub const TRUST_DOMAIN: &str = "git-lfs-basic-v1";
 /// Streaming LFS custody uses the existing artifact payload envelope.
 pub const MAX_OBJECT_BYTES: u64 = MAX_PAYLOAD_BYTES;
 const VERSION: &str = "version https://git-lfs.github.com/spec/v1";
+
+/// Recognize pointer-like source bytes without accepting their syntax.
+///
+/// The supported parser still receives the original bytes. Historical version
+/// URLs, leading Unicode whitespace, extension headers and malformed trailing
+/// UTF-8 therefore remain explicit unsupported pointers instead of silently
+/// becoming ordinary Git content in receive validation and integrity scans.
+#[must_use]
+pub fn is_pointer_candidate(body: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/";
+    const LEGACY: [&[u8]; 2] = [
+        b"version https://hawser.github.com/spec/",
+        b"version http://git-media.io/v/",
+    ];
+    let valid_prefix = match std::str::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&body[..error.valid_up_to()]).unwrap_or(""),
+    };
+    let whitespace_bytes = valid_prefix.len() - valid_prefix.trim_start().len();
+    // Keep scanning original bytes after leading Unicode whitespace. In
+    // particular, malformed UTF-8 in an extension name must not hide a later
+    // version header that a client still recognizes.
+    for line in body[whitespace_bytes..]
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+    {
+        if line.starts_with(PREFIX) || LEGACY.iter().any(|prefix| line.starts_with(prefix)) {
+            return true;
+        }
+        let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+            return false;
+        };
+        let key = &line[..space];
+        if !key.starts_with(b"ext-")
+            || !key.get(4).is_some_and(u8::is_ascii_digit)
+            || key.get(5) != Some(&b'-')
+            || !key
+                .get(6)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            return false;
+        }
+    }
+    false
+}
 
 /// Raw payload SHA-256, deliberately distinct from native GitOid and artifact ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

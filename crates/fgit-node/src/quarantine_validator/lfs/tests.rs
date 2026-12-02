@@ -496,6 +496,10 @@ fn corrupt_lfs_custody_refuses_instead_of_becoming_a_cache_miss() {
 #[test]
 fn malformed_pointer_signatures_and_inconsistent_lengths_fail_before_custody() {
     let format = GitHashAlgorithm::Sha1;
+    let mut invalid_extension = b"ext-0-a\xff sha256:".to_vec();
+    invalid_extension.extend_from_slice(
+        format!("{}\n{}", object(b"a").oid, object(b"a").pointer()).as_bytes(),
+    );
     for malformed in [
         object(b"a").pointer().replace("/v1", "/v2"),
         object(b"a").pointer().replace("size 1", "size 01"),
@@ -515,10 +519,14 @@ fn malformed_pointer_signatures_and_inconsistent_lengths_fail_before_custody() {
             object(b"a").oid,
             object(b"a").pointer()
         ),
-    ] {
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .chain([invalid_extension])
+    {
         let fixture = Fixture::new(format, true);
         let mut objects = Objects::default();
-        let blob = objects.add(format, ObjectType::Blob, malformed.into_bytes());
+        let blob = objects.add(format, ObjectType::Blob, malformed);
         let (pack, receipt) = objects.pack(format);
         assert_eq!(
             validate(
