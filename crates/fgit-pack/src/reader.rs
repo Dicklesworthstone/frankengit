@@ -341,10 +341,7 @@ fn inflate_one_member(
                 .push_with_bounded_output(
                     supplied,
                     crate::STREAM_PACK_CHUNK_BYTES,
-                    &mut DeadlineProbe {
-                        deadline,
-                        remaining: 0,
-                    },
+                    &mut DeadlineProbe::new(deadline),
                 )
                 .map_err(PackError::Inflate)?;
             checkpoint(deadline)?;
@@ -418,9 +415,18 @@ fn append_inflated(
 // forces a return to the caller independently of the work-unit interval.
 const INFLATE_POLL_INTERVAL: u8 = 64;
 
-struct DeadlineProbe<'a, D> {
+pub(crate) struct DeadlineProbe<'a, D> {
     deadline: &'a mut D,
     remaining: u8,
+}
+
+impl<'a, D> DeadlineProbe<'a, D> {
+    pub(crate) const fn new(deadline: &'a mut D) -> Self {
+        Self {
+            deadline,
+            remaining: 0,
+        }
+    }
 }
 
 impl<D> CancellationProbe for DeadlineProbe<'_, D>

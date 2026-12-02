@@ -194,3 +194,109 @@ fn zero_output_allowance_refuses_before_input_and_can_be_corrected() {
     );
     assert_eq!(inflater.take_output(), b"valid twin");
 }
+
+#[test]
+fn discarding_a_prefix_preserves_history_checksum_and_the_exact_member_boundary() {
+    let body = b"shared history across discarded output: ababababxxxxxxxx".repeat(3000);
+    for profile in [
+        DeflateProfile::FAST_STORED,
+        DeflateProfile::DEFAULT,
+        DeflateProfile::DYNAMIC,
+    ] {
+        let encoded = member(&body, profile);
+        let mut framed = encoded.clone();
+        framed.extend_from_slice(b"NEXT-ENTRY");
+        let mut inflater = Inflater::new_framed(InflateLimits::GIT_OBJECT).unwrap();
+        assert_eq!(
+            inflater
+                .push_with_bounded_output(&framed, 4096, &mut NeverCancel)
+                .unwrap(),
+            BoundedStreamProgress::OutputReady
+        );
+        let discarded = inflater.discard_output();
+        assert!((4096..=4096 + 257).contains(&discarded));
+        assert_eq!(inflater.discard_output(), 0);
+        let mut tail = Vec::new();
+        loop {
+            let progress = inflater
+                .push_with_bounded_output(&[], 4096, &mut NeverCancel)
+                .unwrap();
+            tail.extend(inflater.take_output());
+            match progress {
+                BoundedStreamProgress::OutputReady => {}
+                BoundedStreamProgress::Finished => break,
+                BoundedStreamProgress::NeedInput => panic!("complete framed member was supplied"),
+            }
+        }
+        assert_eq!(tail, body[discarded..]);
+        assert_eq!(inflater.consumed_input_bytes(), encoded.len());
+        inflater.finish().unwrap();
+    }
+}
+
+#[test]
+fn discarding_output_does_not_reset_expansion_limits_or_hide_cancellation() {
+    let body = vec![b'z'; 128 * 1024];
+    let encoded = member(&body, DeflateProfile::DEFAULT);
+    let limits = InflateLimits {
+        max_output_bytes: 8192,
+        ..InflateLimits::GIT_OBJECT
+    };
+    let mut inflater = Inflater::new(limits).unwrap();
+    let mut supplied = encoded.as_slice();
+    let mut discarded = 0;
+    let refusal = loop {
+        match inflater.push_with_bounded_output(supplied, 1024, &mut NeverCancel) {
+            Err(error) => break error,
+            Ok(BoundedStreamProgress::OutputReady) => {
+                discarded += inflater.discard_output();
+                supplied = &[];
+            }
+            Ok(other) => panic!("expected cumulative output refusal, got {other:?}"),
+        }
+    };
+    assert!(discarded >= 4096, "several earlier drains must have succeeded");
+    assert!(matches!(
+        refusal,
+        InflateRefusal::ResourceLimit {
+            resource: Resource::OutputBytes,
+            limit: 8192,
+            observed,
+        } if observed > 8192
+    ));
+
+    let mut permitted = Inflater::new(InflateLimits::GIT_OBJECT).unwrap();
+    assert_eq!(
+        permitted
+            .push_with_bounded_output(&encoded, 1024, &mut NeverCancel)
+            .unwrap(),
+        BoundedStreamProgress::OutputReady
+    );
+    assert!(permitted.discard_output() >= 1024);
+    assert_eq!(
+        permitted.push_with_bounded_output(&[], 1024, &mut Cancel(true)),
+        Err(InflateRefusal::Cancelled)
+    );
+}
+
+#[test]
+fn discarded_bytes_do_not_authenticate_a_corrupt_member() {
+    let mut encoded = member(&vec![b'q'; 128 * 1024], DeflateProfile::DEFAULT);
+    *encoded.last_mut().unwrap() ^= 1;
+    let mut inflater = Inflater::new(InflateLimits::GIT_OBJECT).unwrap();
+    let mut supplied = encoded.as_slice();
+    let mut discarded = 0;
+    let refusal = loop {
+        match inflater.push_with_bounded_output(supplied, 1024, &mut NeverCancel) {
+            Err(error) => break error,
+            Ok(BoundedStreamProgress::OutputReady) => {
+                discarded += inflater.discard_output();
+                supplied = &[];
+            }
+            Ok(other) => panic!("corrupt trailer must refuse, got {other:?}"),
+        }
+    };
+    assert!(discarded > 64 * 1024);
+    assert!(matches!(refusal, InflateRefusal::Adler32Mismatch { .. }));
+    assert!(!inflater.is_finished());
+}

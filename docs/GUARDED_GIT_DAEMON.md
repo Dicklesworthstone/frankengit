@@ -299,6 +299,15 @@ ends ingress without waiting for client EOF. Bytes beyond the trailer in the
 same read refuse. EOF before the trailer, corruption, invalid commands and
 resource exhaustion do not yield a successful handoff.
 
+The duplex boundary scanner decodes each zlib member with bounded output
+backpressure and checks the ingress deadline during decode work. Discarded
+output retains only a reusable bounded buffer; history, checksums and cumulative
+expansion/work limits remain active. Input limits also cover bytes supplied after
+the pack boundary. Any framing, resource or cancellation refusal is terminal for
+that scanner and releases its tentative buffers. Boundary detection does not
+verify Git object identity or the pack checksum; quarantine still owns those
+checks before admission.
+
 After ingress, the node starts independent finite server-work clocks and
 finishes bounded structural pack validation before acquiring writer capacity.
 DEFLATE decoding, entry framing and the native pack checksum therefore run

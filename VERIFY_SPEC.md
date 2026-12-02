@@ -343,6 +343,10 @@ Maintain a versioned upstream-Git matrix and source-derived/adversarial corpus.
 - OFS/REF deltas, thin packs, chains, cycles;
 - depth/fan-out/expanded-byte/ratio/aggregate work bounds;
 - streaming/cancellation and partial input;
+- duplex pack-boundary scanning in both hash formats: compressed members with
+  multiple output drains, fragmented headers/bases/trailers, exact framing suffixes,
+  decode-time cancellation, cumulative ceilings, and terminal reuse after
+  malformed-input, resource and cancellation refusals. Discarding output must preserve history, checksum and cumulative work;
 - deterministic pack construction profiles where claimed;
 - hybrid retained/native packs: exact selected complements, independent delta
   graphs, same-basis held proofs, combined envelopes, source and final checksums,

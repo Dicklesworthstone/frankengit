@@ -500,7 +500,8 @@ pub enum StreamProgress {
 pub enum BoundedStreamProgress {
     /// All currently decodable input was consumed; supply another input piece.
     NeedInput,
-    /// Drain [`Inflater::take_output`], then resume with an empty input slice.
+    /// Drain [`Inflater::take_output`] or [`Inflater::discard_output`], then
+    /// resume with an empty input slice.
     OutputReady,
     /// The member trailer verified; any framing suffix remains unconsumed.
     Finished,
@@ -969,8 +970,9 @@ impl Inflater {
     /// the preceding output before resuming. No object-sized allocation is
     /// required even when a tiny compressed member expands into a large blob.
     ///
-    /// On [`BoundedStreamProgress::OutputReady`], drain `take_output()` and call
-    /// this method with an empty slice until it returns `NeedInput` or
+    /// On [`BoundedStreamProgress::OutputReady`], drain `take_output()` or
+    /// `discard_output()` and call this method with an empty slice until it
+    /// returns `NeedInput` or
     /// `Finished`. Supplied input belongs to the decoder until then. A framed
     /// consumer must use `consumed_input_bytes()` after `Finished` to retain
     /// the exact suffix belonging to its enclosing protocol. Output remains
@@ -1034,6 +1036,19 @@ impl Inflater {
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.pending_output)
+    }
+
+    /// Discards tentative output and returns the number of bytes removed.
+    ///
+    /// Framing-only consumers can retain the output allocation across bounded
+    /// decode steps without keeping object contents. This does not reset the
+    /// history window, checksum, or cumulative output and work accounting.
+    /// Discarded bytes cannot be recovered with `take_output()`, and discarding
+    /// them does not authenticate the member before its trailer verifies.
+    pub fn discard_output(&mut self) -> usize {
+        let discarded = self.pending_output.len();
+        self.pending_output.clear();
+        discarded
     }
 
     /// Returns whether the zlib trailer has verified successfully.
@@ -4521,4 +4536,45 @@ mod tests {
         assert_eq!(receipt.block_count, 1);
         assert_eq!(inflate_zlib(&output, limits()), Ok(b"receipt".to_vec()));
     }
+    #[test]
+    fn discarding_output_reuses_the_bounded_decode_allocation() {
+        let body = vec![b'x'; 64 * 1024];
+        let encoded = deflate_zlib(
+            &body,
+            DeflateLimits::GIT_OBJECT,
+            DeflateProfile::FAST_STORED,
+        )
+        .unwrap();
+        let mut inflater = Inflater::new(InflateLimits::GIT_OBJECT).unwrap();
+        let mut supplied = encoded.as_slice();
+        let mut capacity = None;
+        let mut discarded = 0;
+        loop {
+            let progress = inflater
+                .push_with_bounded_output(supplied, 1024, &mut NeverCancel)
+                .unwrap();
+            supplied = &[];
+            assert!(inflater.pending_output.len() <= 1024);
+            let allocated = inflater.pending_output.capacity();
+            if let Some(previous) = capacity {
+                assert_eq!(allocated, previous, "one allocation serves every drain");
+            }
+            capacity = Some(allocated);
+            discarded += inflater.discard_output();
+            assert!(inflater.pending_output.is_empty());
+            assert_eq!(inflater.pending_output.capacity(), allocated);
+            assert_eq!(inflater.discard_output(), 0);
+            match progress {
+                super::BoundedStreamProgress::OutputReady => {}
+                super::BoundedStreamProgress::Finished => break,
+                super::BoundedStreamProgress::NeedInput => {
+                    panic!("the complete member was supplied");
+                }
+            }
+        }
+        assert_eq!(discarded, body.len());
+        assert_eq!(inflater.consumed_input_bytes(), encoded.len());
+        inflater.finish().unwrap();
+    }
+
 }

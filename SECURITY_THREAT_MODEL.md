@@ -292,6 +292,10 @@ Data crossing zones carries typed identity, authorization/confidentiality, integ
 - clean-room pure-Rust codecs/state machines with checked arithmetic;
 - quarantine before reachability/retention;
 - declared byte/object/depth/fanout/work/memory/time limits;
+- duplex receive boundary scanning drains inflated output in bounded pieces,
+  checks cancellation within decode work, and applies the input ceiling to
+  post-pack suffixes too. Its first refusal is terminal and releases tentative
+  buffers. A framing result cannot substitute for quarantine integrity checks;
 - receive ingress and processing have independent finite clocks; processing
   starts only after the complete trailer and includes writer-capacity waits.
   Authority contexts inherit remaining phase time, so queueing cannot mint

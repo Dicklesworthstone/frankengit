@@ -10,19 +10,21 @@
 //! shares a socket between an incoming pack and a subsequent response (the
 //! git-daemon receive-pack service): after how many bytes does the pack end?
 //! It enforces the same [`PackLimits`] admission policy as the quarantine
-//! parser, discards every inflated byte immediately, and never certifies
-//! object contents — full validation stays owned by the quarantine validator,
-//! which re-reads the complete buffered pack. A scanner success is therefore a
-//! framing fact, not an object-integrity claim.
+//! parser, drains inflation in bounded pieces with caller cancellation, and
+//! never certifies object contents. Full validation stays owned by the quarantine
+//! validator, which re-reads the complete buffered pack. A scanner success is
+//! therefore a framing fact, not an object-integrity claim.
 
-use fgit_deflate::{Inflater, StreamProgress};
+use fgit_deflate::{BoundedStreamProgress, Inflater};
 
 use crate::pack::{
     EntryKind, PackEntryHeader, ParsedDeltaBase, decode_entry_header, parse_delta_base,
     parse_pack_header,
 };
-use crate::reader::inflate_limits;
-use crate::{Deadline, ObjectFormat, PackError, PackLimits, checkpoint};
+use crate::reader::{DeadlineProbe, inflate_limits};
+use crate::{
+    Deadline, ObjectFormat, PackError, PackLimits, STREAM_PACK_CHUNK_BYTES, checkpoint,
+};
 
 /// Progress of one incremental scan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +51,7 @@ enum ScanPhase {
     Finished {
         pack_len: u64,
     },
+    Failed(PackError),
 }
 
 /// Incremental scanner that finds the exact end of one pack stream.
@@ -108,12 +111,25 @@ impl PackBoundaryScanner {
         input: &[u8],
         deadline: &mut impl Deadline,
     ) -> Result<ScanStatus, PackError> {
-        if let ScanPhase::Finished { pack_len } = self.phase {
-            if !input.is_empty() {
-                self.buffered.extend_from_slice(input);
-            }
-            return Ok(ScanStatus::Finished { pack_len });
+        if let ScanPhase::Failed(error) = &self.phase {
+            return Err(error.clone());
         }
+        let result = self.push_checked(input, deadline);
+        if let Err(error) = &result {
+            // A failed scan can never be resumed, even with a renewed deadline.
+            // Release tentative compressed input, output and decoder history.
+            self.phase = ScanPhase::Failed(error.clone());
+            self.buffered = Vec::new();
+        }
+        result
+    }
+
+    fn push_checked(
+        &mut self,
+        input: &[u8],
+        deadline: &mut impl Deadline,
+    ) -> Result<ScanStatus, PackError> {
+        checkpoint(deadline)?;
         let already = self
             .consumed
             .checked_add(u64::try_from(self.buffered.len()).unwrap_or(u64::MAX))
@@ -123,6 +139,30 @@ impl PackBoundaryScanner {
             })?;
         self.limits
             .input(usize::try_from(already).unwrap_or(usize::MAX))?;
+
+        let mut status = match &self.phase {
+            ScanPhase::Finished { pack_len } => ScanStatus::Finished {
+                pack_len: *pack_len,
+            },
+            ScanPhase::Failed(error) => return Err(error.clone()),
+            _ => ScanStatus::NeedInput,
+        };
+        // A caller may supply an entire pack in one push. Bound the copied
+        // parsing window and each memmove independently of that slice's size.
+        // A suffix past the trailer is retained only within the same cumulative
+        // input limit, so the transport can reject its exact excess length.
+        for fragment in input.chunks(STREAM_PACK_CHUNK_BYTES) {
+            status = self.push_fragment(fragment, deadline)?;
+        }
+        Ok(status)
+    }
+
+    fn push_fragment(
+        &mut self,
+        input: &[u8],
+        deadline: &mut impl Deadline,
+    ) -> Result<ScanStatus, PackError> {
+        checkpoint(deadline)?;
         self.buffered
             .try_reserve(input.len())
             .map_err(|_| PackError::AllocationFailed {
@@ -182,9 +222,11 @@ impl PackBoundaryScanner {
                             limit: self.limits.max_total_expanded_bytes,
                         });
                     }
-                    let inflater =
-                        Inflater::new_framed(inflate_limits(&self.limits, header.declared_size))
-                            .map_err(PackError::Inflate)?;
+                    let mut bounds = inflate_limits(&self.limits, header.declared_size);
+                    bounds.max_pending_input_bytes = bounds
+                        .max_pending_input_bytes
+                        .min(4 * STREAM_PACK_CHUNK_BYTES);
+                    let inflater = Inflater::new_framed(bounds).map_err(PackError::Inflate)?;
                     self.advance(consumed_header)?;
                     self.phase = ScanPhase::Body {
                         inflater: Box::new(inflater),
@@ -208,62 +250,74 @@ impl PackBoundaryScanner {
                         .ok_or(PackError::IntegerOverflow {
                             context: "pack scan zlib member length",
                         })?;
-                    let progress = inflater.push(&self.buffered).map_err(PackError::Inflate)?;
-                    *emitted = emitted.checked_add(inflater.take_output().len()).ok_or(
+                    let mut supplied = self.buffered.as_slice();
+                    let finished = loop {
+                        let progress = inflater
+                            .push_with_bounded_output(
+                                supplied,
+                                STREAM_PACK_CHUNK_BYTES,
+                                &mut DeadlineProbe::new(deadline),
+                            )
+                            .map_err(PackError::Inflate)?;
+                        checkpoint(deadline)?;
+                        // This scanner needs only a byte count. Keep the small
+                        // drain allocation reusable, never an object-sized body.
+                        *emitted = emitted.checked_add(inflater.discard_output()).ok_or(
+                            PackError::IntegerOverflow {
+                                context: "pack scan inflated bytes",
+                            },
+                        )?;
+                        match progress {
+                            BoundedStreamProgress::NeedInput => break false,
+                            BoundedStreamProgress::Finished => break true,
+                            BoundedStreamProgress::OutputReady => supplied = &[],
+                        }
+                    };
+                    if !finished {
+                        // The inflater now owns every buffered byte; its
+                        // internal pending buffer carries whatever the
+                        // decode has not yet bit-consumed.
+                        self.consumed = self
+                            .consumed
+                            .checked_add(u64::try_from(chunk_len).unwrap_or(u64::MAX))
+                            .ok_or(PackError::IntegerOverflow {
+                                context: "pack scan consumed bytes",
+                            })?;
+                        self.buffered.clear();
+                        return Ok(ScanStatus::NeedInput);
+                    }
+                    // The member finished inside this chunk: the suffix past
+                    // the zlib trailer still belongs to the outer pack stream.
+                    let member_len = inflater.consumed_input_bytes();
+                    let consumed_from_chunk = member_len.checked_sub(*fed - chunk_len).ok_or(
                         PackError::IntegerOverflow {
-                            context: "pack scan inflated bytes",
+                            context: "pack scan member boundary",
                         },
                     )?;
-                    match progress {
-                        StreamProgress::NeedInput => {
-                            // The inflater now owns every buffered byte; its
-                            // internal pending buffer carries whatever the
-                            // decode has not yet bit-consumed.
-                            self.consumed = self
-                                .consumed
-                                .checked_add(u64::try_from(chunk_len).unwrap_or(u64::MAX))
-                                .ok_or(PackError::IntegerOverflow {
-                                    context: "pack scan consumed bytes",
-                                })?;
-                            self.buffered.clear();
-                            return Ok(ScanStatus::NeedInput);
-                        }
-                        StreamProgress::Finished => {
-                            // The member finished inside this chunk: the
-                            // suffix past the zlib trailer still belongs to
-                            // the outer pack stream and resumes the scan.
-                            let member_len = inflater.consumed_input_bytes();
-                            let consumed_from_chunk = member_len
-                                .checked_sub(*fed - chunk_len)
-                                .ok_or(PackError::IntegerOverflow {
-                                    context: "pack scan member boundary",
-                                })?;
-                            if consumed_from_chunk > chunk_len {
-                                return Err(PackError::IntegerOverflow {
-                                    context: "pack scan member boundary",
-                                });
-                            }
-                            if *emitted != *declared_size {
-                                return Err(PackError::InflatedEntrySizeMismatch {
-                                    declared: *declared_size,
-                                    actual: *emitted,
-                                });
-                            }
-                            self.buffered.drain(..consumed_from_chunk);
-                            self.consumed = self
-                                .consumed
-                                .checked_add(u64::try_from(consumed_from_chunk).unwrap_or(u64::MAX))
-                                .ok_or(PackError::IntegerOverflow {
-                                    context: "pack scan consumed bytes",
-                                })?;
-                            self.remaining_entries -= 1;
-                            self.phase = if self.remaining_entries == 0 {
-                                ScanPhase::Trailer
-                            } else {
-                                ScanPhase::EntryHeader
-                            };
-                        }
+                    if consumed_from_chunk > chunk_len {
+                        return Err(PackError::IntegerOverflow {
+                            context: "pack scan member boundary",
+                        });
                     }
+                    if *emitted != *declared_size {
+                        return Err(PackError::InflatedEntrySizeMismatch {
+                            declared: *declared_size,
+                            actual: *emitted,
+                        });
+                    }
+                    self.buffered.drain(..consumed_from_chunk);
+                    self.consumed = self
+                        .consumed
+                        .checked_add(u64::try_from(consumed_from_chunk).unwrap_or(u64::MAX))
+                        .ok_or(PackError::IntegerOverflow {
+                            context: "pack scan consumed bytes",
+                        })?;
+                    self.remaining_entries -= 1;
+                    self.phase = if self.remaining_entries == 0 {
+                        ScanPhase::Trailer
+                    } else {
+                        ScanPhase::EntryHeader
+                    };
                 }
                 ScanPhase::Trailer => {
                     let trailer_len = self.format.digest_len();
@@ -279,6 +333,7 @@ impl PackBoundaryScanner {
                     let pack_len = *pack_len;
                     return Ok(ScanStatus::Finished { pack_len });
                 }
+                ScanPhase::Failed(error) => return Err(error.clone()),
             }
         }
     }
