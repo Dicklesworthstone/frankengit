@@ -93,6 +93,42 @@ test('actual CLI prepares, pauses, completes and selects a pinned native-compati
   const inspected=result(await run(t,f,[...args(f,'status'),'--complete-confirm',done.complete_sha256]));assert.equal(inspected.network_accessed,false);
   const repeated=result(await run(t,f,args(f)));assert.equal(repeated.network_accessed,false);assert.equal(repeated.new_batches,0);assert.equal(repeated.complete_sha256,done.complete_sha256);
 });
+test('CLI collection shares one retry allowance across batches and resumes without recapturing a checkpoint',async t=>{
+  let enabled=false;const failed=new Set();
+  const f=await fixture(t,{records:1,alter:s=>{
+    if(enabled&&s.kind==='reviews'&&!failed.has(s.n)){
+      failed.add(s.n);s.res.writeHead(503,{'retry-after':'0'});s.res.end('temporarily unavailable');return false;
+    }
+  }});
+  const plan=await readFile(join(f.workdir,'plan.json'));enabled=true;
+  const stopped=await run(t,f,[...collect(f),'--max-source-retries','1']);
+  assert.equal(stopped.code,4);assert.equal(stopped.stdout,'');assert.equal(JSON.parse(stopped.stderr).code,'github_import_source_http');
+  const status=result(await run(t,f,args(f,'status')));assert.equal(status.checkpointed_batches,1);assert.equal(status.next_batch,2);assert.equal(status.complete,false);
+  assert.equal(f.calls.filter(c=>c.kind==='reviews'&&c.n===9).length,3);
+  assert.equal(f.calls.filter(c=>c.kind==='reviews'&&c.n===17).length,1);
+  assert.deepEqual(await readdir(join(f.workdir,'captures')),['batch-000001.json']);
+  const capture=await readFile(join(f.workdir,'captures','batch-000001.json')),token=await readFile(f.tokenFile);
+  assert(!capture.includes(token));assert(!plan.includes(token));
+  const before=f.calls.filter(c=>c.kind==='pull'&&c.n===9).length;
+  const done=result(await run(t,f,[...collect(f),'--max-source-retries','0']));assert.equal(done.complete,true);assert.equal(done.new_batches,1);
+  assert.equal(f.calls.filter(c=>c.kind==='pull'&&c.n===9).length,before);
+  assert((await readFile(join(f.workdir,'captures','batch-000001.json'))).equals(capture));
+  assert((await readFile(join(f.workdir,'plan.json'))).equals(plan));
+});
+test('actual SIGTERM during a collection retry wait preserves the plan and never publishes a partial capture',async t=>{
+  let child,enabled=false,killTimer;const f=await fixture(t,{alter:s=>{
+    if(enabled&&s.kind==='reviews'){
+      s.res.writeHead(429,{'retry-after':'1'});s.res.end('wait before retry');
+      killTimer=setTimeout(()=>child.kill('SIGTERM'),100);return false;
+    }
+  }});
+  t.after(()=>clearTimeout(killTimer));const plan=await readFile(join(f.workdir,'plan.json'));enabled=true;
+  const pending=start(t,f,[...collect(f),'--max-source-retries','1']);child=pending.child;
+  const stopped=await pending.finished;assert.equal(stopped.code,4);assert.equal(stopped.signal,null);assert.equal(stopped.stdout,'');
+  assert.equal(f.calls.filter(c=>c.kind==='reviews').length,1);
+  const status=result(await run(t,f,args(f,'status')));assert.equal(status.complete,false);assert.equal(status.checkpointed_batches,0);
+  assert.deepEqual(await readdir(join(f.workdir,'captures')),[]);assert((await readFile(join(f.workdir,'plan.json'))).equals(plan));
+});
 for(const signal of ['SIGTERM','SIGINT','SIGKILL'])test(`fresh process resumes after actual ${signal} without recapturing an earlier batch`,async t=>{
   let child,block=false,sent=false;
   const f=await fixture(t,{records:1,alter:s=>{if(block&&s.n===17&&s.kind==='reviews'){
@@ -125,6 +161,8 @@ test('closed CLI arguments and bad pins refuse before source reads',async t=>{
   for(const argv of [
     ['run','--workdir',f.workdir,'--confirm','0'.repeat(64)],
     [...collect(f),'--max-batches','01'],[...collect(f),'--max-batches','1e2'],[...collect(f),'--max-batches','0'],
+    [...collect(f),'--max-source-retries','11'],[...collect(f),'--max-source-retries','-1'],
+    [...args(f,'status'),'--max-source-retries','1'],
     [...collect(f),'--max-capture-bytes','1'],[...collect(f),'--endpoint','https://evil.test'],[...collect(f),'--confirm',f.prepared.plan_sha256],
     [...args(f,'batch'),'--batch','1'],['__proto__'],
   ]){const rejected=await run(t,f,argv);assert.equal(rejected.code,2);assert.equal(rejected.stdout,'');assert.equal(JSON.parse(rejected.stderr).mutation_submitted,false);}

@@ -49,7 +49,35 @@ is absent. A full comment page also triggers a probe when the advertised comment
 count indicates more records. Each probe spends the same request, byte and time
 budgets as the original read. Review IDs, reply IDs and inline comments’ parent
 review IDs retain their exact decimal values through capture and import.
-Source reads use the existing API version and source HTTP/byte/deadline limits. No automatic source retry, attachment download or fork traversal occurs.
+Source reads use the existing API version and source HTTP/byte/deadline limits.
+Attachment downloads and fork traversal remain outside capture.
+
+### Bounded source retries
+
+Capture accepts `--max-source-retries 0..10` (default **0**). Set an explicit
+allowance, for example `--max-source-retries 3`, to retry eligible GitHub GET
+responses through the existing shared source transport. The same option is
+available on repository discovery, `capture-batch`, and collection `run`.
+
+The allowance covers the entire capture, including both complete observations
+and every paginated stream. A collection run shares one allowance across all its
+batches; it does not replenish retries when a request, observation or batch
+finishes. Each retry repeats the exact GET URL and spends the original request
+budget. Decoded-byte limits and the overall command deadline still apply,
+including retry waits. `statistics.source_retries` reports the allowance spent.
+
+The shared transport recognizes HTTP 429, 502, 503 and 504, plus HTTP 403 only
+when rate-limit headers identify a limit. It honors `Retry-After` and the primary
+rate-limit reset time; a malformed delay, exhausted allowance, or delay that
+cannot fit the remaining deadline refuses. Cancellation interrupts the wait.
+Response bodies are cancelled before another attempt. Authentication failures,
+network exceptions, invalid JSON, changed source observations, unsafe pagination
+and body-cleanup failures are not retried.
+
+Retry policy is an invocation option, not captured content or a saved plan
+field. Identical source observations retain identical capture bytes and pins.
+The option is accepted only for source reads; native preparation, publication,
+recovery and explicit original-key retries retain their existing behavior.
 
 ## Prepare a native destination plan
 

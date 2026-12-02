@@ -9,6 +9,46 @@ import { recordDigest } from '../../scripts/lib/forge-operator-io.mjs';
 import { collectionFixture } from './github-pull-collection-fixture.mjs';
 
 const status=f=>inspectGithubPullCollection(f.status), data=(f,i=0)=>join(f.workdir,'captures',batchName(i)),record=(f,i=0)=>join(f.workdir,'journal',batchName(i));
+test('one source retry allowance spans all collection batches and preserves completed custody',async t=>{
+  let active=false;const failed=new Set();
+  const f=await collectionFixture(t,{records:1,alter:s=>{
+    if(active&&s.kind==='pull'&&!failed.has(s.n)) {
+      failed.add(s.n);s.res.writeHead(503,{'retry-after':'0'});s.res.end();return false;
+    }
+  }});
+  active=true;const before=f.calls.length;
+  await assert.rejects(collectGithubPulls({...f.run,maxSourceRetries:1}),e=>{
+    assert.equal(e.code,'github_import_source_http');assert.equal(e.status,503);
+    assert.equal(e.collection_progress.new_batches,1);assert.equal(e.collection_progress.statistics.source_retries,1);
+    assert.equal(e.collection_progress.statistics.requests,17);return true;
+  });
+  assert.equal(f.calls.length-before,17);assert.equal((await status(f)).checkpointed_batches,1);
+  assert.deepEqual(await readdir(join(f.workdir,'captures')),[batchName(0)]);
+  const retained=await readFile(data(f));
+  // An explicit new invocation has a fresh transport allowance; it still
+  // reuses the original plan and never reads the already checkpointed PR.
+  failed.delete(17);const resumedAt=f.calls.length;
+  const done=await collectGithubPulls({...f.run,maxSourceRetries:1});
+  assert.equal(done.complete,true);assert.equal(done.statistics.source_retries,1);assert.equal(done.statistics.requests,15);
+  assert(f.calls.slice(resumedAt).every(c=>c.kind==='repository'||c.n===17));assert((await readFile(data(f))).equals(retained));
+  const workdir=join(f.root,'retry-twin');
+  const prepared=await prepareGithubPullCollection({workdir,inventoryFile:f.inventoryFile,inventoryConfirm:f.inventory.sha256});
+  assert.equal(prepared.plan_sha256,f.prepared.plan_sha256);failed.clear();
+  const twin=await collectGithubPulls({...f.run,workdir,maxSourceRetries:2});
+  assert.equal(twin.complete_sha256,done.complete_sha256);assert.equal(twin.statistics.source_retries,2);
+  assert.equal(twin.statistics.requests,30);
+});
+test('source retry validation precedes the completed collection offline path',async t=>{
+  const f=await collectionFixture(t),done=await collectGithubPulls(f.run),before=f.calls.length;
+  const completion=await readFile(join(f.workdir,'complete.json'));await unlink(f.tokenFile);await f.close();
+  for(const maxSourceRetries of [-1,11,1.5,'1',false,NaN,Infinity]) {
+    await assert.rejects(collectGithubPulls({...f.status,maxSourceRetries}),e=>e.code==='github_pull_number');
+  }
+  const same=await collectGithubPulls({...f.status,maxSourceRetries:10});
+  assert.equal(same.complete_sha256,done.complete_sha256);assert.equal(same.network_accessed,false);
+  assert.deepEqual(same.statistics,{requests:0,read_bytes:0,source_retries:0});
+  assert.equal(f.calls.length,before);assert((await readFile(join(f.workdir,'complete.json'))).equals(completion));
+});
 test('collection resumes batch boundaries without recapturing verified data',async t=>{
   const f=await collectionFixture(t,{pulls:[9,17,23],records:1});const initial=f.calls.length;
   assert.equal(f.prepared.complete,false);assert.equal(f.prepared.total_batches,3);assert.equal(f.prepared.network_accessed,false);
@@ -133,7 +173,8 @@ test('directory replacement during collection refuses before publishing into the
 });
 test('invalid run options do not contact the source or mutate the plan',async t=>{
   const f=await collectionFixture(t),n=f.calls.length,b=await readFile(join(f.workdir,'plan.json'));
-  for(const extra of [{maxBatches:0},{maxRequests:0},{maxCaptureBytes:L.bytes},{repository:'elsewhere/repo'},{confirm:'0'.repeat(64)}])await assert.rejects(collectGithubPulls({...f.run,...extra}));
+  for(const extra of [{maxBatches:0},{maxRequests:0},{maxSourceRetries:-1},{maxSourceRetries:11},
+    {maxSourceRetries:'1'},{maxCaptureBytes:L.bytes},{repository:'elsewhere/repo'},{confirm:'0'.repeat(64)}])await assert.rejects(collectGithubPulls({...f.run,...extra}));
   assert.equal(f.calls.length,n);assert((await readFile(join(f.workdir,'plan.json'))).equals(b));
 });
 test('offline batch selection binds complete content and computes disjoint exact u64 destinations',async t=>{

@@ -8,6 +8,46 @@ import { recordDigest } from '../../scripts/lib/forge-operator-io.mjs';
 import { inventoryPeer, REPO, TOKEN } from './github-pull-inventory-fixture.mjs';
 
 const population=n=>Array.from({length:n},(_,i)=>i+1);
+test('discovery and pinned batch capture retry the same later page without duplicate records',async t=>{
+  const failed=new Set();
+  const f=await inventoryPeer(t,{pulls:population(101),records:101,alter:s=>{
+    if(s.page===2&&['listing','reviews'].includes(s.kind)&&!failed.has(s.kind)) {
+      failed.add(s.kind);s.res.writeHead(s.kind==='listing'?429:503,{'retry-after':'0'});s.res.end();return false;
+    }
+  }});
+  const inventory=await discoverGithubPulls({...f.options,batchSize:1,maxSourceRetries:1});
+  assert.equal(inventory.inventory.pulls.length,101);assert.equal(inventory.statistics.source_retries,1);
+  const listing=f.calls.filter(c=>c.kind==='listing'&&c.page===2);
+  assert.equal(listing.length,3);assert.deepEqual(listing[0],listing[1]);
+  const captured=await captureGithubPullBatch({inventory:inventory.inventory,confirm:inventory.sha256,batch:1,
+    fetchImpl:f.fetchImpl,token:TOKEN,maxSourceRetries:1});
+  assert.equal(captured.capture.pulls.length,1);assert.equal(captured.capture.pulls[0].reviews.length,101);
+  assert.equal(new Set(captured.capture.pulls[0].reviews.map(r=>r.id)).size,101);
+  assert.equal(captured.statistics.source_retries,1);
+  const reviews=f.calls.filter(c=>c.kind==='reviews'&&c.page===2);
+  assert.equal(reviews.length,3);assert.deepEqual(reviews[0],reviews[1]);
+  const exact=await captureGithubPullBatch({inventory:inventory.inventory,confirm:inventory.sha256,batch:1,fetchImpl:f.fetchImpl});
+  assert(captured.bytes.equals(exact.bytes));assert.equal(captured.sha256,exact.sha256);
+});
+test('discovery shares its source retry allowance between membership observations',async t=>{
+  for(const allowance of [1,2]) {
+    let listings=0;
+    const f=await inventoryPeer(t,{alter:s=>{
+      if(s.kind==='listing'&&[1,3].includes(++listings)) {
+        s.res.writeHead(503,{'retry-after':'0'});s.res.end();return false;
+      }
+    }});
+    if(allowance===1) {
+      await assert.rejects(discoverGithubPulls({...f.options,maxSourceRetries:allowance}),
+        e=>e.code==='github_import_source_http'&&e.status===503);
+      assert.equal(f.calls.length,6);
+    } else {
+      const result=await discoverGithubPulls({...f.options,maxSourceRetries:allowance});
+      assert.equal(result.inventory.pulls.length,2);assert.equal(result.statistics.requests,8);
+      assert.equal(result.statistics.source_retries,2);
+    }
+  }
+});
 test('inventory source peer retires an actual Fetch-blocked ephemeral allocation',async t=>{
   // Occupy the first candidate ourselves unless another session already does.
   // Neither case permits contacting, closing or stealing that other listener.
@@ -116,7 +156,8 @@ test('cumulative request and population limits refuse before extra reads',async 
 });
 test('discovery validates limits and selectors before any source work',async t=>{
   const f=await inventoryPeer(t);
-  for(const extra of [{maxPulls:10001},{batchSize:0},{maxRequests:0},{maxReadBytes:0},{repository:'../repo'},{endpoint:'https://evil.test'}])
+  for(const extra of [{maxPulls:10001},{batchSize:0},{maxRequests:0},{maxReadBytes:0},
+    {maxSourceRetries:-1},{maxSourceRetries:11},{maxSourceRetries:'1'},{repository:'../repo'},{endpoint:'https://evil.test'}])
     await assert.rejects(discoverGithubPulls({...f.options,...extra}));
   assert.equal(f.calls.length,0);
 });

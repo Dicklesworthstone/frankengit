@@ -76,11 +76,12 @@ function listed(value, source) {
   return { number, id };
 }
 export async function discoverGithubPulls(raw) {
-  fields(raw, ['repository','batchSize','maxPulls','token','signal','timeoutMs','maxReadBytes','maxRequests','fetchImpl'], ['repository']);
+  fields(raw, ['repository','batchSize','maxPulls','token','signal','timeoutMs','maxReadBytes','maxRequests','maxSourceRetries','fetchImpl'], ['repository']);
   const repository = githubRepository(raw.repository), batchSize = integer(raw.batchSize ?? 25, 1, L.batchSize),
     maxPulls = integer(raw.maxPulls ?? L.pulls, 1, L.pulls);
   const source = createGithubSource({ token:raw.token??null, signal:raw.signal, timeoutMs:raw.timeoutMs??300000,
-    maxReadBytes:raw.maxReadBytes??64*1024*1024, maxRequests:raw.maxRequests??4096, fetchImpl:raw.fetchImpl??globalThis.fetch });
+    maxReadBytes:raw.maxReadBytes??64*1024*1024, maxRequests:raw.maxRequests??4096,
+    maxSourceRetries:raw.maxSourceRetries??0, fetchImpl:raw.fetchImpl??globalThis.fetch });
   async function identity() {
     const { value } = await source.get(`/repos/${repository}`);
     const selected = { id:githubIdentity(value?.id), full_name:githubRepository(value?.full_name) };
@@ -121,9 +122,9 @@ export async function discoverGithubPulls(raw) {
   } finally { source.close(); }
 }
 export async function captureGithubPullBatch(raw) {
-  fields(raw, ['inventory','confirm','batch','token','signal','timeoutMs','maxReadBytes','maxRequests','fetchImpl'], ['inventory','confirm','batch']);
+  fields(raw, ['inventory','confirm','batch','token','signal','timeoutMs','maxReadBytes','maxRequests','maxSourceRetries','fetchImpl'], ['inventory','confirm','batch']);
   const selected = selectGithubPullBatch(raw.inventory, raw.confirm, raw.batch);
-  const config = Object.fromEntries(['token','signal','timeoutMs','maxReadBytes','maxRequests','fetchImpl']
+  const config = Object.fromEntries(['token','signal','timeoutMs','maxReadBytes','maxRequests','maxSourceRetries','fetchImpl']
     .filter(k => Object.hasOwn(raw,k)).map(k => [k,raw[k]]));
   const captured = await captureGithubPulls({ ...config, repository:selected.source.full_name, numbers:selected.numbers,
     expectedSelection:{source:selected.source,pulls:selected.pulls} });

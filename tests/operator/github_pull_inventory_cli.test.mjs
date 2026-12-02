@@ -66,12 +66,32 @@ test('real CLI discovers, inspects a pin and writes an ordinary migration captur
   const parsed=parseGithubPullCapture(await readFile(f.capture));assert.equal(parsed.pulls[0].pull.number,17);assert.equal(parsed.pulls[0].inline.length,1);
   await p.close();await unlink(f.token);assert.equal(value(await run(t,f,p,['inspect','--inventory',f.inventory,'--confirm',d.inventory_sha256])).pulls,2);
 });
+test('CLI discovery and selected-batch capture each expose bounded source retries without changing saved pins',async t=>{
+  const f=await files(t);let phase='discover',failed=false;
+  const p=await inventoryPeer(t,{records:1,alter:s=>{
+    if(!failed&&((phase==='discover'&&s.kind==='listing')||(phase==='capture'&&s.kind==='reviews'))){
+      failed=true;s.res.writeHead(phase==='discover'?429:503,{'retry-after':'0'});s.res.end('retry this source read');return false;
+    }
+  }});
+  const d=value(await run(t,f,p,[...discover(f),'--max-source-retries','1']));assert.equal(p.calls.length,7);
+  const listing=p.calls.findIndex(c=>c.kind==='listing');assert.equal(p.calls[listing].path,p.calls[listing+1].path);
+  const inventory=await readFile(f.inventory),count=p.calls.length;phase='capture';failed=false;
+  const c=value(await run(t,f,p,[...captured(f,d.inventory_sha256),'--max-source-retries','1']));
+  assert.equal(c.pulls,1);assert.equal(p.calls.length-count,15);
+  const review=p.calls.findIndex((call,index)=>index>=count&&call.kind==='reviews');assert.equal(p.calls[review].path,p.calls[review+1].path);
+  assert((await readFile(f.inventory)).equals(inventory));
+  const capture=await readFile(f.capture);assert.equal(parseGithubPullCapture(capture).pulls[0].pull.number,17);
+  assert(!inventory.includes(Buffer.from(TOKEN)));assert(!capture.includes(Buffer.from(TOKEN)));
+  await p.close();assert.equal(value(await run(t,f,p,['inspect','--inventory',f.inventory,'--confirm',d.inventory_sha256])).network_accessed,false);
+});
 test('CLI refuses bad pin, duplicate flags, unsupported source override and decimal aliases before HTTP',async t=>{
   const f=await files(t),p=await inventoryPeer(t),d=value(await run(t,f,p,discover(f))),count=p.calls.length;
   for(const args of [
     ['inspect','--inventory',f.inventory,'--confirm','0'.repeat(64)],
     [...captured(f,d.inventory_sha256),'--batch','1'],[...captured(f,d.inventory_sha256),'--endpoint','https://evil.test'],
     [...discover(f),'--max-requests','1e2'],[...discover(f),'--batch-size','01'],
+    [...discover(f),'--max-source-retries','11'],[...captured(f,d.inventory_sha256),'--max-source-retries','01'],
+    ['inspect','--inventory',f.inventory,'--confirm',d.inventory_sha256,'--max-source-retries','1'],
     ['capture-batch','--inventory',f.inventory,'--confirm',d.inventory_sha256,'--batch','0','--out',f.capture],['__proto__'],
   ]){const r=await run(t,f,p,args);assert.equal(r.code,2);assert.equal(r.stdout,'');assert.equal(JSON.parse(r.stderr).mutation_submitted,false);}
   assert.equal(p.calls.length,count);

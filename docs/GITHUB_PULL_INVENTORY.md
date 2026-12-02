@@ -69,8 +69,13 @@ Discovery is bounded to 10,000 PRs and a 1 MiB inventory. `--max-pulls` can lowe
 the population limit. Batch size is 1–100 (default 25). The existing shared source
 transport bounds each response to 8 MiB, requests to 4,096 and total decoded
 response bytes to 64 MiB by default (at most 256 MiB). `--max-requests` and
-`--max-read-bytes` select those request/byte limits. Source HTTP reads never retry
-automatically. The 1–300,000 ms command deadline includes private-file validation,
+`--max-read-bytes` select those request/byte limits. Discovery and `capture-batch`
+also accept `--max-source-retries` 0–10 (default 0). The explicit allowance is
+shared across both observations and all pages, and each retry spends the same
+request allowance. The existing source transport retries only eligible GET
+responses and honors server delays, cancellation and the remaining deadline;
+see [bounded source retries](GITHUB_PULL_MIGRATION.md#bounded-source-retries).
+The 1–300,000 ms command deadline includes private-file validation,
 source reads, output publication and bounded output. SIGTERM/SIGINT cancel source
 work. No source token is printed, stored in a capture/inventory, accepted as an
 argument value or sent to a pagination-selected foreign origin.
@@ -88,7 +93,7 @@ potentially published custody/output. A broken output pipe retains the original
 pin in its diagnostic rather than repeating source requests.
 
 Library callers may use `createGithubPullCaptureSession`. One owner has a single
-HTTP/deadline/decoded-byte allowance across all its sequential captures. Overlap
+HTTP/deadline/decoded-byte/retry allowance across all its sequential captures. Overlap
 refuses, and a failed network capture closes the owner. `captureGithubPulls`
 remains compatible and delegates to this same implementation. An optional
 `expectedSelection` binds `{source:{id,full_name},pulls:[{number,id}]}`; it is
@@ -121,6 +126,6 @@ remains partial; this inventory does not establish canonical forge history.
 For a whole inventory, use the [restartable collection workflow](GITHUB_PULL_COLLECTION.md)
 instead of manually tracking separate `capture-batch` files. It retains the pinned
 inventory, validates every completed capture/checkpoint on restart, shares one
-source request/byte budget across each invocation, and publishes a final content
+source request/byte/retry budget across each invocation, and publishes a final content
 commitment only when all batches are captured. It never changes an existing
 native destination plan or claims an atomic GitHub snapshot.

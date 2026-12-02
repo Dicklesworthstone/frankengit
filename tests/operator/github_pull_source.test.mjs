@@ -1,7 +1,91 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { captureGithubPulls,parseGithubPullCapture,githubPullCaptureBytes,encodeGithubPulls,GITHUB_PULL_LIMITS as L } from '../../scripts/lib/github-pull-source.mjs';
+import { captureGithubPulls,createGithubPullCaptureSession,parseGithubPullCapture,githubPullCaptureBytes,encodeGithubPulls,GITHUB_PULL_LIMITS as L } from '../../scripts/lib/github-pull-source.mjs';
 import { githubPeer,REPO,TOKEN,AT } from './github-pull-fixture.mjs';
+
+test('explicit source retries finish the same PR capture after a transient response',async t=>{
+  const reference=await githubPeer(t),expected=await captureGithubPulls(reference.options);
+  for(const status of [429,503]) {
+    let limited=false;
+    const f=await githubPeer(t,{alter:s=>{
+      if(s.kind==='reviews'&&!limited) {
+        limited=true;s.res.writeHead(status,{'content-type':'application/json','retry-after':'0'});
+        s.res.end('{}');return false;
+      }
+    }});
+    const result=await captureGithubPulls({...f.options,maxSourceRetries:1});
+    assert(result.bytes.equals(expected.bytes));assert.equal(result.sha256,expected.sha256);
+    assert.equal(result.statistics.requests,expected.statistics.requests+1);assert.equal(result.statistics.source_retries,1);
+    assert.equal(result.statistics.read_bytes,expected.statistics.read_bytes);
+    assert.deepEqual(f.calls[3],f.calls[4]);assert.equal(result.mutation_submitted,false);
+  }
+});
+
+test('source retries stay disabled by default and an explicit zero',async t=>{
+  for(const retry of [{},{maxSourceRetries:0}]) {
+    const f=await githubPeer(t,{alter:s=>{
+      if(s.kind==='reviews'){s.res.writeHead(503,{'retry-after':'0'});s.res.end();return false;}
+    }});
+    await assert.rejects(captureGithubPulls({...f.options,...retry}),e=>e.code==='github_import_source_http'&&e.status===503);
+    assert.equal(f.calls.length,4);
+  }
+});
+
+test('source retry allowance is shared across both observations and failure closes the owner',async t=>{
+  for(const allowance of [1,2]) {
+    let repositories=0;
+    const f=await githubPeer(t,{alter:s=>{
+      if(s.kind==='repository'&&[1,4].includes(++repositories)) {
+        s.res.writeHead(503,{'retry-after':'0'});s.res.end();return false;
+      }
+    }}),owner=createGithubPullCaptureSession({repository:REPO,token:TOKEN,fetchImpl:f.fetchImpl,maxSourceRetries:allowance});
+    t.after(owner.close);
+    if(allowance===1) {
+      await assert.rejects(owner.capture([9]),e=>e.code==='github_import_source_http'&&e.status===503);
+      assert.equal(f.calls.length,9);
+      await assert.rejects(owner.capture([9]),/session_closed/);assert.equal(f.calls.length,9);
+    } else {
+      const captured=await owner.capture([9]);assert.equal(captured.statistics.source_retries,2);
+      assert.equal(captured.statistics.requests,16);assert.equal(captured.capture.pulls.length,1);
+    }
+  }
+});
+
+test('source retries do not renew request or decoded-byte budgets',async t=>{
+  const clean=await githubPeer(t),expected=await captureGithubPulls(clean.options);
+  for(const [limit,pattern] of [[{maxRequests:14},/request_limit/],[{maxReadBytes:expected.statistics.read_bytes-1},/read_bytes/]]) {
+    let limited=false;
+    const f=await githubPeer(t,{alter:s=>{
+      if(s.kind==='reviews'&&!limited){limited=true;s.res.writeHead(503,{'retry-after':'0'});s.res.end();return false;}
+    }});
+    await assert.rejects(captureGithubPulls({...f.options,maxSourceRetries:1,...limit}),pattern);
+    assert.equal(f.calls.length,limit.maxRequests??15);
+  }
+});
+
+test('source retry bounds are validated before any HTTP request',async t=>{
+  const f=await githubPeer(t);
+  for(const maxSourceRetries of [-1,11,1.5,'1',false,NaN,Infinity]) {
+    await assert.rejects(captureGithubPulls({...f.options,maxSourceRetries}),/source_retries/);
+  }
+  assert.equal(f.calls.length,0);
+});
+
+test('source retry waits respect caller cancellation and the original deadline',async t=>{
+  for(const cancelled of [false,true]) {
+    const stop=new AbortController();
+    const f=await githubPeer(t,{alter:s=>{
+      if(s.kind==='reviews') {
+        s.res.writeHead(429,{'retry-after':cancelled?'1':'60'});s.res.end();
+        if(cancelled)setTimeout(()=>stop.abort(),20);
+        return false;
+      }
+    }});
+    await assert.rejects(captureGithubPulls({...f.options,maxSourceRetries:1,timeoutMs:2000,signal:stop.signal}),
+      e=>cancelled?e.name==='AbortError':e.code==='github_import_source_http'&&e.status===429);
+    assert.equal(f.calls.length,4);
+  }
+});
 
 test('captures all three discussion/review streams through actual bounded source transport',async t=>{
   const f=await githubPeer(t),r=await captureGithubPulls(f.options),e=r.capture.pulls[0];

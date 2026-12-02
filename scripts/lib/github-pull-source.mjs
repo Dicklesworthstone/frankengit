@@ -156,15 +156,16 @@ function expectedSelection(raw, selectedNumbers, repository) {
   });
   return { source: selected, pulls };
 }
-const SESSION_FIELDS = ['repository', 'token', 'signal', 'timeoutMs', 'maxReadBytes', 'maxRequests', 'fetchImpl'];
+const SESSION_FIELDS = ['repository', 'token', 'signal', 'timeoutMs', 'maxReadBytes', 'maxRequests', 'maxSourceRetries', 'fetchImpl'];
 
-// One deadline and HTTP/response-byte allowance spans every batch in this owner.
+// One deadline and HTTP/response-byte/retry allowance spans every batch in this owner.
 // No transport supplied by a capture file and no budget renewal between batches.
 export function createGithubPullCaptureSession(raw) {
   pullSourceFields(raw, SESSION_FIELDS, ['repository']);
   const repository = githubRepository(raw.repository);
   const owner = createGithubSource({ token: raw.token ?? null, signal: raw.signal, timeoutMs: raw.timeoutMs ?? 300000,
-    maxReadBytes: raw.maxReadBytes ?? 64*1024*1024, maxRequests: raw.maxRequests ?? 4096, fetchImpl: raw.fetchImpl ?? globalThis.fetch });
+    maxReadBytes: raw.maxReadBytes ?? 64*1024*1024, maxRequests: raw.maxRequests ?? 4096,
+    maxSourceRetries: raw.maxSourceRetries ?? 0, fetchImpl: raw.fetchImpl ?? globalThis.fetch });
   const repoPath = `/repos/${repository}`;
   let busy = false, closed = false;
   const close = () => { closed = true; owner.close(); };

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { absentRecord, saveOperatorRecord, readPrivateOperatorFile } from './forge-operator-io.mjs';
 import { parseGithubPullInventory, GITHUB_PULL_INVENTORY_LIMITS as I } from './github-pull-inventory.mjs';
 import { createGithubPullCaptureSession } from './github-pull-source.mjs';
+import { SOURCE_RETRY_LIMIT } from './github-source-http.mjs';
 import { fields, integer, fail, encode, hash, COLLECTION_LIMITS as L, collectionPath, collectionPin, collectionDirectory,
   outsideWorktree, syncCollectionDirectory, collectionLifetime, collectionPlan, collectionRead, batchName,
   loadGithubPullCollection, collectionSelection, collectionCapture, collectionCheckpoint, completeCollectionBytes,
@@ -36,9 +37,10 @@ export async function inspectGithubPullCollection(raw) {
   finally{life.close();}
 }
 export async function collectGithubPulls(raw) {
-  fields(raw,['workdir','confirm','tokenFile','maxBatches','maxRequests','maxReadBytes','timeoutMs','signal','fetchImpl'],['workdir','confirm']);
+  fields(raw,['workdir','confirm','tokenFile','maxBatches','maxRequests','maxReadBytes','maxSourceRetries','timeoutMs','signal','fetchImpl'],['workdir','confirm']);
   const o={...raw,workdir:collectionPath(raw.workdir),confirm:collectionPin(raw.confirm)};
   const maximum=integer(o.maxBatches??5,1,I.pulls),maxRequests=integer(o.maxRequests??4096,1,4096),maxReadBytes=integer(o.maxReadBytes??64*1024*1024,1,256*1024*1024);
+  const maxSourceRetries=integer(o.maxSourceRetries??0,0,SOURCE_RETRY_LIMIT);
   const life=collectionLifetime(o);let loaded,owner,done=0;
   try {
     loaded=await loadGithubPullCollection(o.workdir,o.confirm,life,true);
@@ -49,7 +51,7 @@ export async function collectGithubPulls(raw) {
         try{token=bytes.toString('utf8').replace(/\n$/,'');if(!/^[A-Za-z0-9_]{1,255}$/.test(token))fail('collection_token');}finally{bytes.fill(0);}
       }
       owner=createGithubPullCaptureSession({repository:loaded.inventory.source.full_name,token,signal:life.signal,
-        timeoutMs:life.remaining(),maxRequests,maxReadBytes,...(o.fetchImpl===undefined?{}:{fetchImpl:o.fetchImpl})});
+        timeoutMs:life.remaining(),maxRequests,maxReadBytes,maxSourceRetries,...(o.fetchImpl===undefined?{}:{fetchImpl:o.fetchImpl})});
       while(done<maximum&&(loaded.tail||loaded.rows.length<loaded.plan.batches)) {
         life.check();const index=loaded.tail?loaded.tail.index:loaded.rows.length,selected=collectionSelection(loaded,index);
         const result=await owner.capture(selected.pulls.map(r=>r.number),{expectedSelection:selected});

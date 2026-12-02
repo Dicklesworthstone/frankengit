@@ -13,10 +13,12 @@ const HELP = `usage: node scripts/discover_github_pulls.mjs discover --repositor
        node scripts/discover_github_pulls.mjs inspect --inventory PRIVATE_FILE --confirm INVENTORY_SHA256 [--batch N]
        node scripts/discover_github_pulls.mjs capture-batch --inventory PRIVATE_FILE --confirm INVENTORY_SHA256 --batch N --out NEW_CAPTURE
 All: [--timeout-ms 1..300000]. Source reads: [--token-file PRIVATE_TOKEN]
-[--max-requests 1..4096] [--max-read-bytes 1..268435456].
+[--max-requests 1..4096] [--max-read-bytes 1..268435456] [--max-source-retries 0..10].
 discover: [--batch-size 1..100] (default 25), [--max-pulls 1..10000].
 Membership and partition are pinned, not an atomic GitHub snapshot. Captures retain
-all existing per-batch limits. No native mutation, automatic retry or source URL override.
+all existing per-batch limits. Source retries default to 0; an explicit allowance
+is shared across both observations within the request/byte/deadline bounds.
+Only eligible source GET failures retry. No native mutation or source URL override.
 Use the resulting ordinary capture with migrate_github_pulls.mjs prepare.
 Exit 0: success; 2: refusal; 4: retained/potentially published custody or output error.`;
 const fail = code => { throw operatorError(`github_pull_inventory_${code}`); };
@@ -34,7 +36,7 @@ function parse(args) {
   };
   if (!Object.hasOwn(definitions,operation)) fail('command');
   const [required, optional] = definitions[operation], allowed = new Set([...required,...optional,'--timeout-ms',
-    ...(operation==='inspect'?[]:['--token-file','--max-requests','--max-read-bytes'])]), flags = new Map();
+    ...(operation==='inspect'?[]:['--token-file','--max-requests','--max-read-bytes','--max-source-retries'])]), flags = new Map();
   for (let i=1;i<args.length;) {
     const key=args[i++], value=args[i++];
     if (!allowed.has(key) || flags.has(key) || value===undefined || value.startsWith('--')) fail('arguments');
@@ -97,6 +99,7 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
       }
       const options={token,signal:combined,timeoutMs:remaining(),
         ...(f.has('--max-requests')?{maxRequests:decimal(f.get('--max-requests'))}:{}),
+        ...(f.has('--max-source-retries')?{maxSourceRetries:decimal(f.get('--max-source-retries'))}:{}),
         ...(f.has('--max-read-bytes')?{maxReadBytes:decimal(f.get('--max-read-bytes'))}:{})};
       const captured=operation==='discover'?await discoverGithubPulls({...options,repository:f.get('--repository'),
         ...(f.has('--batch-size')?{batchSize:decimal(f.get('--batch-size'))}:{}),...(f.has('--max-pulls')?{maxPulls:decimal(f.get('--max-pulls'))}:{})})

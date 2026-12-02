@@ -20,7 +20,9 @@ const HELP=`usage: node scripts/migrate_github_pulls.mjs capture --repository OW
        node scripts/migrate_github_pulls.mjs inspect|status --workdir JOB --confirm PLAN_SHA256
        node scripts/migrate_github_pulls.mjs run|recover --workdir JOB --confirm PLAN_SHA256 [--token-file NATIVE_TOKEN] [--ca-file PRIVATE_PEM] [--max-operations 1..8192]
        node scripts/migrate_github_pulls.mjs requirements --workdir JOB --confirm PLAN_SHA256 --principal HEX32 --out NEW_BRANCH_SELECTION
-capture: [--max-requests 1..4096] [--max-read-bytes 1..268435456]
+capture: [--max-requests 1..4096] [--max-read-bytes 1..268435456] [--max-source-retries 0..10]
+Source retries default to 0; an explicit allowance is shared across both observations.
+Only eligible source GET failures retry, within the original request/byte/deadline bounds.
 run: [--retry-key ORIGINAL_PENDING_KEY]; all: [--timeout-ms 1..300000]
 Two equal GitHub observations are NOT an atomic snapshot. Quiesce source edits.
 Preparation retains original native open/comment/close requests; reviews become
@@ -37,7 +39,7 @@ Exit 0: success (inspect/status may report incomplete); 1: native refusal;
 function options(args){
   if(!Array.isArray(args)||args.length>230||args.some(v=>typeof v!=='string'||v.length>4096)||args.reduce((n,s)=>n+s.length,0)>32768)throw operatorError('github_pull_arguments');
   const operation=args[0],definitions={
-    capture:[['--repository','--pull','--out'],['--token-file','--max-requests','--max-read-bytes']],
+    capture:[['--repository','--pull','--out'],['--token-file','--max-requests','--max-read-bytes','--max-source-retries']],
     'inspect-capture':[['--capture','--confirm'],[]],
     prepare:[['--capture','--capture-confirm','--selection','--workdir','--token-file'],[]],
     'prepare-begin':[['--capture','--capture-confirm','--selection','--workdir','--token-file'],[]],
@@ -96,6 +98,7 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
       }
       const captured=await captureGithubPulls({repository:f.get('--repository'),numbers:o.numbers,token,signal:combined,timeoutMs:remaining(),
         ...(f.has('--max-requests')?{maxRequests:decimal(f.get('--max-requests'))}:{}),
+        ...(f.has('--max-source-retries')?{maxSourceRetries:decimal(f.get('--max-source-retries'))}:{}),
         ...(f.has('--max-read-bytes')?{maxReadBytes:decimal(f.get('--max-read-bytes'))}:{})});
       pending={path,capture_sha256:captured.sha256};check();await saveOperatorRecord(path,captured.bytes,check);
       result={type:'github_pull_capture_saved',...pending,pulls:captured.capture.pulls.length,statistics:captured.statistics,

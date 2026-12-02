@@ -53,7 +53,7 @@ Each batch uses the existing capture algorithm and unchanged v1 format. It
 checks repository identity and every selected PR number/ID against the original
 inventory, brackets metadata and complete discussion/review/inline streams, and
 requires two equal complete observations. The same capture owner shares its
-HTTP request, decoded-response-byte and deadline allowance across all batches
+HTTP request, decoded-response-byte, retry and deadline allowance across all batches
 within an invocation. It never renews that allowance merely because a batch
 finished. A new explicit invocation has a new network allowance; saved capture
 bytes and record counts remain cumulative across the entire collection.
@@ -177,8 +177,15 @@ final descriptor, and at most 10,000 checkpoints of 1 KiB each. These counts cov
 file contents, not filesystem block overhead. One invocation accepts
 `--max-requests` 1–4,096 and `--max-read-bytes` 1–256 MiB (default 64 MiB), sharing
 those bounds across all batch captures. An individual response retains the
-existing 8 MiB ceiling. There is no automatic source HTTP retry or custom source
-endpoint. All commands accept `--timeout-ms` 1–300,000, including local preflight,
+existing 8 MiB ceiling. `run --max-source-retries` 0–10 (default 0) explicitly
+permits bounded source GET retries through the same owner. The allowance is shared
+across all observations and batches in that invocation; a retry still spends the
+request budget and waits within the existing deadline. It does not recapture an
+earlier checkpointed batch or renew an exhausted allowance at a batch boundary.
+See [bounded source retries](GITHUB_PULL_MIGRATION.md#bounded-source-retries) for
+eligible responses and delay/cancellation behavior. Retry policy is not stored
+in the collection plan, and it never changes saved capture bytes or native keys.
+There is no custom source endpoint. All commands accept `--timeout-ms` 1–300,000, including local preflight,
 readback and bounded output; native destination operations are never started.
 
 Exit **0** means the selected operation succeeded. Preparation/status can succeed
