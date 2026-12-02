@@ -6,22 +6,43 @@ import { recovery, base64, fromBase64, receiptScope, RECEIPT_LIMIT } from './pul
 import { coordinates, sourceUpload, publication, retryKey, matchReference } from './source-edit-protocol.mjs';
 import { replayCommand, replayPrepared, replayInspected, resolutionChoices, resolutionUpload, PREPARE_LIMIT } from './replay-protocol.mjs';
 export class ReplayClient {
-  #transport; #scope = null; #selection = null; #report = null; #command = null; #direction = null;
+  #transport; #recoveryPrincipal = null; #scope = null; #selection = null; #report = null; #command = null; #direction = null;
   #artifact = null; #pending = null; #busy = false; #serial = 0;
   constructor(options) { this.#transport = new Transport({ ...options, pageSuffix: '/ui/replay/' }); }
   get connected() { return this.#transport.connected; }
+  get recoveryOnly() { return this.#recoveryPrincipal !== null; }
+  get recoveryPrincipal() { return this.#recoveryPrincipal; }
   get busy() { return this.#busy; }
   get selection() { return this.#selection && copy(this.#selection); }
   get report() { return this.#report && copy(this.#report); }
   get candidate() { const a = this.#artifact; return a && copy({ fields: a.fields, direction: a.direction, metadata: a.metadata, inspection: a.inspection, bundleBytes: a.bundle.length, sha256: a.sha256 }); }
   get pending() { const p = this.#pending; return p && copy({ fields: p.fields, scope: p.scope, key: p.key, sent: p.sent, exported: p.exported, observedTx: p.observedTx, observedPrincipal: p.observedPrincipal }); }
-  async connect(token) { this.disconnect(); await this.#transport.connect(token, this.#pending?.fingerprint ?? null); }
-  disconnect() { this.cancel(); this.#transport.disconnect(); this.#scope = null; }
+  async connect(token, options = {}) {
+    this.disconnect();
+    keys(options, ['recoveryOnly', 'originalPrincipal']);
+    const recovering = options.recoveryOnly === undefined ? false : options.recoveryOnly;
+    if (typeof recovering !== 'boolean' || (!recovering && options.originalPrincipal !== undefined)) fail('Choose an explicit recovery-only connection.');
+    const expected = recovering ? principal(options.originalPrincipal) : null;
+    if (expected && this.#pending?.observedPrincipal && expected !== this.#pending.observedPrincipal) fail('Selected original principal conflicts with the retained observation.');
+    // Outcome namespaces follow the authenticated principal. Capture the
+    // independently selected original identity before token hashing can yield;
+    // the replacement credential never receives an original-token resend path.
+    this.#recoveryPrincipal = expected;
+    const selected = expected && this.#pending ? { key: this.#pending.key, principal: expected } : null;
+    const connecting = this.#transport.connect(token, this.#pending?.fingerprint ?? null, selected);
+    const serial = this.#serial, epoch = this.#transport.epoch;
+    await connecting; this.#check(serial, epoch);
+  }
+  disconnect() { this.#recoveryPrincipal = null; this.cancel(); this.#transport.disconnect(); this.#scope = null; }
   invalidate() { this.#serial++; this.#transport.cancelReads(); this.#artifact = null; this.#report = null; this.#command = null; this.#direction = null; }
   cancel() { this.invalidate(); this.#selection = null; }
   #check(serial, epoch) { if (!this.connected || serial !== this.#serial || epoch !== this.#transport.epoch) fail('Replay cancelled or replaced.'); }
   #noPending() { if (this.#pending) fail('Resolve the original saved publication first.'); }
-  async #exclusive(work) {
+  #ordinary() {
+    if (this.recoveryOnly) fail('Recovery-only connection cannot read, prepare, discard or resend mutations. Reconnect explicitly for ordinary work.');
+  }
+  async #exclusive(work, recoveryAllowed = false) {
+    if (!recoveryAllowed) this.#ordinary();
     if (this.#busy || !this.connected) fail('Connect first and finish the current operation.');
     this.#busy = true; try { return await work(); } finally { this.#busy = false; }
   }
@@ -93,7 +114,7 @@ export class ReplayClient {
       return this.pending;
     });
   }
-  discardUnsent() { if (this.#busy || !this.#pending || this.#pending.sent || this.#pending.exported) fail('Only unsent, unexported work can be discarded.'); this.#pending = null; }
+  discardUnsent() { this.#ordinary(); if (this.#busy || !this.#pending || this.#pending.sent || this.#pending.exported) fail('Only unsent, unexported work can be discarded.'); this.#pending = null; }
   #settle(result, p) {
     if (p !== this.#pending) fail('Original replay publication changed.');
     if (result.terminal) { this.#pending = null; this.cancel(); }
@@ -112,10 +133,12 @@ export class ReplayClient {
   }
   async recover() {
     return this.#exclusive(async () => {
-      const p = this.#pending; if (!p || p.fingerprint !== this.#transport.fingerprint) fail('Restore the original request and credential.');
+      const p = this.#pending; if (!p) fail('No original request is available to recover.');
+      if (!this.recoveryOnly && p.fingerprint !== this.#transport.fingerprint) fail('Use the original request credential.');
+      if (this.recoveryOnly && p.observedPrincipal && p.observedPrincipal !== this.#recoveryPrincipal) fail('Original recovery principal changed.');
       const { value } = await this.#transport.request('outcomes', { method: 'POST', key: p.key, maximum: 32 * 1024, read: false });
       return this.#settle(recovery(value, p), p);
-    });
+    }, true);
   }
   exportReceipt() {
     if (this.#busy || !this.#pending) fail('No stable publication is available.');
@@ -134,15 +157,20 @@ export class ReplayClient {
       const r = JSON.parse(encoded);
       keys(r, ['type', 'origin', 'route', 'fields', 'scope', 'fingerprint', 'nonce', 'key', 'bundle_base64', 'observedTx', 'observedPrincipal']);
       if (r.type !== 'frankengit-source-retry-v1' || r.origin !== this.#transport.root.origin || r.route !== this.#transport.root.route ||
-          r.fingerprint !== this.#transport.fingerprint || typeof r.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(r.nonce)) fail('Retry file belongs to another route or credential.');
+          typeof r.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(r.fingerprint) ||
+          (!this.recoveryOnly && r.fingerprint !== this.#transport.fingerprint) || typeof r.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(r.nonce)) fail('Retry file belongs to another route or credential.');
+      if (this.recoveryOnly && r.observedPrincipal !== null && r.observedPrincipal !== this.#recoveryPrincipal) fail('Receipt principal conflicts with the selected original principal.');
       const scope = receiptScope(r.scope), fields = coordinates(r.fields), bundle = fromBase64(r.bundle_base64);
       if (!fields.candidate_commit || scope.format !== fields.object_format || (this.#scope && Object.keys(scope).some(k => scope[k] !== this.#scope[k]))) fail('Retry scope changed.');
       const upload = sourceUpload(fields, bundle, 'bundle', `fg-source-edit-${r.nonce}`), serial = this.#serial, epoch = this.#transport.epoch;
       const key = await retryKey(this.#transport.root, r.fingerprint, scope, r.nonce, fields, upload, this.#transport.crypto);
       this.#check(serial, epoch); if (key !== r.key) fail('Retry file does not match the original request commitment.');
       if (r.observedTx !== null) opaque(r.observedTx); if (r.observedPrincipal !== null) principal(r.observedPrincipal);
+      // Restrict the transport only after validating the OLD credential-bound
+      // request commitment. Do not turn the selection into an observation.
+      if (this.recoveryOnly) this.#transport.restrictToRecovery({ key, principal: this.#recoveryPrincipal });
       this.cancel(); this.#pending = { fields, scope, bundle, nonce: r.nonce, fingerprint: r.fingerprint, key, ...upload,
         sent: true, exported: true, observedTx: r.observedTx, observedPrincipal: r.observedPrincipal }; return this.pending;
-    });
+    }, true);
   }
 }

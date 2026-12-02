@@ -8,6 +8,10 @@
 <p>Apply or undo one exact commit on a selected destination branch. Preparation and inspection never publish. Native permissions, branch protection, and conditional publication remain in charge.</p>
 <section><h2>Select one immutable snapshot</h2>
 <label>Repository token<input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+<label><input id="recovery-only" type="checkbox">Connect for outcome recovery only (replacement credential)</label>
+<label>Original principal ID (required for recovery)<input id="original-principal" maxlength="32" pattern="[0-9a-f]{32}" autocomplete="off" spellcheck="false" disabled></label>
+<p id="connection-mode">Disconnected.</p>
+<p>For a lost reply after token rotation, supply a current outcomes-read token for the original principal. The original principal comes from the original operation or operator records. Recovery-only connections cannot send or retry publications.</p>
 <button id="connect" type="button">Connect</button><button id="disconnect" type="button">Disconnect</button><button id="cancel" type="button">Cancel read work</button>
 <label>Destination branch<input id="target" value="refs/heads/main" maxlength="1024" spellcheck="false" autocomplete="off"></label>
 <label>Source-history branch<input id="source" value="refs/heads/topic" maxlength="1024" spellcheck="false" autocomplete="off"></label>

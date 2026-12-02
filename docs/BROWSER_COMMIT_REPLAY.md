@@ -91,13 +91,47 @@ A previously observed transaction or principal cannot silently change or vanish.
 
 Token-free recovery files use the existing `frankengit-source-retry-v1` format.
 They interoperate with the ordinary source editor because replay publication is
-that same source command. Restore requires the original route, credential and
-repository incarnation, verifies the original request commitment, and sends
-nothing. It does not manufacture a new key or require a live source-history
-read. Sent/exported/restored requests cannot be discarded as unsent local work.
+that same source command. Restore verifies the original route, repository
+incarnation and credential-bound request commitment, and sends nothing. Ordinary
+restore and retries require the original credential; explicit recovery-only
+connections can use a replacement credential as described below. Restore does
+not manufacture a new key or require a live source-history read.
+Sent/exported/restored requests cannot be discarded as unsent local work.
 Recovery files contain repository bytes and must be protected independently of
 tokens. Page exit warns of outstanding responsibility; disconnect clears tokens,
 draft metadata, conflict file controls and candidate views.
+
+## Recovery after token rotation
+
+Choose **Connect for outcome recovery only (replacement credential)** and enter
+the original principal's 32-digit lowercase hexadecimal ID before connecting a
+current token for that principal with the independent `outcomes-read` scope.
+Obtain the original principal from the original operation or operator records;
+the client never infers it from the replacement token's first response. The UI
+does not provision or rotate credentials, bypass revocation or grant access.
+
+Connect and receipt restore send no requests. Restore recomputes the original
+request commitment from the saved fingerprint, command, bundle and nonce without
+substituting the new credential. A retained in-memory request follows the same
+path. Explicit outcome lookup sends only a bodyless POST to `outcomes` with the
+original key. Every response must match the selected original principal and
+repository scope, as well as any previously observed transaction and principal.
+Malformed, wrong-principal or interrupted responses leave the request unresolved.
+Absent and undecided observations preserve the same responsibility.
+
+Both the client and shared transport restrict this mode to the selected
+principal's original-key lookup. Selection, preparation, conflict resolution,
+publication, retries and discard are disabled. A canonical terminal result does
+not promote the recovery connection to a writer or select a different recovery
+key. Ordinary work or another key requires an explicit reconnect. Changing the
+connection mode or principal in the form disconnects the credential, clears
+obsolete replay views and retains any pending publication.
+
+Saving a recovered receipt preserves the original fields and may add validated
+outcome observations; it never records the replacement token. The existing
+24 MiB receipt and 32 KiB outcome-response limits still apply. Page exit and
+disconnect clear credential, principal and file controls without erasing pending
+request responsibility.
 
 ## Bounds and native grants
 
@@ -125,7 +159,8 @@ and late HTTP/hash results cannot repopulate a cleared candidate.
 ## Executable evidence and remaining gates
 
 ```sh
-node --test tests/browser/replay.test.mjs tests/browser/replay-view.test.mjs
+node --test tests/browser/replay.test.mjs tests/browser/replay-view.test.mjs \
+  tests/browser/replay-credential-recovery.test.mjs
 node --test tests/browser/*.test.mjs
 node tests/browser/replay-git-oracle.mjs /absolute/pinned/git \
   'git version 2.47.3' <expected-sha256-of-executable>
@@ -152,3 +187,10 @@ current repository checkout or live browser. Three Rust static-route tests are
 included but were not executed because Rust/Cargo was unavailable. Native
 compilation, live-browser/native-node interoperability, full-workspace tests,
 Clippy, independent verification and release acceptance remain unverified.
+
+The credential-recovery regressions exercise both hash formats and replay
+directions, retained and imported requests, principal/receipt substitution,
+missing grants, cancellation, exact original-token retries, and a recovery
+connection that remains restricted after settlement. The controller/HTTP doubles
+and DOM fixtures are explicitly not native authentication or live-browser
+evidence; use the commands above for current-source validation.

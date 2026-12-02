@@ -60,7 +60,7 @@ export async function collectResolutions(rows, current = () => true) {
 
 export function mountReplay(doc, options = {}) {
   const client = options.client ?? new ReplayClient({ href: options.href ?? globalThis.location.href });
-  const ids = ['token', 'connect', 'disconnect', 'cancel', 'target', 'source', 'format', 'select', 'selection',
+  const ids = ['token', 'connect', 'disconnect', 'recovery-only', 'original-principal', 'connection-mode', 'cancel', 'target', 'source', 'format', 'select', 'selection',
     'direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message', 'prepare', 'report',
     'conflicts', 'resolve', 'candidate', 'stage', 'confirm', 'send', 'recover', 'discard', 'pending',
     'save-receipt', 'receipt-file', 'restore', 'status'];
@@ -82,28 +82,37 @@ export function mountReplay(doc, options = {}) {
     rows = []; controls.selection.textContent = ''; controls.report.textContent = '';
     controls.conflicts.replaceChildren(); controls.candidate.replaceChildren(); controls.confirm.checked = false;
   }
-  function clearPrivate() {
+  function clearPrivate(clearPrincipal = true) {
     clearViews(); revoke(); controls.token.value = ''; controls['receipt-file'].value = '';
+    if (clearPrincipal) controls['original-principal'].value = '';
     for (const id of ['commit', 'author', 'committer', 'timestamp', 'message', 'mainline']) controls[id].value = '';
   }
   function render() {
-    const connected = client.connected, pending = client.pending;
-    for (const id of ['target', 'source', 'format', 'direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) controls[id].disabled = busy || !connected || !!pending;
+    const connected = client.connected, pending = client.pending, recoveryOnly = client.recoveryOnly;
+    const authoring = connected && !recoveryOnly;
+    controls['recovery-only'].disabled = busy;
+    controls['original-principal'].disabled = busy || !controls['recovery-only'].checked;
+    controls['original-principal'].required = controls['recovery-only'].checked;
+    controls['connection-mode'].textContent = !connected ? 'Disconnected.' : recoveryOnly
+      ? `RECOVERY ONLY. Expected original principal: ${client.recoveryPrincipal}. Sending, retrying and authoring remain disabled.`
+      : 'Ordinary connection. Native grants still govern every operation.';
+    for (const id of ['target', 'source', 'format', 'direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) controls[id].disabled = busy || !authoring || !!pending;
     controls.connect.disabled = busy; controls.token.disabled = busy;
-    controls.select.disabled = busy || !connected || !!pending;
-    controls.prepare.disabled = busy || !connected || !!pending || !client.selection;
-    controls.resolve.disabled = busy || !connected || !!pending || client.report?.state !== 'conflicted';
-    controls.stage.disabled = busy || !connected || !!pending || !client.candidate;
-    controls.send.disabled = busy || !connected || !pending;
+    controls.select.disabled = busy || !authoring || !!pending;
+    controls.prepare.disabled = busy || !authoring || !!pending || !client.selection;
+    controls.resolve.disabled = busy || !authoring || !!pending || client.report?.state !== 'conflicted';
+    controls.stage.disabled = busy || !authoring || !!pending || !client.candidate;
+    controls.send.disabled = busy || !authoring || !pending;
     controls.recover.disabled = busy || !connected || !pending;
-    controls.discard.disabled = busy || !pending || pending.sent || pending.exported;
-    controls.confirm.disabled = busy || !pending || !connected;
+    controls.discard.disabled = busy || recoveryOnly || !pending || pending.sent || pending.exported;
+    controls.confirm.disabled = busy || recoveryOnly || !pending || !connected;
+    if (recoveryOnly) controls.confirm.checked = false;
     controls['save-receipt'].disabled = busy || !pending;
     controls['receipt-file'].disabled = busy || !connected || !!pending;
     controls.restore.disabled = busy || !connected || !!pending;
     controls.pending.textContent = pending ? displayText(JSON.stringify(pending, null, 2)) : 'No outstanding publication.';
     for (const row of rows) {
-      const disabled = busy || !connected || !!pending;
+      const disabled = busy || !authoring || !!pending;
       row.choice.disabled = disabled; row.mode.disabled = disabled || row.choice.value !== 'file';
       row.inputKind.disabled = disabled || row.choice.value !== 'file';
       row.file.disabled = disabled || row.choice.value !== 'file' || row.inputKind.value !== 'upload';
@@ -116,7 +125,11 @@ export function mountReplay(doc, options = {}) {
     catch (error) { status(`${error.outcomeUnknown ? 'Outcome unknown; keep the original key and recover or explicitly retry. ' : ''}${error.message}`); }
     finally { busy = false; if (!client.connected) clearPrivate(); render(); }
   }
+  function ordinary() {
+    if (client.recoveryOnly) throw new Error('Recovery-only connection cannot author, discard or resend a publication. Reconnect explicitly for ordinary work.');
+  }
   function changed(resetSelection = false) {
+    if (client.recoveryOnly) { render(); return; }
     revision++; if (resetSelection) client.cancel(); else client.invalidate();
     clearViews(); if (!resetSelection && client.selection) controls.selection.textContent = displayText(JSON.stringify(client.selection, null, 2));
     render(); status(resetSelection ? 'Select the new branches explicitly.' : 'Replay inputs changed; prepare again. Nothing was published.');
@@ -141,7 +154,7 @@ export function mountReplay(doc, options = {}) {
         }
         for (const [title, e] of [['Resolution', choice], ['File mode', mode], ['File input', inputKind], ['Exact content', file], ['Text content', textarea]]) section.append(label(title, e));
         for (const e of [choice, mode, inputKind, file, textarea]) for (const event of ['input', 'change']) e.addEventListener(event, () => {
-          if (!rows.includes(row) || client.pending) return;
+          if (!rows.includes(row) || client.pending || client.recoveryOnly) return;
           revision++; controls.confirm.checked = false;
           if (busy) { client.invalidate(); clearViews(); status('Conflict inputs changed during work; prepare the replay again.'); }
           render();
@@ -172,42 +185,52 @@ export function mountReplay(doc, options = {}) {
     render();
   }
   controls.connect.addEventListener('click', () => perform(async () => {
-    const token = controls.token.value; revision++; clearPrivate(); await client.connect(token);
-    status('Connected. Select both branches at one snapshot, or restore an existing publication.');
+    const token = controls.token.value, recoveryOnly = controls['recovery-only'].checked;
+    const connection = recoveryOnly ? { recoveryOnly: true, originalPrincipal: controls['original-principal'].value } : {};
+    revision++; clearPrivate(false); await client.connect(token, connection);
+    status(recoveryOnly
+      ? 'Connected for original-principal outcome lookup only. Restore the original receipt or look up the retained request. No request was sent.'
+      : 'Connected. Select both branches at one snapshot, or restore an existing publication.');
   }));
   function disconnect() { revision++; client.disconnect(); clearPrivate(); render(); status(client.pending ? 'Disconnected; original publication responsibility remains. Save its recovery file.' : 'Disconnected; credentials and replay data cleared.'); }
   controls.disconnect.addEventListener('click', disconnect);
+  function connectionChanged() {
+    revision++; client.disconnect(); clearPrivate(false); render();
+    status('Connection settings changed. Reconnect explicitly; any original publication remains recoverable.');
+  }
+  controls['recovery-only'].addEventListener('change', connectionChanged);
+  for (const event of ['input', 'change']) controls['original-principal'].addEventListener(event, connectionChanged);
   controls.cancel.addEventListener('click', () => { revision++; client.cancel(); clearViews(); render(); status('Read work cancelled. Any pending publication remains recoverable.'); });
   for (const id of ['target', 'source', 'format']) for (const event of ['input', 'change']) controls[id].addEventListener(event, () => changed(true));
   for (const id of ['direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) for (const event of ['input', 'change']) controls[id].addEventListener(event, () => changed());
   controls.select.addEventListener('click', () => perform(async () => {
-    revision++; clearViews(); const s = await client.select(controls.target.value, controls.source.value, controls.format.value);
+    ordinary(); revision++; clearViews(); const s = await client.select(controls.target.value, controls.source.value, controls.format.value);
     controls.selection.textContent = displayText(JSON.stringify(s, null, 2)); status('Both branch tips are pinned. Choose the exact commit to replay.');
   }));
   controls.prepare.addEventListener('click', () => perform(async () => {
-    const input = { commit: controls.commit.value, author: controls.author.value, committer: controls.committer.value,
+    ordinary(); const input = { commit: controls.commit.value, author: controls.author.value, committer: controls.committer.value,
       timestamp: decimal(controls.timestamp.value, 'timestamp'), message: controls.message.value };
     if (controls.mainline.value !== '') input.mainline = decimal(controls.mainline.value, 'mainline', 1);
     revision++; clearViews(); await client.prepare(controls.direction.value, input); resultView();
     status(client.report.state === 'conflicted' ? 'Conflicts require explicit per-path choices. Nothing was published.' : client.report.state === 'no_change' ? 'Native replay produced no tree change. No candidate or transaction was created.' : 'Candidate prepared and inspected. Review every path before preparing publication.');
   }));
   controls.resolve.addEventListener('click', () => perform(async () => {
-    const started = revision, selectedRows = [...rows];
+    ordinary(); const started = revision, selectedRows = [...rows];
     const choices = await collectResolutions(selectedRows, () => started === revision && client.connected);
     if (started !== revision) throw new Error('Resolution selection changed.');
     await client.resolve(choices); resultView();
     status(client.report.state === 'no_change' ? 'Resolutions produced no tree change; no publication is available.' : 'Native resolution and candidate inspection completed. Review the resulting changes before publication.');
   }));
-  controls.stage.addEventListener('click', () => perform(async () => { await client.stageApply(); controls.confirm.checked = false; status('Publication prepared locally. Check the exact branch, old tip, candidate and original key, then confirm Send.'); }));
+  controls.stage.addEventListener('click', () => perform(async () => { ordinary(); await client.stageApply(); controls.confirm.checked = false; status('Publication prepared locally. Check the exact branch, old tip, candidate and original key, then confirm Send.'); }));
   controls.send.addEventListener('click', () => perform(async () => {
-    if (!controls.confirm.checked) throw new Error('Confirm the displayed exact publication before sending or retrying.');
+    ordinary(); if (!controls.confirm.checked) throw new Error('Confirm the displayed exact publication before sending or retrying.');
     controls.confirm.checked = false; const result = await client.send(); clearViews(); status(`Canonical ${result.outcome}: ${result.rcr ?? result.refusal}.`);
   }));
   controls.recover.addEventListener('click', () => perform(async () => {
     const result = await client.recover(); if (result.terminal) clearViews();
-    status(result.terminal ? `Canonical ${result.outcome}: ${result.rcr ?? result.refusal}.` : 'Outcome is still unknown. Keep the original request; absence does not prove rollback.');
+    status((result.terminal ? `Canonical ${result.outcome}: ${result.rcr ?? result.refusal}.` : 'Outcome is still unknown. Keep the original request; absence does not prove rollback.') + (client.recoveryOnly ? ' Recovery-only mode remains active.' : ''));
   }));
-  controls.discard.addEventListener('click', () => perform(async () => { client.discardUnsent(); controls.confirm.checked = false; status('Unsent, unexported request discarded.'); }));
+  controls.discard.addEventListener('click', () => perform(async () => { ordinary(); client.discardUnsent(); controls.confirm.checked = false; status('Unsent, unexported request discarded.'); }));
   controls['save-receipt'].addEventListener('click', () => perform(async () => {
     const encoded = client.exportReceipt();
     if (options.saveReceipt) await options.saveReceipt(encoded);
@@ -224,7 +247,8 @@ export function mountReplay(doc, options = {}) {
     const bytes = await readChosenFile(file, RECEIPT_LIMIT, () => started === revision && client.connected);
     const encoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     await client.restoreReceipt(encoded); clearViews(); controls['receipt-file'].value = '';
-    status('Original publication restored without sending. Recover its outcome or explicitly confirm an unchanged retry.');
+    status(client.recoveryOnly ? 'Original publication restored unchanged for outcome lookup only. Sending and retrying remain disabled.'
+      : 'Original publication restored without sending. Recover its outcome or explicitly confirm an unchanged retry.');
   }));
   events.addEventListener?.('beforeunload', e => { if (client.pending) { e.preventDefault(); e.returnValue = ''; } });
   events.addEventListener?.('pagehide', disconnect);

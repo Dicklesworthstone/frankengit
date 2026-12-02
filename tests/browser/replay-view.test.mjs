@@ -5,7 +5,7 @@ import { ReplayClient } from '../../crates/fgit-node/src/smart_http/server/brows
 import { mountReplay, collectResolutions, readChosenFile, displayText } from '../../crates/fgit-node/src/smart_http/server/browser/replay-view.mjs';
 import { FILE_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/replay-protocol.mjs';
 import { RECEIPT_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-actions.mjs';
-import { fixture, token, crypto, href, deferred, upload } from './replay-fixtures.mjs';
+import { fixture, token, actor, crypto, href, deferred, upload } from './replay-fixtures.mjs';
 const base = new URL('../../crates/fgit-node/src/smart_http/server/browser/', import.meta.url);
 const html = readFileSync(new URL('replay.html', base), 'utf8');
 class Element {
@@ -199,4 +199,93 @@ test('every module in the replay import graph has an exact source-gated asset ro
   const routing = readFileSync(new URL('../browser.rs', base), 'utf8');
   assert(routing.includes('mod replay;')); assert(routing.includes('if replay::serve(profile, request, trailing, writer)?'));
   for (const name of ['tags', 'export_verify', 'transfers', 'search', 'branches', 'history', 'initial', 'source_edit', 'pulls']) assert(routing.includes(`if ${name}::serve`));
+});
+
+
+const replacementToken = '8'.repeat(64);
+const authoringControls = ['select', 'prepare', 'resolve', 'stage', 'send', 'discard'];
+async function recoveryConnection(s, principal = actor) {
+  s.el('recovery-only').checked = true; await s.el('recovery-only').fire('change');
+  s.el('original-principal').value = principal; s.el('token').value = replacementToken;
+  await s.el('connect').fire();
+  assert.equal(s.client.connected, true); assert.equal(s.client.recoveryOnly, true);
+  assert.equal(s.el('token').value, ''); assert.equal(s.el('original-principal').required, true);
+  assert.match(s.el('connection-mode').textContent, /RECOVERY ONLY/);
+}
+async function syntheticClick(control) {
+  for (const listener of control.listeners.get('click') ?? []) await listener({ preventDefault() {}, target: control });
+}
+for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': recovery form restores an original request without enabling authoring or retries', async () => {
+  const old = await prepared({ algorithm }); await old.el('stage').fire(); await old.el('save-receipt').fire();
+  const receipt = old.saved(), saved = JSON.parse(receipt), s = await setup({ algorithm, selected: false });
+  s.f.calls.length = 0; await recoveryConnection(s);
+  assert.equal(s.f.calls.length, 0); assert.equal(s.el('restore').disabled, false);
+  s.el('receipt-file').files = [file(Buffer.from(receipt))]; await s.el('restore').fire();
+  assert.equal(s.client.pending.key, saved.key); assert.equal(s.f.calls.length, 0);
+  assert.match(s.el('status').textContent, /outcome lookup only/);
+  await s.el('save-receipt').fire(); assert.equal(s.saved(), receipt);
+  assert(!s.saved().includes(token)); assert(!s.saved().includes(replacementToken));
+  for (const id of authoringControls) assert.equal(s.el(id).disabled, true, id);
+  assert.equal(s.el('recover').disabled, false); assert.equal(s.el('save-receipt').disabled, false);
+  s.el('confirm').checked = true;
+  for (const id of authoringControls) await syntheticClick(s.el(id));
+  assert.equal(s.f.calls.length, 0); assert.equal(s.el('confirm').checked, false);
+  await s.el('recover').fire(); assert(s.client.pending);
+  assert.match(s.el('status').textContent, /still unknown/);
+  s.f.config.outcome = 'committed'; await s.el('recover').fire();
+  assert.equal(s.client.pending, null); assert.equal(s.client.recoveryOnly, true);
+  assert.match(s.el('status').textContent, /Canonical committed.*Recovery-only mode remains active/);
+  for (const id of [...authoringControls, 'target', 'source', 'format', 'message']) assert.equal(s.el(id).disabled, true, id);
+  for (const id of authoringControls) await syntheticClick(s.el(id));
+  assert.equal(s.f.calls.length, 2);
+  for (const call of s.f.calls) {
+    assert.equal(call.path, 'outcomes'); assert.equal(call.body, undefined);
+    assert.equal(call.headers.authorization, 'Bearer ' + replacementToken);
+    assert.equal(call.headers['idempotency-key'], saved.key);
+  }
+  s.el('recovery-only').checked = false; await s.el('recovery-only').fire('change');
+  assert.equal(s.client.connected, false); assert.equal(s.el('send').disabled, true);
+  s.el('token').value = replacementToken; await s.el('connect').fire();
+  assert.equal(s.client.recoveryOnly, false); assert.equal(s.el('target').disabled, false);
+  assert.match(s.el('connection-mode').textContent, /Ordinary connection/);
+  assert.equal(s.f.calls.length, 2);
+});
+
+test('retained lost replay survives changing credentials while form changes require explicit reconnect', async () => {
+  const s = await prepared(); await s.el('stage').fire(); s.f.config.loseApply = true;
+  s.el('confirm').checked = true; await s.el('send').fire();
+  const original = s.client.pending.key; await s.el('save-receipt').fire(); const receipt = s.saved();
+  s.f.calls.length = 0; await recoveryConnection(s);
+  assert.equal(s.client.pending.key, original); assert.equal(s.el('restore').disabled, true);
+  assert.equal(s.el('candidate').textContent, ''); assert.equal(s.el('message').value, '');
+  await s.el('save-receipt').fire(); assert.equal(s.saved(), receipt);
+  s.el('original-principal').value = '6'.repeat(32); await s.el('original-principal').fire('input');
+  assert.equal(s.client.connected, false); assert.equal(s.client.pending.key, original);
+  assert.equal(s.el('recover').disabled, true); assert.equal(s.el('send').disabled, true);
+  assert.equal(s.el('original-principal').value, '6'.repeat(32)); assert.equal(s.f.calls.length, 0);
+  await recoveryConnection(s); s.f.config.outcome = 'refused'; await s.el('recover').fire();
+  assert.equal(s.client.pending, null); assert.equal(s.client.recoveryOnly, true);
+  assert.equal(s.f.calls.length, 1); assert.equal(s.f.calls[0].path, 'outcomes');
+});
+
+test('another principal cannot settle a retained request through the replay form', async () => {
+  const s = await prepared(); await s.el('stage').fire();
+  s.f.calls.length = 0; await recoveryConnection(s, '6'.repeat(32));
+  s.f.config.outcome = 'committed'; await s.el('recover').fire();
+  assert(s.client.pending); assert.equal(s.client.pending.observedPrincipal, null);
+  assert.match(s.el('status').textContent, /principal/);
+  assert.equal(s.el('send').disabled, true); assert.equal(s.el('confirm').checked, false);
+  assert.equal(s.f.calls.length, 1);
+  await recoveryConnection(s); await s.el('recover').fire(); assert.equal(s.client.pending, null);
+});
+
+test('replay disconnect and page exit clear recovery identity and file controls but keep the original request', async () => {
+  const s = await prepared(); await s.el('stage').fire(); const key = s.client.pending.key;
+  await recoveryConnection(s);
+  s.el('token').value = replacementToken; s.el('receipt-file').value = 'private-retry.json';
+  s.events.callbacks.get('pagehide')();
+  assert.equal(s.client.connected, false); assert.equal(s.client.pending.key, key);
+  assert.equal(s.el('token').value, ''); assert.equal(s.el('original-principal').value, '');
+  assert.equal(s.el('receipt-file').value, ''); assert.equal(s.el('candidate').textContent, '');
+  assert.equal(s.el('save-receipt').disabled, false);
 });
