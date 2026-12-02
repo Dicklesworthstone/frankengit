@@ -178,6 +178,24 @@ history and output ceilings
 with `--max-commits`, `--max-edges`, and `--max-output-bytes`; invalid or excessive
 limits refuse rather than disabling checks.
 
+Historical selection walks from the visible source tip in breadth-first order,
+using stored parent order to break ties. After validating a commit's complete
+header and charging all of its parent edges, the planner can read a selected
+parent immediately. It reads the caller's selected ID only when it is the
+visible tip itself or a parent named by a validated reachable commit. A change
+one or two edges down a merged branch can therefore be replayed without first
+exhausting an unrelated long first-parent history. Candidate bytes still depend
+on the selected change and exact target, not the order used to establish
+reachability.
+
+The unique discovered frontier, all distinct commit bodies read (including the
+selected commit, its chosen parent and the target), and parent edges retain
+their existing ceilings. A wide or deep search can still refuse. Breadth-first order
+may spend more of that finite allowance on shallow sibling branches than the
+previous depth-first walk; it does not guarantee that every query admitted by
+one traversal order fits another. Unvisited ancestry is not validated merely
+to establish a complete history count.
+
 This is one-commit path-v1 replay, not a complete Git sequencer or rebase engine.
 It does not implement ranges, continue/abort state, automatic rename/copy
 inference, custom drivers, attribute interpretation, or automatic conflict

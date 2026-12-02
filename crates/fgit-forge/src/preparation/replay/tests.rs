@@ -461,3 +461,6 @@ fn graph_work_metadata_and_cancellation_are_bounded_before_a_candidate_exists() 
         )))
     ));
 }
+
+#[path = "reachability_tests.rs"]
+mod reachability;

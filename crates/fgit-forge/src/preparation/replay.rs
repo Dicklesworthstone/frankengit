@@ -3,7 +3,7 @@
 //! A selected commit must be reachable from the caller's visible source tip;
 //! no caller-selected merge base or invented commit graph is used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{GitHashAlgorithm, GitOid};
@@ -352,20 +352,34 @@ impl<S: MergeObjectSource> History<'_, S> {
     }
     fn find(&mut self, tip: GitOid, selected: GitOid) -> Result<CommitInput, ReplayError> {
         let mut seen = BTreeSet::from([tip]);
-        let mut pending = vec![tip];
-        while let Some(id) = pending.pop() {
+        let mut pending = VecDeque::from([tip]);
+        while let Some(id) = pending.pop_front() {
             let commit = self.read(id)?;
             if id == selected {
                 return Ok(commit);
             }
-            // Reverse push means the first stored parent is visited first.
-            for parent in commit.parents.iter().rev() {
+            // read() has validated the entire header and charged every edge.
+            // A selected parent is now proved reachable: read it before
+            // scheduling unrelated siblings, under the same shared bounds.
+            for parent in &commit.parents {
+                self.source.checkpoint()?;
+                if *parent == selected {
+                    if seen.len() >= self.limits.max_commits && !seen.contains(parent) {
+                        return Err(PreparationError::Budget("history frontier").into());
+                    }
+                    seen.insert(*parent);
+                    return self.read(*parent);
+                }
+            }
+            // Breadth-first discovery visits nearby merged branches before an
+            // unrelated first-parent tail; stored parent order breaks ties.
+            for parent in &commit.parents {
                 self.source.checkpoint()?;
                 if seen.len() >= self.limits.max_commits && !seen.contains(parent) {
                     return Err(PreparationError::Budget("history frontier").into());
                 }
                 if seen.insert(*parent) {
-                    pending.push(*parent);
+                    pending.push_back(*parent);
                 }
             }
         }
