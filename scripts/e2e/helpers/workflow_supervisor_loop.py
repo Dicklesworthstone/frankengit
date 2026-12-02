@@ -160,10 +160,16 @@ for fmt in ('sha1', 'sha256'):
     call(fmt + '-init', [binary, 'init', store, tenant, repository, fmt], native=True)
     incarnation = import_revision(GOOD, 1)
     drop_publish_reply = base / 'drop-publish-reply'
+    pause_ref_lookup = base / 'pause-ref-lookup'
+    lookup_ready = base / 'ref-lookup-ready'
     launcher = base / 'fg-publication-reply-fault'
     launcher.write_text(
         f"#!{pathlib.Path(sys.executable).resolve()}\n"
-        "import os, sys\n"
+        "import os, sys, time\n"
+        f"if sys.argv[1] == 'refs' and os.path.exists({str(pause_ref_lookup)!r}):\n"
+        f"    with open({str(lookup_ready)!r}, 'w') as ready:\n"
+        "        ready.write(str(os.getpid()))\n"
+        "    time.sleep(2)\n"
         f"if sys.argv[1:3] == ['workflow', 'publish'] and os.path.exists({str(drop_publish_reply)!r}):\n"
         "    with open('/dev/full', 'wb') as sink:\n"
         "        os.dup2(sink.fileno(), 1)\n"
@@ -183,6 +189,36 @@ for fmt in ('sha1', 'sha256'):
     private_json(config_path, config)
     def operator(action='once', expected=0, extra=()):
         return json.loads(call(fmt + '-' + action, ['node', supervisor, action, '--config', config_path, '--trusted-local', *extra], expected))
+    # Stop after the lookup launcher takes the native child slot and before it
+    # execs fg. A cooperative stop must allow that exact child to return the
+    # real ref observation, then release both owners without starting a run.
+    pause_ref_lookup.touch()
+    authority_before_read_stop = call(fmt + '-pre-read-stop-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True)
+    read_stop_output = base / 'lookup-stop.out'
+    read_stop_errors = base / 'lookup-stop.err'
+    commands += 1
+    operator_commands += 1
+    with read_stop_output.open('wb') as output, read_stop_errors.open('wb') as errors:
+        with subprocess.Popen(['node', str(supervisor), 'once', '--config', str(config_path), '--trusted-local'],
+                              stdout=output, stderr=errors) as owner:
+            try:
+                wait_for(lambda: lookup_ready.exists() and lookup_ready.stat().st_size > 0)
+                children = pathlib.Path(f'/proc/{owner.pid}/task/{owner.pid}/children').read_text().split()
+                assert lookup_ready.read_text() in children
+                assert (base / 'watch/owner.lock').is_dir()
+                owner.send_signal(signal.SIGTERM)
+                assert owner.wait(timeout=35) == 2, (fmt, read_stop_output.read_text(), read_stop_errors.read_text())
+            finally:
+                pause_ref_lookup.unlink()
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.wait(timeout=10)
+    stopped = json.loads(read_stop_output.read_bytes())
+    assert stopped['stopped'] and not stopped['failed'] and not stopped['containment_unknown'], stopped
+    assert stopped['lanes'][0]['blocked'] and 'error' not in stopped['lanes'][0] and 'after' not in stopped['lanes'][0]
+    assert set(snapshot(base / 'watch')) == {'binding.json'} and list((base / 'runs').iterdir()) == []
+    assert all(not (base / name / 'owner.lock').exists() for name in ('supervisor', 'watch', 'publication'))
+    assert call(fmt + '-post-read-stop-authority', [binary, 'at', store, tenant, repository, 'latest'], native=True) == authority_before_read_stop
     first = operator()
     assert first['lanes'][0]['execution']['outcome'] == 'observed_succeeded'
     assert first['lanes'][0]['after']['committed'] == 4 and not first['pending']
@@ -556,6 +592,7 @@ for fmt in ('sha1', 'sha256'):
     assert call(fmt + '-after-cancellation-authority', [binary, 'at', store, tenant, repository, 'latest'],
                 native=True) == pending_head
     cases.append({'format': fmt, 'automatic_runs': 3, 'distinct_checks': len(checks), 'failed_matrix_published': True,
+                  'drained_ref_lookup_restarted_and_published': True,
                   'read_only_observation_recovered': True,
                   'required_native_finalization_under_retained_owner': True,
                   'publication_backpressure': True, 'supervisor_sigkill_reconciled': True, 'source_and_binary_free': True,

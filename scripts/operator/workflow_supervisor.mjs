@@ -165,8 +165,10 @@ export function createController(backend) {
       row.after = publication(await backend.publish(lane.publisher, publicationOptions));
       row.blocked = row.after.pending > 0 || row.after.unknown > 0 || row.after.limit_reached || row.after.stopped;
     } catch (error) {
+      row.blocked = true;
       if (error?.containment_unknown === true) stopAdmission();
-      row.error = errorObservation(error, stage); row.blocked = true;
+      else if (stage === 'execution' && options.signal?.aborted && Object.is(error, options.signal.reason)) return row;
+      row.error = errorObservation(error, stage);
     }
     return row;
   }

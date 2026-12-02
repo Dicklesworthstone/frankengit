@@ -196,7 +196,9 @@ export async function observe(config, { signal, readTimeoutMs = 30_000 } = {}) {
   const args = ['refs', config.storage_root, config.tenant_id, config.repository_id, '--trusted-local',
     '--object-format', config.object_format, '--ref-hex', config.ref_hex];
   const maximum = 8 * 1024;
-  const native = await runNative(config.fg, args, { signal, timeoutMs: number(readTimeoutMs, 1, 30_000), maximum });
+  // Drain the admitted lookup within its original watchdog. A stop request
+  // prevents dispatch after the read and need not force the native owner down.
+  const native = await runNative(config.fg, args, { signal, timeoutMs: number(readTimeoutMs, 1, 30_000), maximum, drain: true });
   if (native.forced || native.code !== 0 || native.signal || native.spawn_error) throw nativeFailure(native, 'Native reference observation unavailable');
   const value = parseJson(native.stdout, maximum);
   keys(value, ['type', 'schema_version', 'node_closed', 'tenant_id', 'repository_id', 'repository_incarnation',
@@ -206,9 +208,11 @@ export async function observe(config, { signal, readTimeoutMs = 30_000 } = {}) {
       value.repository_incarnation !== config.repository_incarnation || value.object_format !== config.object_format ||
       value.reference_hex !== config.ref_hex) fail('Invalid native reference lookup scope or closure.');
   head(value.snapshot_token); bounded(value.source_head, 256, 'source head');
-  return value.tip === null ? null : {
+  const selected = value.tip === null ? null : {
     commit: oid(value.tip, config.object_format), source_head: value.source_head, snapshot_token: value.snapshot_token,
   };
+  signal?.throwIfAborted();
+  return selected;
 }
 function childId(batch, event, path) {
   const frame = part => { const length = Buffer.alloc(8); length.writeBigUInt64BE(BigInt(part.length)); return Buffer.concat([length, part]); };
@@ -579,7 +583,7 @@ export async function serve(config, options = {}) {
           if (event.outcome === 'observed_stopped') summary.stopped_runs++;
         }
       } catch (error) {
-        if (signal?.aborted && ['observation', 'before_execution'].includes(error.phase) && !error.containment_unknown) break;
+        if (signal?.aborted && Object.is(error, signal.reason) && !error.containment_unknown) break;
         if (error.phase !== 'observation' || error.containment_unknown) throw error;
         summary.read_failures++; consecutiveReadFailures++;
         if (consecutiveReadFailures >= 3) throw error;

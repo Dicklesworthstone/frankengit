@@ -159,7 +159,9 @@ before native work.
 One supervisor owner spans the entire pass or continuous service. SIGINT/SIGTERM stops admission of
 new work and lets the existing native owner drain the active operation.
 Cancellation observed before the initial binding write leaves unused custody
-available for a later configuration and returns the stopped result. If a native
+available for a later configuration and returns the stopped result. If a branch
+lookup drains successfully after a stop request, the cycle reports stopped and
+the watcher and supervisor release their owners for restart. If a native
 operation cannot establish containment, the supervisor retains its own lock,
 stops subsequent lanes and leaves every child operator's custody intact. No
 stale lock is deleted automatically. Inspect native custody and use the existing

@@ -135,6 +135,27 @@ test('pre-cancelled cycle starts no native work and reports every skipped lane',
   assert.equal(result.lanes.length, 2); assert.equal(result.pending, true);
 });
 
+test('a drained observation stop reports a stopped cycle and releases the supervisor', async t => {
+  const f = await fixture(t), stop = new AbortController();
+  const execute = f.backend.execute;
+  f.backend.execute = async () => {
+    stop.abort();
+    stop.signal.throwIfAborted();
+  };
+  const result = await f.controller.once(f.config, { signal: stop.signal });
+  assert.deepEqual(f.calls.map(call => call[0]), ['publish']);
+  assert.equal(result.stopped, true);
+  assert.equal(result.failed, false);
+  assert.equal(result.containment_unknown, false);
+  assert.equal(result.lanes[0].blocked, true);
+  assert.equal(result.lanes[0].error, undefined);
+  assert.equal(result.lanes[1].skipped, 'stopped');
+  assert.equal(exitCode(result), 2);
+  assert.deepEqual(await readdir(f.state), ['binding.json']);
+  f.backend.execute = execute;
+  assert.equal(exitCode(await f.controller.once(f.config)), 0);
+});
+
 test('cancellation drains the active execution and never schedules publication or a later lane', async t => {
   const f = await fixture(t), stop = new AbortController(); let drained = false;
   f.backend.execute = async (_watch, options) => {
