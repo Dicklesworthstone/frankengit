@@ -223,6 +223,15 @@ edit grouping, conflict ordering, source spans and candidate bytes.
 These are acceptance ceilings, not a peak-memory or performance guarantee.
 Programmatic callers may narrow `PreparationLimits`, not exceed its v1 maxima.
 
+Preparation preserves the first source refusal observed while merging content,
+including a budget refusal delivered through the content engine's cancellation
+probe. A later successful checkpoint cannot erase that refusal. Content-input,
+output, hunk, conflict, work and depth limits, plus nested diff limits and
+allocation failures, retain their resource classification. Direct and nested
+content cancellation retain their cancellation classification. Invalid spans,
+malformed inputs and arithmetic failures remain distinct. These rules also
+apply when squash, cherry-pick, revert and rebase use the shared planner.
+
 ## Code and verification
 
 `fgit-forge::preparation::prepare_merge` owns the pure construction rules.

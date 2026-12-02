@@ -249,17 +249,22 @@ pub enum PreparationError {
 }
 
 impl PreparationError {
-    /// Cancellation retains the same meaning across direct source reads and
-    /// the exact ancestry walk; transport adapters must not lose that boundary.
+    /// Cancellation retains the same meaning across source, ancestry and
+    /// content work; transport adapters must not lose that boundary.
     pub fn is_cancelled(&self) -> bool {
         matches!(
             self,
             Self::Source(MergeSourceError::Cancelled)
                 | Self::Graph(MergeBaseError::Source(MergeSourceError::Cancelled))
+                | Self::Content {
+                    error: ContentMergeError::Cancelled
+                        | ContentMergeError::Diff(fgit_diff::DiffError::Cancelled),
+                    ..
+                }
         )
     }
 
-    /// A bounded refusal, including aggregate graph work and source budgets.
+    /// Explicit planner, source, graph, content and diff resource refusals.
     /// Malformed input and unavailable objects remain distinct from exhaustion.
     pub fn is_resource_limit(&self) -> bool {
         matches!(
@@ -271,6 +276,21 @@ impl PreparationError {
                         | MergeBaseError::CommitLimitExceeded { .. }
                         | MergeBaseError::EdgeLimitExceeded { .. }
                 )
+                | Self::Content {
+                    error: ContentMergeError::InputBytesExceeded { .. }
+                        | ContentMergeError::OutputBytesExceeded { .. }
+                        | ContentMergeError::HunkLimitExceeded { .. }
+                        | ContentMergeError::ConflictLimitExceeded { .. }
+                        | ContentMergeError::WorkLimitExceeded { .. }
+                        | ContentMergeError::DepthLimitExceeded { .. }
+                        | ContentMergeError::Diff(
+                            fgit_diff::DiffError::InputBytesExceeded { .. }
+                                | fgit_diff::DiffError::UnitsExceeded { .. }
+                                | fgit_diff::DiffError::WorkExceeded { .. }
+                                | fgit_diff::DiffError::AllocationFailed { .. }
+                        ),
+                    ..
+                }
         )
     }
 }
@@ -360,10 +380,34 @@ pub(crate) fn source_merge_bases<S: MergeObjectSource>(
     )
 }
 
-struct Cancellation<'a, S>(&'a S);
+/// The content core accepts a boolean stop probe. Retain the exact first
+/// source refusal here rather than trying to reconstruct it with a later
+/// checkpoint, which may return another error or succeed.
+struct Cancellation<'a, S> {
+    source: &'a S,
+    result: std::cell::RefCell<Result<(), MergeSourceError>>,
+}
+
+impl<'a, S> Cancellation<'a, S> {
+    const fn new(source: &'a S) -> Self {
+        Self {
+            source,
+            result: std::cell::RefCell::new(Ok(())),
+        }
+    }
+
+    fn into_result(self) -> Result<(), MergeSourceError> {
+        self.result.into_inner()
+    }
+}
+
 impl<S: MergeObjectSource> MergeCancellation for Cancellation<'_, S> {
     fn is_cancelled(&self) -> bool {
-        self.0.checkpoint().is_err()
+        let mut result = self.result.borrow_mut();
+        if result.is_ok() {
+            *result = self.source.checkpoint();
+        }
+        result.is_err()
     }
 }
 
@@ -978,13 +1022,10 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
             options.profile.diff_options.limits.max_units = 16_384;
             options.profile.diff_options.limits.max_work = 1_000_000;
             options.profile.diff_options.limits.max_trace_cells = 262_144;
-            let merged = merge_content_with_cancellation(
-                &b,
-                &o_bytes,
-                &t_bytes,
-                options,
-                &Cancellation(self.source),
-            );
+            let cancellation = Cancellation::new(self.source);
+            let merged =
+                merge_content_with_cancellation(&b, &o_bytes, &t_bytes, options, &cancellation);
+            cancellation.into_result()?;
             self.source.checkpoint()?;
             match merged
                 .map_err(|error| PreparationError::Content {
@@ -1020,6 +1061,7 @@ impl<'a, S: MergeObjectSource> Planner<'a, S> {
 #[cfg(test)]
 mod tests {
     mod ancestry;
+    mod content_refusals;
     mod recursive_base;
     mod shared_trees;
     mod squash;
