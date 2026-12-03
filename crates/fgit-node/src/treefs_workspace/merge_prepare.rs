@@ -455,6 +455,46 @@ impl SelectedSource<'_> {
 }
 
 impl MergeObjectSource for SelectedSource<'_> {
+    fn indexed_merge_bases(
+        &self,
+        left: GitOid,
+        right: GitOid,
+        limits: fgit_diff::MergeBaseLimits,
+    ) -> Option<fgit_diff::MergeBaseQueryResult<GitOid, MergeSourceError>> {
+        let cache = self.ancestry.as_ref()?;
+        if !cache.is_enabled() {
+            return None;
+        }
+        if let Err(error) = self
+            .check_selected(left)
+            .and_then(|()| self.check_selected(right))
+        {
+            return Some(Err(fgit_diff::MergeBaseError::Source(error)));
+        }
+        let result = cache.indexed_merge_bases(
+            self.selected,
+            left,
+            right,
+            limits,
+            &self.limits,
+            self.inner.buffered_object_limit(),
+            || self.checkpoint(),
+            |id, bytes| {
+                self.check_selected(id)?;
+                self.charge_read(bytes)
+            },
+        );
+        if matches!(
+            &result,
+            Some(Err(fgit_diff::MergeBaseError::Source(
+                MergeSourceError::BudgetExceeded
+            )))
+        ) {
+            self.budget_failed.set(true);
+        }
+        result
+    }
+
     fn checkpoint(&self) -> Result<(), MergeSourceError> {
         if self.budget_failed.get() {
             return Err(MergeSourceError::BudgetExceeded);

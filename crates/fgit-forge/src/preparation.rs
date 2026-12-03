@@ -370,6 +370,18 @@ pub(crate) fn source_merge_bases<S: MergeObjectSource>(
     right: GitOid,
     limits: MergeBaseLimits,
 ) -> MergeBaseQueryResult<GitOid, MergeSourceError> {
+    source.checkpoint().map_err(MergeBaseError::Source)?;
+    for id in [left, right] {
+        if id.is_zero() || id.algorithm() != format {
+            return Err(MergeBaseError::Source(MergeSourceError::InvalidObject(id)));
+        }
+    }
+    if let Some(result) = source.indexed_merge_bases(left, right, limits) {
+        // Preserve the exact first refusal before any later checkpoint.
+        let bases = result?;
+        source.checkpoint().map_err(MergeBaseError::Source)?;
+        return Ok(bases);
+    }
     frontier_merge_bases_all(
         &Graph { source, format },
         left,
@@ -1160,6 +1172,157 @@ mod tests {
                 .ok_or(MergeSourceError::Unavailable(id))
         }
     }
+
+    #[test]
+    fn indexed_merge_base_dispatch_preserves_fallback_limits_and_first_refusal() {
+        use fgit_diff::{AncestryQueryScratch, CommitAncestryIndex};
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Fallback,
+            Reuse,
+            RefuseThenCancel,
+            AnswerThenCancel,
+        }
+        struct Indexed<'a> {
+            source: &'a Source,
+            index: &'a CommitAncestryIndex<GitOid>,
+            mode: Cell<Mode>,
+            reads: Cell<usize>,
+            queries: Cell<usize>,
+        }
+        impl MergeObjectSource for Indexed<'_> {
+            fn checkpoint(&self) -> Result<(), MergeSourceError> {
+                self.source.checkpoint()
+            }
+            fn commit(&self, id: GitOid) -> Result<CommitInput, MergeSourceError> {
+                self.reads.set(self.reads.get() + 1);
+                self.source.commit(id)
+            }
+            fn tree(&self, id: GitOid) -> Result<Vec<MergeEntry>, MergeSourceError> {
+                self.source.tree(id)
+            }
+            fn blob(&self, id: GitOid) -> Result<Vec<u8>, MergeSourceError> {
+                self.source.blob(id)
+            }
+            fn indexed_merge_bases(
+                &self,
+                left: GitOid,
+                right: GitOid,
+                limits: MergeBaseLimits,
+            ) -> Option<MergeBaseQueryResult<GitOid, MergeSourceError>> {
+                self.queries.set(self.queries.get() + 1);
+                match self.mode.get() {
+                    Mode::Fallback => None,
+                    Mode::RefuseThenCancel => {
+                        self.source.live.set(false);
+                        Some(Err(MergeBaseError::Source(
+                            MergeSourceError::BudgetExceeded,
+                        )))
+                    }
+                    Mode::Reuse | Mode::AnswerThenCancel => {
+                        let result = self.index.merge_bases_all_with_visits(
+                            &left,
+                            &right,
+                            &mut AncestryQueryScratch::default(),
+                            limits,
+                            || self.checkpoint(),
+                            |id| {
+                                self.checkpoint()?;
+                                if self.source.commits.contains_key(id) {
+                                    Ok(())
+                                } else {
+                                    Err(MergeSourceError::Unavailable(*id))
+                                }
+                            },
+                        );
+                        if matches!(self.mode.get(), Mode::AnswerThenCancel) {
+                            self.source.live.set(false);
+                        }
+                        Some(result)
+                    }
+                }
+            }
+        }
+
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let mut source = Source::new(format);
+            let tree = source.store_tree(Vec::new());
+            let base = source.store_commit(tree, &[], "base");
+            let left = source.store_commit(tree, &[base], "left");
+            let right = source.store_commit(tree, &[base], "right");
+            let limits = MergeBaseLimits {
+                max_commits: 8,
+                max_edges: 8,
+            };
+            let expected = source_merge_bases(&source, format, left, right, limits).unwrap();
+            let index = CommitAncestryIndex::build(
+                &Graph {
+                    source: &source,
+                    format,
+                },
+                [left, right],
+                limits,
+            )
+            .unwrap();
+            let indexed = Indexed {
+                source: &source,
+                index: &index,
+                mode: Cell::new(Mode::Fallback),
+                reads: Cell::new(0),
+                queries: Cell::new(0),
+            };
+            assert_eq!(
+                source_merge_bases(&indexed, format, left, right, limits).unwrap(),
+                expected
+            );
+            assert_eq!(indexed.reads.replace(0), 3);
+            indexed.mode.set(Mode::Reuse);
+            assert_eq!(
+                source_merge_bases(&indexed, format, left, right, limits).unwrap(),
+                expected
+            );
+            assert_eq!(
+                indexed.reads.get(),
+                0,
+                "index query avoids loading parent rows"
+            );
+            assert_eq!(
+                source_merge_bases(
+                    &indexed,
+                    format,
+                    left,
+                    right,
+                    MergeBaseLimits {
+                        max_commits: 1,
+                        ..limits
+                    }
+                ),
+                Err(MergeBaseError::CommitLimitExceeded { limit: 1 })
+            );
+            let queried = indexed.queries.get();
+            let zero = GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap();
+            assert_eq!(
+                source_merge_bases(&indexed, format, zero, right, limits),
+                Err(MergeBaseError::Source(MergeSourceError::InvalidObject(
+                    zero
+                )))
+            );
+            assert_eq!(indexed.queries.get(), queried);
+            indexed.mode.set(Mode::RefuseThenCancel);
+            assert_eq!(
+                source_merge_bases(&indexed, format, left, right, limits),
+                Err(MergeBaseError::Source(MergeSourceError::BudgetExceeded))
+            );
+            source.live.set(true);
+            indexed.mode.set(Mode::AnswerThenCancel);
+            assert_eq!(
+                source_merge_bases(&indexed, format, left, right, limits),
+                Err(MergeBaseError::Source(MergeSourceError::Cancelled))
+            );
+        }
+    }
+
     fn metadata() -> MergeMetadata {
         MergeMetadata {
             author: "T <t@x>".into(),

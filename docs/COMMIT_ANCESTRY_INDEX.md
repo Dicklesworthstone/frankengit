@@ -63,12 +63,14 @@ An index proves graph properties of the supplied snapshot. The generic index
 does **not** encode a repository identity, verify native object bytes, prove
 current availability, or authorize publication. Callers must obtain parents
 from the exact selected source and keep that source binding for the entire
-query. Current integrations construct the index within each request; they do
-not reuse an earlier request's object availability or source authorization.
+query. Native admission constructs its index within each request. Forge
+preparation can reuse an index from previously verified metadata under the
+current selected-source contract described below; that reuse does not establish
+object availability or source authorization for a later request.
 
 | Consumer | Integration and retained obligations |
 |---|---|
-| Automatic merge preparation, explicit conflict resolution, and merge-base review | [`source_merge_bases`](../crates/fgit-forge/src/preparation.rs) constructs one index from the current `MergeObjectSource`. Its adapter checks object-format consistency and source checkpoints. [`resolution.rs`](../crates/fgit-forge/src/preparation/resolution.rs) and [`review.rs`](../crates/fgit-forge/src/review.rs) use that same boundary. Existing callers retain their treatment of no common ancestor and multiple best bases. |
+| Automatic merge preparation, explicit conflict resolution, and merge-base review | [`source_merge_bases`](../crates/fgit-forge/src/preparation.rs) asks the current `MergeObjectSource` for a source-bound index query and otherwise uses the lazy frontier walk. Its adapter checks object-format consistency and source checkpoints. [`resolution.rs`](../crates/fgit-forge/src/preparation/resolution.rs) and [`review.rs`](../crates/fgit-forge/src/review.rs) use that same boundary. Existing callers retain their treatment of no common ancestor and multiple best bases. |
 | Native two-parent merge and squash admission | [`objects.rs`](../crates/fgit-admission/src/merge/native/objects.rs) first verifies the complete native object closure, identities, kinds, and budgets. It then builds one index from the parsed parent map and reuses it for the base-to-source and base-to-target checks. Squash includes the source history as an additional closure root. |
 | Native fast-forward admission | Retains the existing exact, checkpointed parent walk after native closure verification. A new index for this single cold query is not justified by the recorded regression. |
 
@@ -78,11 +80,12 @@ original bytes, then deduplicated only in the derived simple graph. Candidate
 parent order is still compared exactly. This does not relax the generic index's
 duplicate-edge refusal or forge preparation's input contract.
 
-The forge/admission changes above are source-level integration descriptions.
-Neither their compilation nor their integration test execution completed.
-Both the union test build and the subsequent `cargo check` attempt ended with
+The original October forge/admission integration attempt did not complete
+compilation or integration test execution. Both the union test build and the
+subsequent `cargo check` attempt ended with
 the Asupersync compiler process receiving `SIGKILL` in the shared 8 GiB
-environment. No passing forge/admission compile or test result is claimed here.
+environment. That historical run supplies no passing forge/admission compile or
+test evidence for the later integrations described here.
 
 ## Correctness evidence
 
@@ -225,6 +228,69 @@ every cooperative cancellation checkpoint, and historical-parser fallback.
 Their read counters measure the ancestry mechanism; they do not establish a
 wall-time, CPU or end-to-end throughput claim. This addition does not persist
 generation numbers or complete the GRAPH-001 integration obligation below.
+
+## Reuse of complete selected ancestry across requests
+
+[`ancestry_metadata/index.rs`](../crates/fgit-node/src/ancestry_metadata/index.rs)
+adds one immutable `CommitAncestryIndex<GitOid>` to the existing bounded node
+metadata cache. Automatic preparation, explicit resolution and merge-base
+review reach it through the same `SelectedSource` adapter. Reopening a service
+child with the shared configuration reuses the same cache.
+
+Construction uses only native-verified commit metadata already present in that
+cache. The entire ancestor closure of the requested tips must be present,
+selected, acyclic and free of duplicate parents. Missing cached ancestors,
+construction limits, invalid adjacency and lock contention select the existing
+lazy frontier walk. No additional object reads are issued just to complete an
+index, and an unchanged failed attempt for the same tips and selection is not
+repeated until the metadata changes.
+
+The source binding includes the object store, tenant, repository, incarnation,
+hash format, authenticated selected-closure root and the exact source that
+selected it. A query against another source cannot reuse the old index. Each
+visited commit additionally rechecks current membership and request liveness,
+and charges its original native body size and parser limits through retained
+read-cost certificates. An index hit therefore avoids reopening or copying
+parent rows without waiving logical object budgets. Dense query marks remain
+request-local; the cache stores no merge-base answer.
+
+Generation-ordered queries stop when every remaining queued vertex is a proper
+ancestor of an already known common ancestor. The generations come from the
+complete verified graph, so no remaining vertex can become a better base.
+This prevents a warm query with a recent base from walking the full old tail.
+Commit and edge ceilings bound the work actually performed by each algorithm;
+the indexed and frontier paths may discover different amounts of unnecessary
+history while returning the same exact bases whenever both complete.
+
+The metadata cache retains at most 32,768 entries. Index construction has
+separate conservative limits derived from the configured cache byte budget:
+at the default 16 MiB, at most 8,192 commits and 32,768 edges. The index and its
+read-cost table are charged alongside metadata in that same retained-byte
+budget; inserting new native metadata can evict the index. Construction and
+request-local query scratch are separately bounded temporary work, and an
+active query can hold its immutable index after cache eviction. Setting the
+existing ancestry-cache byte limit to zero restores the cold source path.
+
+Added focused tests cover complete/incomplete and malformed cached graphs, unchanged
+misses, source/scope changes, eviction, parser and logical read budgets, and
+every construction/query cancellation checkpoint. The production tests in
+[`merge_prepare/ancestry_tests.rs`](../crates/fgit-node/src/treefs_workspace/merge_prepare/ancestry_tests.rs)
+exercise SHA-1 and SHA-256 preparation, shared-child reopen, review and explicit
+resolution, byte-identical cold/warm bundles, and visibility/resource refusals.
+Their counters distinguish index construction and reuse from native body reads
+and parent-row copies. The graph suite also queries a 100,000-commit chain's
+recent base with two commit visits and one examined edge. These are mechanism
+checks, not a new wall-time or throughput benchmark; the October measurements
+above remain attributed only to their recorded source.
+
+The December integration has no successful native compile or test evidence:
+the pinned native dependency build was repeatedly killed while compiling
+unchanged Asupersync 0.5.0, including a single-job metadata-only `cargo check`.
+Manual API, source-binding, budget and cancellation review plus scoped formatting
+completed, but do not substitute for a successful native build or test run.
+The separately validated graph changes are committed at `8e10ee9`; the node
+and forge fixtures above describe intended regression coverage, not passing
+integration-test evidence.
 
 ## Remaining obligation
 

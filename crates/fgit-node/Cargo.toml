@@ -16,6 +16,7 @@ fgit-authority-fsqlite.workspace = true
 fgit-chronicle.workspace = true
 fgit-codec.workspace = true
 fgit-crypto.workspace = true
+fgit-diff.workspace = true
 fgit-doc.workspace = true
 fgit-forge.workspace = true
 fgit-git-object.workspace = true
@@ -50,7 +51,6 @@ rustix.workspace = true
 fgit-runner.workspace = true
 
 [dev-dependencies]
-fgit-diff.workspace = true
 fgit-lab.workspace = true
 fgit-runner.workspace = true
 

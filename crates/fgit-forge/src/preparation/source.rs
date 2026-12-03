@@ -1,5 +1,6 @@
 //! Verified, selected native-object reads shared by the pure planners.
 
+use fgit_diff::{MergeBaseLimits, MergeBaseQueryResult};
 use fgit_types::GitOid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,6 +33,22 @@ pub trait MergeObjectSource {
     fn commit(&self, id: GitOid) -> Result<CommitInput, MergeSourceError>;
     fn tree(&self, id: GitOid) -> Result<Vec<MergeEntry>, MergeSourceError>;
     fn blob(&self, id: GitOid) -> Result<Vec<u8>, MergeSourceError>;
+
+    /// Optional exact ancestry from previously verified native metadata. An
+    /// implementation must bind the index to this selected source, recheck
+    /// current membership and logical read/parser budgets for every visit, and
+    /// retain checkpoints and query limits. `None` requests the ordinary lazy
+    /// frontier walk; missing cached history must not trigger additional I/O
+    /// merely to populate an index. An indexed answer grants no publication or
+    /// object-disclosure capability.
+    fn indexed_merge_bases(
+        &self,
+        _left: GitOid,
+        _right: GitOid,
+        _limits: MergeBaseLimits,
+    ) -> Option<MergeBaseQueryResult<GitOid, MergeSourceError>> {
+        None
+    }
 
     /// The commit plus its committer date in seconds, when one is usable. The
     /// date only orders merge-base traversal, later dates first: a wrong or

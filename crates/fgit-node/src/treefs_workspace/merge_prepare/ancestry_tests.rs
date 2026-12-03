@@ -54,6 +54,7 @@ fn repeated_production_merge_preparation_reuses_metadata_across_service_children
         assert!(matches!(cold.outcome, MergePreparation::Clean(_)));
         let cold_counts = node.ancestry_metadata_cache().test_counts();
         assert!(cold_counts.0 > 0);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (0, 0));
         let warm = prepare(&node, PreparationLimits::default()).unwrap();
         let warm_counts = node.ancestry_metadata_cache().test_counts();
         let warm_reads = warm_counts.0 - cold_counts.0;
@@ -65,6 +66,7 @@ fn repeated_production_merge_preparation_reuses_metadata_across_service_children
         assert_eq!(warm.source_head, cold.source_head);
         assert_eq!(warm.outcome, cold.outcome);
         assert_eq!(warm.bundle, cold.bundle);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (1, 0));
 
         let node = reopen_shared(node, None);
         let before = node.ancestry_metadata_cache().test_counts();
@@ -75,6 +77,7 @@ fn repeated_production_merge_preparation_reuses_metadata_across_service_children
         assert_eq!(reopened.source_head, cold.source_head);
         assert_eq!(reopened.outcome, cold.outcome);
         assert_eq!(reopened.bundle, cold.bundle);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (1, 1));
 
         // A fresh disabled cache is the real cold adapter, not another planner.
         let node = reopen_shared(node, Some(0));
@@ -82,6 +85,7 @@ fn repeated_production_merge_preparation_reuses_metadata_across_service_children
         let disabled_counts = node.ancestry_metadata_cache().test_counts();
         assert!(disabled_counts.0 > warm_reads);
         assert_eq!(disabled_counts.1, 0);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (0, 0));
         assert_eq!(disabled.outcome, cold.outcome);
         assert_eq!(disabled.bundle, cold.bundle);
         node.shutdown().unwrap();
@@ -111,6 +115,7 @@ fn warm_preparation_keeps_current_visibility_traversal_bounds_and_cancellation()
             .push_rule(incoming.as_bytes(), &fgit_wire::WireLimits::default())
             .unwrap();
         let counts = node.ancestry_metadata_cache().test_counts();
+        let index_counts = node.ancestry_metadata_cache().test_index_counts();
         assert!(matches!(
             node.runtime().block_on(node.prepare_merge_bundle_in(
                 &node.request_context(),
@@ -123,6 +128,10 @@ fn warm_preparation_keeps_current_visibility_traversal_bounds_and_cancellation()
             Err(NodeWorkspaceRefusal::RefUnavailable)
         ));
         assert_eq!(node.ancestry_metadata_cache().test_counts(), counts);
+        assert_eq!(
+            node.ancestry_metadata_cache().test_index_counts(),
+            index_counts
+        );
         let cancelled = node.request_context();
         cancelled.authority().cancel();
         assert!(
@@ -138,6 +147,10 @@ fn warm_preparation_keeps_current_visibility_traversal_bounds_and_cancellation()
                 .is_err()
         );
         assert_eq!(node.ancestry_metadata_cache().test_counts(), counts);
+        assert_eq!(
+            node.ancestry_metadata_cache().test_index_counts(),
+            index_counts
+        );
         let recovered = prepare(&node, PreparationLimits::default()).unwrap();
         assert_eq!(recovered.source_head, permitted.source_head);
         assert_eq!(recovered.bundle, permitted.bundle);
@@ -182,6 +195,139 @@ fn with_source<T>(
         budget_failed: Cell::new(false),
     };
     action(&mut source)
+}
+
+#[test]
+fn production_index_misses_do_no_warming_io_and_hits_recheck_selected_read_budgets() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (_scratch, node, target, incoming) = fixture(format, false);
+        let selected = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&node.request_context()))
+            .unwrap();
+        let parser = ParseLimits {
+            tree_reference_bytes: format.digest_len(),
+            ..ParseLimits::default()
+        };
+        let graph_limits = fgit_diff::MergeBaseLimits {
+            max_commits: 4096,
+            max_edges: 16_384,
+        };
+        with_source(
+            &node,
+            selected.selected_closure(),
+            parser.clone(),
+            |source| {
+                let before = node.ancestry_metadata_cache().test_counts();
+                assert!(
+                    source
+                        .indexed_merge_bases(target, incoming, graph_limits)
+                        .is_none()
+                );
+                assert_eq!(node.ancestry_metadata_cache().test_counts(), before);
+                source.commit(target).unwrap();
+                let partial = node.ancestry_metadata_cache().test_counts();
+                assert!(
+                    source
+                        .indexed_merge_bases(target, incoming, graph_limits)
+                        .is_none()
+                );
+                assert_eq!(
+                    node.ancestry_metadata_cache().test_counts(),
+                    partial,
+                    "missing ancestry is not read just to build an index"
+                );
+            },
+        );
+        let cold = prepare(&node, PreparationLimits::default()).unwrap();
+        let base = with_source(
+            &node,
+            selected.selected_closure(),
+            parser.clone(),
+            |source| {
+                let before = node.ancestry_metadata_cache().test_counts();
+                let result = source
+                    .indexed_merge_bases(target, incoming, graph_limits)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    node.ancestry_metadata_cache().test_counts(),
+                    before,
+                    "index avoids body reads and metadata parent-row copies"
+                );
+                let fgit_diff::MergeBaseResult::Bases(bases) = result else {
+                    panic!("fixture has a common base")
+                };
+                assert_eq!(bases.len(), 1);
+                let logical_bytes = [target, incoming, bases[0]]
+                    .into_iter()
+                    .map(|id| node.read_git_object(id).unwrap().payload().len())
+                    .sum::<usize>();
+                assert_eq!(source.read_bytes.get(), logical_bytes);
+                bases[0]
+            },
+        );
+        assert_eq!(
+            prepare(&node, PreparationLimits::default()).unwrap().bundle,
+            cold.bundle
+        );
+
+        let mut narrower = selected.selected_closure().clone();
+        let mut ids = narrower.closure().objects().clone();
+        ids.remove(&base);
+        narrower.closure = fgit_admission::PermittedObjectClosure::new(ids);
+        narrower.root = fgit_admission::permitted_object_closure_root(&narrower.closure).unwrap();
+        with_source(&node, &narrower, parser.clone(), |source| {
+            assert!(
+                source
+                    .indexed_merge_bases(target, incoming, graph_limits)
+                    .is_none()
+            );
+            assert_eq!(source.commit(base), Err(MergeSourceError::OutsideSelection));
+        });
+        with_source(
+            &node,
+            selected.selected_closure(),
+            parser.clone(),
+            |source| {
+                source.read_bytes.set(MAX_READ_BYTES - 1);
+                assert_eq!(
+                    source.indexed_merge_bases(target, incoming, graph_limits),
+                    Some(Err(fgit_diff::MergeBaseError::Source(
+                        MergeSourceError::BudgetExceeded
+                    )))
+                );
+                assert_eq!(source.checkpoint(), Err(MergeSourceError::BudgetExceeded));
+            },
+        );
+        with_source(
+            &node,
+            selected.selected_closure(),
+            ParseLimits {
+                max_header_lines: 1,
+                ..parser.clone()
+            },
+            |source| {
+                assert_eq!(
+                    source.indexed_merge_bases(target, incoming, graph_limits),
+                    Some(Err(fgit_diff::MergeBaseError::Source(
+                        MergeSourceError::BudgetExceeded
+                    )))
+                );
+                assert_eq!(source.checkpoint(), Err(MergeSourceError::BudgetExceeded));
+            },
+        );
+        with_source(&node, selected.selected_closure(), parser, |source| {
+            source.inner.database_context.cancel();
+            assert_eq!(
+                source.indexed_merge_bases(target, incoming, graph_limits),
+                Some(Err(fgit_diff::MergeBaseError::Source(
+                    MergeSourceError::Cancelled
+                )))
+            );
+        });
+        node.shutdown().unwrap();
+    }
 }
 
 fn stored_object_path(node: &OneNode, id: GitOid) -> std::path::PathBuf {
@@ -385,6 +531,7 @@ fn review_and_explicit_resolution_use_the_same_verified_metadata_owner() {
             "review needs no additional commit bodies"
         );
         assert!(reviewed.1 > counts.1);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (1, 0));
         assert_eq!(review.source_head, automatic.source_head);
         assert_eq!(review.comparison.compared_before, base);
         let choices = [ConflictResolution {
@@ -417,9 +564,11 @@ fn review_and_explicit_resolution_use_the_same_verified_metadata_owner() {
         let first = resolve();
         let after_first = node.ancestry_metadata_cache().test_counts();
         assert!(after_first.1 > reviewed.1);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (1, 1));
         let second = resolve();
         let after_second = node.ancestry_metadata_cache().test_counts();
         assert!(after_second.1 > after_first.1);
+        assert_eq!(node.ancestry_metadata_cache().test_index_counts(), (1, 2));
         assert_eq!(first.source_head, automatic.source_head);
         assert_eq!(first.bundle, second.bundle);
         assert_eq!(first.resolved, second.resolved);

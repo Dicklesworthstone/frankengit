@@ -4,7 +4,11 @@
 //! must select its own authenticated closure before each lookup and charge the
 //! original logical object/parser budgets even when no body read is needed.
 //! The cache retains tree/parent identities and an ordering hint, not messages,
-//! signatures, complete bodies, query answers, or a repository selection.
+//! signatures, complete bodies, query answers, or authority. A complete cached
+//! ancestor closure can additionally supply a source-bound dense index; every
+//! request still selects and validates its own authenticated object membership.
+
+mod index;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -185,6 +189,8 @@ struct State {
     order: BTreeMap<u64, GitOid>,
     retained_bytes: usize,
     sequence: u64,
+    index: Option<std::sync::Arc<index::CachedAncestry>>,
+    index_attempt: Option<index::BuildAttempt>,
 }
 
 /// Disposable FIFO metadata shared by independently reopened service children.
@@ -198,6 +204,10 @@ pub struct AncestryMetadataCache {
     body_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    index_builds: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    index_hits: std::sync::atomic::AtomicUsize,
 }
 
 impl AncestryMetadataCache {
@@ -209,6 +219,10 @@ impl AncestryMetadataCache {
             body_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             hits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            index_builds: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            index_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -295,6 +309,12 @@ impl AncestryMetadataCache {
                 .checked_add(charge)
                 .is_none_or(|total| total > self.max_bytes)
         {
+            // Prefer retaining native metadata: losing this optional index
+            // must leave the ordinary selected-source frontier available.
+            if let Some(index) = state.index.take() {
+                state.retained_bytes -= index.retained_bytes();
+                continue;
+            }
             let Some((_, oldest)) = state.order.pop_first() else {
                 return;
             };
@@ -315,6 +335,15 @@ impl AncestryMetadataCache {
         (
             self.body_reads.load(Ordering::Relaxed),
             self.hits.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_index_counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.index_builds.load(Ordering::Relaxed),
+            self.index_hits.load(Ordering::Relaxed),
         )
     }
 }
