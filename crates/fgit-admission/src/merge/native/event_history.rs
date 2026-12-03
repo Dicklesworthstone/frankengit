@@ -2,8 +2,9 @@
 //!
 //! The authenticated frontier and active outbox are useful event sources, but
 //! terminal delivery may remove any outbox entry. Missing versions come from
-//! the same selected head's verified predecessor chain. A visitor retains only
-//! the payloads its read model needs; this collector keeps bounded identities.
+//! the same selected head's verified predecessor chain, including payloads
+//! retained by historical checkpoints. A visitor retains only the payloads its
+//! read model needs; this collector keeps bounded identities.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,7 @@ use super::{delivery, storage, unavailable};
 use crate::AdmissionError;
 
 mod index;
+mod retained;
 pub use index::VerifiedAggregateHistory;
 
 const MAX_HISTORY_STEPS: usize = 4096;
@@ -285,6 +287,11 @@ where
     // frontier. Equality therefore proves contiguous coverage without walking
     // attacker-selected integer ranges. Outbox absence never proves retention.
     let mut successor = basis.body().clone();
+    // A checkpoint can retain payloads that a newer head has retired. Equal
+    // map roots have already supplied all their payloads; repeated checkpoints
+    // must not multiply their immutable I/O or scanning work.
+    let mut checkpoint_roots =
+        BTreeSet::from([(basis.body().forge_position_root, basis.body().outbox_root)]);
     while replay.events.len() != expected_events {
         checkpoint(cancelled)?;
         match read_history_step_async(
@@ -363,6 +370,14 @@ where
                 break;
             }
             HistoryStep::Checkpoint { predecessor, .. } => {
+                if checkpoint_roots.insert((
+                    predecessor.body().forge_position_root,
+                    predecessor.body().outbox_root,
+                )) {
+                    replay
+                        .visit_checkpoint_sources(store, cx, &predecessor, cancelled)
+                        .await?;
+                }
                 successor = predecessor.body().clone();
             }
             HistoryStep::Decision { predecessor, batch } => {

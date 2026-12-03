@@ -9,6 +9,9 @@ use fgit_chronicle::{PublicationPlan, ResultingRoots};
 use fgit_codec::{CryptoBodyIdentity, encode_body};
 use fgit_types::{CANONICAL_CODEC_VERSION, DigestBytes, TenantId, TxId};
 
+#[path = "tests_retained.rs"]
+mod tests_retained;
+
 impl Fixture {
     fn key(&self) -> HeadKey {
         HeadKey::new(b"aggregate-history-index/head".to_vec()).unwrap()
