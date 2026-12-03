@@ -2,7 +2,7 @@
 //! preparation flags as publication authority or a merge-method fallback.
 
 use super::*;
-use fgit_forge::preparation::MergeProfile;
+use fgit_forge::preparation::{MergeCommitStyle, MergePreparation, MergeProfile, PreparedMerge};
 
 fn candidate_args(action: &str) -> Vec<String> {
     let mut args = input("land");
@@ -52,6 +52,7 @@ fn preparation_keeps_queue_and_review_subject_guards_without_write_authority() {
     assert_eq!(preparation.subject.source_tip.to_string(), "aa".repeat(20));
     assert_eq!(preparation.subject.target_tip.to_string(), "bb".repeat(20));
     assert_eq!(preparation.profile, MergeProfile::PathMergeV1);
+    assert_eq!(preparation.style, MergeCommitStyle::TwoParent);
     assert_eq!(preparation.metadata.author, preparation.metadata.committer);
     assert_eq!(preparation.metadata.timestamp, 1_700_000_000);
     assert_eq!(preparation.metadata.message, b"Reviewed queue candidate\n");
@@ -79,7 +80,7 @@ fn preparation_keeps_queue_and_review_subject_guards_without_write_authority() {
     for (flag, value) in [
         ("--principal", "33333333333333333333333333333333"),
         ("--idempotency-key", "must-not-seal"),
-        ("--method", "squash"),
+        ("--method", "rebase"),
         ("--force", "true"),
         ("--bundle", "unreviewed.bundle"),
         ("--passed-check", "yes"),
@@ -302,5 +303,185 @@ impl std::io::Write for BrokenOutput {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn squash_preparation_is_explicit_and_preserves_the_exact_subject() {
+    let Operation::Prepare(default) = options::parse(&candidate_args("prepare"))
+        .unwrap()
+        .operation
+    else {
+        panic!()
+    };
+    for (method, expected) in [
+        ("merge-commit", MergeCommitStyle::TwoParent),
+        ("squash", MergeCommitStyle::Squash),
+    ] {
+        let mut args = candidate_args("prepare");
+        args.extend(["--method", method].map(str::to_owned));
+        let Operation::Prepare(selected) = options::parse(&args).unwrap().operation else {
+            panic!()
+        };
+        assert_eq!(selected.style, expected);
+        assert_eq!(selected.subject, default.subject);
+        assert_eq!(selected.number, default.number);
+        assert_eq!(selected.expected_version, default.expected_version);
+        assert_eq!(selected.metadata, default.metadata);
+        assert_eq!(selected.profile, default.profile);
+
+        args.extend(["--method", "squash"].map(str::to_owned));
+        assert!(options::parse(&args).unwrap_err().contains("duplicate"));
+    }
+    for invalid in ["fast-forward-only", "rebase", "", "Squash"] {
+        let mut args = candidate_args("prepare");
+        args.extend(["--method", invalid].map(str::to_owned));
+        assert!(options::parse(&args).is_err(), "{invalid:?}");
+    }
+    let mut missing = candidate_args("prepare");
+    missing.push("--method".into());
+    assert!(options::parse(&missing).is_err());
+}
+
+#[test]
+fn squash_landing_has_a_distinct_command_and_requires_every_guard() {
+    for (format, width) in [("sha1", 20), ("sha256", 32)] {
+        let mut args = candidate_args("land-squash");
+        args.extend(["--object-format", format].map(str::to_owned));
+        for (flag, byte) in [
+            ("--expected-source-tip", "aa"),
+            ("--expected-target-tip", "bb"),
+            ("--merge-base", "cc"),
+            ("--expected-commit", "dd"),
+        ] {
+            replace(&mut args, flag, &byte.repeat(width));
+        }
+        let parsed = options::parse(&args).unwrap();
+        let Operation::LandSquash { command, .. } = parsed.operation else {
+            panic!("squash command must not become another merge method")
+        };
+        assert_eq!(command.merge.merge_commit.to_string(), "dd".repeat(width));
+        assert_eq!(command.merge.merge_commit.algorithm(), parsed.format);
+        assert_eq!(command.number.get(), 7);
+        assert_eq!(command.expected_version.get(), 2);
+        assert_eq!(command.expected_pull_request_version.get(), 3);
+        assert_eq!(command.expected_policy_epoch.get(), 1);
+        for flag in [
+            "--trusted-local",
+            "--principal",
+            "--expected-incarnation",
+            "--idempotency-key",
+            "--expected-version",
+            "--expected-policy-epoch",
+            "--pull-request",
+            "--expected-pull-version",
+            "--source-ref",
+            "--target-ref",
+            "--expected-source-tip",
+            "--expected-target-tip",
+            "--merge-base",
+            "--expected-commit",
+            "--bundle",
+        ] {
+            let mut missing = args.clone();
+            remove(&mut missing, flag);
+            assert!(options::parse(&missing).is_err(), "missing {flag}");
+        }
+        for flag in [
+            "--expected-source-tip",
+            "--expected-target-tip",
+            "--merge-base",
+        ] {
+            let mut alias = args.clone();
+            let at = alias.iter().position(|value| value == flag).unwrap();
+            let id = alias[at + 1].clone();
+            replace(&mut alias, "--expected-commit", &id);
+            assert!(options::parse(&alias).is_err(), "aliased {flag}");
+        }
+        for (flag, value) in [
+            ("--method", "merge-commit"),
+            ("--force", "true"),
+            ("--profile", "path-v1"),
+            ("--passed-check", "yes"),
+        ] {
+            let mut widened = args.clone();
+            widened.extend([flag, value].map(str::to_owned));
+            assert!(options::parse(&widened).is_err(), "accepted {flag}");
+        }
+    }
+}
+
+#[test]
+fn squash_receipts_preserve_method_and_original_terminal_outcome() {
+    let options = options::parse(&candidate_args("land-squash")).unwrap();
+    for committed in [false, true] {
+        let (tx, terminal) = terminal(committed);
+        let report = output::publication(&options, incarnation(), tx, &terminal, None).unwrap();
+        assert!(report.contains("\"name\":\"land-squash\""));
+        assert!(report.contains("\"method\":\"squash\""));
+        assert!(!report.contains("\"method\":\"merge-commit\""));
+        assert!(report.contains(&format!("\"candidate_commit\":\"{}\"", "dd".repeat(20))));
+        assert!(report.contains(&format!("\"refs_changed\":{committed}")));
+        assert!(!report.contains("private-stable-queue-key"));
+        assert!(!report.contains("reviewed-queue-candidate.bundle"));
+        let mut failing = BrokenOutput;
+        let error = finish(&mut failing, &options, incarnation(), tx, &terminal, None).unwrap_err();
+        assert!(error.contains(if committed {
+            "is committed"
+        } else {
+            "canonical refusal"
+        }));
+    }
+}
+
+#[test]
+fn preparation_receipts_name_the_selected_method_and_refuse_substitution() {
+    for (method, opposite) in [
+        ("merge-commit", MergeCommitStyle::Squash),
+        ("squash", MergeCommitStyle::TwoParent),
+    ] {
+        let mut args = candidate_args("prepare");
+        args.extend(["--method", method].map(str::to_owned));
+        let options = options::parse(&args).unwrap();
+        let Operation::Prepare(preparation) = &options.operation else {
+            panic!()
+        };
+        let mut artifact = PreparedQueueHeadBundle {
+            number: preparation.number,
+            expected_version: preparation.expected_version,
+            source_head: head(),
+            subject: preparation.subject.clone(),
+            outcome: MergePreparation::AlreadyUpToDate {
+                target: preparation.subject.target_tip,
+            },
+            bundle: None,
+        };
+        let mut output = Vec::new();
+        assert_eq!(
+            super::super::candidate::finish(&mut output, &options, incarnation(), &artifact,)
+                .unwrap(),
+            0
+        );
+        let report = String::from_utf8(output).unwrap();
+        assert!(report.contains(&format!("\"method\":\"{method}\"")));
+        assert!(report.contains("\"bundle_created\":false"));
+
+        artifact.outcome = MergePreparation::Clean(PreparedMerge {
+            style: opposite,
+            base: GitOid::from_hex(options.format, &"cc".repeat(20)).unwrap(),
+            recursive_base: None,
+            target: preparation.subject.target_tip,
+            source: preparation.subject.source_tip,
+            tree: GitOid::from_hex(options.format, &"ee".repeat(20)).unwrap(),
+            commit: GitOid::from_hex(options.format, &"dd".repeat(20)).unwrap(),
+            objects: Vec::new(),
+        });
+        artifact.bundle = Some(vec![1]);
+        let mut output = Vec::new();
+        let refusal =
+            super::super::candidate::finish(&mut output, &options, incarnation(), &artifact)
+                .unwrap_err();
+        assert!(refusal.contains("method"));
+        assert!(output.is_empty());
     }
 }

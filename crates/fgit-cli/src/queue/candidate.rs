@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use fgit_forge::preparation::{MergePreparation, MergeProfile};
+use fgit_forge::preparation::{MergeCommitStyle, MergePreparation, MergeProfile};
 use fgit_node::PreparedQueueHeadBundle;
 use fgit_types::RepositoryIncarnationId;
 
@@ -40,8 +40,11 @@ pub(super) fn finish(
             }
             if plan.source != artifact.subject.source_tip
                 || plan.target != artifact.subject.target_tip
+                || plan.style != preparation.style
             {
-                return Err("candidate object plan changed its exact source or target".into());
+                return Err(
+                    "candidate object plan changed its exact source, target or method".into(),
+                );
             }
             (
                 "prepared",
@@ -110,7 +113,7 @@ pub(super) fn finish(
             "{{\"type\":\"merge_queue_preparation\",{},\"number\":{},\"expected_version\":{},",
             "\"pull_request\":{},\"expected_pull_request_version\":{},\"expected_policy_epoch\":{},",
             "\"source_ref_hex\":{},\"target_ref_hex\":{},\"expected_source_tip\":{},\"expected_target_tip\":{},",
-            "\"source_head\":{},\"snapshot_token\":{},\"profile\":{},\"method\":\"merge-commit\",",
+            "\"source_head\":{},\"snapshot_token\":{},\"profile\":{},\"method\":{},",
             "\"outcome\":{},\"bundle_created\":{},\"published_to_repository\":false,",
             "\"refs_changed\":false,\"complete\":true,\"node_closed\":true,{}}}"
         ),
@@ -132,6 +135,10 @@ pub(super) fn finish(
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
             MergeProfile::RecursivePathMergeV1 => "recursive-path-merge-v1",
             MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
+        }),
+        quote(match preparation.style {
+            MergeCommitStyle::TwoParent => "merge-commit",
+            MergeCommitStyle::Squash => "squash",
         }),
         quote(outcome),
         bundle.is_some(),

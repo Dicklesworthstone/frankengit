@@ -1,14 +1,16 @@
-//! Authenticated two-parent queue-head publication. Incoming candidate objects
+//! Authenticated two-parent and squash queue-head publication. Candidate objects
 //! remain privately quarantined until native admission prepares the complete
 //! target/PR/queue transition against one exact authority predecessor.
 
 use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_admission::merge::native::queue::{
-    CandidateLandingReadiness, QueueCandidateLandingCommand, admit_candidate_landing_async,
-    candidate_landing_proposal, inspect_candidate_landing_async,
+    CandidateLandingReadiness, QueueCandidateLandingCommand, QueueSquashLandingCommand,
+    admit_candidate_landing_async, admit_squash_landing_async, candidate_landing_proposal,
+    inspect_candidate_landing_async, squash_landing_proposal,
 };
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{OutcomeLookup, TerminalOutcome};
+use fgit_forge::event::NativeMerge;
 use fgit_types::{RefusalCode, TxId};
 
 use crate::receive_staging::ReceiveStaging;
@@ -19,6 +21,23 @@ use crate::{
     LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, NodeWorkspaceRefusal,
     OneNode,
 };
+
+/// Closed publication dispatch keeps method selection separate from the shared
+/// quarantine, authentication, exact-retry and atomic admission lifecycle.
+#[derive(Clone, Copy)]
+enum QueueCandidatePublication<'a> {
+    TwoParent(&'a QueueCandidateLandingCommand),
+    Squash(&'a QueueSquashLandingCommand),
+}
+
+impl<'a> QueueCandidatePublication<'a> {
+    fn merge(self) -> &'a NativeMerge {
+        match self {
+            Self::TwoParent(command) => &command.merge,
+            Self::Squash(command) => &command.merge,
+        }
+    }
+}
 
 impl OneNode {
     /// Observe whether this exact stored candidate can pass ordinary protected
@@ -97,6 +116,47 @@ impl OneNode {
         input: &[u8],
         limits: AdmissionLimits,
     ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
+        self.receive_queue_candidate_bundle_in(
+            request,
+            session,
+            QueueCandidatePublication::TwoParent(command),
+            input,
+            limits,
+        )
+        .await
+    }
+
+    /// Land one explicitly reviewed squash for the exact canonical queue head.
+    /// Native admission requires a sole target-before parent and independently
+    /// validates both original branch histories, queue/PR/policy observations,
+    /// reviews and checks before one target/PR/queue authority publication.
+    /// Decided retries recover before intake without requiring the bundle.
+    pub async fn receive_queue_squash_bundle_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &QueueSquashLandingCommand,
+        input: &[u8],
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
+        self.receive_queue_candidate_bundle_in(
+            request,
+            session,
+            QueueCandidatePublication::Squash(command),
+            input,
+            limits,
+        )
+        .await
+    }
+
+    async fn receive_queue_candidate_bundle_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: QueueCandidatePublication<'_>,
+        input: &[u8],
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or_else(|| receive_error(NodeReceiveTransportRefusal::Unauthenticated))?;
@@ -110,7 +170,15 @@ impl OneNode {
         };
         let map_admission =
             |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
-        let (_, attempt) = candidate_landing_proposal(&context, command).map_err(map_admission)?;
+        let (_, attempt) = match command {
+            QueueCandidatePublication::TwoParent(command) => {
+                candidate_landing_proposal(&context, command)
+            }
+            QueueCandidatePublication::Squash(command) => {
+                squash_landing_proposal(&context, command)
+            }
+        }
+        .map_err(map_admission)?;
         let tx_id = attempt
             .derive()
             .map_err(|_| {
@@ -134,14 +202,15 @@ impl OneNode {
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
         let staging = ReceiveStaging::default();
+        let merge = command.merge();
         let (quarantined, _) = self
             .quarantine_reviewed_bundle_in(
                 request,
-                &command.merge.target_ref,
-                command.merge.target_tip_before,
-                command.merge.merge_commit,
+                &merge.target_ref,
+                merge.target_tip_before,
+                merge.merge_commit,
                 input,
-                std::slice::from_ref(&command.merge.source_ref),
+                std::slice::from_ref(&merge.source_ref),
                 Some(&staging),
             )
             .await?;
@@ -167,15 +236,30 @@ impl OneNode {
             workspace_capability: None,
             workspace_clock_floor: 0,
         };
-        let terminal = Box::pin(admit_candidate_landing_async(
-            &self.authority,
-            request.authority(),
-            &context,
-            command,
-            limits,
-            &projection,
-        ))
-        .await
+        let terminal = match command {
+            QueueCandidatePublication::TwoParent(command) => {
+                Box::pin(admit_candidate_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    limits,
+                    &projection,
+                ))
+                .await
+            }
+            QueueCandidatePublication::Squash(command) => {
+                Box::pin(admit_squash_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    limits,
+                    &projection,
+                ))
+                .await
+            }
+        }
         .map_err(map_admission)?;
         Ok((tx_id, terminal))
     }

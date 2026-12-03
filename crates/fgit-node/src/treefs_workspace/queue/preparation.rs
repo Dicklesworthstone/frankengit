@@ -68,6 +68,36 @@ impl OneNode {
         limits: PreparationLimits,
         profile: MergeProfile,
     ) -> Result<PreparedQueueHeadBundle, NodeWorkspaceRefusal> {
+        self.prepare_queue_head_bundle_with_options_in(
+            request,
+            number,
+            expected_version,
+            subject,
+            visibility,
+            metadata,
+            limits,
+            profile,
+            MergeCommitStyle::TwoParent,
+        )
+        .await
+    }
+
+    /// Select deterministic construction and an explicit two-parent or squash
+    /// commit style for the same exact queue-head observations. A clean squash
+    /// retains both original branch tips while giving its candidate only the
+    /// target-before parent. Conflicts never produce a publishable bundle.
+    pub async fn prepare_queue_head_bundle_with_options_in(
+        &self,
+        request: &NodeRequestContext,
+        number: QueueNumber,
+        expected_version: AggregateVersion,
+        subject: &ReviewSubject,
+        visibility: &RefVisibility,
+        metadata: &MergeMetadata,
+        limits: PreparationLimits,
+        profile: MergeProfile,
+        style: MergeCommitStyle,
+    ) -> Result<PreparedQueueHeadBundle, NodeWorkspaceRefusal> {
         metadata
             .validate()
             .map_err(NodeWorkspaceRefusal::MergePreparation)?;
@@ -124,13 +154,7 @@ impl OneNode {
         // The existing PR preparation owns canonical open-PR/version/policy
         // checks, exact live branch tips, all object reads and native packing.
         let prepared = Box::pin(self.prepare_pull_request_bundle_with_options_in(
-            request,
-            subject,
-            visibility,
-            metadata,
-            limits,
-            profile,
-            MergeCommitStyle::TwoParent,
+            request, subject, visibility, metadata, limits, profile, style,
         ))
         .await?;
         if prepared.source_head != selected.basis().id() {

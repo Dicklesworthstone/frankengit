@@ -1,5 +1,5 @@
-//! One explicitly reviewed two-parent candidate at the exact canonical queue
-//! head. Candidate bytes remain the native merge projection's responsibility;
+//! One explicitly reviewed two-parent or squash candidate at the exact canonical
+//! queue head. Candidate bytes remain the native merge projection's responsibility;
 //! neither a queue batch identifier nor this command asserts passing checks.
 
 use std::collections::BTreeMap;
@@ -69,6 +69,43 @@ impl QueueCandidateLandingCommand {
     }
 }
 
+/// An explicitly selected one-parent squash for one exact canonical queue head.
+/// This separate command never changes the meaning of the two-parent command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueueSquashLandingCommand {
+    pub number: QueueNumber,
+    pub expected_version: AggregateVersion,
+    pub expected_policy_epoch: PolicyEpoch,
+    pub pull_request: PullRequestNumber,
+    pub expected_pull_request_version: AggregateVersion,
+    pub merge: NativeMerge,
+}
+
+impl QueueSquashLandingCommand {
+    pub(super) fn intent(&self) -> Result<NativeMergeIntent, AdmissionError> {
+        validate_candidate_coordinates(&self.merge).map_err(unavailable)?;
+        NativeMergeIntent::squash(
+            self.pull_request,
+            self.expected_pull_request_version,
+            self.merge.clone(),
+        )
+    }
+
+    pub(super) fn guards(&self) -> QueueLandingCommand {
+        QueueLandingCommand {
+            number: self.number,
+            expected_version: self.expected_version,
+            expected_policy_epoch: self.expected_policy_epoch,
+            pull_request: self.pull_request,
+            expected_pull_request_version: self.expected_pull_request_version,
+            source_ref: self.merge.source_ref.clone(),
+            head_tip: self.merge.source_tip,
+            target_ref: self.merge.target_ref.clone(),
+            expected_target_tip: self.merge.target_tip_before,
+        }
+    }
+}
+
 fn validate_candidate_coordinates(merge: &NativeMerge) -> Result<(), RefusalCode> {
     merge.validate().map_err(|_| RefusalCode::EvidenceInvalid)?;
     if merge.source_tip == merge.target_tip_before
@@ -86,8 +123,31 @@ pub fn candidate_landing_proposal(
     context: &AdmissionContext,
     command: &QueueCandidateLandingCommand,
 ) -> Result<(ForgeEventBatch, SealAttempt), AdmissionError> {
-    let intent = command.intent()?;
-    let merge = &command.merge;
+    candidate_proposal(context, Landing::Candidate(command))
+}
+
+/// Bind the exact queue, PR, policy and native coordinates to the squash method.
+/// Even identical event coordinates have a different seal from two-parent
+/// landing; neither profile can reinterpret the other's submitted request.
+pub fn squash_landing_proposal(
+    context: &AdmissionContext,
+    command: &QueueSquashLandingCommand,
+) -> Result<(ForgeEventBatch, SealAttempt), AdmissionError> {
+    candidate_proposal(context, Landing::Squash(command))
+}
+
+fn candidate_proposal(
+    context: &AdmissionContext,
+    selection: Landing<'_>,
+) -> Result<(ForgeEventBatch, SealAttempt), AdmissionError> {
+    let (profile, method): (&[u8], &[u8]) = match selection {
+        Landing::Candidate(_) => (b"two-parent-head/v1", b"merge-commit/v1"),
+        Landing::Squash(_) => (b"squash-head/v1", b"squash/v1"),
+        Landing::FastForward(_) => return Err(unavailable(RefusalCode::EvidenceInvalid)),
+    };
+    let command = selection.guards();
+    let intent = selection.intent()?;
+    let merge = intent.merge()?;
     if merge.merge_commit.algorithm() != context.object_format {
         return Err(AdmissionError::ObjectFormatMismatch);
     }
@@ -164,12 +224,12 @@ pub fn candidate_landing_proposal(
             ScopedEntry::new(
                 AsciiSlug::from_static("forge"),
                 AsciiSlug::from_static("queue.landing-profile"),
-                b"two-parent-head/v1",
+                profile,
             )?,
             ScopedEntry::new(
                 AsciiSlug::from_static("forge"),
                 AsciiSlug::from_static("queue.landing-method"),
-                b"merge-commit/v1",
+                method,
             )?,
         ],
     )?;
@@ -216,9 +276,40 @@ where
     .await
 }
 
-/// Positive shape validation for the distinct candidate profile. Actual ordered
-/// parents, common-base ancestry and object bytes are independently validated
-/// by the native merge projection; no event payload can stand in for that work.
+/// Validate the exact one-parent candidate, original source/base histories,
+/// reviews and workflow checks before the shared single-decision publication.
+pub async fn admit_squash_landing_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &QueueSquashLandingCommand,
+    limits: AdmissionLimits,
+    projection: &P,
+) -> Result<TerminalOutcome, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+{
+    limits.validate()?;
+    let intent = command.intent()?;
+    let (_, attempt) = squash_landing_proposal(context, command)?;
+    admit_merge_attempt_async(
+        store,
+        cx,
+        context,
+        &intent,
+        &attempt,
+        None,
+        limits,
+        projection,
+        Some(Landing::Squash(command)),
+    )
+    .await
+}
+
+/// Positive shape validation for the candidate profiles. Actual parent count,
+/// common-base ancestry and object bytes are independently validated by the
+/// selected native method; no event payload can stand in for that work.
 pub(in crate::merge) fn validate_candidate_landing_shape(
     batch: &ForgeEventBatch,
 ) -> Result<&ForgeEvent, RefusalCode> {
@@ -298,15 +389,63 @@ pub(in crate::merge) fn prepare_candidate_landing(
     basis: &PublicationBasis,
     resolved: &NativeMergeBasis,
 ) -> Result<PreparedNativeMerge, RefusalCode> {
+    prepare_candidate_selection(
+        context,
+        Landing::Candidate(command),
+        events,
+        closure,
+        tx_id,
+        attempt,
+        basis,
+        resolved,
+    )
+}
+
+pub(in crate::merge) fn prepare_squash_landing(
+    context: &AdmissionContext,
+    command: &QueueSquashLandingCommand,
+    events: &ForgeEventBatch,
+    closure: &ValidatedClosure,
+    tx_id: TxId,
+    attempt: &SealAttempt,
+    basis: &PublicationBasis,
+    resolved: &NativeMergeBasis,
+) -> Result<PreparedNativeMerge, RefusalCode> {
+    prepare_candidate_selection(
+        context,
+        Landing::Squash(command),
+        events,
+        closure,
+        tx_id,
+        attempt,
+        basis,
+        resolved,
+    )
+}
+
+fn prepare_candidate_selection(
+    context: &AdmissionContext,
+    selection: Landing<'_>,
+    events: &ForgeEventBatch,
+    closure: &ValidatedClosure,
+    tx_id: TxId,
+    attempt: &SealAttempt,
+    basis: &PublicationBasis,
+    resolved: &NativeMergeBasis,
+) -> Result<PreparedNativeMerge, RefusalCode> {
     let (expected_events, expected_attempt) =
-        candidate_landing_proposal(context, command).map_err(|_| RefusalCode::EvidenceInvalid)?;
+        candidate_proposal(context, selection).map_err(|_| RefusalCode::EvidenceInvalid)?;
     if expected_events != *events || expected_attempt != *attempt {
         return Err(RefusalCode::EvidenceInvalid);
     }
+    let command = selection.guards();
     if basis.body().policy_epoch != command.expected_policy_epoch {
         return Err(RefusalCode::EvidenceStale);
     }
-    let merge = &command.merge;
+    let intent = selection
+        .intent()
+        .map_err(|_| RefusalCode::EvidenceInvalid)?;
+    let merge = intent.merge().map_err(|_| RefusalCode::EvidenceInvalid)?;
     if resolved.refs.refs().get(&merge.source_ref) != Some(&merge.source_tip)
         || resolved.refs.refs().get(&merge.target_ref) != Some(&merge.target_tip_before)
     {

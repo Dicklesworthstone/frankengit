@@ -15,6 +15,7 @@ use std::fs;
 
 mod queue_required;
 mod readiness;
+mod squash;
 
 fn metadata() -> MergeMetadata {
     MergeMetadata {

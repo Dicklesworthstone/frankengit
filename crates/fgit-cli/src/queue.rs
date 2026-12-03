@@ -52,11 +52,12 @@ usage: fg queue prepare <storage-root> <tenant-id> <repository-id> <queue-number
   --source-ref <refs/heads/source> --target-ref <refs/heads/target>
   --expected-source-tip <oid> --expected-target-tip <oid>
   --profile path-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1
+  [--method merge-commit|squash]
   --author <name-and-email> [--committer <name-and-email>]
   --timestamp <unix-seconds> --message <message> --output-bundle <new-file>
   [--object-format sha1|sha256]
 
-usage: fg queue land-candidate <storage-root> <tenant-id> <repository-id> <queue-number>
+usage: fg queue <land-candidate|land-squash> <storage-root> <tenant-id> <repository-id> <queue-number>
   --trusted-local --principal <id> --expected-incarnation <id> --idempotency-key <key>
   --expected-version <positive-version> --expected-policy-epoch <positive-epoch>
   --pull-request <number> --expected-pull-version <positive-version>
@@ -80,10 +81,12 @@ Land requires the exact queue-head PR and performs FastForwardOnly native merge 
 including current review, required-check and protected-ref rules. The target ref, PR merge
 and queue completion publish atomically; the queue advances twice and the PR once.
 Land accepts existing commit objects; it does not synthesize merge commits or run checks.
-Prepare constructs a two-parent candidate for the exact queue head at one authenticated
-snapshot. It writes a new bundle only for a clean merge and does not publish repository state.
-Land-candidate validates the supplied two-parent commit and exact candidate evidence before
-atomically moving the target, merging the PR and completing the queue head. No method fallback.
+Prepare constructs a merge-commit (default) or explicit squash candidate for the exact queue
+head at one authenticated snapshot. It writes a new bundle only for a clean merge and does
+not publish repository state. Land-candidate validates a two-parent commit; land-squash
+validates a single-parent candidate whose parent is the exact target tip. Both require exact
+candidate evidence before atomically moving the target, merging the PR and completing the
+queue head. The command fixes the sealed method; there is no method fallback.
 This is a trusted local operator interface. It does not authenticate a remote user.
 Exit 0: committed/read/prepared; 3: canonical refusal; 4: queue absent;
 5: preparation conflicts; 2: input/infrastructure/output error.";
@@ -107,6 +110,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     | "land"
                     | "prepare"
                     | "land-candidate"
+                    | "land-squash"
             ))
     {
         write_read(out, USAGE)?;
@@ -134,10 +138,9 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             crate::merge_apply::preparation::require_absent(&preparation.output)?;
             None
         }
-        Operation::LandCandidate { bundle, .. } => Some(crate::publication_support::read_bundle(
-            bundle,
-            candidate::MAX_BUNDLE_BYTES,
-        )?),
+        Operation::LandCandidate { bundle, .. } | Operation::LandSquash { bundle, .. } => Some(
+            crate::publication_support::read_bundle(bundle, candidate::MAX_BUNDLE_BYTES)?,
+        ),
         _ => None,
     };
     let mut configuration =
@@ -235,9 +238,30 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     Err(service) => format!("{error}; service intake also refused: {service}"),
                 })
         }
+        Operation::LandSquash {
+            principal,
+            key,
+            command,
+            ..
+        } => {
+            let session = LoopbackReceiveSession::authenticated(*principal, key.clone());
+            node.runtime()
+                .block_on(node.receive_queue_squash_bundle_in(
+                    &request,
+                    &session,
+                    command,
+                    bundle.as_deref().unwrap_or_default(),
+                    Default::default(),
+                ))
+                .map(|(tx, outcome)| Completed::Mutation(tx, outcome))
+                .map_err(|error| match service {
+                    Ok(()) => error.to_string(),
+                    Err(service) => format!("{error}; service intake also refused: {service}"),
+                })
+        }
         Operation::Prepare(preparation) => service.and_then(|()| {
             node.runtime()
-                .block_on(node.prepare_queue_head_bundle_with_profile_in(
+                .block_on(node.prepare_queue_head_bundle_with_options_in(
                     &request,
                     preparation.number,
                     preparation.expected_version,
@@ -246,6 +270,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     &preparation.metadata,
                     Default::default(),
                     preparation.profile,
+                    preparation.style,
                 ))
                 .map(|artifact| Completed::Prepared(Box::new(artifact)))
                 .map_err(|error| error.to_string())
@@ -337,6 +362,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     | Operation::Refresh { .. }
                     | Operation::Land { .. }
                     | Operation::LandCandidate { .. }
+                    | Operation::LandSquash { .. }
             ) {
                 Err(format!(
                     "no terminal queue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover with fg outcome using the same principal and key, or retry the identical command, incarnation, versions, tips and PR metadata. Do not replace the key or refresh the expected versions"

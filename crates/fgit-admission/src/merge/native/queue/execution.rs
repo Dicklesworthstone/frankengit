@@ -1,5 +1,5 @@
-//! Closed dispatch between the historical fast-forward and explicit candidate
-//! profiles. Sharing guards never erases the selected native merge method.
+//! Closed dispatch between fast-forward, two-parent and squash queue profiles.
+//! Sharing guards never erases the selected native merge method.
 
 use fgit_authority::SealAttempt;
 use fgit_chronicle::PublicationBasis;
@@ -7,8 +7,8 @@ use fgit_forge::{ForgeEvent, ForgeEventBatch};
 use fgit_types::{RefusalCode, TxId};
 
 use super::{
-    QueueCandidateLandingCommand, QueueLandingCommand, candidate, candidate_landing_proposal,
-    landing, landing_proposal,
+    QueueCandidateLandingCommand, QueueLandingCommand, QueueSquashLandingCommand, candidate,
+    candidate_landing_proposal, landing, landing_proposal, squash_landing_proposal,
 };
 use crate::merge::native::NativeMergeIntent;
 use crate::merge::{NativeMergeBasis, PreparedNativeMerge};
@@ -18,6 +18,7 @@ use crate::{AdmissionContext, AdmissionError, ValidatedClosure};
 pub(in crate::merge) enum Landing<'a> {
     FastForward(&'a QueueLandingCommand),
     Candidate(&'a QueueCandidateLandingCommand),
+    Squash(&'a QueueSquashLandingCommand),
 }
 
 impl Landing<'_> {
@@ -25,6 +26,7 @@ impl Landing<'_> {
         match self {
             Self::FastForward(command) => command.intent(),
             Self::Candidate(command) => command.intent(),
+            Self::Squash(command) => command.intent(),
         }
     }
 
@@ -35,6 +37,7 @@ impl Landing<'_> {
         match self {
             Self::FastForward(command) => landing_proposal(context, command),
             Self::Candidate(command) => candidate_landing_proposal(context, command),
+            Self::Squash(command) => squash_landing_proposal(context, command),
         }
     }
 
@@ -42,6 +45,7 @@ impl Landing<'_> {
         match self {
             Self::FastForward(command) => command.clone(),
             Self::Candidate(command) => command.guards(),
+            Self::Squash(command) => command.guards(),
         }
     }
 
@@ -51,7 +55,9 @@ impl Landing<'_> {
     ) -> Result<&'a ForgeEvent, RefusalCode> {
         match self {
             Self::FastForward(_) => landing::validate_landing_shape(events),
-            Self::Candidate(_) => candidate::validate_candidate_landing_shape(events),
+            Self::Candidate(_) | Self::Squash(_) => {
+                candidate::validate_candidate_landing_shape(events)
+            }
         }
     }
 
@@ -70,6 +76,9 @@ impl Landing<'_> {
                 context, command, events, closure, tx_id, attempt, basis, resolved,
             ),
             Self::Candidate(command) => candidate::prepare_candidate_landing(
+                context, command, events, closure, tx_id, attempt, basis, resolved,
+            ),
+            Self::Squash(command) => candidate::prepare_squash_landing(
                 context, command, events, closure, tx_id, attempt, basis, resolved,
             ),
         }

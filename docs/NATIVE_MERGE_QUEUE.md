@@ -11,10 +11,11 @@ target move, PR merge and queue completion.
 branch advances. It preserves the queue's order, priority and membership, and
 requires the original complete PR metadata and exact observations.
 
-`fg queue prepare` constructs a real two-parent merge candidate for a divergent
-queue head. `fg queue land-candidate` validates its bundle and publishes the
-candidate with the same atomic queue/PR/ref transition. Both landing profiles
-handle one exact queue head. A [queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md)
+`fg queue prepare` constructs a real two-parent merge candidate by default, or
+an explicit single-parent candidate with `--method squash`. The matching
+`fg queue land-candidate` and `fg queue land-squash` commands validate their
+respective parent shapes and publish the same atomic queue/PR/ref transition.
+All landing profiles handle one exact queue head. A [queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md)
 can select the current head, prepare its real candidate, execute it on a fixed
 CI branch and publish exact checks. With single-head automatic landing explicitly
 enabled, the watcher can land that exact candidate after its required checks
@@ -33,8 +34,9 @@ authentication and protected-ref rules.
 Every command requires `--trusted-local`. The operator supplies the principal
 for writes; this is the existing explicit operator-asserted authentication
 profile, not a remote credential or an agent capability. Authenticated remote
-membership management and both landing profiles are available through the
-separately scoped [HTTP queue API](NATIVE_HTTP_QUEUES.md). The candidate endpoint
+membership management, fast-forward landing and two-parent candidate landing
+are available through the separately scoped [HTTP queue API](NATIVE_HTTP_QUEUES.md).
+Squash queue landing is currently exposed by the trusted-local CLI and native API. The candidate endpoint
 accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
 
@@ -57,8 +59,8 @@ other intended branch rules and administrators when replacing the policy; see
 Ordinary receive, imports, branch changes, workspace/rebase publication and
 ordinary PR merges cannot supply queue authority. Only a validated canonical
 queue landing at the selected repository basis can satisfy the requirement.
-Both `land` and `land-candidate`, including their authenticated HTTP counterparts,
-can qualify. Any native queue targeting that exact branch can qualify, but only
+The `land`, `land-candidate` and explicit `land-squash` paths can qualify.
+The first two also have authenticated HTTP counterparts. Any native queue targeting that exact branch can qualify, but only
 its current head may land. Queue membership, a synthetic-looking event batch,
 a successful local workflow journal or a caller-supplied receipt is insufficient.
 
@@ -327,7 +329,8 @@ merge; `exact-renames-v1` additionally handles unique content-identical regular
 file moves. Neither implies Git `ort` equivalence or ambient merge drivers.
 Author, timestamp and message are required; the committer defaults to the author
 unless `--committer` is supplied. Identical object inputs and metadata produce
-the same native candidate identity. Commit style is always two-parent.
+the same native candidate identity. The default commit style is two-parent;
+`--method squash` explicitly selects one parent, the exact target tip.
 
 A clean result returns `candidate_commit`, `merge_base`, `root_tree`, exact queue
 and PR guards, source/target tips and the selected snapshot token. The complete
@@ -389,6 +392,68 @@ if it is unavailable, recover with `fg outcome` and the original principal/key.
 Different candidate coordinates under an already used key refuse. A prior
 canonical refusal remains that refusal after a later approval or check; use a
 deliberate new key only after resolving the original outcome.
+
+
+## Prepare and land a squash candidate
+
+A queue-required protected branch can land a reviewed squash candidate through
+the same canonical queue-head admission. Select the method during preparation:
+
+```bash
+fg queue prepare "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+  --trusted-local --expected-incarnation "$INCARNATION" \
+  --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
+  --pull-request 43 --expected-pull-version "$PR_VERSION" \
+  --source-ref refs/heads/next-feature --target-ref refs/heads/main \
+  --expected-source-tip "$SOURCE_COMMIT" --expected-target-tip "$TARGET_COMMIT" \
+  --profile path-v1 --method squash \
+  --author 'Queue Author <queue@example.invalid>' --timestamp 1700000000 \
+  --message 'Reviewed squash candidate' --output-bundle queue-squash.bundle
+```
+
+All existing tree merge profiles accept the explicit parent style. Preparation
+remains read-only and create-only: a clean result writes a new bundle and names
+`method:"squash"`; it does not publish a ref or grant a check or review. Keep the
+returned exact `candidate_commit`, `merge_base`, queue/PR versions, policy epoch
+and branch tips. Candidate reviews and required checks must apply to those
+exact coordinates and candidate bytes.
+
+Publish that candidate with the distinct command:
+
+```bash
+fg queue land-squash "$STORAGE" "$TENANT" "$REPOSITORY" 1 \
+  --trusted-local --principal "$PRINCIPAL" \
+  --expected-incarnation "$INCARNATION" --idempotency-key queue-1-pr-43-squash-1 \
+  --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
+  --pull-request 43 --expected-pull-version "$PR_VERSION" \
+  --source-ref refs/heads/next-feature --target-ref refs/heads/main \
+  --expected-source-tip "$SOURCE_COMMIT" --expected-target-tip "$TARGET_COMMIT" \
+  --merge-base "$MERGE_BASE" --expected-commit "$CANDIDATE_COMMIT" \
+  --bundle queue-squash.bundle
+```
+
+The candidate must be distinct from the source, target and common-base commits.
+The existing native squash validator requires its sole parent to equal the
+exact target tip. A two-parent candidate cannot enter this path, and a squash
+candidate cannot use `land-candidate`. Neither landing command accepts a method
+override. The sealed squash request uses `squash-head/v1` and `squash/v1`,
+distinct from the existing fast-forward and two-parent request identities.
+Reusing an already registered key for a different method refuses.
+
+Current queue-head selection, open PR and versions, source visibility, branch
+tips, policy epoch, exact approvals, required checks and all quarantine budgets
+remain mandatory. One successful decision publishes `BatchFormed`,
+`MergeCommittedNative` and `BatchLanded`, advances the queue twice and the PR
+once, and updates the target to the squash commit. The source ref is unchanged.
+Exact retry and outcome recovery use the original principal, key and complete
+command; a known terminal outcome is recovered before new bundle work.
+
+The native preparation API is
+`prepare_queue_head_bundle_with_options_in(..., profile, MergeCommitStyle::Squash)`;
+existing preparation wrappers retain their two-parent default. Native publication
+uses `QueueSquashLandingCommand` and `receive_queue_squash_bundle_in`.
+The HTTP/MCP queue adapters and automatic queue watcher retain their existing
+merge methods in this slice.
 
 ## Retry and recovery
 

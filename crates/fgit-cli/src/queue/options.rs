@@ -1,6 +1,7 @@
 //! Bounded, exact-predecessor queue commands parsed before repository IO.
 use fgit_admission::merge::native::queue::{
     QueueCandidateLandingCommand, QueueHeadRefreshCommand, QueueLandingCommand,
+    QueueSquashLandingCommand,
 };
 use fgit_authority::IdempotencyKey;
 use fgit_forge::event::NativeMerge;
@@ -8,7 +9,7 @@ use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, Pul
 use fgit_forge::event::queue::MAX_QUEUE_ENTRIES;
 use fgit_forge::event::review::ReviewSubject;
 use fgit_forge::merge_queue::{DequeueReason, QueueCommand, QueueCommandAction};
-use fgit_forge::preparation::{MergeMetadata, MergeProfile};
+use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergeProfile};
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber, QueueNumber};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, PolicyEpoch,
@@ -62,6 +63,12 @@ pub(super) enum Operation {
         command: QueueCandidateLandingCommand,
         bundle: PathBuf,
     },
+    LandSquash {
+        principal: PrincipalId,
+        key: IdempotencyKey,
+        command: QueueSquashLandingCommand,
+        bundle: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -71,6 +78,7 @@ pub(super) struct Preparation {
     pub subject: ReviewSubject,
     pub metadata: MergeMetadata,
     pub profile: MergeProfile,
+    pub style: MergeCommitStyle,
     pub output: PathBuf,
 }
 
@@ -99,6 +107,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             | "land"
             | "prepare"
             | "land-candidate"
+            | "land-squash"
     ) {
         return Err(super::USAGE.to_owned());
     }
@@ -142,6 +151,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                         | "--expected-source-tip"
                         | "--expected-target-tip"
                         | "--profile"
+                        | "--method"
                         | "--author"
                         | "--committer"
                         | "--timestamp"
@@ -162,7 +172,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                                 | "--expected-pull-version"
                                 | "--priority"
                         ),
-                        "refresh" | "land" | "land-candidate" => {
+                        "refresh" | "land" | "land-candidate" | "land-squash" => {
                             matches!(
                                 flag,
                                 "--pull-request"
@@ -179,7 +189,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                                         | "--body"
                                         | "--body-file"
                                 ))
-                                || (action == "land-candidate"
+                                || (matches!(action, "land-candidate" | "land-squash")
                                     && matches!(
                                         flag,
                                         "--merge-base" | "--expected-commit" | "--bundle"
@@ -302,7 +312,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 command,
                 body_file,
             }
-        } else if action == "land-candidate" {
+        } else if matches!(action, "land-candidate" | "land-squash") {
             let guard = landing(
                 &flags,
                 number.ok_or("queue number is required")?,
@@ -324,20 +334,41 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             if [merge.source_tip, merge.target_tip_before, merge.base_tip]
                 .contains(&merge.merge_commit)
             {
-                return Err("candidate landing requires a distinct two-parent merge commit".into());
+                return Err(if action == "land-squash" {
+                    "squash landing requires a distinct single-parent candidate commit".into()
+                } else {
+                    "candidate landing requires a distinct two-parent merge commit".into()
+                });
             }
-            Operation::LandCandidate {
-                principal,
-                key,
-                command: QueueCandidateLandingCommand {
-                    number: guard.number,
-                    expected_version: guard.expected_version,
-                    expected_policy_epoch: guard.expected_policy_epoch,
-                    pull_request: guard.pull_request,
-                    expected_pull_request_version: guard.expected_pull_request_version,
-                    merge,
-                },
-                bundle: artifact_path(required(&flags, "--bundle")?)?,
+            let bundle = artifact_path(required(&flags, "--bundle")?)?;
+            if action == "land-squash" {
+                Operation::LandSquash {
+                    principal,
+                    key,
+                    command: QueueSquashLandingCommand {
+                        number: guard.number,
+                        expected_version: guard.expected_version,
+                        expected_policy_epoch: guard.expected_policy_epoch,
+                        pull_request: guard.pull_request,
+                        expected_pull_request_version: guard.expected_pull_request_version,
+                        merge,
+                    },
+                    bundle,
+                }
+            } else {
+                Operation::LandCandidate {
+                    principal,
+                    key,
+                    command: QueueCandidateLandingCommand {
+                        number: guard.number,
+                        expected_version: guard.expected_version,
+                        expected_policy_epoch: guard.expected_policy_epoch,
+                        pull_request: guard.pull_request,
+                        expected_pull_request_version: guard.expected_pull_request_version,
+                        merge,
+                    },
+                    bundle,
+                }
             }
         } else if action == "land" {
             Operation::Land {
@@ -542,6 +573,11 @@ fn preparation(
             );
         }
     };
+    let style = match flags.get("--method").copied().unwrap_or("merge-commit") {
+        "merge-commit" => MergeCommitStyle::TwoParent,
+        "squash" => MergeCommitStyle::Squash,
+        _ => return Err("--method must be merge-commit or squash".into()),
+    };
     let author = required(flags, "--author")?;
     let metadata = MergeMetadata {
         author: author.into(),
@@ -564,6 +600,7 @@ fn preparation(
         },
         metadata,
         profile,
+        style,
         output: artifact_path(required(flags, "--output-bundle")?)?,
     })
 }

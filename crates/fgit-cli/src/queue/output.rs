@@ -3,6 +3,7 @@ use super::options::{Operation, Options, head_token, hex, version};
 use crate::publication_support::quote;
 use fgit_admission::merge::native::queue::{
     QueueCandidateLandingCommand, QueueHeadRefreshCommand, QueueLandingCommand,
+    QueueSquashLandingCommand,
 };
 use fgit_authority::TerminalOutcome;
 use fgit_forge::QueueNumber;
@@ -291,6 +292,26 @@ fn candidate_landing_action(command: &QueueCandidateLandingCommand) -> String {
     )
 }
 
+fn squash_landing_action(command: &QueueSquashLandingCommand) -> String {
+    format!(
+        concat!(
+            "{{\"name\":\"land-squash\",\"method\":\"squash\",\"pull_request\":{},",
+            "\"expected_pull_request_version\":{},\"expected_policy_epoch\":{},",
+            "\"source_ref\":{},\"source_ref_hex\":{},\"head_tip\":{},\"expected_target_tip\":{},",
+            "\"merge_base\":{},\"candidate_commit\":{}}}"
+        ),
+        command.pull_request.get(),
+        command.expected_pull_request_version.get(),
+        command.expected_policy_epoch.get(),
+        reference(&command.merge.source_ref),
+        quote(&hex(command.merge.source_ref.as_bytes())),
+        quote(&command.merge.source_tip.to_string()),
+        quote(&command.merge.target_tip_before.to_string()),
+        quote(&command.merge.base_tip.to_string()),
+        quote(&command.merge.merge_commit.to_string()),
+    )
+}
+
 pub(super) fn publication(
     options: &Options,
     incarnation: RepositoryIncarnationId,
@@ -338,6 +359,16 @@ pub(super) fn publication(
                 &command.merge.target_ref,
                 command.expected_version.get(),
                 candidate_landing_action(command),
+                command.merge.merge_commit != command.merge.target_tip_before,
+            ),
+            Operation::LandSquash {
+                principal, command, ..
+            } => (
+                principal,
+                command.number,
+                &command.merge.target_ref,
+                command.expected_version.get(),
+                squash_landing_action(command),
                 command.merge.merge_commit != command.merge.target_tip_before,
             ),
             _ => return Err("queue terminal result does not match its request".into()),
