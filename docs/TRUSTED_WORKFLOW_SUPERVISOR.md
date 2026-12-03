@@ -66,6 +66,15 @@ pass, 1 for a reported failure/refusal, and 2 for pending or stopped work. A zer
 exit code is not a statement that a protected merge is authorized. Publication
 counts are historical observations, not a current-branch success verdict.
 
+`status` and `reconcile` compare completed watcher run IDs with the publisher's
+saved plan IDs. Each lane's `publication.unplanned_runs` counts completed
+watcher runs whose plan is still missing, including runs that will produce a
+zero-job plan. These runs keep the command pending (exit 2) even when
+`publication.pending`, which counts jobs in existing plans, is zero. Offline
+reconciliation can restore the completed watcher summary; the next `once`
+creates its original plan and submits the eligible checks through native
+admission.
+
 Budgets can be reduced with `--max-publications` (1–128 per publisher pass),
 `--read-timeout-ms` (1–30000), `--dispatch-timeout-ms` (1–660000), and
 `--publication-timeout-ms` (1–660000). Each lane has at most two publisher passes

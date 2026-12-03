@@ -123,6 +123,7 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
                 and lane["watcher"]["owner_present"] is False
                 and lane["publication"]["committed"] == committed
                 and lane["publication"]["pending"] == lane["publication"]["unknown"] == lane["publication"]["refused"] == 0
+                and lane["publication"]["unplanned_runs"] == 0
                 and lane["publication_owner_present"] is lane["recovery_owner_present"] is False,
                 "supervisor lost settled watcher/publication custody")
 
@@ -258,6 +259,25 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
     finally:
         saved_witness.rename(witness)
 
+    before_reconciliation = c.run("at", repository, TENANT, REPOSITORY, "latest")
+    repository.rename(unavailable)
+    try:
+        pending = call("reconcile", expected=2)[-1]
+        require(pending["pending"] is True and pending["failed"] is False
+                and pending["execution_retried"] is pending["publication_submitted"] is pending["locks_removed"] is False,
+                "offline reconciliation reported missing check plans as settled or admitted new effects")
+        for lane in [pending["lanes"][0], call("status", expected=2)[-1]["lanes"][0]]:
+            require(lane["watcher"]["execution_unknown"] == 0 and lane["watcher"]["observed_succeeded"] == 2
+                    and lane["publication"]["unplanned_runs"] == 1 and lane["publication"]["pending"] == 0
+                    and lane["publication"]["committed"] == 6 and "error" not in lane,
+                    "bound supervisor omitted the exact recovered run awaiting publication planning")
+    finally:
+        unavailable.rename(repository)
+    require(result.is_file() and not plan.exists()
+            and marker.read_bytes() == before_loss + b"sfx" and canonical(9, lost_tip) == empty_page
+            and c.run("at", repository, TENANT, REPOSITORY, "latest") == before_reconciliation,
+            "offline custody reconciliation published, reran or changed canonical authority")
+
     restarted = call("once")[-1]
     lane = restarted["lanes"][0]
     require(restarted["failed"] is restarted["pending"] is restarted["containment_unknown"] is False
@@ -280,6 +300,7 @@ def supervisor_case(c, home, repository, config, canonical, next_revision):
             and c.run("at", repository, TENANT, REPOSITORY, "latest") == recovered_head,
             "repeated restart changed custody, repeated execution or republished checks")
     settled_status(call("status")[-1], 1, 2, 9)
+    c.facts[fmt + "_offline_reconciled_run_awaits_publication_plan"] = True
     c.facts[fmt + "_restart_reconciles_finalized_dispatch"] = True
 
     blocked_tip = next_revision(lost_tip, 10)

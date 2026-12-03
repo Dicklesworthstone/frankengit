@@ -55,6 +55,16 @@ function watcherStatus(value) {
   }
   return counts;
 }
+function inspectPublication(row, watched, observed) {
+  row.publication = publication(observed);
+  const planned = new Set(observed.runs.map(run => run.id));
+  // A finished watcher can have durable results before the publisher saves its
+  // first plan. An unrelated plan or an aggregate job count cannot settle it.
+  row.publication.unplanned_runs = watched.records.filter(record =>
+    record.state !== 'queued' && record.state !== 'execution_unknown' && !planned.has(record.id)).length;
+  row.publication_owner_present = observed.owner_present === true;
+  row.recovery_owner_present = observed.recovery_owner_present === true;
+}
 function errorObservation(error, stage) {
   return { stage, message: String(error?.message ?? error).slice(0, 2048),
     containment_unknown: error?.containment_unknown === true, phase: typeof error?.phase === 'string' ? error.phase.slice(0, 128) : null };
@@ -254,11 +264,9 @@ export function createController(backend) {
     for (const lane of config.lanes) {
       const row = { name: lane.name };
       try {
-        row.watcher = watcherStatus(await backend.watchStatus(lane.publisher.watch));
-        const observed = await backend.publicationStatus(lane.publisher);
-        row.publication = publication(observed);
-        row.publication_owner_present = observed.owner_present === true;
-        row.recovery_owner_present = observed.recovery_owner_present === true;
+        const watched = await backend.watchStatus(lane.publisher.watch);
+        row.watcher = watcherStatus(watched);
+        inspectPublication(row, watched, await backend.publicationStatus(lane.publisher));
       } catch (error) { row.error = errorObservation(error, 'status'); }
       lanes.push(row);
     }
@@ -290,14 +298,13 @@ export function createController(backend) {
       const row = { name: lane.name };
       try {
         remaining();
-        row.watcher = watcherStatus(await backend.reconcile(lane.publisher.watch, {
-          signal: selected.signal, timeoutMs: remaining() }));
+        const watched = await backend.reconcile(lane.publisher.watch, {
+          signal: selected.signal, timeoutMs: remaining() });
+        row.watcher = watcherStatus(watched);
         remaining();
         const observed = await backend.publicationStatus(lane.publisher, remaining);
         remaining();
-        row.publication = publication(observed);
-        row.publication_owner_present = observed.owner_present === true;
-        row.recovery_owner_present = observed.recovery_owner_present === true;
+        inspectPublication(row, watched, observed);
       } catch (error) {
         if (selected.signal?.aborted && error === selected.signal.reason) row.stopped = true;
         else row.error = errorObservation(error, 'reconciliation');
@@ -308,7 +315,8 @@ export function createController(backend) {
     return { type: 'workflow_supervisor_reconciliation', schema_version: 1, lanes,
       owner_present: owner, failed: lanes.some(row => row.error || row.publication?.refused > 0),
       pending: stopped || owner || lanes.some(row => row.error || row.watcher?.owner_present || row.watcher?.queued > 0 ||
-        row.watcher?.execution_unknown > 0 || row.publication?.pending > 0 || row.publication_owner_present || row.recovery_owner_present),
+        row.watcher?.execution_unknown > 0 || row.publication?.pending > 0 || row.publication?.unplanned_runs > 0 ||
+        row.publication_owner_present || row.recovery_owner_present),
       stopped, authoritative_check: false,
       execution_retried: false, publication_submitted: false, locks_removed: false };
   }
