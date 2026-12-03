@@ -6,6 +6,8 @@ use crate::{
     Deadline, EntryKind, ObjectId, PackError, PackLimits, checkpoint, object_type_from_base_entry,
 };
 
+mod discovery;
+pub use discovery::IdentifiedPackEntries;
 mod identified;
 #[cfg(test)]
 mod identified_tests;
@@ -649,6 +651,9 @@ pub struct CachedResolver<'objects, 'lookup, L, S = ResidentCache> {
     recency: Option<ResidentRecency>,
     ofs_restoration: Option<ofs_restoration::OfsRestoration>,
     discovered: Option<identified::DiscoveredIdentities<'objects>>,
+    /// The actual failed lookup, including through an unresolved OFS chain.
+    /// Only the resolver-owned discovery cursor consumes this scheduling hint.
+    missing_base: Option<DeltaBase>,
 }
 
 struct CacheEntry {
@@ -730,6 +735,7 @@ where
             recency: None,
             ofs_restoration: None,
             discovered: None,
+            missing_base: None,
         })
     }
 
@@ -811,6 +817,7 @@ where
         budget: &mut ResolutionBudget,
         deadline: &mut impl Deadline,
     ) -> Result<(ObjectType, Vec<u8>), PackError> {
+        self.missing_base = None;
         let object = self
             .scalar
             .find_by_offset(offset, &mut budget.accounting, deadline)?
@@ -1080,10 +1087,11 @@ where
     ) -> Result<TypedResolution, PackError> {
         match base {
             DeltaBase::Ofs(offset) => {
-                let object = self
-                    .scalar
-                    .find_by_offset(*offset, accounting, deadline)?
-                    .ok_or(PackError::MissingDeltaBase)?;
+                let Some(object) = self.scalar.find_by_offset(*offset, accounting, deadline)?
+                else {
+                    self.missing_base = Some(DeltaBase::Ofs(*offset));
+                    return Err(PackError::MissingDeltaBase);
+                };
                 let object = clone_pack_object(object, deadline)?;
                 self.resolve_object_typed(&object, depth, stack, accounting, deadline)
             }
@@ -1113,6 +1121,7 @@ where
                     self.verify_discovered(id, &resolved, accounting, deadline)?;
                     Ok(resolved)
                 } else {
+                    self.missing_base = Some(DeltaBase::Ref(*id));
                     Err(PackError::MissingDeltaBase)
                 }
             }

@@ -460,6 +460,31 @@ compare reconstructed bytes and both native hash identities with the scalar
 resolver. These are bounded-work and integrity checks; they do not establish
 whole-repository clone timings or close `frankengit-1tl9`.
 
+Native quarantine discovery keeps one resolver and its verified ID-to-offset
+bindings for the complete pack. Its first pass remains in ascending offset
+order. An entry with a missing base then waits for that exact failed lookup,
+including a REF dependency reached through intervening OFS entries. Only a
+native reconstruction from the same resolver can wake it. This avoids repeated
+whole-pack scans for reverse REF histories without treating wire IDs or saved
+hints as authority.
+
+Awakened entries retain the repeated scan's logical-pass and offset ordering,
+so the consumer observes the same successful object sequence. The initial walk
+does not use a priority queue; only awakened entries enter the bounded heap.
+Each input position receives at most one initial attempt and one retry, and
+all scheduling metadata is bounded by the selected entry count. Reservations,
+queue work and cancellation checks use the existing shared resolution budget.
+The original depth-plus-one discovery ceiling remains in force. Missing bases
+remain typed refusals, and a cancelled or refused cursor cannot resume work.
+
+Real SHA-1 and SHA-256 pack fixtures compare this cursor with the former scan
+across reverse histories, every valid physical ordering of a small mixed
+OFS/REF graph, tight work and expansion bounds, duplicate identities, thin
+bases, malformed inputs and cancellation. Authored native restoration tests
+also include reverse REF histories and the mixed-chain consumer order. Structural
+validation, current scope and independent canonical-body verification still
+precede custody activation; this does not remove cold canonical reads.
+
 One cold pass shares its disk-inspection, inflated-program and native-resolution
 allowances across candidates, including unsuccessful candidates. The parser's
 resident inflation ceiling is the minimum of the cache allowance, receive
