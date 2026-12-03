@@ -109,9 +109,14 @@ fn intermediate_negotiation_is_not_held_for_pack_preparation() {
                     Capabilities::default(),
                 )
             } else {
+                let unmatched_have = "2".repeat(format.digest_len() * 2);
                 (
                     packets(&[
                         Packet::Data(format!("want {oid} multi_ack\n").into_bytes()),
+                        Packet::Flush,
+                        // A legacy NAK answers a have round. The want flush
+                        // only moves the server into the have phase.
+                        Packet::Data(format!("have {unmatched_have}\n").into_bytes()),
                         Packet::Flush,
                     ]),
                     packets(&[Packet::Data(b"done\n".to_vec())]),
