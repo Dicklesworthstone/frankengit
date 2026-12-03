@@ -7,8 +7,8 @@
 //! is checked before I/O and after synchronization. An in-progress OS sync is
 //! drained before return, so this profile does not promise a hard syscall deadline.
 //! Recovery never creates an issuing broker. Canonical ref submissions have
-//! separate cleanup-only ACK and pre-start Abort paths; other recovery remains
-//! inspection/reconciliation.
+//! cleanup-only ACK and pre-start Abort paths. Native workspace outcomes have
+//! an independently pinned ACK path; other recovery remains inspection.
 
 use std::path::Path;
 
@@ -31,7 +31,11 @@ mod run_checkpoint_tests;
 pub(super) mod settlement;
 #[cfg(test)]
 mod settlement_tests;
+mod workspace;
 pub use file::AgentJournalHostRefusal;
+pub use workspace::{
+    NativeRecoveredWorkspaceRefusal, NativeRecoveredWorkspaceSettlement, NativeWorkspaceSettlement,
+};
 
 /// Opens a new single-writer journal and the existing production checked
 /// broker in one call. Reusing a run's journal path refuses instead of resetting

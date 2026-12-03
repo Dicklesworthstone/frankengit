@@ -1,6 +1,9 @@
 //! Exact lifecycle/codec tests with a fault-injecting host append boundary.
 //! The native host owns filesystem durability and actual candidate validation.
 
+#[path = "tests/recovery.rs"]
+mod recovery;
+
 use super::*;
 use crate::{
     AgentInstanceId, AuthorityReadReceipt, CapabilityId, ClassSet,

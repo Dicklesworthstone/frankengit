@@ -51,6 +51,9 @@ Operations:
   recover-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
     --expected-effect-digest HEX --bundle-output <new-absolute-file>
+  reconcile-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
+    --expected-effect-digest HEX --expected-effect-receipt HEX
   check-patch --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --expected-input HEX --expected-effect-entries N --expected-effect-bytes N
     --expected-effect-digest HEX --check-spec <absolute-private-json-file>
@@ -95,6 +98,14 @@ and top-level read prefixes and pins the source ref, commit, and commit metadata
 The native broker charges the original run's full byte/CPU budget before work;
 each run has one permanent attempt slot in the selected node's storage root.
 Retain candidate_input and effect_position independently for recover-patch.
+Also retain effect_reconciliation_basis and the live effect_receipt. If the
+outcome was retained but its ACK failed, reconcile-patch uses those two separate
+pins to finish only the exact missing journal ACK under exclusive custody.
+It accepts an absent, partial, or complete matching ACK suffix and refuses any
+different suffix without truncation. Losing those pins in a hard kill is not
+recoverable by inferring them from local files. No work or budget is reissued.
+The returned effect_position is the exact final tail for recover-patch. A
+reconciled failure has no candidate; the original attempt slot remains consumed.
 Recovery verifies the retained outcome and exact original journal tail, then
 exports its bundle to a new private file outside node/task custody. It issues
 no new work and remains available after task release or source advancement.
@@ -398,6 +409,16 @@ fn perform(
                 *tail,
                 bundle_output,
                 report,
+            )?;
+        }
+        Action::ReconcilePatch {
+            original,
+            input,
+            tail,
+            receipt,
+        } => {
+            patch::reconcile(
+                node, request, clock, options, original, *input, *tail, *receipt, report,
             )?;
         }
         Action::CheckPatch(check) => {

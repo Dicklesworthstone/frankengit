@@ -19,7 +19,7 @@ function harness(f = queueFixture(), respond = () => null, extra = {}) {
     if (call.path.endsWith('/queues')) return json(f.page);
     if (call.path.endsWith('/prepare')) return f.prepared();
     if (call.path.endsWith('/inspect')) return json(f.inspection);
-    if (call.path.endsWith('/land-candidate')) return json(candidatePublication(client.pending));
+    if (call.path.endsWith('/land-candidate') || call.path.endsWith('/land-squash')) return json(candidatePublication(client.pending));
     throw new Error(`Unexpected request ${call.path}`);
   };
   client = new QueueClient({ href, fetchImpl, cryptoImpl: webcrypto, ...extra });
@@ -32,8 +32,8 @@ const request = f => queuePreparationRequest(7, f.fields, f.commitMetadata, f.sc
 const response = (f, metadata = f.metadata, bundle = f.bundle) => ({ status: 200, type: f.type, value: f.mixed(metadata, bundle) });
 
 test('selected queue prepare → full native inspection → explicit candidate landing works in both hash domains and raw refs', async () => {
-  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) {
-    const h = harness(queueFixture(algorithm, raw)); await h.connect();
+  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) for (const method of ['merge-commit', 'squash']) {
+    const h = harness(queueFixture(algorithm, raw, method)); await h.connect();
     await assert.rejects(h.stage(), /Prepare and inspect/);
     const result = await h.prepare(); assert.equal(h.client.pending, null); assert.equal(h.client.candidateReady, true);
     assert.equal(result.candidate.fields.expected_commit, h.f.fields.candidate_commit ?? h.f.landingFields.expected_commit);
@@ -49,7 +49,7 @@ test('selected queue prepare → full native inspection → explicit candidate l
     assert.equal(command.get('expected_version'), '3'); assert.equal(command.get('expected_incarnation'), h.f.scope.incarnation);
     const inspectionBody = await inspect.body.text(); assert.ok(inspectionBody.includes(`source_ref_hex=${h.f.refs.source_ref_hex}`));
     assert.equal(inspectionBody.includes('&source_ref='), false);
-    const pending = await h.stage(); assert.equal(h.calls.length, 3); assert.equal(pending.action, 'land-candidate');
+    const pending = await h.stage(); assert.equal(h.calls.length, 3); assert.equal(pending.action, method === 'squash' ? 'land-squash' : 'land-candidate');
     assert.equal(pending.body, h.f.commandForm); assert.equal(pending.bundle_bytes, h.f.bundle.length);
     assert.equal(JSON.stringify(pending).includes('bundle_base64'), false);
     result.candidate.fields.expected_version = 99; assert.equal(h.client.pending.fields.expected_version, 3);
@@ -57,7 +57,7 @@ test('selected queue prepare → full native inspection → explicit candidate l
     assert.equal(h.client.pending, null); assert.equal(h.client.candidateReady, false);
     const write = h.calls.at(-1); assert.equal(write.headers['Idempotency-Key'], pending.key);
     const bytes = new Uint8Array(await write.body.arrayBuffer());
-    assert.deepEqual(bytes, queueCandidateRequest(7, h.f.landingFields, h.f.scope, h.f.commandForm, h.f.bundle, pending.nonce).bytes);
+    assert.deepEqual(bytes, queueCandidateRequest(7, h.f.landingFields, h.f.scope, h.f.commandForm, h.f.bundle, pending.nonce, pending.action).bytes);
   }
 });
 
@@ -73,7 +73,7 @@ test('preparation requires the exact recorded first queue entry and preserves ex
   const metadata = { ...h.f.commitMetadata, message_hex: 'ff0a', profile: 'exact-renames-v1' }; delete metadata.message;
   const r = queuePreparationRequest(7, h.f.fields, metadata, h.f.scope);
   assert.equal(new URLSearchParams(r.body).get('message_hex'), 'ff0a'); assert.equal(r.profile, 'exact-renames-v1');
-  for (const change of [{ message: 'ambiguous' }, { message_hex: '00' }, { timestamp: -0 }, { profile: 'force-ours' }, { method: 'squash' }, { author: 'Name\r\nInjected <e>' }]) {
+  for (const change of [{ message: 'ambiguous' }, { message_hex: '00' }, { timestamp: -0 }, { profile: 'force-ours' }, { method: 'rebase' }, { author: 'Name\r\nInjected <e>' }]) {
     assert.throws(() => queuePreparationRequest(7, h.f.fields, { ...metadata, ...change }, h.f.scope));
   }
 });
@@ -199,8 +199,8 @@ test('queue inspection retains full native hash, parent order, byte-ref and comp
 });
 
 test('queue candidates transfer to independent PR inspection/review and retain the exact landing in both hash domains and raw refs', async () => {
-  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) {
-    const h = harness(queueFixture(algorithm, raw)); await h.connect(); await h.prepare();
+  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) for (const method of ['merge-commit', 'squash']) {
+    const h = harness(queueFixture(algorithm, raw, method)); await h.connect(); await h.prepare();
     const serialized = h.client.exportReviewCandidate(), receipt = JSON.parse(serialized), calls = [];
     let reviewer;
     reviewer = new PullClient({ href: href.replace('/queues/', '/pulls/'), cryptoImpl: webcrypto, fetchImpl: async (url, options) => {
@@ -324,9 +324,62 @@ test('new queue routes retain independent read, binary body, method, status and 
   for (const [path, options] of [['queues/7/prepare', { ...read, key: 'grant' }], ['queues/7/prepare', { ...read, read: false }],
     ['queues/7/prepare', { ...read, binary: false }], ['queues/7/prepare-prefix', read],
     ['pulls/1/inspect', { ...binary, key: 'grant' }], ['pulls/1/inspect', { ...binary, read: false }], ['pulls/1/inspect', { ...binary, statuses: [200, 409] }],
-    ['queues/7/land-candidate', binary], ['queues/7/land-candidate', { ...binary, key: 'original', read: true }],
+    ['queues/7/land-candidate', binary], ['queues/7/land-squash', binary], ['queues/7/land-candidate', { ...binary, key: 'original', read: true }], ['queues/7/land-squash', { ...binary, key: 'original', read: true }],
     ['pulls/1/merge', { ...binary, key: 'original', read: false }], ['queues/7/land-candidate?force=1', { ...binary, key: 'original', read: false, statuses: [200, 409] }]]) {
     await assert.rejects(t.request(path, options));
   }
   assert.equal(calls, 0);
+});
+
+
+test('squash method remains bound through preparation, parent inspection and explicit staging', async () => {
+  for (const algorithm of ['sha1', 'sha256']) {
+    const f = queueFixture(algorithm, true, 'squash'), h = harness(f);
+    await h.connect(); await h.prepare();
+    assert.equal(new URLSearchParams(h.calls[1].body).get('method'), 'squash');
+    assert.equal(h.client.candidate.method, 'squash');
+    assert.deepEqual(h.client.candidate.inspection.parents, [f.fields.expected_target_tip]);
+    const prepared = await queuePreparationReply(response(f), request(f), f.scope, webcrypto);
+    for (const parents of [[f.fields.expected_source_tip], [f.fields.expected_target_tip, f.fields.expected_source_tip], []]) {
+      await assert.rejects(queueInspectionReply({ ...f.inspection, parents }, prepared.artifact, webcrypto));
+    }
+    for (const mutate of [m => { m.method = 'merge-commit'; }, m => { m.landing.api_path = '/api/v1/queues/7/land-candidate'; }]) {
+      const metadata = structuredClone(f.metadata); mutate(metadata);
+      await assert.rejects(queuePreparationReply(response(f, metadata), request(f), f.scope, webcrypto));
+    }
+    await assert.rejects(h.client.stageCandidate(7, f.fields, 'merge-commit'), /method changed/);
+    assert.equal(h.client.pending, null);
+    const pending = await h.client.stageCandidate(7, f.fields, 'squash');
+    assert.equal(pending.action, 'land-squash');
+    for (const mutate of [r => { r.proposed_action.method = 'merge-commit'; }, r => { r.proposed_action.name = 'land-candidate'; }]) {
+      const reply = candidatePublication(pending); mutate(reply);
+      assert.throws(() => queuePublication(reply, pending, 200));
+    }
+    assert.equal((await h.client.send()).outcome, 'committed');
+    assert.match(h.calls.at(-1).path, /queues\/7\/land-squash$/);
+  }
+});
+
+test('squash lost-response recovery preserves original method, exact bytes and key after reconnect', async () => {
+  for (const algorithm of ['sha1', 'sha256']) {
+    const f = queueFixture(algorithm, true, 'squash');
+    const h = harness(f, call => { if (call.path.endsWith('/land-squash')) throw new Error('lost after commit'); });
+    await h.connect(); await h.prepare(); const pending = await h.stage();
+    const receipt = h.client.exportReceipt();
+    await assert.rejects(h.client.send(), error => error.outcomeUnknown);
+    h.client.disconnect();
+    const altered = JSON.parse(receipt); altered.request.action = 'land-candidate';
+    const bad = harness(f); await bad.client.connect(token);
+    await assert.rejects(bad.client.restoreReceipt(JSON.stringify(altered)), /Recovery key/);
+    assert.equal(bad.client.pending, null); assert.equal(bad.calls.length, 0);
+    const restored = harness(f); await restored.client.connect(token);
+    await restored.client.restoreReceipt(receipt);
+    assert.equal(restored.client.pending.action, 'land-squash');
+    assert.equal(restored.client.pending.key, pending.key);
+    assert.equal(restored.calls.length, 0);
+    assert.equal((await restored.client.send()).outcome, 'committed');
+    assert.deepEqual(new Uint8Array(await restored.calls[0].body.arrayBuffer()), new Uint8Array(await h.calls.at(-1).body.arrayBuffer()));
+    assert.equal(restored.calls[0].headers['Idempotency-Key'], pending.key);
+    assert.match(restored.calls[0].path, /queues\/7\/land-squash$/);
+  }
 });

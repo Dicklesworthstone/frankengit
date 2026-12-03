@@ -361,7 +361,7 @@ test('queue Transport is a closed profile and does not widen existing PR routes 
   await transport.connect(TOKEN);
   const write = { method: 'POST', body: 'exact=body', key: 'original', read: false, statuses: [200, 409] };
   for (const [path, options] of [
-    ['source/tree', {}], ['pulls', {}], ['pulls/7/update', write], ['queues/1/prepare', write], ['queues/1/land-candidate', write],
+    ['source/tree', {}], ['pulls', {}], ['pulls/7/update', write], ['queues/1/prepare', write], ['queues/1/land-candidate', write], ['queues/1/land-squash', write],
     ['queues/1/land?ignored=1', write], ['queues/1', { statuses: [200, 404], method: 'POST' }],
     ['queues?after=1', {}], ['queues?limit=101', {}], ['queues?limit=1&limit=2', {}], ['queues?after=01', {}],
     ['queues/1?after=0', { statuses: [200, 404] }], ['queues?actor=someone', {}], ['queues', { binary: true }],

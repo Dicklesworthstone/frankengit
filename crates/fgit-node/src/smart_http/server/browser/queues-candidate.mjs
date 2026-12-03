@@ -2,7 +2,7 @@
 // Queue selection is a guard; only the native coupled decision grants landing.
 import { FORM_LIMIT, copy, fail, form, integer, keys, oid, pinned, record, text, unhex, utf8 } from './pulls-core.mjs';
 import { checkedBundle, checkedPath, digest, inspectionReply, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
-import { COMMAND_LIMIT, normalizeQueueFields, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
+import { COMMAND_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
 
 function closed(value, names) {
   keys(value, names);
@@ -26,7 +26,8 @@ export function queueCandidateSubject(raw, expected, number, algorithm) {
 export function queuePreparationRequest(number, fields, metadata, scope) {
   queueInteger(number, 'queue number', 1); queueScope(scope);
   const normalized = normalizeQueueFields('land', fields, scope.format);
-  keys(metadata, ['author', 'committer', 'timestamp', 'message', 'message_hex', 'profile']);
+  keys(metadata, ['author', 'committer', 'timestamp', 'message', 'message_hex', 'profile', 'method']);
+  const method = metadata.method ?? 'merge-commit', action = queueCandidateAction(method);
   const command = queueCommand('land', normalized, scope);
   for (const name of ['author', 'committer']) {
     command[name] = text(metadata[name], 1024, name, true);
@@ -43,15 +44,17 @@ export function queuePreparationRequest(number, fields, metadata, scope) {
     if (!command.message.length) fail('An explicit nonempty commit message is required.');
   }
   command.profile = mergeProfile(metadata.profile ?? 'path-merge-v1');
+  if (method === 'squash') command.method = method;
   const body = form(command);
   if (utf8.encode(body).length > FORM_LIMIT) fail('Queue preparation form exceeds 256 KiB.');
-  return { number, fields: normalized, profile: command.profile, command, body, path: `queues/${number}/prepare` };
+  return { number, fields: normalized, profile: command.profile, method, action, command, body, path: `queues/${number}/prepare` };
 }
 // Validate the server's complete command, then preserve it byte for byte. A
 // different form order is harmless; duplicates, additions and rewrites are not.
-export function queueLandingForm(commandForm, fields, scope) {
+export function queueLandingForm(commandForm, fields, scope, action = 'land-candidate') {
   text(commandForm, COMMAND_LIMIT, 'queue candidate landing form', true);
-  const expected = queueCommand('land-candidate', fields, scope), seen = new Set();
+  if (!isQueueCandidate(action)) fail('Unsupported queue candidate landing action.');
+  const expected = queueCommand(action, fields, scope), seen = new Set();
   for (const [name, value] of new URLSearchParams(commandForm)) {
     if (seen.has(name) || !Object.hasOwn(expected, name) || String(expected[name]) !== value) fail('Queue landing form changed its exact native guards or candidate.');
     seen.add(name);
@@ -70,7 +73,7 @@ export async function queuePreparationReply(response, request, scope, crypto) {
     'subject', 'queue', 'landing', 'state', 'candidate', 'bundle', 'conflicts', ...(metadata.state === 'conflicted' ? ['merge_base'] : []),
     ...(request.profile === 'recursive-path-merge-v1' && ['clean', 'conflicted'].includes(metadata.state) ? ['recursive_base'] : [])]);
   closed(metadata.queue, ['number', 'expected_version']);
-  if (metadata.type !== 'queue_merge_preparation' || metadata.method !== 'merge-commit' ||
+  if (metadata.type !== 'queue_merge_preparation' || metadata.method !== request.method ||
       metadata.queue.number !== request.number || metadata.queue.expected_version !== request.fields.expected_version ||
       !Array.isArray(metadata.conflicts)) fail('Preparation does not bind the selected queue head and native profile.');
   const expected = subject(request.fields, scope.format);
@@ -79,14 +82,15 @@ export async function queuePreparationReply(response, request, scope, crypto) {
   if (metadata.state === 'clean') {
     if (!bundle || response.status !== 200 || metadata.conflicts.length) fail('Clean queue preparation lacks its exact complete bundle.');
     closed(metadata.candidate, ['merge_base', 'commit', 'tree', 'new_object_count']); closed(metadata.bundle, ['bytes', 'sha256']);
-    const fields = normalizeQueueFields('land-candidate', { ...request.fields, merge_base: metadata.candidate.merge_base, expected_commit: metadata.candidate.commit }, scope.format);
+    const action = queueCandidateAction(request.method);
+    const fields = normalizeQueueFields(action, { ...request.fields, merge_base: metadata.candidate.merge_base, expected_commit: metadata.candidate.commit }, scope.format);
     oid(metadata.candidate.tree, scope.format); queueInteger(metadata.candidate.new_object_count, 'candidate object count', 1);
     if (metadata.bundle.bytes !== bundle.length || metadata.bundle.sha256 !== await digest(bundle, crypto)) fail('Queue candidate bundle commitment mismatch.');
     closed(metadata.landing, ['api_path', 'command_form']);
-    if (metadata.landing.api_path !== `/api/v1/queues/${request.number}/land-candidate`) fail('Queue landing route changed.');
-    const commandForm = queueLandingForm(metadata.landing.command_form, fields, scope);
+    if (metadata.landing.api_path !== `/api/v1/queues/${request.number}/${action}`) fail('Queue landing route changed.');
+    const commandForm = queueLandingForm(metadata.landing.command_form, fields, scope, action);
     return { ...selected, metadata, artifact: { queue: request.number, number: fields.pull_request, scope: selected.binding,
-      method: 'merge-commit', queueFields: fields, commandForm, fields: { ...expected, merge_base: fields.merge_base, candidate_commit: fields.expected_commit },
+      method: request.method, queueFields: fields, commandForm, fields: { ...expected, merge_base: fields.merge_base, candidate_commit: fields.expected_commit },
       bundle: bundle.slice(), sha256: metadata.bundle.sha256 } };
   }
   if (bundle || metadata.candidate !== null || metadata.bundle !== null || metadata.landing !== null) fail('Stopped queue preparation contains landing material.');
@@ -114,15 +118,16 @@ export function queueInspectionRequest(artifact, boundary) {
 export async function queueInspectionReply(reply, artifact, crypto) {
   return inspectionReply(reply, artifact, crypto, queueCandidateSubject);
 }
-export function queueCandidateRequest(number, fields, scope, commandForm, bundle, nonce) {
+export function queueCandidateRequest(number, fields, scope, commandForm, bundle, nonce, action = 'land-candidate') {
   queueInteger(number, 'queue number', 1); queueScope(scope); checkedBundle(bundle);
   if (typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce)) fail('Invalid queue candidate recovery nonce.');
-  const normalized = normalizeQueueFields('land-candidate', fields, scope.format);
-  queueLandingForm(commandForm, normalized, scope);
+  if (!isQueueCandidate(action)) fail('Unsupported queue candidate landing action.');
+  const normalized = normalizeQueueFields(action, fields, scope.format);
+  queueLandingForm(commandForm, normalized, scope, action);
   const upload = multipart(commandForm, bundle, `fg-queue-${nonce}`);
-  return { ...upload, number, action: 'land-candidate', path: `queues/${number}/land-candidate`, fields: normalized, body: commandForm };
+  return { ...upload, number, action, path: `queues/${number}/${action}`, fields: normalized, body: commandForm };
 }
 export function queueCandidateSummary(artifact, metadata, inspection) {
-  return { number: artifact.queue, pull_request: artifact.number, fields: copy(artifact.queueFields), scope: copy(artifact.scope),
+  return { number: artifact.queue, pull_request: artifact.number, method: artifact.method, fields: copy(artifact.queueFields), scope: copy(artifact.scope),
     sha256: artifact.sha256, bundle_bytes: artifact.bundle.length, metadata: copy(metadata), inspection: copy(inspection) };
 }

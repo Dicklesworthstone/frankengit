@@ -5,6 +5,8 @@ the native TreeFS evaluator and retains a real Git candidate bundle. The work
 belongs to an existing, durably claimed native task and its original bounded
 run. `recover-patch` verifies that original attempt and exports its retained
 bundle without evaluating the patch again.
+`reconcile-patch` can finish an interrupted outcome acknowledgement when the
+caller retained both the committed journal prefix and the live typed receipt.
 
 This is a useful local edit-and-review path: the exported bundle can be checked
 by `fg workspace inspect` and submitted separately through ordinary workspace
@@ -190,7 +192,8 @@ Independently retain the original request/run pins and these preparation fields:
 | `candidate_input` | Exact canonical candidate input commitment supplied to `recover-patch --expected-input`. |
 | `effect_input` | The broker's separate domain-bound input commitment; it is not the recovery command's input argument. |
 | `effect_position.entries`, `.bytes`, `.digest` | The complete acknowledged effect tail, supplied as three independent recovery pins. |
-| `effect_receipt` | Identity of the acknowledged candidate or failed outcome. |
+| `effect_reconciliation_basis.entries`, `.bytes`, `.digest` | The exact committed prefix captured before evaluation and before ACK persistence; retain these three pins for `reconcile-patch`. |
+| `effect_receipt` | Identity of the actual retained candidate or failed outcome from the live typed receipt, including an error response whose ACK persistence failed. Supply it separately as `reconcile-patch --expected-effect-receipt`. |
 | `attempt_directory` | Location of retained original custody, not permission to reissue or reset it. |
 | `candidate` | Actual candidate identities and retained byte hashes when a candidate exists. |
 
@@ -199,6 +202,67 @@ artifact. Keep recovery pins separately from the files they authenticate. If an
 output was lost or a terminal tail was never independently retained, do not
 invent a terminal tail from the current files or rerun the work. The available
 facts may require operator reconciliation instead of automatic export.
+
+## Finish an interrupted outcome acknowledgement
+
+The native host first retains `candidate.fgpatch` or `failure.json`, then writes
+the effect ACK. A journal write error, incomplete write, or cancellation after
+sync can leave the local outcome retained while its acknowledgement remains
+unconfirmed. Both successful preparation and an ACK-failure response retain
+`effect_reconciliation_basis` and `effect_receipt`. On failure, `effect_position`
+can be `null` because the failed writer no longer claims a final durable tail.
+
+Retain those two independent facts from the response. Set the three
+`TASK_COMMITTED_*` values below from `effect_reconciliation_basis`, and
+`TASK_EFFECT_RECEIPT` from the live `effect_receipt`:
+
+```sh
+fg agent task native reconcile-patch "$TASK_STORAGE" "$TASK_TENANT" "$TASK_REPOSITORY" "$TASK_DIRECTORY" \
+  --trusted-local --sponsor "$TASK_SPONSOR" --expected-incarnation "$TASK_INCARNATION" \
+  --object-format "$TASK_OBJECT_FORMAT" \
+  --request-file "$TASK_REQUEST_FILE" --expected-request "$TASK_REQUEST_ID" --expected-run "$TASK_RUN" \
+  --expected-input "$TASK_CANDIDATE_INPUT" \
+  --expected-effect-entries "$TASK_COMMITTED_ENTRIES" --expected-effect-bytes "$TASK_COMMITTED_BYTES" \
+  --expected-effect-digest "$TASK_COMMITTED_DIGEST" --expected-effect-receipt "$TASK_EFFECT_RECEIPT"
+```
+
+The command reauthenticates the full original run, verifies the original task
+prefix, and selects only that run's node-owned `patch-<run-id>` directory. It
+holds task custody and the journal's exclusive file lock while reading the
+retained input and actual outcome bytes. The candidate or failure must match
+the original request, input, charge, and independently retained typed receipt.
+Internally consistent replacement artifacts still cannot satisfy a different
+live receipt. Missing outcomes, simultaneous candidate and failure files, or
+an absent outcome pin refuse recovery.
+
+Only the exact original ACK may follow the pinned committed prefix. An absent
+ACK is appended; a partial matching ACK is completed; an already complete
+matching ACK is synchronized without duplication. Any different or extra suffix
+refuses without truncation or overwrite. The ordinary full-journal reader stays
+strict and does not treat the old prefix as a complete inventory. Unix file
+custody rejects symbolic links and verifies that the opened journal remains the
+same named file before writing and after synchronization.
+
+`status: "outcome_acknowledged"` and exit `0` mean that acknowledgement cleanup
+completed. Retain its `effect_position` as the exact final tail for the ordinary
+`recover-patch` command below. An acknowledged failure still has
+`candidate: null`; cleanup success does not turn it into successful candidate
+work. A retry may use the same committed prefix and receipt, or the now-retained
+acknowledged tail and same receipt. An already acknowledged prefix reports
+`already_acknowledged: true`. A persistence or cancellation failure retains
+reconciliation debt and returns exit `4`.
+
+This operation remains available after original lease/run expiry, task release,
+later task ownership, or source advancement. It never evaluates a patch,
+recreates a broker, refunds or grants budget, activates a claim, exports a
+bundle, or publishes repository state. The original attempt slot remains
+permanently consumed.
+
+A hard kill that loses the committed-prefix or live-receipt pin is outside this
+recovery path. Locally observed journal/artifact bytes cannot recreate those
+independent facts. Startup failures, interrupted evaluation without a retained
+outcome, and pre-start reservations also remain explicit cleanup debt; the
+command does not synthesize a successful outcome or run the attempt again.
 
 ## Recover and review the retained bundle
 

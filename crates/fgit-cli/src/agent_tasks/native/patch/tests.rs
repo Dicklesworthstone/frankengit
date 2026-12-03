@@ -1,5 +1,8 @@
 //! Pure production codec/grant boundaries and real file custody. Memory authority
 //! below only supplies a test claim; this is not native-node execution evidence.
+#[cfg(unix)]
+#[path = "tests/recovery.rs"]
+mod recovery;
 use super::{artifact, custody, spec};
 use crate::agent_tasks::hex;
 use fgit_agent::native_tasks::{NativeTaskClaimRequest, NativeTaskDefinition, NativeTaskStore};
@@ -43,6 +46,9 @@ impl Drop for Scratch {
     }
 }
 fn claim(scratch: &Scratch) -> NativeTaskClaimRequest {
+    claim_with_run(scratch).0
+}
+fn claim_with_run(scratch: &Scratch) -> (NativeTaskClaimRequest, IntentRun) {
     let root = outcome_index_root(&[]).unwrap();
     let body = RepositoryAuthorityHeadBody {
         repository_id: RepositoryId::from_bytes([0x27; 16]),
@@ -99,9 +105,10 @@ fn claim(scratch: &Scratch) -> NativeTaskClaimRequest {
     )
     .unwrap();
     let generation = *store.view().unwrap().snapshot.generation();
-    store
+    let prepared = store
         .prepare_claim(&run, &authenticated, generation, root, LogicalTime::new(90))
-        .unwrap()
+        .unwrap();
+    (prepared, run)
 }
 fn source(format: Format) -> String {
     match format {

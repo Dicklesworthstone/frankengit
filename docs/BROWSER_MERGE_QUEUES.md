@@ -1,8 +1,8 @@
 # Merge queues in the browser
 
 Open `<repository-route>/ui/queues/` to inspect and manage the native merge
-queues and land an exact queue head by fast-forward or an inspected native
-two-parent merge commit. This is a client
+queues and land an exact queue head by fast-forward, an inspected native
+two-parent merge commit, or an explicitly selected squash commit. This is a client
 of the existing authenticated queue and outcome APIs. Queue order, PR state,
 branch protection and publication remain owned by native admission.
 
@@ -15,7 +15,7 @@ The deployment switches and token scopes still govern each API independently:
 | List or inspect queues | `queues-read` |
 | Enqueue, dequeue or reorder | `queues-write` |
 | Load an exact PR observation | `pulls-read`, with the PR API enabled |
-| Prepare a queue-head merge candidate | Independent `read`, `pulls-read`, and `queues-read` on one credential; PR and queue APIs enabled |
+| Prepare a queue-head merge or squash candidate | Independent `read`, `pulls-read`, and `queues-read` on one credential; PR and queue APIs enabled |
 | Inspect the complete candidate bundle | Independent `read` and `pulls-read`; PR API enabled |
 | Submit an exact queue-head landing | `queues-land`, with queue landings enabled |
 | Recover the original transaction outcome | `outcomes-read`, with outcome recovery enabled |
@@ -49,17 +49,20 @@ merge-method fallback.
 
 ## Diverged queue heads: prepare, inspect and land
 
-Select **Prepare merge candidate** on the first queue entry, or choose the
-explicit merge-commit action. Load the PR coordinates at the selected snapshot,
+Select **Prepare merge candidate** or **Prepare squash candidate** on the first
+queue entry, or choose the corresponding explicit action. Squash produces one
+commit with the exact target tip as its sole parent; merge-commit retains the
+ordered target and source parents. Load the PR coordinates at the selected snapshot,
 enter the observed policy epoch, and supply the author, committer, positive Unix
 timestamp and exact commit message. The browser supports text or hex-encoded
-message bytes and the native `path-merge-v1` and `exact-renames-v1` profiles.
+message bytes and the native merge profiles offered by the selector.
 
 **Prepare and inspect complete candidate** first sends a read-only request to
 `queues/{number}/prepare`. It retains the queue version and first entry, exact
 PR version, policy epoch, repository incarnation, both branch byte names, and
 both tips. It validates the native multipart envelope, complete metadata,
-candidate/bundle identities and the entire returned landing command. It then
+candidate/bundle identities, the selected method, and the entire returned landing
+command, including its method-specific route. It then
 uploads those exact bytes to `pulls/{number}/inspect`, using raw reference hex
 alternatives throughout. Neither request carries a publication key or creates
 a transaction. Conflicts and already-up-to-date results produce no candidate;
@@ -68,8 +71,11 @@ or automatic publication.
 
 The complete native inspection must bind the same PR/policy/ref/tip subject,
 bundle SHA-256 and candidate identity. The browser also checks the native Git
-commit-body hash, ordered target/source parents, direct target-to-candidate
-comparison, every changed path, and every text-hunk span. A later inspection
+commit-body hash, the selected method's parent shape, direct target-to-candidate
+comparison, every changed path, and every text-hunk span. A squash candidate
+must have exactly the target parent; a merge commit must have the ordered target
+and source parents. A different method or parent shape cannot substitute for the
+selected candidate. A later inspection
 snapshot is allowed when that exact subject remains unchanged; it never
 refreshes the original queue guards. The page displays every returned changed
 path and hunk using literal text. Binary changes retain exact object identities
@@ -83,7 +89,8 @@ reinspection before any explicit approval, changes requested or withdrawal.
 The subject retains exactly one text or hex encoding per reference. Native
 reply validation compares exact bytes, including when a reference has no text
 label. The candidate commit, merge base and exact bundle remain unchanged
-through export, reinspection and subsequent candidate sharing. The queue owner
+through export, reinspection and subsequent candidate sharing. The selected merge
+method is preserved in the exported artifact. The queue owner
 retains the original landing guards and stages that same candidate after its
 independent reviews. Preparation and inspection do not manufacture reviews,
 workflow checks, or a landing grant. See the
@@ -91,7 +98,8 @@ workflow checks, or a landing grant. See the
 editing and fast-forward publication limits.
 
 **Stage this inspected candidate landing** prepares a local multipart request
-to `queues/{number}/land-candidate`. Save its private recovery receipt, review
+to `queues/{number}/land-candidate` for merge-commit or
+`queues/{number}/land-squash` for squash. Save its private recovery receipt, review
 the exact coordinates, then confirm and send. Landing rechecks the canonical
 queue head, both versions/tips, policy, eligible independent reviews and
 required checks, then atomically publishes the target update, PR merge and
@@ -107,14 +115,16 @@ private recovery receipt and then send explicitly. Subsequent form edits cannot
 change the prepared body or idempotency key.
 
 The receipt binds the repository route, tenant, repository incarnation, native
-object format, credential fingerprint, complete command and original key. It
+object format, credential fingerprint, selected landing action, complete command
+and original key. It
 contains no bearer token. Protect it as private repository data. Restoring a
 receipt validates its commitment and does not dispatch work.
 
 Existing management/fast-forward receipts retain the
 `frankengit-queue-retry-v1` format and 256 KiB limit. Candidate landings use
 `frankengit-queue-candidate-retry-v1` with a 24 MiB limit, including the exact
-original landing form and base64 bundle. Its deterministic multipart boundary,
+original method-specific landing action, landing form and base64 bundle.
+Changing the action or method cannot reuse the original key. Its deterministic multipart boundary,
 original nonce and fingerprint reconstruct identical request bytes and the
 original key after reopening. Import validates those commitments without
 preparing a replacement candidate, reading the current queue, or claiming new
