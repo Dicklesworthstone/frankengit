@@ -27,6 +27,7 @@ macro_rules! report {
             ))
     }};
 }
+#[path = "check_reporting/ancestors.rs"]
 mod ancestors;
 #[test]
 fn settled_jobs_publish_once_and_publisher_substitution_cannot_rekey_them() {
