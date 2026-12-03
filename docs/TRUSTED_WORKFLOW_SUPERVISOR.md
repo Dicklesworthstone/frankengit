@@ -147,7 +147,10 @@ Error reporting itself has a one-second fallback when stderr cannot drain.
 Successfully delivered reports leave the output stream open for the next cycle.
 
 SIGINT/SIGTERM interrupts the polling wait and stops new native admissions while
-already admitted owners drain. If a lane reports unknown containment, no later
+already admitted owners drain. A stop observed during publication custody
+discovery or execution reports the stopped outcome (exit 2). An independent
+custody or cleanup failure still reports failure (exit 1).
+If a lane reports unknown containment, no later
 execution or publication stage is admitted on any lane; operations already
 admitted on independent stores are drained before the supervisor returns.
 The supervisor retains its own containment fence even if reporting then fails.
