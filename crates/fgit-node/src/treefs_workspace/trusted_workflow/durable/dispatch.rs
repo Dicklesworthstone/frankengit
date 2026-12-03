@@ -23,6 +23,8 @@ use fgit_runner::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, WorkflowError};
 
 pub(super) const MAX_WORKFLOWS: usize = 32;
 pub(super) const WORKFLOW_DEFINITION_LIMIT: &str = "workflow_definition_limit";
+pub(super) const WORKFLOW_DEFINITION_SYMLINK: &str = "workflow_definition_symlink";
+const NON_REGULAR_DEFINITION: &str = "dispatch definitions must be regular files";
 const MAX_WORKFLOW_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Snapshot {
@@ -544,22 +546,29 @@ fn dispatch_at<A: GitHashAlgorithm>(
         if !live() {
             return Err(invalid("dispatch stopped during definition preflight"));
         }
-        let SparseEntryKind::File { body, .. } = entry.kind() else {
-            return Err(invalid("dispatch definitions must be regular files"));
+        let compiled = match entry.kind() {
+            SparseEntryKind::File { body, .. } => {
+                source_bytes = source_bytes
+                    .checked_add(body.len())
+                    .filter(|n| *n <= MAX_WORKFLOW_BYTES)
+                    .ok_or_else(|| invalid("dispatch workflow sources exceed 1 MiB"))?;
+                std::str::from_utf8(body)
+                    .map_err(|_| invalid("workflow is not UTF-8"))
+                    .and_then(|source| {
+                        WorkflowPlan::compile(source).map_err(TrustedWorkflowFailure::Workflow)
+                    })
+            }
+            // Git symlink text is a verified blob in the original source.
+            // Retain its refusal without resolving the link or opening a job.
+            SparseEntryKind::Symlink { .. } if reserve_after_preflight.is_some() => {
+                Err(invalid(NON_REGULAR_DEFINITION))
+            }
+            _ => return Err(invalid(NON_REGULAR_DEFINITION)),
         };
-        source_bytes = source_bytes
-            .checked_add(body.len())
-            .filter(|n| *n <= MAX_WORKFLOW_BYTES)
-            .ok_or_else(|| invalid("dispatch workflow sources exceed 1 MiB"))?;
-        let compiled = std::str::from_utf8(body)
-            .map_err(|_| invalid("workflow is not UTF-8"))
-            .and_then(|source| {
-                WorkflowPlan::compile(source).map_err(TrustedWorkflowFailure::Workflow)
-            });
         let plan = match compiled {
             Ok(plan) => plan,
             Err(error) if reserve_after_preflight.is_some() => {
-                // Compilation happens before any child or artifact session is
+                // Validation happens before any child or artifact session is
                 // opened. Preserve the rejected definition and discard the
                 // partially compiled plan so no earlier valid job can run.
                 definition_refusal = Some((entry, error));
@@ -782,6 +791,9 @@ fn dispatch_at<A: GitHashAlgorithm>(
         let code = match &error {
             TrustedWorkflowFailure::Workflow(WorkflowError::UnsupportedRunner(_)) => {
                 "unsupported_runner"
+            }
+            TrustedWorkflowFailure::InvalidInput(NON_REGULAR_DEFINITION) => {
+                WORKFLOW_DEFINITION_SYMLINK
             }
             TrustedWorkflowFailure::InvalidInput(_) => "invalid_utf8",
             _ => "workflow_compile_refused",

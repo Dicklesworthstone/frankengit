@@ -296,7 +296,7 @@ expanded IDs. For raw path bytes, use `--workflow-artifact-hex` and
 the job fields as their ASCII IDs. Duplicate output selections, overlapping
 consumer destinations and invalid paths refuse before the listener starts.
 
-Every input must name an explicitly captured output from the consumer's direct
+Every same-run input must name an explicitly captured output from the consumer's direct
 `needs` dependency. The native dispatcher validates that relationship against
 the selected workflow before starting jobs. After a successful producer closes,
 the consumer receives verified copies in its fresh `.fgit-artifacts/` namespace.
@@ -306,6 +306,24 @@ successful dependency evidence. Missing, unsafe or oversized selected outputs
 prevent producer success; input verification or delivery exhaustion prevents
 the consumer from starting. Original failure/refusal conclusions remain in the
 normal canonical check publication path.
+
+To deliver an immutable output from an earlier run, use
+`--workflow-artifact-retained-input 'WORKFLOW:CONSUMER:MANIFEST_SHA256:ARTIFACT_SHA256:OUTPUT:DESTINATION'`
+with the same private `--artifact-root`. Read the producer manifest ID, artifact
+ID and original output path from the saved per-job artifact receipt. The
+`--workflow-artifact-retained-input-hex` form encodes the workflow, output and
+destination path fields in hex. Both IDs remain 64 lowercase hex digits.
+Retained inputs can be configured without new output or log capture.
+
+The native dispatcher verifies the original manifest, selected output,
+repository and trust scope, then delivers the checked bytes beneath
+`.fgit-artifacts/` before the selected consumer starts. The producer's run
+directory can be archived. An incorrect pin or unavailable payload refuses the
+consumer before its steps run. The consumer executes and reports its own result.
+Retained inputs share the 64 input selections, destination overlap rules, and
+cumulative delivery budget with same-run inputs. The watcher binds these pins
+to its existing configuration identity. To select different pins, use a fresh
+private run parent and preserve the original custody.
 
 | Server flag | Default | Accepted MiB |
 |---|---:|---:|
@@ -374,7 +392,10 @@ unresolved custody or known pending publication exits 1. Startup, controller
 operation (including an exhausted attempt), output or cleanup failure exits 2.
 A successful transport close is not proof of green CI. A cancelled read-only
 publication scan alone does not invent pending work; that field retains observed
-publication responsibility until a complete recovery pass clears it.
+publication responsibility until a complete recovery pass clears it. After the
+pre-dispatch recovery scan completes, the service tracks the exact event it
+dispatches. Its verified, durable reporting marker clears that event's
+responsibility even if a stop interrupts a later part of the publication scan.
 
 Retain the run parent across restarts and restores. The existing 1024 retained
 event limit per scope remains enforced; no automatic deletion, identity reset,

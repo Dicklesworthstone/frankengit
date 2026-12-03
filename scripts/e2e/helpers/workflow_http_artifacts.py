@@ -8,6 +8,7 @@ verified HTTP payloads and the native service's completed drain.
 """
 
 import argparse
+from copy import copy
 import hashlib
 import http.client
 import json
@@ -87,6 +88,10 @@ class Pipeline:
         self.tip = write_object(self.source, fmt, "commit", commit(root, self.base, 2, b"pipeline\n"))
         (self.source / TARGET).write_text(self.base + "\n", encoding="utf-8")
         (self.source / REF).write_text(self.tip + "\n", encoding="utf-8")
+        self.retained_marker = self.root / "retained-consumer-started"
+        self.retained_refs = {}
+        if case == "success":
+            self.add_retained_consumer_refs()
         self.scope = [self.node, TENANT, REPOSITORY]
         campaign.invoke("artifact-init", ["init", *self.scope, fmt])
         campaign.invoke("artifact-import", [
@@ -110,6 +115,28 @@ class Pipeline:
         self.token, self.artifact_token = secrets.token_hex(32), secrets.token_hex(32)
         self.credentials = self.root / "http-credentials"
         private_file(self.credentials, self.credential_bytes(True))
+
+    def add_retained_consumer_refs(self):
+        script = (
+            f"printf 'package\\n' >> {shlex.quote(str(self.retained_marker))}; "
+            "test -x .fgit-artifacts/prior/program; "
+            "printf 'payload\\000bytes\\377' > expected.bin; "
+            "cmp expected.bin .fgit-artifacts/prior/program"
+        )
+        definition = (
+            "name: consume-retained\non: push\njobs:\n"
+            "  package:\n    runs-on: fgit-trusted-local\n    steps:\n"
+            f"      - run: set -eu; {script}\n"
+        )
+        blob = write_object(self.source, self.format, "blob", definition.encode())
+        ci = write_object(self.source, self.format, "tree", tree([(b"100644", b"build.yml", blob)]))
+        root = write_object(self.source, self.format, "tree", tree([(b"40000", b"ci", ci)]))
+        for number, label in enumerate(("wrong-pin", "retained"), 2):
+            reference = f"refs/heads/{label}-consumer"
+            tip = write_object(self.source, self.format, "commit",
+                               commit(root, self.tip, number + 1, f"{label} consumer\n".encode()))
+            (self.source / reference).write_text(tip + "\n", encoding="utf-8")
+            self.retained_refs[label] = (number, reference, tip)
 
     def credential_bytes(self, artifact_reader):
         grants = [(hashlib.sha256(self.token.encode()).hexdigest(), "read,pulls-read")]
@@ -142,13 +169,15 @@ class Pipeline:
 
 
 class ArtifactServer(Server):
-    def __init__(self, fixture, label):
+    def __init__(self, fixture, label, *, capture=None, reference=REF, pull_number=1):
         self.fixture = fixture
+        self.pull_number = pull_number
         self.stop_file = fixture.root / f"{label}.stop"
         self.output, self.diagnostic = fixture.root / f"{label}.out", fixture.root / f"{label}.err"
         self.endpoint = None
         args = arguments(fixture, self.stop_file, publish=True, attempt=30)
-        args += fixture.capture_arguments()
+        args[args.index("--workflow-ref") + 1] = reference
+        args += fixture.capture_arguments() if capture is None else capture
         with self.output.open("wb") as stdout, self.diagnostic.open("wb") as stderr:
             self.child = subprocess.Popen(
                 [str(fixture.campaign.binary), *map(str, args)], stdout=stdout, stderr=stderr,
@@ -177,7 +206,7 @@ class ArtifactServer(Server):
             connection.close()
 
     def checks(self):
-        status, body = self.request("GET", "/api/v1/pulls/1/checks")
+        status, body = self.request("GET", f"/api/v1/pulls/{self.pull_number}/checks")
         assert status == 200, (status, body)
         page = json.loads(body)
         assert page["complete"] and page["source_current"] and page["source_tip"] == self.fixture.tip, page
@@ -290,6 +319,71 @@ def pipeline(campaign, fmt):
     assert retained(fixture) == original, "restart changed original execution, journal or artifact receipts"
     campaign.record(fmt, "HTTP-ARTIFACT-002-fresh-server-identical-bytes-and-no-script-replay",
                     original_custody_files=len(original), original_check_ids=identities)
+    retained_pipeline(fixture, jobs["build"], output)
+
+
+def retained_pipeline(producer, producer_job, output):
+    campaign, fmt = producer.campaign, producer.format
+    archived = producer.root / "archived-producer-runs"
+    producer.runs.rename(archived)
+    manifest = producer_job["manifest_id_sha256"]
+    for label, (number, reference, tip) in producer.retained_refs.items():
+        fixture = copy(producer)
+        fixture.runs, fixture.tip = producer.root / f"{label}-runs", tip
+        fixture.runs.mkdir(mode=0o700)
+        campaign.invoke("retained-artifact-pr", [
+            "pr", "open", *fixture.scope, number, "--trusted-local", "--principal", PRINCIPAL,
+            "--idempotency-key", f"http-artifact-{label}", "--expected-version", "0",
+            "--source-ref", reference, "--target-ref", TARGET, "--expected-source", tip,
+            "--expected-target", fixture.base, "--title", "Retained artifact consumer",
+            "--body", "Only the pinned output from the archived producer", "--object-format", fmt,
+        ])
+        accepted = label == "retained"
+        artifact = output["artifact_id_sha256"] if accepted else manifest
+        capture = [
+            "--artifact-root", fixture.artifacts,
+            "--workflow-artifact-retained-input-hex",
+            f"{WORKFLOW.encode().hex()}:package:{manifest}:{artifact}:{b'out.bin'.hex()}:{b'prior/program'.hex()}",
+            "--workflow-max-artifact-input-total-mib", "1",
+        ]
+        server_options = dict(capture=capture, reference=reference, pull_number=number)
+        with ArtifactServer(fixture, label, **server_options) as server:
+            server.ready()
+            path, report = server.settled()
+            job, = report["execution"]["jobs"]
+            check, = server.checks()
+            assert job["id"] == check["job"] == "package" and check["publisher"] == PRINCIPAL
+            assert report["succeeded"] is accepted
+            if accepted:
+                delivery, = report["artifact_inputs"]
+                retained_input, = delivery["inputs"]
+                assert retained_input["producer_manifest_id_sha256"] == manifest
+                assert retained_input["output"] == output
+                assert retained_input["retained_producer"]["executed_commit"] == producer.tip
+                assert retained_input["retained_producer"]["producer_success_asserted"] is False
+                assert retained_input["destination_path_hex"] == b".fgit-artifacts/prior/program".hex()
+                assert (path.parent / "job-000-artifact-inputs.json").is_file()
+                assert producer.retained_marker.read_bytes() == b"package\n"
+                assert check["conclusion"] == "success"
+                download(server, artifact, PAYLOAD)
+            else:
+                assert job["outcome"] == "refused" and not job["steps"]
+                assert "selected retained artifact differs" in job["failure"]["detail"]
+                assert not report["artifact_inputs"] and not producer.retained_marker.exists()
+                assert check["conclusion"] == "failure"
+            drained, _ = server.stop(0 if accepted else 1)
+            assert drained["checks_committed"] == 1 and drained["checks_refused"] == 0
+            assert not drained["requires_reconciliation"] and not drained["publication_pending"]
+        if accepted:
+            with ArtifactServer(fixture, "retained-restart", **server_options) as restarted:
+                restarted.ready()
+                assert restarted.checks() == [check]
+                drained, _ = restarted.stop()
+                assert drained["dispatched"] == drained["checks_committed"] == 0
+            assert producer.retained_marker.read_bytes() == b"package\n"
+        assert producer.effects_bytes() == b"build\ntest\n" and not producer.runs.exists()
+        campaign.record(fmt, f"HTTP-ARTIFACT-004-{label}", producer_manifest=manifest,
+                        selected_artifact=artifact, consumer_started=accepted, check_id=check["id"])
 
 
 def refusals(campaign, fmt):

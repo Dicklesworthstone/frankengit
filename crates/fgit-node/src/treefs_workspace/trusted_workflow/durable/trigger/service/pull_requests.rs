@@ -190,7 +190,7 @@ impl Controller {
             }
             let member = self.members.get_mut(&entry.number).expect("opened member");
             member.receipt.pending_execution = member.custody.pending_execution;
-            if publish(node, request, &member.config, &mut member.receipt)? {
+            if publish(node, request, &member.config, &mut member.receipt, None)? {
                 return Err(WorkflowWatchError::CollectionSelectionStopped);
             }
             if member.receipt.requires_reconciliation {

@@ -66,6 +66,8 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    [--workflow-artifact-hex <workflow-hex:job:output-hex> ...]
    [--workflow-artifact-input <workflow:consumer:producer:output:destination> ...]
    [--workflow-artifact-input-hex <workflow-hex:consumer:producer:output-hex:destination-hex> ...]
+   [--workflow-artifact-retained-input <workflow:consumer:manifest-sha256:artifact-sha256:output:destination> ...]
+   [--workflow-artifact-retained-input-hex <workflow-hex:consumer:manifest-sha256:artifact-sha256:output-hex:destination-hex> ...]
    [--workflow-max-artifact-mib <1..64>] [--workflow-max-artifact-total-mib <1..512>]
    [--workflow-max-artifact-input-total-mib <1..512>]
    [--workflow-merge-candidate-ref <separate-ci-branch> |
@@ -444,6 +446,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let mut workflow_inputs = Vec::new();
     let mut workflow_artifact_selections = Vec::new();
     let mut workflow_artifact_inputs = Vec::new();
+    let mut workflow_retained_artifact_inputs = Vec::new();
     let mut index = 4;
     while index < arguments.len() {
         let name = arguments[index].as_str();
@@ -526,6 +529,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--workflow-artifact-hex"
                     | "--workflow-artifact-input"
                     | "--workflow-artifact-input-hex"
+                    | "--workflow-artifact-retained-input"
+                    | "--workflow-artifact-retained-input-hex"
                     | "--workflow-max-artifact-mib"
                     | "--workflow-max-artifact-total-mib"
                     | "--workflow-max-artifact-input-total-mib"
@@ -570,12 +575,23 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             name,
             "--workflow-artifact-input" | "--workflow-artifact-input-hex"
         ) {
-            if workflow_artifact_inputs.len() >= 64 {
+            if workflow_artifact_inputs.len() + workflow_retained_artifact_inputs.len() >= 64 {
                 return Err("at most 64 workflow artifact input selections are permitted".into());
             }
             workflow_artifact_inputs.push(workflow_artifacts::input_selection(
                 value,
                 name == "--workflow-artifact-input-hex",
+            )?);
+        } else if matches!(
+            name,
+            "--workflow-artifact-retained-input" | "--workflow-artifact-retained-input-hex"
+        ) {
+            if workflow_artifact_inputs.len() + workflow_retained_artifact_inputs.len() >= 64 {
+                return Err("at most 64 workflow artifact input selections are permitted".into());
+            }
+            workflow_retained_artifact_inputs.push(workflow_artifacts::retained_input_selection(
+                value,
+                name == "--workflow-artifact-retained-input-hex",
             )?);
         } else if flags.insert(name, value).is_some() {
             return Err(format!("duplicate serve-http option {name}"));
@@ -602,6 +618,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let credentials = if flags.contains_key("--print-credentials-header") {
         if !index_refs.is_empty()
             || !workflow_inputs.is_empty()
+            || !workflow_artifact_selections.is_empty()
+            || !workflow_artifact_inputs.is_empty()
+            || !workflow_retained_artifact_inputs.is_empty()
             || flags.keys().any(|name| {
                 !matches!(
                     *name,
@@ -744,6 +763,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     if !workflow_inputs.is_empty()
         || !workflow_artifact_selections.is_empty()
         || !workflow_artifact_inputs.is_empty()
+        || !workflow_retained_artifact_inputs.is_empty()
         || flags.keys().any(|name| name.starts_with("--workflow-"))
     {
         return Err("native workflow service requires Linux".into());
@@ -754,6 +774,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         workflow_inputs,
         workflow_artifact_selections,
         workflow_artifact_inputs,
+        workflow_retained_artifact_inputs,
     )?;
     let sessions = number(&flags, "--max-sessions", 1024, 1_000_000)? as usize;
     let in_flight = number(&flags, "--max-in-flight", 4, 16)? as usize;
