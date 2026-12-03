@@ -13,6 +13,18 @@ preserve those definitions and their checks without invoking the GitHub Actions
 service. Historical Actions references below are reference material only, not
 permission to use it. This permanent policy overrides any older Actions guidance.
 
+## Standing Policy: Always on `main`, Never Git Worktrees
+
+All development, verification, commits, and pushes in this repository MUST happen
+directly on the canonical `main` branch in the single checkout (`/data/projects/frankengit`).
+NEVER create linked `git worktree` checkouts (`git worktree add`) or side/feature/review
+branches for any reason — not for reviews, not for tests, not for orchestrator lanes,
+and not for temporary experiments. When pushing to `origin`, push `main` and keep
+`master` mirrored identically to `main` (both locally and on `origin`). Coordinate
+edits in the shared `main` checkout via explicit-path staging (`git add <paths>`)
+and per-pane `CARGO_TARGET_DIR` directories, never via worktrees or side branches.
+This permanent policy overrides any older branch or worktree guidance below.
+
 This file is normative for humans and software agents working in this repository. It applies even when a task appears small. FrankenGit is in active implementation and pre-release integration. Existing code contains bounded final-abstraction slices, not a completed forge; creating a convenient abstraction that contradicts the final system remains an architectural risk.
 
 Use the README's dated reality snapshot to locate implemented slices and known gaps, then inspect the owning code, current authoritative bead, and exact revision-bound evidence before deciding what to build. A historical test result is not a current gate result. Follow the constitutional hierarchy below for semantics and §16 for ownership, verification, and handoff.
@@ -248,8 +260,8 @@ Before implementation exists, `full` and `release` must fail or report an explic
 
 ## 13. Git and repository hygiene
 
-- Never modify the default branch directly unless the repository owner explicitly authorizes it.
-- Never stage unrelated files or use blanket staging in a mixed worktree.
+- Work, commit, and push directly on canonical `main` (and keep `master` mirrored identically to `main` locally and on `origin`). Never create `git worktree` checkouts or side branches for any reason.
+- Never stage unrelated files or use blanket staging in a mixed working tree.
 - Do not rewrite public history without explicit authorization.
 - Keep generated artifacts, local caches, transfer bundles, secrets, and benchmark scratch data out of source.
 - Preserve exact issue/commit/PR references in evidence.
@@ -319,7 +331,8 @@ product.
   `crates/` without a manifest, not even for a minute: six wave-wide outages
   in a single wave came from exactly that window, and each one was the
   previously documented procedure being followed correctly.
-- Swarm agents share ONE checkout on `main`. Reserve shared files through
+- Swarm agents share ONE checkout on `main` and NEVER create linked
+  `git worktree` checkouts or side branches. Reserve shared files through
   Agent Mail before editing them (`Cargo.toml`, `registries/*.tsv`,
   `AGENTS.md`, `scripts/e2e/lib.sh`, `tools/registry-check/**`, another
   agent's crate). Stage only your own files by explicit path; never
@@ -368,7 +381,8 @@ product.
   `target/debug/.cargo-lock`, so sixteen panes sharing one `target/` queue behind
   each other for tens of minutes. Prefix every cargo invocation with
   `CARGO_TARGET_DIR=/data/frankengit-targets/<pane-label>` (e.g. `cc_3`, `cod_7`);
-  the orchestrator's lane uses its own worktree and target. Never point a pane at
+  the orchestrator's lane uses its own target directory on the shared `main`
+  checkout (never a linked `git worktree`). Never point a pane at
   the shared `target/`.
 
 ### 16.3 Honest credit
