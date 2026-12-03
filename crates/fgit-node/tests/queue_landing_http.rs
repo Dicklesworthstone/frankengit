@@ -10,6 +10,9 @@ mod candidate;
 #[path = "queue_landing_http/refresh.rs"]
 mod refresh;
 
+#[path = "queue_landing_http/squash.rs"]
+mod squash;
+
 use std::io::Write;
 use std::net::Shutdown;
 
