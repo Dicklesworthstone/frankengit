@@ -1,0 +1,774 @@
+//! RaptorQ (`DUR-016` / `microsegment_v1`) protection and `ScrubWorker`
+//! authority-governed repair on `OneNode`'s real `LocalFilesystemFabric`.
+//!
+//! - Protection packs eligible authenticated objects (<= 8 KiB microsegments)
+//!   via `MicrosegmentBuilder`, encodes systematic + 8 repair symbols through
+//!   `fgit_raptorq::protect_microsegment`, registers immutable `SegmentManifest`s
+//!   in `LocalFilesystemFabric`, and persists authenticated symbols under
+//!   `<storage_root>/maintenance/raptorq/`.
+//! - Scrub & repair drives `fgit_repair::ScrubWorker` + `DurabilityHealthLedger`:
+//!   detects missing/corrupt stored objects, decodes in quarantine via
+//!   `fgit_raptorq::repair_microsegment`, verifies original length, Merkle root,
+//!   segment digest, and native Git object identity, revalidates the CURRENT
+//!   `RepositoryAuthorityHead` (refusing stale-authority repair!), and only
+//!   then atomically replaces damaged placements body-first.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use asupersync::Outcome;
+use fgit_crypto::sha256_digest;
+use fgit_object_fabric::fabric::{
+    ImmutableObjectFabric, ManifestLimits, PlacementBackend, PlacementReceipt, SegmentManifest,
+    StoreRefusal,
+};
+use fgit_object_fabric::{
+    CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
+};
+use fgit_raptorq::{
+    MicrosegmentRaptorProfile, ProtectedMicrosegment, RaptorRefusal, RepairPlacementAuthority,
+    ScopedSymbol, VerifiedMicrosegment, protect_microsegment,
+};
+use fgit_repair::{
+    AuthenticatedScrubBatch, AuthenticatedScrubSource, AuthenticatedScrubTarget, DurabilityHealth,
+    DurabilityHealthLedger, DurabilityHealthMetrics, HealthRecord, ScrubMode, ScrubObservation,
+    ScrubProfile, ScrubRefusal, ScrubReport, ScrubWorker,
+};
+use fgit_resource::kinds::AuthorityRevalidation;
+use fgit_resource::{
+    Grade, LeakDisposition, ObligationLedger, OpaqueHandle, RegionId, ResourceVector,
+};
+use fgit_types::cell::{ReadMode, admits_read};
+use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
+use fgit_types::{
+    CANONICAL_CODEC_VERSION, GitOid, InternalObjectId, RepositoryAuthorityHeadId, SegmentManifestId,
+};
+
+use super::{
+    StorageMaintenanceRefusal, append_line_synced, atomic_write_synced, hex_encode,
+    microsegment_limits, native_object_type, raptorq_security_context,
+};
+use crate::{NodeRequestContext, OneNode};
+
+const MAX_PROTECTED_FILES: usize = 4096;
+
+/// Parameters for `OneNode::protect_raptorq_microsegments_in`.
+#[derive(Clone, Debug, Default)]
+pub struct RaptorProtectOptions {
+    /// Optional expected head pin; refuses with `StaleAuthorityBasis` if moved.
+    pub expected_head: Option<RepositoryAuthorityHeadId>,
+}
+
+/// Receipt and measured storage-amplification metrics from RaptorQ protection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaptorProtectReport {
+    pub authority_head: RepositoryAuthorityHeadId,
+    pub durable_class: &'static str,
+    pub coding_profile: &'static str,
+    pub objects_in_closure: usize,
+    pub objects_protected: usize,
+    pub objects_oversized_skipped: usize,
+    pub microsegments_created: usize,
+    pub raw_object_bytes: u64,
+    pub microsegment_bytes: u64,
+    pub raptorq_symbol_bytes: u64,
+    pub persisted_bundle_bytes: u64,
+    pub triple_replica_bytes: u64,
+    /// Total persisted bytes (raw + RaptorQ repair symbols) vs raw bytes, in per-mille.
+    pub coding_amplification_per_mille: u64,
+    /// `raptorq_symbol_bytes < triple_replica_bytes` on the protected microsegments.
+    pub coding_beats_triple_replica: bool,
+    pub manifest_ids: Vec<SegmentManifestId>,
+}
+
+/// Parameters for `OneNode::scrub_and_repair_controlled_in`.
+#[derive(Clone, Debug)]
+pub struct NodeRepairOptions {
+    /// Dry-run by default (`false`). When `true`, restores damaged/missing
+    /// objects after quarantine verification and live-authority revalidation.
+    pub apply: bool,
+    /// Optional expected head comparison; refuses stale-authority repair when moved.
+    pub expected_head: Option<RepositoryAuthorityHeadId>,
+    /// Maximum microsegment targets walked per scrub page.
+    pub max_targets: u16,
+    /// Destructive drill knob: drop this many systematic source symbols before
+    /// passing symbols to `RaptorQ` so repair symbols must reconstruct the bytes.
+    pub drop_source_symbols_for_drill: usize,
+}
+
+impl Default for NodeRepairOptions {
+    fn default() -> Self {
+        Self {
+            apply: false,
+            expected_head: None,
+            max_targets: 512,
+            drop_source_symbols_for_drill: 0,
+        }
+    }
+}
+
+/// Typed receipt emitted after one `ScrubWorker` + `RaptorQ` repair walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRepairReport {
+    pub authority_head: RepositoryAuthorityHeadId,
+    pub generation: u64,
+    pub apply: bool,
+    pub targets_loaded: usize,
+    pub objects_repaired: usize,
+    pub dry_run_repairable_targets: usize,
+    pub scrub_pages: Vec<ScrubReport>,
+    pub health: DurabilityHealthMetrics,
+}
+
+struct FileDurabilityHealthLedger {
+    log_path: PathBuf,
+    records: RefCell<Vec<HealthRecord>>,
+    apply: bool,
+}
+
+impl DurabilityHealthLedger for FileDurabilityHealthLedger {
+    fn append(&self, record: HealthRecord) -> Result<(), ScrubRefusal> {
+        if self.apply {
+            let line = format!(
+                "{{\"schema\":\"frankengit.durability_health.v1\",\"sequence\":{},\"record\":\"{record:?}\"}}",
+                record.sequence()
+            );
+            append_line_synced(&self.log_path, &line)
+                .map_err(|_| ScrubRefusal::HealthLedgerAppendFailed)?;
+        }
+        self.records.borrow_mut().push(record);
+        Ok(())
+    }
+}
+
+struct NodeScrubSource<'a, F: FnMut()> {
+    node: &'a OneNode,
+    request: &'a NodeRequestContext,
+    targets: Vec<AuthenticatedScrubTarget>,
+    schedule_sequence: u64,
+    apply: bool,
+    objects_repaired: Cell<usize>,
+    dry_run_repairable: Cell<usize>,
+    before_revalidate_hook: RefCell<Option<F>>,
+}
+
+impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
+    fn revalidate(
+        &self,
+        manifest: &SegmentManifest,
+        authority_basis: RepositoryAuthorityHeadId,
+    ) -> AuthorityRevalidation {
+        if let Some(mut hook) = self.before_revalidate_hook.borrow_mut().take() {
+            hook();
+        }
+        let Ok(current) = self
+            .node
+            .runtime()
+            .block_on(self.node.materialize_admission_in(self.request))
+        else {
+            return AuthorityRevalidation::HeadMoved;
+        };
+        if current.basis().id() != authority_basis {
+            return AuthorityRevalidation::HeadMoved;
+        }
+        let retained = current.selected_closure().closure().objects();
+        if manifest
+            .entries()
+            .iter()
+            .any(|entry| !retained.contains(&entry.object_identity()))
+        {
+            return AuthorityRevalidation::RetentionExpired;
+        }
+        AuthorityRevalidation::StillCurrent
+    }
+
+    fn publish_verified(
+        &self,
+        candidate: &VerifiedMicrosegment,
+        manifest: &SegmentManifest,
+        _authority_basis: RepositoryAuthorityHeadId,
+    ) -> Result<(), RaptorRefusal> {
+        let seg_limits = microsegment_limits(self.node);
+        let reader = MicrosegmentReader::open(candidate.bytes(), &CryptoDigest, &seg_limits)
+            .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+        manifest
+            .verify_segment_reality(&reader)
+            .map_err(|_| RaptorRefusal::CandidateCommitmentMismatch)?;
+
+        // Rebuild every object through OneNode::verified_git_object (verifying
+        // native Git SHA-1/SHA-256 identity, length, and payload commitment!).
+        let mut rebuilt_objects = Vec::with_capacity(reader.len());
+        for idx in 0..reader.len() {
+            let record = reader
+                .record(idx)
+                .ok_or(RaptorRefusal::CandidateStructureMismatch)?;
+            let kind = native_object_type(record.envelope.object_kind())
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+            let rebuilt = self
+                .node
+                .verified_git_object(kind, record.payload.to_vec())
+                .map_err(|_| RaptorRefusal::CandidateCommitmentMismatch)?;
+            if rebuilt.identity() != record.envelope.object_identity() {
+                return Err(RaptorRefusal::CandidateCommitmentMismatch);
+            }
+            if rebuilt.envelope().payload_commitment() != record.envelope.payload_commitment() {
+                return Err(RaptorRefusal::CandidateCommitmentMismatch);
+            }
+            rebuilt_objects.push(rebuilt);
+        }
+
+        if !self.apply {
+            // Dry-run proved in-quarantine decode + commitment + authority revalidation
+            // without modifying a single byte on disk.
+            self.dry_run_repairable
+                .set(self.dry_run_repairable.get().saturating_add(1));
+            return Err(RaptorRefusal::PlacementPublicationRefused);
+        }
+
+        let mut restored = 0_usize;
+        for object in &rebuilt_objects {
+            if self
+                .node
+                .fabric
+                .read_whole_bounded(object.identity(), self.node.max_object_bytes)
+                .is_err()
+            {
+                self.node
+                    .fabric
+                    .repair_corrupt_or_missing_object(object)
+                    .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
+                restored = restored.saturating_add(1);
+            }
+        }
+        self.objects_repaired
+            .set(self.objects_repaired.get().saturating_add(restored));
+        Ok(())
+    }
+}
+
+impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
+    fn load_batch(
+        &self,
+        after: Option<SegmentManifestId>,
+        limit: u16,
+    ) -> Result<AuthenticatedScrubBatch, ScrubRefusal> {
+        let filtered: Vec<AuthenticatedScrubTarget> = self
+            .targets
+            .iter()
+            .filter(|target| after.is_none_or(|cursor| target.identity() > cursor))
+            .cloned()
+            .collect();
+        let take = filtered.len().min(usize::from(limit));
+        let remaining = u32::try_from(filtered.len().saturating_sub(take)).unwrap_or(u32::MAX);
+        let basis = filtered
+            .first()
+            .map(AuthenticatedScrubTarget::authority_basis)
+            .ok_or(ScrubRefusal::ManifestIdentityUnavailable)?;
+        AuthenticatedScrubBatch::new(
+            basis,
+            self.schedule_sequence,
+            remaining,
+            filtered[..take].to_vec(),
+        )
+    }
+
+    fn probe(&self, target: &AuthenticatedScrubTarget) -> Result<ScrubObservation, ScrubRefusal> {
+        // Read manifest from fabric and independently verify every Git object in it.
+        let Ok(manifest) = self.node.fabric.read_manifest(target.identity()) else {
+            return Ok(ScrubObservation::Missing);
+        };
+        let mut saw_missing = false;
+        for entry in manifest.entries() {
+            match self
+                .node
+                .fabric
+                .read_whole_bounded(entry.object_identity(), self.node.max_object_bytes)
+            {
+                Ok(whole) => {
+                    let Ok(kind) = native_object_type(whole.object.envelope().object_kind()) else {
+                        return Ok(ScrubObservation::Corrupt);
+                    };
+                    let Ok(rechecked) = self
+                        .node
+                        .verified_git_object(kind, whole.object.payload().to_vec())
+                    else {
+                        return Ok(ScrubObservation::Corrupt);
+                    };
+                    if rechecked.identity() != entry.object_identity()
+                        || rechecked.envelope().payload_commitment() != entry.payload_commitment()
+                        || rechecked.payload().len() as u64 != entry.payload_length()
+                    {
+                        return Ok(ScrubObservation::Corrupt);
+                    }
+                }
+                Err(StoreRefusal::ObjectAbsent) => {
+                    saw_missing = true;
+                }
+                Err(_) => return Ok(ScrubObservation::Corrupt),
+            }
+        }
+        if saw_missing {
+            Ok(ScrubObservation::Missing)
+        } else {
+            Ok(ScrubObservation::Verified)
+        }
+    }
+}
+
+impl OneNode {
+    /// Packs eligible authenticated node objects into `microsegment_v1` segments
+    /// (<= 8 KiB each), encodes systematic + 8 repair symbols with `fgit-raptorq`,
+    /// registers immutable `SegmentManifest`s in `LocalFilesystemFabric`, and
+    /// persists authenticated symbol custody under `<storage_root>/maintenance/raptorq/`.
+    pub async fn protect_raptorq_microsegments_in(
+        &self,
+        request: &NodeRequestContext,
+        options: RaptorProtectOptions,
+    ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(StorageMaintenanceRefusal::Cell)?;
+        let materialized = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let authority_head = materialized.basis().id();
+        if let Some(expected) = options.expected_head
+            && expected != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected,
+                current: authority_head,
+            });
+        }
+
+        let closure_ids: Vec<GitOid> = materialized
+            .selected_closure()
+            .closure()
+            .objects()
+            .iter()
+            .copied()
+            .collect();
+        let seg_limits = microsegment_limits(self);
+        let security = raptorq_security_context(self);
+        let rq_dir = self.maintenance_root().join("raptorq");
+
+        let mut objects_protected = 0_usize;
+        let mut objects_oversized_skipped = 0_usize;
+        let mut raw_object_bytes = 0_u64;
+        let mut microsegment_bytes = 0_u64;
+        let mut raptorq_symbol_bytes = 0_u64;
+        let mut persisted_bundle_bytes = 0_u64;
+        let mut manifest_ids = Vec::new();
+
+        let mut current_batch: Vec<SegmentRecordInput> = Vec::new();
+        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+
+        let flush_segment = |builder: MicrosegmentBuilder<'_, CryptoDigest>,
+                             batch: &mut Vec<SegmentRecordInput>,
+                             manifest_ids: &mut Vec<SegmentManifestId>,
+                             microsegment_bytes: &mut u64,
+                             raptorq_symbol_bytes: &mut u64,
+                             persisted_bundle_bytes: &mut u64|
+         -> Result<(), StorageMaintenanceRefusal> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let segment = builder.build()?;
+            let seg_bytes = segment.as_bytes();
+            let reader = MicrosegmentReader::open(seg_bytes, &CryptoDigest, &seg_limits)?;
+            let protected = protect_microsegment(seg_bytes, &seg_limits, &security)?;
+            let locator = OpaqueHandle::new(&segment.segment_digest())
+                .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
+            let failure_domain = OpaqueHandle::new(b"local-node-raptorq-v1")
+                .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("failure domain"))?;
+            let encryption_dep = OpaqueHandle::new(b"none")
+                .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("encryption handle"))?;
+            let placement = PlacementReceipt::new(
+                PlacementBackend::LocalFilesystem,
+                locator,
+                failure_domain,
+                encryption_dep,
+            );
+            let manifest = SegmentManifest::from_verified_segment(
+                &reader,
+                vec![placement],
+                &ManifestLimits::default(),
+            )?;
+            let manifest_id = self.fabric.write_manifest(&manifest)?;
+            let wire = wrap_protected_bundle(&protected)?;
+            let file_name = format!(
+                "{}.rq",
+                hex_encode(manifest_id.as_internal_object_id().digest().as_bytes())
+            );
+            atomic_write_synced(&rq_dir.join(file_name), &wire)?;
+
+            *microsegment_bytes = microsegment_bytes.saturating_add(seg_bytes.len() as u64);
+            let sym_bytes: u64 = protected
+                .symbols()
+                .iter()
+                .map(|s| s.symbol().len() as u64)
+                .sum();
+            *raptorq_symbol_bytes = raptorq_symbol_bytes.saturating_add(sym_bytes);
+            *persisted_bundle_bytes = persisted_bundle_bytes.saturating_add(wire.len() as u64);
+            manifest_ids.push(manifest_id);
+            batch.clear();
+            Ok(())
+        };
+
+        for oid in &closure_ids {
+            let whole = self
+                .fabric
+                .read_whole_bounded(*oid, self.max_object_bytes)?;
+            let record = SegmentRecordInput {
+                envelope: whole.object.envelope().clone(),
+                payload: whole.object.payload().to_vec(),
+            };
+            // Try adding to current microsegment; if it overflows 8 KiB, flush first!
+            match builder.push(record.clone()) {
+                Ok(()) => {
+                    raw_object_bytes = raw_object_bytes.saturating_add(record.payload.len() as u64);
+                    objects_protected = objects_protected.saturating_add(1);
+                    current_batch.push(record);
+                }
+                Err(_) if !current_batch.is_empty() => {
+                    flush_segment(
+                        builder,
+                        &mut current_batch,
+                        &mut manifest_ids,
+                        &mut microsegment_bytes,
+                        &mut raptorq_symbol_bytes,
+                        &mut persisted_bundle_bytes,
+                    )?;
+                    builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                    if builder.push(record.clone()).is_ok() {
+                        raw_object_bytes =
+                            raw_object_bytes.saturating_add(record.payload.len() as u64);
+                        objects_protected = objects_protected.saturating_add(1);
+                        current_batch.push(record);
+                    } else {
+                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                    }
+                }
+                Err(_) => {
+                    // Single object exceeds the 8 KiB microsegment_v1 profile ceiling.
+                    objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                }
+            }
+        }
+        flush_segment(
+            builder,
+            &mut current_batch,
+            &mut manifest_ids,
+            &mut microsegment_bytes,
+            &mut raptorq_symbol_bytes,
+            &mut persisted_bundle_bytes,
+        )?;
+        manifest_ids.sort();
+
+        let triple_replica_bytes = raw_object_bytes.saturating_mul(3);
+        let coding_amplification_per_mille = if raw_object_bytes == 0 {
+            0
+        } else {
+            raptorq_symbol_bytes
+                .saturating_mul(1_000)
+                .checked_div(raw_object_bytes)
+                .unwrap_or(0)
+        };
+        let coding_beats_triple_replica =
+            raw_object_bytes > 0 && raptorq_symbol_bytes < triple_replica_bytes;
+
+        Ok(RaptorProtectReport {
+            authority_head,
+            durable_class: MicrosegmentRaptorProfile.durable_class(),
+            coding_profile: MicrosegmentRaptorProfile.profile_id(),
+            objects_in_closure: closure_ids.len(),
+            objects_protected,
+            objects_oversized_skipped,
+            microsegments_created: manifest_ids.len(),
+            raw_object_bytes,
+            microsegment_bytes,
+            raptorq_symbol_bytes,
+            persisted_bundle_bytes,
+            triple_replica_bytes,
+            coding_amplification_per_mille,
+            coding_beats_triple_replica,
+            manifest_ids,
+        })
+    }
+
+    /// Runs `fgit_repair::ScrubWorker` over protected `microsegment_v1` targets
+    /// and repairs detected corruption through `fgit_raptorq::repair_microsegment`.
+    /// Dry-run by default (`options.apply == false`).
+    pub async fn scrub_and_repair_in(
+        &self,
+        request: &NodeRequestContext,
+        options: NodeRepairOptions,
+    ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
+        self.scrub_and_repair_controlled_in(request, options, &mut || true)
+            .await
+    }
+
+    /// Cancellable scrub & repair walk with `caller_live` checkpoints.
+    pub async fn scrub_and_repair_controlled_in(
+        &self,
+        request: &NodeRequestContext,
+        options: NodeRepairOptions,
+        caller_live: &mut impl FnMut() -> bool,
+    ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
+        self.scrub_and_repair_with_revalidation_hook_in(request, options, None::<fn()>, caller_live)
+            .await
+    }
+
+    /// Scrub & repair walk exposing a hook immediately before
+    /// `RepairPlacementAuthority::revalidate` so tests can advance the authority
+    /// head mid-repair and prove stale-authority repair is refused.
+    pub async fn scrub_and_repair_with_revalidation_hook_in<F: FnMut()>(
+        &self,
+        request: &NodeRequestContext,
+        options: NodeRepairOptions,
+        before_revalidate: Option<F>,
+        caller_live: &mut impl FnMut() -> bool,
+    ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(StorageMaintenanceRefusal::Cell)?;
+        if !caller_live() || !request.is_live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let materialized = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let authority_head = materialized.basis().id();
+        let generation = materialized.basis().generation().get();
+        if let Some(expected) = options.expected_head
+            && expected != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected,
+                current: authority_head,
+            });
+        }
+
+        let retained: BTreeSet<GitOid> =
+            materialized.selected_closure().closure().objects().clone();
+        let rq_dir = self.maintenance_root().join("raptorq");
+        let mut targets = Vec::new();
+        if let Ok(entries) = fs::read_dir(&rq_dir) {
+            for entry in entries.flatten().take(MAX_PROTECTED_FILES) {
+                if !caller_live() || !request.is_live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let path = entry.path();
+                let Some(stem) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_suffix(".rq"))
+                else {
+                    continue;
+                };
+                let Ok(manifest_id) = parse_manifest_id_hex(stem) else {
+                    continue;
+                };
+                let Ok(manifest) = self.fabric.read_manifest(manifest_id) else {
+                    continue;
+                };
+                // Only scrub/repair targets whose objects are retained by CURRENT authority!
+                if manifest
+                    .entries()
+                    .iter()
+                    .any(|e| !retained.contains(&e.object_identity()))
+                {
+                    continue;
+                }
+                let bytes = fs::read(&path).map_err(|e| StorageMaintenanceRefusal::Io {
+                    operation: "read_raptorq_bundle",
+                    detail: e.to_string(),
+                })?;
+                let protected = unwrap_protected_bundle(&bytes)?;
+                let mut symbols: Vec<ScopedSymbol> = protected.symbols().to_vec();
+                if options.drop_source_symbols_for_drill > 0 {
+                    let mut dropped = 0_usize;
+                    symbols.retain(|s| {
+                        if s.symbol().kind().is_source()
+                            && dropped < options.drop_source_symbols_for_drill
+                        {
+                            dropped += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                let target = AuthenticatedScrubTarget::new(
+                    protected.scope().clone(),
+                    manifest,
+                    authority_head,
+                    symbols,
+                )?;
+                targets.push(target);
+            }
+        }
+        targets.sort_by_key(AuthenticatedScrubTarget::identity);
+        let targets_loaded = targets.len();
+
+        if targets_loaded == 0 {
+            return Ok(NodeRepairReport {
+                authority_head,
+                generation,
+                apply: options.apply,
+                targets_loaded: 0,
+                objects_repaired: 0,
+                dry_run_repairable_targets: 0,
+                scrub_pages: Vec::new(),
+                health: DurabilityHealth::default().metrics(),
+            });
+        }
+
+        let repair_budget = ResourceVector::from_grades(&[
+            (Grade::Bytes, 64 * 1024),
+            (Grade::CpuMicros, 1_000_000),
+        ]);
+        let worker_budget = ResourceVector::from_grades(&[
+            (Grade::Bytes, 16 * 1024 * 1024),
+            (Grade::CpuMicros, 200_000_000),
+        ]);
+        let foreground_floor = ResourceVector::from_grades(&[
+            (Grade::Bytes, 1024 * 1024),
+            (Grade::CpuMicros, 10_000_000),
+        ]);
+        let total_pool = ResourceVector::from_grades(&[
+            (Grade::Bytes, 64 * 1024 * 1024),
+            (Grade::CpuMicros, 500_000_000),
+        ]);
+        let profile = ScrubProfile::new(
+            ScrubMode::Full,
+            options.max_targets,
+            u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(8192),
+            foreground_floor,
+            worker_budget,
+            repair_budget,
+        )?;
+        let ledger =
+            ObligationLedger::root(RegionId::new(1), LeakDisposition::FailFast, total_pool);
+        let worker = ScrubWorker::new(profile, microsegment_limits(self));
+        let security = raptorq_security_context(self);
+        let health_ledger = FileDurabilityHealthLedger {
+            log_path: self.maintenance_root().join("health.log"),
+            records: RefCell::new(Vec::new()),
+            apply: options.apply,
+        };
+        let source = NodeScrubSource {
+            node: self,
+            request,
+            targets,
+            schedule_sequence: generation,
+            apply: options.apply,
+            objects_repaired: Cell::new(0),
+            dry_run_repairable: Cell::new(0),
+            before_revalidate_hook: RefCell::new(before_revalidate),
+        };
+
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut after = None;
+        let mut scrub_pages = Vec::new();
+        let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
+            if !caller_live() || !request.is_live() {
+                break Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let outcome = worker.walk(&cx, &source, &ledger, &health_ledger, &security, after);
+            let report = match outcome {
+                Outcome::Ok(report) => report,
+                Outcome::Err(refusal) => break Err(StorageMaintenanceRefusal::Scrub(refusal)),
+                Outcome::Cancelled(_) | Outcome::Panicked(_) => {
+                    break Err(StorageMaintenanceRefusal::Cancelled);
+                }
+            };
+            let remaining = report.remaining_targets;
+            after = report.resume_after;
+            scrub_pages.push(report);
+            if remaining == 0 || after.is_none() {
+                break Ok(());
+            }
+        };
+        let closed = ledger.close();
+        if !closed.is_quiescent() {
+            return Err(StorageMaintenanceRefusal::Raptor(
+                RaptorRefusal::RepairSettlementRefused,
+            ));
+        }
+        walk_result?;
+
+        let replayed = DurabilityHealth::replay(&health_ledger.records.borrow())?;
+        Ok(NodeRepairReport {
+            authority_head,
+            generation,
+            apply: options.apply,
+            targets_loaded,
+            objects_repaired: source.objects_repaired.get(),
+            dry_run_repairable_targets: source.dry_run_repairable.get(),
+            scrub_pages,
+            health: replayed.metrics(),
+        })
+    }
+}
+
+fn wrap_protected_bundle(
+    protected: &ProtectedMicrosegment,
+) -> Result<Vec<u8>, StorageMaintenanceRefusal> {
+    let mut body = protected.encode_wire()?;
+    let digest = sha256_digest(&body);
+    body.extend_from_slice(&digest);
+    Ok(body)
+}
+
+fn unwrap_protected_bundle(
+    bytes: &[u8],
+) -> Result<ProtectedMicrosegment, StorageMaintenanceRefusal> {
+    if bytes.len() < 40 {
+        return Err(StorageMaintenanceRefusal::Raptor(
+            RaptorRefusal::CandidateStructureMismatch,
+        ));
+    }
+    let split = bytes.len() - 32;
+    if sha256_digest(&bytes[..split]) != bytes[split..] {
+        return Err(StorageMaintenanceRefusal::Raptor(
+            RaptorRefusal::AuthenticationRejected,
+        ));
+    }
+    Ok(ProtectedMicrosegment::decode_wire(&bytes[..split])?)
+}
+
+fn parse_manifest_id_hex(hex_str: &str) -> Result<SegmentManifestId, StorageMaintenanceRefusal> {
+    if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "invalid manifest digest hex",
+        ));
+    }
+    let mut raw = [0_u8; 32];
+    for (idx, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        raw[idx] = (hi << 4) | lo;
+    }
+    let alg = DigestAlgorithmId::try_new(2).expect("SHA-256 alg 2");
+    let digest = DigestBytes::try_new(&raw).expect("32 bytes");
+    let internal = InternalObjectId::new(
+        alg,
+        SegmentManifestId::DOMAIN_TAG,
+        CANONICAL_CODEC_VERSION,
+        digest,
+    );
+    SegmentManifestId::from_internal_object_id(internal)
+        .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment manifest id"))
+}
+
+const fn hex_nibble(byte: u8) -> Result<u8, StorageMaintenanceRefusal> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(StorageMaintenanceRefusal::InvalidQuery("invalid hex byte")),
+    }
+}

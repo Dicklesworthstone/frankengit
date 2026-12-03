@@ -265,6 +265,89 @@ impl LocalFilesystemFabric {
         &self.root
     }
 
+    /// Canonical filesystem path of one stored object placement.
+    ///
+    /// Path computation grants no authority, visibility, or placement permission.
+    #[must_use]
+    pub fn object_file_path(&self, identity: GitOid) -> PathBuf {
+        self.object_path(identity)
+    }
+
+    /// Lists untrusted physical object filenames currently present on disk for
+    /// `format`, strictly sorted by `GitOid` and bounded to `max_entries`.
+    ///
+    /// Physical filenames are NEVER retention authority: callers must feed them
+    /// through authenticated authority reachability and current-head revalidation
+    /// before deciding any disposition.
+    pub fn list_untrusted_physical_object_candidates(
+        &self,
+        format: fgit_types::GitHashAlgorithm,
+        max_entries: usize,
+    ) -> Result<Vec<(GitOid, u64)>, StoreRefusal> {
+        let dir = self
+            .objects_dir()
+            .join(hex(&self.namespace))
+            .join(hex(&format.code_point().to_be_bytes()));
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+            if found.len() >= max_entries {
+                break;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(oid) = GitOid::from_hex(format, &name) else {
+                continue;
+            };
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            found.push((oid, size));
+        }
+        found.sort_by_key(|(oid, _)| *oid);
+        found.dedup_by_key(|(oid, _)| *oid);
+        Ok(found)
+    }
+
+    /// Replaces a missing or corrupt object placement using body-first staging,
+    /// fsync, atomic rename, and parent-directory fsync.
+    ///
+    /// Callers must have already verified original commitments in quarantine and
+    /// revalidated current authority. If an existing placement already verifies
+    /// cleanly with identical bytes this is an idempotent no-op; if it verifies
+    /// cleanly with *different* bytes this refuses with identity collision.
+    pub fn repair_corrupt_or_missing_object(
+        &self,
+        object: &VerifiedObject,
+    ) -> Result<PublicationState, StoreRefusal> {
+        if object.envelope().namespace() != self.namespace {
+            return Err(StoreRefusal::NamespaceMismatch);
+        }
+        let identity = object.identity();
+        if let Ok(existing) = self.load_object(identity) {
+            if existing == *object {
+                return Ok(PublicationState::new(true, true, true));
+            }
+            return Err(StoreRefusal::StoredObjectIdentityCollision);
+        }
+        let final_path = self.object_path(identity);
+        let parent = final_path
+            .parent()
+            .ok_or(StoreRefusal::MalformedStoredObject)?;
+        self.create_directory(parent)?;
+        let stage = self
+            .write_object_stage(object)
+            .map_err(|error| error.refusal)?;
+        fs::rename(stage.path(), &final_path)
+            .map_err(|error| storage_error(StorageOperation::PublishImmutableBody, error))?;
+        sync_directory(parent)?;
+        Ok(PublicationState::new(true, true, true))
+    }
+
     fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
     }

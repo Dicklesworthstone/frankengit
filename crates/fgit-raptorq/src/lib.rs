@@ -18,7 +18,7 @@ use asupersync::config::EncodingConfig;
 use asupersync::decoding::{DecodingConfig, DecodingPipeline, RejectReason, SymbolAcceptResult};
 use asupersync::security::{AuthenticatedSymbol, AuthenticationTag, SecurityContext};
 use asupersync::types::resource::{PoolConfig, SymbolPool};
-use asupersync::types::{ObjectId, ObjectParams, Symbol};
+use asupersync::types::{ObjectId, ObjectParams, Symbol, SymbolId, SymbolKind};
 use fgit_object_fabric::fabric::SegmentManifest;
 use fgit_object_fabric::{Commitment, CryptoDigest, MicrosegmentReader, SegmentLimits};
 use fgit_resource::kinds::{
@@ -216,6 +216,162 @@ impl ProtectedMicrosegment {
     #[must_use]
     pub fn symbols(&self) -> &[ScopedSymbol] {
         &self.symbols
+    }
+
+    /// Canonical, bounded binary encoding for durable symbol-store persistence.
+    ///
+    /// Persisted symbols remain untrusted repair material until decoded through
+    /// [`reconstruct_microsegment`] or [`repair_microsegment`], which verify
+    /// every authentication tag, microsegment digest, Merkle root, and current
+    /// authority head.
+    pub fn encode_wire(&self) -> Result<Vec<u8>, RaptorRefusal> {
+        let ns_len =
+            u16::try_from(self.scope.namespace.len()).map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
+        let sym_count = u16::try_from(self.symbols.len()).map_err(|_| {
+            RaptorRefusal::DecodeBudgetExceeded {
+                offered: self.symbols.len(),
+                maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+            }
+        })?;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FGRQMS01");
+        out.extend_from_slice(&ns_len.to_be_bytes());
+        out.extend_from_slice(&self.scope.namespace);
+        out.extend_from_slice(&self.scope.source_len.to_be_bytes());
+        out.extend_from_slice(&self.scope.segment_digest);
+        out.extend_from_slice(&self.scope.merkle_root);
+        out.extend_from_slice(&self.scope.record_count.to_be_bytes());
+        out.extend_from_slice(&sym_count.to_be_bytes());
+        for scoped in &self.symbols {
+            let id = scoped.symbol.id();
+            out.push(id.sbn());
+            out.extend_from_slice(&id.esi().to_be_bytes());
+            out.push(match scoped.symbol.kind() {
+                SymbolKind::Source => 1,
+                SymbolKind::Repair => 2,
+            });
+            out.extend_from_slice(scoped.tag.as_bytes());
+            let data = scoped.symbol.data();
+            let data_len = u16::try_from(data.len()).map_err(|_| RaptorRefusal::SymbolSizeMismatch {
+                offered: data.len(),
+                expected: usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES),
+            })?;
+            out.extend_from_slice(&data_len.to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        Ok(out)
+    }
+
+    /// Decodes a persisted symbol set after checking profile and symbol bounds.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self, RaptorRefusal> {
+        if bytes.len() < 8 || &bytes[..8] != b"FGRQMS01" {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        let mut pos = 8_usize;
+        let read_slice = |cursor: &mut usize, len: usize| -> Result<&[u8], RaptorRefusal> {
+            let end = cursor
+                .checked_add(len)
+                .ok_or(RaptorRefusal::CandidateStructureMismatch)?;
+            if end > bytes.len() {
+                return Err(RaptorRefusal::CandidateStructureMismatch);
+            }
+            let slice = &bytes[*cursor..end];
+            *cursor = end;
+            Ok(slice)
+        };
+        let ns_len = usize::from(u16::from_be_bytes(
+            read_slice(&mut pos, 2)?
+                .try_into()
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+        ));
+        if ns_len == 0 || ns_len > 256 {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        let namespace = read_slice(&mut pos, ns_len)?.to_vec();
+        let source_len = u64::from_be_bytes(
+            read_slice(&mut pos, 8)?
+                .try_into()
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+        );
+        let segment_digest: Commitment = read_slice(&mut pos, 32)?
+            .try_into()
+            .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+        let merkle_root: Commitment = read_slice(&mut pos, 32)?
+            .try_into()
+            .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+        let record_count = u32::from_be_bytes(
+            read_slice(&mut pos, 4)?
+                .try_into()
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+        );
+        if record_count == 0 {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        let scope = MicrosegmentScope {
+            namespace,
+            source_len,
+            segment_digest,
+            merkle_root,
+            record_count,
+        };
+        let source_symbols = scope.source_symbols()?;
+        let sym_count = usize::from(u16::from_be_bytes(
+            read_slice(&mut pos, 2)?
+                .try_into()
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+        ));
+        if sym_count > MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS {
+            return Err(RaptorRefusal::DecodeBudgetExceeded {
+                offered: sym_count,
+                maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+            });
+        }
+        let mut symbols = Vec::with_capacity(sym_count);
+        for _ in 0..sym_count {
+            let sbn = read_slice(&mut pos, 1)?[0];
+            let esi = u32::from_be_bytes(
+                read_slice(&mut pos, 4)?
+                    .try_into()
+                    .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+            );
+            let kind = match read_slice(&mut pos, 1)?[0] {
+                1 => SymbolKind::Source,
+                2 => SymbolKind::Repair,
+                _ => return Err(RaptorRefusal::EncodingSymbolKindMismatch),
+            };
+            let tag_bytes: [u8; 32] = read_slice(&mut pos, 32)?
+                .try_into()
+                .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+            let data_len = usize::from(u16::from_be_bytes(
+                read_slice(&mut pos, 2)?
+                    .try_into()
+                    .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+            ));
+            let expected_size = usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES);
+            if data_len != expected_size {
+                return Err(RaptorRefusal::SymbolSizeMismatch {
+                    offered: data_len,
+                    expected: expected_size,
+                });
+            }
+            let data = read_slice(&mut pos, data_len)?;
+            let symbol = Symbol::from_slice(
+                SymbolId::new(scope.engine_object_id(), sbn, esi),
+                data,
+                kind,
+            );
+            let scoped = ScopedSymbol {
+                scope: scope.clone(),
+                symbol,
+                tag: AuthenticationTag::from_bytes(tag_bytes),
+            };
+            validate_symbol(&scope, &scoped, source_symbols)?;
+            symbols.push(scoped);
+        }
+        if pos != bytes.len() {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        Ok(Self { scope, symbols })
     }
 }
 
@@ -1631,6 +1787,69 @@ mod tests {
         assert!(
             led.close().is_quiescent(),
             "this arm settles the reservation via settle_abort; it must not leak it"
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_reconstructs_and_refuses_malformed_or_tampered_payloads() {
+        let bytes = canonical_segment();
+        let security = security();
+        let protected = protect_microsegment(&bytes, &SegmentLimits::default(), &security)
+            .expect("canonical microsegment is profile-admitted");
+        let wire = protected
+            .encode_wire()
+            .expect("protected microsegment encodes canonically");
+
+        let decoded = ProtectedMicrosegment::decode_wire(&wire)
+            .expect("valid wire payload decodes cleanly");
+        assert_eq!(decoded.scope(), protected.scope());
+        assert_eq!(decoded.symbols().len(), protected.symbols().len());
+
+        let repaired = reconstruct_microsegment(
+            decoded.scope(),
+            &lossy_symbols(&decoded),
+            &SegmentLimits::default(),
+            &security,
+        )
+        .expect("decoded wire symbols reconstruct after source erasures");
+        assert_eq!(repaired.bytes(), bytes);
+
+        let mut bad_magic = wire.clone();
+        bad_magic[0] ^= 0xff;
+        assert_eq!(
+            ProtectedMicrosegment::decode_wire(&bad_magic).unwrap_err(),
+            RaptorRefusal::CandidateStructureMismatch
+        );
+
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert_eq!(
+            ProtectedMicrosegment::decode_wire(&trailing).unwrap_err(),
+            RaptorRefusal::CandidateStructureMismatch
+        );
+
+        assert_eq!(
+            ProtectedMicrosegment::decode_wire(&wire[..wire.len() - 1]).unwrap_err(),
+            RaptorRefusal::CandidateStructureMismatch
+        );
+
+        // Flip a payload byte inside the first symbol (which the decoder must
+        // feed before completing the block): structural decode passes because
+        // tags are checked during reconstruction, where authentication refuses.
+        let mut tampered_symbol = wire;
+        let first_symbol_payload_offset =
+            8 + 2 + protected.scope().namespace().len() + 8 + 32 + 32 + 4 + 2 + 1 + 4 + 1 + 32 + 2;
+        tampered_symbol[first_symbol_payload_offset] ^= 0x01;
+        let decoded_tampered = ProtectedMicrosegment::decode_wire(&tampered_symbol)
+            .expect("structural wire decode does not claim authenticity");
+        assert_eq!(
+            reconstruct_microsegment(
+                decoded_tampered.scope(),
+                decoded_tampered.symbols(),
+                &SegmentLimits::default(),
+                &security,
+            ),
+            Err(RaptorRefusal::AuthenticationRejected)
         );
     }
 }

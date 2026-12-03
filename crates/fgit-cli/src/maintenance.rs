@@ -1,0 +1,432 @@
+//! Operator CLI for authenticated GC/retention (`fg gc`), RaptorQ protection
+//! and authority-governed scrub/repair (`fg repair`), and equivalence-checked
+//! compaction (`fg compact`). All mutating operations are dry-run by default.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+
+use fgit_node::storage_maintenance::{
+    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions,
+};
+use fgit_node::{NodeConfig, OneNode};
+use fgit_types::{
+    GitHashAlgorithm, GitOid, HeadGeneration, RepositoryAuthorityHeadId, RepositoryId, TenantId,
+};
+
+use super::fsck::{head_token, parse_head};
+use super::publication_support::{quote, set_once};
+
+const GC_USAGE: &str = "usage: fg gc <storage-root> <tenant-id> <repository-id> --trusted-local
+  [--object-format sha1|sha256] [--apply] [--grace-generations <N>]
+  [--max-candidates <1..65535>] [--hold <native-oid>...]
+
+Dry-run by default: runs authenticated root-mark-grace-revalidate via fgit-repair
+against the live RepositoryAuthorityHead and reports exact reclaimable bytes without
+deleting files. Pass --apply to publish the retention root and physically reclaim
+unreferenced objects, abandoned staging files, and superseded derived caches.
+Exit 0: ok; 2: error or refusal.";
+
+const REPAIR_USAGE: &str =
+    "usage: fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
+  [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+usage: fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
+  [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
+  [--max-targets <1..65535>] [--drop-source-symbols <N>]
+
+`protect` encodes eligible node objects (<=8 KiB microsegments) using fgit-raptorq
+(DUR-016 / microsegment_v1) and prints exact storage-amplification metrics.
+`run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
+default). Pass --apply to restore damaged/missing objects only after verifying
+original commitments and revalidating the current RepositoryAuthorityHead.
+Exit 0: clean/repaired; 3: suspect targets remain or dry-run repairable; 2: error.";
+
+const COMPACT_USAGE: &str =
+    "usage: fg compact <storage-root> <tenant-id> <repository-id> --trusted-local
+  [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
+
+Dry-run by default: packs eligible objects into microsegments, independently verifies
+source/output LogicalEquivalenceProof and SourceOutputTotalityMap via fgit-compaction,
+and emits the deterministic GenerationId. Pass --apply to persist compacted segments.
+Exit 0: ok; 2: error or refusal.";
+
+fn open_service_node(
+    storage: PathBuf,
+    tenant: TenantId,
+    repository: RepositoryId,
+    format: GitHashAlgorithm,
+) -> Result<OneNode, String> {
+    let mut node = OneNode::open_existing(
+        NodeConfig::new(storage, tenant, repository).with_object_format(format),
+    )
+    .map_err(|e| e.to_string())?;
+    node.bring_into_service(HeadGeneration::FIRST)
+        .map_err(|e| e.to_string())?;
+    Ok(node)
+}
+
+pub fn run_gc(args: &[String]) -> Result<u8, String> {
+    if args == ["--help"] {
+        writeln!(std::io::stdout().lock(), "{GC_USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    if args.len() < 4 || args[0].is_empty() {
+        return Err(GC_USAGE.into());
+    }
+    let storage = PathBuf::from(&args[0]);
+    let tenant = TenantId::from_hex(&args[1]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&args[2]).map_err(|e| e.to_string())?;
+    let mut format = None;
+    let mut trusted = false;
+    let mut apply = false;
+    let mut grace_generations = None;
+    let mut max_candidates = None;
+    let mut raw_holds = Vec::new();
+    let mut idx = 3;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        idx += 1;
+        match flag {
+            "--trusted-local" => {
+                if trusted {
+                    return Err("duplicate --trusted-local".into());
+                }
+                trusted = true;
+            }
+            "--apply" => {
+                if apply {
+                    return Err("duplicate --apply".into());
+                }
+                apply = true;
+            }
+            _ => {
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                idx += 1;
+                match flag {
+                    "--object-format" => set_once(
+                        &mut format,
+                        match value.as_str() {
+                            "sha1" => GitHashAlgorithm::Sha1,
+                            "sha256" => GitHashAlgorithm::Sha256,
+                            _ => return Err("object format must be sha1 or sha256".into()),
+                        },
+                        flag,
+                    )?,
+                    "--grace-generations" => {
+                        let parsed: u64 = value
+                            .parse()
+                            .map_err(|_| "invalid --grace-generations integer".to_owned())?;
+                        set_once(&mut grace_generations, parsed, flag)?;
+                    }
+                    "--max-candidates" => {
+                        let parsed: u16 = value
+                            .parse()
+                            .map_err(|_| "invalid --max-candidates integer".to_owned())?;
+                        if parsed == 0 {
+                            return Err("--max-candidates must be >= 1".into());
+                        }
+                        set_once(&mut max_candidates, parsed, flag)?;
+                    }
+                    "--hold" => raw_holds.push(value.clone()),
+                    _ => return Err(format!("unknown fg gc option {flag}")),
+                }
+            }
+        }
+    }
+    if !trusted {
+        return Err("--trusted-local is required for fg gc".into());
+    }
+    let format = format.unwrap_or(GitHashAlgorithm::Sha1);
+    let mut held_objects = BTreeSet::new();
+    for raw in &raw_holds {
+        let oid = GitOid::from_hex(format, raw).map_err(|e| e.to_string())?;
+        held_objects.insert(oid);
+    }
+    let options = NodeGcOptions {
+        apply,
+        grace_generations: grace_generations.unwrap_or(0),
+        max_candidates: max_candidates.unwrap_or(4096),
+        held_objects,
+        ..NodeGcOptions::default()
+    };
+    let node = open_service_node(storage, tenant, repository, format)?;
+    let request = fgit_cli::command_request_context(&node);
+    let result = node.runtime().block_on(node.run_gc_in(&request, options));
+    let close = node.shutdown().err().map(|e| e.to_string());
+    let report = result.map_err(|e| e.to_string())?;
+    let line = format!(
+        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
+        quote(&report.authority_head.to_string()),
+        quote(&head_token(report.authority_head)),
+        report.generation,
+        report.apply,
+        report.retention_root_published,
+        report.total_candidates,
+        report.retained_objects,
+        report.retained_on_revalidation,
+        report.tombstoned_in_grace,
+        report.physically_deleted_objects,
+        report.reclaimable_object_bytes,
+        report.freed_object_bytes,
+        report.abandoned_staging_entries,
+        report.freed_staging_bytes,
+        report.superseded_cache_entries,
+        report.freed_cache_bytes,
+        report.total_reclaimable_bytes,
+        report.total_freed_bytes,
+        close.is_none(),
+    );
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+    if let Some(error) = close {
+        return Err(error);
+    }
+    Ok(0)
+}
+
+pub fn run_repair(args: &[String]) -> Result<u8, String> {
+    if args == ["--help"] || args.is_empty() {
+        writeln!(std::io::stdout().lock(), "{REPAIR_USAGE}").map_err(|e| e.to_string())?;
+        return Ok(if args == ["--help"] { 0 } else { 2 });
+    }
+    let protect_mode = match args[0].as_str() {
+        "protect" => true,
+        "run" => false,
+        _ => return Err(REPAIR_USAGE.into()),
+    };
+    if args.len() == 2 && args[1] == "--help" {
+        writeln!(std::io::stdout().lock(), "{REPAIR_USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    if args.len() < 5 || args[1].is_empty() {
+        return Err(REPAIR_USAGE.into());
+    }
+    let storage = PathBuf::from(&args[1]);
+    let tenant = TenantId::from_hex(&args[2]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&args[3]).map_err(|e| e.to_string())?;
+    let mut format = None;
+    let mut trusted = false;
+    let mut apply = false;
+    let mut expected_head: Option<RepositoryAuthorityHeadId> = None;
+    let mut max_targets = None;
+    let mut drop_source_symbols = None;
+    let mut idx = 4;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        idx += 1;
+        match flag {
+            "--trusted-local" => {
+                if trusted {
+                    return Err("duplicate --trusted-local".into());
+                }
+                trusted = true;
+            }
+            "--apply" if !protect_mode => {
+                if apply {
+                    return Err("duplicate --apply".into());
+                }
+                apply = true;
+            }
+            _ => {
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                idx += 1;
+                match flag {
+                    "--object-format" => set_once(
+                        &mut format,
+                        match value.as_str() {
+                            "sha1" => GitHashAlgorithm::Sha1,
+                            "sha256" => GitHashAlgorithm::Sha256,
+                            _ => return Err("object format must be sha1 or sha256".into()),
+                        },
+                        flag,
+                    )?,
+                    "--expected-head" => set_once(&mut expected_head, parse_head(value)?, flag)?,
+                    "--max-targets" if !protect_mode => {
+                        let parsed: u16 = value
+                            .parse()
+                            .map_err(|_| "invalid --max-targets integer".to_owned())?;
+                        if parsed == 0 {
+                            return Err("--max-targets must be >= 1".into());
+                        }
+                        set_once(&mut max_targets, parsed, flag)?;
+                    }
+                    "--drop-source-symbols" if !protect_mode => {
+                        let parsed: usize = value
+                            .parse()
+                            .map_err(|_| "invalid --drop-source-symbols integer".to_owned())?;
+                        set_once(&mut drop_source_symbols, parsed, flag)?;
+                    }
+                    _ => return Err(format!("unknown fg repair option {flag}")),
+                }
+            }
+        }
+    }
+    if !trusted {
+        return Err("--trusted-local is required for fg repair".into());
+    }
+    let format = format.unwrap_or(GitHashAlgorithm::Sha1);
+    let node = open_service_node(storage, tenant, repository, format)?;
+    let request = fgit_cli::command_request_context(&node);
+
+    if protect_mode {
+        let result =
+            node.runtime()
+                .block_on(node.protect_raptorq_microsegments_in(
+                    &request,
+                    RaptorProtectOptions { expected_head },
+                ));
+        let close = node.shutdown().err().map(|e| e.to_string());
+        let report = result.map_err(|e| e.to_string())?;
+        let line = format!(
+            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
+            quote(&report.authority_head.to_string()),
+            quote(&head_token(report.authority_head)),
+            quote(report.durable_class),
+            quote(report.coding_profile),
+            report.objects_in_closure,
+            report.objects_protected,
+            report.objects_oversized_skipped,
+            report.microsegments_created,
+            report.raw_object_bytes,
+            report.microsegment_bytes,
+            report.raptorq_symbol_bytes,
+            report.persisted_bundle_bytes,
+            report.triple_replica_bytes,
+            report.coding_amplification_per_mille,
+            report.coding_beats_triple_replica,
+            close.is_none(),
+        );
+        writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+        if let Some(error) = close {
+            return Err(error);
+        }
+        return Ok(0);
+    }
+
+    let options = NodeRepairOptions {
+        apply,
+        expected_head,
+        max_targets: max_targets.unwrap_or(512),
+        drop_source_symbols_for_drill: drop_source_symbols.unwrap_or(0),
+    };
+    let result = node
+        .runtime()
+        .block_on(node.scrub_and_repair_in(&request, options));
+    let close = node.shutdown().err().map(|e| e.to_string());
+    let report = result.map_err(|e| e.to_string())?;
+    let line = format!(
+        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
+        quote(&report.authority_head.to_string()),
+        quote(&head_token(report.authority_head)),
+        report.generation,
+        report.apply,
+        report.targets_loaded,
+        report.health.checked_targets,
+        report.health.suspect_targets,
+        report.health.repairs_published,
+        report.health.repairs_refused,
+        report.objects_repaired,
+        report.dry_run_repairable_targets,
+        close.is_none(),
+    );
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+    if let Some(error) = close {
+        return Err(error);
+    }
+    let unresolved = report.health.suspect_targets > report.health.repairs_published;
+    Ok(if unresolved { 3 } else { 0 })
+}
+
+pub fn run_compact(args: &[String]) -> Result<u8, String> {
+    if args == ["--help"] {
+        writeln!(std::io::stdout().lock(), "{COMPACT_USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    if args.len() < 4 || args[0].is_empty() {
+        return Err(COMPACT_USAGE.into());
+    }
+    let storage = PathBuf::from(&args[0]);
+    let tenant = TenantId::from_hex(&args[1]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&args[2]).map_err(|e| e.to_string())?;
+    let mut format = None;
+    let mut trusted = false;
+    let mut apply = false;
+    let mut expected_head = None;
+    let mut idx = 3;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        idx += 1;
+        match flag {
+            "--trusted-local" => {
+                if trusted {
+                    return Err("duplicate --trusted-local".into());
+                }
+                trusted = true;
+            }
+            "--apply" => {
+                if apply {
+                    return Err("duplicate --apply".into());
+                }
+                apply = true;
+            }
+            _ => {
+                let value = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                idx += 1;
+                match flag {
+                    "--object-format" => set_once(
+                        &mut format,
+                        match value.as_str() {
+                            "sha1" => GitHashAlgorithm::Sha1,
+                            "sha256" => GitHashAlgorithm::Sha256,
+                            _ => return Err("object format must be sha1 or sha256".into()),
+                        },
+                        flag,
+                    )?,
+                    "--expected-head" => set_once(&mut expected_head, parse_head(value)?, flag)?,
+                    _ => return Err(format!("unknown fg compact option {flag}")),
+                }
+            }
+        }
+    }
+    if !trusted {
+        return Err("--trusted-local is required for fg compact".into());
+    }
+    let format = format.unwrap_or(GitHashAlgorithm::Sha1);
+    let node = open_service_node(storage, tenant, repository, format)?;
+    let request = fgit_cli::command_request_context(&node);
+    let result = node.runtime().block_on(node.compact_segments_in(
+        &request,
+        NodeCompactionOptions {
+            apply,
+            expected_head,
+        },
+    ));
+    let close = node.shutdown().err().map(|e| e.to_string());
+    let report = result.map_err(|e| e.to_string())?;
+    let line = format!(
+        "{{\"schema\":\"frankengit.cli.compact.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation_id\":{},\"apply\":{},\"objects_in_closure\":{},\"objects_packed\":{},\"objects_documented_oversized\":{},\"output_segments\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{},\"logical_equivalence_verified\":{},\"totality_entries\":{},\"node_closed\":{}}}",
+        quote(&report.authority_head.to_string()),
+        quote(&head_token(report.authority_head)),
+        quote(&report.generation_id.to_string()),
+        report.apply,
+        report.objects_in_closure,
+        report.objects_packed,
+        report.objects_documented_oversized,
+        report.output_segments,
+        report.raw_object_bytes,
+        report.compacted_segment_bytes,
+        report.logical_equivalence_verified,
+        report.totality_entries,
+        close.is_none(),
+    );
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+    if let Some(error) = close {
+        return Err(error);
+    }
+    Ok(0)
+}

@@ -13,6 +13,7 @@ mod fsck;
 mod guarded_git_server;
 mod import_command;
 mod issues;
+mod maintenance;
 mod merge_apply;
 mod milestones;
 mod notification_commands;
@@ -163,6 +164,51 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("{}", fgit_cli::agent_context::error_json(&error));
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "gc")
+    {
+        return match maintenance::run_gc(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"gc_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "repair")
+    {
+        return match maintenance::run_repair(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"repair_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "compact")
+    {
+        return match maintenance::run_compact(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"compact_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
                 ExitCode::from(2)
             }
         };
