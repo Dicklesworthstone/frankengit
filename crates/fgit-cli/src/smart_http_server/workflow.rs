@@ -9,10 +9,12 @@ pub(super) fn parse(
     inputs: Vec<Vec<u8>>,
     artifact_selections: Vec<artifacts::Selection>,
     artifact_inputs: Vec<artifacts::InputSelection>,
+    retained_artifact_inputs: Vec<artifacts::RetainedInputSelection>,
 ) -> Result<Option<WorkflowWatchConfig>, String> {
     if inputs.is_empty()
         && artifact_selections.is_empty()
         && artifact_inputs.is_empty()
+        && retained_artifact_inputs.is_empty()
         && !flags.keys().any(|name| name.starts_with("--workflow-"))
     {
         return Ok(None);
@@ -217,7 +219,12 @@ pub(super) fn parse(
                 .map_err(|error| error.to_string())?;
         }
     }
-    if let Some(artifacts) = artifact_config(flags, artifact_selections, artifact_inputs)? {
+    if let Some(artifacts) = artifact_config(
+        flags,
+        artifact_selections,
+        artifact_inputs,
+        retained_artifact_inputs,
+    )? {
         config = config.with_artifacts(artifacts);
     }
     config.validate().map_err(|error| error.to_string())?;
@@ -230,6 +237,7 @@ fn artifact_config(
     flags: &BTreeMap<&str, &str>,
     selections: Vec<artifacts::Selection>,
     inputs: Vec<artifacts::InputSelection>,
+    retained_inputs: Vec<artifacts::RetainedInputSelection>,
 ) -> Result<Option<fgit_node::TrustedWorkflowArtifactConfig>, String> {
     let mut capture = BTreeMap::new();
     for (server, command) in [
@@ -248,13 +256,17 @@ fn artifact_config(
             capture.insert(command, *value);
         }
     }
-    if capture.is_empty() && selections.is_empty() && inputs.is_empty() {
+    if capture.is_empty()
+        && selections.is_empty()
+        && inputs.is_empty()
+        && retained_inputs.is_empty()
+    {
         return Ok(None);
     }
     if let Some(root) = flags.get("--artifact-root") {
         capture.insert("--artifact-root", *root);
     }
-    artifacts::options_with_inputs(&capture, selections, inputs)?
+    artifacts::options_with_retained_inputs(&capture, selections, inputs, retained_inputs)?
         .map(|options| options.node_config())
         .transpose()
 }
@@ -268,7 +280,7 @@ mod tests {
         flags: &BTreeMap<&str, &str>,
         inputs: Vec<Vec<u8>>,
     ) -> Result<Option<WorkflowWatchConfig>, String> {
-        super::parse(flags, inputs, Vec::new(), Vec::new())
+        super::parse(flags, inputs, Vec::new(), Vec::new(), Vec::new())
     }
 
     mod artifacts;

@@ -109,9 +109,11 @@ impl OneNode {
             None,
             None,
             source_policy,
+            None,
             observe,
         )
         .await
+        .0
     }
 
     /// Report original settled PR-head runs without executing code or treating
@@ -136,9 +138,11 @@ impl OneNode {
             None,
             None,
             WorkflowCheckSourcePolicy::CurrentTip,
+            None,
             observe,
         )
         .await
+        .0
     }
 
     /// Publish original admitted-candidate evidence under its fixed CI ref.
@@ -164,9 +168,11 @@ impl OneNode {
             None,
             Some(merge),
             WorkflowCheckSourcePolicy::CurrentTip,
+            None,
             observe,
         )
         .await
+        .0
     }
 
     /// Report original settled queue-candidate executions without selecting a
@@ -194,12 +200,14 @@ impl OneNode {
             Some(number),
             Some(merge),
             WorkflowCheckSourcePolicy::CurrentTip,
+            None,
             observe,
         )
         .await
+        .0
     }
 
-    async fn publish_selected_workflow_checks_in(
+    pub(super) async fn publish_selected_workflow_checks_in(
         &self,
         request: &NodeRequestContext,
         reference: &RefName,
@@ -210,12 +218,15 @@ impl OneNode {
         queue_number: Option<u64>,
         merge_config: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
         source_policy: WorkflowCheckSourcePolicy,
+        tracked_event: Option<[u8; 32]>,
         mut observe: impl FnMut(&str) -> Result<(), String>,
-    ) -> TrustedRefCheckPublication {
+    ) -> (TrustedRefCheckPublication, bool) {
         let mut result = TrustedRefCheckPublication {
             source_policy,
             ..Default::default()
         };
+        let tracked_key = tracked_event.map(|id| hex(&id));
+        let mut tracked_reported = false;
         let work: Result<(), TrustedWorkflowFailure> = async {
             if pull_number == Some(0) { return Err(invalid("pull-request number must be positive")); }
             merge_queue::validate_selection(reference, pull_number, queue_number, merge_config)?;
@@ -273,6 +284,7 @@ impl OneNode {
                 let token = commitment(&[b"frankengit/watch-reported/v1", &reporter, &sources.identity]);
                 if reported(&path, &token)? {
                     result.previously_reported += 1;
+                    tracked_reported |= tracked_key.as_deref() == Some(key);
                     continue;
                 }
                 let mut sets = Vec::new();
@@ -311,6 +323,7 @@ impl OneNode {
                 write_new(&path.join("reported"), &token)
                     .and_then(|()|File::open(&path)?.sync_all()).map_err(io)?;
                 result.events_reported += 1;
+                tracked_reported |= tracked_key.as_deref() == Some(key);
             }
             Ok(())
         }.await;
@@ -319,7 +332,7 @@ impl OneNode {
             Err(error) => result.error = Some(error.to_string()),
             Ok(()) => {}
         }
-        result
+        (result, tracked_reported)
     }
 }
 

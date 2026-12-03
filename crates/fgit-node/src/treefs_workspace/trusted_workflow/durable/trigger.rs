@@ -33,6 +33,7 @@ pub struct TrustedRefWorkflowPoll {
     state: &'static str,
     event: String,
     dispatch: Option<TrustedWorkflowDispatch>,
+    dispatched_event_id: Option<[u8; 32]>,
     execution_settled: bool,
 }
 impl TrustedRefWorkflowPoll {
@@ -116,6 +117,7 @@ fn stopped_poll() -> TrustedRefWorkflowPoll {
         state: "stopped_before_reservation",
         event: "null".into(),
         dispatch: None,
+        dispatched_event_id: None,
         execution_settled: false,
     }
 }
@@ -338,6 +340,7 @@ impl OneNode {
                         hex(entry.path().as_os_str().as_bytes())
                     ),
                     dispatch: None,
+                    dispatched_event_id: None,
                     execution_settled: false,
                 });
             }
@@ -405,6 +408,7 @@ impl OneNode {
                     state: "source_moved",
                     event: "null".into(),
                     dispatch: None,
+                    dispatched_event_id: None,
                     execution_settled: false,
                 });
             }
@@ -422,6 +426,7 @@ impl OneNode {
                 },
                 event: "null".into(),
                 dispatch: None,
+                dispatched_event_id: None,
                 execution_settled: false,
             });
         };
@@ -526,6 +531,7 @@ impl OneNode {
                     state: "previously_settled",
                     event,
                     dispatch: None,
+                    dispatched_event_id: None,
                     execution_settled: true,
                 });
             }
@@ -558,6 +564,7 @@ impl OneNode {
                         state,
                         event,
                         dispatch: None,
+                        dispatched_event_id: None,
                         execution_settled: false,
                     });
                 }
@@ -689,6 +696,7 @@ impl OneNode {
                     state: "source_moved",
                     event: "null".into(),
                     dispatch: None,
+                    dispatched_event_id: None,
                     execution_settled: false,
                 });
             }
@@ -936,6 +944,7 @@ fn finish_dispatch(
         state,
         event,
         dispatch: Some(dispatch),
+        dispatched_event_id: Some(event_id),
         execution_settled,
     })
 }
