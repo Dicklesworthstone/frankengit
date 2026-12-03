@@ -87,7 +87,11 @@ for check in sorted(required | checks.keys()):
 campaign host "$WORK/host.json"
 if [ -x "$PINNED/bin/git" ]; then
   FGIT_ORACLE_ROOT="$ORACLE_ROOT" fge_run verify-stock-client "$E2E_ROOT/oracle/oracle.sh" verify "$PIN" || true
-  fge_assert_exit TCAP-pinned-identity 0 "$FGE_LAST_EXIT" 'source and binary match the pinned Git'
+  pin_status=$FGE_LAST_EXIT
+  fge_assert_exit TCAP-pinned-identity 0 "$pin_status" 'source and binary match the pinned Git'
+  if [ "$pin_status" -ne 0 ]; then
+    exit "$pin_status"
+  fi
   campaign pinned "$WORK/pinned.json" --git-bin "$PINNED/bin" \
     --git-exec-path "$PINNED/libexec/git-core" --compare-upstream-v0
   fge_artifact "$WORK/pinned.json" json
