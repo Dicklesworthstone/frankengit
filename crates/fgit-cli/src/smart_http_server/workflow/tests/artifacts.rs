@@ -57,7 +57,9 @@ fn full_server_options_route_file_inputs_logs_and_finite_budgets() {
         ("--workflow-max-artifact-total-mib", "7"),
         ("--workflow-max-artifact-input-total-mib", "5"),
     ]);
-    let contract = artifact_config(&flags, selected, inputs).unwrap().unwrap();
+    let contract = artifact_config(&flags, selected, inputs, Vec::new())
+        .unwrap()
+        .unwrap();
     assert_eq!(contract.root(), Path::new("/private/artifacts"));
     assert!(contract.capture_logs());
     assert_eq!(contract.maximum_bytes(), 3 * 1024 * 1024);
@@ -74,16 +76,21 @@ fn full_server_options_route_file_inputs_logs_and_finite_budgets() {
 fn foreground_defaults_and_download_only_roots_are_preserved() {
     let flags = BTreeMap::from([("--artifact-root", "/private/artifacts")]);
     assert!(
-        artifact_config(&flags, Vec::new(), Vec::new())
+        artifact_config(&flags, Vec::new(), Vec::new(), Vec::new())
             .unwrap()
             .is_none()
     );
     let selection = shared::selection("ci/build.yml:build:out.bin", false).unwrap();
     let input =
         shared::input_selection("ci/build.yml:test:build:out.bin:package.bin", false).unwrap();
-    let contract = artifact_config(&flags, vec![selection.clone()], vec![input.clone()])
-        .unwrap()
-        .unwrap();
+    let contract = artifact_config(
+        &flags,
+        vec![selection.clone()],
+        vec![input.clone()],
+        Vec::new(),
+    )
+    .unwrap()
+    .unwrap();
     let foreground = shared::options_with_inputs(&flags, vec![selection], vec![input])
         .unwrap()
         .unwrap()
@@ -95,6 +102,92 @@ fn foreground_defaults_and_download_only_roots_are_preserved() {
     assert_eq!(contract.total_bytes(), 64 * 1024 * 1024);
     assert_eq!(contract.input_total_bytes(), 64 * 1024 * 1024);
     assert!(parse_server(&configured()).is_ok());
+}
+
+#[test]
+fn retained_inputs_route_exact_scope_ids_and_byte_paths_without_capture() {
+    let manifest = "ab".repeat(32);
+    let artifact = "cd".repeat(32);
+    let mut arguments = server_arguments();
+    arguments.extend([
+        "--artifact-root".into(),
+        "/private/artifacts".into(),
+        "--workflow-artifact-retained-input".into(),
+        format!("ci/build.yml:package:{manifest}:{artifact}:out.bin:program"),
+        "--workflow-artifact-retained-input-hex".into(),
+        format!("63692fff2e796d6c:package:{manifest}:{artifact}:6f75742fff:696e2fff"),
+        "--workflow-max-artifact-input-total-mib".into(),
+        "2".into(),
+    ]);
+    let config = parse_server(&arguments).unwrap().workflow_service.unwrap();
+    let contract = config.artifacts().unwrap();
+    assert!(contract.selections().is_empty() && contract.inputs().is_empty());
+    assert!(!contract.capture_logs());
+    assert_eq!(contract.input_total_bytes(), 2 * 1024 * 1024);
+    let [plain, encoded] = contract.retained_inputs() else {
+        panic!("server lost retained input selectors");
+    };
+    assert_eq!(plain.workflow_path(), b"ci/build.yml");
+    assert_eq!(plain.destination(), b"program");
+    assert_eq!(encoded.workflow_path(), b"ci/\xff.yml");
+    assert_eq!(encoded.output_path(), b"out/\xff");
+    assert_eq!(encoded.destination(), b"in/\xff");
+    assert_eq!(encoded.consumer_job_id(), "package");
+    assert_eq!(
+        encoded.producer_manifest_id().bytes().as_bytes(),
+        &[0xab; 32]
+    );
+    assert_eq!(encoded.artifact_id().bytes().as_bytes(), &[0xcd; 32]);
+
+    let at = arguments
+        .iter()
+        .position(|arg| arg == "--artifact-root")
+        .unwrap();
+    arguments.drain(at..at + 2);
+    let Err(error) = parse_server(&arguments) else {
+        panic!("retained input without artifact storage was accepted");
+    };
+    assert!(error.contains("--artifact-root is required"), "{error}");
+}
+
+#[test]
+fn server_enforces_shared_retained_input_bounds_and_rejects_header_mode() {
+    let manifest = "ab".repeat(32);
+    let artifact = "cd".repeat(32);
+    let selector = |destination: &str| {
+        format!("ci/build.yml:test:{manifest}:{artifact}:out.bin:{destination}")
+    };
+    let flag = "--workflow-artifact-retained-input";
+    let mut arguments = configured();
+    arguments.extend([flag.into(), selector("package.bin/child")]);
+    assert!(parse_server(&arguments).is_err());
+    *arguments.last_mut().unwrap() = selector("prior-0");
+    for index in 1..63 {
+        arguments.extend([flag.into(), selector(&format!("prior-{index}"))]);
+    }
+    assert!(parse_server(&arguments).is_ok());
+    arguments.extend([flag.into(), selector("prior-63")]);
+    let Err(error) = parse_server(&arguments) else {
+        panic!("combined input count above 64 was accepted");
+    };
+    assert!(error.contains("at most 64"), "{error}");
+
+    let header = vec![
+        "state".into(),
+        "11".repeat(16),
+        "22".repeat(16),
+        "127.0.0.1:0".into(),
+        "--trusted-local".into(),
+        "--print-credentials-header".into(),
+    ];
+    assert!(parse_server(&header).is_ok());
+    let Err(error) = parse_server(&[header, vec![flag.into(), selector("prior")]].concat()) else {
+        panic!("credentials header mode accepted a serving selector");
+    };
+    assert!(
+        error.contains("header provisioning cannot be combined"),
+        "{error}"
+    );
 }
 
 #[test]
