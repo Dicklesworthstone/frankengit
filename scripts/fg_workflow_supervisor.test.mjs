@@ -203,6 +203,44 @@ test('status exposes unresolved native work and publisher locks without changing
   assert.deepEqual(await readdir(f.state), []);
 });
 
+test('status and reconciliation report completed runs missing their exact publication plans', async t => {
+  const finished = 'a'.repeat(64), noMatches = 'b'.repeat(64), old = 'c'.repeat(64);
+  const watch = watched({ records: [
+    { id: finished, state: 'observed_succeeded' },
+    { id: noMatches, state: 'no_matching_workflows' },
+  ] });
+  let runs = [{ id: old, ...jobCounts() }, { id: noMatches, ...jobCounts({ jobs: 0, committed: 0 }) }];
+  const f = await fixture(t, 1, {
+    async watchStatus() { return watch; },
+    async reconcile() { return watch; },
+    async publicationStatus() { return published({ runs }); },
+  });
+  await f.controller.once(f.config);
+  f.calls.length = 0;
+  for (const read of ['status', 'reconcile']) {
+    const pending = await f.controller[read](f.config);
+    assert.equal(exitCode(pending), 2);
+    assert.equal(pending.lanes[0].publication.unplanned_runs, 1);
+    assert.equal(pending.lanes[0].publication.pending, 0);
+  }
+  runs = [...runs, { id: finished, ...jobCounts({ committed: 0, pending: 1 }) }];
+  const planned = await f.controller.status(f.config);
+  assert.equal(planned.lanes[0].publication.unplanned_runs, 0);
+  assert.equal(exitCode(planned), 2);
+  runs = [runs[0], { id: finished, ...jobCounts() }];
+  const emptyPlanMissing = await f.controller.status(f.config);
+  assert.equal(emptyPlanMissing.lanes[0].publication.unplanned_runs, 1);
+  assert.equal(exitCode(emptyPlanMissing), 2);
+  runs.push({ id: noMatches, ...jobCounts({ jobs: 0, committed: 0 }) });
+  for (const read of ['status', 'reconcile']) {
+    const settled = await f.controller[read](f.config);
+    assert.equal(settled.lanes[0].publication.unplanned_runs, 0);
+    assert.equal(exitCode(settled), 0);
+  }
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(await readdir(f.state), ['binding.json']);
+});
+
 test('isolates read-only status failures', async t => {
   const f = await fixture(t); let calls = 0;
   f.backend.watchStatus = async () => { if (++calls === 1) throw new Error('corrupt watch custody'); return watched(); };

@@ -35,7 +35,8 @@ export function exitCode(result) {
   if (result.type === 'workflow_supervisor_status') {
     if (result.lanes.some(row => row.error || row.publication?.refused > 0)) return 1;
     return result.owner_present || result.lanes.some(row => row.publication_owner_present || row.recovery_owner_present ||
-      row.publication.pending > 0 || row.watcher.owner_present || row.watcher.queued > 0 || row.watcher.execution_unknown > 0) ? 2 : 0;
+      row.publication.pending > 0 || row.publication.unplanned_runs > 0 ||
+      row.watcher.owner_present || row.watcher.queued > 0 || row.watcher.execution_unknown > 0) ? 2 : 0;
   }
   return result.failed ? 1 : result.pending || result.stopped || result.containment_unknown ? 2 : 0;
 }
@@ -50,6 +51,8 @@ and records missing completed watcher summaries across lanes WITHOUT executing
 workflows, submitting publications, observing new tips or removing owner locks.
 It works without fg/source storage and retains historical outcome/evidence IDs.
 --read-timeout-ms is its one shared cooperative deadline across every lane.
+status and reconcile report completed watcher runs awaiting an original
+publication plan as pending, including after offline reconciliation.
 
 Execution budgets: --max-publications 1..128, --read-timeout-ms 1..30000,
 --dispatch-timeout-ms 1..660000, --publication-timeout-ms 1..660000,
