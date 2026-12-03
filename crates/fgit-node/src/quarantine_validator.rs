@@ -544,10 +544,11 @@ impl ProductionQuarantineValidator<'_> {
     /// unresolved `REF_DELTA` is classified as a missing external base.
     ///
     /// One resolver retains native-verified identities and its bounded byte
-    /// cache across discovery passes. A later REF in the same pass can use a
-    /// base just verified, while forward references wait for a bounded later
-    /// pass. The existing delta depth bound caps the number of passes, and one
-    /// `ResolutionBudget` charges the entire discovery operation.
+    /// cache. Its dependency cursor retries only entries whose actual missing
+    /// base has just been verified, preserving ascending scan success order
+    /// without rescanning every unresolved entry. The existing delta depth
+    /// bound still caps logical passes, and one `ResolutionBudget` charges the
+    /// entire discovery operation.
     fn verified_pack_objects(
         &self,
         pack: &QuarantinedPack,
@@ -640,67 +641,41 @@ impl ProductionQuarantineValidator<'_> {
                 .map_err(pack_refusal)?;
         }
 
-        for _ in 0..=self.pack_limits.max_delta_depth {
-            checkpoint(deadline)?;
-            let before = verified.len();
-            for entry in pack.entries() {
-                checkpoint(deadline)?;
-                if ids_at_offset.contains_key(&entry.offset) {
-                    continue;
-                }
-                match pack_resolver.resolve_offset_identified_with_budget(
-                    entry.offset,
-                    self.node.object_format,
-                    budget,
-                    deadline,
-                ) {
-                    Ok(identified) => {
-                        // The resolver learned this ID from the exact typed
-                        // body. Current structure, scope and canonical checks
-                        // still precede publication through the consumer.
-                        let id = identified.identity();
-                        let object_type = identified.kind();
-                        let parsed =
-                            self.parse_identified_object(object_type, identified.body())?;
-                        let std::collections::btree_map::Entry::Vacant(slot) = verified.entry(id)
-                        else {
-                            return Err(RefusalCode::PackFramingInvalid);
-                        };
-                        slot.insert(consume(
-                            id,
-                            object_type,
-                            identified.into_body(),
-                            parsed,
-                            budget,
-                            deadline,
-                        )?);
-                        if ids_at_offset.insert(entry.offset, id).is_some() {
-                            return Err(RefusalCode::PackFramingInvalid);
-                        }
-                    }
-                    // Only a missing base is deferred. Previously discovered
-                    // identities and reconstructed bytes survive this pass.
-                    Err(PackError::MissingDeltaBase) => {}
-                    // Duplicate native bodies had this framing refusal before
-                    // discovery moved into the resolver; preserve that surface.
-                    Err(PackError::DuplicateObjectId) => {
-                        return Err(RefusalCode::PackFramingInvalid);
-                    }
-                    Err(error) => return Err(pack_refusal(error)),
-                }
-            }
-            if verified.len() == pack.entries().len() {
+        let mut entries = pack_resolver
+            .identified_entries(self.node.object_format, budget, deadline)
+            .map_err(pack_refusal)?;
+        loop {
+            let next = entries
+                .next_with_budget(budget, deadline)
+                .map_err(|error| match error {
+                    // Duplicate native bodies retain their framing refusal.
+                    PackError::DuplicateObjectId => RefusalCode::PackFramingInvalid,
+                    other => pack_refusal(other),
+                })?;
+            let Some((offset, identified)) = next else {
                 return Ok((verified, ids_at_offset));
-            }
-            if verified.len() == before {
-                break;
+            };
+            // Only exact native reconstructions wake dependent entries. The
+            // cursor resumes after these structure, scope and canonical checks,
+            // and retains the repeated scan's successful object order.
+            let id = identified.identity();
+            let object_type = identified.kind();
+            let parsed = self.parse_identified_object(object_type, identified.body())?;
+            let std::collections::btree_map::Entry::Vacant(slot) = verified.entry(id) else {
+                return Err(RefusalCode::PackFramingInvalid);
+            };
+            slot.insert(consume(
+                id,
+                object_type,
+                identified.into_body(),
+                parsed,
+                budget,
+                deadline,
+            )?);
+            if ids_at_offset.insert(offset, id).is_some() {
+                return Err(RefusalCode::PackFramingInvalid);
             }
         }
-
-        // Every pack-local identity must be reconstructable before staging.
-        // The only deferred resolver error is a missing REF base, which is a
-        // true thin-base refusal after the bounded local discovery exhausted.
-        Err(RefusalCode::ThinPackBaseMissing)
     }
 
     fn stage(
