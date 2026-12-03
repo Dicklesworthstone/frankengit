@@ -2,6 +2,7 @@
 //! through partial publication, branch movement and restart.
 use super::*;
 use fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy;
+use fgit_node::{BundleRefMapping, LocalGitFetchUpdatePolicy};
 
 const ANCESTOR: WorkflowCheckSourcePolicy = WorkflowCheckSourcePolicy::ReachableBranchAncestor;
 
@@ -118,24 +119,23 @@ fn force_away(f: &mut Fixture) {
     fs::write(source.join("HEAD"), "ref: refs/heads/unrelated\n").unwrap();
     f.import(b"ancestor-force-import");
     let node = f.node();
-    let session = LoopbackReceiveSession::authenticated(
-        publisher(),
-        IdempotencyKey::new(b"ancestor-force-update".to_vec()).unwrap(),
-    );
     let update = node
         .runtime()
-        .block_on(node.admit_branch_updates_durable_in(
+        .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
             &node.command_request_context(None),
-            &session,
-            &[RefCommand {
-                name: reference(),
-                expected_old: ExpectedOld::Exactly(f.tip),
-                proposed_new: ProposedNew::Update(next),
-                force: true,
+            &source,
+            publisher(),
+            b"ancestor-force-update",
+            &[BundleRefMapping {
+                source: RefName::try_new(b"refs/heads/unrelated").unwrap(),
+                destination: reference(),
+                expected_old: Some(f.tip),
             }],
-            Default::default(),
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            None,
         ))
         .unwrap();
+    assert_eq!(update.commands.len(), 1);
     assert!(
         update
             .commands

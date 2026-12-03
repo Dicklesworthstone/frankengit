@@ -1,6 +1,7 @@
 //! Real retained execution, verified source ancestry and canonical publication.
 //! The explicit historical profile never changes automatic watch semantics.
 use super::*;
+use crate::{BundleRefMapping, LocalGitFetchUpdatePolicy};
 use fgit_admission::merge::native::protection::publish_hidden_ref_policy_async;
 use fgit_authority::{ExpectedOld, ProposedNew, RefCommand, RequestRejection, SealFailure};
 use fgit_codec::HiddenRefPolicyBody;
@@ -57,7 +58,6 @@ fn update(
     reference: RefName,
     old: ExpectedOld,
     new: ProposedNew,
-    force: bool,
     key: &[u8],
 ) -> TerminalOutcome {
     let result = node
@@ -69,7 +69,7 @@ fn update(
                 name: reference,
                 expected_old: old,
                 proposed_new: new,
-                force,
+                force: false,
             }],
             Default::default(),
         ))
@@ -78,15 +78,42 @@ fn update(
     result.commands[0].terminal
 }
 
-fn move_main(node: &OneNode, old: GitOid, new: GitOid, force: bool, key: &[u8]) {
+fn move_main(node: &OneNode, old: GitOid, new: GitOid, key: &[u8]) {
     committed(&update(
         node,
         source_ref(),
         ExpectedOld::Exactly(old),
         ProposedNew::Update(new),
-        force,
         key,
     ));
+}
+
+fn rewrite_main(node: &OneNode, temp: &Temp, old: GitOid, new: GitOid, key: &[u8]) {
+    let source = temp.0.join("source");
+    let fixture_ref = RefName::try_new(b"refs/heads/rewrite-fixture").unwrap();
+    fs::write(
+        source.join("refs/heads/rewrite-fixture"),
+        format!("{new}\n"),
+    )
+    .unwrap();
+    let result = node
+        .runtime()
+        .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
+            &node.request_context(),
+            &source,
+            publisher(),
+            key,
+            &[BundleRefMapping {
+                source: fixture_ref,
+                destination: source_ref(),
+                expected_old: Some(old),
+            }],
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(result.commands.len(), 1);
+    committed(&result.commands[0].terminal);
 }
 
 /// Create and import actual native objects. Multi-block stored DEFLATE permits
@@ -169,7 +196,7 @@ fn ancestor_observation_survives_reopen_and_preserves_original_seals_and_refusal
             &[run.source_commit],
             "descendant",
         );
-        move_main(&node, run.source_commit, next, false, b"advance-main");
+        move_main(&node, run.source_commit, next, b"advance-main");
         let old = publish(&node, &record, b"strict-old-source");
         refused(&old.1, RefusalCode::TargetRefMoved);
         let before = materialize(&node);
@@ -240,7 +267,7 @@ fn ancestor_observation_survives_reopen_and_preserves_original_seals_and_refusal
         // A later destructive branch movement cannot rewrite original committed
         // or refused outcomes, even though a fresh ancestry proof would fail.
         let unrelated = stage(&node, &temp, &run, "unrelated", &[], "other history");
-        move_main(&node, next, unrelated, true, b"replace-main");
+        rewrite_main(&node, &temp, next, unrelated, b"replace-main");
         node.shutdown().unwrap();
         let mut reopened = OneNode::open_existing(config).unwrap();
         serve(&mut reopened);
@@ -277,10 +304,9 @@ fn historical_subject_must_remain_reachable_from_the_reporting_branch() {
             RefName::try_new(b"refs/heads/retained").unwrap(),
             ExpectedOld::Absent,
             ProposedNew::Update(run.source_commit),
-            false,
             b"retain-source",
         ));
-        move_main(&node, run.source_commit, unrelated, true, b"force-away");
+        rewrite_main(&node, &temp, run.source_commit, unrelated, b"force-away");
         refused(
             &submit(&node, &record, b"force-pushed-away", ANCESTOR)
                 .unwrap()
@@ -303,7 +329,7 @@ fn historical_subject_must_remain_reachable_from_the_reporting_branch() {
             &[run.source_commit],
             "reachable again",
         );
-        move_main(&node, unrelated, descendant, true, b"restore-source-path");
+        rewrite_main(&node, &temp, unrelated, descendant, b"restore-source-path");
         committed(
             &submit(&node, &record, b"reachable-report", ANCESTOR)
                 .unwrap()
@@ -327,7 +353,7 @@ fn historical_publication_preserves_hidden_ref_policy_and_exact_evidence() {
             &[run.source_commit],
             "descendant",
         );
-        move_main(&node, run.source_commit, next, false, b"advance");
+        move_main(&node, run.source_commit, next, b"advance");
         let mut forged = record.clone();
         forged.job.push_str("-forged");
         refused(
@@ -410,13 +436,7 @@ fn ancestry_budget_and_cancellation_leave_the_original_request_retryable() {
             &[run.source_commit],
             &"x".repeat(65_536),
         );
-        move_main(
-            &node,
-            run.source_commit,
-            oversized,
-            false,
-            b"large-descendant",
-        );
+        move_main(&node, run.source_commit, oversized, b"large-descendant");
         let before = materialize(&node).basis().id();
         let error = submit(&node, &record, b"cancelled-check", ANCESTOR).unwrap_err();
         assert!(
@@ -429,11 +449,11 @@ fn ancestry_budget_and_cancellation_leave_the_original_request_retryable() {
             before,
             "an incomplete ancestry proof cannot publish a decision or observation"
         );
-        move_main(
+        rewrite_main(
             &node,
+            &temp,
             oversized,
             run.source_commit,
-            true,
             b"restore-small-source",
         );
         // Same key and policy remain valid after unavailable evidence; neither
@@ -454,7 +474,7 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
         let (node, _, run) = run_fixture(&temp, format, false);
         let record = submitted_record(&run);
         let next = stage(&node, &temp, &run, "next", &[run.source_commit], "new code");
-        move_main(&node, run.source_commit, next, false, b"advance");
+        move_main(&node, run.source_commit, next, b"advance");
         committed(
             &submit(&node, &record, b"historical-success", ANCESTOR)
                 .unwrap()
@@ -466,7 +486,6 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
             target.clone(),
             ExpectedOld::Absent,
             ProposedNew::Update(run.source_commit),
-            false,
             b"create-release",
         ));
         let state = node
@@ -511,7 +530,6 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
                 target.clone(),
                 ExpectedOld::Exactly(run.source_commit),
                 ProposedNew::Update(next),
-                false,
                 b"old-check-cannot-land",
             ),
             RefusalCode::ProtectedRefTransitionDenied,
@@ -542,7 +560,6 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
             target.clone(),
             ExpectedOld::Exactly(run.source_commit),
             ProposedNew::Update(next),
-            false,
             b"current-check-can-land",
         ));
         assert_eq!(materialize(&node).snapshot().refs.get(&target), Some(&next));
