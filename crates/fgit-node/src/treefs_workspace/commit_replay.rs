@@ -20,8 +20,8 @@ use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{GitHashAlgorithm, RefName, RepositoryAuthorityHeadId};
 use fgit_wire::visibility::RefVisibility;
 
-use super::read_refusal::{self, ReadRefusalClass};
 use super::{CandidateFrontierHeaders, CandidateSource, SelectedSource};
+use crate::treefs_workspace::read_refusal::{self, ReadRefusalClass};
 use crate::{
     AdmissionMaterializationRefusal, NodeRequestContext, OneNode, VerifiedFabricPackSource,
 };

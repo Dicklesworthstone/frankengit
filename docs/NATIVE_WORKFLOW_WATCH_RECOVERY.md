@@ -139,10 +139,12 @@ produces zero checks and lets the next poll select the next reachable commit.
 Other unresolved preflight errors stop catch-up.
 
 An ordinary branch push, tag update or PR source-head event rejected during definition
-compilation uses the v2 completion handoff with reason `definition_refused`,
+preflight uses the v2 completion handoff with reason `definition_refused`,
 zero selected and executed children, and the committed dispatch-plan digest.
 The plan binds the refused definition's path and blob to the event's exact
-source. Tag plans also bind the raw tag tip and observed authority head. New
+source. A symlink at a workflow definition path records
+`workflow_definition_symlink` and the original link-text blob without following
+the link. Tag plans also bind the raw tag tip and observed authority head. New
 plans include a refusal code and bounded diagnostic. Branch plans
 written before the code was added remain readable. Recovery rejects a changed
 plan or unexpected child and restores only the missing settlement

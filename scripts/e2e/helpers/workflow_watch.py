@@ -160,20 +160,26 @@ def stop_during_settled_output(fmt):
     assert selected['dispatch']['runs'][0]['source_commit'] == f.tip and f.count() == 'xx'
     case(fmt, 'settled-output-stop-recovers-one-check-and-resumes', event=poll['event']['event_id'],
          check=retained[0]['id'], successor=f.tip)
-def advance_invalid_definition(f):
+def advance_invalid_definition(f, symlink=False):
     bad_path = b'ci/z-invalid.yml'
-    bad_yaml = b'name: invalid\non: push\njobs:\n  check:\n    runs-on: fgit-trusted-local\n    steps:\n      - uses: external/action@v1\n'
-    bad_blob = write_object(f.source, f.fmt, 'blob', bad_yaml)
+    if symlink:
+        mode, payload = b'120000', b'build.yml'
+    else:
+        mode = b'100644'
+        payload = (b'name: invalid\non: push\njobs:\n  check:\n    runs-on: fgit-trusted-local\n'
+                   b'    steps:\n      - uses: external/action@v1\n')
+    bad_blob = write_object(f.source, f.fmt, 'blob', payload)
     bad_entries = tree([(b'100644', b'build.yml', f.workflow_blob),
-                        (b'100644', b'z-invalid.yml', bad_blob)])
+                        (mode, b'z-invalid.yml', bad_blob)])
     bad_ci = write_object(f.source, f.fmt, 'tree', bad_entries)
     f.tree = write_object(f.source, f.fmt, 'tree', tree([(b'40000', b'ci', bad_ci)]))
     f.advance()
     return bad_path, bad_blob
 
-def definition_refusal(fmt, ordered):
+def definition_refusal(fmt, ordered, symlink=False):
     profile = 'ordered' if ordered else 'latest'
-    f = Fixture(fmt, f'{profile}-definition-refusal')
+    definition = 'symlink' if symlink else 'definition'
+    f = Fixture(fmt, f'{profile}-{definition}-refusal')
     watch = f.args()
     if ordered:
         watch.append('--ordered-branch-updates')
@@ -190,7 +196,7 @@ def definition_refusal(fmt, ordered):
     assert poll('publish-anchor')[-1]['committed_check_decisions'] == 1
     assert f.count() == 'x'
     good_tree = f.tree
-    bad_path, bad_blob = advance_invalid_definition(f)
+    bad_path, bad_blob = advance_invalid_definition(f, symlink=symlink)
     rejected = f.tip
     if ordered:
         f.tree = good_tree
@@ -208,12 +214,14 @@ def definition_refusal(fmt, ordered):
     assert dispatch['executed_count'] == 0 and not dispatch['succeeded']
     assert dispatch['plan']['workflows'] == []
     refusal = dispatch['plan']['definition_refusal']
+    expected_code = 'workflow_definition_symlink' if symlink else 'workflow_compile_refused'
+    assert refusal['code'] == expected_code, refusal
     assert bytes.fromhex(refusal['path_hex']) == bad_path and refusal['blob'] == bad_blob
     assert bytes.fromhex(refusal['diagnostic_hex'])
     assert not summary['requires_reconciliation'] and summary['non_green']
     assert summary['committed_check_decisions'] == 0
     assert invoke('authority-after-refusal', listing) == authority and f.count() == 'x'
-    case(fmt, f'{profile}-definition-refuses-before-any-job', rejected=rejected)
+    case(fmt, f'{profile}-{definition}-refuses-before-any-job', rejected=rejected)
 
     event_dir = Path(os.fsdecode(bytes.fromhex(rejected_poll['event']['custody_directory_hex'])))
     dispatch_dir = Path(os.fsdecode(bytes.fromhex(dispatch['plan']['run_directory_hex'])))
@@ -237,7 +245,9 @@ def definition_refusal(fmt, ordered):
     assert repaired[-1]['committed_check_decisions'] == 1 and f.count() == 'xx'
     assert poll('suppress-repaired-repeat')[-1]['committed_check_decisions'] == 0
     assert f.count() == 'xx'
-    case(fmt, f'{profile}-refusal-ack-recovery-and-successor', repaired=f.tip)
+    repair_case = ('refusal-ack-recovery-and-successor' if not symlink
+                   else 'symlink-refusal-ack-recovery-and-successor')
+    case(fmt, f'{profile}-{repair_case}', repaired=f.tip)
 
 def oversized_preflight(fmt, ordered):
     profile = 'ordered' if ordered else 'latest'
@@ -538,6 +548,8 @@ for fmt in ('sha1','sha256'):
     old=f.count();invalid=f.args();invalid.extend(['--event','push']);invoke('reject-caller-event',invalid,2);assert f.count()==old;case(fmt,'caller-event-refused')
     definition_refusal(fmt, ordered=False)
     definition_refusal(fmt, ordered=True)
+    definition_refusal(fmt, ordered=False, symlink=True)
+    definition_refusal(fmt, ordered=True, symlink=True)
     oversized_preflight(fmt, ordered=False)
     oversized_preflight(fmt, ordered=True)
     tag_definition_refusal(fmt)

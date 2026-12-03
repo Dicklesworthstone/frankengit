@@ -1,6 +1,6 @@
 //! Read-only, exact-snapshot linear rebase and complete onto-only artifacts.
-use super::read_refusal::{self, ReadRefusalClass};
 use super::{CandidateFrontierHeaders, CandidateSource, SelectedSource};
+use crate::treefs_workspace::read_refusal::{self, ReadRefusalClass};
 use crate::{
     AdmissionMaterializationRefusal, NodeRequestContext, OneNode, VerifiedFabricPackSource,
 };

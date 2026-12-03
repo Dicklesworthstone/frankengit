@@ -774,7 +774,7 @@ fn attempt(
     {
         return stopped(control, "attempt budget stopped queue refresh recovery");
     }
-    if publish(node, request, config, receipt)? {
+    if publish(node, request, config, receipt, None)? {
         return stopped(
             control,
             "attempt budget stopped pending check reconciliation",
@@ -927,7 +927,7 @@ fn attempt(
             "attempt stopped before check publication completed".into(),
         ));
     }
-    if publish(node, request, config, receipt)? {
+    if publish(node, request, config, receipt, poll.dispatched_event_id)? {
         return stopped(
             control,
             "attempt budget stopped before completed checks could be reported",
@@ -958,72 +958,26 @@ fn publish(
     request: &NodeRequestContext,
     config: &WorkflowWatchConfig,
     receipt: &mut WorkflowWatchReceipt,
+    dispatched_event: Option<[u8; 32]>,
 ) -> Result<bool, WorkflowWatchError> {
     let Some(publisher) = config.publisher else {
         return Ok(false);
     };
-    let result = node.runtime().block_on(async {
-        match (
+    let (result, dispatched_event_reported) = node.runtime().block_on(
+        node.publish_selected_workflow_checks_in(
+            request,
+            &config.reference,
+            &config.directory,
+            &config.run_parent,
+            publisher,
             config.pull_request,
             config.merge_queue,
             config.merge_candidate.as_ref(),
-        ) {
-            (_, Some(number), Some(merge)) => {
-                node.publish_trusted_queue_head_merge_workflow_checks_in(
-                    request,
-                    &config.reference,
-                    number,
-                    &config.directory,
-                    &config.run_parent,
-                    publisher,
-                    merge,
-                    |_| Ok(()),
-                )
-                .await
-            }
-            (_, Some(_), None) => reporting::TrustedRefCheckPublication {
-                error: Some("queue service requires merge candidate configuration".into()),
-                ..Default::default()
-            },
-            (Some(number), None, Some(merge)) => {
-                node.publish_trusted_pull_request_merge_workflow_checks_in(
-                    request,
-                    &config.reference,
-                    number,
-                    &config.directory,
-                    &config.run_parent,
-                    publisher,
-                    merge,
-                    |_| Ok(()),
-                )
-                .await
-            }
-            (Some(number), None, None) => {
-                node.publish_trusted_pull_request_workflow_checks_in(
-                    request,
-                    &config.reference,
-                    number,
-                    &config.directory,
-                    &config.run_parent,
-                    publisher,
-                    |_| Ok(()),
-                )
-                .await
-            }
-            (None, None, _) => {
-                node.publish_trusted_ref_workflow_checks_with_source_policy_in(
-                    request,
-                    &config.reference,
-                    &config.directory,
-                    &config.run_parent,
-                    publisher,
-                    config.check_source_policy(),
-                    |_| Ok(()),
-                )
-                .await
-            }
-        }
-    });
+            config.check_source_policy(),
+            dispatched_event,
+            |_| Ok(()),
+        ),
+    );
     add(&mut receipt.checks_committed, result.committed)?;
     add(&mut receipt.checks_refused, result.refused)?;
     receipt.non_green |= result.refused != 0;
@@ -1042,10 +996,16 @@ fn publish(
         receipt.publication_pending = true;
         return Err(WorkflowWatchError::Attempt(error));
     }
-    // Preserve an observed dispatch's responsibility across cancellation, but
-    // do not turn an idle recovery scan into new pending publication. Startup
-    // still refuses readiness until the recovery pass completes without stop.
-    if !result.request_stopped {
+    if dispatched_event.is_some() && !dispatched_event_reported && !result.request_stopped {
+        receipt.requires_reconciliation = true;
+        return Err(WorkflowWatchError::Attempt(
+            "original dispatched event was absent from check publication".into(),
+        ));
+    }
+    // The pre-dispatch scan completed before this attempt admitted new work.
+    // Once the exact new event's reporting marker is durable, cancellation
+    // while scanning other events cannot leave that event pending again.
+    if dispatched_event_reported || !result.request_stopped {
         receipt.publication_pending = receipt.refresh_pending;
     }
     Ok(result.request_stopped)
