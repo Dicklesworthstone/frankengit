@@ -14,6 +14,7 @@ use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RepositoryId};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+#[path = "replay_tests/indexed.rs"]
 mod indexed;
 
 fn run<F: Future>(future: F) -> F::Output {
