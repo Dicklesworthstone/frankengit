@@ -94,6 +94,16 @@ fn opt_in_profiles_apply_to_the_exact_ordered_prefix() {
             )
             .unwrap();
             assert_eq!(selected, expected);
+            assert_eq!(
+                parse(
+                    format!("{bytes}&profile={name}&method=squash").as_bytes(),
+                    format,
+                    incarnation(),
+                )
+                .unwrap_err()
+                .code,
+                "unsupported_merge_method"
+            );
         }
     }
 }

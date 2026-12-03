@@ -21,6 +21,10 @@ pub(super) enum Command {
         command: QueueCandidateLandingCommand,
         bundle: Vec<u8>,
     },
+    SquashLanding {
+        command: QueueSquashLandingCommand,
+        bundle: Vec<u8>,
+    },
 }
 
 pub(super) const COMMON: &[&str] = &[
@@ -49,14 +53,14 @@ pub(super) fn parse(
 ) -> Result<(IdempotencyKey, Command), ToolError> {
     let mut allowed = COMMON.to_vec();
     match name {
-        ENQUEUE | LAND | LAND_CANDIDATE | REFRESH => {
+        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH => {
             allowed.extend(CANDIDATE);
             allowed.push(if name == ENQUEUE {
                 "priority"
             } else {
                 "expected_policy_epoch"
             });
-            if name == LAND_CANDIDATE {
+            if matches!(name, LAND_CANDIDATE | LAND_SQUASH) {
                 allowed.extend(["merge_base", "candidate_commit", "bundle_hex_chunks"]);
             }
             if name == REFRESH {
@@ -98,7 +102,7 @@ pub(super) fn parse(
     };
     let target_ref = branch(args, "target_reference", "target_reference_hex")?;
     let command = match name {
-        ENQUEUE | LAND | LAND_CANDIDATE | REFRESH => {
+        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH => {
             let pull_request = pull_number(common::required(args, "pull_request")?)?;
             let expected_pull_request_version =
                 AggregateVersion::try_new(common::number(args, "expected_pull_request_version")?)
@@ -146,7 +150,7 @@ pub(super) fn parse(
                         data,
                     },
                 })
-            } else if matches!(name, LAND | LAND_CANDIDATE) {
+            } else if matches!(name, LAND | LAND_CANDIDATE | LAND_SQUASH) {
                 if head_tip == expected_target_tip {
                     return Err(ToolError::invalid("invalid_queue_command"));
                 }
@@ -163,7 +167,7 @@ pub(super) fn parse(
                 let expected_policy_epoch =
                     PolicyEpoch::try_new(common::number(args, "expected_policy_epoch")?)
                         .map_err(|_| ToolError::invalid("positive_policy_epoch_required"))?;
-                if name == LAND_CANDIDATE {
+                if matches!(name, LAND_CANDIDATE | LAND_SQUASH) {
                     let merge = NativeMerge {
                         source_ref,
                         source_tip: head_tip,
@@ -188,16 +192,30 @@ pub(super) fn parse(
                         Some(Value::Array(chunks)) if chunks.is_empty() => Vec::new(),
                         _ => review_writes::bundle(args)?,
                     };
-                    Command::CandidateLanding {
-                        command: QueueCandidateLandingCommand {
-                            number,
-                            expected_version,
-                            expected_policy_epoch,
-                            pull_request,
-                            expected_pull_request_version,
-                            merge,
-                        },
-                        bundle,
+                    if name == LAND_SQUASH {
+                        Command::SquashLanding {
+                            command: QueueSquashLandingCommand {
+                                number,
+                                expected_version,
+                                expected_policy_epoch,
+                                pull_request,
+                                expected_pull_request_version,
+                                merge,
+                            },
+                            bundle,
+                        }
+                    } else {
+                        Command::CandidateLanding {
+                            command: QueueCandidateLandingCommand {
+                                number,
+                                expected_version,
+                                expected_policy_epoch,
+                                pull_request,
+                                expected_pull_request_version,
+                                merge,
+                            },
+                            bundle,
+                        }
                     }
                 } else {
                     Command::Landing(QueueLandingCommand {

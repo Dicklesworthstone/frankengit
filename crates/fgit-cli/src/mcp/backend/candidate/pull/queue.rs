@@ -2,7 +2,9 @@
 //! preparation API selects the queue and PR at one authenticated predecessor;
 //! this adapter never combines separate latest-state observations.
 use super::*;
-use fgit_admission::merge::native::queue::QueueCandidateLandingCommand;
+use fgit_admission::merge::native::queue::{
+    QueueCandidateLandingCommand, QueueSquashLandingCommand,
+};
 use fgit_forge::QueueNumber;
 use fgit_forge::event::NativeMerge;
 use fgit_forge::preparation::{MergePreparation, MergeProfile};
@@ -38,9 +40,6 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
         .and_then(AggregateVersion::next)
         .map_err(|_| ToolError::invalid("version_exhausted"))?;
     let preparation = prepare::configuration(args, format)?;
-    if preparation.style != MergeCommitStyle::TwoParent {
-        return Err(ToolError::invalid("queue_requires_merge_commit"));
-    }
     preparation
         .selection
         .subject
@@ -59,18 +58,11 @@ pub(super) fn schema() -> Value {
     for name in ["queue_number", "expected_queue_version"] {
         properties.insert(name.into(), super::super::super::decimal_schema());
     }
-    properties.insert(
-        "method".into(),
-        object([
-            ("const", text("merge-commit")),
-            ("default", text("merge-commit")),
-        ]),
-    );
     let mut required = prepare::REQUIRED_FIELDS.to_vec();
     required.extend(["queue_number", "expected_queue_version"]);
     let mut schema = reviews::candidate_schema(properties, &required);
     if let Value::Object(fields) = &mut schema {
-        fields.insert("description".into(), text("Requires source, PR and queue read grants together. Selects the exact idle queue head and PR/version/tips/policy at one authenticated snapshot. Two-parent construction only; no publication, reviewer identity or retry key. A clean result supplies separate exact inspection, review and queue-landing arguments."));
+        fields.insert("description".into(), text("Requires source, PR and queue read grants together. Selects the exact idle queue head and PR/version/tips/policy at one authenticated snapshot. Explicit merge-commit or squash construction; no publication, reviewer identity or retry key. A clean result supplies separate exact inspection, review and method-bound queue-landing arguments."));
     }
     schema
 }
@@ -87,7 +79,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     let prepared = backend
         .node
         .runtime()
-        .block_on(backend.node.prepare_queue_head_bundle_with_profile_in(
+        .block_on(backend.node.prepare_queue_head_bundle_with_options_in(
             &request,
             input.number,
             input.expected_version,
@@ -96,6 +88,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
             &preparation.metadata,
             preparation.limits,
             preparation.profile,
+            preparation.style,
         ))
         .map_err(|error| match error {
             NodeWorkspaceRefusal::StaleWorkspaceBase => ToolError::failed("queue_subject_moved"),
@@ -137,7 +130,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
             }),
         ),
-        ("method".into(), text("merge-commit")),
+        ("method".into(), text(merge_method_name(preparation.style))),
         ("complete".into(), Value::Bool(true)),
     ]);
     result.extend(prepare::render_with_publication(
@@ -155,10 +148,16 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         },
     )?);
     if matches!(prepared.outcome, MergePreparation::Clean(_)) {
-        result.insert("publication_tool".into(), text(queues::LAND_CANDIDATE));
+        result.insert(
+            "publication_tool".into(),
+            text(match preparation.style {
+                MergeCommitStyle::TwoParent => queues::LAND_CANDIDATE,
+                MergeCommitStyle::Squash => queues::LAND_SQUASH,
+            }),
+        );
     }
     let inspection =
-        prepare::inspection_arguments(&result, prepared.source_head, MergeCommitStyle::TwoParent)?;
+        prepare::inspection_arguments(&result, prepared.source_head, preparation.style)?;
     result.insert("inspection_arguments".into(), inspection);
     Ok(Value::Object(result))
 }
@@ -213,25 +212,41 @@ fn publication_arguments(
         "idempotency_key".into(),
         text("validate-queue-candidate-template"),
     );
-    let actual =
-        queues::parse_candidate_landing(&fields, subject.source_tip.algorithm(), incarnation)
-            .map_err(|_| invalid_report())?;
-    let expected = QueueCandidateLandingCommand {
-        number: input.number,
-        expected_version: input.expected_version,
-        expected_policy_epoch: subject.policy_epoch,
-        pull_request: subject.pull_request,
-        expected_pull_request_version: subject.pull_request_version,
-        merge: NativeMerge {
-            source_ref: subject.source_ref.clone(),
-            target_ref: subject.target_ref.clone(),
-            source_tip: subject.source_tip,
-            target_tip_before: subject.target_tip,
-            base_tip: candidate.merge_base,
-            merge_commit: candidate.commit,
-        },
+    let merge = NativeMerge {
+        source_ref: subject.source_ref.clone(),
+        target_ref: subject.target_ref.clone(),
+        source_tip: subject.source_tip,
+        target_tip_before: subject.target_tip,
+        base_tip: candidate.merge_base,
+        merge_commit: candidate.commit,
     };
-    if actual != expected {
+    let matches = match input.preparation.style {
+        MergeCommitStyle::TwoParent => {
+            queues::parse_candidate_landing(&fields, subject.source_tip.algorithm(), incarnation)
+                .map_err(|_| invalid_report())?
+                == QueueCandidateLandingCommand {
+                    number: input.number,
+                    expected_version: input.expected_version,
+                    expected_policy_epoch: subject.policy_epoch,
+                    pull_request: subject.pull_request,
+                    expected_pull_request_version: subject.pull_request_version,
+                    merge,
+                }
+        }
+        MergeCommitStyle::Squash => {
+            queues::parse_squash_landing(&fields, subject.source_tip.algorithm(), incarnation)
+                .map_err(|_| invalid_report())?
+                == QueueSquashLandingCommand {
+                    number: input.number,
+                    expected_version: input.expected_version,
+                    expected_policy_epoch: subject.policy_epoch,
+                    pull_request: subject.pull_request,
+                    expected_pull_request_version: subject.pull_request_version,
+                    merge,
+                }
+        }
+    };
+    if !matches {
         return Err(invalid_report());
     }
     fields.remove("idempotency_key");

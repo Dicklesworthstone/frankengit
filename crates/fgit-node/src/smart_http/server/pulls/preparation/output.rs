@@ -247,6 +247,7 @@ pub(in crate::smart_http::server) fn build_queue(
     node: &OneNode,
     prepared: PreparedQueueHeadBundle,
     profile: MergeProfile,
+    style: MergeCommitStyle,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<Reply, ApiError> {
@@ -270,7 +271,7 @@ pub(in crate::smart_http::server) fn build_queue(
             expected_version,
         }),
         profile,
-        MergeCommitStyle::TwoParent,
+        style,
         maximum,
         live,
     )
@@ -327,7 +328,7 @@ fn build_inner(
     {
         return Err(ApiError::unavailable());
     }
-    if queue.is_some() && (resolutions.is_some() || style != MergeCommitStyle::TwoParent) {
+    if queue.is_some() && resolutions.is_some() {
         return Err(ApiError::unavailable());
     }
     let bundle_digest = bundle.as_ref().map(|bytes| hex(&sha256_digest(bytes)));
@@ -390,8 +391,12 @@ fn build_inner(
             MergePreparation::Clean(plan) => format!(
                 "{{\"api_path\":{},\"command_form\":{}}}",
                 quote(&format!(
-                    "/api/v1/queues/{}/land-candidate",
-                    queue.number.get()
+                    "/api/v1/queues/{}/{}",
+                    queue.number.get(),
+                    match style {
+                        MergeCommitStyle::TwoParent => "land-candidate",
+                        MergeCommitStyle::Squash => "land-squash",
+                    }
                 )),
                 quote(&queue_landing_form(
                     node.repository_incarnation_id(),

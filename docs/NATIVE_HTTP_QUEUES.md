@@ -2,7 +2,7 @@
 
 The smart HTTP server exposes durable queue reads, enqueue, dequeue, reorder,
 guarded queue-head target refresh and independently authorized fast-forward or
-prepared two-parent queue-head landing through the native
+prepared two-parent or squash queue-head landing through the native
 repository authority. Writes use the same canonical commands, exact predecessor
 checks and recoverable outcomes as `fg queue`. No separate queue database is
 introduced.
@@ -24,7 +24,7 @@ Add the required independent scopes to a credential row:
 |---|---|
 | `queues-read` | List/read queues; with `read,pulls-read`, prepare an exact queue-head candidate |
 | `queues-write` | Enqueue, dequeue and reorder; with `pulls-write`, refresh the exact queue head's recorded target |
-| `queues-land` | Land exactly the first queued PR by fast-forward or an uploaded two-parent candidate, subject to its target ref ceiling and canonical protection |
+| `queues-land` | Land exactly the first queued PR by fast-forward or an uploaded two-parent or squash candidate, subject to its target ref ceiling and canonical protection |
 | `outcomes-read` | Recover a prior transaction through the separate outcome API |
 
 The credential scope order extends the existing grammar by appending
@@ -63,6 +63,7 @@ The paths below follow the configured repository route, for example
 | `POST` | `/api/v1/queues/{number}/prepare` | Read-only preparation of the exact queue-head/PR candidate at one authority head |
 | `POST` | `/api/v1/queues/{number}/land` | Atomically fast-forward the exact queue head and merge its PR |
 | `POST` | `/api/v1/queues/{number}/land-candidate` | Atomically publish an uploaded two-parent candidate for the exact queue head |
+| `POST` | `/api/v1/queues/{number}/land-squash` | Atomically publish an uploaded single-parent squash candidate for the exact queue head |
 
 Use `Authorization: Bearer <token>`. List/show reads accept no body or idempotency header.
 Every write requires the original client `Idempotency-Key` header. Management
@@ -310,6 +311,37 @@ precedence. This endpoint publishes an already prepared candidate; it does not
 start workflows, synthesize approval, refresh stale observations or automatically
 retry a different candidate.
 
+## Prepared squash candidate landing
+
+Use `POST /api/v1/queues/{number}/land-squash` for an explicitly prepared squash
+candidate. It accepts the same multipart command fields and upload bounds as
+`land-candidate`, including the exact `merge_base` and `expected_commit`, and
+requires the same independent `queues-land` grant, deployment switch and target
+reference ceiling. The method is fixed by the endpoint to `squash`; the command
+accepts no method override.
+
+Prepare with `method=squash` on the [queue preparation endpoint](NATIVE_HTTP_QUEUE_PREPARATION.md)
+or `fg queue prepare --method squash`. Preserve the returned landing path and
+command form alongside the exact bundle. Then submit that form and bundle to
+the returned `/land-squash` path with a caller-owned original key. Inspection,
+reviews and required workflow checks remain independent operations bound to
+this exact candidate.
+
+Native quarantine verifies that the candidate has exactly one parent, the
+original target tip, and checks its native identity, common ancestry and object
+closure. Publication rechecks the same queue-head, PR, ref and policy guards
+and atomically advances the target, merges the PR and completes the queue head.
+The source ref is unchanged. Its receipt records
+`proposed_action.name: "land-squash"` and `method: "squash"`.
+
+The squash request retains a distinct sealed method identity. A two-parent
+candidate cannot enter this path, a squash candidate cannot use
+`land-candidate`, and a key sealed for either method cannot be reused for the
+other. Known-terminal retry accepts an absent or empty bundle under the same
+original method, coordinates and key, including after later queue/policy
+changes. HTTP credentials and target-write ceilings are still checked before
+native recovery. Unknown work with missing or corrupt bytes cannot publish.
+
 ## Read consistency and bounds
 
 List queries accept `limit=1..100` (default `50`), `after`, and `expected_head`.
@@ -337,7 +369,8 @@ the transaction ID, decision sequence and refusal identity. A write receipt
 describes that original decision. Management reports `refs_changed: false`;
 landing reports `true` only for a committed decision and includes the immutable
 landing guards and the fixed `method` in `proposed_action`: `fast-forward-only`
-for `/land` or `merge-commit` for `/land-candidate`. It does
+for `/land`, `merge-commit` for `/land-candidate`, or `squash` for
+`/land-squash`. It does
 not perform a latest-state read after publication. Use a separate read for
 today's queue state.
 

@@ -105,12 +105,32 @@ fn prepare_args(f: &Fixture) -> Object {
 
 #[test]
 fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_grants() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in [
+        (GitHashAlgorithm::Sha1, MergeCommitStyle::TwoParent),
+        (GitHashAlgorithm::Sha256, MergeCommitStyle::TwoParent),
+        (GitHashAlgorithm::Sha1, MergeCommitStyle::Squash),
+        (GitHashAlgorithm::Sha256, MergeCommitStyle::Squash),
+    ] {
+        let (tool, other_tool, action) = match style {
+            MergeCommitStyle::TwoParent => (
+                queue_tools::LAND_CANDIDATE,
+                queue_tools::LAND_SQUASH,
+                "land-candidate",
+            ),
+            MergeCommitStyle::Squash => (
+                queue_tools::LAND_SQUASH,
+                queue_tools::LAND_CANDIDATE,
+                "land-squash",
+            ),
+        };
         let mut f = Fixture::new(format, false);
         protect(&mut f);
         enqueue(&mut f);
         let before = f.head();
-        let args = prepare_args(&f);
+        let mut args = prepare_args(&f);
+        if style == MergeCommitStyle::Squash {
+            args.insert("method".into(), text("squash"));
+        }
         let response = f.protocol_call(NAME, args.clone());
         let prepared = content(&response);
         assert_eq!(prepared["state"].text(), Some("clean"));
@@ -120,21 +140,18 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
             prepared["snapshot_token"].text(),
             Some(head_token(before.0).as_str())
         );
-        assert_eq!(
-            prepared["publication_tool"].text(),
-            Some(queue_tools::LAND_CANDIDATE)
-        );
+        assert_eq!(prepared["publication_tool"].text(), Some(tool));
         assert_eq!(prepared["approval_granted"], Value::Bool(false));
         assert_eq!(prepared["repository_changed"], Value::Bool(false));
-        assert_eq!(
-            prepared["parents"],
-            Value::Array(vec![
-                text(raw_oid(f.subject.target_tip)),
-                text(raw_oid(f.subject.source_tip)),
-            ])
-        );
+        assert_eq!(prepared["method"].text(), Some(merge_method_name(style)));
+        let mut parents = vec![text(raw_oid(f.subject.target_tip))];
+        if style == MergeCommitStyle::TwoParent {
+            parents.push(text(raw_oid(f.subject.source_tip)));
+        }
+        assert_eq!(prepared["parents"], Value::Array(parents));
         let review = prepared["candidate_arguments"].object().unwrap().clone();
         let inspection = prepared["inspection_arguments"].object().unwrap().clone();
+        assert_eq!(inspection["method"].text(), Some(merge_method_name(style)));
         let mut landing = prepared["publication_arguments"].object().unwrap().clone();
         let (subject, candidate) = reviews::subject(&review, format).unwrap();
         assert_eq!(subject, f.subject);
@@ -156,12 +173,7 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
             Value::Bool(true)
         );
         assert_eq!(f.head(), before);
-        assert_eq!(
-            f.call(queue_tools::LAND_CANDIDATE, &landing)
-                .unwrap_err()
-                .code,
-            "tool_not_granted"
-        );
+        assert_eq!(f.call(tool, &landing).unwrap_err().code, "tool_not_granted");
 
         let mut merger = f.options();
         merger.source = false;
@@ -171,7 +183,7 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
         merger.principal = Some(actor(3));
         f.reopen(merger.clone());
         landing.insert("idempotency_key".into(), text("candidate-without-review"));
-        let refusal = f.call(queue_tools::LAND_CANDIDATE, &landing).unwrap();
+        let refusal = f.call(tool, &landing).unwrap();
         assert_eq!(refusal.object().unwrap()["outcome"].text(), Some("refused"));
         assert_eq!(
             refusal.object().unwrap()["refusal_code"].text(),
@@ -195,19 +207,40 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
         );
 
         f.reopen(merger.clone());
+        assert_eq!(f.call(tool, &refused_args).unwrap(), refusal);
+        // A successful review does not permit changing the candidate's native
+        // parent shape. The other method refuses, and its durable key cannot
+        // then be reinterpreted by the correct tool.
+        landing.insert("idempotency_key".into(), text("candidate-wrong-method"));
+        let wrong_method = f.call(other_tool, &landing).unwrap();
         assert_eq!(
-            f.call(queue_tools::LAND_CANDIDATE, &refused_args).unwrap(),
-            refusal
+            wrong_method.object().unwrap()["outcome"].text(),
+            Some("refused")
         );
+        assert_eq!(
+            wrong_method.object().unwrap()["refusal_code"].text(),
+            Some("EvidenceInvalid")
+        );
+        assert_eq!(
+            wrong_method.object().unwrap()["refs_changed"],
+            Value::Bool(false)
+        );
+        let refused_at = f.head();
+        assert!(f.call(tool, &landing).is_err());
+        assert_eq!(f.head(), refused_at);
         landing.insert(
             "idempotency_key".into(),
             text("land-reviewed-queue-candidate"),
         );
-        let publication_response = f.protocol_call(queue_tools::LAND_CANDIDATE, landing.clone());
+        let publication_response = f.protocol_call(tool, landing.clone());
         let published = content(&publication_response);
         assert_eq!(published["outcome"].text(), Some("committed"));
-        assert_eq!(published["action"].text(), Some("land-candidate"));
+        assert_eq!(published["action"].text(), Some(action));
         assert_eq!(published["refs_changed"], Value::Bool(true));
+        assert_eq!(
+            published["proposed_action"].object().unwrap()["method"].text(),
+            Some(merge_method_name(style))
+        );
         let node = &f.backend().node;
         let selected = node
             .runtime()
@@ -236,15 +269,36 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
         assert_eq!(queue.version.get(), 3);
         assert!(queue.entries.is_empty());
         assert!(queue.active_batch.is_none());
+        let commit = node.read_git_object(candidate.commit).unwrap();
+        let parent_count = std::str::from_utf8(commit.payload())
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("parent "))
+            .count();
+        assert_eq!(
+            parent_count,
+            if style == MergeCommitStyle::Squash {
+                1
+            } else {
+                2
+            }
+        );
+        let history = node
+            .runtime()
+            .block_on(node.snapshot_history_in(&request))
+            .unwrap();
+        let landed = history.last().unwrap();
+        assert_eq!(landed.batch.decisions.len(), 1);
+        assert_eq!(landed.batch.committed_rcrs.len(), 1);
+        assert_eq!(landed.forge_events.len(), 3);
         let after = f.head();
+        assert!(f.call(other_tool, &landing).is_err());
+        assert_eq!(f.head(), after);
         let mut recovery = landing.clone();
         recovery.remove("bundle_hex_chunks");
         f.reopen(merger);
         assert_eq!(
-            f.call(queue_tools::LAND_CANDIDATE, &recovery)
-                .unwrap()
-                .object()
-                .unwrap(),
+            f.call(tool, &recovery).unwrap().object().unwrap(),
             published
         );
         assert_eq!(f.head(), after);

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use fgit_forge::AggregateVersion;
 use fgit_forge::event::review::ReviewSubject;
-use fgit_forge::preparation::{MergeMetadata, MergeProfile};
+use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergeProfile};
 use fgit_types::{GitHashAlgorithm, PolicyEpoch, RepositoryIncarnationId};
 
 use super::super::super::issues::{ApiError, parse_decimal, parse_form_with_field_limit};
@@ -23,6 +23,7 @@ pub(super) struct Command {
     pub subject: ReviewSubject,
     pub metadata: MergeMetadata,
     pub profile: MergeProfile,
+    pub style: MergeCommitStyle,
 }
 
 pub(super) fn parse(
@@ -100,6 +101,13 @@ pub(super) fn parse(
         .validate()
         .map_err(|_| ApiError::bad("invalid_preparation_subject"))?;
     let metadata = metadata(&mut fields)?;
+    // Single-head preparation supports both native styles. Consume this here:
+    // prefix preparation still uses profile()'s merge-commit-only contract.
+    let style = match fields.remove("method").as_deref() {
+        None | Some("merge-commit") => MergeCommitStyle::TwoParent,
+        Some("squash") => MergeCommitStyle::Squash,
+        Some(_) => return Err(ApiError::bad("unsupported_merge_method")),
+    };
     let profile = profile(&mut fields)?;
     if !fields.is_empty() {
         return Err(ApiError::bad("unknown_or_inapplicable_field"));
@@ -109,6 +117,7 @@ pub(super) fn parse(
         subject,
         metadata,
         profile,
+        style,
     })
 }
 

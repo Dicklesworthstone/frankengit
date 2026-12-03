@@ -292,7 +292,7 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 #[test]
 fn test_registry_is_valid_and_sorted() {
     assert!(validate_registry(REGISTRY).is_ok());
-    assert_eq!(REGISTRY.len(), 111);
+    assert_eq!(REGISTRY.len(), 112);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -625,8 +625,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 111"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 107"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 112"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 108"));
     assert!(
         mcp_tools
             .contents
@@ -649,7 +649,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 111"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 112"));
 }
 
 #[test]
@@ -659,7 +659,7 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 107);
+    assert_eq!(active_names.len(), 108);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));
@@ -698,7 +698,7 @@ fn queue_registry_separates_read_management_and_landing_authority() {
         .iter()
         .filter(|tool| tool.name.starts_with("frankengit_queue_"))
         .collect();
-    assert_eq!(queue_tools.len(), 8);
+    assert_eq!(queue_tools.len(), 9);
     for tool in queue_tools {
         assert_eq!(tool.support_profile, SupportProfile::Active);
         assert_eq!(tool.owner_subsystem, "forge");
@@ -743,7 +743,9 @@ fn queue_registry_separates_read_management_and_landing_authority() {
                 }
                 let is_landing = matches!(
                     tool.name,
-                    "frankengit_queue_land" | "frankengit_queue_land_candidate"
+                    "frankengit_queue_land"
+                        | "frankengit_queue_land_candidate"
+                        | "frankengit_queue_land_squash"
                 );
                 let capability = if is_landing {
                     "prepare_publication"
@@ -779,7 +781,8 @@ fn queue_schemas_preserve_exact_versions_reference_aliases_and_complete_bounded_
     let enqueue = find_tool("frankengit_queue_enqueue").unwrap();
     let landing = find_tool("frankengit_queue_land").unwrap();
     let candidate = find_tool("frankengit_queue_land_candidate").unwrap();
-    for tool in [enqueue, landing, candidate] {
+    let squash = find_tool("frankengit_queue_land_squash").unwrap();
+    for tool in [enqueue, landing, candidate, squash] {
         for name in [
             "pull_request",
             "expected_pull_request_version",
@@ -903,53 +906,68 @@ fn queue_landing_catalog_names_the_authenticated_http_counterpart_without_changi
 
 #[test]
 fn queue_candidate_landing_keeps_native_authority_and_bounded_retry_transport() {
-    let tool = find_tool("frankengit_queue_land_candidate").unwrap();
-    assert_eq!(tool.cli_command, "fg queue land-candidate");
-    assert_eq!(
-        tool.rest_api_path,
-        "POST /{repository}/api/v1/queues/{number}/land-candidate"
-    );
-    assert_eq!(tool.read_mutation, ReadMutationClass::Mutation);
-    assert_eq!(tool.principal, PrincipalRequirement::OperatorBound);
-    assert_eq!(tool.capability, CapabilityRequirement::PREPARE_PUBLICATION);
-    assert_eq!(tool.idempotency, IdempotencyRequirement::RequiredDurableKey);
-    for name in ["merge_base", "candidate_commit", "expected_policy_epoch"] {
-        assert!(
-            tool.input_fields
-                .iter()
-                .any(|field| field.name == name && field.required)
-        );
-    }
-    let bundle = tool
-        .input_fields
-        .iter()
-        .find(|field| field.name == "bundle_hex_chunks")
-        .unwrap();
-    assert_eq!(bundle.field_type, "array");
-    assert_eq!(bundle.classification, FieldClassification::UntrustedContent);
-    assert!(
-        !bundle.required,
-        "known-terminal recovery must not require an upload"
-    );
-    assert!(bundle.description.contains("24576"));
-    assert!(bundle.description.contains("8192"));
-    for name in [
-        "method",
-        "principal",
-        "approved",
-        "required_reviewers",
-        "bundle_path",
-        "bundle_url",
+    for (name, command, route, parent_shape) in [
+        (
+            "frankengit_queue_land_candidate",
+            "fg queue land-candidate",
+            "POST /{repository}/api/v1/queues/{number}/land-candidate",
+            "two-parent",
+        ),
+        (
+            "frankengit_queue_land_squash",
+            "fg queue land-squash",
+            "POST /{repository}/api/v1/queues/{number}/land-squash",
+            "single-parent",
+        ),
     ] {
-        assert!(!tool.input_fields.iter().any(|field| field.name == name));
+        let tool = find_tool(name).unwrap();
+        assert_eq!(tool.cli_command, command);
+        assert_eq!(tool.rest_api_path, route);
+        assert_eq!(tool.read_mutation, ReadMutationClass::Mutation);
+        assert_eq!(tool.principal, PrincipalRequirement::OperatorBound);
+        assert_eq!(tool.capability, CapabilityRequirement::PREPARE_PUBLICATION);
+        assert_eq!(tool.idempotency, IdempotencyRequirement::RequiredDurableKey);
+        for name in ["merge_base", "candidate_commit", "expected_policy_epoch"] {
+            assert!(
+                tool.input_fields
+                    .iter()
+                    .any(|field| field.name == name && field.required)
+            );
+        }
+        let bundle = tool
+            .input_fields
+            .iter()
+            .find(|field| field.name == "bundle_hex_chunks")
+            .unwrap();
+        assert_eq!(bundle.field_type, "array");
+        assert_eq!(bundle.classification, FieldClassification::UntrustedContent);
+        assert!(
+            !bundle.required,
+            "known-terminal recovery must not require an upload"
+        );
+        assert!(bundle.description.contains("24576"));
+        assert!(bundle.description.contains("8192"));
+        for name in [
+            "method",
+            "principal",
+            "approved",
+            "required_reviewers",
+            "bundle_path",
+            "bundle_url",
+        ] {
+            assert!(!tool.input_fields.iter().any(|field| field.name == name));
+        }
+        assert!(tool.description.contains("--allow-queue-landings"));
+        assert!(tool.description.contains("before intake"));
+        assert!(tool.description.contains("No method fallback"));
+        let candidate = tool
+            .input_fields
+            .iter()
+            .find(|field| field.name == "candidate_commit")
+            .unwrap();
+        assert!(candidate.description.contains(parent_shape));
+        assert!(fgit_schema::emit::mcp_parity_manifest().contains(route));
     }
-    assert!(tool.description.contains("--allow-queue-landings"));
-    assert!(tool.description.contains("before intake"));
-    assert!(tool.description.contains("No method fallback"));
-    assert!(
-        fgit_schema::emit::mcp_parity_manifest()
-            .contains("POST /{repository}/api/v1/queues/{number}/land-candidate")
-    );
 }
 
 #[test]
@@ -988,7 +1006,34 @@ fn exact_queue_preparation_is_read_only_and_keeps_queue_guards_distinct() {
         assert!(field.description.contains("prepare_queue_merge"));
     }
     assert!(tool.refusal_codes.contains(&"queue_subject_moved"));
-    assert!(tool.refusal_codes.contains(&"queue_requires_merge_commit"));
+    assert!(tool.refusal_codes.contains(&"invalid_merge_method"));
+    assert!(!tool.refusal_codes.contains(&"queue_requires_merge_commit"));
+    let method = tool
+        .input_fields
+        .iter()
+        .find(|field| field.name == "method")
+        .unwrap();
+    assert!(
+        !method.required,
+        "omitting method must preserve the two-parent default"
+    );
+    assert_eq!(method.pattern, Some("^(merge-commit|squash)$"));
+    assert_eq!(method.classification, FieldClassification::SelectorPosition);
+    let publication = tool
+        .output_fields
+        .iter()
+        .find(|field| field.name == "publication_tool")
+        .unwrap();
+    assert!(
+        publication
+            .description
+            .contains("frankengit_queue_land_candidate")
+    );
+    assert!(
+        publication
+            .description
+            .contains("frankengit_queue_land_squash")
+    );
     assert!(admit_call(tool.name, 1, "{}", &["read_canonical_object"], None).is_ok());
     let generated = fgit_schema::emit::artifacts();
     for name in ["mcp-surface.schema.json", "mcp_tools.json"] {
@@ -1128,7 +1173,10 @@ fn default_branch_contract_reuses_native_read_and_operator_publication_boundarie
             )
         }));
     }
-    assert_eq!(read.capability, CapabilityRequirement::READ_CANONICAL_OBJECT);
+    assert_eq!(
+        read.capability,
+        CapabilityRequirement::READ_CANONICAL_OBJECT
+    );
     assert_eq!(read.principal, PrincipalRequirement::None);
     assert_eq!(read.read_mutation, ReadMutationClass::ReadOnly);
     assert_eq!(read.idempotency, IdempotencyRequirement::NotApplicable);
@@ -1136,19 +1184,38 @@ fn default_branch_contract_reuses_native_read_and_operator_publication_boundarie
     assert_eq!(read.input_fields[0].name, "expected_head");
     assert!(!read.input_fields[0].required);
     assert_eq!(read.cli_command, "fg branch default");
-    assert_eq!(read.rest_api_path, "GET /{repository}/api/v1/default-branch");
+    assert_eq!(
+        read.rest_api_path,
+        "GET /{repository}/api/v1/default-branch"
+    );
     assert_eq!(write.capability, CapabilityRequirement::PREPARE_PUBLICATION);
     assert_eq!(write.principal, PrincipalRequirement::OperatorBound);
     assert_eq!(write.read_mutation, ReadMutationClass::Mutation);
-    assert_eq!(write.idempotency, IdempotencyRequirement::RequiredDurableKey);
-    assert_eq!(write.authority_root, InputAuthorityRootRequirement::ServerSelectedHead);
+    assert_eq!(
+        write.idempotency,
+        IdempotencyRequirement::RequiredDurableKey
+    );
+    assert_eq!(
+        write.authority_root,
+        InputAuthorityRootRequirement::ServerSelectedHead
+    );
     assert_eq!(write.receipt, EvidenceReceiptClass::CanonicalDecisionDigest);
-    assert_eq!(write.cancellation, CancellationBehavior::NonPreemptiveTerminalCommit);
+    assert_eq!(
+        write.cancellation,
+        CancellationBehavior::NonPreemptiveTerminalCommit
+    );
     assert_eq!(write.cli_command, "fg branch set-default");
-    assert_eq!(write.rest_api_path, "POST /{repository}/api/v1/default-branch");
+    assert_eq!(
+        write.rest_api_path,
+        "POST /{repository}/api/v1/default-branch"
+    );
     assert!(write.description.contains("--allow-default-branch-writes"));
     assert!(write.description.contains("Current administrator policy"));
-    assert!(write.description.contains("sponsored and declared agents are refused"));
+    assert!(
+        write
+            .description
+            .contains("sponsored and declared agents are refused")
+    );
     assert_eq!(
         write
             .input_fields
@@ -1158,7 +1225,11 @@ fn default_branch_contract_reuses_native_read_and_operator_publication_boundarie
             .collect::<Vec<_>>(),
         ["expected_tip", "idempotency_key"]
     );
-    assert!(write.refusal_codes.contains(&"default_branch_mutation_outcome_unknown"));
+    assert!(
+        write
+            .refusal_codes
+            .contains(&"default_branch_mutation_outcome_unknown")
+    );
     for name in [
         "historical_outcome",
         "current_default_asserted",

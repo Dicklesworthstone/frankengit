@@ -216,6 +216,9 @@ fn candidate_landing_shares_only_the_independent_landing_ceiling() {
                     land
                 );
                 assert_eq!(discovered.iter().any(|tool| tool.name == LAND), land);
+                assert_eq!(permitted(grants, false, LAND_SQUASH), land);
+                assert_eq!(is_mutation(grants, false, LAND_SQUASH), land);
+                assert_eq!(discovered.iter().any(|tool| tool.name == LAND_SQUASH), land);
             }
         }
     }
@@ -235,4 +238,89 @@ fn candidate_landing_shares_only_the_independent_landing_ceiling() {
         Some(16_384)
     );
     assert_eq!(schema["additionalProperties"], Value::Bool(false));
+    assert_eq!(
+        schema::for_tool(LAND_SQUASH),
+        schema::for_tool(LAND_CANDIDATE)
+    );
+}
+
+#[test]
+fn squash_uses_its_own_typed_command_and_rejects_unbound_guards_or_method_overrides() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let original = args(LAND_SQUASH, format);
+        let parsed = parse_squash_landing(&original, format, incarnation()).unwrap();
+        assert_eq!(parsed.number.get(), 1);
+        assert_eq!(parsed.expected_version.get(), 2);
+        assert_eq!(parsed.pull_request.get(), 7);
+        assert_eq!(parsed.expected_pull_request_version.get(), 3);
+        assert_eq!(parsed.expected_policy_epoch.get(), 4);
+        assert_eq!(parsed.merge.merge_commit.algorithm(), format);
+        let two_parent = parse_candidate_landing(&original, format, incarnation()).unwrap();
+        assert_eq!(parsed.merge, two_parent.merge);
+        for field in original
+            .keys()
+            .filter(|field| field.as_str() != "bundle_hex_chunks")
+        {
+            let mut missing = original.clone();
+            missing.remove(field);
+            assert!(
+                parse_squash_landing(&missing, format, incarnation()).is_err(),
+                "missing {field}"
+            );
+        }
+        for field in [
+            "method",
+            "principal",
+            "force",
+            "checks",
+            "required_reviewers",
+            "refresh",
+        ] {
+            let mut extra = original.clone();
+            extra.insert(field.into(), text("squash"));
+            assert_eq!(
+                parse_squash_landing(&extra, format, incarnation())
+                    .unwrap_err()
+                    .code,
+                "unknown_argument"
+            );
+        }
+        for (field, value) in [
+            ("expected_version", text((u64::MAX - 1).to_string())),
+            ("expected_pull_request_version", text(u64::MAX.to_string())),
+            ("expected_policy_epoch", text("0")),
+            ("object_format", text("invalid")),
+            ("expected_incarnation", text("ef".repeat(16))),
+            ("candidate_commit", original["expected_source"].clone()),
+            ("candidate_commit", original["merge_base"].clone()),
+            ("source_reference", original["target_reference"].clone()),
+            (
+                "bundle_hex_chunks",
+                Value::Array(vec![text("ab".repeat(8193))]),
+            ),
+            ("bundle_hex_chunks", Value::Array(vec![text("ab"); 4])),
+            ("bundle_hex_chunks", Value::Array(vec![text("aB")])),
+        ] {
+            let mut invalid = original.clone();
+            invalid.insert(field.into(), value);
+            assert!(
+                parse_squash_landing(&invalid, format, incarnation()).is_err(),
+                "{field}"
+            );
+        }
+        for chunks in [None, Some(Value::Array(vec![]))] {
+            let mut recovery = original.clone();
+            recovery.remove("bundle_hex_chunks");
+            if let Some(chunks) = chunks {
+                recovery.insert("bundle_hex_chunks".into(), chunks);
+            }
+            let (_, Command::SquashLanding { command, bundle }) =
+                input::parse(LAND_SQUASH, &recovery, format, incarnation()).unwrap()
+            else {
+                panic!("squash must preserve its typed method")
+            };
+            assert_eq!(command, parsed);
+            assert!(bundle.is_empty());
+        }
+    }
 }

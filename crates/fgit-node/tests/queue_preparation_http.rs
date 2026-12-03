@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Exact queue-head construction over real HTTP, followed by independent review
 //! and atomic landing. No local candidate preparation substitutes for the route.
+#[path = "queue_preparation_http/squash.rs"]
+mod squash;
 #[path = "queue_preparation_http/support.rs"]
 mod support;
 use support::*;

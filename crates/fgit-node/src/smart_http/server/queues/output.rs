@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use fgit_admission::merge::native::queue::{
-    QueueCandidateLandingCommand, QueueHeadRefreshCommand, QueueLandingCommand, QueuePage,
+    QueueHeadRefreshCommand, QueueLandingCommand, QueuePage,
 };
 use fgit_authority::TerminalOutcome;
 use fgit_forge::event::queue::MAX_QUEUE_ENTRIES;
@@ -384,10 +384,30 @@ pub(super) fn landing(
 pub(super) fn candidate_landing(
     node: &OneNode,
     principal: PrincipalId,
-    command: &QueueCandidateLandingCommand,
+    command: &super::candidate::Command,
     tx: TxId,
     terminal: TerminalOutcome,
 ) -> String {
+    let (number, version, epoch, pull, pull_version, name, method) = match command {
+        super::candidate::Command::TwoParent(command) => (
+            command.number,
+            command.expected_version,
+            command.expected_policy_epoch,
+            command.pull_request,
+            command.expected_pull_request_version,
+            "land-candidate",
+            "merge-commit",
+        ),
+        super::candidate::Command::Squash(command) => (
+            command.number,
+            command.expected_version,
+            command.expected_policy_epoch,
+            command.pull_request,
+            command.expected_pull_request_version,
+            "land-squash",
+            "squash",
+        ),
+    };
     let (outcome, committed, record, refusal, code) = match terminal.outcome {
         DecisionOutcome::Committed {
             repository_commit_id,
@@ -409,11 +429,11 @@ pub(super) fn candidate_landing(
             quote(&format!("{code:?}")),
         ),
     };
-    let merge = &command.merge;
+    let merge = command.merge();
     format!(
         concat!(
             "{{\"type\":\"merge_queue_publication\",{},\"principal_id\":{},\"number\":{},{},\"expected_version\":{},",
-            "\"proposed_action\":{{\"name\":\"land-candidate\",\"method\":\"merge-commit\",\"pull_request\":{},",
+            "\"proposed_action\":{{\"name\":{},\"method\":{},\"pull_request\":{},",
             "\"expected_pull_request_version\":{},\"expected_policy_epoch\":{},{},",
             "\"expected_source_tip\":{},\"expected_target_tip\":{},\"merge_base\":{},\"expected_commit\":{}}},",
             "\"tx_id\":{},\"decision_sequence\":{},\"outcome\":{},\"committed\":{},",
@@ -422,12 +442,14 @@ pub(super) fn candidate_landing(
         ),
         scope(node),
         quote(&principal.to_string()),
-        command.number.get(),
+        number.get(),
         ref_fields("target_ref", &merge.target_ref),
-        command.expected_version.get(),
-        command.pull_request.get(),
-        command.expected_pull_request_version.get(),
-        command.expected_policy_epoch.get(),
+        version.get(),
+        quote(name),
+        quote(method),
+        pull.get(),
+        pull_version.get(),
+        epoch.get(),
         ref_fields("source_ref", &merge.source_ref),
         quote(&merge.source_tip.to_string()),
         quote(&merge.target_tip_before.to_string()),

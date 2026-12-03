@@ -241,6 +241,142 @@ fn candidate_envelope_is_multipart_only_and_retains_shared_upload_limits() {
 }
 
 #[test]
+fn squash_has_a_distinct_closed_route_with_the_same_exact_guards_and_upload_bound() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let body = candidate_form(format);
+        let head = candidate_head(body.len()).replace("/land-candidate", "/land-squash");
+        let request = parse(&head).unwrap();
+        assert!(request.is_landing() && request.is_mutation());
+        assert!(!request.is_preparation());
+        let command = request
+            .squash_landing_command(body.as_bytes(), format, incarnation())
+            .unwrap();
+        assert_eq!(command.number, QueueNumber::FIRST);
+        assert_eq!(command.expected_version.get(), 4);
+        assert_eq!(command.expected_pull_request_version.get(), 3);
+        assert_eq!(command.expected_policy_epoch.get(), 2);
+        assert_eq!(command.pull_request.get(), 7);
+        assert_eq!(command.merge.merge_commit.algorithm(), format);
+        assert_eq!(command.merge.base_tip.algorithm(), format);
+        assert!(
+            request
+                .candidate_landing_command(body.as_bytes(), format, incarnation())
+                .is_err()
+        );
+        assert!(
+            request
+                .landing_command(body.as_bytes(), format, incarnation())
+                .is_err()
+        );
+        let old_head = candidate_head(body.len());
+        assert!(
+            parse(&old_head)
+                .unwrap()
+                .squash_landing_command(body.as_bytes(), format, incarnation())
+                .is_err()
+        );
+        for field in body.split('&').map(|part| part.split_once('=').unwrap().0) {
+            let missing = body
+                .split('&')
+                .filter(|part| !part.starts_with(&format!("{field}=")))
+                .collect::<Vec<_>>()
+                .join("&");
+            assert!(
+                request
+                    .squash_landing_command(missing.as_bytes(), format, incarnation())
+                    .is_err(),
+                "{field}"
+            );
+        }
+        for extra in [
+            "method=squash",
+            "method=merge-commit",
+            "principal=attacker",
+            "force=true",
+            "checks_passed=true",
+            "expected_version=4",
+        ] {
+            assert!(
+                request
+                    .squash_landing_command(
+                        format!("{body}&{extra}").as_bytes(),
+                        format,
+                        incarnation()
+                    )
+                    .is_err(),
+                "{extra}"
+            );
+        }
+        for (name, value) in [
+            ("expected_version", "0"),
+            ("expected_version", "18446744073709551614"),
+            ("expected_pull_request_version", "18446744073709551615"),
+            ("expected_policy_epoch", "0"),
+            ("object_format", "invalid"),
+        ] {
+            let altered = body
+                .split('&')
+                .map(|part| {
+                    if part.starts_with(&format!("{name}=")) {
+                        format!("{name}={value}")
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            assert!(
+                request
+                    .squash_landing_command(altered.as_bytes(), format, incarnation())
+                    .is_err(),
+                "{name}={value}"
+            );
+        }
+        assert!(
+            request
+                .squash_landing_command(
+                    body.as_bytes(),
+                    format,
+                    RepositoryIncarnationId::from_bytes([9; 16])
+                )
+                .is_err()
+        );
+        assert_eq!(
+            request
+                .squash_landing_command(&vec![b'x'; MAX_COMMAND_BYTES + 1], format, incarnation())
+                .unwrap_err()
+                .code,
+            "resource_limit"
+        );
+    }
+    for header in [
+        candidate_head(0),
+        candidate_head(pulls::CANDIDATE_UPLOAD_BYTES + 1),
+        wire("POST", "/1/land-candidate", 1),
+        candidate_head(1).replace("/land-candidate", "/land-candidate?expected_version=4"),
+        candidate_head(1).replace("/land-candidate", "/land-candidate/extra"),
+        candidate_head(1).replace("boundary=queue-candidate", "boundary=bad boundary"),
+    ] {
+        assert!(parse(&header.replace("/land-candidate", "/land-squash")).is_err());
+    }
+    assert!(
+        parse(
+            &candidate_head(pulls::CANDIDATE_UPLOAD_BYTES)
+                .replace("/land-candidate", "/land-squash")
+        )
+        .is_ok()
+    );
+    assert!(
+        parse(
+            &candidate_head(1)
+                .replace("/land-candidate", "/land-squash")
+                .replace("Content-Length: 1", "Transfer-Encoding: chunked")
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn shared_upload_keeps_binary_bytes_part_order_and_optional_bundle_recovery() {
     let command = candidate_form(GitHashAlgorithm::Sha1);
     let binary = b"PACK\0\xff\r\n--queue-candidateX\0";

@@ -23,7 +23,7 @@ fn input(format: GitHashAlgorithm) -> Object {
 }
 
 #[test]
-fn queue_preparation_closes_the_subject_and_two_parent_method_before_io() {
+fn queue_preparation_closes_the_subject_and_explicit_method_before_io() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let original = input(format);
         let parsed = parse(&original, format).unwrap();
@@ -63,7 +63,7 @@ fn queue_preparation_closes_the_subject_and_two_parent_method_before_io() {
             ("expected_queue_version", text("0")),
             ("expected_queue_version", text((u64::MAX - 1).to_string())),
             ("expected_version", text(u64::MAX.to_string())),
-            ("method", text("squash")),
+            ("method", text("rebase")),
             ("method", text("fast-forward")),
             ("max_output_bytes", json::number(0)),
             ("merge_profile", text("auto")),
@@ -113,10 +113,13 @@ fn opt_in_queue_selection_keeps_the_shared_schema_and_original_guards() {
             assert_eq!(selected.preparation.style, MergeCommitStyle::TwoParent);
         }
         args.insert("method".into(), text("squash"));
+        let squash = parse(&args, format).unwrap();
+        assert_eq!(squash.preparation.style, MergeCommitStyle::Squash);
         assert_eq!(
-            parse(&args, format).unwrap_err().code,
-            "queue_requires_merge_commit"
+            squash.preparation.selection.subject,
+            baseline.preparation.selection.subject
         );
+        assert_eq!(squash.preparation.metadata, baseline.preparation.metadata);
     }
 }
 
@@ -206,9 +209,11 @@ fn discovery_requires_exact_queue_guards_and_advertises_no_mutation_inputs() {
     let fields = value.object().unwrap();
     assert_eq!(fields["additionalProperties"], Value::Bool(false));
     let properties = fields["properties"].object().unwrap();
+    let method = properties["method"].object().unwrap();
+    assert_eq!(method["default"].text(), Some("merge-commit"));
     assert_eq!(
-        properties["method"].object().unwrap()["const"].text(),
-        Some("merge-commit")
+        method["enum"],
+        Value::Array(vec![text("merge-commit"), text("squash")])
     );
     let Value::Array(required) = &fields["required"] else {
         unreachable!()

@@ -322,17 +322,29 @@ pub(super) fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
 pub(super) fn landing(metadata: &str) -> (String, String) {
+    landing_for_method(metadata, "merge-commit")
+}
+pub(super) fn landing_for_method(metadata: &str, method: &str) -> (String, String) {
     let value = document(metadata.as_bytes());
     assert_eq!(text_field(&value, "type"), "queue_merge_preparation");
+    assert_eq!(text_field(&value, "method"), method);
     let queue = field(&value, "queue");
     assert_eq!(field(queue, "number"), &json::number(1));
     assert_eq!(field(queue, "expected_version"), &json::number(2));
     let landing = field(&value, "landing");
     let path = text_field(landing, "api_path").to_owned();
     let command = text_field(landing, "command_form").to_owned();
-    assert_eq!(path, "/api/v1/queues/1/land-candidate");
+    assert_eq!(
+        path,
+        match method {
+            "merge-commit" => "/api/v1/queues/1/land-candidate",
+            "squash" => "/api/v1/queues/1/land-squash",
+            _ => panic!("unsupported test method"),
+        }
+    );
     assert!(!command.contains("idempotency"));
     assert!(!command.contains("principal"));
+    assert!(!command.contains("method="));
     (path, command)
 }
 pub(super) fn land_wire(

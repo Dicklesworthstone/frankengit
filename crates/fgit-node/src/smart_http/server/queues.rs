@@ -206,32 +206,58 @@ pub(super) fn execute(
                 terminal: None,
             }))
         }
-        Operation::LandCandidate { boundary, .. } => {
+        Operation::LandCandidate { boundary, .. } | Operation::LandSquash { boundary, .. } => {
             let bytes = super::pulls::read_candidate_upload(reader, framing, limits)?;
             let (metadata, bundle) = super::pulls::candidate_upload(&bytes, boundary, &mut live)?;
             if !live() {
                 return Err(ApiError::from_status(Status::Timeout, false));
             }
-            let command = request.candidate_landing_command(
-                metadata,
-                node.object_format,
-                node.repository_incarnation_id(),
-            )?;
+            let command = match &request.operation {
+                Operation::LandCandidate { .. } => {
+                    candidate::Command::TwoParent(request.candidate_landing_command(
+                        metadata,
+                        node.object_format,
+                        node.repository_incarnation_id(),
+                    )?)
+                }
+                Operation::LandSquash { .. } => {
+                    candidate::Command::Squash(request.squash_landing_command(
+                        metadata,
+                        node.object_format,
+                        node.repository_incarnation_id(),
+                    )?)
+                }
+                _ => unreachable!(),
+            };
             // This gateway ceiling applies even to known original outcomes;
             // narrowed credentials can instead use independent outcomes-read.
-            super::require_ref_writes(authenticated, [&command.merge.target_ref])?;
-            let (tx, terminal) = drive_request_while(
-                node,
-                &context,
-                node.land_queue_head_bundle_durable_in(
+            super::require_ref_writes(authenticated, [&command.merge().target_ref])?;
+            let (tx, terminal) = match &command {
+                candidate::Command::TwoParent(command) => drive_request_while(
+                    node,
                     &context,
-                    session,
-                    &command,
-                    bundle.unwrap_or(&[]),
-                    Default::default(),
+                    node.land_queue_head_bundle_durable_in(
+                        &context,
+                        session,
+                        command,
+                        bundle.unwrap_or(&[]),
+                        Default::default(),
+                    ),
+                    &mut live,
                 ),
-                &mut live,
-            )
+                candidate::Command::Squash(command) => drive_request_while(
+                    node,
+                    &context,
+                    node.receive_queue_squash_bundle_in(
+                        &context,
+                        session,
+                        command,
+                        bundle.unwrap_or(&[]),
+                        Default::default(),
+                    ),
+                    &mut live,
+                ),
+            }
             .map_err(|error| match error {
                 NodeWorkspaceRefusal::WorkspacePublication(source) => admission_error(*source),
                 _ => ApiError::unknown(),

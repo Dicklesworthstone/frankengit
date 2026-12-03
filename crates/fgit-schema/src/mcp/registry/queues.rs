@@ -416,13 +416,13 @@ const WRITE_OUTPUT: &[McpField] = &[
     output(
         "action",
         "string",
-        "enqueue, dequeue, reorder, refresh, land or land-candidate.",
+        "enqueue, dequeue, reorder, refresh, land, land-candidate or land-squash.",
         Some(14),
     ),
     output(
         "proposed_action",
         "object",
-        "Original action and immutable guards, including exact PR/source/target/policy coordinates where applicable. Land names fast-forward-only; land-candidate names merge-commit and preserves the base/candidate OIDs. Contains no refreshed guards, uploaded bytes or client key.",
+        "Original action and immutable guards, including exact PR/source/target/policy coordinates where applicable. Land names fast-forward-only; land-candidate names merge-commit; land-squash names squash. Both candidate actions preserve the base/candidate OIDs. Contains no refreshed guards, uploaded bytes or client key.",
         None,
     ),
     output(
@@ -842,5 +842,54 @@ pub(super) const LAND_CANDIDATE: McpToolEntry = McpToolEntry {
         ],
         "fg queue land-candidate",
         "POST /{repository}/api/v1/queues/{number}/land-candidate",
+    )
+};
+
+pub(super) const LAND_SQUASH: McpToolEntry = McpToolEntry {
+    capability: CapabilityRequirement::PREPARE_PUBLICATION,
+    ..write_entry(
+        "frankengit_queue_land_squash",
+        "Land one exact single-parent squash queue-head candidate through native quarantine and canonical admission. Requires independent --allow-queue-landings plus the trusted-local launch principal and incarnation; queue management, source preparation and ordinary merge grants do not imply it. The sole parent must be the exact target tip. Exact queue/PR versions, policy epoch and source/target/base/candidate OIDs remain immutable. Current protected-ref, required-queue, review and required-check rules apply. One decision atomically moves the target, merges the PR and advances the queue twice. No method fallback, caller actor or check evidence is accepted. Squash uses its own sealed request; a two-parent candidate or a key sealed for another method cannot substitute. The bounded inline bundle is at most 24 KiB. Retry identical coordinates and key after uncertainty; omitted or empty chunks recover an already terminal outcome before intake, and otherwise cannot publish without valid objects. The authenticated HTTP counterpart retains its independent queues-land and reference-write ceilings.",
+        &[
+            NUMBER,
+            VERSION,
+            KEY,
+            INCARNATION,
+            FORMAT,
+            TARGET,
+            TARGET_HEX,
+            PULL,
+            PULL_VERSION,
+            SOURCE,
+            SOURCE_HEX,
+            SOURCE_TIP,
+            TARGET_TIP,
+            POLICY_EPOCH,
+            selector(
+                "merge_base",
+                "Exact nonzero native merge-base OID in the launch format. It is verified against native ancestry; never recomputed to refresh this request.",
+                true,
+                64,
+                NATIVE_OID,
+            ),
+            selector(
+                "candidate_commit",
+                "Exact nonzero single-parent squash candidate OID in the launch format, distinct from source, target and merge base. The native bundle must prove this commit, its sole target-tip parent and its closure.",
+                true,
+                64,
+                NATIVE_OID,
+            ),
+            McpField {
+                name: "bundle_hex_chunks",
+                field_type: "array",
+                classification: FieldClassification::UntrustedContent,
+                description: "Optional ordered inline bundle: at most three nonempty lowercase hexadecimal chunks of at most 8192 decoded bytes each, 24576 decoded bytes total. Omit or use [] to recover a known terminal outcome using the original immutable coordinates and key. Invalid or missing unknown-operation bytes cannot publish and return uncertainty rather than asserting rollback.",
+                required: false,
+                max_bytes: None,
+                pattern: None,
+            },
+        ],
+        "fg queue land-squash",
+        "POST /{repository}/api/v1/queues/{number}/land-squash",
     )
 };

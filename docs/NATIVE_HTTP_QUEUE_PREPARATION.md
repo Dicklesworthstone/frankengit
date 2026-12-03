@@ -1,7 +1,8 @@
 # Prepare an exact queue-head candidate over HTTP
 
-`POST {REPO_URL}/api/v1/queues/{number}/prepare` constructs a two-parent native
-merge candidate for the exact first PR in a queue. Queue order/version, the open
+`POST {REPO_URL}/api/v1/queues/{number}/prepare` constructs a native
+merge candidate for the exact first PR in a queue: two parents by default, or
+one target-tip parent with explicit `method=squash`. Queue order/version, the open
 PR and its version, both branches/tips, and policy epoch must agree at one
 authenticated authority head. This adds queue-aware selection to the existing
 HTTP candidate preparation and binary bundle transport.
@@ -10,12 +11,14 @@ Preparation is a read-only operation with a request body. It stages no objects,
 creates no transaction or idempotency binding, publishes no check or review,
 and changes neither refs nor queue/PR metadata. The downloaded artifact can be
 inspected and reviewed through the existing PR APIs. Actual publication uses
-the separately authorized queue `land-candidate` endpoint and its native guards.
+the separately authorized queue `land-candidate` or `land-squash` endpoint and
+its native guards, according to the selected method.
 
 For several ordered PRs against successive projected candidates, use the
 separate [queue-prefix preparation endpoint](NATIVE_HTTP_QUEUE_PREFIX_PREPARATION.md).
-That read-only profile returns construction artifacts without a batch landing
-template or publication authority.
+That read-only profile remains `merge-commit` only and rejects `method=squash`.
+It returns construction artifacts without a batch landing template or
+publication authority.
 
 ## Enable the endpoint and authorize reads
 
@@ -79,10 +82,12 @@ Optional `profile` defaults to `path-merge-v1`; explicit alternatives are
 `exact-renames-v1`, `builtin-attributes-v1`, `recursive-path-merge-v1`, and
 [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile selects
 bounded compact Myers line alignment without changing the pinned queue/PR
-subject or the two-parent requirement. The response echoes the profile.
-Optional `method` can only be `merge-commit`, also the default. Squash,
-fast-forward, automatic conflict resolution and arbitrary parent shapes are
-not queue preparation methods. The ordered parents are target then source.
+subject or selected parent shape. The response echoes the profile.
+Optional `method` defaults to `merge-commit`, whose ordered parents are target
+then source. Explicit `method=squash` constructs a candidate whose sole parent
+is the exact target tip. Fast-forward, automatic conflict resolution and
+arbitrary parent shapes are not preparation methods. Neither method changes
+the queue's exact selection, review requirements or publication grants.
 
 Obtain the queue and PR coordinates through their independent read APIs. The
 PR reviews read API exposes the current policy epoch under its own
@@ -136,11 +141,13 @@ Clean queue metadata also contains:
 
 | Field | Use |
 |---|---|
-| `landing.api_path` | `/api/v1/queues/{number}/land-candidate`, relative to the configured repository route. |
+| `landing.api_path` | `/api/v1/queues/{number}/land-candidate` for `merge-commit`, or `/api/v1/queues/{number}/land-squash` for `squash`, relative to the configured repository route. |
 | `landing.command_form` | Complete URL-encoded landing coordinates, including the original queue/PR/policy guards, actual incarnation, both refs as hex, tips, merge base and candidate commit. |
 
 Parse the multipart response as MIME and retain the exact binary bundle.
-Preserve `landing.command_form` unchanged alongside it. Generic PR inspection
+Preserve `landing.api_path` and `landing.command_form` unchanged alongside it.
+The landing method is fixed by that path; the command has no method override.
+Generic PR inspection
 or review does not replace the original queue version or authorize a different
 queue head. Changing deterministic metadata creates a different candidate that
 requires its own exact review/check evidence.

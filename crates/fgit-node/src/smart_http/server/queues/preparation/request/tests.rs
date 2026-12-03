@@ -36,6 +36,7 @@ fn original_queue_and_pull_guards_and_deterministic_metadata_survive_both_hash_d
         assert_eq!(command.metadata.timestamp, 17);
         assert_eq!(command.metadata.message, "Exact 🦀\n%2f".as_bytes());
         assert_eq!(command.profile, MergeProfile::PathMergeV1);
+        assert_eq!(command.style, MergeCommitStyle::TwoParent);
         assert_eq!(
             parse(bytes.as_bytes(), format, incarnation()).unwrap(),
             command
@@ -73,13 +74,15 @@ fn opt_in_profiles_keep_exact_queue_and_pull_coordinates() {
             )
             .unwrap();
             assert_eq!(selected, expected);
-            assert!(
+            expected.style = MergeCommitStyle::Squash;
+            assert_eq!(
                 parse(
                     format!("{bytes}&profile={name}&method=squash").as_bytes(),
                     format,
                     incarnation(),
                 )
-                .is_err()
+                .unwrap(),
+                expected
             );
         }
     }
@@ -157,7 +160,7 @@ fn missing_guards_overrides_stale_incarnation_and_unsupported_methods_fail_befor
         "candidate_commit=forged",
         "merge_base=forged",
         "expected_version=7",
-        "method=squash",
+        "method=rebase",
         "method=fast-forward",
         "profile=rename-similarity-v1",
     ] {

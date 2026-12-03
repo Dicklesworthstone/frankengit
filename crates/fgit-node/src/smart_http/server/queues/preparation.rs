@@ -50,7 +50,7 @@ pub(super) fn execute(
     let prepared = drive_request_while(
         node,
         &context,
-        node.prepare_queue_head_bundle_with_profile_in(
+        node.prepare_queue_head_bundle_with_options_in(
             &context,
             number,
             command.expected_version,
@@ -59,6 +59,7 @@ pub(super) fn execute(
             &command.metadata,
             PreparationLimits::default(),
             command.profile,
+            command.style,
         ),
         &mut live,
     )
@@ -67,6 +68,7 @@ pub(super) fn execute(
         node,
         prepared,
         command.profile,
+        command.style,
         usize::try_from(maximum_response).unwrap_or(usize::MAX),
         &mut live,
     )

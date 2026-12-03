@@ -34,9 +34,11 @@ authentication and protected-ref rules.
 Every command requires `--trusted-local`. The operator supplies the principal
 for writes; this is the existing explicit operator-asserted authentication
 profile, not a remote credential or an agent capability. Authenticated remote
-membership management, fast-forward landing and two-parent candidate landing
-are available through the separately scoped [HTTP queue API](NATIVE_HTTP_QUEUES.md).
-Squash queue landing is currently exposed by the trusted-local CLI and native API. The candidate endpoint
+membership management, fast-forward landing, two-parent candidate landing and
+squash candidate landing are available through the separately scoped
+[HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land either
+candidate method through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
+Each candidate endpoint
 accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
 
@@ -60,7 +62,7 @@ Ordinary receive, imports, branch changes, workspace/rebase publication and
 ordinary PR merges cannot supply queue authority. Only a validated canonical
 queue landing at the selected repository basis can satisfy the requirement.
 The `land`, `land-candidate` and explicit `land-squash` paths can qualify.
-The first two also have authenticated HTTP counterparts. Any native queue targeting that exact branch can qualify, but only
+All three have authenticated HTTP counterparts. Any native queue targeting that exact branch can qualify, but only
 its current head may land. Queue membership, a synthetic-looking event batch,
 a successful local workflow journal or a caller-supplied receipt is insufficient.
 
@@ -452,8 +454,13 @@ The native preparation API is
 `prepare_queue_head_bundle_with_options_in(..., profile, MergeCommitStyle::Squash)`;
 existing preparation wrappers retain their two-parent default. Native publication
 uses `QueueSquashLandingCommand` and `receive_queue_squash_bundle_in`.
-The HTTP/MCP queue adapters and automatic queue watcher retain their existing
-merge methods in this slice.
+HTTP preparation accepts `method=squash` and returns the exact
+`/api/v1/queues/{number}/land-squash` handoff. MCP preparation accepts
+`method: "squash"` and returns `frankengit_queue_land_squash`. Both use the
+existing independent queue-landing grant and the same native command. Retain
+the returned route/tool with the original guards and key for outcome recovery.
+Automatic queue watchers and multi-PR prefix preparation retain their existing
+merge-commit method; this explicit single-head path does not change their policy.
 
 ## Retry and recovery
 

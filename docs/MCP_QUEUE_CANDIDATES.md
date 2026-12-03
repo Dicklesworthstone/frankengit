@@ -1,8 +1,9 @@
 # Exact queue-head candidates over MCP
 
 `frankengit_source_candidate` with `operation: "prepare_queue_merge"` constructs
-an unpublished two-parent merge for the exact first PR in a canonical merge
-queue. It validates the queue, PR, branch tips and policy at one authenticated
+an unpublished merge for the exact first PR in a canonical merge queue: two
+parents by default, or one target-tip parent with explicit `method: "squash"`.
+It validates the queue, PR, branch tips and policy at one authenticated
 snapshot. A clean result supplies separate inspection, review and queue-landing
 arguments for that same candidate.
 
@@ -36,7 +37,7 @@ applies, including hiding a complete queue when one of its sources is hidden.
 | Queue preparation | `--allow-source --allow-pulls --allow-queues` | Supply the exact queue and PR subject plus explicit commit metadata. |
 | Candidate inspection | `--allow-source --allow-pulls` | Submit the returned `inspection_arguments` to `frankengit_source_candidate`. |
 | Candidate review | `--allow-review-writes` | Submit `candidate_arguments` to `frankengit_pull_review` with an independently chosen decision, reviewer version and original key. |
-| Queue landing | `--allow-queue-landings` | Submit the original queue `publication_arguments` to `frankengit_queue_land_candidate` with a caller-owned original key. |
+| Queue landing | `--allow-queue-landings` | Submit the original queue `publication_arguments` to the returned `publication_tool`: `frankengit_queue_land_candidate` or `frankengit_queue_land_squash`, with a caller-owned original key. |
 | Outcome recovery | `--allow-outcomes` | Query `frankengit_transaction_outcome` with the original key. |
 
 Refresh, review, landing and outcome sessions require the launch-bound `--principal` and
@@ -74,9 +75,12 @@ positive canonical decimal string of Unix seconds, at most `i64::MAX`.
 These fields determine native commit bytes; they confer no approval or actor
 identity.
 
-`method` defaults to `merge-commit`, the only accepted queue preparation method.
-The candidate records target then source as its two ordered parents. Squash and
-fast-forward selectors are refused. `merge_profile` defaults to `path-merge-v1`;
+`method` defaults to `merge-commit`, which records target then source as two
+ordered parents. Explicit `method: "squash"` records only the exact target tip
+as parent and returns `frankengit_queue_land_squash` as its publication tool.
+Fast-forward and unknown method selectors are refused. Both methods retain
+the same exact subject, independent grants and required review/check rules.
+`merge_profile` defaults to `path-merge-v1`;
 the explicit alternatives are `exact-renames-v1`, `builtin-attributes-v1`,
 `recursive-path-merge-v1`, and
 [`compact-path-merge-v1`](NATIVE_COMPACT_MERGE.md). The compact profile uses
@@ -140,7 +144,8 @@ digest and byte count. Its `candidate_available` field is true.
    `idempotency_key`, plus any decision-required reason. The template identifies
    the PR and exact candidate, not a queue management command.
 3. **Land:** Retain the preparation's original `publication_arguments` and
-   `publication_tool: "frankengit_queue_land_candidate"`. An independently
+   `publication_tool`: `frankengit_queue_land_candidate` for `merge-commit`, or
+   `frankengit_queue_land_squash` for `squash`. An independently
    authorized landing session adds its own `idempotency_key` and submits those
    arguments unchanged.
 
@@ -164,6 +169,9 @@ The queue landing template intentionally renames the preparation coordinates:
 It also preserves exact branch bytes, source/target/base/candidate OIDs, actual
 repository incarnation, object format and original bundle chunks. It contains
 no retry key, `method`, reviewer identity, required reviewer list or check claim.
+The two landing tools have distinct sealed method identities. A single-parent
+candidate cannot use the two-parent tool, a two-parent candidate cannot use the
+squash tool, and an original retry key cannot be reused to switch methods.
 Current canonical review/check/protected-ref and required-queue rules still
 apply at admission. One committed landing moves the target, records the PR
 merge and advances the queue twice in a single repository decision.
