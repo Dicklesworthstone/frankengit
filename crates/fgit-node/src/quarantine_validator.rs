@@ -25,8 +25,8 @@ use fgit_chronicle::PublicationBasis;
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, ParsedObject};
 use fgit_object_fabric::fabric::{StoreRefusal, VerifiedObject as FabricObject};
 use fgit_pack::{
-    CachedResolver, Deadline, ExternalBaseLookup, ObjectId, PackError, PackLimits, PackObject,
-    ParsedDeltaBase, QuarantinedPack, ResolutionBudget, verify_native_object_structure,
+    CachedResolver, Deadline, ExternalBaseLookup, ObjectId, PackError, PackLimits, ParsedDeltaBase,
+    QuarantinedPack, ResolutionBudget, verify_native_object_structure,
 };
 #[cfg(test)]
 use fgit_types::GitHashAlgorithm;
@@ -496,6 +496,7 @@ impl ProductionQuarantineValidator<'_> {
         ))
     }
 
+    #[cfg(test)]
     fn identify_resolved_object(
         &self,
         object_type: ObjectType,
@@ -511,16 +512,42 @@ impl ProductionQuarantineValidator<'_> {
         .map_err(|error| map_pack_error(PackError::ObjectParse(error)))
     }
 
-    /// Reconstructs and verifies every pack-local object identity before a
-    /// `REF_DELTA` is classified as external.
+    /// Checks structure after the resolver established the exact native
+    /// identity. Blobs have no structural fields; avoid copying or hashing
+    /// their potentially large body a second time.
+    fn parse_identified_object(
+        &self,
+        object_type: ObjectType,
+        body: &[u8],
+    ) -> Result<Option<ParsedObject>, RefusalCode> {
+        if object_type == ObjectType::Blob {
+            if body.len() > self.parse_limits.max_object_bytes {
+                return Err(map_pack_error(PackError::ObjectParse(
+                    fgit_git_object::ObjectError::ObjectTooLarge {
+                        limit: self.parse_limits.max_object_bytes,
+                    },
+                )));
+            }
+            return Ok(None);
+        }
+        fgit_git_object::parse_object_body(
+            object_type,
+            body,
+            AcceptanceProfile::GitCompatibleImport,
+            &self.parse_limits,
+        )
+        .map(Some)
+        .map_err(|error| map_pack_error(PackError::ObjectParse(error)))
+    }
+
+    /// Reconstructs and verifies every pack-local object identity before an
+    /// unresolved `REF_DELTA` is classified as a missing external base.
     ///
-    /// The pack format carries a REF base identity but no trusted offset index.
-    /// Direct and OFS-rooted entries establish identities first; each bounded
-    /// pass adds only identities reconstructed through the typed resolver. A
-    /// subsequent pass may therefore resolve a `REF_DELTA` whose base was just
-    /// proven pack-local. The number of passes is capped by the existing delta
-    /// depth bound plus the direct-entry pass, and one `ResolutionBudget`
-    /// charges the entire discovery operation.
+    /// One resolver retains native-verified identities and its bounded byte
+    /// cache across discovery passes. A later REF in the same pass can use a
+    /// base just verified, while forward references wait for a bounded later
+    /// pass. The existing delta depth bound caps the number of passes, and one
+    /// `ResolutionBudget` charges the entire discovery operation.
     fn verified_pack_objects(
         &self,
         pack: &QuarantinedPack,
@@ -581,96 +608,92 @@ impl ProductionQuarantineValidator<'_> {
             return Ok((BTreeMap::new(), BTreeMap::new()));
         }
         let mut cache_spool = ObjectSpool::new(self.node.storage_root());
-        let mut objects = pack
+        let objects = pack
             .clone()
             .into_scalar_objects(|_| None)
             .map_err(pack_refusal)?;
         let mut verified = BTreeMap::new();
         let mut ids_at_offset = BTreeMap::new();
-        // Each resolved identity is written back by offset. Finding its object
-        // by scanning made every pass quadratic in the pack (frankengit-eq4h);
-        // the first object at an offset is the one the scan found.
-        let mut positions = BTreeMap::new();
-        for (position, object) in objects.iter().enumerate() {
-            positions
-                .entry(pack_object_offset(object))
-                .or_insert(position);
+        let mut pack_resolver = if self.recent_resolver_results {
+            CachedResolver::with_resident_recency(
+                &objects,
+                bases,
+                &self.pack_limits,
+                &mut cache_spool,
+                self.resident.resolver,
+                deadline,
+            )
+        } else {
+            CachedResolver::with_spill(
+                &objects,
+                bases,
+                &self.pack_limits,
+                &mut cache_spool,
+                self.resident.resolver,
+                deadline,
+            )
+        }
+        .map_err(pack_refusal)?;
+        if cold_custody && self.recent_resolver_results {
+            pack_resolver
+                .prepare_ascending_ofs_restoration(budget, deadline)
+                .map_err(pack_refusal)?;
         }
 
         for _ in 0..=self.pack_limits.max_delta_depth {
             checkpoint(deadline)?;
-            let mut newly_resolved = Vec::new();
-            {
-                let mut pack_resolver = if self.recent_resolver_results {
-                    CachedResolver::with_resident_recency(
-                        &objects,
-                        bases,
-                        &self.pack_limits,
-                        &mut cache_spool,
-                        self.resident.resolver,
-                        deadline,
-                    )
-                } else {
-                    CachedResolver::with_spill(
-                        &objects,
-                        bases,
-                        &self.pack_limits,
-                        &mut cache_spool,
-                        self.resident.resolver,
-                        deadline,
-                    )
+            let before = verified.len();
+            for entry in pack.entries() {
+                checkpoint(deadline)?;
+                if ids_at_offset.contains_key(&entry.offset) {
+                    continue;
                 }
-                .map_err(pack_refusal)?;
-                if cold_custody && self.recent_resolver_results {
-                    pack_resolver
-                        .prepare_ascending_ofs_restoration(budget, deadline)
-                        .map_err(pack_refusal)?;
-                }
-                for entry in pack.entries() {
-                    checkpoint(deadline)?;
-                    if ids_at_offset.contains_key(&entry.offset) {
-                        continue;
-                    }
-                    match pack_resolver.resolve_offset_typed_with_budget(
-                        entry.offset,
-                        budget,
-                        deadline,
-                    ) {
-                        Ok((object_type, body)) => {
-                            // Verified as resolved, so a pass never holds every
-                            // body it resolved (frankengit-88fk).
-                            let (id, parsed) = self.identify_resolved_object(object_type, &body)?;
-                            let std::collections::btree_map::Entry::Vacant(slot) =
-                                verified.entry(id)
-                            else {
-                                return Err(RefusalCode::PackFramingInvalid);
-                            };
-                            slot.insert(consume(id, object_type, body, parsed, budget, deadline)?);
-                            newly_resolved.push((entry.offset, id));
+                match pack_resolver.resolve_offset_identified_with_budget(
+                    entry.offset,
+                    self.node.object_format,
+                    budget,
+                    deadline,
+                ) {
+                    Ok(identified) => {
+                        // The resolver learned this ID from the exact typed
+                        // body. Current structure, scope and canonical checks
+                        // still precede publication through the consumer.
+                        let id = identified.identity();
+                        let object_type = identified.kind();
+                        let parsed =
+                            self.parse_identified_object(object_type, identified.body())?;
+                        let std::collections::btree_map::Entry::Vacant(slot) = verified.entry(id)
+                        else {
+                            return Err(RefusalCode::PackFramingInvalid);
+                        };
+                        slot.insert(consume(
+                            id,
+                            object_type,
+                            identified.into_body(),
+                            parsed,
+                            budget,
+                            deadline,
+                        )?);
+                        if ids_at_offset.insert(entry.offset, id).is_some() {
+                            return Err(RefusalCode::PackFramingInvalid);
                         }
-                        // The base may be a pack-local entry whose native ID
-                        // is established in this or a later bounded pass.
-                        Err(PackError::MissingDeltaBase) => {}
-                        Err(error) => return Err(pack_refusal(error)),
                     }
+                    // Only a missing base is deferred. Previously discovered
+                    // identities and reconstructed bytes survive this pass.
+                    Err(PackError::MissingDeltaBase) => {}
+                    // Duplicate native bodies had this framing refusal before
+                    // discovery moved into the resolver; preserve that surface.
+                    Err(PackError::DuplicateObjectId) => {
+                        return Err(RefusalCode::PackFramingInvalid);
+                    }
+                    Err(error) => return Err(pack_refusal(error)),
                 }
-            }
-
-            if newly_resolved.is_empty() {
-                break;
-            }
-            for (offset, id) in newly_resolved {
-                if ids_at_offset.insert(offset, id).is_some() {
-                    return Err(RefusalCode::PackFramingInvalid);
-                }
-                let pack_object = positions
-                    .get(&offset)
-                    .and_then(|position| objects.get_mut(*position))
-                    .ok_or(RefusalCode::PackFramingInvalid)?;
-                set_pack_object_id(pack_object, id);
             }
             if verified.len() == pack.entries().len() {
                 return Ok((verified, ids_at_offset));
+            }
+            if verified.len() == before {
+                break;
             }
         }
 
@@ -892,23 +915,6 @@ impl OneNode {
             resident: ResidentBudgets::DEFAULT,
             recent_resolver_results: false,
         })
-    }
-}
-
-const fn pack_object_offset(object: &PackObject) -> u64 {
-    match object {
-        PackObject::Base { offset, .. }
-        | PackObject::TypedBase { offset, .. }
-        | PackObject::Delta(fgit_pack::DeltaObject { offset, .. }) => *offset,
-    }
-}
-
-const fn set_pack_object_id(object: &mut PackObject, id: GitOid) {
-    match object {
-        PackObject::Base { id: slot, .. } | PackObject::TypedBase { id: slot, .. } => {
-            *slot = Some(id);
-        }
-        PackObject::Delta(delta) => delta.id = Some(id),
     }
 }
 

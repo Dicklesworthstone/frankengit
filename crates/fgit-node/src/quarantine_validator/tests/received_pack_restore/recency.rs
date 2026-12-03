@@ -6,7 +6,7 @@ use super::*;
 // The production writer's entry-header helper is private. Construct the two
 // fixture entry kinds independently; the native pack reader verifies them.
 fn append_entry_header(type_code: u8, mut size: usize, output: &mut Vec<u8>) {
-    assert!(matches!(type_code, 3 | 6));
+    assert!(matches!(type_code, 3 | 6 | 7));
     output.push((type_code << 4) | u8::try_from(size & 0x0f).unwrap());
     size >>= 4;
     while size != 0 {
@@ -132,12 +132,17 @@ fn cold_restore_accounts_for_completed_canonical_reads_before_later_delta_work_r
 }
 
 fn retained_history(node: &OneNode) -> History {
+    retained_history_with_references(node, false)
+}
+
+fn retained_history_with_references(node: &OneNode, use_ref_deltas: bool) -> History {
     let depth = 24;
     let mut raw = b"PACK".to_vec();
     raw.extend(2_u32.to_be_bytes());
     raw.extend(u32::try_from(depth + 1).unwrap().to_be_bytes());
     let mut body = vec![b'h'; 2048];
     let mut previous_offset = 0;
+    let mut previous_id: Option<GitOid> = None;
     let mut hints = Vec::new();
     for index in 0..=depth {
         let offset = raw.len();
@@ -147,13 +152,18 @@ fn retained_history(node: &OneNode) -> History {
         } else {
             let next = u8::try_from(index).unwrap();
             let delta = append_delta(body.len(), next);
-            append_entry_header(6, delta.len(), &mut raw);
-            raw.extend(ofs_distance(offset - previous_offset));
+            append_entry_header(if use_ref_deltas { 7 } else { 6 }, delta.len(), &mut raw);
+            if use_ref_deltas {
+                raw.extend(previous_id.unwrap().as_bytes());
+            } else {
+                raw.extend(ofs_distance(offset - previous_offset));
+            }
             raw.extend(zlib_stored(&delta));
             body.push(next);
         }
         previous_offset = offset;
         let placed = node.put_git_object(ObjectType::Blob, body.clone()).unwrap();
+        previous_id = Some(placed.identity());
         hints.push(VerifiedReceivedObject {
             id: placed.identity(),
             kind: ObjectType::Blob,
@@ -198,73 +208,81 @@ fn retained_history(node: &OneNode) -> History {
 #[test]
 fn cold_history_recovers_within_the_original_envelope_and_keeps_all_integrity_gates() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let (_scratch, node) = node_for(format);
-        let history = retained_history(&node);
-        let validator = || {
-            ProductionQuarantineValidator::new(
-                &node,
-                selected_closure(history.authorized.clone()),
-                history.limits.clone(),
-                ParseLimits {
-                    max_object_bytes: history.limits.max_object_bytes,
-                    tree_reference_bytes: format.digest_len(),
-                    ..ParseLimits::default()
-                },
-            )
-            .with_resident_budgets(0, history.limits.max_cached_bytes)
-        };
-        let restore = |validator: &ProductionQuarantineValidator<'_>,
-                       authorized: &BTreeSet<GitOid>| {
-            validator.restore_received_pack(
-                &history.pack,
-                &history.hints,
-                authorized,
-                &mut ResolutionBudget::new(),
-                &mut || true,
-            )
-        };
+        for use_ref_deltas in [false, true] {
+            let (_scratch, node) = node_for(format);
+            let history = retained_history_with_references(&node, use_ref_deltas);
+            let validator = || {
+                ProductionQuarantineValidator::new(
+                    &node,
+                    selected_closure(history.authorized.clone()),
+                    history.limits.clone(),
+                    ParseLimits {
+                        max_object_bytes: history.limits.max_object_bytes,
+                        tree_reference_bytes: format.digest_len(),
+                        ..ParseLimits::default()
+                    },
+                )
+                .with_resident_budgets(0, history.limits.max_cached_bytes)
+            };
+            let restore = |validator: &ProductionQuarantineValidator<'_>,
+                           authorized: &BTreeSet<GitOid>| {
+                validator.restore_received_pack(
+                    &history.pack,
+                    &history.hints,
+                    authorized,
+                    &mut ResolutionBudget::new(),
+                    &mut || true,
+                )
+            };
 
-        assert!(matches!(
-            restore(&validator(), &history.authorized),
-            Err(RefusalCode::ResourceBudgetExceeded)
-        ));
-        let recent = validator().for_received_pack_restoration();
-        drop(restore(&recent, &history.authorized).unwrap().unwrap());
-        assert_eq!(node.received_pack_cache().retained_entries(), 0);
+            assert!(matches!(
+                restore(&validator(), &history.authorized),
+                Err(RefusalCode::ResourceBudgetExceeded)
+            ));
+            let recent = validator().for_received_pack_restoration();
+            drop(restore(&recent, &history.authorized).unwrap().unwrap());
+            assert_eq!(node.received_pack_cache().retained_entries(), 0);
 
-        // Previously canonical metadata cannot widen the current upload.
-        let mut restricted = history.authorized.clone();
-        restricted.remove(&history.hints[0].id);
-        assert!(restore(&recent, &restricted).unwrap().is_none());
+            // Previously canonical metadata cannot widen the current upload.
+            let mut restricted = history.authorized.clone();
+            restricted.remove(&history.hints[0].id);
+            assert!(restore(&recent, &restricted).unwrap().is_none());
 
-        // Retention shortcuts must not hide the actual native chain depth.
-        let mut shallower = validator().for_received_pack_restoration();
-        shallower.pack_limits.max_delta_depth = history.depth - 1;
-        assert!(restore(&shallower, &history.authorized).unwrap().is_none());
+            // Retention shortcuts must not hide the actual native chain depth.
+            let mut shallower = validator().for_received_pack_restoration();
+            shallower.pack_limits.max_delta_depth = history.depth - 1;
+            assert!(restore(&shallower, &history.authorized).unwrap().is_none());
 
-        // The expanded body is still reread and checked against its original
-        // commitment even though the full history's compressed bytes survive.
-        let path = stored_path(&node, history.hints[0].id);
-        let original = fs::read(&path).unwrap();
-        let mut corrupt = original.clone();
-        *corrupt.last_mut().unwrap() ^= 1;
-        fs::write(&path, &corrupt).unwrap();
-        assert!(restore(&recent, &history.authorized).unwrap().is_none());
-        assert_eq!(fs::read(&path).unwrap(), corrupt);
-        assert_eq!(node.received_pack_cache().retained_entries(), 0);
-        fs::write(&path, original).unwrap();
+            // Native identity discovery does not bypass the parser's independent
+            // object bound, including its no-copy blob path.
+            let mut smaller = validator().for_received_pack_restoration();
+            smaller.parse_limits.max_object_bytes = history.limits.max_object_bytes - 1;
+            assert!(restore(&smaller, &history.authorized).unwrap().is_none());
 
-        let pending = restore(&recent, &history.authorized).unwrap().unwrap();
-        assert_eq!(node.received_pack_cache().retained_entries(), 0);
-        pending.commit();
-        let keys: Vec<_> = history.hints.iter().copied().map(key).collect();
-        let reused = node
-            .received_pack_cache()
-            .try_reuse(&keys, &history.limits, true, &mut || true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reused.receipt().maximum_delta_depth(), history.depth);
-        assert_eq!(reused.into_bytes().unwrap(), history.raw);
-        node.shutdown().unwrap();
+            // The expanded body is still reread and checked against its original
+            // commitment even though the full history's compressed bytes survive.
+            let path = stored_path(&node, history.hints[0].id);
+            let original = fs::read(&path).unwrap();
+            let mut corrupt = original.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            fs::write(&path, &corrupt).unwrap();
+            assert!(restore(&recent, &history.authorized).unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+            assert_eq!(node.received_pack_cache().retained_entries(), 0);
+            fs::write(&path, original).unwrap();
+
+            let pending = restore(&recent, &history.authorized).unwrap().unwrap();
+            assert_eq!(node.received_pack_cache().retained_entries(), 0);
+            pending.commit();
+            let keys: Vec<_> = history.hints.iter().copied().map(key).collect();
+            let reused = node
+                .received_pack_cache()
+                .try_reuse(&keys, &history.limits, true, &mut || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reused.receipt().maximum_delta_depth(), history.depth);
+            assert_eq!(reused.into_bytes().unwrap(), history.raw);
+            node.shutdown().unwrap();
+        }
     }
 }

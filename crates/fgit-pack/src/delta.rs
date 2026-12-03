@@ -6,6 +6,9 @@ use crate::{
     Deadline, EntryKind, ObjectId, PackError, PackLimits, checkpoint, object_type_from_base_entry,
 };
 
+mod identified;
+#[cfg(test)]
+mod identified_tests;
 mod ofs_restoration;
 #[cfg(test)]
 mod resident_recency_tests;
@@ -346,6 +349,7 @@ where
                 Ok(TypedResolution {
                     object_type,
                     bytes: copy_bytes(data, deadline)?,
+                    chain_depth: 0,
                 })
             }
             PackObject::Delta(delta) => {
@@ -380,7 +384,15 @@ where
                         )
                         .and_then(|bytes| {
                             accounting.add_expanded(bytes.len(), self.limits)?;
-                            Ok(TypedResolution { object_type, bytes })
+                            Ok(TypedResolution {
+                                object_type,
+                                bytes,
+                                chain_depth: base.chain_depth.checked_add(1).ok_or(
+                                    PackError::IntegerOverflow {
+                                        context: "delta depth",
+                                    },
+                                )?,
+                            })
                         })
                     }
                     Err(error) => Err(error),
@@ -448,6 +460,7 @@ where
                     Ok(TypedResolution {
                         object_type,
                         bytes: copy_bytes(external, deadline)?,
+                        chain_depth: 0,
                     })
                 } else if self.external_bases.lookup(id).is_some() {
                     Err(PackError::UntypedExternalDeltaBase)
@@ -530,6 +543,8 @@ where
 struct TypedResolution {
     object_type: ObjectType,
     bytes: Vec<u8>,
+    /// Number of delta edges from this object to its typed base root.
+    chain_depth: usize,
 }
 
 /// Where a [`CachedResolver`] keeps cached entries past its resident budget
@@ -633,11 +648,13 @@ pub struct CachedResolver<'objects, 'lookup, L, S = ResidentCache> {
     spill: S,
     recency: Option<ResidentRecency>,
     ofs_restoration: Option<ofs_restoration::OfsRestoration>,
+    discovered: Option<identified::DiscoveredIdentities<'objects>>,
 }
 
 struct CacheEntry {
     stored: StoredBytes,
     object_type: Option<ObjectType>,
+    chain_depth: usize,
     older: Option<u64>,
     newer: Option<u64>,
 }
@@ -712,6 +729,7 @@ where
             spill,
             recency: None,
             ofs_restoration: None,
+            discovered: None,
         })
     }
 
@@ -829,13 +847,13 @@ where
     ) -> Result<(ObjectType, Vec<u8>), PackError> {
         self.ofs_restoration = None;
         let object = self
-            .scalar
-            .find_by_id(id, &mut budget.accounting, deadline)?
+            .find_typed_by_id(id, &mut budget.accounting, deadline)?
             .ok_or(PackError::MissingDeltaBase)?;
         let object = clone_pack_object(object, deadline)?;
         let mut stack = Vec::new();
         let resolved =
             self.resolve_object_typed(&object, 0, &mut stack, &mut budget.accounting, deadline)?;
+        self.verify_discovered(id, &resolved, &mut budget.accounting, deadline)?;
         Ok((resolved.object_type, resolved.bytes))
     }
 
@@ -848,7 +866,7 @@ where
         deadline: &mut impl Deadline,
     ) -> Result<Vec<u8>, PackError> {
         checkpoint(deadline)?;
-        if let Some((length, _)) = self.cached(object.offset()) {
+        if let Some((length, _, _)) = self.cached(object.offset()) {
             // Expanded bytes were charged when this offset was first resolved
             // (frankengit-rpqx); the hit charges only the copy it performs
             // (frankengit-z6rb).
@@ -898,7 +916,7 @@ where
                 Ok(result)
             }
         }?;
-        self.cache(object.offset(), &result, None, deadline)?;
+        self.cache(object.offset(), &result, None, 0, deadline)?;
         Ok(result)
     }
 
@@ -911,17 +929,36 @@ where
         deadline: &mut impl Deadline,
     ) -> Result<TypedResolution, PackError> {
         checkpoint(deadline)?;
-        if let Some((length, Some(object_type))) = self.cached(object.offset()) {
+        if stack.contains(&object.offset()) {
+            return Err(PackError::DeltaCycle);
+        }
+        if let Some((length, Some(object_type), chain_depth)) = self.cached(object.offset()) {
+            // A warm parent still contributes its full delta ancestry. Without
+            // this witness, resolving a chain in pack order bypassed the depth
+            // limit whenever its immediate parent was already cached.
+            let total_depth = depth
+                .checked_add(chain_depth)
+                .ok_or(PackError::IntegerOverflow {
+                    context: "delta depth",
+                })?;
+            if total_depth > self.scalar.limits.max_delta_depth {
+                return Err(PackError::DeltaDepthLimit {
+                    depth: self.scalar.limits.max_delta_depth.checked_add(1).ok_or(
+                        PackError::IntegerOverflow {
+                            context: "delta depth",
+                        },
+                    )?,
+                    limit: self.scalar.limits.max_delta_depth,
+                });
+            }
             // Expanded bytes are charged once, at first resolution
             // (frankengit-rpqx); the hit charges only its copy (frankengit-z6rb).
             accounting.add_work(length, self.scalar.limits)?;
             return Ok(TypedResolution {
                 object_type,
                 bytes: self.cached_copy(object.offset(), deadline)?,
+                chain_depth,
             });
-        }
-        if stack.contains(&object.offset()) {
-            return Err(PackError::DeltaCycle);
         }
         let resolved = match object {
             PackObject::Base { .. } => return Err(PackError::UntypedInPackBase),
@@ -932,6 +969,7 @@ where
                 TypedResolution {
                     object_type,
                     bytes: copy_bytes(data, deadline)?,
+                    chain_depth: 0,
                 }
             }
             PackObject::Delta(delta) => {
@@ -968,7 +1006,15 @@ where
                         )
                         .and_then(|bytes| {
                             accounting.add_expanded(bytes.len(), self.scalar.limits)?;
-                            Ok(TypedResolution { object_type, bytes })
+                            Ok(TypedResolution {
+                                object_type,
+                                bytes,
+                                chain_depth: base.chain_depth.checked_add(1).ok_or(
+                                    PackError::IntegerOverflow {
+                                        context: "delta depth",
+                                    },
+                                )?,
+                            })
                         })
                     }
                     Err(error) => Err(error),
@@ -982,6 +1028,7 @@ where
             object.offset(),
             &resolved.bytes,
             Some(resolved.object_type),
+            resolved.chain_depth,
             deadline,
         )?;
         Ok(resolved)
@@ -1052,9 +1099,19 @@ where
                     Ok(TypedResolution {
                         object_type,
                         bytes: copy_bytes(external, deadline)?,
+                        chain_depth: 0,
                     })
                 } else if self.scalar.external_bases.lookup(id).is_some() {
                     Err(PackError::UntypedExternalDeltaBase)
+                } else if let Some(object) = self.find_discovered(id, accounting, deadline)? {
+                    // Newly verified identities fill only a missing-base
+                    // lookup. An existing authenticated thin base keeps its
+                    // original meaning when an equal local identity is learned.
+                    let object = clone_pack_object(object, deadline)?;
+                    let resolved =
+                        self.resolve_object_typed(&object, depth, stack, accounting, deadline)?;
+                    self.verify_discovered(id, &resolved, accounting, deadline)?;
+                    Ok(resolved)
                 } else {
                     Err(PackError::MissingDeltaBase)
                 }
@@ -1062,11 +1119,11 @@ where
         }
     }
 
-    /// The length and root type of one cached entry, wherever it lives.
-    fn cached(&self, offset: u64) -> Option<(usize, Option<ObjectType>)> {
+    /// Length, root type and delta depth of one cached entry, wherever it lives.
+    fn cached(&self, offset: u64) -> Option<(usize, Option<ObjectType>, usize)> {
         self.entries
             .get(&offset)
-            .map(|entry| (entry.stored.len(), entry.object_type))
+            .map(|entry| (entry.stored.len(), entry.object_type, entry.chain_depth))
     }
 
     /// A copy of one cached entry's bytes, from memory or from the spill.
@@ -1096,10 +1153,11 @@ where
         offset: u64,
         bytes: &[u8],
         object_type: Option<ObjectType>,
+        chain_depth: usize,
         deadline: &mut impl Deadline,
     ) -> Result<(), PackError> {
         if self.recency.is_some() {
-            return self.cache_recent(offset, bytes, object_type, deadline);
+            return self.cache_recent(offset, bytes, object_type, chain_depth, deadline);
         }
         let required =
             self.cached_bytes
@@ -1114,6 +1172,7 @@ where
         if let Some(entry) = self.entries.get_mut(&offset) {
             if entry.object_type.is_none() {
                 entry.object_type = object_type;
+                entry.chain_depth = chain_depth;
             }
             return Ok(());
         }
@@ -1136,6 +1195,7 @@ where
             CacheEntry {
                 stored,
                 object_type,
+                chain_depth,
                 older: None,
                 newer: None,
             },
@@ -1220,6 +1280,7 @@ where
         offset: u64,
         bytes: &[u8],
         object_type: Option<ObjectType>,
+        chain_depth: usize,
         deadline: &mut impl Deadline,
     ) -> Result<(), PackError> {
         checkpoint(deadline)?;
@@ -1235,6 +1296,7 @@ where
         if let Some(entry) = self.entries.get_mut(&offset) {
             if entry.object_type.is_none() {
                 entry.object_type = object_type;
+                entry.chain_depth = chain_depth;
             }
             return self.touch_recent(offset);
         }
@@ -1270,6 +1332,7 @@ where
             CacheEntry {
                 stored: StoredBytes::Resident(copy),
                 object_type,
+                chain_depth,
                 older: recency.newest,
                 newer: None,
             },
