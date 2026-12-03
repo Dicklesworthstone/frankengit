@@ -5,6 +5,7 @@ use super::*;
 use fgit_node::source_retrieval::agent_context::document::{MCP_AGENT_PROFILE, PROFILE};
 use fgit_node::source_retrieval::authorization::SourceReadContext;
 use fgit_node::source_retrieval::context::ranked;
+use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
 use fgit_types::PrincipalId;
 
 pub(super) const NAME: &str = "frankengit_agent_context";
@@ -81,6 +82,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         &read,
         sponsor,
         string(args, "index_source")?,
+        retrieval::token_profile(args)?,
         string(args, "context_selection")? == Some(ranked::PROFILE),
         &value,
     )?;
@@ -92,6 +94,7 @@ fn validate_report(
     read: &SourceReadContext,
     sponsor_id: PrincipalId,
     index_source: Option<&str>,
+    token_profile: LexicalTokenProfile,
     ranked_selection: bool,
     value: &Value,
 ) -> Result<(), ToolError> {
@@ -121,7 +124,7 @@ fn validate_report(
     };
     let witness = authentication_witness(read);
     if report.get("type").and_then(Value::text) != Some("agent_context")
-        || report.get("schema_version").and_then(Value::unsigned) != Some(1)
+        || !token_profile_fields_match(report, token_profile)
         || report.get("profile").and_then(Value::text) != Some(profile)
         || report.get("read_only") != Some(&Value::Bool(true))
         || report.get("publication_authorized") != Some(&Value::Bool(false))
@@ -201,6 +204,26 @@ fn validate_report(
         }
     }
     Ok(())
+}
+
+fn token_profile_fields_match(report: &Object, profile: LexicalTokenProfile) -> bool {
+    if !retrieval::matches_token_profile(report, profile, Some(1), 2) {
+        return false;
+    }
+    let Some(request) = report.get("request").and_then(Value::object) else {
+        return false;
+    };
+    let Some(evidence) = report.get("retrieval_evidence").and_then(Value::object) else {
+        return false;
+    };
+    retrieval::matches_token_profile(request, profile, None, 2)
+        && retrieval::matches_token_profile(evidence, profile, None, 2)
+        && ["content_channel", "path_channel"].iter().all(|channel| {
+            evidence
+                .get(*channel)
+                .and_then(Value::object)
+                .is_some_and(|channel| retrieval::matches_token_profile(channel, profile, None, 2))
+        })
 }
 
 fn witness_fields_match(report: &Object, expected: Option<&Value>) -> bool {
@@ -332,6 +355,18 @@ mod tests {
         let mapped = fields(&permitted).unwrap();
         assert!(mapped.contains(&("term_hex".into(), "6167656e74".into())));
         assert!(mapped.contains(&("expires_after_secs".into(), "300".into())));
+        permitted.insert("token_profile".into(), text("unicode-word-postings-v1"));
+        assert!(
+            fields(&permitted)
+                .unwrap()
+                .contains(&("token_profile".into(), "unicode-word-postings-v1".into(),))
+        );
+        permitted.insert("token_profile".into(), text("unversioned-unicode"));
+        assert_eq!(
+            fields(&permitted).unwrap_err().code,
+            "unsupported_token_profile"
+        );
+        permitted.remove("token_profile");
         for field in [
             "sponsor",
             "principal",
@@ -391,6 +426,13 @@ mod tests {
             Value::Array(vec![text("raw-path-prefix"), text(ranked::PROFILE)])
         );
         assert_eq!(
+            properties["token_profile"].object().unwrap()["enum"],
+            Value::Array(vec![
+                text("ascii-word-postings-v1"),
+                text("unicode-word-postings-v1")
+            ])
+        );
+        assert_eq!(
             properties["expires_after_secs"].object().unwrap()["maximum"].unsigned(),
             Some(300)
         );
@@ -444,5 +486,68 @@ mod tests {
         }
         report.remove("request");
         assert!(!witness_fields_match(&report, Some(&witness)));
+    }
+
+    #[test]
+    fn unicode_semantics_bind_document_request_evidence_and_both_channels() {
+        let legacy = json::parse_with(
+            br#"{"schema_version":1,"request":{},"retrieval_evidence":{"content_channel":{},"path_channel":{}}}"#,
+            DOCUMENT_LIMITS,
+        ).unwrap();
+        assert!(token_profile_fields_match(
+            legacy.object().unwrap(),
+            LexicalTokenProfile::AsciiWordV1
+        ));
+        assert!(!token_profile_fields_match(
+            legacy.object().unwrap(),
+            LexicalTokenProfile::UnicodeWordV1
+        ));
+        let unicode = json::parse_with(
+            br#"{"schema_version":2,"token_profile":"unicode-word-postings-v1","request":{"schema_version":2,"token_profile":"unicode-word-postings-v1"},"retrieval_evidence":{"schema_version":2,"token_profile":"unicode-word-postings-v1","content_channel":{"schema_version":2,"token_profile":"unicode-word-postings-v1"},"path_channel":{"schema_version":2,"token_profile":"unicode-word-postings-v1"}}}"#,
+            DOCUMENT_LIMITS,
+        ).unwrap();
+        assert!(token_profile_fields_match(
+            unicode.object().unwrap(),
+            LexicalTokenProfile::UnicodeWordV1
+        ));
+        assert!(!token_profile_fields_match(
+            unicode.object().unwrap(),
+            LexicalTokenProfile::AsciiWordV1
+        ));
+        for path in [
+            &[][..],
+            &["request"][..],
+            &["retrieval_evidence"][..],
+            &["retrieval_evidence", "content_channel"][..],
+            &["retrieval_evidence", "path_channel"][..],
+        ] {
+            for field in ["schema_version", "token_profile"] {
+                let mut changed = unicode.clone();
+                let mut target = &mut changed;
+                for part in path {
+                    let Value::Object(fields) = target else {
+                        unreachable!()
+                    };
+                    target = fields.get_mut(*part).unwrap();
+                }
+                let Value::Object(fields) = target else {
+                    unreachable!()
+                };
+                fields.remove(field);
+                assert!(
+                    !token_profile_fields_match(
+                        changed.object().unwrap(),
+                        LexicalTokenProfile::UnicodeWordV1
+                    ),
+                    "{path:?} {field}"
+                );
+            }
+        }
+        let mut mislabeled = legacy.object().unwrap().clone();
+        mislabeled.insert("token_profile".into(), text("ascii-word-postings-v1"));
+        assert!(!token_profile_fields_match(
+            &mislabeled,
+            LexicalTokenProfile::AsciiWordV1
+        ));
     }
 }

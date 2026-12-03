@@ -4,6 +4,9 @@
 metadata and content/path posting segments with native blob validation, bounded
 conjunction queries, persistence and exact generation selection. This is a real
 index over supplied source documents, not a loop over the literal source scanner.
+An explicit `unicode-word-postings-v1` profile extends the same lifecycle with
+Unicode words and original byte lengths; see [Unicode source search](UNICODE_SOURCE_SEARCH.md).
+The ASCII behavior described below remains the default.
 It advances FG-032a without declaring symbol extraction, semantic ranking,
 progressive refinement or the complete search acceptance campaign finished.
 
@@ -118,7 +121,8 @@ Preparation and manifest decoding reject an omission inventory that cannot
 fit that allowance on its own, so it cannot publish an unqueryable generation.
 Source corruption, missing objects, host limits, exhausted aggregate budgets
 and cancellation remain errors, never omission reasons. This profile only
-permits the explicit per-file-size omission; oversized tokens still refuse.
+permits the explicit per-file-size omission. Oversized query tokens refuse;
+oversized source words are skipped whole, without indexing a truncated match.
 
 ## Persistence and generation lifecycle
 

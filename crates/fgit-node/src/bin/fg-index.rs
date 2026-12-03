@@ -3,7 +3,7 @@
 //! indexing rights, no repository is created, and no predecessor is refreshed.
 use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
 use fgit_forge::source_search::SearchLimits;
-use fgit_graph::lexical::{LexicalChannel, LexicalQuery, OMISSION_PROFILE};
+use fgit_graph::lexical::{LexicalChannel, LexicalQuery, LexicalTokenProfile};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::command_budget::OperatorDeadline;
 use fgit_node::{NodeConfig, NodeWorkspaceRefusal, OneNode};
@@ -19,10 +19,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF build genesis|INDEX_TOKEN\n\
+const USAGE: &str = "fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF build genesis|INDEX_TOKEN [--token-profile PROFILE]\n\
 fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF refresh INDEX_TOKEN\n\
 fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF recover CANDIDATE_TOKEN\n\
-fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF query content|path TOKEN [TOKEN ...]\n\
+fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF query content|path TOKEN [TOKEN ...] [--token-profile PROFILE]\n\
+PROFILE is ascii-word-postings-v1 (default) or unicode-word-postings-v1. Refresh preserves the existing profile.\n\
 Index tokens are alg:CODE:LOWERCASE_HEX, as printed by build and HTTP indexed search.\n\
 Open existing nodes only. Build/refresh require trusted local access and an explicit predecessor.";
 fn hex(bytes: &[u8]) -> String {
@@ -86,10 +87,11 @@ struct Command {
     repository: RepositoryId,
     format: GitHashAlgorithm,
     reference: RefName,
+    token_profile: LexicalTokenProfile,
     action: Action,
 }
 fn parse(args: &[OsString]) -> Result<Command, String> {
-    if args.len() < 7 || args.len() > 39 {
+    if args.len() < 7 || args.len() > 41 {
         return Err(USAGE.to_owned());
     }
     if args.iter().any(|a| a.len() > 4096) {
@@ -100,6 +102,25 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             .to_str()
             .ok_or_else(|| "Only the node root may contain non-UTF-8 bytes.".to_owned())
     };
+    // Only a trailing explicit selector is accepted. Refresh/recovery retain
+    // the profile authenticated by their predecessor generation.
+    let (operation_len, token_profile) =
+        if args.len() >= 9 && text(args.len() - 2)? == "--token-profile" {
+            let profile = match text(args.len() - 1)? {
+                "ascii-word-postings-v1" => LexicalTokenProfile::AsciiWordV1,
+                "unicode-word-postings-v1" => LexicalTokenProfile::UnicodeWordV1,
+                _ => return Err("Unsupported lexical token profile.".to_owned()),
+            };
+            if !matches!(text(5)?, "build" | "query") {
+                return Err(USAGE.to_owned());
+            }
+            (args.len() - 2, profile)
+        } else {
+            (args.len(), LexicalTokenProfile::AsciiWordV1)
+        };
+    if operation_len > 39 {
+        return Err(USAGE.to_owned());
+    }
     let tenant = TenantId::from_bytes(
         decode(text(1)?, 16)?
             .try_into()
@@ -117,23 +138,26 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
     };
     let reference = RefName::try_new(text(4)?.as_bytes()).map_err(|e| e.to_string())?;
     let action = match text(5)? {
-        "build" if args.len() == 7 => Action::Build(if text(6)? == "genesis" {
+        "build" if operation_len == 7 => Action::Build(if text(6)? == "genesis" {
             None
         } else {
             Some(generation(text(6)?)?)
         }),
-        "refresh" if args.len() == 7 => Action::Refresh(generation(text(6)?)?),
-        "recover" if args.len() == 7 => Action::Recover(generation(text(6)?)?),
-        "query" if args.len() >= 8 => {
+        "refresh" if operation_len == 7 => Action::Refresh(generation(text(6)?)?),
+        "recover" if operation_len == 7 => Action::Recover(generation(text(6)?)?),
+        "query" if operation_len >= 8 => {
             let channel = match text(6)? {
                 "content" => LexicalChannel::Content,
                 "path" => LexicalChannel::Path,
                 _ => return Err(USAGE.to_owned()),
             };
-            let terms = (7..args.len())
+            let terms = (7..operation_len)
                 .map(|i| text(i).map(|s| s.as_bytes().to_vec()))
                 .collect::<Result<Vec<_>, _>>()?;
-            Action::Query(LexicalQuery::new(channel, &terms, &[]).map_err(|e| e.to_string())?)
+            Action::Query(
+                LexicalQuery::new_with_profile(token_profile, channel, &terms, &[])
+                    .map_err(|e| e.to_string())?,
+            )
         }
         _ => return Err(USAGE.to_owned()),
     };
@@ -143,6 +167,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         repository,
         format,
         reference,
+        token_profile,
         action,
     })
 }
@@ -161,20 +186,27 @@ fn execute(
     match &command.action {
         Action::Build(predecessor) => {
             let (source, activation) =
-                node.runtime().block_on(node.build_source_index_local_in(
-                    context,
-                    &command.reference,
-                    None,
-                    None,
-                    *predecessor,
-                    SearchLimits::default(),
-                ))?;
+                node.runtime()
+                    .block_on(node.build_source_index_with_profile_local_in(
+                        context,
+                        &command.reference,
+                        None,
+                        None,
+                        *predecessor,
+                        SearchLimits::default(),
+                        command.token_profile,
+                    ))?;
             Ok(format!(
-                "{{\"type\":\"index_activation\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false}}",
+                "{{\"type\":\"index_activation\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false{}}}",
                 activation_fields(&activation),
                 token(source.source_head.as_internal_object_id()),
                 source.commit,
-                source.tree
+                source.tree,
+                if command.token_profile == LexicalTokenProfile::UnicodeWordV1 {
+                    format!(",\"token_profile\":\"{}\"", command.token_profile.as_str())
+                } else {
+                    String::new()
+                },
             ))
         }
         Action::Refresh(predecessor) => {
@@ -246,11 +278,24 @@ fn execute(
                 .validate_coverage()
                 .map_err(|error| NodeWorkspaceRefusal::SourceIndex(Box::new(error)))?;
             let mut coverage = String::new();
+            if query.token_profile() == LexicalTokenProfile::UnicodeWordV1 {
+                write!(
+                    coverage,
+                    ",\"schema_version\":{},\"token_profile\":\"{}\"",
+                    if report.coverage_complete { 3 } else { 4 },
+                    query.token_profile().as_str()
+                )
+                .expect("writing to a String cannot fail");
+            }
             if !report.coverage_complete {
-                coverage = format!(
-                    ",\"schema_version\":2,\"index_profile\":\"{OMISSION_PROFILE}\",\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{omitted_bytes},\"omissions\":[",
+                if query.token_profile() == LexicalTokenProfile::AsciiWordV1 {
+                    coverage.push_str(",\"schema_version\":2");
+                }
+                write!(coverage,
+                    ",\"index_profile\":\"{}\",\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{omitted_bytes},\"omissions\":[",
+                    query.token_profile().omission_profile(),
                     report.omissions.len(),
-                );
+                ).expect("writing to a String cannot fail");
                 for (ordinal, omission) in report.omissions.iter().enumerate() {
                     write!(coverage,
                         "{}{{\"path_hex\":\"{}\",\"blob\":\"{}\",\"source_bytes\":{},\"reason\":\"{}\",\"limit\":{}}}",
@@ -297,7 +342,7 @@ fn execute(
 }
 #[must_use]
 pub fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).take(40).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).take(42).collect();
     run_os_cli(&args)
 }
 #[must_use]
@@ -306,7 +351,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 }
 #[must_use]
 pub fn run_cli_with_timeout(args: &[String], timeout: Option<Duration>) -> ExitCode {
-    let args: Vec<OsString> = args.iter().take(40).map(OsString::from).collect();
+    let args: Vec<OsString> = args.iter().take(42).map(OsString::from).collect();
     run_os_cli_with_timeout(&args, timeout)
 }
 #[must_use]
@@ -446,6 +491,64 @@ mod tests {
         }
         let mut many = args(&["query", "path"]);
         many.extend((0..33).map(|_| OsString::from("a")));
+        assert!(parse(&many).is_err());
+    }
+    #[test]
+    fn unicode_build_and_query_are_explicit_and_refresh_retains_its_profile() {
+        let build = parse(&args(&[
+            "build",
+            "genesis",
+            "--token-profile",
+            "unicode-word-postings-v1",
+        ]))
+        .unwrap();
+        assert_eq!(build.token_profile, LexicalTokenProfile::UnicodeWordV1);
+        assert!(matches!(build.action, Action::Build(None)));
+        assert!(parse(&args(&["query", "content", "東京"])).is_err());
+        let query = parse(&args(&[
+            "query",
+            "content",
+            "İSTANBUL",
+            "--token-profile",
+            "unicode-word-postings-v1",
+        ]))
+        .unwrap();
+        let Action::Query(query) = query.action else {
+            panic!("expected query")
+        };
+        assert_eq!(query.terms(), &["i\u{307}stanbul".as_bytes().to_vec()]);
+        let token = format!("alg:2:{}", "a".repeat(64));
+        for tail in [
+            vec!["build", "genesis", "--token-profile", "unknown"],
+            vec![
+                "refresh",
+                &token,
+                "--token-profile",
+                "unicode-word-postings-v1",
+            ],
+            vec![
+                "recover",
+                &token,
+                "--token-profile",
+                "ascii-word-postings-v1",
+            ],
+            vec![
+                "query",
+                "path",
+                "needle",
+                "--token-profile",
+                "ascii-word-postings-v1",
+                "--token-profile",
+                "unicode-word-postings-v1",
+            ],
+        ] {
+            assert!(parse(&args(&tail)).is_err(), "{tail:?}");
+        }
+        let mut many = args(&["query", "path"]);
+        many.extend((0..32).map(|_| OsString::from("東京")));
+        many.extend(["--token-profile", "unicode-word-postings-v1"].map(OsString::from));
+        assert!(parse(&many).is_ok());
+        many.insert(7, OsString::from("余分"));
         assert!(parse(&many).is_err());
     }
     #[test]

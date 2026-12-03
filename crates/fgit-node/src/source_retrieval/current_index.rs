@@ -19,8 +19,8 @@ use fgit_graph::lexical::{
 // Re-export the owned graph types used by this public node boundary.
 pub use fgit_graph::lexical::{
     IndexedLexicalReport, LexicalChannel, LexicalOmission, LexicalOmissionReason, LexicalQuery,
-    LexicalQueryLimits, LexicalReadLimits, LexicalSource, OMISSION_PROFILE, RANKED_PROFILE,
-    RARITY_SCALE, RankedLexicalReport, RankedLexicalScore,
+    LexicalQueryLimits, LexicalReadLimits, LexicalSource, LexicalTokenProfile, OMISSION_PROFILE,
+    RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RefName, RepositoryAuthorityHeadId};

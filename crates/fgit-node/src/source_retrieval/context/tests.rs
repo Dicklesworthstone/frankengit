@@ -31,6 +31,178 @@ fn witness(file: &mut PlannedFile, channel: ContextChannel, at: usize, expected:
 }
 
 #[test]
+fn unicode_witnesses_revalidate_original_lengths_and_boundaries_for_content_and_paths() {
+    let profile = LexicalTokenProfile::UnicodeWordV1;
+    let bytes = "// K İ 搜索\n".as_bytes();
+    let path = "src/K/İ-搜索.rs".as_bytes();
+    let mut planned = file(path, bytes);
+    for (channel, source) in [
+        (ContextChannel::Content, bytes),
+        (ContextChannel::Path, path),
+    ] {
+        let text = std::str::from_utf8(source).unwrap();
+        for original in ["K", "İ", "搜索"] {
+            planned
+                .push_with_profile(
+                    profile,
+                    ContextAnchor {
+                        channel,
+                        byte_offset: text.find(original).unwrap(),
+                        byte_length: original.len(),
+                    },
+                    &profile.normalize(original.as_bytes()).unwrap(),
+                    false,
+                    [1; 32],
+                    &mut 0,
+                )
+                .unwrap();
+        }
+    }
+    planned.finish_witnesses();
+    let mut assembly = Assembly::default();
+    assembly
+        .observe(&planned, bytes, ContextLimits::default(), &|| false)
+        .unwrap();
+    assert_eq!(assembly.files[0].anchors().len(), 6);
+    assert_eq!(assembly.files[0].excerpts()[0].untrusted_bytes(), bytes);
+    assert_eq!(assembly.files[0].path(), path);
+
+    // A span that looks valid in ASCII may still be only part of a Unicode word.
+    for (source, at, length, expected) in [
+        ("界alpha", 3, 5, "alpha"),
+        ("alpha界", 0, 5, "alpha"),
+        ("cafe\u{301}", 0, 4, "cafe"),
+        ("K", 0, 1, "k"),
+        ("İ", 0, 3, "i\u{307}"),
+    ] {
+        let mut planned = file(b"a", source.as_bytes());
+        planned
+            .push_with_profile(
+                profile,
+                ContextAnchor {
+                    channel: ContextChannel::Content,
+                    byte_offset: at,
+                    byte_length: length,
+                },
+                expected.as_bytes(),
+                false,
+                [1; 32],
+                &mut 0,
+            )
+            .unwrap();
+        let mut assembly = Assembly::default();
+        assert!(
+            assembly
+                .observe(
+                    &planned,
+                    source.as_bytes(),
+                    ContextLimits::default(),
+                    &|| false
+                )
+                .is_err()
+        );
+        assert!(assembly.files.is_empty());
+    }
+}
+
+#[test]
+fn unicode_hydration_keeps_long_original_spellings_of_bounded_query_terms() {
+    let profile = LexicalTokenProfile::UnicodeWordV1;
+    for (original, query) in [
+        ("K".repeat(43), "k".repeat(43)),
+        ("i\u{307}".repeat(64), "İ".repeat(64)),
+    ] {
+        assert!(original.len() > 128);
+        let normalized = profile.normalize(query.as_bytes()).unwrap();
+        let mut planned = file(b"a", original.as_bytes());
+        planned
+            .push_with_profile(
+                profile,
+                ContextAnchor {
+                    channel: ContextChannel::Content,
+                    byte_offset: 0,
+                    byte_length: original.len(),
+                },
+                &normalized,
+                false,
+                [1; 32],
+                &mut 0,
+            )
+            .unwrap();
+        planned.finish_witnesses();
+        let mut assembly = Assembly::default();
+        assembly
+            .observe(
+                &planned,
+                original.as_bytes(),
+                ContextLimits {
+                    max_source_bytes: original.len(),
+                    max_excerpt_bytes: original.len(),
+                    ..Default::default()
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(assembly.files[0].anchors()[0].byte_length, original.len());
+        assert_eq!(
+            assembly.files[0].excerpts()[0].untrusted_bytes(),
+            original.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn unicode_expansion_is_retained_under_the_original_metadata_and_source_budgets() {
+    let profile = LexicalTokenProfile::UnicodeWordV1;
+    let original = "İ".repeat(64);
+    let normalized = profile.normalize(original.as_bytes()).unwrap();
+    assert_eq!(original.len(), 128);
+    assert_eq!(normalized.len(), 192);
+    let mut planned = file(b"a", original.as_bytes());
+    planned
+        .push_with_profile(
+            profile,
+            ContextAnchor {
+                channel: ContextChannel::Content,
+                byte_offset: 0,
+                byte_length: original.len(),
+            },
+            &normalized,
+            false,
+            [1; 32],
+            &mut 0,
+        )
+        .unwrap();
+    planned.finish_witnesses();
+    let plan = Plan {
+        files: vec![planned],
+        candidate_files: 1,
+    };
+    assert_eq!(
+        plan.lineage_metadata_bytes().unwrap(),
+        256 + 256 + 1024 + 64 + 192
+    );
+    let mut assembly = Assembly::default();
+    assembly
+        .observe(
+            &plan.files[0],
+            original.as_bytes(),
+            ContextLimits {
+                max_source_bytes: 128,
+                max_excerpt_bytes: 128,
+                ..Default::default()
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(assembly.files[0].anchors()[0].byte_length, 128);
+    assert_eq!(
+        assembly.files[0].excerpts()[0].untrusted_bytes(),
+        original.as_bytes()
+    );
+}
+
+#[test]
 fn overlapping_windows_merge_without_changing_original_bytes_or_channel_anchors() {
     let bytes = b"//\xff\r\nfn Thing() {}\n";
     let mut file = file(b"src/Thing.rs", bytes);

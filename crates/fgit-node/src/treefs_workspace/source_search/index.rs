@@ -11,7 +11,7 @@ use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalError, LexicalIndexStore, LexicalNamespace,
     LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment, LexicalSource,
-    MAX_DOCUMENTS, PreparedLexicalIndex, SourceDocument,
+    LexicalTokenProfile, MAX_DOCUMENTS, PreparedLexicalIndex, SourceDocument,
 };
 use fgit_graph::{
     GenerationActivation, GenerationReadLimits, GenerationRecovery, GraphGenerationId,
@@ -35,6 +35,7 @@ fn live(request: &NodeRequestContext) -> Result<(), NodeWorkspaceRefusal> {
 fn segments(
     namespace: LexicalNamespace,
     documents: &[Document],
+    token_profile: LexicalTokenProfile,
     request_live: &mut impl FnMut() -> bool,
 ) -> Result<Vec<LexicalSegment>, IndexError> {
     if !request_live() {
@@ -63,7 +64,8 @@ fn segments(
                 .checked_add(bytes)
                 .filter(|n| *n <= 256 * 1024 * 1024)
                 .ok_or(LexicalError::Limit("segment build byte work"))?;
-            let built = LexicalSegment::build(
+            let built = LexicalSegment::build_with_profile(
+                token_profile,
                 namespace,
                 offset as u64 + 1,
                 inputs.iter().map(|input| SourceDocument {
@@ -139,6 +141,30 @@ impl OneNode {
         .await
     }
 
+    /// Build with explicit token semantics; legacy entrypoints remain ASCII.
+    pub async fn build_source_index_with_profile_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        token_profile: LexicalTokenProfile,
+    ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.build_source_index_guarded_with_profile_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            &mut |_| Ok(()),
+            token_profile,
+        )
+        .await
+    }
+
     /// Build with a caller-owned write-ahead publication barrier. After complete
     /// native preparation, call `before_publish` exactly once with the original
     /// candidate BEFORE this invocation stages any index payload or attempts a
@@ -158,6 +184,31 @@ impl OneNode {
         predecessor: Option<GraphGenerationId>,
         limits: SearchLimits,
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.build_source_index_guarded_with_profile_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            before_publish,
+            LexicalTokenProfile::AsciiWordV1,
+        )
+        .await
+    }
+
+    /// Explicit-profile counterpart of the same write-ahead publication boundary.
+    pub async fn build_source_index_guarded_with_profile_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+        token_profile: LexicalTokenProfile,
     ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
         live(request)?;
         fgit_types::cell::admits_staging_intake(self.cell_state())
@@ -205,12 +256,18 @@ impl OneNode {
             tree: inventory.source.source_tree,
         };
         let mut request_live = || workspace_request_live(request);
-        let parts = segments(source.namespace, &inventory.documents, &mut request_live)
-            .map_err(index_error)?;
+        let parts = segments(
+            source.namespace,
+            &inventory.documents,
+            token_profile,
+            &mut request_live,
+        )
+        .map_err(index_error)?;
         let excluded = inventory.source.non_regular_entries;
         let omissions = std::mem::take(&mut inventory.omissions);
         drop(inventory); // Source file buffers are not retained during async staging.
-        let prepared = PreparedLexicalIndex::with_omissions(
+        let prepared = PreparedLexicalIndex::with_profile(
+            token_profile,
             source.clone(),
             parts,
             excluded,
@@ -424,7 +481,13 @@ mod tests {
                 )
             })
             .collect();
-        let parts = segments(namespace(), &documents, &mut || true).unwrap();
+        let parts = segments(
+            namespace(),
+            &documents,
+            LexicalTokenProfile::AsciiWordV1,
+            &mut || true,
+        )
+        .unwrap();
         assert_eq!(parts.len(), 3);
         assert_eq!(
             parts
@@ -438,7 +501,13 @@ mod tests {
             assert_eq!(part.documents()[0].blob, original.blob);
             assert_eq!(part.documents()[0].path, original.path);
         }
-        let again = segments(namespace(), &documents, &mut || true).unwrap();
+        let again = segments(
+            namespace(),
+            &documents,
+            LexicalTokenProfile::AsciiWordV1,
+            &mut || true,
+        )
+        .unwrap();
         for (left, right) in parts.iter().zip(again) {
             assert_eq!(
                 left.encode(&mut || true).unwrap(),
@@ -452,7 +521,13 @@ mod tests {
             document(b"a", b"small".to_vec()),
             document(b"b", vec![b'x'; 129]),
         ];
-        let parts = segments(namespace(), &docs, &mut || true).unwrap();
+        let parts = segments(
+            namespace(),
+            &docs,
+            LexicalTokenProfile::AsciiWordV1,
+            &mut || true,
+        )
+        .unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].documents().len(), 2);
         for (indexed, original) in parts[0].documents().iter().zip(&docs) {
@@ -463,20 +538,45 @@ mod tests {
         let mut docs = vec![document(b"a", b"small".to_vec())];
         docs[0].bytes[0] = b'S';
         assert!(matches!(
-            segments(namespace(), &docs, &mut || true),
+            segments(
+                namespace(),
+                &docs,
+                LexicalTokenProfile::AsciiWordV1,
+                &mut || true
+            ),
             Err(IndexError::Lexical(LexicalError::NativeIdentityMismatch))
         ));
     }
     #[test]
     fn empty_inventory_is_distinct_from_cancelled_build() {
-        assert!(segments(namespace(), &[], &mut || true).unwrap().is_empty());
+        assert!(
+            segments(
+                namespace(),
+                &[],
+                LexicalTokenProfile::AsciiWordV1,
+                &mut || true
+            )
+            .unwrap()
+            .is_empty()
+        );
         let docs = vec![document(b"a", Vec::new())];
         assert!(matches!(
-            segments(namespace(), &docs, &mut || false),
+            segments(
+                namespace(),
+                &docs,
+                LexicalTokenProfile::AsciiWordV1,
+                &mut || false
+            ),
             Err(IndexError::Lexical(LexicalError::Cancelled))
         ));
         assert_eq!(
-            segments(namespace(), &docs, &mut || true).unwrap()[0]
+            segments(
+                namespace(),
+                &docs,
+                LexicalTokenProfile::AsciiWordV1,
+                &mut || true
+            )
+            .unwrap()[0]
                 .documents()
                 .len(),
             1

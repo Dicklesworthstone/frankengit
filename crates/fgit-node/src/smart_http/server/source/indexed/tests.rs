@@ -20,6 +20,43 @@ fn byte_exact_reference_forms_preserve_both_lexical_source_modes() {
 fn form() -> String {
     "object_format=sha1&ref=refs/heads/main&term_hex=4e4545444c45".to_owned()
 }
+
+#[test]
+fn explicit_unicode_queries_preserve_original_spans_and_refuse_profile_drift() {
+    let term = hex("İSTANBUL".as_bytes());
+    let base = format!("object_format=sha1&ref=refs/heads/main&term_hex={term}");
+    assert!(command(base.as_bytes(), GitHashAlgorithm::Sha1).is_err());
+    for channel in ["content", "path"] {
+        let form = format!("{base}&token_profile=unicode-word-postings-v1&channel={channel}");
+        let command = command(form.as_bytes(), GitHashAlgorithm::Sha1).unwrap();
+        assert_eq!(
+            command.query.terms(),
+            &["i\u{307}stanbul".as_bytes().to_vec()]
+        );
+        let mut report = report();
+        report.query = command.query.clone();
+        report.indexed_source_bytes = 9;
+        let hit = &mut report.results.hits[0];
+        hit.path = "src/İSTANBUL.rs".as_bytes().to_vec();
+        hit.content_bytes = 9;
+        hit.spans[0].byte_offset = if channel == "path" { 4 } else { 0 };
+        hit.spans[0].byte_length = 9;
+        let rendered = rows(&command, &report, usize::MAX, &mut || true).unwrap();
+        assert!(rendered.contains("\"byte_length\":9"));
+        let mut wrong_profile = report.clone();
+        wrong_profile.query =
+            LexicalQuery::new(command.query.channel(), &[b"other".to_vec()], &[]).unwrap();
+        assert!(rows(&command, &wrong_profile, usize::MAX, &mut || true).is_err());
+        report.results.hits[0].spans[0].byte_offset = u32::MAX;
+        assert!(rows(&command, &report, usize::MAX, &mut || true).is_err());
+    }
+    for suffix in [
+        "&token_profile=unknown",
+        "&token_profile=unicode-word-postings-v1&token_profile=ascii-word-postings-v1",
+    ] {
+        assert!(command(format!("{base}{suffix}").as_bytes(), GitHashAlgorithm::Sha1).is_err());
+    }
+}
 fn id_text() -> String {
     format!(
         "alg:{}:{}",

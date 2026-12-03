@@ -17,16 +17,16 @@ use crate::{
 };
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalChannel, LexicalError, LexicalQuery,
-    LexicalQueryLimits, LexicalReadLimits, LexicalSource, MAX_WORK, OMISSION_PROFILE, PROFILE,
+    LexicalQueryLimits, LexicalReadLimits, LexicalSource, LexicalTokenProfile, MAX_WORK,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
 use fgit_treefs::TreePath;
+#[cfg(test)]
+use fgit_types::RefName;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration,
     InternalObjectId,
 };
-#[cfg(test)]
-use fgit_types::RefName;
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -226,6 +226,7 @@ fn command_fields(
             | "expected_head"
             | "expected_commit"
             | "channel"
+            | "token_profile"
             | "index_token"
             | "index_number"
             | "minimum_index_token"
@@ -272,7 +273,12 @@ fn command_fields(
     for prefix in &prefixes {
         TreePath::parse_default(prefix).map_err(|_| ApiError::bad("invalid_search_scope"))?;
     }
-    let query = LexicalQuery::new(channel, &terms, &prefixes)
+    let token_profile = match fields.remove("token_profile").as_deref() {
+        None | Some("ascii-word-postings-v1") => LexicalTokenProfile::AsciiWordV1,
+        Some("unicode-word-postings-v1") => LexicalTokenProfile::UnicodeWordV1,
+        _ => return Err(ApiError::bad("unsupported_token_profile")),
+    };
+    let query = LexicalQuery::new_with_profile(token_profile, channel, &terms, &prefixes)
         .map_err(|_| ApiError::bad("invalid_index_query"))?;
     let generation = activation(&mut fields, "index_token", "index_number")?;
     let minimum = activation(&mut fields, "minimum_index_token", "minimum_index_number")?;
@@ -559,7 +565,10 @@ fn rows_labeled(
                 LexicalChannel::Path => hit.path.len(),
             };
             if span.query_index != i
-                || usize::from(span.byte_length) != command.query.terms()[i].len()
+                || !command
+                    .query
+                    .token_profile()
+                    .valid_span_length(command.query.terms()[i].len(), span.byte_length)
                 || (span.byte_offset as usize)
                     .checked_add(usize::from(span.byte_length))
                     .is_none_or(|end| end > bound)
@@ -717,9 +726,14 @@ fn render_at_labeled(
                 SourceMode::Exact => "source_search_index",
                 SourceMode::Revalidated => "source_search_index_current",
             }),
-            if report.coverage_complete { 1 } else { 2 },
+            match (command.query.token_profile(), report.coverage_complete) {
+                (LexicalTokenProfile::AsciiWordV1, true) => 1,
+                (LexicalTokenProfile::AsciiWordV1, false) => 2,
+                (LexicalTokenProfile::UnicodeWordV1, true) => 3,
+                (LexicalTokenProfile::UnicodeWordV1, false) => 4,
+            },
             quote(match command.source_mode {
-                SourceMode::Exact => PROFILE,
+                SourceMode::Exact => command.query.token_profile().as_str(),
                 SourceMode::Revalidated => crate::source_retrieval::current_index::PROFILE,
             }),
             quote(&node.tenant_id.to_string()),
@@ -766,6 +780,16 @@ fn render_at_labeled(
         ),
         maximum,
     )?;
+    if command.query.token_profile() == LexicalTokenProfile::UnicodeWordV1 {
+        append(
+            &mut out,
+            &format!(
+                "\"token_profile\":{},",
+                quote(command.query.token_profile().as_str())
+            ),
+            maximum,
+        )?;
+    }
     if command.source_mode == SourceMode::Revalidated {
         current::append_sources(&mut out, &report.source, source, maximum, live)?;
     }
@@ -811,7 +835,7 @@ fn append_omissions(
         out,
         &format!(
             ",\"index_profile\":{},\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
-            quote(OMISSION_PROFILE),
+            quote(report.query.token_profile().omission_profile()),
             report.omissions.len(),
             omitted_bytes,
         ),

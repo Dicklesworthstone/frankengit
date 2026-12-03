@@ -3599,6 +3599,15 @@ pub static REGISTRY: &[McpToolEntry] = &[
                 pattern: Some("^progressive$"),
             },
             McpField {
+                name: "token_profile",
+                field_type: "string",
+                classification: FieldClassification::SelectorPosition,
+                description: "ascii-word-postings-v1 (default) or explicit unicode-word-postings-v1, matching the existing lexical index. Unicode 17 words use scalar lowercase without normalization or full case folding; applies to both progressive phases.",
+                required: false,
+                max_bytes: Some(24),
+                pattern: Some("^(ascii-word-postings-v1|unicode-word-postings-v1)$"),
+            },
+            McpField {
                 name: "reference",
                 field_type: "string",
                 classification: FieldClassification::SelectorPosition,
@@ -3700,6 +3709,24 @@ pub static REGISTRY: &[McpToolEntry] = &[
                 pattern: None,
             },
             McpField {
+                name: "schema_version",
+                field_type: "integer",
+                classification: FieldClassification::SystemMetadata,
+                description: "Ordinary context version 1 for ASCII or 2 for Unicode. Progressive preserves these native versions inside its Initial and Refined answers.",
+                required: false,
+                max_bytes: None,
+                pattern: None,
+            },
+            McpField {
+                name: "token_profile",
+                field_type: "string",
+                classification: FieldClassification::SystemMetadata,
+                description: "unicode-word-postings-v1 for Unicode context version 2; absent from legacy ASCII documents. Progressive carries the selection in each native phase answer.",
+                required: false,
+                max_bytes: Some(24),
+                pattern: Some("^unicode-word-postings-v1$"),
+            },
+            McpField {
                 name: "generation_vector",
                 field_type: "object",
                 classification: FieldClassification::SystemMetadata,
@@ -3748,6 +3775,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
         refusal_codes: &[
             "invalid_initial_query",
             "unsupported_index_source",
+            "unsupported_token_profile",
             "symbol_options_without_name",
             "source_index_uninitialized",
             "source_index_stale",
@@ -3783,6 +3811,15 @@ pub static REGISTRY: &[McpToolEntry] = &[
         receipt: EvidenceReceiptClass::None,
         cancellation: CancellationBehavior::ImmediateQuiescent,
         input_fields: &[
+            McpField {
+                name: "token_profile",
+                field_type: "string",
+                classification: FieldClassification::SelectorPosition,
+                description: "ascii-word-postings-v1 (default) or explicit unicode-word-postings-v1, matching the existing lexical index. Unicode 17 words use scalar lowercase without normalization or full case folding.",
+                required: false,
+                max_bytes: Some(24),
+                pattern: Some("^(ascii-word-postings-v1|unicode-word-postings-v1)$"),
+            },
             McpField {
                 name: "reference",
                 field_type: "string",
@@ -3858,6 +3895,24 @@ pub static REGISTRY: &[McpToolEntry] = &[
         ],
         output_fields: &[
             McpField {
+                name: "schema_version",
+                field_type: "integer",
+                classification: FieldClassification::SystemMetadata,
+                description: "Initial retrieval version 1 for ASCII or 2 for explicit Unicode token semantics.",
+                required: true,
+                max_bytes: None,
+                pattern: None,
+            },
+            McpField {
+                name: "token_profile",
+                field_type: "string",
+                classification: FieldClassification::SystemMetadata,
+                description: "unicode-word-postings-v1 for Unicode version 2; absent from legacy ASCII documents. Both lexical channels retain matching token semantics.",
+                required: false,
+                max_bytes: Some(24),
+                pattern: Some("^unicode-word-postings-v1$"),
+            },
+            McpField {
                 name: "snapshot_token",
                 field_type: "string",
                 classification: FieldClassification::SystemMetadata,
@@ -3888,6 +3943,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
         refusal_codes: &[
             "invalid_initial_query",
             "unsupported_index_source",
+            "unsupported_token_profile",
             "symbol_options_without_name",
             "source_index_uninitialized",
             "source_index_stale",

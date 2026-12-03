@@ -14,6 +14,7 @@ use std::{
 };
 
 mod progressive;
+mod unicode;
 
 fn args<const N: usize>(values: [(&str, Value); N]) -> Object {
     let Value::Object(value) = object(values) else {
@@ -161,6 +162,15 @@ new file mode 100644
 ";
 
 fn seeded(format: GitHashAlgorithm, indexes: bool) -> (Scratch, NodeTools) {
+    seeded_with_profile(format, indexes, CORPUS, LexicalTokenProfile::AsciiWordV1)
+}
+
+fn seeded_with_profile(
+    format: GitHashAlgorithm,
+    indexes: bool,
+    corpus: &[u8],
+    token_profile: LexicalTokenProfile,
+) -> (Scratch, NodeTools) {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "fg-mcp-retrieval-{}-{}",
         std::process::id(),
@@ -189,7 +199,7 @@ fn seeded(format: GitHashAlgorithm, indexes: bool) -> (Scratch, NodeTools) {
         .block_on(node.prepare_trusted_initial_patch_in(
             &request,
             &reference,
-            CORPUS,
+            corpus,
             &metadata,
             Default::default(),
             None,
@@ -216,13 +226,14 @@ fn seeded(format: GitHashAlgorithm, indexes: bool) -> (Scratch, NodeTools) {
     ));
     if indexes {
         node.runtime()
-            .block_on(node.build_source_index_local_in(
+            .block_on(node.build_source_index_with_profile_local_in(
                 &node.outbox_delivery_context(),
                 &reference,
                 None,
                 None,
                 None,
                 Default::default(),
+                token_profile,
             ))
             .unwrap();
         node.runtime()

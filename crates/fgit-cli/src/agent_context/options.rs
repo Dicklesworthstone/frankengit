@@ -3,6 +3,7 @@ use super::{
 };
 use fgit_forge::source_symbols::SymbolMatchMode;
 use fgit_node::source_retrieval::SymbolPolicy;
+use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, GitHashAlgorithm, PrincipalId, RefName, RepositoryAuthorityHeadId,
@@ -65,6 +66,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             flag,
             "--sponsor"
                 | "--term"
+                | "--token-profile"
                 | "--path"
                 | "--path-hex"
                 | "--object-format"
@@ -130,7 +132,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "sha256" => GitHashAlgorithm::Sha256,
         _ => return Err("object format must be sha1 or sha256".into()),
     };
-    let mut query = InitialQuery::new(&terms, &prefixes).map_err(|error| error.to_string())?;
+    let token_profile = match flags.get("--token-profile").copied() {
+        None | Some("ascii-word-postings-v1") => LexicalTokenProfile::AsciiWordV1,
+        Some("unicode-word-postings-v1") => LexicalTokenProfile::UnicodeWordV1,
+        Some(_) => return Err("unsupported lexical token profile".into()),
+    };
+    let mut query = InitialQuery::new_with_profile(token_profile, &terms, &prefixes)
+        .map_err(|error| error.to_string())?;
     if let Some(name) = flags.get("--symbol") {
         let mode = match flags.get("--symbol-match").copied().unwrap_or("exact") {
             "exact" => SymbolMatchMode::Exact,
@@ -316,6 +324,7 @@ mod tests {
         assert_eq!(good.expires_after, Duration::from_secs(30));
         assert!(!good.current_native);
         assert_eq!(good.selection, AgentContextSelection::RawPathPrefix);
+        assert_eq!(good.query.token_profile(), LexicalTokenProfile::AsciiWordV1);
         assert_eq!(good.query.content().terms(), &[b"needle".to_vec()]);
         for extra in [
             vec!["--trusted-local"],
@@ -330,6 +339,15 @@ mod tests {
             vec!["--run-id", "1"],
             vec!["--grant", "publish"],
             vec!["--expected-head", "not-a-head"],
+            vec!["--token-profile"],
+            vec!["--token-profile", ""],
+            vec!["--token-profile", "unicode-word-postings-v2"],
+            vec![
+                "--token-profile",
+                "ascii-word-postings-v1",
+                "--token-profile",
+                "unicode-word-postings-v1",
+            ],
             vec!["--index-source", ""],
             vec!["--index-source", "latest"],
             vec!["--index-source", "current-native-v2"],
@@ -372,6 +390,43 @@ mod tests {
         let mut missing_sponsor = args(&[]);
         missing_sponsor.drain(5..7);
         assert!(parse(&missing_sponsor).is_err());
+    }
+
+    #[test]
+    fn unicode_token_profile_preserves_expansion_and_keeps_ascii_the_default() {
+        let default = parse(&args(&[])).unwrap();
+        let explicit = parse(&args(&["--token-profile", "ascii-word-postings-v1"])).unwrap();
+        assert_eq!(
+            explicit.query.token_profile(),
+            LexicalTokenProfile::AsciiWordV1
+        );
+        assert_eq!(explicit.query.content(), default.query.content());
+        assert_eq!(explicit.query.path(), default.query.path());
+
+        // The legal 128-byte input expands to 192 normalized bytes. The CLI
+        // must pass the original token and selected profile to InitialQuery.
+        let term = "İ".repeat(64);
+        let expected = "i\u{307}".repeat(64).into_bytes();
+        let mut unicode = args(&["--token-profile", "unicode-word-postings-v1"]);
+        unicode[8] = term.clone();
+        let parsed = parse(&unicode).unwrap();
+        assert_eq!(
+            parsed.query.token_profile(),
+            LexicalTokenProfile::UnicodeWordV1
+        );
+        assert_eq!(parsed.query.content().terms(), &[expected]);
+        assert_eq!(parsed.query.path().terms(), parsed.query.content().terms());
+        assert_eq!(
+            parsed.query.path().token_profile(),
+            parsed.query.token_profile()
+        );
+
+        let mut legacy = args(&[]);
+        legacy[8] = term;
+        assert!(
+            parse(&legacy).is_err(),
+            "Unicode remains an explicit profile choice"
+        );
     }
 
     #[test]

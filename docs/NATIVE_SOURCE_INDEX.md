@@ -29,8 +29,10 @@ omission. It still consumes file, fetch and total-source budgets. This lets
 remaining files be indexed without claiming complete source coverage. The
 host's object limit and shared allocation budget still constrain intake before
 allocation; metadata retains its separate 8 MiB ceiling.
-Missing objects, unsupported paths/modes, incomplete scope, oversized words,
-cancellation or exhausted budgets fail the entire build. `max_matches` does
+Missing objects, unsupported paths/modes, incomplete scope, cancellation or
+exhausted budgets fail the entire build. Words beyond the selected token
+profile's representable bounds are consumed whole without false prefix/suffix
+postings; their files and source-byte accounting remain in the inventory. `max_matches` does
 not truncate an inventory. Empty regular files contribute path terms; a truly
 empty committed tree has an authenticated empty index, not an uninitialized one.
 An index whose regular files are all omitted is also queryable, but explicitly
@@ -83,8 +85,38 @@ remain generation-scoped. The node does not offer historical-source fallback.
 Queries read persisted catalogs/postings, not source blobs. Payload, ancestry,
 query-work and result ceilings remain independent and shared across segments.
 No partial result escapes a resource, corruption or cancellation error. Search
-semantics are the existing ASCII-word conjunction profile documented in
-`PERSISTENT_LEXICAL_INDEX.md`, not literal, regex, symbol or semantic matching.
+semantics are the explicitly selected complete-token profile documented in
+`PERSISTENT_LEXICAL_INDEX.md`; content and raw-path channels remain separate.
+
+### Explicit Unicode token profiles
+
+Existing builders and `LexicalQuery::new` retain `ascii-word-postings-v1`.
+`build_source_index_with_profile_local_in` and
+`build_scoped_source_index_with_profile_local_in` accept a final
+`LexicalTokenProfile::UnicodeWordV1` argument. Their guarded counterparts keep
+the same pre-staging publication barrier. `LexicalQuery::new_with_profile` and
+`InitialQuery::new_with_profile` select the matching query semantics explicitly.
+A profile mismatch refuses, including for an empty or omission-only generation.
+
+`unicode-word-postings-v1` uses Unicode 17.0.0 alphanumeric scalars, combining
+marks and underscore, with scalar lowercase expansion. Query input tokens are
+bounded to 128 bytes and normalized terms to 384 bytes. Original source spans
+may contain up to 1152 bytes: Unicode lowercase can shrink UTF-8 by 3:1, so a
+longer spelling such as repeated Kelvin signs must still match its shorter
+ASCII query. Invalid UTF-8 bytes delimit tokens. There is no normalization,
+stemming, full case folding or language-dependent word segmentation. Indexing,
+exact and ranked queries, and native context hydration share these semantics
+and retain the original byte offsets and lengths.
+
+Unicode segment frames use major 2; complete and omission-bearing manifest,
+evidence and index schemas use majors 3 and 4. Existing ASCII frames and
+fingerprints remain unchanged. Incremental refresh preserves its authenticated
+predecessor's profile, including reused postings and empty replacements. An
+operator chooses a different profile through an explicit complete rebuild.
+Unicode agent-context requests bind the profile into their sealed intent and
+packet evidence and emit schema 2 with `token_profile`; default ASCII intent
+bytes and documents retain their existing shape. See
+[Unicode source search](UNICODE_SOURCE_SEARCH.md) for the CLI and transport selectors.
 
 These local APIs require an already authorized operator with whole-repository
 scope. They do not mint credentials or support persisting a sparse caller's
@@ -98,8 +130,8 @@ beyond the selected store/generation publication profile.
 
 The only new dependency edge is `fgit-node -> fgit-graph`, an existing admitted
 first-party crate. The lockfile adds that edge only: versions, checksums and all
-283 packages are unchanged. No codec, schema, external dependency, runtime or
-store implementation is introduced.
+283 packages are unchanged by that original integration. Unicode profile
+versioning adds no external dependency, runtime or store implementation.
 
 Seven native integration tests in `tests/source_index.rs` cover both Git hash
 formats, full inventories, native blob spans, real-node shutdown/reopen, binary

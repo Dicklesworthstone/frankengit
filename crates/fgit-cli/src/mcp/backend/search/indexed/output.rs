@@ -1,7 +1,7 @@
 //! Validate the native document boundary and preserve exact decimal counters.
 //! Native readers/renderers own object, source, generation and span validation.
 use super::*;
-use fgit_node::source_retrieval::current_index::LexicalChannel;
+use fgit_node::source_retrieval::current_index::{LexicalChannel, LexicalTokenProfile};
 use fgit_types::GitHashAlgorithm;
 
 pub(super) struct Scope {
@@ -128,9 +128,23 @@ fn provenance(fields: &Object, query: &input::Query, scope: &Scope) -> Result<()
     }
     Ok(())
 }
-fn coverage(fields: &mut Object) -> Result<(), ToolError> {
+fn coverage(fields: &mut Object, profile: LexicalTokenProfile) -> Result<(), ToolError> {
+    let (complete_schema, partial_schema) = match profile {
+        LexicalTokenProfile::AsciiWordV1 => {
+            if fields.contains_key("token_profile") {
+                return Err(invalid());
+            }
+            (1, 2)
+        }
+        LexicalTokenProfile::UnicodeWordV1 => {
+            if required_text(fields, "token_profile")? != profile.as_str() {
+                return Err(invalid());
+            }
+            (3, 4)
+        }
+    };
     match fields.get("schema_version").and_then(Value::unsigned) {
-        Some(1) => {
+        Some(schema) if schema == complete_schema => {
             for name in [
                 "index_profile",
                 "coverage_complete",
@@ -142,17 +156,17 @@ fn coverage(fields: &mut Object) -> Result<(), ToolError> {
                     return Err(invalid());
                 }
             }
-            // The native v1 schema is issued only after complete coverage
+            // The native complete schema is issued only after complete coverage
             // validation. Expose that fact; never infer it from an empty page.
-            fields.insert("index_profile".into(), text("ascii-word-postings-v1"));
+            fields.insert("index_profile".into(), text(profile.as_str()));
             fields.insert("coverage_complete".into(), Value::Bool(true));
             fields.insert("omitted_files".into(), text("0"));
             fields.insert("omitted_source_bytes".into(), text("0"));
             fields.insert("omissions".into(), Value::Array(Vec::new()));
         }
-        Some(2) => {
+        Some(schema) if schema == partial_schema => {
             if fields.get("coverage_complete") != Some(&Value::Bool(false))
-                || required_text(fields, "index_profile")? != "ascii-word-postings-omissions-v1"
+                || required_text(fields, "index_profile")? != profile.omission_profile()
             {
                 return Err(invalid());
             }
@@ -209,7 +223,11 @@ pub(super) fn decode(
     };
     check_scope(fields, scope)?;
     if required_text(fields, "type")? != query.mode.result_type()
-        || required_text(fields, "profile")? != query.mode.profile()
+        || required_text(fields, "profile")?
+            != match query.mode {
+                input::Mode::Exact => query.query.token_profile().as_str(),
+                input::Mode::Revalidated => query.mode.profile(),
+            }
         || fields.get("read_only") != Some(&Value::Bool(true))
         || fields.get("transaction_created") != Some(&Value::Bool(false))
         || fields.get("published") != Some(&Value::Bool(false))
@@ -343,8 +361,16 @@ pub(super) fn decode(
                 return Err(invalid());
             }
             let offset = counter(span, "byte_offset", false, 8 * 1024 * 1024)?;
-            let length = counter(span, "byte_length", false, 128)?;
-            if length != query.query.terms()[index].len() as u64
+            let length = counter(
+                span,
+                "byte_length",
+                false,
+                query.query.token_profile().max_source_token_bytes() as u64,
+            )?;
+            if !query
+                .query
+                .token_profile()
+                .valid_span_length(query.query.terms()[index].len(), length as u16)
                 || offset
                     .checked_add(length)
                     .is_none_or(|end| end > span_bound)
@@ -358,7 +384,7 @@ pub(super) fn decode(
     {
         return Err(invalid());
     }
-    coverage(fields)?;
+    coverage(fields, query.query.token_profile())?;
     fields.insert("source_mode".into(), text(query.mode.label()));
     fields.insert("counter_encoding".into(), text("decimal-strings-v1"));
     result

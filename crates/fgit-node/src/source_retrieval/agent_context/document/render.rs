@@ -9,7 +9,7 @@ use crate::source_retrieval::{SymbolChannel, SymbolPolicy, SymbolUnavailable};
 use fgit_admission::evidence::AgentAuthentication;
 use fgit_agent::{AuthorityReadReceipt, ContextPacket, IntentRun};
 use fgit_forge::source_symbols::SymbolMatchMode;
-use fgit_graph::lexical::LexicalChannel;
+use fgit_graph::lexical::{LexicalChannel, LexicalTokenProfile};
 use fgit_resource::algebra::Grade;
 use fgit_schema::json::{Value, number, object, text};
 use fgit_types::{Digest, InternalObjectId};
@@ -161,6 +161,18 @@ fn with_ranking(
     Ok(evidence)
 }
 
+// Unicode token semantics are an explicit request/evidence version. Keeping
+// the default profile absent preserves every previously sealed ASCII intent.
+fn with_token_profile(mut value: Value, profile: LexicalTokenProfile) -> Value {
+    if profile != LexicalTokenProfile::AsciiWordV1
+        && let Value::Object(fields) = &mut value
+    {
+        fields.insert("schema_version".into(), number(2));
+        fields.insert("token_profile".into(), text(profile.as_str()));
+    }
+    value
+}
+
 pub(super) fn intent(input: &AgentContextRequest<'_>) -> Value {
     let symbols = input
         .query
@@ -257,7 +269,10 @@ pub(super) fn intent(input: &AgentContextRequest<'_>) -> Value {
             ]),
         ),
     ]);
-    with_agent_authentication(input, value)
+    with_token_profile(
+        with_agent_authentication(input, value),
+        input.query.token_profile(),
+    )
 }
 
 pub(super) fn revalidated_intent(input: &AgentContextRequest<'_>) -> Value {
@@ -329,27 +344,30 @@ fn lexical(
             ("limit", count(row.limit)),
         ]));
     }
-    Ok(object([
-        ("generation", generation(&value.generation)),
-        (
-            "selected_generation_head",
-            generation(&value.selected_generation_head),
-        ),
-        ("matches_returned", count(value.results.hits.len())),
-        ("complete", Value::Bool(value.results.complete)),
-        (
-            "next_after",
-            optional(value.results.next_after, |n| text(n.to_string())),
-        ),
-        ("coverage_complete", Value::Bool(value.coverage_complete)),
-        ("index_omissions", Value::Array(omissions)),
-        ("indexed_documents", count(value.indexed_documents)),
-        ("indexed_source_bytes", count(value.indexed_source_bytes)),
-        ("non_regular_entries", count(value.non_regular_entries)),
-        ("payload_bytes_read", count(value.payload_bytes_read)),
-        ("generation_bytes_read", count(value.generation_bytes_read)),
-        ("work_units", number(value.results.work_units)),
-    ]))
+    Ok(with_token_profile(
+        object([
+            ("generation", generation(&value.generation)),
+            (
+                "selected_generation_head",
+                generation(&value.selected_generation_head),
+            ),
+            ("matches_returned", count(value.results.hits.len())),
+            ("complete", Value::Bool(value.results.complete)),
+            (
+                "next_after",
+                optional(value.results.next_after, |n| text(n.to_string())),
+            ),
+            ("coverage_complete", Value::Bool(value.coverage_complete)),
+            ("index_omissions", Value::Array(omissions)),
+            ("indexed_documents", count(value.indexed_documents)),
+            ("indexed_source_bytes", count(value.indexed_source_bytes)),
+            ("non_regular_entries", count(value.non_regular_entries)),
+            ("payload_bytes_read", count(value.payload_bytes_read)),
+            ("generation_bytes_read", count(value.generation_bytes_read)),
+            ("work_units", number(value.results.work_units)),
+        ]),
+        value.query.token_profile(),
+    ))
 }
 fn symbols(
     value: &SymbolChannel,
@@ -506,7 +524,7 @@ pub(super) fn evidence(
         ]),
         ranking,
         live,
-    )
+    ).map(|value| with_token_profile(value, initial.content().query.token_profile()))
 }
 
 /// Current disclosure and immutable index provenance are separate records.
@@ -593,7 +611,7 @@ pub(super) fn revalidated_evidence(
         ]),
         ranking,
         live,
-    )
+    ).map(|value| with_token_profile(value, initial.content().query.token_profile()))
 }
 
 fn receipt(value: &AuthorityReadReceipt) -> Result<Value, String> {
@@ -789,5 +807,8 @@ pub(super) fn document(
     // The owner encodes once against the caller's exact finite byte bound.
     // Keeping the value private means no partially encoded packet escapes.
     live()?;
-    Ok(with_agent_authentication(input, document))
+    Ok(with_token_profile(
+        with_agent_authentication(input, document),
+        input.query.token_profile(),
+    ))
 }

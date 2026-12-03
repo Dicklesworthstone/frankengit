@@ -73,6 +73,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 | "--path"
                 | "--path-hex"
                 | "--channel"
+                | "--token-profile"
                 | "--object-format"
                 | "--expected-head"
                 | "--expected-commit"
@@ -128,7 +129,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "path" => LexicalChannel::Path,
         _ => return Err("channel must be content or path".into()),
     };
-    let query = LexicalQuery::new(channel, &terms, &paths).map_err(|e| e.to_string())?;
+    let token_profile = match flags.get("--token-profile").copied() {
+        None | Some("ascii-word-postings-v1") => LexicalTokenProfile::AsciiWordV1,
+        Some("unicode-word-postings-v1") => LexicalTokenProfile::UnicodeWordV1,
+        _ => return Err("unsupported lexical token profile".into()),
+    };
+    let query = LexicalQuery::new_with_profile(token_profile, channel, &terms, &paths)
+        .map_err(|e| e.to_string())?;
     let expected_head = flags
         .get("--expected-head")
         .map(|text| {

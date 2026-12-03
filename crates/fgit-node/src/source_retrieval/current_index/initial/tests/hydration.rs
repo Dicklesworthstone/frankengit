@@ -8,7 +8,7 @@ mod visibility;
 
 const SOURCE: &[u8] = b"pub fn Thing() {}\n";
 
-fn hydrate(
+pub(super) fn hydrate(
     fixture: &Fixture,
     report: RevalidatedInitialReport,
     limits: ContextLimits,

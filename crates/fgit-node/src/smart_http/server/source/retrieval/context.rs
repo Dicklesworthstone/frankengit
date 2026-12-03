@@ -353,12 +353,17 @@ fn render_view(
         &mut out,
         &format!(
             concat!(
-                "{{\"type\":\"source_context_initial\",\"schema_version\":1,\"profile\":{},",
+                "{{\"type\":\"source_context_initial\",\"schema_version\":{},\"profile\":{},",
                 "\"read_only\":true,\"transaction_created\":false,\"source_material_untrusted\":true,\"complete\":{},",
                 "\"candidate_files\":{},\"returned_files\":{},\"omitted_files\":{},\"selection\":{},",
                 "\"source_blobs_read\":{},\"source_bytes_read\":{},\"excerpt_bytes\":{},\"source_file_limit\":{},\"lineage_metadata_bytes\":{},",
                 "\"context_max_files\":{},\"context_radius_bytes\":{},\"context_max_source_bytes\":{},\"context_max_excerpt_bytes\":{},"
             ),
+            if command.initial.query.token_profile() == super::LexicalTokenProfile::UnicodeWordV1 {
+                2
+            } else {
+                1
+            },
             quote(context.profile()),
             context.complete(),
             context.candidate_files(),
@@ -381,6 +386,16 @@ fn render_view(
         ),
         maximum,
     )?;
+    if command.initial.query.token_profile() == super::LexicalTokenProfile::UnicodeWordV1 {
+        append(
+            &mut out,
+            &format!(
+                "\"token_profile\":{},",
+                quote(command.initial.query.token_profile().as_str())
+            ),
+            maximum,
+        )?;
+    }
     if command.initial.index_source == IndexSource::Current {
         append(&mut out, "\"index_source\":\"current-native-v1\",", maximum)?;
     }

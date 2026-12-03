@@ -15,7 +15,7 @@ use fgit_forge::source_symbols::index as symbols;
 use fgit_forge::source_symbols::{SymbolKind, SymbolMatchMode, SymbolQuery};
 use fgit_graph::lexical::{
     self, IndexedLexicalReport, LexicalChannel, LexicalQuery, LexicalQueryLimits,
-    LexicalReadLimits, LexicalSource,
+    LexicalReadLimits, LexicalSource, LexicalTokenProfile,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
 use fgit_types::{GitOid, HeadGeneration, RefName, RepositoryAuthorityHeadId};
@@ -46,11 +46,30 @@ impl InitialQuery {
     /// canonicalized path scope. Tokens are not a regex or a natural-language
     /// tokenizer; the existing lexical profile owns normalization and limits.
     pub fn new(terms: &[Vec<u8>], prefixes: &[Vec<u8>]) -> Result<Self, RetrievalError> {
+        Self::new_with_profile(LexicalTokenProfile::AsciiWordV1, terms, prefixes)
+    }
+
+    /// The same explicit token semantics bind content and path channels.
+    pub fn new_with_profile(
+        token_profile: LexicalTokenProfile,
+        terms: &[Vec<u8>],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Self, RetrievalError> {
         Ok(Self {
-            content: LexicalQuery::new(LexicalChannel::Content, terms, prefixes)
-                .map_err(|_| RetrievalError::Invalid("lexical query"))?,
-            path: LexicalQuery::new(LexicalChannel::Path, terms, prefixes)
-                .map_err(|_| RetrievalError::Invalid("lexical query"))?,
+            content: LexicalQuery::new_with_profile(
+                token_profile,
+                LexicalChannel::Content,
+                terms,
+                prefixes,
+            )
+            .map_err(|_| RetrievalError::Invalid("lexical query"))?,
+            path: LexicalQuery::new_with_profile(
+                token_profile,
+                LexicalChannel::Path,
+                terms,
+                prefixes,
+            )
+            .map_err(|_| RetrievalError::Invalid("lexical query"))?,
             symbol: None,
         })
     }
@@ -73,6 +92,10 @@ impl InitialQuery {
         .map_err(|_| RetrievalError::Invalid("symbol query"))?;
         self.symbol = Some((query, policy));
         Ok(self)
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.content.token_profile()
     }
     #[must_use]
     pub const fn content(&self) -> &LexicalQuery {
@@ -331,6 +354,7 @@ fn check_lexical_join(
         return Err(RetrievalError::MixedSource);
     }
     if content.generation != path.generation
+        || content.query.token_profile() != path.query.token_profile()
         || content.indexed_documents != path.indexed_documents
         || content.indexed_source_bytes != path.indexed_source_bytes
         || content.non_regular_entries != path.non_regular_entries

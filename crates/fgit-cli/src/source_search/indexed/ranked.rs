@@ -3,7 +3,8 @@ use super::*;
 use fgit_node::source_retrieval::current_index::RevalidatedRankedIndexReport;
 
 const RANKED_USAGE: &str = "usage: fg search --ranked --indexed-current <storage-root> <tenant-id> <repository-id> <full-ref>
-  --trusted-local --term <complete-ASCII-word> [--term <word>]...
+  --trusted-local --term <complete-word> [--term <word>]...
+  [--token-profile ascii-word-postings-v1|unicode-word-postings-v1]
   [--channel content|path] [--path <prefix> | --path-hex <bytes>]...
   [--object-format sha1|sha256] [--max-results <1..4096>]
   [--max-work <1..16777216>] [--max-index-bytes <1..33554432>]
@@ -12,6 +13,7 @@ const RANKED_USAGE: &str = "usage: fg search --ranked --indexed-current <storage
   [--minimum-generation <token> --minimum-number <number>]
 
 Match ANY normalized term in one persisted immutable lexical generation.
+The explicit token profile must match the index; ASCII remains the default.
 Rank by number of distinct matched terms, then inverse-frequency weight,
 then ascending raw path. source-lexical-coverage-rarity-v1 uses the exact
 integer formula sum(floor((N+1)*65536/(df+1))) over matched terms: N and df

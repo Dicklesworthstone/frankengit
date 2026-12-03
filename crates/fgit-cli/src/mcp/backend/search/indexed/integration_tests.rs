@@ -4,6 +4,7 @@ use super::super::super::super::protocol::{ReadTools, Server};
 use super::*;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_forge::preparation::MergeMetadata;
+use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, HeadGeneration, PrincipalId, RefName, RepositoryId,
@@ -35,6 +36,13 @@ fn session(key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(principal(), IdempotencyKey::new(key.to_vec()).unwrap())
 }
 fn seeded(format: GitHashAlgorithm, build: bool) -> (Scratch, NodeTools, GitOid) {
+    seeded_with_profile(format, build, LexicalTokenProfile::AsciiWordV1)
+}
+fn seeded_with_profile(
+    format: GitHashAlgorithm,
+    build: bool,
+    profile: LexicalTokenProfile,
+) -> (Scratch, NodeTools, GitOid) {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "fg-mcp-index-page-{}-{}",
         std::process::id(),
@@ -59,7 +67,12 @@ fn seeded(format: GitHashAlgorithm, build: bool) -> (Scratch, NodeTools, GitOid)
         ("src/Needle-c.rs", "needle common"),
         ("src/Other.rs", "unrelated"),
         ("src2/Needle-d.rs", "needle common"),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        (profile == LexicalTokenProfile::UnicodeWordV1)
+            .then_some(("src/İstanbul.rs", "İSTANBUL 東京 naïve")),
+    ) {
         patch.push_str(&format!(
             "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{bytes}\n"
         ));
@@ -100,13 +113,14 @@ fn seeded(format: GitHashAlgorithm, build: bool) -> (Scratch, NodeTools, GitOid)
     ));
     if build {
         node.runtime()
-            .block_on(node.build_source_index_local_in(
+            .block_on(node.build_source_index_with_profile_local_in(
                 &node.outbox_delivery_context(),
                 &reference,
                 None,
                 None,
                 None,
                 Default::default(),
+                profile,
             ))
             .unwrap();
     }
@@ -195,6 +209,64 @@ fn protocol_call(backend: &mut NodeTools, args: Object) -> Value {
     let result = response.object().unwrap()["result"].object().unwrap();
     assert_eq!(result["isError"], Value::Bool(false), "{response:?}");
     result["structuredContent"].clone()
+}
+
+#[test]
+fn persisted_unicode_profiles_reach_mcp_and_http_with_exact_original_spans() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (_scratch, mut backend, commit) =
+            seeded_with_profile(format, true, LexicalTokenProfile::UnicodeWordV1);
+        let before = head_bytes(&backend);
+        for channel in ["content", "path"] {
+            for mode in ["exact", "revalidated"] {
+                let mut args = query(channel);
+                args.insert("source_mode".into(), text(mode));
+                args.insert("token_profile".into(), text("unicode-word-postings-v1"));
+                args.insert(
+                    "terms_hex".into(),
+                    Value::Array(vec![text(hex("İSTANBUL".as_bytes()))]),
+                );
+                let page = protocol_call(&mut backend, args);
+                let page = page.object().unwrap();
+                assert_eq!(
+                    page["source_commit"].text(),
+                    Some(commit.to_string().as_str())
+                );
+                assert_eq!(page["schema_version"], json::number(3));
+                assert_eq!(
+                    page["token_profile"].text(),
+                    Some("unicode-word-postings-v1")
+                );
+                assert_eq!(
+                    page["index_profile"].text(),
+                    Some("unicode-word-postings-v1")
+                );
+                assert_eq!(
+                    page["terms_hex"],
+                    Value::Array(vec![text(hex("i\u{307}stanbul".as_bytes()))])
+                );
+                assert_eq!(page["complete"], Value::Bool(true));
+                let hits = rows(&page["hits"]);
+                assert_eq!(hits.len(), 1);
+                let hit = hits[0].object().unwrap();
+                assert_eq!(
+                    hit["path_hex"].text(),
+                    Some(hex("src/İstanbul.rs".as_bytes()).as_str())
+                );
+                let span = rows(&hit["spans"])[0].object().unwrap();
+                assert_eq!(
+                    span["byte_offset"].text(),
+                    Some(if channel == "path" { "4" } else { "0" })
+                );
+                assert_eq!(span["byte_length"].text(), Some("9"));
+            }
+        }
+        // Even an ASCII query cannot silently use a Unicode generation under
+        // the old semantics. Missing or mismatched profiles refuse the read.
+        assert!(backend.call(NAME, &query("content")).is_err());
+        assert_eq!(head_bytes(&backend), before);
+        backend.close().unwrap();
+    }
 }
 
 #[test]

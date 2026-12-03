@@ -1,6 +1,8 @@
 //! Closed MCP arguments; native query and route parsers retain semantic ownership.
 use super::*;
-use fgit_node::source_retrieval::current_index::{LexicalChannel, LexicalQuery};
+use fgit_node::source_retrieval::current_index::{
+    LexicalChannel, LexicalQuery, LexicalTokenProfile,
+};
 use fgit_types::{GitHashAlgorithm, GitOid, MAX_REF_NAME_LEN, RefName};
 
 pub(super) const FIELDS: &[&str] = &[
@@ -9,6 +11,7 @@ pub(super) const FIELDS: &[&str] = &[
     "path_prefixes_hex",
     "source_mode",
     "channel",
+    "token_profile",
     "expected_head",
     "expected_commit",
     "index_token",
@@ -167,7 +170,12 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, To
         4096,
         MAX_PREFIX_BYTES,
     )?;
-    let query = LexicalQuery::new(channel, &terms, &prefixes)
+    let token_profile = match string(args, "token_profile")? {
+        None | Some("ascii-word-postings-v1") => LexicalTokenProfile::AsciiWordV1,
+        Some("unicode-word-postings-v1") => LexicalTokenProfile::UnicodeWordV1,
+        _ => return Err(ToolError::invalid("unsupported_token_profile")),
+    };
+    let query = LexicalQuery::new_with_profile(token_profile, channel, &terms, &prefixes)
         .map_err(|_| ToolError::invalid("invalid_index_query"))?;
     let expected_head = bounded_text(args, "expected_head", 140)?.map(str::to_owned);
     // Use the shared canonical snapshot parser before any node work.
@@ -218,6 +226,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Query, To
         fields.push(("path_prefix_hex".into(), hex(&value)));
     }
     for name in [
+        "token_profile",
         "expected_head",
         "expected_commit",
         "index_token",
@@ -281,7 +290,7 @@ pub(super) fn schema() -> Value {
     );
     properties.insert(
         "terms_hex".into(),
-        strings(256, 32, 1, "1..32 nonempty ASCII word tokens in lowercase hex; 128 decoded bytes each. Tokens are case-folded, sorted and deduplicated; conjunction, not regex or substrings."),
+        strings(256, 32, 1, "1..32 complete word tokens in lowercase hex; 128 decoded input bytes each. ASCII is the default; Unicode requires token_profile. Tokens are lowercased, sorted and deduplicated; conjunction, not regex or substrings."),
     );
     properties.insert(
         "path_prefixes_hex".into(),
@@ -290,6 +299,11 @@ pub(super) fn schema() -> Value {
     for (name, choices, default) in [
         ("source_mode", ["revalidated", "exact"], "revalidated"),
         ("channel", ["content", "path"], "content"),
+        (
+            "token_profile",
+            ["ascii-word-postings-v1", "unicode-word-postings-v1"],
+            "ascii-word-postings-v1",
+        ),
     ] {
         properties.insert(
             name.into(),

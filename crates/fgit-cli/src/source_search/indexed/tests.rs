@@ -81,6 +81,28 @@ fn complete_terms_channels_formats_and_byte_prefixes_are_explicit() {
 }
 
 #[test]
+fn unicode_search_requires_an_explicit_matching_profile() {
+    let mut a = args();
+    a[6] = "İSTANBUL".into();
+    assert!(options::parse(&a).is_err());
+    a.extend(["--token-profile", "unicode-word-postings-v1"].map(str::to_owned));
+    let parsed = options::parse(&a).unwrap();
+    assert_eq!(
+        parsed.query.token_profile(),
+        LexicalTokenProfile::UnicodeWordV1
+    );
+    assert_eq!(
+        parsed.query.terms(),
+        &["i\u{307}stanbul".as_bytes().to_vec()]
+    );
+    *a.last_mut().unwrap() = "unversioned-unicode".into();
+    assert!(options::parse(&a).is_err());
+    *a.last_mut().unwrap() = "unicode-word-postings-v1".into();
+    a.extend(["--token-profile", "ascii-word-postings-v1"].map(str::to_owned));
+    assert!(options::parse(&a).unwrap_err().contains("duplicate"));
+}
+
+#[test]
 fn missing_trust_duplicates_unsupported_modes_and_limits_refuse_before_open() {
     let mut a = args();
     a.remove(4);

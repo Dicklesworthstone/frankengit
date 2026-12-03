@@ -7,7 +7,7 @@ mod tests;
 use super::{hex, quote, write_report};
 use fgit_node::source_retrieval::current_index::{
     GenerationActivation, IndexedLexicalReport, LexicalChannel, LexicalQuery, LexicalQueryLimits,
-    LexicalReadLimits, LexicalSource, OMISSION_PROFILE, PROFILE, RANKED_PROFILE, RARITY_SCALE,
+    LexicalReadLimits, LexicalSource, LexicalTokenProfile, PROFILE, RANKED_PROFILE, RARITY_SCALE,
     RankedLexicalReport, RevalidatedIndexReport, RevalidatedIndexRequest,
 };
 use fgit_node::{NodeConfig, OneNode};
@@ -21,7 +21,8 @@ use std::path::PathBuf;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const USAGE: &str =
     "usage: fg search --indexed-current <storage-root> <tenant-id> <repository-id> <full-ref>
-  --trusted-local --term <complete-ASCII-word> [--term <word>]...
+  --trusted-local --term <complete-word> [--term <word>]...
+  [--token-profile ascii-word-postings-v1|unicode-word-postings-v1]
   [--channel content|path] [--path <prefix> | --path-hex <bytes>]...
   [--object-format sha1|sha256] [--max-results <1..4096>]
   [--max-work <1..16777216>] [--max-index-bytes <1..33554432>]
@@ -31,8 +32,10 @@ const USAGE: &str =
   [--after <document-id>]
 
 Query a previously built lexical index; this command NEVER builds or refreshes it.
-Terms are ANDed complete ASCII alphanumeric/underscore words of at most 128 bytes,
-with ASCII case folding. This is NOT the default literal/substring search profile.
+Terms are ANDed complete words of at most 128 input bytes. The default profile
+uses ASCII words and ASCII case folding. Explicit unicode-word-postings-v1 uses
+Unicode words and per-character lowercase conversion, without normalization.
+The index must use the same profile. This is not literal/substring search.
 Content and path are separate channels. Paths in results are exact hexadecimal.
 
 Unrelated issue/PR/ref metadata may change without invalidating these postings
@@ -190,14 +193,19 @@ fn render_profile(
             "\"indexed_documents\":{},\"indexed_source_bytes\":{},\"non_regular_entries\":{},",
             "\"segments_read\":{},\"payload_bytes_read\":{},\"generation_bytes_read\":{},",
             "\"work_units\":{},\"node_closed\":true,\"repository_changed\":false,",
-            "\"index_changed\":false,{}\"hits\":["
+            "\"index_changed\":false,{}{}\"hits\":["
         ),
         quote(if ranking.is_some() {
             "source_ranked_index_search"
         } else {
             "source_index_search"
         }),
-        if index.coverage_complete { 1 } else { 2 },
+        match (index.query.token_profile(), index.coverage_complete) {
+            (LexicalTokenProfile::AsciiWordV1, true) => 1,
+            (LexicalTokenProfile::AsciiWordV1, false) => 2,
+            (LexicalTokenProfile::UnicodeWordV1, true) => 3,
+            (LexicalTokenProfile::UnicodeWordV1, false) => 4,
+        },
         quote(if ranking.is_some() {
             RANKED_PROFILE
         } else {
@@ -224,6 +232,14 @@ fn render_profile(
             .map(ranked::metadata)
             .transpose()?
             .unwrap_or_default(),
+        if index.query.token_profile() == LexicalTokenProfile::UnicodeWordV1 {
+            format!(
+                "\"token_profile\":{},",
+                quote(index.query.token_profile().as_str())
+            )
+        } else {
+            String::new()
+        },
     );
     for (ordinal, hit) in index.results.hits.iter().enumerate() {
         if ordinal != 0 {
@@ -257,7 +273,7 @@ fn render_profile(
     if !index.coverage_complete {
         out.push_str(&format!(
             ",\"index_profile\":{},\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
-            quote(OMISSION_PROFILE), index.omissions.len(), omitted_bytes,
+            quote(index.query.token_profile().omission_profile()), index.omissions.len(), omitted_bytes,
         ));
         for (ordinal, omission) in index.omissions.iter().enumerate() {
             out.push_str(&format!(

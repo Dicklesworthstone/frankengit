@@ -107,6 +107,64 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn unicode_token_semantics_change_the_sealed_intent_without_rewriting_ascii_bytes() {
+    use fgit_graph::lexical::LexicalTokenProfile;
+    let read = model_context(namespace());
+    let reference = RefName::try_new(b"refs/heads/main").unwrap();
+    let ascii = InitialQuery::new(&[b"NEEDLE".to_vec()], &[]).unwrap();
+    let unicode = InitialQuery::new_with_profile(
+        LexicalTokenProfile::UnicodeWordV1,
+        &[b"NEEDLE".to_vec()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ascii.content().terms(), unicode.content().terms());
+    let checkpoints = Checkpoints::default();
+    let mut input = AgentContextRequest {
+        authorization: &read,
+        reference: &reference,
+        query: &ascii,
+        checkpoints: &checkpoints,
+        retrieval_limits: Default::default(),
+        context_limits: Default::default(),
+        sponsor: PrincipalId::from_bytes([5; 16]),
+        expected_head: None,
+        expires_after: MAX_LIFETIME,
+        max_output_bytes: 1024 * 1024,
+    };
+    for current in [false, true] {
+        input.query = &ascii;
+        let legacy = if current {
+            render::revalidated_intent(&input)
+        } else {
+            render::intent(&input)
+        };
+        input.query = &unicode;
+        let explicit = if current {
+            render::revalidated_intent(&input)
+        } else {
+            render::intent(&input)
+        };
+        assert!(!legacy.object().unwrap().contains_key("token_profile"));
+        assert!(!legacy.object().unwrap().contains_key("schema_version"));
+        assert_eq!(field(&explicit, "schema_version").unsigned(), Some(2));
+        assert_eq!(
+            field(&explicit, "token_profile").text(),
+            Some("unicode-word-postings-v1")
+        );
+        let mut removed = explicit.object().unwrap().clone();
+        removed.remove("token_profile");
+        removed.remove("schema_version");
+        assert_eq!(Value::Object(removed), legacy);
+        let domain = b"frankengit/agent-context-request/v1\0";
+        assert_ne!(
+            commitment(domain, legacy.encode(128 * 1024).unwrap().as_bytes()),
+            commitment(domain, explicit.encode(128 * 1024).unwrap().as_bytes())
+        );
+    }
+}
+
+#[test]
 fn context_intent_commits_agent_and_sponsor_as_distinct_verified_identities() {
     let authentication = authentication();
     let read = model_agent_context(namespace(), authentication, Instant::now());

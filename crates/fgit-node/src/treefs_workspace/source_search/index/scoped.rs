@@ -5,9 +5,10 @@
 use super::{
     ClosureSelectionSource, Format, GenerationActivation, GenerationReadLimits, GenerationRecovery,
     GitOid, GraphGenerationId, InventoryRequest, LexicalError, LexicalQuery, LexicalQueryLimits,
-    LexicalReadLimits, LexicalSource, NodeRequestContext, NodeWorkspaceRefusal, OneNode, ReadMode,
-    RefName, RepositoryAuthorityHeadId, SearchCase, SearchLimits, Sha1, Sha256, SourceQuery,
-    admits_read, index_error, live, search_error, segments, workspace_request_live,
+    LexicalReadLimits, LexicalSource, LexicalTokenProfile, NodeRequestContext,
+    NodeWorkspaceRefusal, OneNode, ReadMode, RefName, RepositoryAuthorityHeadId, SearchCase,
+    SearchLimits, Sha1, Sha256, SourceQuery, admits_read, index_error, live, search_error,
+    segments, workspace_request_live,
 };
 use fgit_graph::lexical::scoped::{
     LexicalScope, PreparedScopedLexicalIndex, ScopedLexicalIndexStore, ScopedLexicalReport,
@@ -41,6 +42,32 @@ impl OneNode {
         .await
     }
 
+    /// Build with explicit token semantics; legacy entrypoints remain ASCII.
+    pub async fn build_scoped_source_index_with_profile_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        scope: &LexicalScope,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        token_profile: LexicalTokenProfile,
+    ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.build_scoped_source_index_guarded_with_profile_local_in(
+            request,
+            reference,
+            scope,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            &mut |_| Ok(()),
+            token_profile,
+        )
+        .await
+    }
+
     /// Build with a caller-owned write-ahead publication barrier. After complete
     /// native preparation, call `before_publish` exactly once with the original
     /// candidate BEFORE this invocation stages any index payload or attempts a
@@ -61,6 +88,33 @@ impl OneNode {
         predecessor: Option<GraphGenerationId>,
         limits: SearchLimits,
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.build_scoped_source_index_guarded_with_profile_local_in(
+            request,
+            reference,
+            scope,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            before_publish,
+            LexicalTokenProfile::AsciiWordV1,
+        )
+        .await
+    }
+
+    /// Explicit-profile counterpart of the same write-ahead publication boundary.
+    pub async fn build_scoped_source_index_guarded_with_profile_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        scope: &LexicalScope,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+        token_profile: LexicalTokenProfile,
     ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
         live(request)?;
         fgit_types::cell::admits_staging_intake(self.cell_state())
@@ -109,12 +163,18 @@ impl OneNode {
             tree: inventory.source.source_tree,
         };
         let mut request_live = || workspace_request_live(request);
-        let parts = segments(source.namespace, &inventory.documents, &mut request_live)
-            .map_err(index_error)?;
+        let parts = segments(
+            source.namespace,
+            &inventory.documents,
+            token_profile,
+            &mut request_live,
+        )
+        .map_err(index_error)?;
         let excluded = inventory.source.non_regular_entries;
         let omissions = std::mem::take(&mut inventory.omissions);
         drop(inventory); // Source file buffers are not retained during async staging.
-        let prepared = PreparedScopedLexicalIndex::with_omissions(
+        let prepared = PreparedScopedLexicalIndex::with_profile(
+            token_profile,
             source.clone(),
             scope.clone(),
             parts,

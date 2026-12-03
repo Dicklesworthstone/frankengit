@@ -47,8 +47,12 @@ they do not become successful empty results.
 
 ## Query semantics and arguments
 
-The index stores whole ASCII alphanumeric/underscore words. Query tokens are
-case-folded, sorted, deduplicated and conjoined: every returned document contains
+The default index stores whole ASCII alphanumeric/underscore words. An explicit
+`token_profile:"unicode-word-postings-v1"` selects Unicode 17 words and scalar
+lowercase conversion; the persisted generation must use the same profile.
+See [Unicode source search](UNICODE_SOURCE_SEARCH.md) for rebuilding an index,
+combining-mark semantics and the limits on normalization. Query tokens are
+lowercased, sorted, deduplicated and conjoined: every returned document contains
 every normalized token in the selected channel. `content` searches regular-file
 bytes; `path` searches raw repository path bytes. Each row contains the first
 original byte span of each normalized token, rather than every occurrence.
@@ -65,6 +69,7 @@ without selecting `src2/file.rs`. They narrow the existing source grant.
 | `path_prefixes_hex` | Optional array of up to 128 native raw prefixes, at most 4,096 decoded bytes each and **8,192 decoded bytes combined**. |
 | `source_mode` | `revalidated` by default; `exact` is explicit. |
 | `channel` | `content` by default, or `path`. All terms use one channel. |
+| `token_profile` | `ascii-word-postings-v1` by default, or explicit `unicode-word-postings-v1`. Must match the retained generation and remain unchanged on continuation. |
 | `expected_head` | Optional exact current algorithm-qualified authority snapshot token; mandatory on continuation. |
 | `expected_commit` | Optional exact nonzero native commit, 40 or 64 lowercase hex digits according to the launch hash domain; mandatory on continuation. |
 | `index_token`, `index_number` | Optional complete pair selecting one exact immutable generation and its positive position; mandatory on continuation. |
@@ -115,7 +120,7 @@ Retain the exact result values and construct subsequent arguments as follows:
 | `index_number` | First page's `index_number`. |
 | `after` | Previous page's `next_after`. |
 
-Repeat the same reference, terms, path prefixes, mode and channel. Preserve any
+Repeat the same reference, terms, path prefixes, mode, channel and token profile. Preserve any
 independent minimum checkpoint. Reuse the exact queried generation:
 `selected_index_token` and `selected_index_number` describe the currently
 verified generation head and may be newer. They do not replace the original
@@ -174,12 +179,16 @@ HTTP exact-mode representation is unchanged.
 source corpus. Finishing pagination cannot establish that no omitted file
 contains a query term.
 
-Native schema version 1 establishes complete index coverage. MCP exposes that
+Native schema versions 1 (ASCII) and 3 (Unicode) establish complete index coverage. MCP exposes that
 verified fact as `coverage_complete:true`, zero decimal omission counters and
-an empty `omissions` array. Native schema version 2 carries the complete retained
+an empty `omissions` array. Native schema versions 2 (ASCII) and 4 (Unicode) carry the complete retained
 file-size omission inventory; MCP preserves every entry and exposes
 `coverage_complete:false`. The inventory remains whole-generation metadata,
 including on empty matching pages and narrowly prefixed queries.
+
+Unicode results explicitly include `token_profile:"unicode-word-postings-v1"`.
+Their span lengths describe the original source bytes, which may differ from
+the normalized term length. ASCII retains its existing response field set.
 
 Each hit preserves raw `path_hex`, the native blob identity and first spans
 for the normalized terms. Span byte offsets address file contents for the

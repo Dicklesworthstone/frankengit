@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const USAGE: &str = "usage: fg agent context <storage-root> <tenant-id> <repository-id> <full-ref>
   --trusted-local --sponsor <principal-id> --term <complete-token>...
+  [--token-profile ascii-word-postings-v1|unicode-word-postings-v1]
   [--object-format sha1|sha256] [--path <prefix> | --path-hex <bytes>]...
   [--symbol <Rust-name> --symbol-match exact|prefix --symbol-policy required|optional]
   [--expected-head alg:<algorithm>:<digest>] [--expires-after-secs <1..300>]
@@ -28,9 +29,13 @@ const USAGE: &str = "usage: fg agent context <storage-root> <tenant-id> <reposit
 
 Opens a fresh read-only IntentRun at an authenticated authority head and returns
 its ContextPacket plus exact source/index/omission evidence as JSON. Requires
-existing lexical indexes (and symbol indexes when required). The optional
-current-native-v1 index source reuses their original generations after unrelated
-metadata changes only when the current visible native commit and tree match;
+existing lexical indexes (and symbol indexes when required). Lexical terms
+default to complete ASCII words with ASCII case folding.
+unicode-word-postings-v1 uses Unicode words and per-character lowercase
+conversion, without normalization. Existing lexical indexes must use the chosen
+token profile. The optional current-native-v1 index source reuses their original
+generations after unrelated metadata changes only when the current visible
+native commit and tree match;
 source changes still refuse. Without it, exact index authority positions must
 match. Original index provenance is retained in either mode. The sponsor is an
 operator assertion; path prefixes narrow selection, not repository authority.

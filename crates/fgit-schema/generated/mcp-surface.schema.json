@@ -42,7 +42,7 @@
             },
             "terms_hex": {
               "type": "array",
-              "description": "Up to 32 exact search terms as lowercase hex; at most 128 decoded bytes per term.",
+              "description": "Up to 32 complete search words as lowercase hex; at most 128 decoded input bytes per term. ASCII by default; Unicode requires the explicit token_profile selector.",
               "x-classification": "untrusted_content",
               "maxLength": 8192
             },
@@ -63,6 +63,13 @@
               "description": "Optional exact authenticated authority-head token; mismatch refuses before source disclosure.",
               "x-classification": "selector_position",
               "maxLength": 256
+            },
+            "token_profile": {
+              "type": "string",
+              "description": "ascii-word-postings-v1 (default) or explicit unicode-word-postings-v1, matching the existing lexical index. Unicode 17 scalar lowercase semantics are committed in the request, evidence and lexical channels; this selector grants no access.",
+              "x-classification": "selector_position",
+              "maxLength": 24,
+              "pattern": "^(ascii-word-postings-v1|unicode-word-postings-v1)$"
             },
             "index_source": {
               "type": "string",
@@ -4487,6 +4494,13 @@
               "maxLength": 16,
               "pattern": "^progressive$"
             },
+            "token_profile": {
+              "type": "string",
+              "description": "ascii-word-postings-v1 (default) or explicit unicode-word-postings-v1, matching the existing lexical index. Unicode 17 words use scalar lowercase without normalization or full case folding; applies to both progressive phases.",
+              "x-classification": "selector_position",
+              "maxLength": 24,
+              "pattern": "^(ascii-word-postings-v1|unicode-word-postings-v1)$"
+            },
             "reference": {
               "type": "string",
               "description": "Full visible ref (e.g. refs/heads/main).",
@@ -4678,6 +4692,13 @@
         "parameters": {
           "type": "object",
           "properties": {
+            "token_profile": {
+              "type": "string",
+              "description": "ascii-word-postings-v1 (default) or explicit unicode-word-postings-v1, matching the existing lexical index. Unicode 17 words use scalar lowercase without normalization or full case folding.",
+              "x-classification": "selector_position",
+              "maxLength": 24,
+              "pattern": "^(ascii-word-postings-v1|unicode-word-postings-v1)$"
+            },
             "reference": {
               "type": "string",
               "description": "Full visible ref (e.g. refs/heads/main).",
@@ -5005,7 +5026,7 @@
             },
             "terms_hex": {
               "type": "array",
-              "description": "1..32 nonempty ASCII word tokens encoded as lowercase hex, at most 128 decoded bytes each. Case-folded, sorted and deduplicated native conjunction; no substring, regex or semantic interpretation.",
+              "description": "1..32 complete word tokens encoded as lowercase hex, at most 128 decoded input bytes each. ASCII by default; Unicode requires token_profile. Lowercased, sorted and deduplicated native conjunction; no substring, regex or semantic interpretation.",
               "x-classification": "untrusted_content",
               "maxLength": 16384
             },
@@ -5024,10 +5045,17 @@
             },
             "channel": {
               "type": "string",
-              "description": "content (default) searches ASCII word postings in regular-file bytes; path searches raw path word postings. An explicit single channel per page sequence.",
+              "description": "content (default) searches word postings in regular-file bytes; path searches raw path word postings. An explicit single channel per page sequence.",
               "x-classification": "selector_position",
               "maxLength": 7,
               "pattern": "^(content|path)$"
+            },
+            "token_profile": {
+              "type": "string",
+              "description": "ascii-word-postings-v1 (default) or opt-in unicode-word-postings-v1. Must match the persisted index and remain unchanged on continuation. Unicode 17 words use scalar lowercase without normalization or full case folding.",
+              "x-classification": "selector_position",
+              "maxLength": 24,
+              "pattern": "^(ascii-word-postings-v1|unicode-word-postings-v1)$"
             },
             "expected_head": {
               "type": "string",

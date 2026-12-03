@@ -350,6 +350,82 @@ fn output_is_lossless_in_both_native_modes_and_states_coverage_explicitly() {
 }
 
 #[test]
+fn unicode_profile_binds_schema_and_retains_original_source_span_lengths() {
+    for mode in [input::Mode::Exact, input::Mode::Revalidated] {
+        let mut args = base();
+        args.insert("source_mode".into(), text(mode.label()));
+        args.insert(
+            "terms_hex".into(),
+            Value::Array(vec![text(hex("İ".as_bytes()))]),
+        );
+        assert!(parse(&args).is_err(), "Unicode is opt-in");
+        args.insert("token_profile".into(), text("unicode-word-postings-v1"));
+        let query = parse(&args).unwrap();
+        assert_eq!(query.query.terms(), &["i\u{307}".as_bytes().to_vec()]);
+        assert!(
+            query
+                .fields
+                .contains(&("token_profile".into(), "unicode-word-postings-v1".into()))
+        );
+        let mut doc = native(mode, 1);
+        doc.insert("schema_version".into(), json::number(3));
+        doc.insert("token_profile".into(), text("unicode-word-postings-v1"));
+        if mode == input::Mode::Exact {
+            doc.insert("profile".into(), text("unicode-word-postings-v1"));
+        }
+        doc.insert(
+            "terms_hex".into(),
+            Value::Array(vec![text(hex("i\u{307}".as_bytes()))]),
+        );
+        hit(&mut doc).insert("content_bytes".into(), json::number(2));
+        object_mut(&mut array_mut(hit(&mut doc).get_mut("spans").unwrap())[0])
+            .insert("byte_length".into(), json::number(2));
+        let result = decoded(doc.clone(), &query).unwrap();
+        assert_eq!(
+            result.object().unwrap()["index_profile"].text(),
+            Some("unicode-word-postings-v1")
+        );
+        for variant in 0..4 {
+            let mut bad = doc.clone();
+            match variant {
+                0 => {
+                    bad.remove("token_profile");
+                }
+                1 => {
+                    bad.insert("token_profile".into(), text("ascii-word-postings-v1"));
+                }
+                2 => {
+                    bad.insert("schema_version".into(), json::number(1));
+                }
+                _ => {
+                    object_mut(&mut array_mut(hit(&mut bad).get_mut("spans").unwrap())[0])
+                        .insert("byte_length".into(), json::number(3));
+                }
+            }
+            assert!(decoded(bad, &query).is_err(), "{mode:?} variant {variant}");
+        }
+    }
+    let mut args = base();
+    args.insert("token_profile".into(), text("unicode-word-postings-v1"));
+    let query = parse(&args).unwrap();
+    let mut doc = partial(vec![omission(0)]);
+    doc.insert("schema_version".into(), json::number(4));
+    doc.insert("token_profile".into(), text("unicode-word-postings-v1"));
+    doc.insert(
+        "index_profile".into(),
+        text("unicode-word-postings-omissions-v1"),
+    );
+    assert!(decoded(doc.clone(), &query).is_ok());
+    doc.insert(
+        "index_profile".into(),
+        text("ascii-word-postings-omissions-v1"),
+    );
+    assert!(decoded(doc, &query).is_err());
+    args.insert("token_profile".into(), text("unknown"));
+    assert_eq!(parse(&args).unwrap_err().code, "unsupported_token_profile");
+}
+
+#[test]
 fn output_requires_coherent_full_pages_and_refuses_scope_or_provenance_drift() {
     let mut args = base();
     args.insert("limit".into(), json::number(1));
@@ -538,7 +614,10 @@ fn served_schema_registry_and_actual_output_keys_remain_in_parity() {
         let output_keys: BTreeSet<_> = contract
             .output_fields
             .iter()
-            .filter(|field| field.required || mode == input::Mode::Revalidated)
+            .filter(|field| {
+                field.required
+                    || (mode == input::Mode::Revalidated && field.name != "token_profile")
+            })
             .map(|field| field.name)
             .collect();
         assert_eq!(output_keys, fields.keys().map(String::as_str).collect());

@@ -4,7 +4,9 @@ The `fg-index` local binary and
 `POST {repository-route}/api/v1/source/search-index` compose the native source
 builder, persisted lexical segments, exact generation selection and authenticated
 source service. Existing literal, batch and regex endpoints keep their original
-semantics. This is the ASCII-word index, not a substring or regex accelerator.
+semantics. ASCII-word indexing is the default. Explicit
+[`unicode-word-postings-v1`](UNICODE_SOURCE_SEARCH.md) supports Unicode words
+without changing the literal or regex profiles.
 
 ## Build an existing node's index
 
@@ -76,6 +78,7 @@ Optional fields:
 |---|---|
 | `source_mode` | `revalidated` (default) checks current source visibility and reuses the index only for the same namespace, ref, native commit and root tree. `exact` also requires the original repository head/RCR/forge position and retains the original response profile. |
 | `channel` | `content` (default) or `path`; the same channel applies to every term. |
+| `token_profile` | `ascii-word-postings-v1` (default) or `unicode-word-postings-v1`; must match the persisted generation and remain unchanged on continuation. |
 | Repeated `path_prefix_hex` | Up to 128 TreeFS-valid raw path prefixes, 4096 bytes each and 32 KiB combined; slash-component matching. |
 | `expected_head`, `expected_commit` | Exact canonical source snapshot token and complete nonzero native commit ID. |
 | `index_token`, `index_number` | Exact index identity AND original authority position. Both fields are required when either is supplied. |

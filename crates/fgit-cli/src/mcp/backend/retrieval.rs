@@ -7,6 +7,7 @@ mod progressive;
 mod tests;
 
 use super::*;
+use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
 
 pub(super) const INITIAL: &str = "frankengit_source_initial";
 pub(super) const CONTEXT: &str = "frankengit_source_context";
@@ -27,8 +28,9 @@ const LISTS: [(&str, &str, usize); 3] = [
     ("symbol_kinds", "symbol_kind", 8),
 ];
 /// Arguments passed through unchanged as one string route field.
-const STRINGS: [&str; 10] = [
+const STRINGS: [&str; 11] = [
     "index_source",
+    "token_profile",
     "expected_head",
     "expected_commit",
     "symbol_name_hex",
@@ -82,6 +84,7 @@ pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String
     if string(args, "index_source")?.is_some_and(|mode| mode != "current-native-v1") {
         return Err(ToolError::invalid("unsupported_index_source"));
     }
+    token_profile(args)?;
     let reference = string(args, "reference")?.ok_or(ToolError::invalid("reference_required"))?;
     let mut out = vec![("ref".to_owned(), reference.to_owned())];
     for (name, field, maximum) in LISTS {
@@ -132,6 +135,39 @@ pub(super) fn fields(args: &Object, context: bool) -> Result<Vec<(String, String
     Ok(out)
 }
 
+pub(super) fn token_profile(args: &Object) -> Result<LexicalTokenProfile, ToolError> {
+    match string(args, "token_profile")? {
+        None | Some("ascii-word-postings-v1") => Ok(LexicalTokenProfile::AsciiWordV1),
+        Some("unicode-word-postings-v1") => Ok(LexicalTokenProfile::UnicodeWordV1),
+        _ => Err(ToolError::invalid("unsupported_token_profile")),
+    }
+}
+
+/// Bind returned token semantics to the caller's explicit selection. Native
+/// legacy objects keep their original schema field (or its original absence).
+pub(super) fn matches_token_profile(
+    fields: &Object,
+    profile: LexicalTokenProfile,
+    legacy_schema: Option<u64>,
+    unicode_schema: u64,
+) -> bool {
+    match profile {
+        LexicalTokenProfile::AsciiWordV1 => {
+            !fields.contains_key("token_profile")
+                && match legacy_schema {
+                    Some(version) => {
+                        fields.get("schema_version").and_then(Value::unsigned) == Some(version)
+                    }
+                    None => !fields.contains_key("schema_version"),
+                }
+        }
+        LexicalTokenProfile::UnicodeWordV1 => {
+            fields.get("schema_version").and_then(Value::unsigned) == Some(unicode_schema)
+                && fields.get("token_profile").and_then(Value::text) == Some(profile.as_str())
+        }
+    }
+}
+
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
     if !backend.options.source || !matches!(name, INITIAL | CONTEXT) {
         return Err(ToolError::invalid("tool_not_granted"));
@@ -173,6 +209,7 @@ fn validate_report(
     } else {
         object
     };
+    let token_profile = token_profile(args)?;
     let current = args.get("index_source").and_then(Value::text) == Some("current-native-v1");
     let profile = if current {
         fgit_node::source_retrieval::current_index::initial::PROFILE
@@ -180,7 +217,24 @@ fn validate_report(
         fgit_node::source_retrieval::PROFILE
     };
     let selector = current.then_some("current-native-v1");
-    if retrieval.get("profile").and_then(Value::text) != Some(profile)
+    if !matches_token_profile(object, token_profile, Some(1), 2)
+        || !matches_token_profile(retrieval, token_profile, Some(1), 2)
+        || !["content", "path"].iter().all(|channel| {
+            retrieval
+                .get(*channel)
+                .and_then(Value::object)
+                .is_some_and(|channel| {
+                    let partial = channel.get("coverage_complete") == Some(&Value::Bool(false));
+                    matches_token_profile(
+                        channel,
+                        token_profile,
+                        Some(if partial { 2 } else { 1 }),
+                        if partial { 4 } else { 3 },
+                    ) && channel.get("profile").and_then(Value::text)
+                        == Some(token_profile.as_str())
+                })
+        })
+        || retrieval.get("profile").and_then(Value::text) != Some(profile)
         || retrieval.get("index_source").and_then(Value::text) != selector
         || (context && object.get("index_source").and_then(Value::text) != selector)
         || (context
@@ -257,7 +311,7 @@ pub(super) fn input_schema(context: bool) -> Value {
         "terms_hex".into(),
         hex_list(
             32,
-            "Up to 32 search terms as exact hex bytes (each at most 128 bytes).",
+            "Up to 32 complete search words as exact hex bytes, at most 128 input bytes each. ASCII by default; Unicode words require the explicit token_profile selector.",
         ),
     );
     properties.insert(
@@ -284,6 +338,24 @@ pub(super) fn input_schema(context: bool) -> Value {
             ("type", text("string")),
             ("enum", Value::Array(vec![text("current-native-v1")])),
             ("description", text("Omit for the strict authority-head index contract; current-native-v1 revalidates unchanged native source while preserving original index provenance. Context supports raw-path-prefix and ranked weighted-fusion selection in either mode.")),
+        ]),
+    );
+    properties.insert(
+        "token_profile".into(),
+        object([
+            ("type", text("string")),
+            (
+                "enum",
+                Value::Array(vec![
+                    text("ascii-word-postings-v1"),
+                    text("unicode-word-postings-v1"),
+                ]),
+            ),
+            ("default", text("ascii-word-postings-v1")),
+            (
+                "description",
+                text("Must match the existing lexical index. Unicode 17 words use scalar lowercase without normalization or full case folding; source spans retain their original bytes."),
+            ),
         ]),
     );
     let limits: &[&str] = if context {

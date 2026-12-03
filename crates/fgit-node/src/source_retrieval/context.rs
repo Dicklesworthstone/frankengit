@@ -5,6 +5,7 @@ use super::authorization::InitialAuthorization;
 use super::current_index::initial::RevalidatedInitialReport;
 use super::{IndexedLexicalReport, InitialReport, RetrievalError, SymbolChannel};
 use fgit_crypto::{DigestHasher, Sha256Hasher};
+use fgit_graph::lexical::LexicalTokenProfile;
 use fgit_types::GitOid;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -456,6 +457,7 @@ impl InitialContext {
 pub(crate) struct Witness {
     anchor: ContextAnchor,
     expected: Vec<u8>,
+    token_profile: LexicalTokenProfile,
     raw_identifier: bool,
     authorization_label: [u8; 32],
 }
@@ -630,7 +632,8 @@ impl Plan {
                         .terms()
                         .get(span.query_index)
                         .ok_or(RetrievalError::Invalid("context query span"))?;
-                    file.push(
+                    file.push_with_profile(
+                        report.query.token_profile(),
                         ContextAnchor {
                             channel,
                             byte_offset: span.byte_offset as usize,
@@ -701,6 +704,12 @@ impl Plan {
                 .and_then(|n| anchors.checked_mul(256).and_then(|a| n.checked_add(a)))
                 .and_then(|n| n.checked_add(1024))
                 .ok_or(RetrievalError::Limit("context lineage bytes"))?;
+            // The legacy reservation includes 128 normalized token bytes per
+            // witness. Unicode lowercase expansion may retain up to 384.
+            let amount = file.witnesses.iter().try_fold(amount, |sum, witness| {
+                sum.checked_add(witness.expected.len().saturating_sub(128))
+                    .ok_or(RetrievalError::Limit("context lineage bytes"))
+            })?;
             total = total
                 .checked_add(amount)
                 .ok_or(RetrievalError::Limit("context lineage bytes"))?;
@@ -717,15 +726,31 @@ impl PlannedFile {
         // Preserve the original observable order/dedup key. A row label
         // distinguishes provenance, never changes anchor selection/order.
         self.witnesses.sort_by(|left, right| {
-            (&left.anchor, &left.expected, left.raw_identifier).cmp(&(
-                &right.anchor,
-                &right.expected,
-                right.raw_identifier,
-            ))
+            (
+                &left.anchor,
+                &left.expected,
+                left.token_profile,
+                left.raw_identifier,
+            )
+                .cmp(&(
+                    &right.anchor,
+                    &right.expected,
+                    right.token_profile,
+                    right.raw_identifier,
+                ))
         });
         self.witnesses.dedup_by(|left, right| {
-            (&left.anchor, &left.expected, left.raw_identifier)
-                == (&right.anchor, &right.expected, right.raw_identifier)
+            (
+                &left.anchor,
+                &left.expected,
+                left.token_profile,
+                left.raw_identifier,
+            ) == (
+                &right.anchor,
+                &right.expected,
+                right.token_profile,
+                right.raw_identifier,
+            )
         });
         // Fit retained planning storage so result-byte accounting depends on
         // deterministic lengths, never target-specific vector growth history.
@@ -744,10 +769,35 @@ impl PlannedFile {
         authorization_label: [u8; 32],
         count: &mut usize,
     ) -> Result<(), RetrievalError> {
+        self.push_with_profile(
+            LexicalTokenProfile::AsciiWordV1,
+            anchor,
+            expected,
+            raw_identifier,
+            authorization_label,
+            count,
+        )
+    }
+
+    fn push_with_profile(
+        &mut self,
+        token_profile: LexicalTokenProfile,
+        anchor: ContextAnchor,
+        expected: &[u8],
+        raw_identifier: bool,
+        authorization_label: [u8; 32],
+        count: &mut usize,
+    ) -> Result<(), RetrievalError> {
         if *count >= MAX_ANCHORS {
             return Err(RetrievalError::Limit("context anchors"));
         }
-        if expected.is_empty() || expected.len() > 128 || anchor.byte_length != expected.len() {
+        let valid = if anchor.channel == ContextChannel::Symbol {
+            !expected.is_empty() && expected.len() <= 128 && anchor.byte_length == expected.len()
+        } else {
+            u16::try_from(anchor.byte_length)
+                .is_ok_and(|length| token_profile.valid_span_length(expected.len(), length))
+        };
+        if !valid {
             return Err(RetrievalError::Invalid("context anchor length"));
         }
         *count += 1;
@@ -757,14 +807,12 @@ impl PlannedFile {
         self.witnesses.push(Witness {
             anchor,
             expected: expected.to_vec(),
+            token_profile,
             raw_identifier,
             authorization_label,
         });
         Ok(())
     }
-}
-const fn word(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 fn verify(witness: &Witness, source: &[u8]) -> Result<Range<usize>, RetrievalError> {
     let from = witness.anchor.byte_offset;
@@ -778,9 +826,11 @@ fn verify(witness: &Witness, source: &[u8]) -> Result<Range<usize>, RetrievalErr
         actual == witness.expected.as_slice()
             && (!witness.raw_identifier || (from >= 2 && source.get(from - 2..from) == Some(b"r#")))
     } else {
-        actual.eq_ignore_ascii_case(&witness.expected)
-            && (from == 0 || !word(source[from - 1]))
-            && (to == source.len() || !word(source[to]))
+        u16::try_from(witness.anchor.byte_length).is_ok_and(|length| {
+            witness
+                .token_profile
+                .matches_span(source, from, length, &witness.expected)
+        })
     };
     if !accepted {
         return Err(RetrievalError::Invalid("context anchor/source mismatch"));

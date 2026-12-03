@@ -1,8 +1,8 @@
 //! Authenticated read-only model-free Initial retrieval. This route composes
 //! existing persisted content/path/symbol readers; it does not build indexes.
 use super::super::issues::{ApiError, parse_form, parse_snapshot, quote, ref_fields};
-use super::indexed::{activation, append, check, positive, read_route, token, unhex};
 use super::super::ref_field::required_reference;
+use super::indexed::{activation, append, check, positive, read_route, token, unhex};
 use super::request::Selection;
 use super::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, JsonReply, LoopbackReceiveSession,
@@ -14,7 +14,7 @@ use crate::source_retrieval::{
     SymbolChannel, SymbolPolicy, SymbolUnavailable,
 };
 use fgit_forge::source_symbols::SymbolMatchMode;
-use fgit_graph::lexical::{LexicalQueryLimits, LexicalReadLimits};
+use fgit_graph::lexical::{LexicalQueryLimits, LexicalReadLimits, LexicalTokenProfile};
 use fgit_treefs::TreePath;
 use fgit_types::{GitHashAlgorithm, GitOid};
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
@@ -135,6 +135,7 @@ fn command_fields(
             }
             "object_format"
             | "index_source"
+            | "token_profile"
             | "ref"
             | "ref_hex"
             | "expected_head"
@@ -190,8 +191,13 @@ fn command_fields(
         )?,
         symbols: activation(&mut fields, "minimum_symbol_token", "minimum_symbol_number")?,
     };
-    let mut query =
-        InitialQuery::new(&terms, &prefixes).map_err(|_| ApiError::bad("invalid_initial_query"))?;
+    let token_profile = match fields.remove("token_profile").as_deref() {
+        None | Some("ascii-word-postings-v1") => LexicalTokenProfile::AsciiWordV1,
+        Some("unicode-word-postings-v1") => LexicalTokenProfile::UnicodeWordV1,
+        _ => return Err(ApiError::bad("unsupported_token_profile")),
+    };
+    let mut query = InitialQuery::new_with_profile(token_profile, &terms, &prefixes)
+        .map_err(|_| ApiError::bad("invalid_initial_query"))?;
     match fields.remove("symbol_name_hex") {
         None => {
             if fields.contains_key("symbol_match")
@@ -518,7 +524,7 @@ fn render_view(
         &mut out,
         &format!(
             concat!(
-                "{{\"type\":\"source_search_initial\",\"schema_version\":1,\"profile\":{},",
+                "{{\"type\":\"source_search_initial\",\"schema_version\":{},\"profile\":{},",
                 "\"phase\":\"Initial\",\"streaming\":false,\"semantic_refinement\":false,\"read_only\":true,",
                 "\"transaction_created\":false,\"source_blobs_read\":0,\"source_bytes_read\":0,\"complete\":{},",
                 "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},\"object_format\":{},{},",
@@ -527,6 +533,11 @@ fn render_view(
                 "\"max_results_per_channel\":{},\"max_work\":{},\"max_payload_bytes\":{},\"max_result_bytes\":{},",
                 "\"retained_result_bytes\":{},\"completed_payload_bytes_read\":{},\"completed_work_units\":{},\"authorization\":{},"
             ),
+            if command.query.content().token_profile() == LexicalTokenProfile::UnicodeWordV1 {
+                2
+            } else {
+                1
+            },
             quote(report.profile()),
             report.complete(),
             quote(&source.namespace.tenant.to_string()),
@@ -556,6 +567,16 @@ fn render_view(
         maximum,
     )?;
     report.append_provenance(&mut out, maximum, live)?;
+    if command.query.content().token_profile() == LexicalTokenProfile::UnicodeWordV1 {
+        append(
+            &mut out,
+            &format!(
+                "\"token_profile\":{},",
+                quote(command.query.content().token_profile().as_str())
+            ),
+            maximum,
+        )?;
+    }
     append(&mut out, "\"content\":", maximum)?;
     let content = super::indexed::render_initial(
         node,
