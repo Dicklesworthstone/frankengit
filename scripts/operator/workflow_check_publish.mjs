@@ -283,7 +283,7 @@ export async function status(config, checkpoint) {
   checkpoint?.();
   return { ...summary(groups), read_only: true, owner_present: owner, recovery_owner_present: recovering };
 }
-async function owned(config, work) {
+async function owned(config, signal, work) {
   await directory(config.state_directory); await executable(config.watch.fg);
   await directory(config.watch.storage_root, false);
   const release = await lock(join(config.state_directory, 'owner.lock'));
@@ -292,7 +292,16 @@ async function owned(config, work) {
   finally {
     if (!failure?.containment_unknown) {
       try { await release(); }
-      catch (error) { if (failure) { failure.cleanup_error = error.message; } else throw error; }
+      catch (error) {
+        if (!failure) throw error;
+        // Every lane can share the same abort reason. Report this owner's
+        // cleanup error without attaching it to that shared reason.
+        if (signal?.aborted && Object.is(failure, signal.reason)) {
+          if (failure.retained_terminal) error.retained_terminal = failure.retained_terminal;
+          throw error;
+        }
+        failure.cleanup_error = error.message;
+      }
     }
   }
 }
@@ -375,7 +384,7 @@ export async function once(config, options = {}) {
   if (options.resume !== undefined && typeof options.resume !== 'boolean') fail('Invalid publication resume choice.');
   if (options.reconcileCompleted !== undefined && typeof options.reconcileCompleted !== 'boolean') fail('Invalid watcher reconciliation choice.');
   if (options.resume && options.reconcileCompleted) fail('Saved publication resume cannot reconcile watcher completion.');
-  return owned(config, () => sweep(config, options));
+  return owned(config, options.signal, () => sweep(config, options));
 }
 export async function serve(config, options = {}) {
   options = { ...options };
@@ -383,7 +392,7 @@ export async function serve(config, options = {}) {
   if (options.resume !== undefined) fail('Continuous publishing never retries an uncertain submission. Use explicit resume.');
   if (options.reconcileCompleted !== undefined) fail('Watcher completion reconciliation requires one-shot publication.');
   const pollMs = integer(options.pollMs ?? 1000, 100, 60_000), maxPolls = integer(options.maxPolls ?? 1_000_000, 1, 1_000_000);
-  return owned(config, async () => {
+  return owned(config, options.signal, async () => {
     let polls = 0, publications = 0, last = null;
     while (polls < maxPolls && !options.signal?.aborted) {
       last = await sweep(config, options); polls++; publications += last.publications;
