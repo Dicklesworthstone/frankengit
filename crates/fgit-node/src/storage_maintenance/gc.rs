@@ -362,7 +362,10 @@ impl OneNode {
         }
 
         let worker = GcWorker::new(profile);
-        let cx = asupersync::Cx::detached_cancel_context();
+        let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
+            self.runtime
+                .request_cx(fgit_runtime::BudgetClass::BackgroundController)
+        });
         let mut after = None;
         let mut gc_pages = Vec::new();
         let mut retained_objects = 0_usize;

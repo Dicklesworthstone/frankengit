@@ -670,7 +670,10 @@ impl OneNode {
             before_revalidate_hook: RefCell::new(before_revalidate),
         };
 
-        let cx = asupersync::Cx::detached_cancel_context();
+        let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
+            self.runtime
+                .request_cx(fgit_runtime::BudgetClass::BackgroundController)
+        });
         let mut after = None;
         let mut scrub_pages = Vec::new();
         let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
