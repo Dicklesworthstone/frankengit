@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { createController } from '../../scripts/operator/workflow_supervisor.mjs';
 import { argumentsFor, exitCode } from '../../scripts/fg_workflow_supervisor.mjs';
 import { reconcile as reconcileWatch } from '../../scripts/operator/workflow_watch.mjs';
+import { once as publishChecks } from '../../scripts/operator/workflow_check_publish.mjs';
 const LINUX_WORKFLOW = { skip: process.platform !== 'linux' && 'requires explicit trusted-local Linux workflow profile' };
 
 const watched = (state = 'observed_succeeded', owner = false) => ({ type: 'workflow_watch_status', schema_version: 1,
@@ -147,6 +148,91 @@ for (const mode of ['once', 'serve']) {
     assert.deepEqual(await readdir(state), ['binding.json']);
   });
 }
+
+for (const position of ['before', 'after']) {
+  test(`publication custody cancellation ${position} execution stops the supervisor without failing`, LINUX_WORKFLOW, async t => {
+    const stop = new AbortController(), calls = [];
+    const f = await fixture(t, {
+      publish: async (publisher, options) => {
+        const stage = options.reconcileCompleted ? 'before' : 'after';
+        calls.push(stage);
+        if (stage === position && options.signal === stop.signal) {
+          stop.abort(position === 'before' ? null : new Error('operator requested stop'));
+        }
+        return publishChecks({ schema: 'frankengit-workflow-check-publisher-v1', ...publisher }, options);
+      },
+      execute: async () => {
+        calls.push('execute');
+        return { type: 'workflow_watch_result', schema_version: 1, authoritative_check: false,
+          commit: 'a'.repeat(40), outcome: 'observed_succeeded' };
+      },
+    });
+    const { watch } = f.config.lanes[0].publisher;
+    await mkdir(watch.storage_root, { mode: 0o700 });
+    await writeFile(watch.fg, '#!/bin/sh\nexit 97\n', { mode: 0o700 });
+    for (const { publisher } of f.config.lanes) {
+      for (const path of [publisher.state_directory, publisher.watch.state_directory, publisher.watch.run_parent]) {
+        await mkdir(path, { mode: 0o700 });
+      }
+    }
+
+    const mode = position === 'before' ? 'once' : 'serve';
+    const result = await f.controller[mode](f.config, { signal: stop.signal });
+    assert.deepEqual(calls, position === 'before' ? ['before'] : ['before', 'execute', 'after']);
+    assert.equal(result.stopped, true);
+    assert.equal(result.pending, true);
+    assert.equal(result.failed, false);
+    assert.equal(exitCode(result), 2);
+    assert.equal(result.lanes[0].error, undefined);
+    assert.equal(result.lanes[0].execution?.outcome, position === 'after' ? 'observed_succeeded' : undefined);
+    assert.equal(result.lanes[0].execution?.commit, position === 'after' ? 'a'.repeat(40) : undefined);
+    if (mode === 'serve') {
+      assert.equal(result.cycles, 1);
+      assert.deepEqual(result.quarantined, []);
+    }
+    assert.equal(result.lanes[1].skipped, 'stopped');
+    assert.deepEqual(await readdir(f.state), ['binding.json']);
+    assert.deepEqual(await readdir(f.config.lanes[0].publisher.state_directory), position === 'before' ? [] : ['binding.json']);
+    assert.deepEqual(await readdir(f.config.lanes[1].publisher.state_directory), []);
+
+    const restarted = await f.controller.once(f.config);
+    assert.equal(exitCode(restarted), 0);
+    assert.deepEqual(calls.slice(-6), ['before', 'execute', 'after', 'before', 'execute', 'after']);
+  });
+}
+
+test('a publication custody error still fails a supervisor that is stopping', async t => {
+  const stop = new AbortController();
+  const f = await fixture(t, { publish: async () => {
+    stop.abort(new Error('publisher custody changed'));
+    throw new Error('publisher custody changed');
+  } });
+  const result = await f.controller.once(f.config, { signal: stop.signal });
+  assert.equal(result.stopped, true);
+  assert.equal(result.failed, true);
+  assert.equal(exitCode(result), 1);
+  assert.equal(result.lanes[0].error.stage, 'publication_before_execution');
+  assert.equal(result.lanes[0].error.message, 'publisher custody changed');
+  assert.equal(result.lanes[1].skipped, 'stopped');
+  assert.deepEqual(await readdir(f.state), ['binding.json']);
+});
+
+test('a publisher cleanup failure attached to the stop reason still fails the supervisor', async t => {
+  const stop = new AbortController();
+  const reason = new Error('operator requested stop');
+  const f = await fixture(t, { publish: async () => {
+    stop.abort(reason);
+    // The publisher annotates the original error if releasing its lock fails.
+    reason.cleanup_error = 'Publisher owner lock changed';
+    throw reason;
+  } });
+  const result = await f.controller.once(f.config, { signal: stop.signal });
+  assert.equal(result.stopped, true);
+  assert.equal(result.failed, true);
+  assert.equal(exitCode(result), 1);
+  assert.match(result.lanes[0].error.message, /Cleanup failed: Publisher owner lock changed/);
+  assert.equal(result.lanes[1].skipped, 'stopped');
+});
 
 test('mid-operation cancellation stops new reads but preserves already completed observations', async t => {
   const stop = new AbortController(); let reads = 0;
