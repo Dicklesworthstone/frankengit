@@ -20,6 +20,7 @@ mod admission_authentication;
 pub mod agent_credentials;
 pub mod agent_journal;
 pub mod agent_publication;
+pub mod atp_transfer;
 
 /// Guarded, checkpointed lexical and symbol maintenance on an explicitly owned
 /// service lane. Standalone, HTTP and MCP services share this controller.
@@ -9181,6 +9182,7 @@ pub struct OneNode {
     pub(crate) push_quota: PushQuota,
     runtime: NodeRuntime,
     workspaces: treefs_workspace::NodeWorkspaceSessions,
+    atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
 }
 
 impl OneNode {
@@ -9634,6 +9636,7 @@ impl OneNode {
             readiness: CellReadiness::bootstrapping(),
             runtime,
             workspaces: treefs_workspace::NodeWorkspaceSessions::default(),
+            atp_transfer_cache: atp_transfer::NodeAtpTransferCache::default(),
             authority,
             admission_materializer: DurableAdmissionMaterializer::with_closure_cache(
                 admission_cache_scope,

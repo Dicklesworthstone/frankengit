@@ -496,6 +496,17 @@ pub enum SourceImportOrigin {
         pack_bytes: u64,
         prerequisite_closure_root: Digest,
     },
+    /// An ATP-Git transfer reconstructed and verified in quarantine against an
+    /// authenticated, visible destination object closure.
+    ///
+    /// This origin requires [`validate_source_import_at_basis`]. It cannot
+    /// enter the independent-source constructor and lose its basis guard.
+    AtpGitTransfer {
+        manifest_digest: [u8; 32],
+        reused_objects: u32,
+        staged_objects: u32,
+        reused_closure_root: Digest,
+    },
 }
 
 /// Evidence that an import path established a source's object closure by its
@@ -645,7 +656,7 @@ pub fn validate_source_import(
 ) -> Result<ValidatedSourceImport, RefusalCode> {
     if matches!(
         receipt.origin,
-        SourceImportOrigin::IncrementalGitBundle { .. }
+        SourceImportOrigin::IncrementalGitBundle { .. } | SourceImportOrigin::AtpGitTransfer { .. }
     ) {
         return Err(RefusalCode::EvidenceInvalid);
     }

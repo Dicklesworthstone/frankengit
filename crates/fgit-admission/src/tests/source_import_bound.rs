@@ -244,6 +244,25 @@ fn incremental_origin_cannot_enter_unbound_admission_and_independent_twins_still
         assert_eq!(proof.receipt(), &receipt);
         assert_eq!(proof.validation_basis(), basis.id());
 
+        let atp_receipt = SourceImportReceipt {
+            origin: SourceImportOrigin::AtpGitTransfer {
+                manifest_digest: [0x5A; 32],
+                reused_objects: 1,
+                staged_objects: 1,
+                reused_closure_root: closure(format, &[BASE]).object_closure_root,
+            },
+            ..receipt.clone()
+        };
+        assert_eq!(
+            validate_source_import(&updates, &atp_receipt, selected.clone()),
+            Err(RefusalCode::EvidenceInvalid),
+        );
+        let atp_proof =
+            validate_source_import_at_basis(&updates, &atp_receipt, selected.clone(), &basis)
+                .unwrap();
+        assert_eq!(atp_proof.validation_basis(), basis.id());
+        assert_eq!(atp_proof.receipt(), &atp_receipt);
+
         for origin in [
             SourceImportOrigin::LocalGitDirectory,
             SourceImportOrigin::FullGitBundle {

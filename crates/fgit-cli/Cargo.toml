@@ -19,6 +19,7 @@ path = "src/bin/fg-mcp.rs"
 [dependencies]
 fgit-admission.workspace = true
 fgit-agent.workspace = true
+fgit-atp-git.workspace = true
 fgit-authority.workspace = true
 fgit-claim.workspace = true
 fgit-codec.workspace = true
@@ -32,6 +33,7 @@ fgit-pack.workspace = true
 fgit-resource.workspace = true
 fgit-schema.workspace = true
 fgit-ssh.workspace = true
+fgit-statistics.workspace = true
 fgit-types.workspace = true
 fgit-treefs.workspace = true
 fgit-verified-read.workspace = true

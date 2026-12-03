@@ -254,6 +254,35 @@ impl TransferObjectEntry {
         })
     }
 
+    /// Decodes a wire-supplied object descriptor after checking native identity
+    /// and object-kind bounds.
+    ///
+    /// Wire descriptors remain untrusted until [`ReconstructionPipeline`]
+    /// verifies every supplied payload's native Git object identity, logical
+    /// length, content identity, and typed payload commitment, or independently
+    /// revalidates an already-verified local object.
+    pub fn from_wire(
+        identity: GitOid,
+        object_kind: ObjectKind,
+        logical_size: u64,
+        payload_identity: Commitment,
+        payload_commitment: Commitment,
+        segment: Option<SegmentManifestId>,
+    ) -> Result<Self, AtpRefusal> {
+        let _ = crypto_kind(object_kind)?;
+        if identity.is_zero() {
+            return Err(AtpRefusal::NativeObjectIdentityMismatch { identity });
+        }
+        Ok(Self {
+            identity,
+            object_kind,
+            logical_size,
+            payload_identity,
+            payload_commitment,
+            segment,
+        })
+    }
+
     /// Native Git object identity.
     #[must_use]
     pub const fn identity(&self) -> GitOid {
@@ -1171,6 +1200,16 @@ impl ReconstructionPipeline {
         }
         if payload_commitment(entry.object_kind(), payload)? != entry.payload_commitment() {
             return Err(AtpRefusal::PayloadCommitmentMismatch {
+                identity: entry.identity(),
+            });
+        }
+        let expected_identity = git_object_id(
+            entry.identity().algorithm(),
+            crypto_kind(entry.object_kind())?,
+            payload,
+        );
+        if expected_identity != entry.identity() {
+            return Err(AtpRefusal::NativeObjectIdentityMismatch {
                 identity: entry.identity(),
             });
         }
@@ -3495,5 +3534,78 @@ mod tests {
                 maximum: 12,
             })
         );
+    }
+
+    #[test]
+    fn wire_descriptor_refuses_forged_native_oid_and_accepts_honest_twin() {
+        let payload = b"honest wire payload";
+        let honest_entry = entry(ObjectKind::Blob, payload);
+        let wire_honest = TransferObjectEntry::from_wire(
+            honest_entry.identity(),
+            honest_entry.object_kind(),
+            honest_entry.logical_size(),
+            honest_entry.payload_identity(),
+            honest_entry.payload_commitment(),
+            None,
+        )
+        .expect("honest wire entry");
+        let forged_oid = git_object_id(
+            GitHashAlgorithm::Sha1,
+            fgit_crypto::GitObjectKind::Blob,
+            b"other",
+        );
+        let wire_forged = TransferObjectEntry::from_wire(
+            forged_oid,
+            honest_entry.object_kind(),
+            honest_entry.logical_size(),
+            honest_entry.payload_identity(),
+            honest_entry.payload_commitment(),
+            None,
+        )
+        .expect("syntax-valid wire descriptor");
+
+        let honest_manifest = manifest(vec![wire_honest]);
+        let forged_manifest = manifest(vec![wire_forged]);
+        let empty = HaveSummary::exact_objects(Vec::new(), limits()).expect("empty have");
+        let source = authenticated(peer(1));
+        let receiver = authenticated(peer(2));
+        let pipeline =
+            ReconstructionPipeline::new(b"repo/wire".to_vec(), SegmentLimits::default(), limits())
+                .expect("pipeline");
+
+        let honest_plan =
+            PlanSelector::new(limits()).select(&honest_manifest, &source, &receiver, &empty);
+        let mut sink = TestQuarantine::default();
+        let outcome = pipeline
+            .reconstruct(
+                &honest_manifest,
+                &honest_plan,
+                [TransferPayload::new(payload.to_vec()).expect("payload")],
+                &TestLookup::default(),
+                &mut sink,
+            )
+            .expect("honest wire entry must reconstruct");
+        assert!(matches!(outcome, ReconstructionOutcome::Complete(_)));
+        assert_eq!(sink.0.len(), 1);
+
+        let forged_plan =
+            PlanSelector::new(limits()).select(&forged_manifest, &source, &receiver, &empty);
+        let mut forged_sink = TestQuarantine::default();
+        let refusal = pipeline
+            .reconstruct(
+                &forged_manifest,
+                &forged_plan,
+                [TransferPayload::new(payload.to_vec()).expect("payload")],
+                &TestLookup::default(),
+                &mut forged_sink,
+            )
+            .expect_err("forged native OID must be refused");
+        assert_eq!(
+            refusal,
+            AtpRefusal::NativeObjectIdentityMismatch {
+                identity: forged_oid,
+            }
+        );
+        assert!(forged_sink.0.is_empty());
     }
 }

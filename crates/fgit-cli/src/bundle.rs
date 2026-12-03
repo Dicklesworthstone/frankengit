@@ -1,4 +1,5 @@
 //! Bounded offline Git transfer; canonical publication remains in OneNode.
+mod atp;
 mod fetch;
 mod incremental;
 mod recover;
@@ -169,6 +170,14 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     {
         return stream_export::run(args);
     }
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "atp-inventory" | "atp-export" | "atp-repair" | "atp-import"
+        )
+    }) {
+        return atp::run(args);
+    }
     if args.first().is_some_and(|arg| arg == "recover") {
         return recover::run(&args[1..]);
     }
@@ -191,13 +200,14 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     {
         writeln!(
             std::io::stdout().lock(),
-            "{USAGE}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            "{USAGE}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
             fetch::USAGE,
             incremental::USAGE,
             verify::USAGE,
             recover::USAGE,
             stream_export::USAGE,
-            stream_import::USAGE
+            stream_import::USAGE,
+            atp::USAGE
         )
         .map_err(|e| e.to_string())?;
         return Ok(0);
