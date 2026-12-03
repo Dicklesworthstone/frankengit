@@ -9,8 +9,28 @@ the upload-pack refusal. All Git invocations are test peers, never product code.
 from pathlib import Path
 
 
+def first_fatal(stderr: bytes) -> bytes:
+    return next((line for line in stderr.splitlines() if line.startswith(b"fatal:")), b"")
+
+
+def compare_upstream_v0(git, work: Path, root: Path, fmt: str, label: str, oid: str,
+                        native_fatal: bytes, expected: bytes, checks) -> None:
+    # The temporary commit is still present in the fixture clone but has no
+    # local ref. The file transport invokes the same pinned Git's upload-pack.
+    git.run("-C", work, "config", "--local", "uploadpack.allowReachableSHA1InWant", "true",
+            check=True)
+    client = root / f"{label}-oracle"
+    git.run("init", "-q", f"--object-format={fmt}", client, check=True)
+    upstream = git.run("-C", client, "-c", "protocol.version=0", "fetch", "--no-tags",
+                       work.as_uri(), oid)
+    upstream_fatal = first_fatal(upstream.stderr)
+    checks.add(f"{label}-upstream-v0", upstream.returncode != 0
+               and native_fatal == upstream_fatal == expected,
+               f"exit={upstream.returncode} native={native_fatal!r} upstream={upstream_fatal!r}")
+
+
 def exercise(git, work: Path, url: str, env: dict, root: Path, fmt: str,
-             prefix: str, checks) -> None:
+             prefix: str, checks, compare_upstream: bool = False) -> None:
     payload = f"unreachable object for {prefix}\n".encode()
     blob = git.run("-C", work, "hash-object", "-w", "--stdin",
                    input_bytes=payload, check=True).stdout.decode().strip()
@@ -38,12 +58,14 @@ def exercise(git, work: Path, url: str, env: dict, root: Path, fmt: str,
             refused = git.run("-C", client, "-c", f"protocol.version={version}",
                               "fetch", "--no-tags", url, oid, env=env)
             message = refused.stderr.decode(errors="replace")
-            fatals = [line for line in message.splitlines() if line.startswith("fatal:")]
-            expected = f"fatal: remote error: upload-pack: not our ref {oid}"
+            fatal = first_fatal(refused.stderr)
+            expected = f"fatal: remote error: upload-pack: not our ref {oid}".encode()
             # Checking only a nonzero exit would accept the original hang-up /
             # HTTP 400 defect. The FIRST fatal line must be the precise ERR.
-            checks.add(f"{label}-refusal", refused.returncode != 0 and fatals[:1] == [expected],
+            checks.add(f"{label}-refusal", refused.returncode != 0 and fatal == expected,
                        f"exit={refused.returncode} {message}")
+            if compare_upstream and version == "0" and kind == "deleted-commit":
+                compare_upstream_v0(git, work, root, fmt, label, oid, fatal, expected, checks)
             present = git.run("-C", client, "cat-file", "-e", oid)
             checks.add(f"{label}-no-object", present.returncode != 0,
                        f"cat-file exit={present.returncode}")

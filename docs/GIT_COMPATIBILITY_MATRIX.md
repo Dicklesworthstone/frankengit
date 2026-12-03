@@ -282,9 +282,12 @@ its separate transport refusal (frankengit-aitq).
 
 The stock transport campaign includes deleted-commit, deleted-blob and
 unknown-object refusal cases, each paired with a successful visible-commit
-fetch. `--focus unreachable-wants` runs those cases across both native hash
-formats and all three transports. These authored cases do not change the
-historical executed counts below.
+fetch. Set `FGIT_STOCK_TRANSPORT_FOCUS=unreachable-wants` when running
+`scripts/e2e/suites/transport/stock_transport_capabilities.sh` to select both
+hash formats and all three transports. The pinned campaign compares Git's
+first fatal line for the v0 deleted-commit request byte for byte with the same
+commit requested from the pinned upstream upload-pack. The suite requires the
+refusal, object absence, and permitted twin in every focused cell.
 
 ### Differential scope
 
