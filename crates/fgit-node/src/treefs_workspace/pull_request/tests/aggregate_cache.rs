@@ -219,7 +219,7 @@ fn changed_pr_metadata_and_new_prs_extend_coordinates_with_current_visibility() 
         let mut update = open;
         update.expected_version = ExpectedVersion::Exactly(AggregateVersion::FIRST);
         update.action = PullRequestAction::Update;
-        update.title = "Updated PR".into();
+        update.data.title = "Updated PR".into();
         accepted(apply(&node, &update, "extension-pr-update"));
         accepted(apply(&node, &command(&fixture, 2), "extension-pr-second"));
         let selected = snapshot(&node);
