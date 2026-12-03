@@ -1,6 +1,6 @@
 # franken-registry-v1
 id	authority_class	source	builder	allowed_decisions	forbidden_decisions	status
-GRAPH-001	canonical_exact	Git commit objects	pure Rust commit parser	ancestry, merge-base, reachability	statistical edge invention	specified
+GRAPH-001	canonical_exact	Git commit objects	pure Rust commit parser	ancestry, merge-base, reachability	statistical edge invention	implemented
 GRAPH-002	canonical_exact	Git object and ref roots	object closure builder	retention and closure proof	GC from incomplete projection	specified
 GRAPH-003	canonical_exact	repository decision log	authority replay	outcome and provenance lineage	last-writer conflict resolution	specified
 GRAPH-004	deterministic_derived	canonical blobs and parser profiles	symbol graph builder	context, impact, build evidence	authorization without policy revalidation	specified

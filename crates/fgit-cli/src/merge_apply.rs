@@ -57,7 +57,8 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let input = read_bundle(&options.bundle, MAX_BUNDLE_BYTES)?;
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.merge.merge_commit.algorithm()),
+            .with_object_format(options.merge.merge_commit.algorithm())
+            .with_persistent_graph_ancestry(true),
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {

@@ -6,16 +6,18 @@
 //! scope and the authenticated closure root/source; it stores no query answer.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use fgit_diff::{
-    AncestryQueryScratch, CommitAncestryIndex, CommitGraph, MergeBaseError, MergeBaseLimits,
-    MergeBaseQueryResult, ParentSet,
+    AncestryQueryScratch, AncestryQueryWork, CommitAncestryIndex, CommitGraph, MergeBaseError,
+    MergeBaseLimits, MergeBaseQueryResult, MergeBaseResult, ParentSet,
 };
-use fgit_types::Digest;
+use fgit_types::{Digest, RepositoryAuthorityHeadId};
 
+use super::persistent::{self, GraphAncestryRefusal};
 use super::{
-    AncestryMetadataAccess, AncestryMetadataCache, MAX_ENTRIES, MergeSourceError, ParseLimits,
-    Scope, State, VerifiedCommitMetadata,
+    AncestryMetadataAccess, AncestryMetadataCache, MAX_ENTRIES, MergeSourceError, OwnedScope,
+    ParseLimits, Scope, State, VerifiedCommitMetadata,
 };
 use crate::{AuthoritySelectedClosure, ClosureSelectionSource, GitOid};
 
@@ -35,15 +37,15 @@ pub(super) struct BuildAttempt {
     metadata_sequence: u64,
 }
 
-#[derive(Debug)]
-struct ReadCost {
-    body_bytes: usize,
-    header_lines: usize,
-    maximum_header_line_bytes: usize,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadCost {
+    pub(super) body_bytes: usize,
+    pub(super) header_lines: usize,
+    pub(super) maximum_header_line_bytes: usize,
 }
 
 impl ReadCost {
-    const fn from_metadata(entry: &VerifiedCommitMetadata) -> Self {
+    pub(super) const fn from_metadata(entry: &VerifiedCommitMetadata) -> Self {
         Self {
             body_bytes: entry.native.body_bytes(),
             header_lines: entry.native.header_lines(),
@@ -51,7 +53,7 @@ impl ReadCost {
         }
     }
 
-    const fn fits(&self, limits: &ParseLimits, object_limit: usize) -> bool {
+    pub(super) const fn fits(&self, limits: &ParseLimits, object_limit: usize) -> bool {
         self.body_bytes <= object_limit
             && self.body_bytes <= limits.max_object_bytes
             && self.header_lines <= limits.max_header_lines
@@ -61,6 +63,7 @@ impl ReadCost {
 
 #[derive(Debug)]
 pub(super) struct CachedAncestry {
+    authority_head: Option<RepositoryAuthorityHeadId>,
     root: Digest,
     source: ClosureSelectionSource,
     index: CommitAncestryIndex<GitOid>,
@@ -69,6 +72,24 @@ pub(super) struct CachedAncestry {
 }
 
 impl CachedAncestry {
+    pub(super) fn from_persistent(
+        authority_head: RepositoryAuthorityHeadId,
+        root: Digest,
+        source: ClosureSelectionSource,
+        index: CommitAncestryIndex<GitOid>,
+        costs: Vec<ReadCost>,
+        retained_bytes: usize,
+    ) -> Self {
+        Self {
+            authority_head: Some(authority_head),
+            root,
+            source,
+            index,
+            costs,
+            retained_bytes,
+        }
+    }
+
     pub(super) const fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
@@ -78,6 +99,16 @@ impl CachedAncestry {
             && self.source == selected.source()
             && self.index.generation(&left).is_some()
             && self.index.generation(&right).is_some()
+    }
+
+    fn covers_persistent_head(
+        &self,
+        head: RepositoryAuthorityHeadId,
+        selected: &AuthoritySelectedClosure,
+    ) -> bool {
+        self.authority_head == Some(head)
+            && self.root == selected.root()
+            && self.source == selected.source()
     }
 }
 
@@ -242,6 +273,7 @@ impl AncestryMetadataCache {
             }
         }
         let index = Arc::new(CachedAncestry {
+            authority_head: None,
             root: selected.root(),
             source: selected.source(),
             index,
@@ -258,7 +290,360 @@ impl AncestryMetadataCache {
     }
 }
 
+pub(crate) struct IndexedAncestryLimits<'a> {
+    pub limits: MergeBaseLimits,
+    pub parser: &'a ParseLimits,
+    pub object_limit: usize,
+}
+
+pub(crate) enum AdmissionIndexedOutcome<E> {
+    Answer(bool),
+    Fallback,
+    OutsideSelection,
+    BudgetExceeded,
+    Stopped(E),
+}
+
 impl AncestryMetadataAccess<'_> {
+    pub(super) fn install_persistent_index(&self, index: Arc<CachedAncestry>) {
+        if self.cache.max_bytes == 0 {
+            return;
+        }
+        let Ok(mut state) = self.cache.state.try_lock() else {
+            return;
+        };
+        let matches = state
+            .scope
+            .as_ref()
+            .is_some_and(|stored| stored.matches(self.scope));
+        if !matches {
+            let owned = OwnedScope::from_scope(self.scope);
+            let Some(scope_charge) = owned.retained_bytes() else {
+                return;
+            };
+            if scope_charge > self.cache.max_bytes {
+                return;
+            }
+            *state = State {
+                scope: Some(owned),
+                retained_bytes: scope_charge,
+                ..State::default()
+            };
+        }
+        if let Some(previous) = state.index.take() {
+            state.retained_bytes = state.retained_bytes.saturating_sub(previous.retained_bytes());
+        }
+        if state
+            .retained_bytes
+            .checked_add(index.retained_bytes())
+            .is_some_and(|total| total <= self.cache.max_bytes)
+        {
+            state.retained_bytes += index.retained_bytes();
+            state.index = Some(index);
+            state.index_attempt = None;
+        }
+    }
+
+    fn hydrate_persistent_index(
+        &self,
+        selected: &AuthoritySelectedClosure,
+    ) -> Option<Arc<CachedAncestry>> {
+        if self.cache.max_bytes == 0 {
+            return None;
+        }
+        let head = self.authority_head?;
+        let storage_root = self.storage_root?;
+        if let Ok(state) = self.cache.state.try_lock()
+            && state
+                .scope
+                .as_ref()
+                .is_some_and(|stored| stored.matches(self.scope))
+            && let Some(existing) = &state.index
+            && existing.covers_persistent_head(head, selected)
+        {
+            self.cache
+                .persistent_index_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::clone(existing));
+        }
+        let loaded = persistent::load_verified_cached_ancestry(
+            storage_root,
+            self.scope,
+            head,
+            selected,
+        )?;
+        self.cache.persistent_loads.fetch_add(1, Ordering::Relaxed);
+        self.cache
+            .persistent_index_hits
+            .fetch_add(1, Ordering::Relaxed);
+        self.install_persistent_index(Arc::clone(&loaded));
+        Some(loaded)
+    }
+
+    /// Answer a fast-forward `is_ancestor` check directly from a verified
+    /// persisted `GRAPH-001` index if one is present for `authority_head`.
+    /// Returns `None` if no persisted index is available or covers both tips,
+    /// allowing `branches.rs` to fall back cleanly to its existing path.
+    pub(crate) fn indexed_fast_forward(
+        &self,
+        selected: &AuthoritySelectedClosure,
+        ancestor: GitOid,
+        tip: GitOid,
+        parser: &ParseLimits,
+        object_limit: usize,
+        checkpoint: impl Fn() -> Result<(), MergeSourceError>,
+    ) -> Option<Result<bool, MergeSourceError>> {
+        let index = self.hydrate_persistent_index(selected)?;
+        if !index.covers(selected, ancestor, tip) {
+            return None;
+        }
+        // Validate ancestor membership and read-cost bounds even if
+        // generation-number pruning answers in O(1) without traversing edges.
+        if let Err(err) = checkpoint() {
+            return Some(Err(err));
+        }
+        if !selected.closure().objects().contains(&ancestor) {
+            return Some(Err(MergeSourceError::OutsideSelection));
+        }
+        let Ok(anc_ord) = index.index.identities().binary_search(&ancestor) else {
+            return None;
+        };
+        if !index.costs[anc_ord].fits(parser, object_limit) {
+            return Some(Err(MergeSourceError::BudgetExceeded));
+        }
+        let mut scratch = AncestryQueryScratch::default();
+        let limits = MergeBaseLimits {
+            max_commits: index.index.commit_count().max(1),
+            max_edges: index.index.edge_count().max(1),
+        };
+        match index.index.is_ancestor_with_visits(
+            &ancestor,
+            &tip,
+            &mut scratch,
+            limits,
+            &checkpoint,
+            |id| {
+                checkpoint()?;
+                if !selected.closure().objects().contains(id) {
+                    return Err(MergeSourceError::OutsideSelection);
+                }
+                let ordinal = index
+                    .index
+                    .identities()
+                    .binary_search(id)
+                    .map_err(|_| MergeSourceError::InvalidObject(*id))?;
+                if !index.costs[ordinal].fits(parser, object_limit) {
+                    return Err(MergeSourceError::BudgetExceeded);
+                }
+                checkpoint()
+            },
+        ) {
+            Ok(answer) => Some(Ok(answer)),
+            Err(MergeBaseError::Source(err)) => Some(Err(err)),
+            Err(_) => None,
+        }
+    }
+
+    /// Answer an admission `is_ancestor` query directly from a verified
+    /// persisted `GRAPH-001` index while enforcing selected-closure membership,
+    /// staged-byte exclusion, parser/object limits, and cancellation checks.
+    /// Returns `Ok(None)` if no persisted index covers both commits, if any
+    /// visited commit is staged, or if the query hits graph ceilings (letting
+    /// the canonical frontier walk evaluate its exact budget).
+    pub(crate) fn indexed_is_ancestor_for_admission<E>(
+        &self,
+        selected: &AuthoritySelectedClosure,
+        ancestor: GitOid,
+        tip: GitOid,
+        bounds: &IndexedAncestryLimits<'_>,
+        is_staged: impl Fn(&GitOid) -> bool,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> AdmissionIndexedOutcome<E> {
+        enum VisitStop<E> {
+            Fallback,
+            OutsideSelection,
+            BudgetExceeded,
+            Stopped(E),
+        }
+
+        if is_staged(&ancestor) || is_staged(&tip) {
+            return AdmissionIndexedOutcome::Fallback;
+        }
+        let Some(index) = self.hydrate_persistent_index(selected) else {
+            return AdmissionIndexedOutcome::Fallback;
+        };
+        if !index.covers(selected, ancestor, tip) {
+            return AdmissionIndexedOutcome::Fallback;
+        }
+        if let Err(err) = checkpoint() {
+            return AdmissionIndexedOutcome::Stopped(err);
+        }
+        if !selected.closure().objects().contains(&ancestor) {
+            return AdmissionIndexedOutcome::OutsideSelection;
+        }
+        let Ok(anc_ord) = index.index.identities().binary_search(&ancestor) else {
+            return AdmissionIndexedOutcome::Fallback;
+        };
+        if !index.costs[anc_ord].fits(bounds.parser, bounds.object_limit) {
+            return AdmissionIndexedOutcome::BudgetExceeded;
+        }
+        let mut scratch = AncestryQueryScratch::default();
+        let checkpoint_cell = std::cell::RefCell::new(&mut checkpoint);
+        match index.index.is_ancestor_with_visits(
+            &ancestor,
+            &tip,
+            &mut scratch,
+            bounds.limits,
+            || (checkpoint_cell.borrow_mut())().map_err(VisitStop::Stopped),
+            |id| {
+                (checkpoint_cell.borrow_mut())().map_err(VisitStop::Stopped)?;
+                if is_staged(id) {
+                    return Err(VisitStop::Fallback);
+                }
+                if !selected.closure().objects().contains(id) {
+                    return Err(VisitStop::OutsideSelection);
+                }
+                let ordinal = index
+                    .index
+                    .identities()
+                    .binary_search(id)
+                    .map_err(|_| VisitStop::Fallback)?;
+                if !index.costs[ordinal].fits(bounds.parser, bounds.object_limit) {
+                    return Err(VisitStop::BudgetExceeded);
+                }
+                (checkpoint_cell.borrow_mut())().map_err(VisitStop::Stopped)
+            },
+        ) {
+            Ok(answer) => AdmissionIndexedOutcome::Answer(answer),
+            Err(MergeBaseError::Source(VisitStop::Stopped(err))) => {
+                AdmissionIndexedOutcome::Stopped(err)
+            }
+            Err(MergeBaseError::Source(VisitStop::OutsideSelection)) => {
+                AdmissionIndexedOutcome::OutsideSelection
+            }
+            Err(MergeBaseError::Source(VisitStop::BudgetExceeded)) => {
+                AdmissionIndexedOutcome::BudgetExceeded
+            }
+            Err(MergeBaseError::Source(VisitStop::Fallback)) | Err(_) => {
+                AdmissionIndexedOutcome::Fallback
+            }
+        }
+    }
+
+    pub(super) fn indexed_is_ancestor_with_work(
+        &self,
+        selected: &AuthoritySelectedClosure,
+        ancestor: GitOid,
+        tip: GitOid,
+        bounds: &IndexedAncestryLimits<'_>,
+        checkpoint: impl Fn() -> Result<(), GraphAncestryRefusal>,
+    ) -> Result<Option<(bool, AncestryQueryWork)>, GraphAncestryRefusal> {
+        let Some(index) = self.hydrate_persistent_index(selected) else {
+            return Ok(None);
+        };
+        if !index.covers(selected, ancestor, tip) {
+            return Ok(None);
+        }
+        checkpoint()?;
+        if !selected.closure().objects().contains(&ancestor) {
+            return Err(GraphAncestryRefusal::ObjectInvalid {
+                oid: ancestor,
+                detail: "ancestor outside authority-selected closure".into(),
+            });
+        }
+        let Ok(anc_ord) = index.index.identities().binary_search(&ancestor) else {
+            return Ok(None);
+        };
+        if !index.costs[anc_ord].fits(bounds.parser, bounds.object_limit) {
+            return Err(GraphAncestryRefusal::BudgetExceeded {
+                detail: format!("commit {ancestor} exceeds parser/object limits"),
+            });
+        }
+        let mut scratch = AncestryQueryScratch::default();
+        match index.index.is_ancestor_with_visits(
+            &ancestor,
+            &tip,
+            &mut scratch,
+            bounds.limits,
+            &checkpoint,
+            |id| {
+                checkpoint()?;
+                if !selected.closure().objects().contains(id) {
+                    return Err(GraphAncestryRefusal::ObjectInvalid {
+                        oid: *id,
+                        detail: "commit outside authority-selected closure".into(),
+                    });
+                }
+                let ordinal = index.index.identities().binary_search(id).map_err(|_| {
+                    GraphAncestryRefusal::ObjectInvalid {
+                        oid: *id,
+                        detail: "missing indexed commit ordinal".into(),
+                    }
+                })?;
+                if !index.costs[ordinal].fits(bounds.parser, bounds.object_limit) {
+                    return Err(GraphAncestryRefusal::BudgetExceeded {
+                        detail: format!("commit {id} exceeds parser/object limits"),
+                    });
+                }
+                checkpoint()
+            },
+        ) {
+            Ok(answer) => Ok(Some((answer, scratch.work()))),
+            Err(MergeBaseError::Source(err)) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn indexed_merge_bases_with_work(
+        &self,
+        selected: &AuthoritySelectedClosure,
+        left: GitOid,
+        right: GitOid,
+        bounds: &IndexedAncestryLimits<'_>,
+        checkpoint: impl Fn() -> Result<(), GraphAncestryRefusal>,
+    ) -> Result<Option<(Vec<GitOid>, AncestryQueryWork)>, GraphAncestryRefusal> {
+        let Some(index) = self.hydrate_persistent_index(selected) else {
+            return Ok(None);
+        };
+        if !index.covers(selected, left, right) {
+            return Ok(None);
+        }
+        let mut scratch = AncestryQueryScratch::default();
+        match index.index.merge_bases_all_with_visits(
+            &left,
+            &right,
+            &mut scratch,
+            bounds.limits,
+            &checkpoint,
+            |id| {
+                checkpoint()?;
+                if !selected.closure().objects().contains(id) {
+                    return Err(GraphAncestryRefusal::ObjectInvalid {
+                        oid: *id,
+                        detail: "commit outside authority-selected closure".into(),
+                    });
+                }
+                let ordinal = index.index.identities().binary_search(id).map_err(|_| {
+                    GraphAncestryRefusal::ObjectInvalid {
+                        oid: *id,
+                        detail: "missing indexed commit ordinal".into(),
+                    }
+                })?;
+                if !index.costs[ordinal].fits(bounds.parser, bounds.object_limit) {
+                    return Err(GraphAncestryRefusal::BudgetExceeded {
+                        detail: format!("commit {id} exceeds parser/object limits"),
+                    });
+                }
+                checkpoint()
+            },
+        ) {
+            Ok(MergeBaseResult::Bases(bases)) => Ok(Some((bases, scratch.work()))),
+            Ok(MergeBaseResult::NoCommonAncestor) => Ok(Some((Vec::new(), scratch.work()))),
+            Err(MergeBaseError::Source(err)) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
     pub(crate) fn indexed_merge_bases(
         &self,
         selected: &AuthoritySelectedClosure,
@@ -270,13 +655,19 @@ impl AncestryMetadataAccess<'_> {
         checkpoint: impl Fn() -> Result<(), MergeSourceError>,
         mut charge: impl FnMut(GitOid, usize) -> Result<(), MergeSourceError>,
     ) -> Option<MergeBaseQueryResult<GitOid, MergeSourceError>> {
-        let index = match self
-            .cache
-            .selected_index(self.scope, selected, left, right, &checkpoint)
+        let index = if let Some(persistent) = self.hydrate_persistent_index(selected)
+            && persistent.covers(selected, left, right)
         {
-            Ok(Some(index)) => index,
-            Ok(None) => return None,
-            Err(error) => return Some(Err(MergeBaseError::Source(error))),
+            persistent
+        } else {
+            match self
+                .cache
+                .selected_index(self.scope, selected, left, right, &checkpoint)
+            {
+                Ok(Some(index)) => index,
+                Ok(None) => return None,
+                Err(error) => return Some(Err(MergeBaseError::Source(error))),
+            }
         };
         let mut scratch = AncestryQueryScratch::default();
         Some(index.index.merge_bases_all_with_visits(

@@ -244,9 +244,12 @@ impl OneNode {
                 session_is_live: None,
             },
             selected: selected.selected_closure(),
-            ancestry: Some(crate::ancestry_metadata::AncestryMetadataAccess::for_node(
-                self,
-            )),
+            ancestry: Some(
+                crate::ancestry_metadata::AncestryMetadataAccess::for_node_at_head(
+                    self,
+                    selected.basis().id(),
+                ),
+            ),
             limits: ParseLimits {
                 tree_reference_bytes: self.object_format.digest_len(),
                 max_tree_entries: limits.max_tree_entries,

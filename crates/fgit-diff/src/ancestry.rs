@@ -235,6 +235,150 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
         &self.identities
     }
 
+    /// CSR parent-offset slice of length `commit_count() + 1`.
+    #[must_use]
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+
+    /// Dense parent-ordinal table indexed by `offsets()`.
+    #[must_use]
+    pub fn parents(&self) -> &[usize] {
+        &self.parents
+    }
+
+    /// Topological generation numbers parallel to `identities()`.
+    #[must_use]
+    pub fn generations(&self) -> &[usize] {
+        &self.generations
+    }
+
+    /// Parent ordinals of the vertex at `ordinal`, or empty if out of range.
+    #[must_use]
+    pub fn parent_ordinals(&self, ordinal: usize) -> &[usize] {
+        let Some(&start) = self.offsets.get(ordinal) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(ordinal.saturating_add(1)) else {
+            return &[];
+        };
+        self.parents.get(start..end).unwrap_or(&[])
+    }
+
+    /// Maximum topological generation in this index (`0` for an empty index).
+    #[must_use]
+    pub fn max_generation(&self) -> usize {
+        self.generations.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Reconstruct an immutable index from persisted dense parts while
+    /// mathematically re-proving strict identity order, bounded adjacency,
+    /// duplicate-parent absence, acyclicity, and exact topological generations
+    /// (`generation(root) = 1`, `generation(v) = 1 + max(generation(parent))`).
+    ///
+    /// Persisted generations are never trusted: any forged, stale, cyclic, or
+    /// inconsistent generation vector fails closed before an index is returned.
+    pub fn from_verified_parts<E, F>(
+        identities: Vec<C>,
+        offsets: Vec<usize>,
+        parents: Vec<usize>,
+        generations: Vec<usize>,
+        mut checkpoint: F,
+    ) -> Result<Self, MergeBaseError<C, E>>
+    where
+        F: FnMut() -> Result<(), E>,
+    {
+        checkpoint().map_err(MergeBaseError::Source)?;
+        let count = identities.len();
+        if offsets.len() != count.saturating_add(1) || generations.len() != count {
+            return Err(MergeBaseError::GraphClosureViolation);
+        }
+        if offsets.first().copied() != Some(0) || offsets.last().copied() != Some(parents.len()) {
+            return Err(MergeBaseError::GraphClosureViolation);
+        }
+        for pair in identities.windows(2) {
+            checkpoint().map_err(MergeBaseError::Source)?;
+            if pair[0] >= pair[1] {
+                return Err(MergeBaseError::GraphClosureViolation);
+            }
+        }
+        for ordinal in 0..count {
+            checkpoint().map_err(MergeBaseError::Source)?;
+            let start = offsets[ordinal];
+            let end = offsets[ordinal + 1];
+            if start > end || end > parents.len() {
+                return Err(MergeBaseError::GraphClosureViolation);
+            }
+            let slice = &parents[start..end];
+            let this_gen = generations[ordinal];
+            if this_gen == 0 {
+                return Err(MergeBaseError::GraphClosureViolation);
+            }
+            if slice.is_empty() {
+                if this_gen != 1 {
+                    return Err(MergeBaseError::GraphClosureViolation);
+                }
+                continue;
+            }
+            let mut max_parent_gen = 0_usize;
+            if slice.len() <= 16 {
+                for (idx, &parent) in slice.iter().enumerate() {
+                    checkpoint().map_err(MergeBaseError::Source)?;
+                    if parent >= count {
+                        return Err(MergeBaseError::GraphClosureViolation);
+                    }
+                    if slice[..idx].contains(&parent) {
+                        return Err(MergeBaseError::DuplicateParent {
+                            commit: identities[ordinal].clone(),
+                        });
+                    }
+                    let parent_gen = generations[parent];
+                    if parent_gen == 0 {
+                        return Err(MergeBaseError::GraphClosureViolation);
+                    }
+                    if parent_gen >= this_gen {
+                        return Err(MergeBaseError::Cycle);
+                    }
+                    max_parent_gen = max_parent_gen.max(parent_gen);
+                }
+            } else {
+                let mut seen = std::collections::BTreeSet::new();
+                for &parent in slice {
+                    checkpoint().map_err(MergeBaseError::Source)?;
+                    if parent >= count {
+                        return Err(MergeBaseError::GraphClosureViolation);
+                    }
+                    if !seen.insert(parent) {
+                        return Err(MergeBaseError::DuplicateParent {
+                            commit: identities[ordinal].clone(),
+                        });
+                    }
+                    let parent_gen = generations[parent];
+                    if parent_gen == 0 {
+                        return Err(MergeBaseError::GraphClosureViolation);
+                    }
+                    if parent_gen >= this_gen {
+                        return Err(MergeBaseError::Cycle);
+                    }
+                    max_parent_gen = max_parent_gen.max(parent_gen);
+                }
+            }
+            let expected_gen = max_parent_gen
+                .checked_add(1)
+                .ok_or(MergeBaseError::GraphClosureViolation)?;
+            if this_gen != expected_gen {
+                return Err(MergeBaseError::GraphClosureViolation);
+            }
+        }
+        checkpoint().map_err(MergeBaseError::Source)?;
+        Ok(Self {
+            identities,
+            offsets,
+            parents,
+            generations,
+        })
+    }
+
     /// Retained inline storage and vector allocations, with checked arithmetic.
     /// Heap allocations owned by a generic `C` are not included; fixed-size
     /// native object identities need no additional identity accounting.
@@ -279,10 +423,29 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
         descendant: &C,
         scratch: &mut AncestryQueryScratch,
         limits: MergeBaseLimits,
-        mut checkpoint: F,
+        checkpoint: F,
     ) -> Result<bool, MergeBaseError<C, E>>
     where
         F: FnMut() -> Result<(), E>,
+    {
+        self.is_ancestor_with_visits(ancestor, descendant, scratch, limits, checkpoint, |_| Ok(()))
+    }
+
+    /// Exact reachability with one caller visit for each discovered commit,
+    /// enabling source adapters to recheck current membership and charge
+    /// original object/parser costs without re-reading native bodies.
+    pub fn is_ancestor_with_visits<E, F, V>(
+        &self,
+        ancestor: &C,
+        descendant: &C,
+        scratch: &mut AncestryQueryScratch,
+        limits: MergeBaseLimits,
+        mut checkpoint: F,
+        mut visit: V,
+    ) -> Result<bool, MergeBaseError<C, E>>
+    where
+        F: FnMut() -> Result<(), E>,
+        V: FnMut(&C) -> Result<(), E>,
     {
         scratch.reset();
         checkpoint().map_err(MergeBaseError::Source)?;
@@ -294,6 +457,7 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
         scratch.prepare(self.commit_count());
         checkpoint().map_err(MergeBaseError::Source)?;
         scratch.discover::<C, E>(descendant, limits)?;
+        visit(&self.identities[descendant]).map_err(MergeBaseError::Source)?;
         if ancestor == descendant {
             checkpoint().map_err(MergeBaseError::Source)?;
             return Ok(true);
@@ -313,6 +477,7 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
                     continue;
                 }
                 if scratch.discover::<C, E>(parent, limits)? {
+                    visit(&self.identities[parent]).map_err(MergeBaseError::Source)?;
                     if parent == ancestor {
                         checkpoint().map_err(MergeBaseError::Source)?;
                         return Ok(true);

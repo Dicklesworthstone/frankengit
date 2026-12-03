@@ -318,15 +318,25 @@ impl OneNode {
         // detach admission with a fresh budget after expensive preparation.
         checkpoint_request(request)
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
-        self.admit_validated_source_import_publishing_in(
-            request,
-            &context,
-            &validated,
-            limits,
-            Some(&staging),
-        )
-        .await
-        .map_err(|error| NodeSourceImportRefusal::Admission(Box::new(error)))
+        let result = self
+            .admit_validated_source_import_publishing_in(
+                request,
+                &context,
+                &validated,
+                limits,
+                Some(&staging),
+            )
+            .await
+            .map_err(|error| NodeSourceImportRefusal::Admission(Box::new(error)))?;
+        if result
+            .commands
+            .iter()
+            .any(|c| matches!(c.terminal.outcome, fgit_types::DecisionOutcome::Committed { .. }))
+        {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
+        }
+        Ok(result)
     }
 }
 

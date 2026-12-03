@@ -925,3 +925,122 @@ fn one_hundred_thousand_commit_chain_is_nonrecursive_and_generations_prune() {
     assert_eq!(scratch.work().examined_edges, 1);
     assert_eq!(graph.reads.get(), reads);
 }
+
+#[test]
+fn verified_parts_round_trip_and_refuse_forged_generations_cycles_and_duplicates() {
+    let (_, index) = query_fixture();
+    let rebuilt = CommitAncestryIndex::from_verified_parts(
+        index.identities().to_vec(),
+        index.offsets().to_vec(),
+        index.parents().to_vec(),
+        index.generations().to_vec(),
+        || Ok::<(), Fault>(()),
+    )
+    .expect("valid persisted parts must verify");
+    assert_eq!(rebuilt.commit_count(), index.commit_count());
+    assert_eq!(rebuilt.edge_count(), index.edge_count());
+    assert_eq!(rebuilt.generations(), index.generations());
+    assert_eq!(rebuilt.max_generation(), index.max_generation());
+
+    // Forged generation (root set to 2 instead of 1) must fail closed.
+    let mut bad_root = index.generations().to_vec();
+    bad_root[0] = 2;
+    assert!(matches!(
+        CommitAncestryIndex::from_verified_parts(
+            index.identities().to_vec(),
+            index.offsets().to_vec(),
+            index.parents().to_vec(),
+            bad_root,
+            || Ok::<(), Fault>(()),
+        ),
+        Err(MergeBaseError::GraphClosureViolation | MergeBaseError::Cycle)
+    ));
+
+    // Inflated child generation (skipping a level) must fail closed.
+    let mut bad_child = index.generations().to_vec();
+    let last = bad_child.len() - 1;
+    bad_child[last] += 1;
+    assert!(matches!(
+        CommitAncestryIndex::from_verified_parts(
+            index.identities().to_vec(),
+            index.offsets().to_vec(),
+            index.parents().to_vec(),
+            bad_child,
+            || Ok::<(), Fault>(()),
+        ),
+        Err(MergeBaseError::GraphClosureViolation)
+    ));
+
+    // Cycle (parent generation >= child generation) must fail closed with Cycle.
+    assert!(matches!(
+        CommitAncestryIndex::from_verified_parts(
+            vec![1_u64, 2_u64],
+            vec![0, 1, 2],
+            vec![1, 0],
+            vec![1, 2],
+            || Ok::<(), Fault>(()),
+        ),
+        Err(MergeBaseError::Cycle)
+    ));
+
+    // Duplicate parent edge must fail closed with DuplicateParent.
+    assert!(matches!(
+        CommitAncestryIndex::from_verified_parts(
+            vec![0_u64, 1_u64],
+            vec![0, 0, 2],
+            vec![0, 0],
+            vec![1, 2],
+            || Ok::<(), Fault>(()),
+        ),
+        Err(MergeBaseError::DuplicateParent { commit: 1 })
+    ));
+
+    // Unsorted identities must fail closed.
+    assert!(matches!(
+        CommitAncestryIndex::from_verified_parts(
+            vec![2_u64, 1_u64],
+            vec![0, 0, 0],
+            vec![],
+            vec![1, 1],
+            || Ok::<(), Fault>(()),
+        ),
+        Err(MergeBaseError::GraphClosureViolation)
+    ));
+
+    // is_ancestor_with_visits matches is_ancestor and stops on visitor refusal.
+    let mut scratch = AncestryQueryScratch::default();
+    let mut visited = Vec::new();
+    assert!(
+        rebuilt
+            .is_ancestor_with_visits(
+                &0,
+                &5,
+                &mut scratch,
+                generous(),
+                || Ok::<(), Fault>(()),
+                |id| {
+                    visited.push(*id);
+                    Ok(())
+                },
+            )
+            .unwrap()
+    );
+    assert!(visited.contains(&5) && visited.contains(&0));
+    assert!(matches!(
+        rebuilt.is_ancestor_with_visits(
+            &0,
+            &5,
+            &mut scratch,
+            generous(),
+            || Ok::<(), Fault>(()),
+            |id| {
+                if *id == 3 {
+                    Err(Fault::Stopped)
+                } else {
+                    Ok(())
+                }
+            },
+        ),
+        Err(MergeBaseError::Source(Fault::Stopped))
+    ));
+}

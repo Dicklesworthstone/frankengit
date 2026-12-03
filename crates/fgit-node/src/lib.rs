@@ -220,6 +220,7 @@ pub use smart_http::{
 pub use termination::TerminationSignals;
 mod aggregate_history;
 mod ancestry_metadata;
+pub use ancestry_metadata::persistent as graph_ancestry;
 mod event_history;
 mod quarantine_validator;
 mod receive_refusal;
@@ -8144,6 +8145,9 @@ pub struct NodeConfig {
     /// Bounded verified commit metadata reused by merge preparation. Every
     /// consumer still checks its current selected closure and logical budget.
     ancestry_metadata_cache: Arc<ancestry_metadata::AncestryMetadataCache>,
+    /// When enabled, canonical ref publications maintain a persistent derived
+    /// `GRAPH-001` ancestry index under `<storage_root>/derived-index-generations/`.
+    persistent_graph_ancestry: bool,
     /// Disposable event-history index. Readers still authenticate their own
     /// exact head, disclosure policy, grants, and selected event payloads.
     event_history_index_cache: Arc<event_history::EventHistoryIndexCache>,
@@ -8272,6 +8276,7 @@ impl NodeConfig {
             ancestry_metadata_cache: Arc::new(ancestry_metadata::AncestryMetadataCache::new(
                 DEFAULT_ANCESTRY_METADATA_CACHE_BYTES,
             )),
+            persistent_graph_ancestry: false,
             event_history_index_cache: Arc::new(event_history::EventHistoryIndexCache::new(
                 event_history::DEFAULT_CACHE_BYTES,
             )),
@@ -8889,6 +8894,20 @@ impl NodeConfig {
     #[must_use]
     pub fn ancestry_metadata_cache_bytes(&self) -> usize {
         self.ancestry_metadata_cache.max_bytes()
+    }
+
+    /// Enables or disables automatic maintenance of the persistent derived
+    /// `GRAPH-001` commit ancestry index on canonical ref publications.
+    #[must_use]
+    pub const fn with_persistent_graph_ancestry(mut self, enabled: bool) -> Self {
+        self.persistent_graph_ancestry = enabled;
+        self
+    }
+
+    /// Whether automatic persistent `GRAPH-001` maintenance is enabled.
+    #[must_use]
+    pub const fn persistent_graph_ancestry(&self) -> bool {
+        self.persistent_graph_ancestry
     }
 
     /// Selects the retained verified event-history metadata allowance.
@@ -10995,15 +11014,26 @@ impl OneNode {
         // detach admission with a fresh budget after expensive preparation.
         loose_import::checkpoint_request(request)
             .map_err(|error| NodeSourceImportRefusal::Staging(Box::new(error)))?;
-        self.admit_validated_source_import_publishing_in(
-            request,
-            &context,
-            &validated,
-            limits,
-            Some(&staging),
-        )
-        .await
-        .map_err(|error| NodeSourceImportRefusal::Admission(Box::new(error)))
+        let result = self
+            .admit_validated_source_import_publishing_in(
+                request,
+                &context,
+                &validated,
+                limits,
+                Some(&staging),
+            )
+            .await
+            .map_err(|error| NodeSourceImportRefusal::Admission(Box::new(error)))?;
+        if result.commands.iter().any(|cmd| {
+            matches!(
+                cmd.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        }) {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
+        }
+        Ok(result)
     }
 
     /// Materializes a bounded Git pack from exactly one authority-selected closure.

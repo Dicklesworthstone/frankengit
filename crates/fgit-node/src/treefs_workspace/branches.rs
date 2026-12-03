@@ -368,7 +368,7 @@ impl OneNode {
             session_is_live: None,
         };
         let mut live = || workspace_request_live(request);
-        let ancestry = AncestryMetadataAccess::for_node(self);
+        let ancestry = AncestryMetadataAccess::for_node_at_head(self, materialized.basis().id());
         // Check branch kinds using verified object bytes, not object-ID shape.
         // The materialized basis closure already established visible reachability before kind disclosure.
         for command in attempt.request.ref_commands() {
@@ -399,18 +399,47 @@ impl OneNode {
                 }
                 if let ExpectedOld::Exactly(old_oid) = command.expected_old
                     && old_oid != oid
-                    && !is_fast_forward(
-                        &source,
-                        self.object_format,
+                {
+                    let fast_forward = match ancestry.indexed_fast_forward(
+                        materialized.selected_closure(),
                         old_oid,
                         oid,
-                        materialized.selected_closure().closure().objects(),
                         &parse_limits,
-                        Some(&ancestry),
-                        &mut live,
-                    )?
-                {
-                    return Err(invalid("non-fast-forward branch update is not permitted"));
+                        source.buffered_object_limit(),
+                        || {
+                            if !workspace_request_live(request) {
+                                return Err(fgit_forge::preparation::MergeSourceError::Cancelled);
+                            }
+                            if source.session_checkpoint().is_err()
+                                || !source.database_read_is_live()
+                            {
+                                return Err(fgit_forge::preparation::MergeSourceError::Unavailable(
+                                    oid,
+                                ));
+                            }
+                            Ok(())
+                        },
+                    ) {
+                        Some(Ok(answer)) => answer,
+                        Some(Err(fgit_forge::preparation::MergeSourceError::Cancelled)) => {
+                            return Err(NodeWorkspaceRefusal::Cancelled {
+                                exhaustion: exhaustion.get(),
+                            });
+                        }
+                        Some(Err(_)) | None => is_fast_forward(
+                            &source,
+                            self.object_format,
+                            old_oid,
+                            oid,
+                            materialized.selected_closure().closure().objects(),
+                            &parse_limits,
+                            Some(&ancestry),
+                            &mut live,
+                        )?,
+                    };
+                    if !fast_forward {
+                        return Err(invalid("non-fast-forward branch update is not permitted"));
+                    }
                 }
             }
         }
@@ -508,24 +537,33 @@ impl OneNode {
             idempotency_key: authenticated.client_idempotency_key().clone(),
             object_format: self.object_format,
         };
-        if let Some(proof) = source_publication {
-            return self
-                .admit_basis_bound_scoped_source_receive_in(
-                    request, &context, &validated, None, proof, limits,
-                )
-                .await
-                .map_err(admission_error);
+        let result = if let Some(proof) = source_publication {
+            self.admit_basis_bound_scoped_source_receive_in(
+                request, &context, &validated, None, proof, limits,
+            )
+            .await
+            .map_err(admission_error)?
+        } else {
+            self.admit_basis_bound_validated_receive_with_authentication_in(
+                request,
+                &context,
+                &validated,
+                limits,
+                None,
+                authenticated.authentication(),
+            )
+            .await
+            .map_err(admission_error)?
+        };
+        if result
+            .commands
+            .iter()
+            .any(|c| matches!(c.terminal.outcome, fgit_types::DecisionOutcome::Committed { .. }))
+        {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
         }
-        self.admit_basis_bound_validated_receive_with_authentication_in(
-            request,
-            &context,
-            &validated,
-            limits,
-            None,
-            authenticated.authentication(),
-        )
-        .await
-        .map_err(admission_error)
+        Ok(result)
     }
 
     /// Bounded, byte-ordered branch listing at one authenticated current head.

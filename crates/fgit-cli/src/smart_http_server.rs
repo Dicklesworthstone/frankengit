@@ -802,6 +802,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             .map_err(|_| "byte envelope is not supported on this platform".into())
     };
     let mut config = NodeConfig::new(arguments[0].clone().into(), tenant, repository)
+        .with_persistent_graph_ancestry(true)
         .with_git_daemon_session_timeout(timeout)
         .with_git_daemon_receive_processing_timeout(processing)
         .with_git_daemon_receive_byte_envelope(

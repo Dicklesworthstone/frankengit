@@ -136,6 +136,7 @@ fn with_headers<T>(
         },
         ancestry: AncestryMetadataAccess::for_node(node),
         selected,
+        authority_selected: None,
         staging,
         maximum_blob_bytes: maximum_object_bytes,
     };

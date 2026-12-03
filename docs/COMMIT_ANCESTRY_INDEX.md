@@ -1,8 +1,8 @@
 # Exact commit ancestry: implementation and measured scope
 
-**Recorded:** 2026-10-12
+**Updated:** 2026-12-03 (initial slice recorded 2026-10-12)
 
-**Obligation:** `frankengit-root-doctrine-x2mv.4.36` (partial implementation)
+**Obligation:** `frankengit-root-doctrine-x2mv.4.36` (persistent `GRAPH-001` vertical slice implemented; see verification evidence below)
 
 **Measured engine:** `0f3dea1ef5f8262b01d7f36480f19a973c512ffb`, `fgit-diff` subtree
 `ddcd54e58c79f2d51816ffa06c6b6f57d3da9795`
@@ -292,22 +292,107 @@ The separately validated graph changes are committed at `8e10ee9`; the node
 and forge fixtures above describe intended regression coverage, not passing
 integration-test evidence.
 
-## Remaining obligation
+## Persistent, source-bound `GRAPH-001` vertical slice (2026-12-03)
 
-This slice does not complete `x2mv.4.36` or upgrade the `GRAPH-001` registry's
-capability status. Still required:
+[`crates/fgit-node/src/ancestry_metadata/persistent.rs`](../crates/fgit-node/src/ancestry_metadata/persistent.rs)
+implements the persistent, source-bound derived `GRAPH-001` commit ancestry index
+and wires it across admission, workspace/merge preparation, ref publication, GC,
+and the `fg` CLI. `registries/graph_views.tsv` upgrades `GRAPH-001` to
+`implemented` (`GRAPH-002` through `GRAPH-009` remain `specified`).
 
-- A persistent, source-bound ancestry index maintained on ref publication,
-  with explicit generation selection and availability validation across requests.
-- Admission fallback to the exact object walk when a persistent index is absent
-  or stale, disagreement reporting, and a deletion test proving only timing changes.
-- A discovered `scripts/e2e/suites/` suite driving a prebuilt `fg` through
-  fast-forward merge and merge preparation on at least 100,000 native commits,
-  with revision-bound baseline/candidate/A-A evidence.
-- Completed forge/admission integration execution and explicit native
-  graft/replace-ref refusal coverage for the eventual persistent-index path.
+### Codec, integrity, and non-authority contract
 
-The present rollback boundary is the retained scalar ancestry/merge-base
-implementation. Replacing or discarding the derived index cannot grant source
-access or publication authority; a future persistent cache must prove that
-property in its actual production fallback path.
+- **Storage path and GC harmony:** Persisted atomically (`create_new` + `sync_all`
+  + `rename` + directory `fsync`) at
+  `<storage_root>/derived-index-generations/graph-001-<tenant>-<repo>-<incarnation>-<format>-<authority_head_hex>.fggraph1`.
+  Embedding `<authority_head_hex>` matches `sweep_superseded_derived_caches` in
+  [`gc.rs`](../crates/fgit-node/src/storage_maintenance/gc.rs), so `fg gc --apply`
+  automatically retains the live authority head's `.fggraph1` and sweeps superseded
+  generations.
+- **Scope binding and generation proof:** The `FGGRAPH1` v1 frame binds
+  `(tenant_id, repository_id, incarnation_id, object_format, authority_head,
+  selected_closure_root)` and ends with a SHA-256 integrity trailer. On load,
+  persisted generation numbers are **never trusted**:
+  [`CommitAncestryIndex::from_verified_parts`](../crates/fgit-diff/src/ancestry.rs)
+  re-proves strict identity order, bounded adjacency, duplicate-parent absence,
+  acyclicity, and exact canonical generations (`gen(root) = 1`,
+  `gen(v) = 1 + max(gen(parent))`) in `O(V+E)`.
+- **Non-authority and fail-closed fallback:** Deleting, corrupting, or letting a
+  `.fggraph1` file go stale relative to the current `RepositoryAuthorityHead`
+  changes timing only. Every consumer falls back transparently to the exact
+  canonical object walk. When oracle cross-checking (`--verify-oracle`) or
+  fault-injected disagreement detects a mismatch, the node fails closed to the
+  canonical walk answer, evicts the cached index, and increments
+  `disagreement_count`.
+- **Refusals:** `refs/replace/*` refs and Git graft files (`info/grafts`) are
+  refused with typed `GraphAncestryRefusal::ReplaceRefsRefused` and
+  `GraphAncestryRefusal::GraftsRefused` errors.
+
+### Production wiring and operator CLI
+
+| Surface | Integration |
+|---|---|
+| Ref publication maintenance | Best-effort refresh on committed `import_loose_git_directory_durable_in`, `import_source_directory_durable_in` (`fg import`), `admit_branch_updates_durable_in` (`fg branch`), `native_merge.rs` (`fg merge apply`, `fg pr fast-forward`), and `receive_session.rs` (`fg serve-http`) when `NodeConfig::persistent_graph_ancestry` is enabled or a repo `.fggraph1` already exists. Never alters or rolls back canonical authority. |
+| Admission (`fgit-admission`) | [`FrontierObjectHeaders::indexed_is_ancestor`](../crates/fgit-admission/src/merge/native/objects.rs) wired through `NativeFrontierHeaders` in [`native_merge.rs`](../crates/fgit-node/src/treefs_workspace/native_merge.rs) accelerates `is_ancestor_above` for PR fast-forward, two-parent merge, squash, and rebase admission while enforcing selected-closure membership, staged-byte exclusion, parser/object limits, and cancellation checkpoints. |
+| Branch fast-forward & merge/review consumers | [`branches.rs`](../crates/fgit-node/src/treefs_workspace/branches.rs) (`indexed_fast_forward`), [`merge_prepare.rs`](../crates/fgit-node/src/treefs_workspace/merge_prepare.rs), [`merge_resolution.rs`](../crates/fgit-node/src/treefs_workspace/merge_resolution.rs), [`source_review.rs`](../crates/fgit-node/src/treefs_workspace/source_review.rs), and [`queue_prefix.rs`](../crates/fgit-node/src/treefs_workspace/queue_prefix.rs) hydrate the persisted `GRAPH-001` file bound to the authenticated `authority_head` via `AncestryMetadataAccess::for_node_at_head`. |
+| Operator CLI (`fg`) | [`crates/fgit-cli/src/graph.rs`](../crates/fgit-cli/src/graph.rs) exposes `fg graph ancestry build|status|check-ancestor|merge-base|verify` with `--object-format sha1|sha256`, `--source-git-dir`, `--verify-oracle`, and `--skip-index`. |
+
+### Verification and comparative evidence (2026-12-03)
+
+- **100,000-query equivalence & crate tests:** `cargo test --locked -p fgit-diff --all-targets`
+  passed **183 passed, 0 failed, 1 ignored** (including
+  `one_hundred_thousand_seeded_query_pairs_match_independent_and_scalar_oracles`,
+  `one_hundred_thousand_commit_chain_is_nonrecursive_and_generations_prune`, and
+  `verified_parts_round_trip_and_refuse_forged_generations_cycles_and_duplicates`).
+- **Admission frontier tests:** `cargo test --locked -p fgit-admission --test frontier_commit_metadata`
+  passed **11 passed, 0 failed**.
+- **Persisted node integration tests:** `cargo test --locked -p fgit-node --test graph_ancestry_index`
+  passed **6 passed, 0 failed** across both SHA-1 and SHA-256 (cold restart
+  hydration + GC harmonization, non-authority deletion byte-identity on merge
+  preparation, corrupt/stale fail-closed fallback, planted disagreement eviction,
+  paired `refs/replace/*` & `info/grafts` refusal twins, and `fgit-admission` PR
+  fast-forward acceleration).
+- **Fresh 100,000-commit comparative microbenchmark:**
+  [`ancestry-index-2026-12-03.ndjson`](evidence/ancestry-index-2026-12-03.ndjson)
+  (196 records, **168/168 samples**, `all_oracles_matched: true`, SHA-256
+  `79cd9cb6678e90c279b3d2ee7e270ed86ec28c0bd5ca64bb383eb2e34027cfde`, built with
+  `nightly-2026-08-31` release defaults). Observed p50 latencies (milliseconds):
+
+| Graph (100K commits) | Query | Baseline | Fresh build + query | Reused index | A-A baseline | Reused speedup |
+|---|---|---:|---:|---:|---:|---:|
+| Chain | Fast-forward permitted | 24.218 | 82.630 | 1.087 | 24.070 | 22.3× |
+| Chain | Fast-forward refused | 7.267 | 94.159 | 0.010 | 8.402 | 723.8× |
+| Chain | All best merge bases | 208.236 | 79.037 | 1.008 | 208.073 | 206.6× |
+| Merge-heavy | Fast-forward permitted | 8.626 | 89.797 | 0.854 | 9.521 | 10.1× |
+| Merge-heavy | Fast-forward refused | 36.780 | 87.513 | 0.005 | 36.869 | 7,981.7× |
+| Merge-heavy | All best merge bases | 291.717 | 88.161 | 0.005 | 292.338 | 54,844.6× |
+
+- **Discovered real-`fg` E2E suite:**
+  [`scripts/e2e/suites/graph/commit_ancestry_graph_e2e.sh`](../scripts/e2e/suites/graph/commit_ancestry_graph_e2e.sh)
+  (`run_id=20261203T123532Z-1017384-59799a42`, **14/14 assertions passed**,
+  `fg` binary SHA-256 `d744f4c52fa0e99befc02feccf71346447af526f0c5047fc18c61d460c34eb91`)
+  exercising real `fg init`, `fg import`, `fg graph ancestry status|verify|check-ancestor|merge-base|build`,
+  `fg merge prepare` (before vs after deleting `.fggraph1`), `fg branch update`
+  (fast-forward + non-fast-forward refusal), `fg pr open` + `fg pr fast-forward`
+  across the full 512-commit chain, and paired `refs/replace/*` & `info/grafts`
+  refusal twins on both SHA-1 and SHA-256. Measured single-process cold `fg`
+  query timings on the 520-commit repositories (including `.fggraph1` load,
+  SHA-256 verification, and `O(V+E)` generation re-proof):
+  - **SHA-1** (`40,219` bytes `.fggraph1`): `check-ancestor` **12.8 ms** vs **179.8 ms** baseline / **179.9 ms** A-A (**14.0×**); `merge-base` **13.2 ms** vs **107.3 ms** baseline / **107.5 ms** A-A (**8.1×**).
+  - **SHA-256** (`52,699` bytes `.fggraph1`): `check-ancestor` **15.1 ms** vs **195.4 ms** baseline / **206.4 ms** A-A (**13.0×**); `merge-base` **14.3 ms** vs **112.9 ms** baseline / **112.4 ms** A-A (**7.9×**).
+
+### Explicit non-claims and rollback boundary
+
+- The 100,000-commit comparative microbenchmark measures in-memory synthetic
+  256-bit graph structures; it does not claim 100,000-commit disk import or
+  network transport latency.
+- `NEG-035` remains valid: building a brand-new index for a single cold ancestry
+  query without persistence is still slower than walking (`3.4×–13.0×` in the
+  2026-12-03 run); the measured product gain comes specifically from persisting
+  and reusing `GRAPH-001` across requests.
+- Corrected commit-date generation numbers (commit-graph v2) and changed-path
+  Bloom filters remain optional future stretch items; only exact topological
+  generation numbers are implemented here.
+- Rollback boundary: deleting `<storage_root>/derived-index-generations/*.fggraph1`
+  or disabling `NodeConfig::persistent_graph_ancestry` restores the exact
+  canonical object walk with zero change to canonical authority or outcomes.

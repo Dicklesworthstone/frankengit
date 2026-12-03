@@ -8,11 +8,13 @@
 //! ancestor closure can additionally supply a source-bound dense index; every
 //! request still selects and validates its own authenticated object membership.
 
-mod index;
+pub(crate) mod index;
+pub mod persistent;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_admission::ProjectionFailure;
 use fgit_admission::merge::native::objects::FrontierCommitMetadata;
@@ -22,7 +24,10 @@ use fgit_forge::preparation::{CommitInput, MergeSourceError};
 #[cfg(test)]
 use fgit_git_object::ObjectType;
 use fgit_git_object::{ParseLimits, ParsedObject};
-use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_types::{
+    GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, RepositoryIncarnationId,
+    TenantId,
+};
 
 use crate::OneNode;
 use crate::upload_visibility::shallow::cutoffs::committer_time;
@@ -200,6 +205,10 @@ struct State {
 pub struct AncestryMetadataCache {
     max_bytes: usize,
     state: Mutex<State>,
+    pub(crate) persistent_loads: AtomicU64,
+    pub(crate) persistent_index_hits: AtomicU64,
+    pub(crate) canonical_walk_fallbacks: AtomicU64,
+    pub(crate) disagreement_count: AtomicU64,
     #[cfg(test)]
     body_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -215,6 +224,10 @@ impl AncestryMetadataCache {
         Self {
             max_bytes,
             state: Mutex::new(State::default()),
+            persistent_loads: AtomicU64::new(0),
+            persistent_index_hits: AtomicU64::new(0),
+            canonical_walk_fallbacks: AtomicU64::new(0),
+            disagreement_count: AtomicU64::new(0),
             #[cfg(test)]
             body_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -223,6 +236,15 @@ impl AncestryMetadataCache {
             index_builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index_hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn record_disagreement(&self) {
+        self.disagreement_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.try_lock()
+            && let Some(evicted) = state.index.take()
+        {
+            state.retained_bytes = state.retained_bytes.saturating_sub(evicted.retained_bytes());
         }
     }
 
@@ -353,6 +375,8 @@ impl AncestryMetadataCache {
 pub struct AncestryMetadataAccess<'a> {
     cache: &'a AncestryMetadataCache,
     scope: Scope<'a>,
+    storage_root: Option<&'a Path>,
+    authority_head: Option<RepositoryAuthorityHeadId>,
 }
 
 impl<'a> AncestryMetadataAccess<'a> {
@@ -366,6 +390,18 @@ impl<'a> AncestryMetadataAccess<'a> {
                 incarnation: node.repository_incarnation_id,
                 format: node.object_format,
             },
+            storage_root: Some(&node.storage_root),
+            authority_head: None,
+        }
+    }
+
+    pub(crate) fn for_node_at_head(
+        node: &'a OneNode,
+        authority_head: RepositoryAuthorityHeadId,
+    ) -> Self {
+        Self {
+            authority_head: Some(authority_head),
+            ..Self::for_node(node)
         }
     }
 

@@ -48,7 +48,8 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> Result<u8, S
     let session = LoopbackReceiveSession::authenticated(options.principal, options.key.clone());
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.format),
+            .with_object_format(options.format)
+            .with_persistent_graph_ancestry(true),
     )
     .map_err(|error| {
         format!(

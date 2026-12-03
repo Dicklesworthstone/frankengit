@@ -52,7 +52,8 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     let style = commit_style(options.method)?;
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(input.inputs.target.algorithm()),
+            .with_object_format(input.inputs.target.algorithm())
+            .with_persistent_graph_ancestry(true),
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {

@@ -90,7 +90,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     };
     let mut node = OneNode::open_existing(
         NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.format),
+            .with_object_format(options.format)
+            .with_persistent_graph_ancestry(true),
     )
     .map_err(|error| format!("cannot open branch node: {error}"))?;
     let operation = (|| {

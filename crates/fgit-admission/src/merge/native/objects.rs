@@ -192,6 +192,22 @@ pub trait FrontierObjectHeaders {
     /// Declining retention, including a stricter cache parser, cannot change
     /// the original validation result or turn a permitted import into refusal.
     fn remember_commit_metadata(&self, _id: &GitOid, _body: &[u8], _limits: &ParseLimits) {}
+
+    /// Optional persistent `GRAPH-001` generation-indexed ancestry check for
+    /// two commits that both belong to the authenticated selected closure.
+    /// Implementations must retain closure membership, staged-byte exclusion,
+    /// parser/object budget, and live-request checks. Returning `Ok(None)`
+    /// preserves the exact canonical frontier walk fallback.
+    fn indexed_is_ancestor(
+        &self,
+        _ancestor: &GitOid,
+        _tip: &GitOid,
+        _limits: MergeBaseLimits,
+        _parse_limits: &ParseLimits,
+        _checkpoint: &mut dyn FnMut() -> Result<(), ProjectionFailure>,
+    ) -> Result<Option<bool>, ProjectionFailure> {
+        Ok(None)
+    }
 }
 
 /// An authenticated selected set with an optional bounded metadata provider.
@@ -1373,7 +1389,10 @@ pub fn frontier_commit_order_hint(commit: &fgit_git_object::Commit) -> Option<i6
 }
 
 /// `base` is an ancestor of `tip` exactly when it is their only best common
-/// ancestor; the frontier traversal reads only the history between them.
+/// ancestor; when both commits already belong to the selected closure and a
+/// persistent `GRAPH-001` index is available through `selected.headers`, the
+/// generation-indexed query runs first and falls back transparently to the
+/// frontier traversal whenever absent, stale, or staged.
 fn is_ancestor_above<S: CanonicalObjectSource>(
     graph: &FrontierCommitGraph<'_, S>,
     base: GitOid,
@@ -1381,6 +1400,18 @@ fn is_ancestor_above<S: CanonicalObjectSource>(
     limits: MergeBaseLimits,
     deadline: &mut impl Deadline,
 ) -> Result<bool, ProjectionFailure> {
+    checkpoint(deadline)?;
+    if graph.selected.objects.contains(&base)
+        && graph.selected.objects.contains(&tip)
+        && let Some(headers) = graph.selected.headers
+    {
+        let mut tick = || checkpoint(deadline);
+        if let Some(answer) =
+            headers.indexed_is_ancestor(&base, &tip, limits, graph.parse_limits, &mut tick)?
+        {
+            return Ok(answer);
+        }
+    }
     let result = frontier_merge_bases_all(
         graph,
         base,

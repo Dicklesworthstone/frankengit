@@ -140,6 +140,7 @@ fn frontier_headers_never_shadow_a_supplied_overlap_with_a_healthy_permanent_cop
             source: source(),
             ancestry: AncestryMetadataAccess::for_node(&node),
             selected: &selected,
+            authority_selected: None,
             staging: &staging,
             maximum_blob_bytes: 4096,
         };
@@ -170,6 +171,7 @@ fn frontier_headers_never_shadow_a_supplied_overlap_with_a_healthy_permanent_cop
         let headers = NativeFrontierHeaders {
             source: source(),
             selected: &selected,
+            authority_selected: None,
             staging: &empty,
             ancestry: AncestryMetadataAccess::for_node(&node),
             maximum_blob_bytes: 4096,

@@ -10,6 +10,7 @@ mod commit_replay;
 mod discussions;
 mod events;
 mod fsck;
+mod graph;
 mod guarded_git_server;
 mod import_command;
 mod issues;
@@ -400,6 +401,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"fsck_error\",\"schema_version\":1,\"complete\":false,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "graph")
+    {
+        return match graph::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"graph_ancestry_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)
@@ -1062,6 +1078,29 @@ mod operator_subcommand_dispatch_tests {
         assert_eq!(
             run_subcommand(&vec_args(&["index", "symbols"])),
             ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn graph_ancestry_dispatches_help_and_refuses_unknown_subcommand() {
+        for items in [
+            vec!["graph", "--help"],
+            vec!["graph", "ancestry", "--help"],
+            vec!["graph", "ancestry", "build", "--help"],
+            vec!["graph", "ancestry", "status", "--help"],
+            vec!["graph", "ancestry", "check-ancestor", "--help"],
+            vec!["graph", "ancestry", "merge-base", "--help"],
+            vec!["graph", "ancestry", "verify", "--help"],
+        ] {
+            assert_eq!(run_subcommand(&vec_args(&items)), ExitCode::SUCCESS);
+        }
+        assert_eq!(
+            run_subcommand(&vec_args(&["graph", "unknown"])),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            run_subcommand(&vec_args(&["graph", "ancestry", "unknown"])),
+            ExitCode::from(2)
         );
     }
 }

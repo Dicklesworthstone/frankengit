@@ -91,7 +91,13 @@ fn query(
     left: GitOid,
     right: GitOid,
 ) -> Option<MergeBaseQueryResult<GitOid, MergeSourceError>> {
-    AncestryMetadataAccess { cache, scope }.indexed_merge_bases(
+    AncestryMetadataAccess {
+        cache,
+        scope,
+        storage_root: None,
+        authority_head: None,
+    }
+    .indexed_merge_bases(
         selected,
         left,
         right,
@@ -241,6 +247,8 @@ fn index_visits_retain_original_parser_object_and_logical_read_costs() {
         let access = AncestryMetadataAccess {
             cache: &cache,
             scope,
+            storage_root: None,
+            authority_head: None,
         };
         let mut charged = BTreeMap::new();
         assert_eq!(
@@ -503,6 +511,8 @@ fn every_index_build_and_query_checkpoint_can_cancel_without_an_answer_or_poison
     let access = AncestryMetadataAccess {
         cache: &cache,
         scope,
+        storage_root: None,
+        authority_head: None,
     };
     let expected = access.indexed_merge_bases(
         &selected,

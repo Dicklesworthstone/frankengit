@@ -231,13 +231,22 @@ impl OneNode {
             admission_limits,
             Some(&staging),
         ));
-        poll_fn(|cx| {
+        let result = poll_fn(|cx| {
             // Never return early here: the underlying future may already own
             // an in-flight head CAS, and only it can settle that responsibility.
             let _ = live();
             admission.as_mut().poll(cx)
         })
-        .await
+        .await?;
+        if result
+            .commands
+            .iter()
+            .any(|c| matches!(c.terminal.outcome, fgit_types::DecisionOutcome::Committed { .. }))
+        {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
+        }
+        Ok(result)
     }
 
     /// Compatibility shim: HTTP has no independent session admission rules.

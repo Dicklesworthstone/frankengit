@@ -188,7 +188,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     #[cfg(unix)]
     let signals = fgit_node::TerminationSignals::install()
         .map_err(|error| format!("cannot own import interruption: {error}; source not read"))?;
-    let mut config = NodeConfig::new(options.storage.clone(), options.tenant, options.repository);
+    let mut config = NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
+        .with_persistent_graph_ancestry(true);
     if let Some(incarnation) = options.incarnation {
         config =
             config.with_resolution_input(RepositoryResolutionInput::CapabilityToken(incarnation));

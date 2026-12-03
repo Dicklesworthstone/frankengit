@@ -95,6 +95,7 @@ struct NativeFrontierHeaders<'source, 'selected, 'staging> {
     source: VerifiedFabricPackSource<'source>,
     ancestry: AncestryMetadataAccess<'source>,
     selected: &'selected BTreeSet<GitOid>,
+    authority_selected: Option<&'selected crate::AuthoritySelectedClosure>,
     staging: &'staging ReceiveStaging,
     maximum_blob_bytes: usize,
 }
@@ -163,6 +164,46 @@ impl FrontierObjectHeaders for NativeFrontierHeaders<'_, '_, '_> {
         };
         if self.ancestry_checkpoint().is_ok() {
             self.ancestry.insert(&entry);
+        }
+    }
+
+    fn indexed_is_ancestor(
+        &self,
+        ancestor: &GitOid,
+        tip: &GitOid,
+        limits: fgit_diff::MergeBaseLimits,
+        parse_limits: &ParseLimits,
+        checkpoint: &mut dyn FnMut() -> Result<(), ProjectionFailure>,
+    ) -> Result<Option<bool>, ProjectionFailure> {
+        use crate::ancestry_metadata::index::{AdmissionIndexedOutcome, IndexedAncestryLimits};
+        let Some(authority_selected) = self.authority_selected else {
+            return Ok(None);
+        };
+        let bounds = IndexedAncestryLimits {
+            limits,
+            parser: parse_limits,
+            object_limit: self.source.buffered_object_limit(),
+        };
+        match self.ancestry.indexed_is_ancestor_for_admission(
+            authority_selected,
+            *ancestor,
+            *tip,
+            &bounds,
+            |id| self.staging.contains(*id),
+            || {
+                self.ancestry_checkpoint()?;
+                checkpoint()
+            },
+        ) {
+            AdmissionIndexedOutcome::Answer(answer) => Ok(Some(answer)),
+            AdmissionIndexedOutcome::Fallback => Ok(None),
+            AdmissionIndexedOutcome::OutsideSelection => Err(ProjectionFailure::Refuse(
+                RefusalCode::ObjectClosureIncomplete,
+            )),
+            AdmissionIndexedOutcome::BudgetExceeded => Err(ProjectionFailure::Unavailable(
+                RefusalCode::ResourceBudgetExceeded,
+            )),
+            AdmissionIndexedOutcome::Stopped(err) => Err(err),
         }
     }
 }
@@ -507,6 +548,13 @@ impl OneNode {
         ))
         .await
         .map_err(map_admission)?;
+        if matches!(
+            terminal.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
+        }
         // Preserve known terminal results even if cancellation arrives now.
         Ok((tx_id, terminal))
     }
@@ -592,7 +640,7 @@ impl OneNode {
             workspace_clock_floor: 0,
             staging: None,
         };
-        Box::pin(admit_native_merge_async(
+        let terminal = Box::pin(admit_native_merge_async(
             &self.authority,
             request.authority(),
             &context,
@@ -601,7 +649,15 @@ impl OneNode {
             &projection,
         ))
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
+        if matches!(
+            terminal.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) {
+            self.refresh_graph_ancestry_index_best_effort_in(request)
+                .await;
+        }
+        Ok(terminal)
     }
 }
 
@@ -1002,8 +1058,9 @@ impl NodeNativeMergeProjection<'_> {
             let objects = selected.selected_closure().closure().objects();
             let headers = NativeFrontierHeaders {
                 source: make_source(),
-                ancestry: AncestryMetadataAccess::for_node(self.node),
+                ancestry: AncestryMetadataAccess::for_node_at_head(self.node, selected.basis().id()),
                 selected: objects,
+                authority_selected: Some(selected.selected_closure()),
                 staging,
                 maximum_blob_bytes: object_limits.max_reused_blob_bytes,
             };
