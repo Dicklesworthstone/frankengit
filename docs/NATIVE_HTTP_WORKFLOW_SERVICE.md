@@ -392,7 +392,10 @@ unresolved custody or known pending publication exits 1. Startup, controller
 operation (including an exhausted attempt), output or cleanup failure exits 2.
 A successful transport close is not proof of green CI. A cancelled read-only
 publication scan alone does not invent pending work; that field retains observed
-publication responsibility until a complete recovery pass clears it.
+publication responsibility until a complete recovery pass clears it. After the
+pre-dispatch recovery scan completes, the service tracks the exact event it
+dispatches. Its verified, durable reporting marker clears that event's
+responsibility even if a stop interrupts a later part of the publication scan.
 
 Retain the run parent across restarts and restores. The existing 1024 retained
 event limit per scope remains enforced; no automatic deletion, identity reset,
