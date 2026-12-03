@@ -29,7 +29,7 @@ echo_step() { printf '\033[1;36m==> %s\033[0m\n' "$*" >&2; }
 artifact_warning() { printf 'verify: replay artifact unavailable: %s\n' "$1" >&2 || true; }
 print_usage() {
   printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|full|release}\n' "$0" >&2
-  printf 'feature lanes: exact-patch|index-maintenance|source-symbols|symbol-index|symbol-index-native|symbol-index-maintenance|review-protection|admission-tests|authority-companions|authenticated-publication|native-rebase-check|native-rebase-test|pull-request-checks|continuous-serve|tier-a\n' >&2
+  printf 'feature lanes: exact-patch|index-maintenance|source-symbols|symbol-index|symbol-index-native|symbol-index-maintenance|review-protection|admission-tests|authority-companions|authenticated-publication|native-rebase-check|native-rebase-test|pull-request-checks|continuous-serve|tier-a|lab-admission\n' >&2
 }
 refuse_dormant() {
   printf '\033[1;33m==> %s\033[0m\n' "$1" >&2
@@ -250,6 +250,7 @@ run_lane() {
     pull-request-checks) exec "$ROOT/scripts/verify_pull_request_checks.sh" ;;
     continuous-serve) exec "$ROOT/scripts/verify_continuous_serve.sh" ;;
     tier-a) exec "$ROOT/scripts/verify_tier_a.sh" ;;
+    lab-admission) exec bash "$ROOT/scripts/e2e/suites/lab/admission_pct_simulation.sh" ;;
     *)
       print_usage
       return 2

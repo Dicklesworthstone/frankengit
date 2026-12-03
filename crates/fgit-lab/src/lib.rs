@@ -60,6 +60,7 @@ pub mod harness;
 pub mod hazard;
 pub mod journal;
 pub mod minimize;
+pub mod pct;
 pub mod plan;
 pub mod probe;
 pub mod quiescence;
@@ -82,6 +83,10 @@ pub use journal::{LogicalTrace, ReplayMismatch, TraceEvent, TraceFingerprint};
 pub use minimize::{
     CausalSignature, FailureOracle, Reduction, ReductionStep, RejectionReason, minimize,
     minimize_counterexample,
+};
+pub use pct::{
+    PctConfig, PctConfigRefusal, PctDenominator, PctFaultKind, PctFaultPlan, PctScheduler,
+    ScheduledPctFault,
 };
 pub use plan::{LabSchedule, StepCursor, StepId};
 pub use probe::{CoverageReport, FailpointId, FailpointRegistry};
