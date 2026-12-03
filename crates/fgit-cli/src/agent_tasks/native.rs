@@ -4,6 +4,7 @@ mod options;
 mod output;
 mod patch;
 mod recovery;
+mod situation;
 
 use super::Clock;
 use fgit_agent::native_tasks::{
@@ -32,6 +33,9 @@ const USAGE: &str = "usage: fg agent task native <operation> <absolute-storage-r
 Operations:
   create --definition <absolute-json-file>
   show [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
+  situation --request-file <absolute-file> --expected-request HEX --expected-run HEX
+    [--effect-journal <original-native-attempt-directory> --expected-effect-entries N
+     --expected-effect-bytes N --expected-effect-digest HEX]
   prepare-claim --expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX
     --expected-generation HEX --allow-operations <comma-separated-operation-class-names>
     --budget-bytes <1..1073741824> --budget-cpu-micros <1..3600000000>
@@ -72,6 +76,16 @@ including after later owners or source changes and original lease expiry. They
 report the original outcome separately from the current task snapshot, never
 write a task transition or activate a claim, and require the original request/run
 pins. An unobserved transition returns exit 2, not a successful recovery.
+situation reads the locked current task and optionally the actual node-owned
+patch-<run-id> effect journal at an independently retained exact final tail.
+The effect-journal group is all-or-none; an anchored empty history may have zero
+entries. Missing history is unknown debt. The output retains unresolved effects,
+expiry, actual claim ownership, and consumed budget. The remaining eight situation
+components are explicitly not configured. An empty or aborted journal still
+occupies the permanent native attempt slot and cannot authorize its reissue.
+This same-head read does not assess work eligibility, produce a control pulse,
+claim, activate, dispatch, resume a broker, replenish budget, or publish.
+Exit 0 for situation means the observation completed.
 Sponsor identity and approval-root are explicit local operator assertions, not
 remote identity authentication or independent authentication of an approver.
 prepare-patch requires a current claim with read_canonical_object, treefs_workspace,
@@ -256,6 +270,17 @@ fn perform(
             report.observe(&store.view().map_err(|error| error.to_string())?, true);
             clock.check(request)?;
             report.finish("observed", 0);
+        }
+        Action::Situation { original, journal } => {
+            situation::collect(
+                node,
+                request,
+                clock,
+                options,
+                original,
+                journal.as_ref(),
+                report,
+            )?;
         }
         Action::PrepareClaim {
             expected,

@@ -31,6 +31,10 @@ pub(super) enum Action {
     Show {
         expected: Option<NativeTaskPosition>,
     },
+    Situation {
+        original: OriginalRequest,
+        journal: Option<EffectObservation>,
+    },
     PrepareClaim {
         expected: NativeTaskPosition,
         generation: [u8; 32],
@@ -79,6 +83,7 @@ impl Action {
         match self {
             Self::Create { .. } => "create",
             Self::Show { .. } => "show",
+            Self::Situation { .. } => "situation",
             Self::PrepareClaim { .. } => "prepare-claim",
             Self::Claim(_) => "claim",
             Self::RecoverClaim(_) => "recover-claim",
@@ -98,6 +103,12 @@ pub(super) struct OriginalRequest {
     pub file: PathBuf,
     pub request_id: [u8; 32],
     pub run: [u8; 32],
+}
+
+/// Optional exact original-run inventory, anchored outside the observed files.
+pub(super) struct EffectObservation {
+    pub directory: PathBuf,
+    pub tail: EffectJournalPosition,
 }
 
 /// An independently approved host execution over one retained candidate.
@@ -218,6 +229,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "show" => Action::Show {
             expected: anchor(&flags)?,
         },
+        "situation" => Action::Situation {
+            original: original()?,
+            journal: situation_journal(&flags)?,
+        },
         "prepare-claim" => Action::PrepareClaim {
             expected: anchor(&flags)?
                 .ok_or("prepare-claim requires all three independent tail pins")?,
@@ -312,6 +327,15 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-tail-bytes",
             "--expected-tail-digest",
         ]),
+        "situation" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--effect-journal",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+        ]),
         "prepare-claim" => Ok(&[
             "--expected-tail-entries",
             "--expected-tail-bytes",
@@ -398,6 +422,41 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
         ]),
         _ => Err(super::USAGE.into()),
     }
+}
+
+fn situation_journal(flags: &BTreeMap<&str, &str>) -> Result<Option<EffectObservation>, String> {
+    let fields = [
+        "--effect-journal",
+        "--expected-effect-entries",
+        "--expected-effect-bytes",
+        "--expected-effect-digest",
+    ];
+    let count = fields
+        .iter()
+        .filter(|field| flags.contains_key(**field))
+        .count();
+    if count == 0 {
+        return Ok(None);
+    }
+    if count != fields.len() {
+        return Err(
+            "effect journal and all three independent effect tail pins are required together"
+                .into(),
+        );
+    }
+    Ok(Some(EffectObservation {
+        directory: absolute(flags[fields[0]], "effect journal directory")?,
+        tail: EffectJournalPosition {
+            entries: integer_value(flags[fields[1]], fields[1], 0, MAX_EFFECT_JOURNAL_ENTRIES)?,
+            bytes: integer_value(
+                flags[fields[2]],
+                fields[2],
+                1,
+                MAX_EFFECT_JOURNAL_BYTES as u64,
+            )?,
+            digest: commitment(flags[fields[3]])?,
+        },
+    }))
 }
 
 fn anchor(flags: &BTreeMap<&str, &str>) -> Result<Option<NativeTaskPosition>, String> {

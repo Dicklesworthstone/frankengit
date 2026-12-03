@@ -40,6 +40,47 @@ use fgit_wire::visibility::RefVisibility;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Observe only the original node-owned attempt slot, never an arbitrary
+/// same-run journal whose empty history could hide this attempt's debt.
+pub(super) fn with_situation_journal<T>(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    clock: &Clock,
+    run: &IntentRun,
+    selected: &Path,
+    tail: EffectJournalPosition,
+    observe: impl FnOnce(&fgit_agent::effect_journal::RecoveredEffectJournal) -> Result<T, String>,
+) -> Result<T, String> {
+    clock.check(request)?;
+    let directory = custody::Directory::open(node.storage_root(), run.run_id(), false)?;
+    if selected != directory.path() {
+        return Err(
+            "--effect-journal must name this run's original node-owned attempt directory".into(),
+        );
+    }
+    directory.check()?;
+    let expected_run = run.commitment().map_err(|error| error.to_string())?;
+    let recovered = node
+        .runtime()
+        .block_on(node.recover_agent_journal_in(
+            request,
+            directory.path(),
+            run.run_id(),
+            expected_run.as_bytes(),
+            tail,
+        ))
+        .map_err(|error| error.to_string())?;
+    if recovered.original_run() != run {
+        return Err("effect inventory restored a different original run".into());
+    }
+    directory.check()?;
+    clock.check(request)?;
+    let observed = observe(recovered.journal())?;
+    directory.check()?;
+    clock.check(request)?;
+    Ok(observed)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     node: &OneNode,

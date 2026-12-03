@@ -11,6 +11,7 @@ mod control;
 mod definition;
 mod recovery;
 mod request;
+mod situation;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use recovery::{
     NativeTaskClaimRecovery, NativeTaskReleaseRecovery, NativeTaskTransitionReceipt,
 };
 pub use request::NativeTaskClaimRequest;
+pub use situation::{NativeTaskSituation, NativeTaskSituationReadiness, SITUATION_PROFILE};
 pub use store::NativeTaskStore;
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};

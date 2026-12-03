@@ -1327,3 +1327,6 @@ mod historical_recovery {
         assert_eq!(fs::read(&path).unwrap(), claimed);
     }
 }
+
+#[path = "tests/situation.rs"]
+mod situation;

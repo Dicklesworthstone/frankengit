@@ -730,3 +730,111 @@ fn passive_task_recovery_requires_original_pins_and_cannot_change_the_grant() {
     add(&mut claim, &["--disposition", "open"]);
     assert!(parse(&claim).is_err());
 }
+
+#[test]
+fn situation_requires_original_pins_and_treats_omitted_inventory_as_unknown() {
+    let args = recovery("situation");
+    let Action::Situation { original, journal } = parse(&args).unwrap().action else {
+        panic!("situation")
+    };
+    assert_eq!(original.request_id, [0x44; 32]);
+    assert_eq!(original.run, [0x55; 32]);
+    assert!(journal.is_none());
+    for required in [
+        "--trusted-local",
+        "--expected-incarnation",
+        "--sponsor",
+        "--request-file",
+        "--expected-request",
+        "--expected-run",
+    ] {
+        assert!(parse(&without(&args, required)).is_err(), "{required}");
+    }
+    for flag in [
+        "--budget-bytes",
+        "--allow-operations",
+        "--approval-root",
+        "--disposition",
+    ] {
+        let mut widened = args.clone();
+        add(&mut widened, &[flag, "unused"]);
+        assert!(parse(&widened).is_err(), "{flag}");
+    }
+}
+
+#[test]
+fn situation_effect_inventory_requires_all_independent_pins_and_accepts_anchored_empty() {
+    let mut args = recovery("situation");
+    add(
+        &mut args,
+        &[
+            "--effect-journal",
+            "/private/node/patch-00000000000000000000000000000001",
+            "--expected-effect-entries",
+            "0",
+            "--expected-effect-bytes",
+            "128",
+            "--expected-effect-digest",
+            &"77".repeat(32),
+        ],
+    );
+    let Action::Situation {
+        journal: Some(journal),
+        ..
+    } = parse(&args).unwrap().action
+    else {
+        panic!("anchored situation")
+    };
+    assert_eq!(journal.tail.entries, 0);
+    assert_eq!(journal.tail.bytes, 128);
+    assert_eq!(journal.tail.digest, [0x77; 32]);
+    for required in [
+        "--effect-journal",
+        "--expected-effect-entries",
+        "--expected-effect-bytes",
+        "--expected-effect-digest",
+    ] {
+        assert!(parse(&without(&args, required)).is_err(), "{required}");
+    }
+    for (flag, value) in [
+        ("--effect-journal", "relative".to_owned()),
+        ("--expected-effect-entries", "01".to_owned()),
+        (
+            "--expected-effect-entries",
+            (MAX_EFFECT_JOURNAL_ENTRIES + 1).to_string(),
+        ),
+        ("--expected-effect-bytes", "0".to_owned()),
+        (
+            "--expected-effect-bytes",
+            (MAX_EFFECT_JOURNAL_BYTES + 1).to_string(),
+        ),
+        ("--expected-effect-digest", "00".repeat(32)),
+    ] {
+        assert!(
+            parse(&replace(&args, flag, &value)).is_err(),
+            "{flag}={value}"
+        );
+    }
+    let mut duplicate = args.clone();
+    add(&mut duplicate, &["--expected-effect-entries", "0"]);
+    assert!(parse(&duplicate).is_err());
+
+    // The older candidate recovery contract still requires a nonempty journal.
+    let mut recover = recovery("recover-patch");
+    add(
+        &mut recover,
+        &[
+            "--expected-input",
+            &"66".repeat(32),
+            "--expected-effect-entries",
+            "0",
+            "--expected-effect-bytes",
+            "128",
+            "--expected-effect-digest",
+            &"77".repeat(32),
+            "--bundle-output",
+            "/private/exported.bundle",
+        ],
+    );
+    assert!(parse(&recover).is_err());
+}
