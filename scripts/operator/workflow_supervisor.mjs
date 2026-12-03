@@ -66,7 +66,9 @@ function inspectPublication(row, watched, observed) {
   row.recovery_owner_present = observed.recovery_owner_present === true;
 }
 function errorObservation(error, stage) {
-  return { stage, message: String(error?.message ?? error).slice(0, 2048),
+  const message = String(error?.message ?? error);
+  const detail = typeof error?.cleanup_error === 'string' ? `${message}. Cleanup failed: ${error.cleanup_error}` : message;
+  return { stage, message: detail.slice(0, 2048),
     containment_unknown: error?.containment_unknown === true, phase: typeof error?.phase === 'string' ? error.phase.slice(0, 128) : null };
 }
 function aggregate(lanes, signal) {
@@ -177,7 +179,8 @@ export function createController(backend) {
     } catch (error) {
       row.blocked = true;
       if (error?.containment_unknown === true) stopAdmission();
-      else if (stage === 'execution' && options.signal?.aborted && Object.is(error, options.signal.reason)) return row;
+      else if (options.signal?.aborted && Object.is(error, options.signal.reason) &&
+          error?.cleanup_error === undefined) return row;
       row.error = errorObservation(error, stage);
     }
     return row;

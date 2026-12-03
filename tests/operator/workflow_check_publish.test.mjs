@@ -1,7 +1,7 @@
 // Real files, child ownership and CLI; native-schema peers are NOT the Rust node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, open, lstat, readFile, writeFile, rm, readdir, unlink, symlink, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, lstat, readFile, writeFile, rm, readdir, unlink, symlink, chmod, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -499,6 +499,27 @@ test('cancellation after the last publication skips another watcher scan', LINUX
   assert.equal((await status(f.config)).owner_present, false);
   assert.equal((await f.lines('published.ndjson')).length, 2);
   await assert.rejects(watchStatus(f.watch), /Unrecognized custody/);
+});
+
+test('publisher cleanup failure after cancellation keeps the shared stop reason free of cleanup errors', LINUX_WORKFLOW, async t => {
+  const f = await fixture(t), stop = new AbortController();
+  const reason = new Error('operator requested stop');
+  const owner = join(f.config.state_directory, 'owner.lock');
+  const displaced = join(f.root, 'original-owner');
+  await f.run();
+  await assert.rejects(once(f.config, { signal: stop.signal, async onObservation(event) {
+    assert.equal(event.outcome, 'committed');
+    await rename(owner, displaced);
+    await mkdir(owner, { mode: 0o700 });
+    stop.abort(reason);
+    throw reason;
+  } }), error => error !== reason && /owner lock changed/.test(error.message) &&
+    error.retained_terminal?.outcome === 'committed');
+
+  assert.equal(reason.cleanup_error, undefined);
+  assert.notEqual((await lstat(owner)).ino, (await lstat(displaced)).ino);
+  assert.equal((await status(f.config)).runs[0].committed, 1);
+  assert.equal((await f.lines('published.ndjson')).length, 1);
 });
 
 test('status works without the native executable or source store, even with a retained owner lock', LINUX_WORKFLOW, async t => {
