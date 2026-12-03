@@ -304,7 +304,7 @@ def served(fg: str, transport: str, node: Path, root: Path):
 
 
 def exercise(fg: str, git: Git, root: Path, fmt: str, transport: str, source: dict,
-             checks: Checks, focus: str = "all") -> None:
+             checks: Checks, focus: str = "all", compare_upstream_v0: bool = False) -> None:
     prefix = f"{fmt}-{transport}"
     node = root / f"node-{prefix}"
     subprocess.run([fg, "init", node, TENANT, REPOSITORY, fmt], check=True, capture_output=True, timeout=TIMEOUT)
@@ -317,7 +317,8 @@ def exercise(fg: str, git: Git, root: Path, fmt: str, transport: str, source: di
             if focus in ("absent-deletes", "ref-errors"):
                 absent_ref_deletes(git, work, url, env, prefix, checks)
             if focus in ("unreachable-wants", "ref-errors"):
-                unreachable_wants(git, work, url, env, root, fmt, prefix, checks)
+                unreachable_wants(git, work, url, env, root, fmt, prefix, checks,
+                                  compare_upstream=compare_upstream_v0)
             return
         # Partial clone, lazy fetch, and sparse support/refusal twins.
         for name, spec, mode in FILTERS:
@@ -441,7 +442,8 @@ def exercise(fg: str, git: Git, root: Path, fmt: str, transport: str, source: di
                    and flags.get("refs/heads/topic/conflict2", "").startswith("!"),
                    f"flags={flags} published_only_plain={after == expected} {text(partial)[-300:]}")
         absent_ref_deletes(git, work, url, env, prefix, checks)
-        unreachable_wants(git, work, url, env, root, fmt, prefix, checks)
+        unreachable_wants(git, work, url, env, root, fmt, prefix, checks,
+                          compare_upstream=compare_upstream_v0)
         after = ref_map(git, url, env)
         # Push options (frankengit-321s): `git push -o` works only when the server
         # advertises push-options. The options are sealed with the request; one
@@ -478,7 +480,11 @@ def main() -> None:
     parser.add_argument("--formats", default="sha1,sha256")
     parser.add_argument("--focus", choices=("all", "absent-deletes", "unreachable-wants", "ref-errors"),
                         default="all", help="run only the selected transport regression cases")
+    parser.add_argument("--compare-upstream-v0", action="store_true",
+                        help="compare the unreachable commit diagnostic with the pinned Git")
     options = parser.parse_args()
+    if options.compare_upstream_v0 and not (options.git_bin and options.git_exec_path):
+        parser.error("--compare-upstream-v0 requires the pinned Git bin and exec paths")
     root = Path(tempfile.mkdtemp(prefix="fg-transport-capabilities-"))
     checks = Checks()
     summary: dict = {"type": "transport_capabilities_summary", "artifacts": str(root)}
@@ -489,7 +495,8 @@ def main() -> None:
             source = build_source(git, root, fmt)
             for transport in TRANSPORTS:
                 try:
-                    exercise(options.fg, git, root, fmt, transport, source, checks, options.focus)
+                    exercise(options.fg, git, root, fmt, transport, source, checks, options.focus,
+                             compare_upstream_v0=options.compare_upstream_v0)
                 except Exception as error:  # recorded, never swallowed: the id fails the suite
                     checks.add(f"{fmt}-{transport}-campaign", False, f"{type(error).__name__}: {error}")
                 else:
