@@ -70,7 +70,7 @@ impl<'a> Request<'a> {
 
     fn selection(&self) -> Result<Selection, ApiError> {
         let mut fields = BTreeMap::new();
-        for (name, value) in parse_form(self.query.as_bytes(), 3)? {
+        for (name, value) in parse_form(self.query.as_bytes(), 8)? {
             if !matches!(name.as_str(), "ref_hex" | "path_hex" | "expected_head")
                 || fields.insert(name, value).is_some()
             {

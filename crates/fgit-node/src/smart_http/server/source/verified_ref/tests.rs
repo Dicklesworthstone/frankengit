@@ -78,16 +78,28 @@ fn selection_keeps_raw_ref_bytes_and_rejects_extra_authority_or_noncanonical_inp
         "&mode=snapshot",
     ] {
         let bad = value.clone() + tail;
-        assert!(
-            Request {
-                repository_route: "/repo.git",
-                query: &bad,
-            }
-            .selection()
-            .is_err(),
-            "{tail}"
-        );
+        let err = Request {
+            repository_route: "/repo.git",
+            query: &bad,
+        }
+        .selection()
+        .err()
+        .expect(tail);
+        assert!(matches!(err.status, Status::BadRequest), "{tail}");
+        assert_eq!(err.code, "unknown_or_duplicate_verified_ref_field");
     }
+    let flood = value.clone() + "&a=1&b=2&c=3&d=4&e=5&f=6&g=7";
+    assert!(matches!(
+        Request {
+            repository_route: "/repo.git",
+            query: &flood,
+        }
+        .selection()
+        .err()
+        .expect("excess fields must fail closed")
+        .status,
+        Status::TooLarge
+    ));
     for name in [
         "",
         "61",

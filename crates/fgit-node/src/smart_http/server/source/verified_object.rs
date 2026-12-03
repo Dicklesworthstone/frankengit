@@ -71,7 +71,7 @@ impl<'a> Request<'a> {
 
     fn selection(&self) -> Result<Selection, ApiError> {
         let mut fields = BTreeMap::new();
-        for (name, value) in parse_form(self.query.as_bytes(), 3)? {
+        for (name, value) in parse_form(self.query.as_bytes(), 8)? {
             if !matches!(
                 name.as_str(),
                 "object_format" | "object_id" | "expected_head"

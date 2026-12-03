@@ -85,16 +85,28 @@ fn object_selection_preserves_the_native_hash_domain_and_canonical_query() {
             "&mode=snapshot",
         ] {
             let bad = value.clone() + tail;
-            assert!(
-                Request {
-                    repository_route: "/repo.git",
-                    query: &bad
-                }
-                .selection()
-                .is_err(),
-                "{tail}"
-            );
+            let err = Request {
+                repository_route: "/repo.git",
+                query: &bad,
+            }
+            .selection()
+            .err()
+            .expect(tail);
+            assert!(matches!(err.status, Status::BadRequest), "{tail}");
+            assert_eq!(err.code, "unknown_or_duplicate_verified_object_field");
         }
+        let flood = value.clone() + "&a=1&b=2&c=3&d=4&e=5&f=6";
+        assert!(matches!(
+            Request {
+                repository_route: "/repo.git",
+                query: &flood,
+            }
+            .selection()
+            .err()
+            .expect("excess fields must fail closed")
+            .status,
+            Status::TooLarge
+        ));
         for oid in [
             "",
             "ab",
