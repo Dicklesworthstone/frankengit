@@ -9,8 +9,9 @@
 //! The host must persist the exact request before opening the fresh journal,
 //! keep one issuing owner per original run, and never reopen an issuing broker
 //! on retry. It must retain the actual bundle/receipt bytes durably before
-//! calling finish or fail. Recovery below only verifies retained observations;
-//! it cannot construct a reservation or a started token.
+//! calling finish or fail. Recovery verifies retained observations and can
+//! acknowledge an independently pinned outcome; it cannot construct a
+//! reservation or a started token.
 //!
 //! This candidate-only operation requires canonical read, TreeFS, and immutable
 //! candidate creation. It does not prepare a ProposedTransaction, execute code,
@@ -44,6 +45,13 @@ use super::{
 use crate::{
     Capability, IntentRun, IntentRunCommitment, LogicalTime, OperationClass,
     run_identity::IntentRunIdentityRefusal,
+};
+
+mod recovery;
+pub use recovery::{
+    PreparedWorkspaceAcknowledgement, RecoveredWorkspaceAcknowledgement,
+    WorkspaceAcknowledgementSink, WorkspaceRecoveryPersistenceRefused, WorkspaceRecoveryRefusal,
+    prepare_recovered_workspace_acknowledgement,
 };
 
 /// The three permissions needed for the candidate-only native evaluator.
@@ -397,6 +405,24 @@ pub fn verify_retained_workspace_outcome(
     outcome: WorkspaceEffectOutcome,
     record: &EffectRecord,
 ) -> Result<WorkspaceEffectObservation, WorkspaceEffectRefusal> {
+    let expected = verify_bound_workspace_record(run, request, outcome, record)?;
+    if record.obligation_state != ObligationState::Acknowledged
+        || record.terminal_outcome != Some(EffectTerminalOutcome::Acknowledged)
+        || record.output_commitments.as_slice() != core::slice::from_ref(&expected.commitment)
+    {
+        return Err(WorkspaceEffectRefusal::OutputBinding);
+    }
+    Ok(expected)
+}
+
+// Shared immutable request, authority and charge checks. The caller must still
+// verify the lifecycle state and its exact terminal outcome separately.
+fn verify_bound_workspace_record(
+    run: &IntentRun,
+    request: &WorkspaceEffectRequest,
+    outcome: WorkspaceEffectOutcome,
+    record: &EffectRecord,
+) -> Result<WorkspaceEffectObservation, WorkspaceEffectRefusal> {
     if run.authority_read_receipt().is_none() {
         return Err(WorkspaceEffectRefusal::AuthenticatedRunRequired);
     }
@@ -418,8 +444,6 @@ pub fn verify_retained_workspace_outcome(
         || record.budget_consumed != request.cost
         || record.external_idempotency_key.is_some()
         || record.obligation_class != Some(ObligationClass::WorkspaceAttempt)
-        || record.obligation_state != ObligationState::Acknowledged
-        || record.terminal_outcome != Some(EffectTerminalOutcome::Acknowledged)
         || record.accepted_at < run.base_authority().verified_at
         || !run.is_open_at(record.accepted_at)
         || !run.resource_budget().dominates(&request.cost)
@@ -427,7 +451,6 @@ pub fn verify_retained_workspace_outcome(
             .iter()
             .all(|operation| run.allowed_operation_classes().contains(*operation))
         || record.reconciliation_evidence.is_some()
-        || record.output_commitments.as_slice() != core::slice::from_ref(&expected.commitment)
     {
         return Err(WorkspaceEffectRefusal::OutputBinding);
     }

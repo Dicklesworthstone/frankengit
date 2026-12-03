@@ -57,6 +57,12 @@ pub(super) enum Action {
         tail: EffectJournalPosition,
         bundle_output: PathBuf,
     },
+    ReconcilePatch {
+        original: OriginalRequest,
+        input: [u8; 32],
+        tail: EffectJournalPosition,
+        receipt: [u8; 32],
+    },
     CheckPatch(CheckRequest),
     RecoverCheck {
         check: CheckRequest,
@@ -89,6 +95,7 @@ impl Action {
             Self::RecoverClaim(_) => "recover-claim",
             Self::PreparePatch { .. } => "prepare-patch",
             Self::RecoverPatch { .. } => "recover-patch",
+            Self::ReconcilePatch { .. } => "reconcile-patch",
             Self::CheckPatch(_) => "check-patch",
             Self::RecoverCheck { .. } => "recover-check",
             Self::PublishPatch { .. } => "publish-patch",
@@ -267,6 +274,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             tail: effect_tail()?,
             bundle_output: absolute(required("--bundle-output")?, "candidate bundle output")?,
         },
+        "reconcile-patch" => Action::ReconcilePatch {
+            original: original()?,
+            input: commitment(required("--expected-input")?)?,
+            tail: effect_tail()?,
+            receipt: commitment(required("--expected-effect-receipt")?)?,
+        },
         "check-patch" => Action::CheckPatch(check()?),
         "recover-check" => Action::RecoverCheck {
             check: check()?,
@@ -367,6 +380,16 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-effect-bytes",
             "--expected-effect-digest",
             "--bundle-output",
+        ]),
+        "reconcile-patch" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--expected-input",
+            "--expected-effect-entries",
+            "--expected-effect-bytes",
+            "--expected-effect-digest",
+            "--expected-effect-receipt",
         ]),
         "check-patch" => Ok(&[
             "--request-file",

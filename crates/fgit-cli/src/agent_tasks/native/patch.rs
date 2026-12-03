@@ -5,9 +5,11 @@ mod artifact;
 mod checks;
 mod custody;
 mod publication;
+mod recovery;
 mod spec;
 pub(super) use checks::{check, recover_check};
 pub(super) use publication::{publish, recover_publication};
+pub(super) use recovery::reconcile;
 
 use super::options::{Options, OriginalRequest};
 use super::{Clock, Report, files, output};
@@ -305,6 +307,14 @@ fn attempt(
             return Err(error.to_string());
         }
     };
+    // Retain the independently observable committed predecessor before native
+    // work or ACK persistence can fail. A poisoned sink cannot later disclose
+    // this position through durable_position(), even when the outcome survives.
+    let committed = broker
+        .durable_position()
+        .map_err(|error| error.to_string())?
+        .ok_or("started candidate attempt has no durable committed prefix")?;
+    report.put("effect_reconciliation_basis", effect_position(committed));
     report.put("agent_execution_started", Value::Bool(true));
     report.put("execution_profile", text("native-patch-candidate-only"));
     report.put("process_execution_started", Value::Bool(false));

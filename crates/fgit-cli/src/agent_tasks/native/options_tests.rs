@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn workspace_reconciliation_requires_independent_prefix_and_live_receipt_pins() {
+    let mut args = recovery("reconcile-patch");
+    add(
+        &mut args,
+        &[
+            "--expected-input",
+            &"77".repeat(32),
+            "--expected-effect-entries",
+            "3",
+            "--expected-effect-bytes",
+            "2048",
+            "--expected-effect-digest",
+            &"88".repeat(32),
+            "--expected-effect-receipt",
+            &"99".repeat(32),
+        ],
+    );
+    let parsed = parse(&args).unwrap();
+    assert_eq!(parsed.action.name(), "reconcile-patch");
+    let Action::ReconcilePatch {
+        input,
+        tail,
+        receipt,
+        ..
+    } = parsed.action
+    else {
+        panic!("workspace reconciliation");
+    };
+    assert_eq!(input, [0x77; 32]);
+    assert_eq!(tail.entries, 3);
+    assert_eq!(tail.digest, [0x88; 32]);
+    assert_eq!(receipt, [0x99; 32]);
+    for required in [
+        "--trusted-local",
+        "--request-file",
+        "--expected-request",
+        "--expected-run",
+        "--expected-input",
+        "--expected-effect-entries",
+        "--expected-effect-bytes",
+        "--expected-effect-digest",
+        "--expected-effect-receipt",
+    ] {
+        assert!(parse(&without(&args, required)).is_err(), "{required}");
+    }
+    for invalid in ["00".repeat(32), "99".repeat(31), "FF".repeat(32)] {
+        assert!(parse(&replace(&args, "--expected-effect-receipt", &invalid)).is_err());
+    }
+    for (flag, value) in [
+        ("--patch-file", "/private/replacement.patch"),
+        ("--patch-spec", "/private/new-input.json"),
+        ("--effect-journal", "/private/other-history"),
+        ("--budget-bytes", "999999999"),
+        ("--lease-secs", "999"),
+        ("--allow-operations", "publish_ref_transaction"),
+        ("--bundle-output", "/private/export.bundle"),
+    ] {
+        let mut enlarged = args.clone();
+        add(&mut enlarged, &[flag, value]);
+        assert!(parse(&enlarged).is_err(), "{flag}");
+    }
+}
+
+#[test]
 fn candidate_commands_require_original_pins_and_keep_grants_out_of_recovery() {
     let mut prepare = recovery("prepare-patch");
     add(

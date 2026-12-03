@@ -3,6 +3,10 @@
 //! repository's reference authority engine; it is not a durable-node claim.
 //! The file host is the exact production module, not a mock transport.
 
+#[cfg(unix)]
+#[path = "effect_journal_tests/workspace_recovery.rs"]
+mod workspace_recovery;
+
 use std::{
     cell::{Cell, RefCell},
     fs,

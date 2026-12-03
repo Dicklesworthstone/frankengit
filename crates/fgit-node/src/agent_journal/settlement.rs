@@ -4,10 +4,12 @@
 //! proves the one exact ACK or pre-start Abort that may complete it. It never
 //! truncates a file or accepts caller-selected lifecycle bytes.
 
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use fgit_agent::{
@@ -20,6 +22,7 @@ use fgit_agent::{
         PreparedRefTransactionAbort, PreparedRefTransactionAcknowledgement,
         RefTransactionAbortSink, RefTransactionAcknowledgementSink,
     },
+    workspace_effect::{PreparedWorkspaceAcknowledgement, WorkspaceAcknowledgementSink},
 };
 
 use super::file::{AgentJournalHostRefusal, checked_directory, journal_path};
@@ -28,6 +31,9 @@ type Checkpoint = Box<dyn Fn() -> Result<(), EffectJournalPersistenceRefusal>>;
 
 pub struct FileRefTransactionSettlement {
     file: File,
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Metadata,
     run: IntentRunCommitment,
     before: EffectJournalPosition,
     bytes: Vec<u8>,
@@ -51,21 +57,20 @@ impl FileRefTransactionSettlement {
         }
         let directory = checked_directory(directory)?;
         let path = journal_path(&directory, run);
-        let metadata =
-            std::fs::symlink_metadata(&path).map_err(|_| AgentJournalHostRefusal::Read)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
+        let named = std::fs::symlink_metadata(&path).map_err(|_| AgentJournalHostRefusal::Read)?;
+        if !named.is_file() || named.file_type().is_symlink() {
             return Err(AgentJournalHostRefusal::Path);
         }
         // No create/truncate permission: recovery cannot replace an uncertain
         // journal or reset the original issuing broker's resource ledger.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(path)
-            .map_err(|_| AgentJournalHostRefusal::Read)?;
+        let mut file = open_existing(&path)?;
         file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
         let metadata = file.metadata().map_err(|_| AgentJournalHostRefusal::Read)?;
         if !metadata.is_file() {
+            return Err(AgentJournalHostRefusal::Path);
+        }
+        #[cfg(unix)]
+        if !same_file(&metadata, &named) {
             return Err(AgentJournalHostRefusal::Path);
         }
         let length = metadata.len();
@@ -88,20 +93,22 @@ impl FileRefTransactionSettlement {
             .commitment()
             .map_err(|_| AgentJournalHostRefusal::Binding)?;
         checkpoint().map_err(host_refusal)?;
-        Ok((
-            Self {
-                file,
-                run,
-                before: expected_tail,
-                bytes,
-                checkpoint,
-                failed: false,
-            },
-            prefix,
-        ))
+        let owner = Self {
+            file,
+            path,
+            #[cfg(unix)]
+            identity: metadata,
+            run,
+            before: expected_tail,
+            bytes,
+            checkpoint,
+            failed: false,
+        };
+        owner.verify_file_binding().map_err(host_refusal)?;
+        Ok((owner, prefix))
     }
 
-    // Only the two sealed cleanup-specific sink implementations below can call
+    // Only the sealed cleanup-specific sink implementations below can call
     // this private byte routine. Sharing the filesystem mechanics does not let
     // an ACK prove an Abort, or expose an arbitrary lifecycle append API.
     fn persist_exact_frame(
@@ -129,6 +136,7 @@ impl FileRefTransactionSettlement {
         frame: &[u8],
     ) -> Result<EffectJournalPosition, EffectJournalPersistenceRefusal> {
         (self.checkpoint)()?;
+        self.verify_file_binding()?;
         if run != self.run
             || before != self.before
             || self.before.bytes.checked_add(frame.len() as u64) != Some(after.bytes)
@@ -158,6 +166,7 @@ impl FileRefTransactionSettlement {
             return Err(EffectJournalPersistenceRefusal::Binding);
         }
         (self.checkpoint)()?;
+        self.verify_file_binding()?;
         self.file
             .write_all(&frame[suffix.len()..])
             .and_then(|()| self.file.sync_all())
@@ -165,6 +174,7 @@ impl FileRefTransactionSettlement {
         // Even a complete pre-existing frame or an already-settled input takes
         // this sync and checkpoint. Cancellation retains debt, never success.
         (self.checkpoint)()?;
+        self.verify_file_binding()?;
         if self
             .file
             .metadata()
@@ -176,6 +186,55 @@ impl FileRefTransactionSettlement {
         }
         Ok(after)
     }
+
+    fn verify_file_binding(&self) -> Result<(), EffectJournalPersistenceRefusal> {
+        let opened = self
+            .file
+            .metadata()
+            .map_err(|_| EffectJournalPersistenceRefusal::Binding)?;
+        let named = std::fs::symlink_metadata(&self.path)
+            .map_err(|_| EffectJournalPersistenceRefusal::Binding)?;
+        if !opened.is_file() || !named.is_file() || named.file_type().is_symlink() {
+            return Err(EffectJournalPersistenceRefusal::Binding);
+        }
+        #[cfg(unix)]
+        if !same_file(&self.identity, &opened) || !same_file(&self.identity, &named) {
+            return Err(EffectJournalPersistenceRefusal::Binding);
+        }
+        Ok(())
+    }
+}
+
+fn open_existing(path: &Path) -> Result<File, AgentJournalHostRefusal> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        // NOFOLLOW rejects a raced symlink; NONBLOCK also keeps a replaced FIFO
+        // from blocking before its metadata can be refused. Never create/truncate.
+        rustix::fs::open(
+            path,
+            OFlags::RDWR | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| AgentJournalHostRefusal::Path)
+    }
+    #[cfg(not(unix))]
+    {
+        // Preserve the existing ref-cleanup host behavior. The new workspace
+        // entry point separately requires Unix custody before reaching here.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|_| AgentJournalHostRefusal::Read)
+    }
+}
+
+#[cfg(unix)]
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 impl RefTransactionAcknowledgementSink for FileRefTransactionSettlement {
@@ -196,6 +255,20 @@ impl RefTransactionAbortSink for FileRefTransactionSettlement {
     fn persist_abort(
         &mut self,
         prepared: &PreparedRefTransactionAbort,
+    ) -> Result<EffectJournalPosition, EffectJournalPersistenceRefusal> {
+        self.persist_exact_frame(
+            prepared.run_commitment(),
+            prepared.before_position(),
+            prepared.after_position(),
+            prepared.frame(),
+        )
+    }
+}
+
+impl WorkspaceAcknowledgementSink for FileRefTransactionSettlement {
+    fn persist_workspace_acknowledgement(
+        &mut self,
+        prepared: &PreparedWorkspaceAcknowledgement,
     ) -> Result<EffectJournalPosition, EffectJournalPersistenceRefusal> {
         self.persist_exact_frame(
             prepared.run_commitment(),
