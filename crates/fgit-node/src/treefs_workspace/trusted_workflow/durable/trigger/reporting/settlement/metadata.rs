@@ -6,7 +6,10 @@ use super::{
 };
 use crate::treefs_workspace::trusted_workflow::{
     SOURCE_LIMITS,
-    durable::dispatch::{MAX_WORKFLOWS, WORKFLOW_DEFINITION_LIMIT, child_id, workflow_child},
+    durable::dispatch::{
+        MAX_WORKFLOWS, WORKFLOW_DEFINITION_LIMIT, WORKFLOW_DEFINITION_SYMLINK, child_id,
+        workflow_child,
+    },
 };
 use fgit_crypto::sha256_digest;
 use fgit_schema::json::{self, Object, Value};
@@ -206,7 +209,12 @@ pub(super) fn dispatch(
                 Some(code)
                     if matches!(
                         code.text(),
-                        Some("unsupported_runner" | "invalid_utf8" | "workflow_compile_refused")
+                        Some(
+                            "unsupported_runner"
+                                | "invalid_utf8"
+                                | "workflow_compile_refused"
+                                | WORKFLOW_DEFINITION_SYMLINK
+                        )
                     ) => {}
                 _ => return Err(invalid("invalid watch definition refusal code")),
             }
