@@ -43,10 +43,24 @@ fge_assert_exit LAB-PCT-002 0 "$sim_exit" \
 
 fge_phase assert
 STDOUT_FILE="${FGE_LAST_STDOUT_FILE:-}"
-fge_assert_cmd LAB-PCT-003 'simulation captured stdout receipt file' test -n "$STDOUT_FILE" -a -f "$STDOUT_FILE"
-fge_artifact "$STDOUT_FILE" admission-pct-stdout
+STDERR_FILE="${FGE_LAST_STDERR_FILE:-}"
+RECEIPT_FILE=""
+RECEIPT_LINE=""
+for candidate in "$STDOUT_FILE" "$STDERR_FILE"; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+    found="$(grep '"schema":"frankengit.lab.pct_admission.v1"' "$candidate" | tail -n 1 || true)"
+    if [ -n "$found" ]; then
+      RECEIPT_FILE="$candidate"
+      RECEIPT_LINE="$found"
+      break
+    fi
+  fi
+done
+fge_assert_cmd LAB-PCT-003 'simulation captured output file with receipt' test -n "$RECEIPT_FILE" -a -f "$RECEIPT_FILE"
+if [ -n "$RECEIPT_FILE" ] && [ -f "$RECEIPT_FILE" ]; then
+  fge_artifact "$RECEIPT_FILE" admission-pct-output
+fi
 
-RECEIPT_LINE="$(grep '"schema":"frankengit.lab.pct_admission.v1"' "$STDOUT_FILE" | tail -n 1 || true)"
 fge_assert_cmd LAB-PCT-004 'canonical PCT denominator receipt emitted' test -n "$RECEIPT_LINE"
 fge_assert_contains LAB-PCT-005 "$RECEIPT_LINE" '"not_fg_e2e":true' \
   'receipt explicitly declares not_fg_e2e=true (honest simulation evidence boundary)'
