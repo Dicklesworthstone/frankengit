@@ -32,6 +32,11 @@ impl ScopedLexicalReuse {
     }
 
     #[must_use]
+    pub const fn token_profile(&self) -> crate::lexical::LexicalTokenProfile {
+        self.inner.token_profile()
+    }
+
+    #[must_use]
     pub const fn activation(&self) -> &GenerationActivation {
         self.inner.activation()
     }

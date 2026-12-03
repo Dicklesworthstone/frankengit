@@ -6,11 +6,11 @@
 use super::{
     AsyncAuthorityStore, AuthorityStore, BTreeMap, Entry, GenerationActivation, GitOid,
     ImmutableRead, IndexError, IndexedDocument, LexicalError, LexicalIndexStore, LexicalOmission,
-    LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, MAX_DOCUMENTS,
-    MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS, MAX_SEGMENT_BYTES,
-    MAX_SEGMENTS, MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex, SegmentRef,
-    SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid,
-    payload, payload_key,
+    LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, LexicalTokenProfile,
+    MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS,
+    MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex,
+    SegmentRef, SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions,
+    path_valid, payload, payload_key,
 };
 
 /// A complete new inventory row. `None` explicitly requests the exact prior
@@ -42,7 +42,7 @@ struct SavedDocument {
     blob: GitOid,
     content_bytes: usize,
     // Dictionary indices preserve the original channel/term and first offset.
-    postings: Vec<(usize, u32)>,
+    postings: Vec<(usize, u32, u16)>,
     copy_bytes: usize,
 }
 
@@ -50,6 +50,7 @@ struct SavedDocument {
 /// constructor can turn arbitrary caller metadata into reusable postings.
 #[derive(Debug)]
 pub struct LexicalReuse {
+    token_profile: LexicalTokenProfile,
     source: LexicalSource,
     activation: GenerationActivation,
     dictionary: Vec<Term>,
@@ -63,6 +64,7 @@ pub struct LexicalReuse {
 impl LexicalReuse {
     fn empty(selection: &LexicalSelection) -> Self {
         Self {
+            token_profile: selection.token_profile(),
             source: selection.source().clone(),
             activation: selection.activation().clone(),
             dictionary: Vec::new(),
@@ -77,6 +79,10 @@ impl LexicalReuse {
     #[must_use]
     pub const fn source(&self) -> &LexicalSource {
         &self.source
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.token_profile
     }
     #[must_use]
     pub const fn activation(&self) -> &GenerationActivation {
@@ -112,6 +118,9 @@ impl LexicalReuse {
         if segment.namespace != self.source.namespace {
             return Err(IndexError::SourceMismatch);
         }
+        if segment.token_profile != self.token_profile {
+            return Err(LexicalError::Invalid("token profile mismatch").into());
+        }
         omissions::disjoint(&self.omissions, segment.documents(), live)?;
         let mut rows: Vec<_> = segment
             .documents
@@ -130,17 +139,22 @@ impl LexicalReuse {
             let index = self.dictionary.len();
             let term_bytes = term.bytes.len();
             self.dictionary.push(term);
-            for (id, offset) in columns.documents.into_iter().zip(columns.offsets) {
+            for ((id, offset), length) in columns
+                .documents
+                .into_iter()
+                .zip(columns.offsets)
+                .zip(columns.lengths)
+            {
                 check(live)?;
                 let at = segment
                     .documents
                     .binary_search_by_key(&id, |d| d.id)
                     .map_err(|_| LexicalError::Invalid("refresh posting document"))?;
-                self.retain(12)?;
-                rows[at].postings.push((index, offset));
+                self.retain(14)?;
+                rows[at].postings.push((index, offset, length));
                 bounded_add(
                     &mut rows[at].copy_bytes,
-                    25 + term_bytes,
+                    27 + term_bytes,
                     MAX_INDEX_BYTES * 2,
                     "refresh document work",
                 )?;
@@ -177,7 +191,8 @@ impl LexicalReuse {
         check(live)?;
         if let Some(content) = row.content {
             // Keep native verification and tokenization on the existing engine.
-            return LexicalSegment::build(
+            return LexicalSegment::build_with_profile(
+                self.token_profile,
                 self.source.namespace,
                 id,
                 [SourceDocument {
@@ -190,18 +205,20 @@ impl LexicalReuse {
         }
         let old = self.reused(row)?;
         let mut terms = BTreeMap::new();
-        for &(term, offset) in &old.postings {
+        for &(term, offset, length) in &old.postings {
             check(live)?;
             terms.insert(
                 self.dictionary[term].clone(),
                 Postings {
                     documents: vec![id],
                     offsets: vec![offset],
+                    lengths: vec![length],
                 },
             );
         }
         Ok(LexicalSegment {
             namespace: self.source.namespace,
+            token_profile: self.token_profile,
             documents: vec![IndexedDocument {
                 id,
                 path: row.path.to_vec(),
@@ -221,6 +238,7 @@ impl LexicalReuse {
     ) -> Result<LexicalSegment, LexicalError> {
         let mut result = LexicalSegment {
             namespace: self.source.namespace,
+            token_profile: self.token_profile,
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
@@ -266,9 +284,15 @@ impl LexicalReuse {
                         entry.insert(Postings::default())
                     }
                 };
-                bounded_add(&mut encoded_bound, 12, MAX_SEGMENT_BYTES, "segment bytes")?;
+                bounded_add(
+                    &mut encoded_bound,
+                    self.token_profile.posting_bytes(),
+                    MAX_SEGMENT_BYTES,
+                    "segment bytes",
+                )?;
                 target.documents.extend(columns.documents);
                 target.offsets.extend(columns.offsets);
+                target.lengths.extend(columns.lengths);
             }
         }
         result.encode(live)?;
@@ -399,8 +423,14 @@ impl LexicalReuse {
                 }
             }
         }
-        let prepared =
-            PreparedLexicalIndex::with_omissions(source, parts, excluded, omissions, live)?;
+        let prepared = PreparedLexicalIndex::with_profile(
+            self.token_profile,
+            source,
+            parts,
+            excluded,
+            omissions,
+            live,
+        )?;
         check(live)?;
         Ok((prepared, stats))
     }

@@ -13,6 +13,7 @@ use super::{
     LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, MAX_SEGMENTS,
     PreparedLexicalIndex, RefName, bounded_add, check, key_prefix, omissions, path_valid,
 };
+use crate::lexical::LexicalTokenProfile;
 
 mod refresh;
 pub use refresh::ScopedLexicalReuse;
@@ -141,6 +142,26 @@ impl PreparedScopedLexicalIndex {
         omissions: Vec<LexicalOmission>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, IndexError> {
+        Self::with_profile(
+            LexicalTokenProfile::AsciiWordV1,
+            source,
+            scope,
+            segments,
+            non_regular_entries,
+            omissions,
+            live,
+        )
+    }
+
+    pub fn with_profile(
+        token_profile: LexicalTokenProfile,
+        source: LexicalSource,
+        scope: LexicalScope,
+        segments: Vec<LexicalSegment>,
+        non_regular_entries: usize,
+        omissions: Vec<LexicalOmission>,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Self, IndexError> {
         check(live)?;
         if segments.len() > MAX_SEGMENTS {
             return Err(LexicalError::Limit("index segments").into());
@@ -160,7 +181,8 @@ impl PreparedScopedLexicalIndex {
                 }
             }
         }
-        let inner = PreparedLexicalIndex::with_omissions(
+        let inner = PreparedLexicalIndex::with_profile(
+            token_profile,
             source,
             segments,
             non_regular_entries,
@@ -176,6 +198,10 @@ impl PreparedScopedLexicalIndex {
     #[must_use]
     pub const fn source(&self) -> &LexicalSource {
         self.inner.source()
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.inner.token_profile()
     }
     #[must_use]
     pub fn document_count(&self) -> usize {
@@ -201,6 +227,10 @@ impl ScopedLexicalSelection {
     #[must_use]
     pub const fn source(&self) -> &LexicalSource {
         self.inner.source()
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.inner.token_profile()
     }
     #[must_use]
     pub const fn activation(&self) -> &GenerationActivation {

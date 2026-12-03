@@ -279,6 +279,9 @@ impl<S> LexicalIndexStore<'_, S> {
         let Value::Segment(segment) = &entry.value else {
             return Ok(None);
         };
+        if segment.token_profile() != selection.token_profile() {
+            return Err(super::LexicalError::Invalid("token profile mismatch").into());
+        }
         bounded_add(
             bytes,
             reference.bytes as usize,
@@ -297,6 +300,9 @@ impl<S> LexicalIndexStore<'_, S> {
         live: &mut impl FnMut() -> bool,
     ) -> Result<Arc<LexicalSegment>, IndexError> {
         let segment = LexicalSegment::decode(raw, reference.root, self.namespace, live)?;
+        if segment.token_profile() != selection.token_profile() {
+            return Err(super::LexicalError::Invalid("token profile mismatch").into());
+        }
         if SegmentRef::new(&segment, reference.root, raw.len())? != *reference {
             return Err(super::LexicalError::CommitmentMismatch.into());
         }
@@ -365,7 +371,8 @@ fn segment_bytes(
             .saturating_add(256)
             .saturating_add(term.bytes.capacity())
             .saturating_add(postings.documents.capacity() * std::mem::size_of::<u64>())
-            .saturating_add(postings.offsets.capacity() * std::mem::size_of::<u32>());
+            .saturating_add(postings.offsets.capacity() * std::mem::size_of::<u32>())
+            .saturating_add(postings.lengths.capacity() * std::mem::size_of::<u16>());
     }
     Ok(bytes)
 }

@@ -21,6 +21,7 @@ use std::task::{Context, Poll, Waker};
 
 mod cache;
 mod ranked;
+mod unicode;
 
 struct Store {
     inner: MemoryAuthorityStore,

@@ -64,6 +64,7 @@ impl RankedScan {
         query_limits: LexicalQueryLimits,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, IndexError> {
+        selection.check_query(query)?;
         let mut scan = Scan::new(selection, read_limits, query_limits, live)?;
         bounded_add(
             &mut scan.budget.result_bytes,
@@ -87,6 +88,9 @@ impl RankedScan {
         query: &LexicalQuery,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), IndexError> {
+        if segment.token_profile() != query.token_profile() {
+            return Err(LexicalError::Invalid("token profile mismatch").into());
+        }
         let mut lists = Vec::with_capacity(query.terms.len());
         for term in &query.terms {
             self.scan.budget.charge(1 + term.len() as u64, live)?;
@@ -118,14 +122,14 @@ impl RankedScan {
             for (query_index, list) in lists.iter().enumerate() {
                 self.scan.budget.charge(1, live)?;
                 let Some(list) = list else { continue };
-                if let Some(byte_offset) =
-                    cursors[query_index].offset(list, document.id, &mut self.scan.budget, live)?
+                if let Some((byte_offset, byte_length)) =
+                    cursors[query_index].span(list, document.id, &mut self.scan.budget, live)?
                 {
                     self.frequencies[query_index] += 1;
                     spans.push(LexicalSpan {
                         query_index,
                         byte_offset,
-                        byte_length: query.terms[query_index].len() as u16,
+                        byte_length,
                     });
                 }
             }

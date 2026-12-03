@@ -7,12 +7,17 @@
 //! identity and byte accounting are retained. Content and path are separate
 //! channels. A posting
 //! retains the first original byte span for a term in a document, not a claim
-//! about symbol identity, substring matches, Unicode words or phrase positions.
+//! about symbol identity, substring matches or phrase positions. The explicit
+//! `unicode-word-postings-v1` profile additionally supports Unicode 17.0.0
+//! alphanumeric scalars, marks and underscore, with scalar lowercase expansion
+//! and original source spans. No normalization, stemming or full case-folding
+//! is implied. ASCII persisted bytes and default constructors remain unchanged.
 //! Documents and results have increasing absolute IDs and raw-byte path order.
 //! This derived graph cannot authorize a read or publish repository state.
 
 mod encoding;
 mod stored;
+mod tokenizer;
 pub use stored::scoped;
 pub use stored::{
     DEFAULT_LEXICAL_CACHE_BYTES, IndexError, IndexedLexicalReport, LexicalIndexStore,
@@ -20,10 +25,16 @@ pub use stored::{
     LexicalRefreshStats, LexicalReuse, LexicalSelection, LexicalSource, PreparedLexicalIndex,
     RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore, RefreshDocument,
 };
+pub use tokenizer::{
+    LexicalTokenProfile, MAX_NORMALIZED_TERM_BYTES, MAX_UNICODE_SOURCE_TERM_BYTES,
+    UNICODE_OMISSION_PROFILE, UNICODE_PROFILE, UNICODE_VERSION,
+};
 #[cfg(test)]
 mod long_word_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unicode_tests;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{
@@ -89,11 +100,13 @@ struct Term {
 struct Postings {
     documents: Vec<u64>,
     offsets: Vec<u32>,
+    lengths: Vec<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LexicalSegment {
     namespace: LexicalNamespace,
+    token_profile: LexicalTokenProfile,
     documents: Vec<IndexedDocument>,
     terms: BTreeMap<Term, Postings>,
 }
@@ -196,12 +209,32 @@ impl LexicalSegment {
         documents: impl IntoIterator<Item = SourceDocument<'a>>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, LexicalError> {
+        Self::build_with_profile(
+            LexicalTokenProfile::AsciiWordV1,
+            namespace,
+            first_id,
+            documents,
+            live,
+        )
+    }
+
+    /// Build with explicitly selected token semantics. Profiles cannot be mixed
+    /// within a segment or persisted generation.
+    pub fn build_with_profile<'a>(
+        token_profile: LexicalTokenProfile,
+        namespace: LexicalNamespace,
+        first_id: u64,
+        documents: impl IntoIterator<Item = SourceDocument<'a>>,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Self, LexicalError> {
         check(live)?;
+        token_profile.validate()?;
         if first_id == 0 {
             return Err(LexicalError::Invalid("zero document ID"));
         }
         let mut result = Self {
             namespace,
+            token_profile,
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
@@ -258,10 +291,11 @@ impl LexicalSegment {
                 (LexicalChannel::Content, document.content),
                 (LexicalChannel::Path, document.path),
             ] {
-                tokens(bytes, live, |token, offset| {
+                token_profile.tokenize(bytes, live, |token, offset, length| {
+                    let token_bytes = token.len();
                     let term = Term {
                         channel,
-                        bytes: token.iter().map(u8::to_ascii_lowercase).collect(),
+                        bytes: token,
                     };
                     let count = result.terms.len();
                     let list = match result.terms.entry(term) {
@@ -272,7 +306,7 @@ impl LexicalSegment {
                             }
                             bounded_add(
                                 &mut encoded_bound,
-                                13 + token.len(),
+                                13 + token_bytes,
                                 MAX_SEGMENT_BYTES,
                                 "segment bytes",
                             )?;
@@ -281,9 +315,15 @@ impl LexicalSegment {
                     };
                     if list.documents.last() != Some(&id) {
                         bounded_add(&mut postings, 1, MAX_POSTINGS, "postings")?;
-                        bounded_add(&mut encoded_bound, 12, MAX_SEGMENT_BYTES, "segment bytes")?;
+                        bounded_add(
+                            &mut encoded_bound,
+                            token_profile.posting_bytes(),
+                            MAX_SEGMENT_BYTES,
+                            "segment bytes",
+                        )?;
                         list.documents.push(id);
                         list.offsets.push(offset);
+                        list.lengths.push(length);
                     }
                     Ok(())
                 })?;
@@ -300,6 +340,10 @@ impl LexicalSegment {
     #[must_use]
     pub const fn namespace(&self) -> LexicalNamespace {
         self.namespace
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.token_profile
     }
     #[must_use]
     pub fn documents(&self) -> &[IndexedDocument] {
@@ -327,6 +371,7 @@ impl LexicalSegment {
             .ok_or(LexicalError::Invalid("empty compaction"))?;
         let mut result = Self {
             namespace: first.namespace,
+            token_profile: first.token_profile,
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
@@ -335,6 +380,9 @@ impl LexicalSegment {
             check(live)?;
             if segment.namespace != result.namespace {
                 return Err(LexicalError::NamespaceMismatch);
+            }
+            if segment.token_profile != result.token_profile {
+                return Err(LexicalError::Invalid("token profile mismatch"));
             }
             if result.documents.len() + segment.documents.len() > MAX_DOCUMENTS {
                 return Err(LexicalError::Limit("documents"));
@@ -380,12 +428,13 @@ impl LexicalSegment {
                 };
                 bounded_add(
                     &mut encoded_bound,
-                    12 * columns.documents.len(),
+                    result.token_profile.posting_bytes() * columns.documents.len(),
                     MAX_SEGMENT_BYTES,
                     "segment bytes",
                 )?;
                 into.documents.extend_from_slice(&columns.documents);
                 into.offsets.extend_from_slice(&columns.offsets);
+                into.lengths.extend_from_slice(&columns.lengths);
             }
         }
         result.encode(live)?;
@@ -442,6 +491,9 @@ impl LexicalSegment {
         live: &mut impl FnMut() -> bool,
     ) -> Result<bool, LexicalError> {
         check(live)?;
+        if self.token_profile != query.token_profile {
+            return Err(LexicalError::Invalid("token profile mismatch"));
+        }
         let mut lists = Vec::with_capacity(query.terms.len());
         for bytes in &query.terms {
             budget.charge(1 + bytes.len() as u64, live)?;
@@ -477,7 +529,7 @@ impl LexicalSegment {
                 spans.push(LexicalSpan {
                     query_index,
                     byte_offset: list.offsets[at],
-                    byte_length: query.terms[query_index].len() as u16,
+                    byte_length: list.lengths[at],
                 });
             }
             if spans.len() != lists.len() {
@@ -523,10 +575,11 @@ impl LexicalSegment {
 }
 
 /// AND of 1-32 complete tokens, with a single content/path channel. Terms are
-/// ASCII-folded, sorted and deduplicated; returned span indices refer to that
-/// normalized list. Query prefixes confer no authority.
+/// normalized according to the explicit token profile, sorted and deduplicated;
+/// returned span indices refer to that list. Query prefixes confer no authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LexicalQuery {
+    token_profile: LexicalTokenProfile,
     channel: LexicalChannel,
     terms: Vec<Vec<u8>>,
     prefixes: Vec<Vec<u8>>,
@@ -537,12 +590,17 @@ impl LexicalQuery {
         terms: &[Vec<u8>],
         prefixes: &[Vec<u8>],
     ) -> Result<Self, LexicalError> {
-        if terms.is_empty()
-            || terms.len() > MAX_QUERY_TERMS
-            || terms.iter().any(|term| {
-                term.is_empty() || term.len() > MAX_TERM_BYTES || !term.iter().all(|b| word(*b))
-            })
-        {
+        Self::new_with_profile(LexicalTokenProfile::AsciiWordV1, channel, terms, prefixes)
+    }
+
+    pub fn new_with_profile(
+        token_profile: LexicalTokenProfile,
+        channel: LexicalChannel,
+        terms: &[Vec<u8>],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Self, LexicalError> {
+        token_profile.validate()?;
+        if terms.is_empty() || terms.len() > MAX_QUERY_TERMS {
             return Err(LexicalError::Invalid("query tokens"));
         }
         if prefixes.len() > 128
@@ -553,18 +611,23 @@ impl LexicalQuery {
         }
         let mut terms: Vec<Vec<u8>> = terms
             .iter()
-            .map(|term| term.iter().map(u8::to_ascii_lowercase).collect())
-            .collect();
+            .map(|term| token_profile.normalize(term))
+            .collect::<Result<_, _>>()?;
         terms.sort();
         terms.dedup();
         let mut prefixes = prefixes.to_vec();
         prefixes.sort();
         prefixes.dedup();
         Ok(Self {
+            token_profile,
             channel,
             terms,
             prefixes,
         })
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.token_profile
     }
     #[must_use]
     pub const fn channel(&self) -> LexicalChannel {

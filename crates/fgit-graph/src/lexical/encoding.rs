@@ -2,30 +2,36 @@
 //! inner payload uses the same canonical scalar/byte codec, not ambient serde.
 use super::{
     BTreeMap, Digest, GitHashAlgorithm, GitOid, IndexedDocument, LexicalChannel, LexicalError,
-    LexicalNamespace, LexicalSegment, MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_POSTINGS,
-    MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERM_BYTES, MAX_TERMS, Postings, RepositoryId,
-    RepositoryIncarnationId, TenantId, Term, bounded_add, check, path_valid, word,
+    LexicalNamespace, LexicalSegment, LexicalTokenProfile, MAX_DOCUMENTS, MAX_FILE_BYTES,
+    MAX_POSTINGS, MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, RepositoryId,
+    RepositoryIncarnationId, TenantId, Term, bounded_add, check, path_valid,
 };
 use fgit_codec::{
     CanonicalBody, CodecRefusal, CryptoBodyIdentity, DecodeLimits, Decoder, Encoder, body_id,
-    body_id_of_frame_as, decode_body, encode_body,
+    decode_body, encode_body, read_frame_header,
 };
 use fgit_types::{DomainTag, GitOidSha1, GitOidSha256, SchemaFamily};
 
-#[derive(Clone, Debug)]
-struct SegmentFrame(Vec<u8>);
-impl CanonicalBody for SegmentFrame {
-    const DOMAIN: DomainTag = DomainTag::from_static("frankengit/generation/v1");
-    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("source-lexical-segment");
-    const SCHEMA_MAJOR: u16 = 1;
-    const SCHEMA_MINOR: u16 = 0;
-    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
-        out.write_bytes("lexical.segment", &self.0)
-    }
-    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
-        Ok(Self(input.read_bytes("lexical.segment")?.to_vec()))
-    }
+macro_rules! segment_frame {
+    ($name:ident, $major:literal) => {
+        #[derive(Clone, Debug)]
+        struct $name(Vec<u8>);
+        impl CanonicalBody for $name {
+            const DOMAIN: DomainTag = DomainTag::from_static("frankengit/generation/v1");
+            const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("source-lexical-segment");
+            const SCHEMA_MAJOR: u16 = $major;
+            const SCHEMA_MINOR: u16 = 0;
+            fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+                out.write_bytes("lexical.segment", &self.0)
+            }
+            fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+                Ok(Self(input.read_bytes("lexical.segment")?.to_vec()))
+            }
+        }
+    };
 }
+segment_frame!(SegmentFrame, 1);
+segment_frame!(UnicodeSegmentFrame, 2);
 
 pub(super) const fn decode_limits() -> DecodeLimits {
     DecodeLimits {
@@ -99,8 +105,9 @@ pub(super) fn payload_root<B: CanonicalBody>(body: &B) -> Result<Digest, Lexical
 fn frame(
     segment: &LexicalSegment,
     live: &mut impl FnMut() -> bool,
-) -> Result<SegmentFrame, LexicalError> {
+) -> Result<Vec<u8>, LexicalError> {
     check(live)?;
+    segment.token_profile.validate()?;
     let mut out = Encoder::new();
     namespace_write(&mut out, segment.namespace);
     out.write_scalar(segment.documents.len() as u32);
@@ -142,18 +149,36 @@ fn frame(
                 out.write_scalar(*offset);
             }
         }
+        if segment.token_profile == LexicalTokenProfile::UnicodeWordV1 {
+            for chunk in columns.lengths.chunks(256) {
+                check(live)?;
+                for length in chunk {
+                    if !segment
+                        .token_profile
+                        .valid_span_length(term.bytes.len(), *length)
+                    {
+                        return Err(LexicalError::Invalid("posting span"));
+                    }
+                    out.write_scalar(*length);
+                }
+            }
+        }
         if out.len() > MAX_SEGMENT_BYTES {
             return Err(LexicalError::Limit("segment bytes"));
         }
     }
     check(live)?;
-    Ok(SegmentFrame(out.into_bytes()))
+    Ok(out.into_bytes())
 }
 pub(super) fn encode(
     segment: &LexicalSegment,
     live: &mut impl FnMut() -> bool,
 ) -> Result<Vec<u8>, LexicalError> {
-    let bytes = encode_body(&frame(segment, live)?)?;
+    let payload = frame(segment, live)?;
+    let bytes = match segment.token_profile {
+        LexicalTokenProfile::AsciiWordV1 => encode_body(&SegmentFrame(payload))?,
+        LexicalTokenProfile::UnicodeWordV1 => encode_body(&UnicodeSegmentFrame(payload))?,
+    };
     if bytes.len() > MAX_SEGMENT_BYTES {
         return Err(LexicalError::Limit("segment bytes"));
     }
@@ -166,23 +191,33 @@ pub(super) fn encode_with_root(
     segment: &LexicalSegment,
     live: &mut impl FnMut() -> bool,
 ) -> Result<(Vec<u8>, Digest), LexicalError> {
-    let bytes = encode(segment, live)?;
-    let id = body_id_of_frame_as::<SegmentFrame, _>(&CryptoBodyIdentity, &bytes, decode_limits())?;
+    let payload = frame(segment, live)?;
+    let (bytes, root) = match segment.token_profile {
+        LexicalTokenProfile::AsciiWordV1 => {
+            let frame = SegmentFrame(payload);
+            let bytes = encode_body(&frame)?;
+            check(live)?;
+            (bytes, payload_root(&frame)?)
+        }
+        LexicalTokenProfile::UnicodeWordV1 => {
+            let frame = UnicodeSegmentFrame(payload);
+            let bytes = encode_body(&frame)?;
+            check(live)?;
+            (bytes, payload_root(&frame)?)
+        }
+    };
+    if bytes.len() > MAX_SEGMENT_BYTES {
+        return Err(LexicalError::Limit("segment bytes"));
+    }
     check(live)?;
-    Ok((bytes, Digest::new(id.algorithm(), *id.digest())))
+    Ok((bytes, root))
 }
 
 pub(super) fn root(
     segment: &LexicalSegment,
     live: &mut impl FnMut() -> bool,
 ) -> Result<Digest, LexicalError> {
-    let frame = frame(segment, live)?;
-    if encode_body(&frame)?.len() > MAX_SEGMENT_BYTES {
-        return Err(LexicalError::Limit("segment bytes"));
-    }
-    let root = payload_root(&frame)?;
-    check(live)?;
-    Ok(root)
+    Ok(encode_with_root(segment, live)?.1)
 }
 pub(super) fn decode(
     bytes: &[u8],
@@ -194,12 +229,25 @@ pub(super) fn decode(
     if bytes.len() > MAX_SEGMENT_BYTES {
         return Err(LexicalError::Limit("segment bytes"));
     }
-    let frame = decode_body::<SegmentFrame>(bytes, decode_limits())?;
-    if payload_root(&frame)? != expected || encode_body(&frame)? != bytes {
+    let (header, _) = read_frame_header(bytes, decode_limits())?;
+    let (token_profile, payload, root, canonical) =
+        if header.schema == UnicodeSegmentFrame::schema_id() {
+            let frame = decode_body::<UnicodeSegmentFrame>(bytes, decode_limits())?;
+            let root = payload_root(&frame)?;
+            let canonical = encode_body(&frame)?;
+            (LexicalTokenProfile::UnicodeWordV1, frame.0, root, canonical)
+        } else {
+            let frame = decode_body::<SegmentFrame>(bytes, decode_limits())?;
+            let root = payload_root(&frame)?;
+            let canonical = encode_body(&frame)?;
+            (LexicalTokenProfile::AsciiWordV1, frame.0, root, canonical)
+        };
+    token_profile.validate()?;
+    if root != expected || canonical != bytes {
         return Err(LexicalError::CommitmentMismatch);
     }
     check(live)?;
-    let mut input = Decoder::new(&frame.0, decode_limits());
+    let mut input = Decoder::new(&payload, decode_limits());
     if namespace_read(&mut input)? != namespace {
         return Err(LexicalError::NamespaceMismatch);
     }
@@ -258,10 +306,7 @@ pub(super) fn decode(
             _ => return Err(LexicalError::Invalid("term channel")),
         };
         let bytes = input.read_bytes("term bytes")?;
-        if bytes.is_empty()
-            || bytes.len() > MAX_TERM_BYTES
-            || bytes.iter().any(|b| !word(*b) || b.is_ascii_uppercase())
-        {
+        if !token_profile.canonical(bytes) {
             return Err(LexicalError::Invalid("term bytes"));
         }
         let term = Term {
@@ -277,7 +322,7 @@ pub(super) fn decode(
         let n = count(
             &mut input,
             MAX_POSTINGS - total_postings,
-            12,
+            token_profile.posting_bytes(),
             "posting count",
         )?;
         if n == 0 {
@@ -287,6 +332,7 @@ pub(super) fn decode(
         let mut columns = Postings {
             documents: Vec::with_capacity(n),
             offsets: Vec::with_capacity(n),
+            lengths: Vec::with_capacity(n),
         };
         for _ in 0..n {
             check(live)?;
@@ -298,9 +344,22 @@ pub(super) fn decode(
             }
             columns.documents.push(id);
         }
-        for id in &columns.documents {
+        for _ in 0..n {
             check(live)?;
-            let offset = input.read_scalar::<u32>("posting offset")?;
+            columns
+                .offsets
+                .push(input.read_scalar::<u32>("posting offset")?);
+        }
+        for (at, id) in columns.documents.iter().enumerate() {
+            check(live)?;
+            let offset = columns.offsets[at];
+            let span_length = match token_profile {
+                LexicalTokenProfile::AsciiWordV1 => term.bytes.len() as u16,
+                LexicalTokenProfile::UnicodeWordV1 => input.read_scalar::<u16>("posting length")?,
+            };
+            if !token_profile.valid_span_length(term.bytes.len(), span_length) {
+                return Err(LexicalError::Invalid("posting span"));
+            }
             let at = documents
                 .binary_search_by_key(id, |d| d.id)
                 .map_err(|_| LexicalError::Invalid("posting document"))?;
@@ -309,12 +368,12 @@ pub(super) fn decode(
                 LexicalChannel::Path => documents[at].path.len(),
             };
             if (offset as usize)
-                .checked_add(term.bytes.len())
+                .checked_add(usize::from(span_length))
                 .is_none_or(|end| end > length)
             {
                 return Err(LexicalError::Invalid("posting span"));
             }
-            columns.offsets.push(offset);
+            columns.lengths.push(span_length);
         }
         terms.insert(term, columns);
     }
@@ -322,6 +381,7 @@ pub(super) fn decode(
     check(live)?;
     Ok(LexicalSegment {
         namespace,
+        token_profile,
         documents,
         terms,
     })

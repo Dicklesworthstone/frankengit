@@ -1,8 +1,8 @@
 use super::{
     Digest, IndexError, LexicalError, LexicalNamespace, LexicalOmission, LexicalQuery,
-    LexicalSegment, LexicalSource, MAX_DOCUMENTS, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS,
-    MAX_POSTINGS, MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_SOURCE_BYTES, MAX_TERMS, OMISSION_PROFILE,
-    PROFILE, QueryBudget, RepositoryAuthorityHeadId, RepositoryCommitId, SchemaFamily, SchemaId,
+    LexicalSegment, LexicalSource, LexicalTokenProfile, MAX_DOCUMENTS, MAX_INDEX_BYTES,
+    MAX_INDEX_DOCUMENTS, MAX_POSTINGS, MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_SOURCE_BYTES,
+    MAX_TERMS, QueryBudget, RepositoryAuthorityHeadId, RepositoryCommitId, SchemaFamily, SchemaId,
     bounded_add, check, omissions, path_valid,
 };
 use crate::lexical::encoding::{
@@ -35,10 +35,14 @@ macro_rules! frame {
 }
 frame!(ManifestFrame, "source-lexical-manifest");
 frame!(OmissionManifestFrame, "source-lexical-manifest", 2);
+frame!(UnicodeManifestFrame, "source-lexical-manifest", 3);
+frame!(UnicodeOmissionManifestFrame, "source-lexical-manifest", 4);
 frame!(DocumentsFrame, "source-lexical-documents");
 frame!(PostingsFrame, "source-lexical-postings");
 frame!(EvidenceFrame, "source-lexical-evidence");
 frame!(OmissionEvidenceFrame, "source-lexical-evidence", 2);
+frame!(UnicodeEvidenceFrame, "source-lexical-evidence", 3);
+frame!(UnicodeOmissionEvidenceFrame, "source-lexical-evidence", 4);
 frame!(ProfileFrame, "source-lexical-profile");
 
 pub(super) const fn schema() -> SchemaId {
@@ -46,6 +50,30 @@ pub(super) const fn schema() -> SchemaId {
 }
 pub(super) const fn omission_schema() -> SchemaId {
     SchemaId::new(SchemaFamily::from_static("source-lexical-index"), 2, 0)
+}
+pub(super) const fn unicode_schema() -> SchemaId {
+    SchemaId::new(SchemaFamily::from_static("source-lexical-index"), 3, 0)
+}
+pub(super) const fn unicode_omission_schema() -> SchemaId {
+    SchemaId::new(SchemaFamily::from_static("source-lexical-index"), 4, 0)
+}
+fn unicode_profile_root(has_omissions: bool) -> Result<Digest, LexicalError> {
+    let profile = LexicalTokenProfile::UnicodeWordV1;
+    profile.validate()?;
+    let mut payload = if has_omissions {
+        profile.omission_profile()
+    } else {
+        profile.as_str()
+    }
+    .as_bytes()
+    .to_vec();
+    payload.extend_from_slice(b"\0Unicode-17.0.0\0Alphabetic-Numeric-Mark-underscore\0scalar-lowercase\0no-normalization-or-full-casefold\0invalid-UTF8-delimiters\0query-token-max128\0source-token-max1152\0normalized-token-max384\0first-original-UTF8-byte-span\0content,path\0AND\0absolute-document-id-order\0UnicodeData-sha256-2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c");
+    if has_omissions {
+        payload.extend_from_slice(
+            b"\0verified-native-file-bytes-omissions\0shared-source-document-budgets",
+        );
+    }
+    payload_root(&ProfileFrame(payload))
 }
 pub(super) fn profile_root() -> Result<Digest, LexicalError> {
     payload_root(&ProfileFrame(b"ascii-word-postings-v1\0ASCII-alnum-underscore\0ASCII-fold\0first-byte-span\0content,path\0AND\0absolute-document-id-order".to_vec()))
@@ -193,6 +221,7 @@ impl SegmentRef {
 
 #[derive(Clone, Debug)]
 pub(super) struct Manifest {
+    pub token_profile: LexicalTokenProfile,
     pub source: LexicalSource,
     pub segments: Vec<SegmentRef>,
     pub non_regular_entries: usize,
@@ -200,11 +229,13 @@ pub(super) struct Manifest {
 }
 impl Manifest {
     pub(super) fn with_omissions(
+        token_profile: LexicalTokenProfile,
         source: LexicalSource,
         segments: Vec<SegmentRef>,
         non_regular_entries: usize,
         omissions: Vec<LexicalOmission>,
     ) -> Result<Self, IndexError> {
+        token_profile.validate()?;
         if [source.commit, source.tree]
             .iter()
             .any(|id| id.is_zero() || id.algorithm() != source.namespace.object_format)
@@ -265,6 +296,7 @@ impl Manifest {
             &mut || true,
         )?;
         Ok(Self {
+            token_profile,
             source,
             segments,
             non_regular_entries,
@@ -272,24 +304,25 @@ impl Manifest {
         })
     }
     pub(super) const fn schema(&self) -> SchemaId {
-        if self.omissions.is_empty() {
-            schema()
-        } else {
-            omission_schema()
+        match (self.token_profile, self.omissions.is_empty()) {
+            (LexicalTokenProfile::AsciiWordV1, true) => schema(),
+            (LexicalTokenProfile::AsciiWordV1, false) => omission_schema(),
+            (LexicalTokenProfile::UnicodeWordV1, true) => unicode_schema(),
+            (LexicalTokenProfile::UnicodeWordV1, false) => unicode_omission_schema(),
         }
     }
     pub(super) const fn profile(&self) -> &'static str {
         if self.omissions.is_empty() {
-            PROFILE
+            self.token_profile.as_str()
         } else {
-            OMISSION_PROFILE
+            self.token_profile.omission_profile()
         }
     }
     pub(super) fn profile_root(&self) -> Result<Digest, LexicalError> {
-        if self.omissions.is_empty() {
-            profile_root()
-        } else {
-            omission_profile_root()
+        match (self.token_profile, self.omissions.is_empty()) {
+            (LexicalTokenProfile::AsciiWordV1, true) => profile_root(),
+            (LexicalTokenProfile::AsciiWordV1, false) => omission_profile_root(),
+            (LexicalTokenProfile::UnicodeWordV1, empty) => unicode_profile_root(!empty),
         }
     }
     pub(super) fn document_count(&self) -> usize {
@@ -344,15 +377,9 @@ impl Manifest {
                 return Err(LexicalError::Limit("manifest bytes").into());
             }
         }
-        // V1 encodings retain their exact identities when coverage is complete.
-        // V2 carries the same ordered omission receipts in both evidence and
-        // manifest commitments; older readers refuse the required major.
-        let (evidence, manifest) = if self.omissions.is_empty() {
-            (
-                payload("evidence", EvidenceFrame(evidence.into_bytes()))?,
-                payload("manifest", ManifestFrame(manifest.into_bytes()))?,
-            )
-        } else {
+        // Preserve the exact legacy V1/V2 payloads. Unicode profiles require
+        // V3/V4 so older readers refuse rather than reinterpret evidence.
+        if !self.omissions.is_empty() {
             evidence.write_scalar(self.omissions.len() as u32);
             manifest.write_scalar(self.omissions.len() as u32);
             for omission in &self.omissions {
@@ -363,10 +390,30 @@ impl Manifest {
                     return Err(LexicalError::Limit("omission metadata bytes").into());
                 }
             }
-            (
+        }
+        let (evidence, manifest) = match (self.token_profile, self.omissions.is_empty()) {
+            (LexicalTokenProfile::AsciiWordV1, true) => (
+                payload("evidence", EvidenceFrame(evidence.into_bytes()))?,
+                payload("manifest", ManifestFrame(manifest.into_bytes()))?,
+            ),
+            (LexicalTokenProfile::AsciiWordV1, false) => (
                 payload("evidence", OmissionEvidenceFrame(evidence.into_bytes()))?,
                 payload("manifest", OmissionManifestFrame(manifest.into_bytes()))?,
-            )
+            ),
+            (LexicalTokenProfile::UnicodeWordV1, true) => (
+                payload("evidence", UnicodeEvidenceFrame(evidence.into_bytes()))?,
+                payload("manifest", UnicodeManifestFrame(manifest.into_bytes()))?,
+            ),
+            (LexicalTokenProfile::UnicodeWordV1, false) => (
+                payload(
+                    "evidence",
+                    UnicodeOmissionEvidenceFrame(evidence.into_bytes()),
+                )?,
+                payload(
+                    "manifest",
+                    UnicodeOmissionManifestFrame(manifest.into_bytes()),
+                )?,
+            ),
         };
         let result = vec![
             payload("documents", DocumentsFrame(documents.into_bytes()))?,
@@ -388,18 +435,30 @@ impl Manifest {
             return Err(LexicalError::Limit("manifest bytes").into());
         }
         let (header, _) = read_frame_header(raw, decode_limits())?;
-        let has_omissions = header.schema == OmissionManifestFrame::schema_id();
-        let (bytes, root, canonical) = if has_omissions {
-            let frame = decode_body::<OmissionManifestFrame>(raw, decode_limits())?;
-            let root = payload_root(&frame)?;
-            let canonical = encode_body(&frame)?;
-            (frame.0, root, canonical)
-        } else {
-            let frame = decode_body::<ManifestFrame>(raw, decode_limits())?;
-            let root = payload_root(&frame)?;
-            let canonical = encode_body(&frame)?;
-            (frame.0, root, canonical)
-        };
+        macro_rules! decoded {
+            ($frame:ident, $profile:ident, $omissions:literal) => {{
+                let frame = decode_body::<$frame>(raw, decode_limits())?;
+                let root = payload_root(&frame)?;
+                let canonical = encode_body(&frame)?;
+                (
+                    LexicalTokenProfile::$profile,
+                    $omissions,
+                    frame.0,
+                    root,
+                    canonical,
+                )
+            }};
+        }
+        let (token_profile, has_omissions, bytes, root, canonical) =
+            if header.schema == UnicodeOmissionManifestFrame::schema_id() {
+                decoded!(UnicodeOmissionManifestFrame, UnicodeWordV1, true)
+            } else if header.schema == UnicodeManifestFrame::schema_id() {
+                decoded!(UnicodeManifestFrame, UnicodeWordV1, false)
+            } else if header.schema == OmissionManifestFrame::schema_id() {
+                decoded!(OmissionManifestFrame, AsciiWordV1, true)
+            } else {
+                decoded!(ManifestFrame, AsciiWordV1, false)
+            };
         if root != expected || canonical != raw {
             return Err(LexicalError::CommitmentMismatch.into());
         }
@@ -428,7 +487,13 @@ impl Manifest {
             }
         }
         input.finish()?;
-        let manifest = Self::with_omissions(source, segments, non_regular_entries, omissions)?;
+        let manifest = Self::with_omissions(
+            token_profile,
+            source,
+            segments,
+            non_regular_entries,
+            omissions,
+        )?;
         check(live)?;
         Ok(manifest)
     }

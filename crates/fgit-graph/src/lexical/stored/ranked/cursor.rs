@@ -13,6 +13,24 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
+    pub(super) fn span(
+        &mut self,
+        postings: &Postings,
+        wanted: u64,
+        budget: &mut QueryBudget,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Option<(u32, u16)>, LexicalError> {
+        let Some(offset) = self.offset(postings, wanted, budget, live)? else {
+            return Ok(None);
+        };
+        let length = postings
+            .lengths
+            .get(self.next - 1)
+            .copied()
+            .ok_or(LexicalError::Invalid("posting columns"))?;
+        Ok(Some((offset, length)))
+    }
+
     pub(super) fn offset(
         &mut self,
         postings: &Postings,
@@ -88,6 +106,7 @@ mod tests {
     fn postings(ids: Vec<u64>) -> Postings {
         let offsets = (0..ids.len()).map(|i| (i * 13) as u32).collect();
         Postings {
+            lengths: vec![1; ids.len()],
             documents: ids,
             offsets,
         }

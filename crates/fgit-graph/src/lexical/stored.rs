@@ -21,9 +21,9 @@ mod tests;
 use super::{
     BTreeMap, Digest, Entry, GitHashAlgorithm, GitOid, IndexedDocument, LexicalError, LexicalHit,
     LexicalNamespace, LexicalQuery, LexicalQueryLimits, LexicalReport, LexicalSegment,
-    MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_POSTINGS, MAX_RESULT_BYTES, MAX_SEGMENT_BYTES,
-    MAX_SOURCE_BYTES, MAX_TERMS, OMISSION_PROFILE, PROFILE, Postings, QueryBudget, SourceDocument,
-    Term, bounded_add, check, path_valid,
+    LexicalTokenProfile, MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_POSTINGS, MAX_RESULT_BYTES,
+    MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, QueryBudget, SourceDocument, Term,
+    bounded_add, check, path_valid,
 };
 use crate::{
     BuilderProfileId, GenerationActivation, GenerationAuthority, GenerationAuthorityError,
@@ -134,7 +134,28 @@ impl PreparedLexicalIndex {
         omissions: Vec<LexicalOmission>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, IndexError> {
+        Self::with_profile(
+            LexicalTokenProfile::AsciiWordV1,
+            source,
+            segments,
+            non_regular_entries,
+            omissions,
+            live,
+        )
+    }
+
+    /// Explicit token semantics also bind empty and omission-only generations.
+    /// Segment profiles must agree; preparation never converts prior evidence.
+    pub fn with_profile(
+        token_profile: LexicalTokenProfile,
+        source: LexicalSource,
+        segments: Vec<LexicalSegment>,
+        non_regular_entries: usize,
+        omissions: Vec<LexicalOmission>,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Self, IndexError> {
         check(live)?;
+        token_profile.validate()?;
         if segments.len() > MAX_SEGMENTS {
             return Err(LexicalError::Limit("index segments").into());
         }
@@ -147,6 +168,9 @@ impl PreparedLexicalIndex {
             if segment.namespace() != source.namespace {
                 return Err(LexicalError::NamespaceMismatch.into());
             }
+            if segment.token_profile() != token_profile {
+                return Err(LexicalError::Invalid("token profile mismatch").into());
+            }
             omissions::disjoint(&omissions, segment.documents(), live)?;
             let (bytes, root) = super::encoding::encode_with_root(&segment, live)?;
             bounded_add(&mut total, bytes.len(), MAX_INDEX_BYTES, "index bytes")?;
@@ -157,7 +181,8 @@ impl PreparedLexicalIndex {
                 bytes,
             });
         }
-        let manifest = Manifest::with_omissions(source, refs, non_regular_entries, omissions)?;
+        let manifest =
+            Manifest::with_omissions(token_profile, source, refs, non_regular_entries, omissions)?;
         let metadata = manifest.payloads(live)?;
         for payload in &metadata {
             bounded_add(
@@ -177,6 +202,10 @@ impl PreparedLexicalIndex {
     #[must_use]
     pub const fn source(&self) -> &LexicalSource {
         &self.manifest.source
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.manifest.token_profile
     }
     #[must_use]
     pub fn document_count(&self) -> usize {
@@ -243,9 +272,19 @@ pub struct LexicalSelection {
     store_instance: StoreInstanceId,
 }
 impl LexicalSelection {
+    fn check_query(&self, query: &LexicalQuery) -> Result<(), LexicalError> {
+        if self.token_profile() != query.token_profile() {
+            return Err(LexicalError::Invalid("token profile mismatch"));
+        }
+        Ok(())
+    }
     #[must_use]
     pub const fn source(&self) -> &LexicalSource {
         &self.manifest.source
+    }
+    #[must_use]
+    pub const fn token_profile(&self) -> LexicalTokenProfile {
+        self.manifest.token_profile
     }
     #[must_use]
     pub const fn activation(&self) -> &GenerationActivation {
@@ -431,21 +470,16 @@ impl<'a, S> LexicalIndexStore<'a, S> {
         raw: &[u8],
         live: &mut impl FnMut() -> bool,
     ) -> Result<(Manifest, Vec<Payload>), IndexError> {
-        let (profile, profile_root) = if body.graph_schema_id() == manifest::omission_schema() {
-            (OMISSION_PROFILE, manifest::omission_profile_root()?)
-        } else {
-            (PROFILE, manifest::profile_root()?)
-        };
+        let manifest = Manifest::decode(raw, *body.index_manifest_root(), self.namespace, live)?;
         if body.graph_view_id() != self.view
-            || (body.graph_schema_id() != manifest::schema()
-                && body.graph_schema_id() != manifest::omission_schema())
+            || body.graph_schema_id() != manifest.schema()
             || body.authority_class() != GraphAuthorityClass::DeterministicDerived
-            || body.source().builder_profile != BuilderProfileId::try_new(profile.as_bytes())?
-            || body.source().parser_model_root != profile_root
+            || body.source().builder_profile
+                != BuilderProfileId::try_new(manifest.profile().as_bytes())?
+            || body.source().parser_model_root != manifest.profile_root()?
         {
             return Err(LexicalError::Invalid("index generation profile").into());
         }
-        let manifest = Manifest::decode(raw, *body.index_manifest_root(), self.namespace, live)?;
         self.check_source(&manifest.source)?;
         if body.graph_schema_id() != manifest.schema()
             || body.source().source_rcr_id != manifest.source.source_rcr
@@ -689,6 +723,7 @@ impl<S: AuthorityStore> LexicalIndexStore<'_, S> {
         query_limits: LexicalQueryLimits,
         live: &mut impl FnMut() -> bool,
     ) -> Result<IndexedLexicalReport, IndexError> {
+        selection.check_query(query)?;
         let mut scan = Scan::new(selection, read_limits, query_limits, live)?;
         self.check_source(selection.source())?;
         if selection.store_instance != self.store.instance_id() {
@@ -885,6 +920,7 @@ impl<S: AsyncAuthorityStore> LexicalIndexStore<'_, S> {
         query_limits: LexicalQueryLimits,
         live: &mut (impl FnMut() -> bool + Send),
     ) -> Result<IndexedLexicalReport, IndexError> {
+        selection.check_query(query)?;
         let mut scan = Scan::new(selection, read_limits, query_limits, live)?;
         self.check_source(selection.source())?;
         if selection.store_instance != self.store.instance_id() {

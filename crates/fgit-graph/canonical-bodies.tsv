@@ -1,5 +1,6 @@
 # fgit-canonical-body-descriptions-v1
 # family<TAB>canonical payload description
 graph-generation	Graph view and schema identities, authority-class tag, source RCR and forge root, builder and parser commitments, graph roots, evidence root, and optional predecessor generation.
-source-lexical-segment	Immutable posting table segment holding token postings, term dictionaries, document vectors and source offsets.
-source-lexical-manifest	One length-prefixed opaque lexical index manifest payload under the generation domain; major 1 has no omission records and major 2 carries the explicit file omissions.
+source-lexical-segment	Immutable token dictionary, document metadata and posting columns under the generation domain; major 1 uses ASCII terms and infers span lengths, while major 2 stores original Unicode source span lengths separately from normalized terms.
+source-lexical-manifest	One length-prefixed lexical index manifest under the generation domain; majors 1 and 2 bind ASCII token semantics, majors 3 and 4 bind Unicode token semantics, and the even majors carry explicit file omissions.
+source-lexical-profile	One length-prefixed token-semantics fingerprint under the generation domain; legacy ASCII fingerprints remain unchanged, while Unicode fingerprints bind Unicode 17.0.0 word properties, scalar lowercase, query/source/normalized byte bounds, original spans and omission policy.
