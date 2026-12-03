@@ -2,6 +2,7 @@
 // only explicit sends publish, and uncertain requests retain their identity.
 import { QueueClient, CANDIDATE_RECEIPT_LIMIT } from './queues.mjs';
 import { decimal, integer, hex, unhex, utf8, oid } from './pulls-core.mjs';
+import { isQueueCandidate } from './queues-protocol.mjs';
 
 export function displayText(value) {
   return String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
@@ -20,7 +21,8 @@ const IDS = ['connection', 'token', 'recovery-only', 'original-principal', 'conn
   'pending-section', 'pending', 'receipt-download', 'confirm', 'send', 'recover', 'discard', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
 const DRAFTS = ['queue-number', 'queue-version', 'target-ref', 'pull-number', 'pull-version', 'source-ref', 'source-tip', 'target-tip',
   'dequeue-number', 'dequeue-reason', 'queue-order', 'policy-epoch', 'show-number', 'candidate-author', 'candidate-committer', 'candidate-timestamp', 'candidate-message'];
-const isLanding = action => ['land', 'land-candidate'].includes(action);
+const isLanding = action => action === 'land' || isQueueCandidate(action);
+const candidateMethod = action => action === 'land-squash' ? 'squash' : 'merge-commit';
 
 function downloader(doc) {
   const window = doc.defaultView, urls = new Set();
@@ -88,12 +90,12 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     nodes['dequeue-fields'].hidden = action !== 'dequeue'; nodes['dequeue-fields'].disabled = action !== 'dequeue' || !ordinary || busy;
     nodes['reorder-fields'].hidden = action !== 'reorder'; nodes['reorder-fields'].disabled = action !== 'reorder' || !ordinary || busy;
     nodes['landing-fields'].hidden = !isLanding(action); nodes['landing-fields'].disabled = !isLanding(action) || !ordinary || busy;
-    nodes['candidate-fields'].hidden = action !== 'land-candidate'; nodes['candidate-fields'].disabled = action !== 'land-candidate' || !ordinary || busy;
+    nodes['candidate-fields'].hidden = !isQueueCandidate(action); nodes['candidate-fields'].disabled = !isQueueCandidate(action) || !ordinary || busy;
     nodes['priority-field'].hidden = action !== 'enqueue'; nodes.priority.disabled = action !== 'enqueue';
     nodes['load-pull'].disabled = !ordinary || busy;
-    nodes['candidate-prepare'].disabled = !ordinary || busy || Boolean(pending) || action !== 'land-candidate' || !selected?.row;
-    nodes.prepare.disabled = !ordinary || busy || Boolean(pending) || !client.binding || (action === 'land-candidate' && !client.candidateReady);
-    nodes.prepare.textContent = action === 'land-candidate' ? 'Stage this inspected candidate landing — do not send' : 'Prepare exact request — do not send';
+    nodes['candidate-prepare'].disabled = !ordinary || busy || Boolean(pending) || !isQueueCandidate(action) || !selected?.row;
+    nodes.prepare.disabled = !ordinary || busy || Boolean(pending) || !client.binding || (isQueueCandidate(action) && !client.candidateReady);
+    nodes.prepare.textContent = isQueueCandidate(action) ? 'Stage this inspected candidate landing — do not send' : 'Prepare exact request — do not send';
     for (const id of ['candidate-bundle-download', 'candidate-inspection-download', 'candidate-review-download']) nodes[id].disabled = !ordinary || busy || !client.candidateReady;
     nodes['pending-section'].hidden = !pending;
     nodes.pending.textContent = pending ? [
@@ -202,6 +204,9 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
       if (index === 0) button(article, `Prepare merge candidate for PR #${pull}`, () => {
         fillQueue(queue); nodes['queue-action'].value = 'land-candidate'; configureAction();
       });
+      if (index === 0) button(article, `Prepare squash candidate for PR #${pull}`, () => {
+        fillQueue(queue); nodes['queue-action'].value = 'land-squash'; configureAction();
+      });
       nodes.selected.append(article);
     }
     if (isLanding(nodes['queue-action'].value)) configureAction();
@@ -299,11 +304,11 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
       return;
     }
     const candidate = result.candidate, report = candidate.inspection;
-    target.append(text('h3', `Queue #${candidate.number} · PR #${candidate.pull_request} · inspected merge commit`),
+    target.append(text('h3', `Queue #${candidate.number} · PR #${candidate.pull_request} · inspected ${candidate.method === 'squash' ? 'squash' : 'merge'} commit`),
       text('pre', `Candidate ${candidate.fields.expected_commit}\nMerge base ${candidate.fields.merge_base}\nOrdered parents: ${report.parents.join(', ')}\nBundle ${candidate.bundle_bytes} bytes · SHA-256 ${candidate.sha256}\nPreparation snapshot ${result.head}\nInspection snapshot ${report.snapshot_token}`),
       text('p', 'Every changed path from the complete native inspection appears below. The candidate remains read-only until you stage and explicitly send its landing.'),
       text('pre', nativeBytes(report.candidate_commit_body_hex)));
-    if (!report.comparison.entries.length) target.append(text('p', 'The candidate tree has no changes against the selected target. Its merge commit and parents are still explicit.'));
+    if (!report.comparison.entries.length) target.append(text('p', 'The candidate tree has no changes against the selected target. Its commit and parents are still explicit.'));
     for (const entry of report.comparison.entries) {
       const article = text('article'), content = entry.content;
       article.append(text('h3', `${entry.kind}: ${nativeBytes(entry.path_hex)}`),
@@ -355,19 +360,20 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   }
   on('load-pull', 'click', loadPull);
   on('candidate-prepare', 'click', () => run('read', async guard => {
-    if (nodes['queue-action'].value !== 'land-candidate') throw new Error('Choose queue-head merge candidate preparation explicitly.');
-    const fields = stageFields('land-candidate'), draft = () => JSON.stringify([...DRAFTS, 'queue-action', 'target-kind', 'source-kind', 'candidate-message-kind', 'candidate-profile'].map(id => nodes[id].value));
+    const action = nodes['queue-action'].value;
+    if (!isQueueCandidate(action)) throw new Error('Choose queue-head merge or squash candidate preparation explicitly.');
+    const fields = stageFields(action), draft = () => JSON.stringify([...DRAFTS, 'queue-action', 'target-kind', 'source-kind', 'candidate-message-kind', 'candidate-profile'].map(id => nodes[id].value));
     const original = draft(), metadata = { author: nodes['candidate-author'].value, committer: nodes['candidate-committer'].value,
-      timestamp: number('candidate-timestamp', 1), profile: nodes['candidate-profile'].value,
+      timestamp: number('candidate-timestamp', 1), profile: nodes['candidate-profile'].value, method: candidateMethod(action),
       [nodes['candidate-message-kind'].value === 'hex' ? 'message_hex' : 'message']: nodes['candidate-message'].value };
-    status('Constructing the selected queue-head merge, then inspecting its complete native bundle…');
+    status(`Constructing the selected queue-head ${candidateMethod(action)}, then inspecting its complete native bundle…`);
     const result = await client.prepareCandidate(number('queue-number', 1), fields, metadata); guard();
     if (draft() !== original) { clearCandidate(); throw new Error('Draft changed during preparation. Prepare and inspect the new coordinates explicitly.'); }
     drawCandidate(result);
   }));
   on('queue-change', 'submit', () => run('stage', async guard => {
     const action = nodes['queue-action'].value, fields = stageFields(action);
-    if (action === 'land-candidate') await client.stageCandidate(number('queue-number', 1), fields);
+    if (isQueueCandidate(action)) await client.stageCandidate(number('queue-number', 1), fields, candidateMethod(action));
     else await client.stage(number('queue-number', 1), action, fields);
     guard(); nodes.confirm.checked = false;
     status(isLanding(action) ? 'Exact queue-head landing prepared. Save and review the receipt, then send explicitly. No branch has moved.'

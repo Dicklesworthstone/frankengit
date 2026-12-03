@@ -3,7 +3,7 @@ import { Transport, copy, fail, hex, integer, keys, principal, showReply, snapsh
 import { base64, fromBase64, recovery } from './pulls-actions.mjs';
 import { makeBoundary, PREPARATION_LIMIT } from './pulls-candidate.mjs';
 import { queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
-import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, normalizeQueueFields, queueInteger, queueMutationRequest, queuePage,
+import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
   queuePublication, queueRequestKey, queueScope, queueShow } from './queues-protocol.mjs';
 export { RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT } from './queues-protocol.mjs';
 
@@ -95,12 +95,12 @@ export class QueueClient {
   #validateObserved(number, action, fields) {
     const observed = this.#observed.get(number);
     const exact = observed && observed.version === fields.expected_version && observed.target_ref_hex === fields.target_ref_hex;
-    if (['reorder', 'land-candidate'].includes(action) && !exact) fail('Read the exact queue version before reordering or preparing its candidate.');
+    if ((action === 'reorder' || isQueueCandidate(action)) && !exact) fail('Read the exact queue version before reordering or preparing its candidate.');
     if (!exact) return;
     if (observed.active_batch !== null) fail('The selected queue has an active batch; refresh after it settles.');
     if (action === 'reorder' && (fields.entry.length !== observed.order.length || fields.entry.some(number => !observed.order.includes(number)))) fail('Reorder must retain every current queue member exactly once.');
     if (action === 'enqueue' && observed.entries.length === MAX_QUEUE_ENTRIES && !observed.order.includes(fields.pull_request)) fail('The selected queue is full.');
-    if (action === 'land' || action === 'land-candidate') {
+    if (action === 'land' || isQueueCandidate(action)) {
       const first = observed.entries[0];
       if (!first || first.pull_request !== fields.pull_request || first.source_ref_hex !== fields.source_ref_hex ||
           first.head_tip.replace(/^sha(?:1|256):/, '') !== fields.expected_source_tip) fail('Landing must retain the selected queue head and its exact source.');
@@ -110,7 +110,7 @@ export class QueueClient {
     const scope = this.#selected();
     if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
     const request = queuePreparationRequest(number, fields, metadata, scope);
-    this.#validateObserved(number, 'land-candidate', request.fields);
+    this.#validateObserved(number, request.action, request.fields);
     this.invalidateCandidate();
     const serial = this.#serial, epoch = this.#transport.epoch;
     let expired = false, artifact = null;
@@ -155,21 +155,23 @@ export class QueueClient {
     return JSON.stringify({ schema: 'frankengit-browser-candidate-v1', number: a.number, scope: a.scope, method: a.method,
       fields, bundle_base64: base64(a.bundle), sha256: a.sha256 });
   }
-  async stageCandidate(number, fields) {
+  async stageCandidate(number, fields, method = this.#artifact?.method) {
     const scope = this.#selected(), a = this.#artifact;
     if (!a || this.#pending || this.#busy) fail('Prepare and inspect this exact queue candidate before staging its landing.');
+    if (method !== a.method) fail('Candidate method changed; prepare and inspect the selected method explicitly.');
+    const action = queueCandidateAction(method);
     const selected = normalizeQueueFields('land', fields, scope.format), { merge_base, expected_commit, ...original } = a.queueFields;
     if (number !== a.queue || JSON.stringify(selected) !== JSON.stringify(original)) fail('Candidate selection changed; prepare and inspect the new coordinates explicitly.');
-    this.#validateObserved(number, 'land-candidate', a.queueFields);
+    this.#validateObserved(number, action, a.queueFields);
     const fingerprint = this.#transport.fingerprint, epoch = this.#transport.epoch, serial = this.#serial;
     const nonce = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16)));
-    const request = queueCandidateRequest(number, a.queueFields, scope, a.commandForm, a.bundle, nonce);
+    const request = queueCandidateRequest(number, a.queueFields, scope, a.commandForm, a.bundle, nonce, action);
     this.#busy = true;
     try {
-      const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, 'land-candidate', nonce, request, this.#transport.crypto);
+      const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, action, nonce, request, this.#transport.crypto);
       this.#check(epoch);
       if (serial !== this.#serial || a !== this.#artifact) fail('Inspected queue candidate changed during staging.');
-      this.#pending = { number, action: 'land-candidate', fields: request.fields, scope, fingerprint, nonce, key, body: a.commandForm,
+      this.#pending = { number, action, fields: request.fields, scope, fingerprint, nonce, key, body: a.commandForm,
         bytes: request.bytes, bundle: a.bundle.slice(), contentType: request.contentType, sent: false, exported: false, observedTx: null, observedPrincipal: null };
       return this.pending;
     } finally { this.#busy = false; }
@@ -198,7 +200,7 @@ export class QueueClient {
   exportReceipt() {
     if (!this.#pending) fail('No prepared queue request.');
     const p = this.#pending;
-    const candidate = p.action === 'land-candidate';
+    const candidate = isQueueCandidate(p.action);
     const serialized = JSON.stringify({ schema: candidate ? 'frankengit-queue-candidate-retry-v1' : 'frankengit-queue-retry-v1', origin: this.#transport.root.origin, route: this.#transport.root.route,
       request: { number: p.number, action: p.action, fields: p.fields, scope: p.scope, fingerprint: p.fingerprint,
         nonce: p.nonce, key: p.key, observedTx: p.observedTx, observedPrincipal: p.observedPrincipal,
@@ -215,7 +217,7 @@ export class QueueClient {
     if (!candidate) text(serialized, RECEIPT_LIMIT, 'queue recovery receipt');
     const p = receipt.request; keys(p, ['number', 'action', 'fields', 'scope', 'fingerprint', 'nonce', 'key', 'observedTx', 'observedPrincipal',
       ...(candidate ? ['command_form', 'bundle_base64'] : [])]);
-    if ((!candidate && receipt.schema !== 'frankengit-queue-retry-v1') || candidate !== (p.action === 'land-candidate') ||
+    if ((!candidate && receipt.schema !== 'frankengit-queue-retry-v1') || candidate !== isQueueCandidate(p.action) ||
         receipt.origin !== this.#transport.root.origin || receipt.route !== this.#transport.root.route ||
         typeof p.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(p.fingerprint) || (!this.recoveryOnly && p.fingerprint !== this.#transport.fingerprint) ||
         typeof p.key !== 'string' || !/^fgq1-[0-9a-f]{32}-[0-9a-f]{64}$/.test(p.key)) fail('Receipt does not belong to this repository and original credential.');
@@ -225,7 +227,7 @@ export class QueueClient {
     if (p.observedPrincipal !== null) principal(p.observedPrincipal);
     if (this.recoveryOnly && p.observedPrincipal !== null && p.observedPrincipal !== this.#recoveryPrincipal) fail('Receipt conflicts with the selected original principal.');
     const bundle = candidate ? fromBase64(p.bundle_base64) : null;
-    const request = candidate ? queueCandidateRequest(p.number, p.fields, scope, p.command_form, bundle, p.nonce) : queueMutationRequest(p.number, p.action, p.fields, scope);
+    const request = candidate ? queueCandidateRequest(p.number, p.fields, scope, p.command_form, bundle, p.nonce, p.action) : queueMutationRequest(p.number, p.action, p.fields, scope);
     const epoch = this.#transport.epoch;
     this.#busy = true;
     try {

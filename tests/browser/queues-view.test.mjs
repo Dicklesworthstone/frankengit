@@ -27,18 +27,18 @@ function publication(pending, extra = {}) {
     return { [name]: text, [`${name}_hex`]: value };
   };
   let action = { name: pending.action };
-  if (['enqueue', 'land', 'land-candidate'].includes(pending.action)) action = { ...action, pull_request: f.pull_request,
+  if (['enqueue', 'land', 'land-candidate', 'land-squash'].includes(pending.action)) action = { ...action, pull_request: f.pull_request,
     expected_pull_request_version: f.expected_pull_request_version, ...ref('source_ref', f.source_ref_hex),
     expected_source_tip: f.expected_source_tip, expected_target_tip: f.expected_target_tip,
-    ...(pending.action === 'enqueue' ? { priority: f.priority } : { method: pending.action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only', expected_policy_epoch: f.expected_policy_epoch }),
-    ...(pending.action === 'land-candidate' ? { merge_base: f.merge_base, expected_commit: f.expected_commit } : {}) };
+    ...(pending.action === 'enqueue' ? { priority: f.priority } : { method: pending.action === 'land-squash' ? 'squash' : pending.action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only', expected_policy_epoch: f.expected_policy_epoch }),
+    ...(['land-candidate', 'land-squash'].includes(pending.action) ? { merge_base: f.merge_base, expected_commit: f.expected_commit } : {}) };
   else if (pending.action === 'dequeue') Object.assign(action, { pull_request: f.pull_request, reason: f.reason });
   else action.order = f.entry;
   return { ...ids, object_format: pending.scope.format, type: 'merge_queue_publication', principal_id: actor,
     number: pending.number, ...ref('target_ref', f.target_ref_hex), expected_version: f.expected_version,
     proposed_action: action, tx_id: 'queue-transaction', decision_sequence: 5, outcome: 'committed', committed: true,
     repository_commit_id: 'queue-rcr', refusal_record_id: null, refusal_code: null,
-    refs_changed: ['land', 'land-candidate'].includes(pending.action), delivery_acknowledged: null, historical_outcome: true, complete: true, ...extra };
+    refs_changed: ['land', 'land-candidate', 'land-squash'].includes(pending.action), delivery_acknowledged: null, historical_outcome: true, complete: true, ...extra };
 }
 const outcome = (extra = {}) => ({ ...ids, type: 'transaction_outcome', principal_id: actor,
   selector: 'transaction', command_index: null, state: 'undecided', terminal: false,
@@ -342,8 +342,8 @@ test('receipt restoration refuses oversize and malformed UTF-8 files before clie
   h.nodes['receipt-import'].fire('submit'); await settled(); assert.equal(h.app.client.pending, null); assert.equal(h.calls.length, 1);
 });
 
-async function candidateDraft(h) {
-  await h.connect(); await h.open(); await h.action('land-candidate');
+async function candidateDraft(h, action = 'land-candidate') {
+  await h.connect(); await h.open(); await h.action(action);
   h.nodes['load-pull'].fire('click'); await settled();
   h.nodes['policy-epoch'].value = '1'; h.nodes['candidate-author'].value = 'Test <test@example.invalid>';
   h.nodes['candidate-committer'].value = 'Test <test@example.invalid>'; h.nodes['candidate-timestamp'].value = '1';
@@ -470,4 +470,45 @@ test('obsolete candidate completion refreshes controls without clearing a newer 
       assert.equal(h.nodes['cancel-read'].disabled, true);
     }
   }
+});
+
+
+test('queue page explicitly prepares, inspects and lands a squash with the original method retained', async () => {
+  const f = queueFixture('sha1', false, 'squash'), h = candidateHarness(f);
+  assert.ok(html.includes('value="land-squash"'));
+  await candidateDraft(h, 'land-squash');
+  assert.equal(h.nodes['candidate-fields'].hidden, false);
+  assert.equal(h.nodes['candidate-prepare'].disabled, false);
+  assert.equal(h.nodes.prepare.disabled, true);
+  h.nodes['candidate-prepare'].fire('click'); await settled();
+  assert.equal(h.app.client.candidateReady, true);
+  assert.equal(h.app.client.candidate.method, 'squash');
+  assert.match(h.nodes['candidate-report'].textContent, /inspected squash commit/);
+  assert.equal(new URLSearchParams(h.calls.find(call => call.url.endsWith('/prepare')).body).get('method'), 'squash');
+  assert.deepEqual(h.app.client.candidate.inspection.parents, [f.fields.expected_target_tip]);
+  h.nodes['queue-change'].fire('submit'); await settled();
+  const pending = h.app.client.pending;
+  assert.equal(pending.action, 'land-squash');
+  assert.equal(h.calls.some(call => call.headers['Idempotency-Key']), false);
+  h.nodes['receipt-download'].fire('click'); await settled();
+  assert.equal(JSON.parse(h.downloads.at(-1).contents).request.action, 'land-squash');
+  await h.action('land-candidate');
+  assert.equal(h.app.client.candidateReady, false);
+  assert.equal(h.app.client.pending.key, pending.key);
+  await h.send();
+  assert.ok(h.calls.at(-1).url.endsWith('/queues/7/land-squash'));
+  assert.match(h.nodes.status.textContent, /Canonical committed · land-squash/);
+  assert.equal(h.app.client.pending, null);
+});
+
+test('switching a queue candidate method invalidates inspection before any landing can be staged', async () => {
+  const h = candidateHarness(); await candidateDraft(h);
+  h.nodes['candidate-prepare'].fire('click'); await settled();
+  assert.equal(h.app.client.candidateReady, true);
+  await h.action('land-squash');
+  assert.equal(h.app.client.candidateReady, false);
+  assert.equal(h.nodes.prepare.disabled, true);
+  h.nodes['queue-change'].fire('submit'); await settled();
+  assert.equal(h.app.client.pending, null);
+  assert.equal(h.calls.some(call => call.headers['Idempotency-Key']), false);
 });

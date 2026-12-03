@@ -569,7 +569,9 @@ for selection, deterministic refinement rules and bounded regression coverage.
 `fg queue enqueue|dequeue|reorder|show|list` manages durable queue membership and
 order at exact native PR/ref observations. `fg queue land` fast-forwards the
 first queued PR; `fg queue prepare` and `land-candidate` construct and publish a
-real two-parent candidate for a divergent head. Each landing moves the target,
+real two-parent candidate for a divergent head. Explicit `--method squash`
+preparation and `land-squash` publish a candidate with the target as its sole
+parent. Each landing moves the target,
 merges the PR and completes the queue entry in one Repository Commit Record.
 Commands retain their original transaction outcome across retries and restart.
 
@@ -586,9 +588,13 @@ reviews, workflow checks and authentication policy. The local CLI, authenticated
 HTTP, MCP and browser policy controls expose the same queue requirement.
 
 Authenticated [HTTP queue operations](docs/NATIVE_HTTP_QUEUES.md) independently
-grant queue reads, management and landing. Both fast-forward and uploaded
-two-parent candidate landing use `queues-land`, the separate deployment switch
-and the credential's target reference ceiling. Queue membership and preparation
+grant queue reads, management and landing. Fast-forward, uploaded two-parent
+merge and explicit squash landing use `queues-land`, the separate deployment
+switch and the credential's target reference ceiling. Single-head HTTP
+preparation accepts `method=squash` and returns the exact `/land-squash` path and
+guarded command. The `/ui/queues/` browser can prepare, inspect, independently
+review and land either candidate method, retaining the original method, bundle
+and key for retry after a lost response. Queue membership and preparation
 alone never grant publication approval. The [queue candidate CI
 watcher](docs/NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) selects the current head,
 prepares and executes its actual two-parent candidate on a fixed CI branch, and

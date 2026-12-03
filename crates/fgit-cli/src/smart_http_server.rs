@@ -318,11 +318,14 @@ Dequeue requires pull_request and reason. Reorder repeats entry=N for every
 queued PR in its exact desired order. Queue management moves no refs and grants
 no review or merge authority. Outcome recovery retains its separate grant.
 
---allow-queue-landings independently enables POST /api/v1/queues/N/land and
-/land-candidate for queues-land tokens whose reference-write ceiling permits
-the target branch. /land uses form metadata and fast-forwards the exact head.
-/land-candidate uses multipart command + bundle parts to publish an exact
-prepared two-parent candidate. Queue formation, PR merge and queue completion
+--allow-queue-landings independently enables POST /api/v1/queues/N/land,
+/land-candidate and /land-squash for queues-land tokens whose reference-write
+ceiling permits the target branch. /land uses form metadata and fast-forwards
+the exact head. /land-candidate and /land-squash use multipart command + bundle
+parts to publish an exact prepared two-parent or one-target-parent candidate.
+Queue preparation defaults to merge-commit; method=squash explicitly prepares
+the squash candidate and its /land-squash recipe.
+Queue formation, PR merge and queue completion
 publish with the target move in one canonical decision. Supply the enqueue
 coordinates with positive expected_version and expected_policy_epoch; candidate
 metadata also requires merge_base and expected_commit. Priority is inapplicable.
