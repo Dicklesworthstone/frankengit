@@ -613,6 +613,93 @@ fn unknown_query_tips_never_become_false_ancestry_or_identity_success() {
 }
 
 #[test]
+fn visits_are_distinct_budgeted_and_refusals_never_become_partial_answers() {
+    let (graph, index) = query_fixture();
+    let reads = graph.reads.get();
+    let mut scratch = AncestryQueryScratch::default();
+    let mut visits = Vec::new();
+    let expected = index
+        .merge_bases_all_with_visits(
+            &5,
+            &6,
+            &mut scratch,
+            generous(),
+            || Ok::<(), Fault>(()),
+            |id| {
+                visits.push(*id);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(expected, MergeBaseResult::Bases(vec![1, 2]));
+    assert_eq!(visits.len(), scratch.work().visited_commits);
+    assert_eq!(visits.len(), visits.iter().collect::<BTreeSet<_>>().len());
+    assert_eq!(index.identities(), &[0, 1, 2, 3, 4, 5, 6]);
+    assert!(index.allocation_bytes().unwrap() >= std::mem::size_of_val(&index));
+
+    for stop in 1..=visits.len() {
+        let mut seen = 0;
+        assert_eq!(
+            index.merge_bases_all_with_visits(
+                &5,
+                &6,
+                &mut scratch,
+                generous(),
+                || Ok::<(), Fault>(()),
+                |_| {
+                    seen += 1;
+                    if seen == stop {
+                        Err(Fault::Stopped)
+                    } else {
+                        Ok(())
+                    }
+                },
+            ),
+            Err(MergeBaseError::Source(Fault::Stopped)),
+        );
+        assert_eq!(seen, stop);
+        assert_eq!(
+            index
+                .merge_bases_all(&5, &6, &mut scratch, generous(), || Ok::<(), Fault>(()))
+                .unwrap(),
+            expected,
+        );
+    }
+    let mut seen = Vec::new();
+    assert_eq!(
+        index.merge_bases_all_with_visits(
+            &5,
+            &6,
+            &mut scratch,
+            MergeBaseLimits {
+                max_commits: 1,
+                max_edges: 0
+            },
+            || Ok::<(), Fault>(()),
+            |id| {
+                seen.push(*id);
+                Ok(())
+            },
+        ),
+        Err(MergeBaseError::CommitLimitExceeded { limit: 1 }),
+    );
+    assert_eq!(seen, [5], "refused commits never invoke the visit callback");
+    assert_eq!(
+        index.merge_bases_all_with_visits(
+            &5,
+            &5,
+            &mut scratch,
+            generous(),
+            || Ok::<(), Fault>(()),
+            |_| Err(Fault::Stopped),
+        ),
+        Err(MergeBaseError::Source(Fault::Stopped)),
+        "equal tips still need the source's current permission and read budget",
+    );
+    assert_eq!(graph.reads.get(), reads);
+}
+
+#[test]
 fn every_build_and_query_checkpoint_can_cancel_without_poisoning_reuse() {
     let (graph, index) = query_fixture();
     let mut build_checkpoints = 0;
@@ -811,4 +898,30 @@ fn one_hundred_thousand_commit_chain_is_nonrecursive_and_generations_prune() {
         reads,
         "index query must not reopen commit objects"
     );
+    // The index already validated the old tail. A recent best base does not
+    // consume a query budget proportional to that 100,000-commit history.
+    let mut visits = Vec::new();
+    assert_eq!(
+        index
+            .merge_bases_all_with_visits(
+                &(COUNT - 1),
+                &(COUNT - 2),
+                &mut scratch,
+                MergeBaseLimits {
+                    max_commits: 2,
+                    max_edges: 1
+                },
+                || Ok::<(), Fault>(()),
+                |id| {
+                    visits.push(*id);
+                    Ok(())
+                },
+            )
+            .unwrap(),
+        MergeBaseResult::Bases(vec![COUNT - 2]),
+    );
+    assert_eq!(visits, [COUNT - 1, COUNT - 2]);
+    assert_eq!(scratch.work().visited_commits, 2);
+    assert_eq!(scratch.work().examined_edges, 1);
+    assert_eq!(graph.reads.get(), reads);
 }

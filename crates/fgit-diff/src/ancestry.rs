@@ -229,6 +229,32 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
         self.parents.len()
     }
 
+    /// Indexed identities in canonical order, for source-bound side tables.
+    #[must_use]
+    pub fn identities(&self) -> &[C] {
+        &self.identities
+    }
+
+    /// Retained inline storage and vector allocations, with checked arithmetic.
+    /// Heap allocations owned by a generic `C` are not included; fixed-size
+    /// native object identities need no additional identity accounting.
+    #[must_use]
+    pub fn allocation_bytes(&self) -> Option<usize> {
+        let identities = self
+            .identities
+            .capacity()
+            .checked_mul(std::mem::size_of::<C>())?;
+        let ordinals = self
+            .offsets
+            .capacity()
+            .checked_add(self.parents.capacity())?
+            .checked_add(self.generations.capacity())?
+            .checked_mul(std::mem::size_of::<usize>())?;
+        std::mem::size_of::<Self>()
+            .checked_add(identities)?
+            .checked_add(ordinals)
+    }
+
     /// The exact topological generation, or `None` outside this closure.
     #[must_use]
     pub fn generation(&self, id: &C) -> Option<usize> {
@@ -308,18 +334,40 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
     /// Descending-generation traversal paints left/right reachability once per
     /// vertex. All children are processed before a parent, so its colors are
     /// final when it is popped. A common child's parents are dominated and
-    /// cannot be best bases. Each edge of the queried union closure is examined
-    /// at most once; unrelated indexed components consume no query budget.
+    /// cannot be best bases. Once all queued commits are dominated, no further
+    /// ancestor can be a best base. Each examined edge is charged at most once;
+    /// unrelated components and the unneeded old tail consume no query budget.
     pub fn merge_bases_all<E, F>(
         &self,
         left: &C,
         right: &C,
         scratch: &mut AncestryQueryScratch,
         limits: MergeBaseLimits,
-        mut checkpoint: F,
+        checkpoint: F,
     ) -> MergeBaseQueryResult<C, E>
     where
         F: FnMut() -> Result<(), E>,
+    {
+        self.merge_bases_all_with_visits(left, right, scratch, limits, checkpoint, |_| Ok(()))
+    }
+
+    /// Query with one caller visit for each discovered commit, including equal
+    /// tips. A source adapter can recheck current membership and charge original
+    /// object/parser costs without reconstructing adjacency. The visitor runs
+    /// after the commit limit check and before that commit influences an answer.
+    /// A visitor refusal is preserved as `Source`, never as a graph answer.
+    pub fn merge_bases_all_with_visits<E, F, V>(
+        &self,
+        left: &C,
+        right: &C,
+        scratch: &mut AncestryQueryScratch,
+        limits: MergeBaseLimits,
+        mut checkpoint: F,
+        mut visit: V,
+    ) -> MergeBaseQueryResult<C, E>
+    where
+        F: FnMut() -> Result<(), E>,
+        V: FnMut(&C) -> Result<(), E>,
     {
         scratch.reset();
         checkpoint().map_err(MergeBaseError::Source)?;
@@ -331,6 +379,7 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
         scratch.prepare(self.commit_count());
         checkpoint().map_err(MergeBaseError::Source)?;
         scratch.discover::<C, E>(left, limits)?;
+        visit(&self.identities[left]).map_err(MergeBaseError::Source)?;
         if left == right {
             checkpoint().map_err(MergeBaseError::Source)?;
             return Ok(MergeBaseResult::Bases(vec![self.identities[left].clone()]));
@@ -340,29 +389,47 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
             .frontier
             .push((self.generations[left], Reverse(left)));
         scratch.discover::<C, E>(right, limits)?;
+        visit(&self.identities[right]).map_err(MergeBaseError::Source)?;
         scratch.flags[right] = RIGHT;
         scratch
             .frontier
             .push((self.generations[right], Reverse(right)));
         let mut bases = Vec::new();
-        while let Some((_, Reverse(ordinal))) = scratch.frontier.pop() {
+        let mut undominated = 2_usize;
+        while undominated != 0 {
+            let (_, Reverse(ordinal)) = scratch
+                .frontier
+                .pop()
+                .ok_or(MergeBaseError::GraphClosureViolation)?;
             checkpoint().map_err(MergeBaseError::Source)?;
             let flags = scratch.flags[ordinal];
+            if flags & DOMINATED == 0 {
+                undominated -= 1;
+            }
             let common = flags & COMMON == COMMON;
             if common && flags & DOMINATED == 0 {
                 bases.push(self.identities[ordinal].clone());
+            }
+            // Exact generations make this candidate final: every reachable
+            // child has already contributed its colors and domination. No
+            // remaining dominated vertex, or ancestor below it, can be a base.
+            if common && undominated == 0 {
+                break;
             }
             for &parent in &self.parents[self.offsets[ordinal]..self.offsets[ordinal + 1]] {
                 checkpoint().map_err(MergeBaseError::Source)?;
                 scratch.examine_edge::<C, E>(limits)?;
                 if scratch.discover::<C, E>(parent, limits)? {
+                    visit(&self.identities[parent]).map_err(MergeBaseError::Source)?;
                     scratch
                         .frontier
                         .push((self.generations[parent], Reverse(parent)));
+                    undominated += 1;
                 }
                 scratch.flags[parent] |= flags & COMMON;
-                if common {
+                if common && scratch.flags[parent] & DOMINATED == 0 {
                     scratch.flags[parent] |= DOMINATED;
+                    undominated -= 1;
                 }
             }
         }
