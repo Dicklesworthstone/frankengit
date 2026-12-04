@@ -10,9 +10,8 @@ type NativeObjects = BTreeMap<GitOid, (ObjectType, Vec<u8>)>;
 /// Produce a child through native placement and source admission, without ever
 /// creating or receiving a pack for the new objects. The one retained sender
 /// pack therefore cannot contain the child, its new tree, or its new blob.
-fn native_change(fixture: &ReceivedFixture, edit_tree: bool) -> (GitOid, NativeObjects) {
-    let node = &fixture.node;
-    let parent = node.read_git_object(fixture.tip).unwrap();
+fn native_change(node: &OneNode, base_tip: GitOid, edit_tree: bool) -> (GitOid, NativeObjects) {
+    let parent = node.read_git_object(base_tip).unwrap();
     let first = parent
         .payload()
         .split(|byte| *byte == b'\n')
@@ -44,7 +43,7 @@ fn native_change(fixture: &ReceivedFixture, edit_tree: bool) -> (GitOid, NativeO
     } else {
         tree
     };
-    let body = commit_bytes(tree, &[fixture.tip]);
+    let body = commit_bytes(tree, &[base_tip]);
     let child = node
         .put_git_object(ObjectType::Commit, body.clone())
         .unwrap()
@@ -73,7 +72,7 @@ fn native_change(fixture: &ReceivedFixture, edit_tree: bool) -> (GitOid, NativeO
     };
     let validated = validate_source_import(
         &[SourceRefUpdate {
-            old: fixture.tip,
+            old: base_tip,
             new: child,
             ref_name: b"refs/heads/main".to_vec(),
         }],
@@ -149,7 +148,7 @@ fn native_child_clone_reuses_old_entries_with_every_old_fabric_body_unavailable(
             // Each capability case starts before its first native capture;
             // a later request can now reuse the generated child too.
             let fixture = received_fixture(format, ExtraObject::None);
-            let (tip, added) = native_change(&fixture, false);
+            let (tip, added) = native_change(&fixture.node, fixture.tip, false);
             assert_eq!(
                 added.len(),
                 1,
@@ -225,12 +224,17 @@ fn native_child_clone_reuses_old_entries_with_every_old_fabric_body_unavailable(
 #[test]
 fn native_source_edit_joins_three_new_objects_without_revealing_unselected_sender_entries() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = received_fixture(format, ExtraObject::Unreachable);
-        let (tip, added) = native_change(&fixture, true);
+        // Use selective::fixture(PrivateBranch) so ingress satisfies
+        // `all_objects_placed` while embedding an unselected private-branch
+        // entry between public entries with no public delta depending on it.
+        let fixture = selective::fixture(format, ExtraObject::PrivateBranch);
+        let (tip, added) = native_change(&fixture.node, fixture.tip, true);
         assert_eq!(added.len(), 3);
-        let expected = expected_objects(&fixture, added);
+        let mut expected = selective::decoded_objects(&fixture.pack, format, &NativeObjects::new());
+        expected.retain(|id, _| fixture.public.contains(id));
+        expected.extend(added);
         let (head, selection) = prepare(&fixture.node, tip, false, |_| {}).unwrap();
-        let old_files = ParkedObjects::new(&fixture.node, fixture.public_objects.iter().copied());
+        let old_files = ParkedObjects::new(&fixture.node, fixture.public.iter().copied());
         let payload = materialize(&fixture.node, &head, &selection);
         let receipt = payload
             .receipt()
@@ -238,7 +242,7 @@ fn native_source_edit_joins_three_new_objects_without_revealing_unselected_sende
             .expect("new source objects join retained history");
         assert_eq!(
             receipt.reused().object_count() as usize,
-            fixture.public_objects.len()
+            fixture.public.len()
         );
         assert_eq!(receipt.written().object_count, 3);
         let output = payload.into_bytes().unwrap();
@@ -265,7 +269,7 @@ fn native_source_edit_joins_three_new_objects_without_revealing_unselected_sende
 fn missing_uncached_native_object_is_an_error_and_does_not_emit_a_partial_pack() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = received_fixture(format, ExtraObject::None);
-        let (tip, added) = native_change(&fixture, false);
+        let (tip, added) = native_change(&fixture.node, fixture.tip, false);
         let (head, selection) = prepare(&fixture.node, tip, true, |_| {}).unwrap();
         let missing = ParkedObjects::new(&fixture.node, added.keys().copied());
         assert!(
@@ -298,7 +302,7 @@ fn missing_uncached_native_object_is_an_error_and_does_not_emit_a_partial_pack()
 fn an_oversized_stored_hybrid_retries_the_full_compressed_writer_with_the_original_ceiling() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = received_fixture(format, ExtraObject::None);
-        let (tip, added) = native_change(&fixture, false);
+        let (tip, added) = native_change(&fixture.node, fixture.tip, false);
         let (head, mut selection) = prepare(&fixture.node, tip, true, |_| {}).unwrap();
         let retained_bytes = {
             let payload = materialize(&fixture.node, &head, &selection);

@@ -128,19 +128,14 @@ fn sponsored_http_symlink_candidates_preserve_target_bytes_and_require_explicit_
 
         // An ordinary independently configured source reader reaches the same
         // native profile. Neither transport invents another symlink engine.
+        let operator_token = "a".repeat(64);
         let mut operator = fixture.selected.clone();
         operator.credentials = CredentialSource::Static {
-            digest: sha256_digest(b"operator-symlink-reader"),
+            digest: sha256_digest(operator_token.as_bytes()),
             principal: actor(4),
         };
         let (_, ordinary_bundle, _) = extract(
-            &exchange_upload(
-                &operator,
-                "operator-symlink-reader",
-                "prepare",
-                &form,
-                &patch,
-            ),
+            &exchange_upload(&operator, &operator_token, "prepare", &form, &patch),
             format,
         );
         assert_eq!(ordinary_bundle, bundle);

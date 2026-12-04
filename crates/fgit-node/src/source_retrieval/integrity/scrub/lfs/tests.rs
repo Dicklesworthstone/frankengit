@@ -133,7 +133,6 @@ fn missing_and_corrupt_payloads_are_both_reported_with_a_permitted_twin() {
         let objects = payloads.map(|payload| retain(&store, payload));
         let (_, pointers) = published(&node, objects.map(|object| object.pointer().into_bytes()));
         let missing = payload_path(&root, objects[0]);
-        let missing_bytes = fs::read(&missing).unwrap();
         fs::remove_file(&missing).unwrap();
         let corrupt = payload_path(&root, objects[1]);
         let original = fs::read(&corrupt).unwrap();
@@ -169,7 +168,8 @@ fn missing_and_corrupt_payloads_are_both_reported_with_a_permitted_twin() {
             report.lfs_payload_bytes(),
             objects.iter().map(|object| object.size).sum::<u64>()
         );
-        fs::write(&missing, missing_bytes).unwrap();
+        // Restore via LfsStore so recreated custody file preserves required 0o600 mode.
+        let _ = retain(&store, payloads[0]);
         fs::write(&corrupt, original).unwrap();
         assert!(
             run(&node, &root, LfsAuditQuery::default())
@@ -198,7 +198,6 @@ fn native_failure_never_claims_complete_pointer_coverage_and_does_not_hide_paylo
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&native, damaged).unwrap();
         let absent = payload_path(&root, objects[1]);
-        let retained = fs::read(&absent).unwrap();
         fs::remove_file(&absent).unwrap();
         let report = run(&node, &root, LfsAuditQuery::default()).unwrap();
         assert!(report.complete());
@@ -228,7 +227,8 @@ fn native_failure_never_claims_complete_pointer_coverage_and_does_not_hide_paylo
                     && finding.cause.code() == "lfs_payload_missing")
         );
         fs::write(native, original).unwrap();
-        fs::write(absent, retained).unwrap();
+        // Restore via LfsStore so recreated custody file preserves required 0o600 mode.
+        let _ = retain(&store, b"absent custody");
         assert!(
             run(&node, &root, LfsAuditQuery::default())
                 .unwrap()

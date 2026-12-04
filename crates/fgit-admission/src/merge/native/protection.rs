@@ -1342,15 +1342,11 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    let empty_closure_root =
-        crate::permitted_object_closure_root(&PermittedObjectClosure::default())
-            .map_err(unavailable)?;
     if successor.forge_position_root != predecessor.body().forge_position_root
         || record.resulting_forge_position_root != predecessor.body().forge_position_root
         || successor.ref_root != predecessor.body().ref_root
         || successor.outbox_root != predecessor.body().outbox_root
         || batch.compaction_generation_link.is_some()
-        || record.object_closure_root != empty_closure_root
         || successor.configuration_root == predecessor.body().configuration_root
     {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
@@ -1361,6 +1357,12 @@ where
         &predecessor.body().configuration_root,
     )
     .await?;
+    let (_, expected_closure_root) =
+        storage::read_carried_object_closure(store, cx, predecessor, before.root_layout, cancelled)
+            .await?;
+    if record.object_closure_root != expected_closure_root {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
     let after = fgit_authority::read_repository_incarnation_configuration_async(
         store,
         cx,

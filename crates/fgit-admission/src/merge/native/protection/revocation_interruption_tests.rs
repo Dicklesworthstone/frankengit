@@ -242,7 +242,7 @@ impl Fixture {
             &self.key,
             TENANT,
             Some(&HiddenRefPolicyBody {
-                rules: vec![b"refs/heads/private/".to_vec()],
+                rules: vec![b"refs/heads/private".to_vec()],
             }),
             TxId::from_digest(
                 identity.algorithm(),

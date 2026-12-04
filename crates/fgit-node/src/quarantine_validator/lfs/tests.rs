@@ -91,7 +91,10 @@ impl Fixture {
                 source: ClosureSelectionSource::EmptyGenesis,
             },
             PackLimits::default(),
-            ParseLimits::default(),
+            ParseLimits {
+                tree_reference_bytes: self.node.object_format.digest_len(),
+                ..ParseLimits::default()
+            },
         )
     }
 

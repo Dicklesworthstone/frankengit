@@ -15,17 +15,26 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "fg-http-credential-open-{}-{}",
+        let dir_name = format!(
+            "fgco-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
+        );
+        let candidate = std::env::temp_dir().join(&dir_name);
+        // Linux UnixListener::bind requires the socket path to fit within SUN_LEN (108 bytes).
+        // When TMPDIR is deep (e.g. remote worker staging paths), fall back to /tmp so the
+        // socket substitution test always executes rather than overflowing SUN_LEN.
+        let path = if candidate.join("c").as_os_str().len() < 100 {
+            candidate
+        } else {
+            PathBuf::from("/tmp").join(&dir_name)
+        };
         fs::create_dir(&path).unwrap();
         Self(path)
     }
 
     fn path(&self) -> PathBuf {
-        self.0.join("credentials")
+        self.0.join("c")
     }
 }
 

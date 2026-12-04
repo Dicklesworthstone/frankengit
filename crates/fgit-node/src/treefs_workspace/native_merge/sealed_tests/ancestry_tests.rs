@@ -249,39 +249,47 @@ fn cached_permanent_commit_never_shadows_supplied_staged_bytes() {
         let node = new_node(&scratch, format);
         let f = fixture(&node, &scratch, true);
         let selected = snapshot(&node);
-        let ids = selected.selected_closure().closure().objects();
+        let mut ids = selected.selected_closure().closure().objects().clone();
         let request = node.request_context();
         let empty = ReceiveStaging::default();
-        let body = node.read_git_object(f.target).unwrap().payload().to_vec();
+        // Build a fresh commit not yet in permanent storage so staging writes a
+        // real private stage file first, then place the identical commit into
+        // permanent storage and warm the permanent ancestry cache (mirroring
+        // sealed_tests.rs).
+        let mut body = node.read_git_object(f.target).unwrap().payload().to_vec();
+        body.extend_from_slice(b"\nstaged-shadow-check\n");
+        let fresh = node
+            .verified_git_object(ObjectType::Commit, body.clone())
+            .unwrap();
+        let commit_id = fresh.identity();
+        ids.insert(commit_id);
+        let staging = ReceiveStaging::default();
+        staging.stage(&node, &[fresh], &mut || true).unwrap();
+        assert_eq!(
+            node.put_git_object(ObjectType::Commit, body.clone())
+                .unwrap()
+                .identity(),
+            commit_id
+        );
         let limits = ParseLimits {
             tree_reference_bytes: format.digest_len(),
             ..ParseLimits::default()
         };
-        with_headers(&node, &request, ids, &empty, 4096, |headers| {
-            headers.remember_commit_metadata(&f.target, &body, &limits);
+        with_headers(&node, &request, &ids, &empty, 4096, |headers| {
+            headers.remember_commit_metadata(&commit_id, &body, &limits);
             assert!(
                 headers
-                    .load_commit_metadata(&f.target, &limits)
+                    .load_commit_metadata(&commit_id, &limits)
                     .unwrap()
                     .is_some()
             );
         });
-        let staging = ReceiveStaging::default();
-        staging
-            .stage(
-                &node,
-                &[node
-                    .verified_git_object(ObjectType::Commit, body.clone())
-                    .unwrap()],
-                &mut || true,
-            )
-            .unwrap();
-        with_headers(&node, &request, ids, &staging, 4096, |headers| {
+        with_headers(&node, &request, &ids, &staging, 4096, |headers| {
             assert_eq!(
-                headers.load_commit_metadata(&f.target, &limits).unwrap(),
+                headers.load_commit_metadata(&commit_id, &limits).unwrap(),
                 None
             );
-            assert_eq!(headers.load_header(&f.target).unwrap(), None);
+            assert_eq!(headers.load_header(&commit_id).unwrap(), None);
         });
         let exhaustion = Cell::new(None);
         let source = VerifiedFabricPackSource {
@@ -293,7 +301,7 @@ fn cached_permanent_commit_never_shadows_supplied_staged_bytes() {
             session_is_live: None,
         };
         let staged = source.with_staging(&staging);
-        assert_eq!(staged.read_object(&f.target).unwrap().1, body);
+        assert_eq!(staged.read_object(&commit_id).unwrap().1, body);
         let private = fs::read_dir(node.storage_root().join("staging"))
             .unwrap()
             .next()
@@ -301,14 +309,14 @@ fn cached_permanent_commit_never_shadows_supplied_staged_bytes() {
             .unwrap()
             .path();
         fs::write(private, b"corrupt staged commit framing").unwrap();
-        with_headers(&node, &request, ids, &staging, 4096, |headers| {
+        with_headers(&node, &request, &ids, &staging, 4096, |headers| {
             assert_eq!(
-                headers.load_commit_metadata(&f.target, &limits).unwrap(),
+                headers.load_commit_metadata(&commit_id, &limits).unwrap(),
                 None
             );
         });
-        assert!(staged.read_object(&f.target).is_err());
-        assert_eq!(node.read_git_object(f.target).unwrap().payload(), body);
+        assert!(staged.read_object(&commit_id).is_err());
+        assert_eq!(node.read_git_object(commit_id).unwrap().payload(), body);
         drop(staging);
         node.shutdown().unwrap();
     }

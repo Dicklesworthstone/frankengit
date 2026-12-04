@@ -24,13 +24,16 @@ fn context(node: &OneNode, limits: ClassLimits) -> NodeRequestContext {
 fn stopped_contexts(node: &OneNode) -> Vec<(NodeRequestContext, Option<Exhaustion>)> {
     let cancelled = node.command_request_context(None);
     cancelled.cancel();
-    let polls = context(
-        node,
-        ClassLimits::finite(Duration::from_secs(300), 1, 1_000_000),
-    );
+    let mut exhausted_poll_budget =
+        ClassLimits::finite(Duration::from_secs(300), 1, 1_000_000).at(node.runtime().now());
+    let _ = exhausted_poll_budget.consume_poll();
+    let polls = {
+        let authority = crate::FsqliteCx::new();
+        authority.set_native_cx(node.runtime().request_cx_with_budget(exhausted_poll_budget));
+        NodeRequestContext { authority }
+    };
     // Spend the original context's allowance, then keep the still-live agent
     // reservation as the success twin. Regenerating a sibling would hide this.
-    let _ = crate::checkpoint_pack_context(polls.authority());
     assert!(matches!(
         crate::checkpoint_pack_context(polls.authority()),
         PackContextCheckpoint::Stopped {

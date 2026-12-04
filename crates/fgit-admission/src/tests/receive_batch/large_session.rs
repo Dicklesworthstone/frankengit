@@ -171,11 +171,11 @@ fn complete_4097_and_16384_sessions_keep_independent_decisions_and_recover_exact
             );
         }
         // One canonical batch/head walk serves every child. This count includes
-        // original+descriptor verification, descriptor child bindings and the
-        // authority's independent binding/seal/accelerator checks.
+        // original+descriptor verification, one binding read per ref (c2094743)
+        // and the authority's independent seal/accelerator checks.
         assert_eq!(
             store.immutable_reads.load(Ordering::SeqCst),
-            4 * count + 2 * batches + 3
+            3 * count + 2 * batches + 3
         );
         assert_eq!(store.head_reads.load(Ordering::SeqCst), 3);
         if count == MAX_ADMISSION_COMMANDS + 1 {

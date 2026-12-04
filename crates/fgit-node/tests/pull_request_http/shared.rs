@@ -162,8 +162,8 @@ pub fn fixture(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, PullReques
 pub fn header(node: &OneNode) -> String {
     format!(
         "frankengit-http-credentials-v1 {} {} {}\n",
-        TenantId::from_bytes([0x31; 16]),
-        RepositoryId::from_bytes([0x32; 16]),
+        node.tenant_id(),
+        node.repository_id(),
         node.repository_incarnation_id()
     )
 }

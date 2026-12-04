@@ -127,6 +127,7 @@ fn authenticated_profile(scratch: &Scratch, node: &OneNode, config: &NodeConfig)
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let mut selected = profile();
+    selected.maximum_response_bytes = 64 * 1024;
     selected.route = node.git_daemon_repository_path().as_bytes().to_vec();
     selected.config = config.clone();
     selected.services = RepositoryHttpServices::NONE.with(RepositoryHttpService::Issues, true);

@@ -988,7 +988,9 @@ fn served_and_exported_packs_stream_and_equal_the_planned_pack() {
             private,
             visible,
             ..
-        } = fixture(format);
+        } = fixture_with_configuration(format, b"current public content".to_vec(), |config| {
+            config.with_received_pack_cache_bytes(0)
+        });
         delete_private(&node, private);
         // Export: the whole authority-selected closure, every kind from a header.
         let request = node.request_context();

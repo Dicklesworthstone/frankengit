@@ -61,14 +61,50 @@ fn retarget_never_reuses_old_approval_and_new_exact_review_permits_the_same_cand
             ReviewFreshness::PullRequestChanged
         );
         assert_eq!(rows.reviews[0].event.subject.target_ref, target());
+        let metadata = MergeMetadata {
+            author: "Fixture <fixture@example.invalid>".into(),
+            committer: "Fixture <fixture@example.invalid>".into(),
+            timestamp: 1,
+            message: b"actual reviewed candidate\n".to_vec(),
+        };
+        let retargeted = f
+            .node
+            .runtime()
+            .block_on(f.node.prepare_merge_bundle_in(
+                &request,
+                &release,
+                &incoming(),
+                &RefVisibility::new(),
+                &metadata,
+                PreparationLimits::default(),
+            ))
+            .unwrap();
+        let MergePreparation::Clean(retargeted_plan) = retargeted.outcome else {
+            panic!("clean retargeted fixture candidate");
+        };
+        assert_eq!(retargeted_plan.commit, f.command.candidate.commit);
+        assert_eq!(retargeted_plan.base, f.command.candidate.merge_base);
+        let retargeted_bundle = retargeted.bundle.unwrap();
+
         let mut current = f.command.clone();
         current.review.subject.target_ref = release.clone();
         current.review.subject.pull_request_version = AggregateVersion::try_new(2).unwrap();
+        // Passing the old main-targeted bundle for `release` must refuse before admission.
+        assert!(matches!(
+            publish(
+                &f.node,
+                &current,
+                &f.bundle,
+                &[actor(3)],
+                "wrong-branch-bundle"
+            ),
+            Err(NodeWorkspaceRefusal::InvalidWorkspaceCandidate(_))
+        ));
         let before = snapshot(&f.node);
         let refused = publish(
             &f.node,
             &current,
-            &f.bundle,
+            &retargeted_bundle,
             &[actor(3)],
             "old-review-refused",
         )
@@ -110,7 +146,16 @@ fn retarget_never_reuses_old_approval_and_new_exact_review_permits_the_same_cand
         assert_eq!(inbox.threads[0].title, retarget.data.title);
         current.review.expected_version =
             ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap());
-        committed(&vote(&f.node, &current, Some(&f.bundle), 3, "new-approval").unwrap());
+        committed(
+            &vote(
+                &f.node,
+                &current,
+                Some(&retargeted_bundle),
+                3,
+                "new-approval",
+            )
+            .unwrap(),
+        );
         assert_eq!(
             page(&f.node, None, 100, None).unwrap().reviews[0].freshness,
             ReviewFreshness::Current
@@ -119,7 +164,7 @@ fn retarget_never_reuses_old_approval_and_new_exact_review_permits_the_same_cand
             &publish(
                 &f.node,
                 &current,
-                &f.bundle,
+                &retargeted_bundle,
                 &[actor(3)],
                 "new-review-merge",
             )

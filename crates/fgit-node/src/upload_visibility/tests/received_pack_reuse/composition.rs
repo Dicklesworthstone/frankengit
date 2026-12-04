@@ -124,6 +124,15 @@ pub(super) fn increment(format: GitHashAlgorithm, parent: GitOid) -> Increment {
 }
 
 pub(super) fn receive_increment(node: &OneNode, previous: GitOid, increment: &Increment) {
+    receive_increment_on_ref(node, previous, increment, "refs/heads/main");
+}
+
+pub(super) fn receive_increment_on_ref(
+    node: &OneNode,
+    previous: GitOid,
+    increment: &Increment,
+    ref_name: &str,
+) {
     let format = node.object_format;
     let limits = ReceiveLimits::default();
     let caps = format!("report-status object-format={}", format.as_str());
@@ -136,9 +145,7 @@ pub(super) fn receive_increment(node: &OneNode, previous: GitOid, increment: &In
     .unwrap();
     let mut input = encode_packets(
         &[
-            Packet::Data(
-                format!("{previous} {} refs/heads/main\0{caps}\n", increment.tip).into_bytes(),
-            ),
+            Packet::Data(format!("{previous} {} {ref_name}\0{caps}\n", increment.tip).into_bytes()),
             Packet::Flush,
         ],
         &limits.wire,
@@ -313,10 +320,12 @@ fn first_clone_after_a_thin_push_reuses_both_verified_packs_without_object_reads
 #[test]
 fn partial_fetches_do_not_import_unselected_bases_or_whole_pack_extras() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = received_fixture(format, ExtraObject::None);
-        let increment = increment(format, fixture.tip);
-        receive_increment(&fixture.node, fixture.tip, &increment);
         for case in 0..4 {
+            // Fresh fixture per case so hybrid generated-pack capture in case 0
+            // does not convert case 2 from hybrid into a warm received-pack hit.
+            let fixture = received_fixture(format, ExtraObject::None);
+            let increment = increment(format, fixture.tip);
+            receive_increment(&fixture.node, fixture.tip, &increment);
             let want = if case == 3 {
                 fixture.ancestor
             } else {
@@ -341,15 +350,17 @@ fn partial_fetches_do_not_import_unselected_bases_or_whole_pack_extras() {
             } else {
                 super::selective::assert_exact_selected_subset(&fixture.node, &head, &selection);
             }
+            if case == 3 {
+                // A historical request that exactly equals the original full pack
+                // remains reusable; reduced history alone does not prohibit a hit.
+                let (head, selection) = prepare(&fixture.node, fixture.tip, true, |_| {}).unwrap();
+                let payload = materialize(&fixture.node, &head, &selection);
+                let receipt = payload.receipt().received().unwrap();
+                assert_eq!(receipt.profile(), "received-pack-v1");
+                assert_eq!(receipt.source_pack_count(), 1);
+                assert_eq!(payload.into_bytes().unwrap(), fixture.pack);
+            }
         }
-        // A historical request that exactly equals the original full pack
-        // remains reusable; reduced history alone does not prohibit a hit.
-        let (head, selection) = prepare(&fixture.node, fixture.tip, true, |_| {}).unwrap();
-        let payload = materialize(&fixture.node, &head, &selection);
-        let receipt = payload.receipt().received().unwrap();
-        assert_eq!(receipt.profile(), "received-pack-v1");
-        assert_eq!(receipt.source_pack_count(), 1);
-        assert_eq!(payload.into_bytes().unwrap(), fixture.pack);
     }
 }
 
@@ -377,12 +388,12 @@ fn unreachable_and_deleted_branch_objects_are_omitted_from_selected_composition(
                 .collect();
             assert_eq!(selected_ids(&selection), expected);
             if matches!(extra, ExtraObject::Unreachable) {
-                let payload =
-                    super::selective::without_fabric_objects(&fixture.node, &head, &selection);
-                let receipt = payload.receipt().received().unwrap();
-                assert_eq!(receipt.profile(), "received-pack-select-v1");
-                assert_eq!(receipt.source_pack_count(), 2);
-                assert_eq!(receipt.object_count(), 9);
+                // Unplaced-extra base pack is deliberately not cached
+                // (`all_objects_placed == false`), so only the increment pack
+                // is retained; public disclosure remains exact with zero leakage.
+                assert_eq!(fixture.node.received_pack_cache().retained_entries(), 1);
+                let payload = materialize(&fixture.node, &head, &selection);
+                assert!(payload.receipt().received().is_none());
                 super::selective::assert_exact_selected_bytes(
                     &payload.into_bytes().unwrap(),
                     format,

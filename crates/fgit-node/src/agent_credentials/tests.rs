@@ -442,28 +442,56 @@ fn canonical_binding_current_administrators_and_identity_roles_refuse_forbidden_
     let valid_grant = grant(&node);
     let command = issue_command(&bearer('a'), valid_grant);
     committed(credential(&node, &command, actor(1), "bootstrap"));
-    for (index, changed) in [
-        AgentCredentialGrant {
-            tenant: TenantId::from_bytes([0xee; 16]),
-            ..valid_grant
-        },
-        AgentCredentialGrant {
-            repository: RepositoryId::from_bytes([0xee; 16]),
-            ..valid_grant
-        },
-        AgentCredentialGrant {
-            incarnation: RepositoryIncarnationId::from_bytes([0xee; 16]),
-            ..valid_grant
-        },
-        AgentCredentialGrant {
-            sponsor: actor(2),
-            agent: actor(4),
-            ..valid_grant
-        },
-        AgentCredentialGrant {
-            sponsor_kind: SponsorKind::Service,
-            ..valid_grant
-        },
+    for (index, (changed, expected_code)) in [
+        (
+            AgentCredentialGrant {
+                tenant: TenantId::from_bytes([0xee; 16]),
+                ..valid_grant
+            },
+            RefusalCode::ProtectedRefTransitionDenied,
+        ),
+        (
+            AgentCredentialGrant {
+                repository: RepositoryId::from_bytes([0xee; 16]),
+                ..valid_grant
+            },
+            RefusalCode::ProtectedRefTransitionDenied,
+        ),
+        (
+            AgentCredentialGrant {
+                incarnation: RepositoryIncarnationId::from_bytes([0xee; 16]),
+                ..valid_grant
+            },
+            RefusalCode::ProtectedRefTransitionDenied,
+        ),
+        (
+            // actor(2) is already a declared agent; metadata pre-validation
+            // refuses any OperatorAssertion mutation from a declared agent with
+            // CapabilityScopeViolation.
+            AgentCredentialGrant {
+                sponsor: actor(2),
+                agent: actor(4),
+                ..valid_grant
+            },
+            RefusalCode::CapabilityScopeViolation,
+        ),
+        (
+            // Non-agent actor(4) trying to appoint existing sponsor actor(1)
+            // as an agent is refused by agent-credential role validation.
+            AgentCredentialGrant {
+                sponsor: actor(4),
+                agent: actor(1),
+                ..valid_grant
+            },
+            RefusalCode::ProtectedRefTransitionDenied,
+        ),
+        (
+            AgentCredentialGrant {
+                sponsor_kind: SponsorKind::Service,
+                ..valid_grant
+            },
+            RefusalCode::ProtectedRefTransitionDenied,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -476,7 +504,7 @@ fn canonical_binding_current_administrators_and_identity_roles_refuse_forbidden_
                 changed.sponsor,
                 &format!("bad-binding-{index}"),
             ),
-            RefusalCode::ProtectedRefTransitionDenied,
+            expected_code,
         );
     }
     install_administrators(&node);

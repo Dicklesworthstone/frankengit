@@ -299,6 +299,10 @@ fn first_clone_reuses_the_native_validated_ingress_bytes_for_both_object_domains
 fn unreachable_ingress_entries_cannot_be_disclosed_by_a_cache_hit() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = received_fixture(format, ExtraObject::Unreachable);
+        // Binding collision-defense invariant (VERIFIED_RECEIVED_PACK_REUSE.md):
+        // an ingress pack containing unplaced/unreachable extra objects is never
+        // retained in received_pack_cache (`all_objects_placed == false`).
+        assert_eq!(fixture.node.received_pack_cache().retained_entries(), 0);
         let (head, selection) = prepare(&fixture.node, fixture.tip, true, |_| {}).unwrap();
         assert_eq!(
             selection
@@ -308,10 +312,8 @@ fn unreachable_ingress_entries_cannot_be_disclosed_by_a_cache_hit() {
                 .collect::<BTreeSet<_>>(),
             fixture.public_objects
         );
-        let payload = selective::without_fabric_objects(&fixture.node, &head, &selection);
-        let receipt = payload.receipt().received().unwrap();
-        assert_eq!(receipt.profile(), "received-pack-select-v1");
-        assert_eq!(receipt.object_count(), 6);
+        let payload = materialize(&fixture.node, &head, &selection);
+        assert!(payload.receipt().received().is_none());
         let bytes = payload.into_bytes().unwrap();
         assert_ne!(bytes, fixture.pack);
         selective::assert_exact_selected_bytes(&bytes, format, &selection, &BTreeMap::new());
@@ -689,8 +691,10 @@ fn a_fresh_process_configuration_rebuilds_instead_of_trusting_stale_cache_state(
         TenantId::from_bytes([0x62; 16]),
         RepositoryId::from_bytes([0x63; 16]),
     )
-    .with_object_format(GitHashAlgorithm::Sha1);
+    .with_object_format(GitHashAlgorithm::Sha1)
+    .with_received_pack_cache_bytes(0);
     let node = OneNode::open_existing(config).unwrap();
+    assert_eq!(node.received_pack_cache().retained_entries(), 0);
     let (head, selection) = prepare(&node, tip, true, |_| {}).unwrap();
     let payload = materialize(&node, &head, &selection);
     assert!(payload.receipt().received().is_none());

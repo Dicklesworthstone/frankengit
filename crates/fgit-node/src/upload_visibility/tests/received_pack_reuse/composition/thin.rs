@@ -169,10 +169,12 @@ fn an_incremental_fetch_reuses_exact_thin_ingress_without_expanded_object_reads(
 #[test]
 fn thin_reuse_preserves_capability_filter_and_shallow_gates() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = received_fixture(format, ExtraObject::None);
-        let increment = increment(format, fixture.tip);
-        receive_increment(&fixture.node, fixture.tip, &increment);
         for case in 0..5 {
+            // Fresh fixture per gate case so hybrid generated-pack retention
+            // from an earlier case does not turn later cases into warm Received hits.
+            let fixture = received_fixture(format, ExtraObject::None);
+            let increment = increment(format, fixture.tip);
+            receive_increment(&fixture.node, fixture.tip, &increment);
             let (head, selection) = prepare_fetch(
                 &fixture.node,
                 increment.tip,
@@ -207,24 +209,24 @@ fn thin_reuse_preserves_capability_filter_and_shallow_gates() {
                     &BTreeMap::new(),
                 );
             } else {
-                assert_written_subset(&fixture.node, &head, &selection);
+                assert_hybrid_subset(&fixture.node, &head, &selection);
             }
+            // A preceding refused thin reuse must not poison custody for a subsequent
+            // fully negotiated request at the same canonical basis.
+            let (head, selection) = prepare_fetch(
+                &fixture.node,
+                increment.tip,
+                fixture.tip,
+                true,
+                true,
+                |_| {},
+            );
+            assert_thin_increment(
+                materialize(&fixture.node, &head, &selection),
+                &head,
+                &increment,
+            );
         }
-        // A preceding refused reuse must not poison custody for a subsequent
-        // fully negotiated request at the same canonical basis.
-        let (head, selection) = prepare_fetch(
-            &fixture.node,
-            increment.tip,
-            fixture.tip,
-            true,
-            true,
-            |_| {},
-        );
-        assert_thin_increment(
-            materialize(&fixture.node, &head, &selection),
-            &head,
-            &increment,
-        );
     }
 }
 
@@ -337,7 +339,10 @@ fn deleted_refs_and_changed_bases_cannot_reuse_an_old_thin_selection() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = received_fixture(format, ExtraObject::None);
         let increment = increment(format, fixture.tip);
-        receive_increment(&fixture.node, fixture.tip, &increment);
+        // Push the increment onto a non-default branch (`refs/heads/topic`) so
+        // deleting it respects the canonical HEAD-branch deletion guard on `main`.
+        let zero = GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap();
+        receive_increment_on_ref(&fixture.node, zero, &increment, "refs/heads/topic");
         let (before, selection) = prepare_fetch(
             &fixture.node,
             increment.tip,
@@ -354,8 +359,8 @@ fn deleted_refs_and_changed_bases_cannot_reuse_an_old_thin_selection() {
         delete_named_ref(
             &fixture.node,
             increment.tip,
-            b"refs/heads/main",
-            b"delete-main-thin-reuse-test",
+            b"refs/heads/topic",
+            b"delete-topic-thin-reuse-test",
         );
         let request = fixture.node.request_context();
         let after = fixture

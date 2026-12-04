@@ -502,9 +502,14 @@ fn revocation_aware_native_proofs_survive_checkpoint_tail_and_cold_reopen() {
             .runtime()
             .block_on(node.materialize_admission_in(&node.request_context()))
             .unwrap();
+        // Under AuthorityBoundObjectClosureMerkleV2 (layout 6), post-checkpoint
+        // forge RCRs carry the full cumulative Merkle object_closure_root, so
+        // cold reopen resolves the exact admitted closure directly from the
+        // latest committed RCR without walking back to the checkpoint.
         assert!(matches!(
             selected.selected_closure().source(),
-            ClosureSelectionSource::CapsuleCheckpoint { .. }
+            ClosureSelectionSource::RepositoryCommit(latest)
+                if Some(latest) == current.latest_committed_rcr_id
         ));
         assert_eq!(
             selected
@@ -757,10 +762,10 @@ fn scoped_http_proofs_support_exact_2_2_without_broadening_sponsored_routes() {
         .unwrap();
     let expected = authority_head_id(&authenticated(&node).body().unwrap()).unwrap();
     node.shutdown().unwrap();
-    // The existing proof endpoint admits a static source-read credential.
-    // Canonical sponsored credentials still have a closed endpoint allowlist:
-    // neither an active SOURCE_READ grant nor a revoked bearer with a static
-    // collision acquires this endpoint through configuration proof support.
+    // The existing proof endpoint admits a static source-read credential and
+    // sponsored credentials carrying explicit SOURCE_VERIFIED_READ (2c7c2c79).
+    // Neither an active SOURCE_READ-only grant (403) nor a revoked bearer with
+    // a colliding static row (401) acquires this endpoint.
     let tokens = [
         "d".repeat(64),
         "e".repeat(64),
@@ -778,7 +783,7 @@ fn scoped_http_proofs_support_exact_2_2_without_broadening_sponsored_routes() {
             .iter()
             .map(|(status, _)| *status)
             .collect::<Vec<_>>(),
-        [200, 403, 403, 403]
+        [200, 403, 401, 403]
     );
     let envelope = decode_verified_blob_envelope(&responses[0].1).unwrap();
     let verified = verify_blob_against_head(expected, &reference(), b"app", &envelope).unwrap();

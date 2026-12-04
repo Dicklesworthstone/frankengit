@@ -146,19 +146,19 @@ pub(super) fn without_fabric_objects(
     result.unwrap()
 }
 
-struct SelectiveFixture {
+pub(super) struct SelectiveFixture {
     _scratch: Scratch,
-    node: OneNode,
+    pub(super) node: OneNode,
     source: MemorySource,
-    pack: Vec<u8>,
+    pub(super) pack: Vec<u8>,
     ancestor: GitOid,
-    tip: GitOid,
+    pub(super) tip: GitOid,
     old_blob: GitOid,
     new_blob: GitOid,
     old_tree: GitOid,
     new_tree: GitOid,
     private: Option<GitOid>,
-    public: BTreeSet<GitOid>,
+    pub(super) public: BTreeSet<GitOid>,
 }
 
 fn append_whole(pack: &mut Vec<u8>, source: &MemorySource, id: GitOid) {
@@ -186,7 +186,7 @@ fn ofs_distance(pack: &mut Vec<u8>, mut distance: usize) {
     pack.extend(bytes);
 }
 
-fn fixture(format: GitHashAlgorithm, extra: ExtraObject) -> SelectiveFixture {
+pub(super) fn fixture(format: GitHashAlgorithm, extra: ExtraObject) -> SelectiveFixture {
     let (scratch, node) = empty_node(format);
     let mut source = MemorySource::new(format);
     let base = vec![b'x'; 8192];
@@ -400,46 +400,48 @@ fn prepare_thin(fixture: &SelectiveFixture) -> (MaterializedAdmission, PreparedU
 #[test]
 fn selective_public_clone_omits_unreachable_and_deleted_branch_entries_without_object_reads() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        for extra in [ExtraObject::Unreachable, ExtraObject::PrivateBranch] {
-            let fixture = fixture(format, extra);
-            if let Some(private) = fixture.private {
-                delete_private(&fixture.node, private);
-            }
-            let (head, selection) = prepare(&fixture.node, fixture.tip, true, |_| {}).unwrap();
-            let bytes = assert_selective(
-                &fixture,
-                &head,
-                &selection,
-                &fixture.public,
-                &BTreeMap::new(),
-                false,
-            );
-            let (_scratch, peer) = empty_node(format);
-            let admitted = receive(
-                &peer,
-                &[(fixture.tip, b"refs/heads/main")],
-                &bytes,
-                b"selected-public-clone",
-            )
+        // ExtraObject::PrivateBranch satisfies `all_objects_placed` on ingress,
+        // placing the extra blob between `old_blob` and `new_blob` in the
+        // retained pack; deleting the private branch verifies selective reuse
+        // omits deleted-branch entries without fabric reads.
+        let fixture = fixture(format, ExtraObject::PrivateBranch);
+        if let Some(private) = fixture.private {
+            delete_private(&fixture.node, private);
+        }
+        let (head, selection) = prepare(&fixture.node, fixture.tip, true, |_| {}).unwrap();
+        let bytes = assert_selective(
+            &fixture,
+            &head,
+            &selection,
+            &fixture.public,
+            &BTreeMap::new(),
+            false,
+        );
+        let (_scratch, peer) = empty_node(format);
+        let admitted = receive(
+            &peer,
+            &[(fixture.tip, b"refs/heads/main")],
+            &bytes,
+            b"selected-public-clone",
+        )
+        .unwrap();
+        assert!(matches!(
+            admitted.commands[0].terminal.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ));
+        let materialized = peer
+            .runtime()
+            .block_on(peer.materialize_admission())
             .unwrap();
-            assert!(matches!(
-                admitted.commands[0].terminal.outcome,
-                fgit_types::DecisionOutcome::Committed { .. }
-            ));
-            let materialized = peer
-                .runtime()
-                .block_on(peer.materialize_admission())
-                .unwrap();
+        assert_eq!(
+            materialized.selected_closure().closure().objects(),
+            &fixture.public
+        );
+        for id in &fixture.public {
             assert_eq!(
-                materialized.selected_closure().closure().objects(),
-                &fixture.public
+                peer.read_git_object(*id).unwrap().payload(),
+                fixture.source.objects[id].1
             );
-            for id in &fixture.public {
-                assert_eq!(
-                    peer.read_git_object(*id).unwrap().payload(),
-                    fixture.source.objects[id].1
-                );
-            }
         }
     }
 }
@@ -447,7 +449,7 @@ fn selective_public_clone_omits_unreachable_and_deleted_branch_entries_without_o
 #[test]
 fn filtered_shallow_and_older_wants_reuse_dependency_complete_selected_entries() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = fixture(format, ExtraObject::Unreachable);
+        let fixture = fixture(format, ExtraObject::PrivateBranch);
         for case in 0..3 {
             let want = if case == 2 {
                 fixture.ancestor
@@ -523,7 +525,7 @@ fn a_client_without_ofs_capability_receives_ref_deltas_from_the_original_zlib_me
 #[test]
 fn client_haves_authorize_an_omitted_internal_ofs_base_for_selective_thin_fetch() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = fixture(format, ExtraObject::Unreachable);
+        let fixture = fixture(format, ExtraObject::PrivateBranch);
         let (head, selection) = prepare_thin(&fixture);
         assert!(
             selection
@@ -582,7 +584,7 @@ fn client_haves_authorize_an_omitted_internal_ofs_base_for_selective_thin_fetch(
 #[test]
 fn omitting_an_internal_base_without_thin_negotiation_encodes_only_the_dependent_blob() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = fixture(format, ExtraObject::Unreachable);
+        let fixture = fixture(format, ExtraObject::PrivateBranch);
         let (head, selection) = prepare(&fixture.node, fixture.tip, true, |request| {
             request.haves.push(fixture.ancestor);
         })
@@ -625,7 +627,7 @@ fn absent_or_wrong_kind_held_base_proofs_cannot_bless_cached_internal_deltas() {
             // A previous native fallback can now retain a self-contained
             // blob, so each invalid-proof case needs the original delta-only
             // representation to expose an incorrectly accepted held base.
-            let fixture = fixture(format, ExtraObject::Unreachable);
+            let fixture = fixture(format, ExtraObject::PrivateBranch);
             let (head, mut selection) = prepare_thin(&fixture);
             selection.held_bases.clear();
             if wrong_kind {

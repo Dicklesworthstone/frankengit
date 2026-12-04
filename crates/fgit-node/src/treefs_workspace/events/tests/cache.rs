@@ -671,7 +671,8 @@ fn an_identical_history_in_another_root_cannot_reuse_an_older_index() {
 fn exhausted_catch_up_retention_uses_the_scalar_suffix_without_a_second_build() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let node = populated(&scratch, format, 1, 5120);
+        let cache_bytes = 7168 + scratch.0.as_os_str().len();
+        let node = populated(&scratch, format, 1, cache_bytes);
         let first = page(&node, None, 1, None).unwrap();
         assert_eq!(node.event_history_index_cache().test_counts().0, 1);
         let mut events = first.events;

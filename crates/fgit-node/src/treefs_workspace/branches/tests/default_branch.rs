@@ -264,6 +264,14 @@ fn changing_default_moves_deletion_guard_and_retry_never_revalidates_a_deleted_t
             &[create("refs/heads/topic", base)],
             "create-topic",
         ));
+        // Keep `child` reachable through another branch so deleting the former
+        // default `refs/heads/main` and recreating it respects the unreachable-
+        // object resurrection guard.
+        accepted(apply(
+            &node,
+            &[create("refs/heads/keep", child)],
+            "create-keep",
+        ));
         let select = command(Some("refs/heads/main"), "refs/heads/topic", base);
         let outcome = committed(set_default(&node, &select, "select-topic"));
         let selected = snapshot(&node);

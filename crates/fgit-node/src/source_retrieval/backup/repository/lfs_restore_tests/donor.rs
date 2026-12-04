@@ -106,17 +106,26 @@ fn admit_newer_pointer(source: &Source, node: &OneNode) {
     let mut tree = b"100644 newer.bin\0".to_vec();
     tree.extend_from_slice(blob.as_bytes());
     let tree = loose(&source.git, source.format, GitObjectKind::Tree, &tree);
-    let parent = fs::read_to_string(source.git.join("refs/heads/main")).unwrap();
+    let parent_hex = fs::read_to_string(source.git.join("refs/heads/main")).unwrap();
+    let parent_oid = GitOid::from_hex(source.format, parent_hex.trim()).unwrap();
     let commit = loose(&source.git, source.format, GitObjectKind::Commit,
-        format!("tree {tree}\nparent {}\nauthor LFS <lfs@example.invalid> 3 +0000\ncommitter LFS <lfs@example.invalid> 3 +0000\n\nnewer than donor\n", parent.trim()).as_bytes());
+        format!("tree {tree}\nparent {}\nauthor LFS <lfs@example.invalid> 3 +0000\ncommitter LFS <lfs@example.invalid> 3 +0000\n\nnewer than donor\n", parent_hex.trim()).as_bytes());
     fs::write(source.git.join("refs/heads/main"), format!("{commit}\n")).unwrap();
+    let main_ref = fgit_types::RefName::try_new(b"refs/heads/main").unwrap();
     let imported = node
         .runtime()
-        .block_on(node.import_loose_git_directory_durable_in(
+        .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
             &node.request_context(),
             &source.git,
             PrincipalId::from_bytes([3; 16]),
             b"paired-donor-new-lfs",
+            &[crate::BundleRefMapping {
+                source: main_ref.clone(),
+                destination: main_ref,
+                expected_old: Some(parent_oid),
+            }],
+            crate::LocalGitFetchUpdatePolicy::FastForwardOnly,
+            None,
         ))
         .unwrap();
     assert!(matches!(

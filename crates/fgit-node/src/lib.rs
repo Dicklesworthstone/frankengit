@@ -14446,10 +14446,21 @@ mod tests {
             fgit_admission::ref_state_root(materialized.root_layout(), &expected)
                 .expect("fixture ref root uses the selected layout"),
         );
-        assert_eq!(
-            committed.record.object_closure_root,
-            validated_closure.object_closure_root,
-        );
+        let expected_closure_root = if materialized
+            .root_layout()
+            .commits_authority_object_closure_merkle()
+        {
+            let mut combined = materialized.selected_closure().closure().objects().clone();
+            combined.extend(closure.objects().iter().copied());
+            fgit_admission::object_closure_root(
+                materialized.root_layout(),
+                &PermittedObjectClosure::new(combined),
+            )
+            .expect("cumulative layout-selected closure root derives from fixture closure")
+        } else {
+            validated_closure.object_closure_root
+        };
+        assert_eq!(committed.record.object_closure_root, expected_closure_root,);
         assert_eq!(
             committed.roots.forge_position_root,
             basis.body().forge_position_root,

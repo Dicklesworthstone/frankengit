@@ -216,7 +216,7 @@ fn retarget_does_not_relax_exact_withdrawal_subject_candidate_or_reviewer_predec
             change.data.target_ref = RefName::try_new(b"refs/heads/release").unwrap();
             f.append(vec![changed], 1);
             let mut withdrawal = approval;
-            withdrawal.version = version(if mismatch == "no-predecessor" { 1 } else { 2 });
+            withdrawal.version = version(2);
             let ForgeEventPayload::PullRequestReviewedNative(withdrawn) = &mut withdrawal.payload
             else {
                 unreachable!();
@@ -232,6 +232,34 @@ fn retarget_does_not_relax_exact_withdrawal_subject_candidate_or_reviewer_predec
                     f.append(vec![withdrawal.clone()], 3);
                     assert_eq!(f.source(1).unwrap()[0].subject.version(), version(4));
                     withdrawal.version = version(3);
+                }
+                "no-predecessor" => {
+                    let mut v1_withdrawal = withdrawal.clone();
+                    v1_withdrawal.version = version(1);
+                    assert!(
+                        fgit_codec::encode_body(&fgit_forge::ForgeEventBatch {
+                            events: vec![v1_withdrawal],
+                        })
+                        .is_err(),
+                        "{format:?}: version-1 withdrawal must already be refused at framing"
+                    );
+                    let batch = fgit_forge::ForgeEventBatch {
+                        events: vec![withdrawal.clone()],
+                    };
+                    let event_root = crate::evidence::evidence_root(&batch).unwrap();
+                    assert!(
+                        crate::merge::native::storage::advance_positions(
+                            &f.forge, &batch, event_root,
+                        )
+                        .is_err(),
+                        "{format:?}: version-2 withdrawal without v1 predecessor must be refused by advance_positions"
+                    );
+                    assert!(
+                        fgit_forge::event::review::validate_review_transition(None, &withdrawal)
+                            .is_err(),
+                        "{format:?}: withdrawal without reviewer predecessor must fail review transition"
+                    );
+                    continue;
                 }
                 _ => {}
             }

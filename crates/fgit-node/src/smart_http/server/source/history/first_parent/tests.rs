@@ -285,7 +285,14 @@ fn log_route_is_still_read_only_and_does_not_expand_sponsored_source_grants() {
     let envelope = head::parse(bytes, HttpLimits::default()).unwrap().unwrap();
     let request = super::super::super::Request::parse(&envelope).unwrap();
     assert!(!request.is_mutation());
-    assert_eq!(request.agent_operation(), None);
+    assert_eq!(
+        request.agent_operation(),
+        Some(fgit_identity::agent::SOURCE_HISTORY_READ)
+    );
+    assert_ne!(
+        request.agent_operation(),
+        Some(fgit_identity::agent::SOURCE_READ)
+    );
 }
 
 #[test]

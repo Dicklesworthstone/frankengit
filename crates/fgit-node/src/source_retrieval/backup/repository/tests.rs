@@ -70,7 +70,9 @@ fn export_lfs_pair_is_explicit_and_donor_separation_is_not_bypassed() {
     ] {
         assert!(parse(&args(&extra)).is_err(), "{extra:?}");
     }
-    let error = parse(&args(&[
+    // Paired donor-assisted + LFS companion export is permitted when both flag
+    // families are complete, and rejected when either side is partial.
+    let combined = parse(&args(&[
         "--lfs-root",
         "/custody",
         "--lfs-output",
@@ -84,8 +86,29 @@ fn export_lfs_pair_is_explicit_and_donor_separation_is_not_bypassed() {
         "--donor-verification-instance",
         "993",
     ]))
-    .unwrap_err();
-    assert!(error.contains("cannot be combined"), "{error}");
+    .expect("complete donor + LFS export options parse cleanly");
+    let combined_lfs = combined.lfs.expect("paired LFS options");
+    assert_eq!(combined_lfs.root, PathBuf::from("/custody"));
+    assert_eq!(combined_lfs.output, PathBuf::from("/companion.fglf"));
+    let combined_donor = combined.donor.expect("paired donor options");
+    let donor_debug = format!("{combined_donor:?}");
+    assert!(donor_debug.contains("/donor.fg"), "{donor_debug}");
+    assert!(donor_debug.contains("993"), "{donor_debug}");
+    assert!(
+        parse(&args(&[
+            "--lfs-root",
+            "/custody",
+            "--donor-backup",
+            "/donor.fg",
+            "--donor-sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--donor-scratch",
+            "/donor-check",
+            "--donor-verification-instance",
+            "993",
+        ]))
+        .is_err()
+    );
 }
 #[test]
 fn snapshot_join_checks_key_token_generation_and_exact_bytes_separately() {

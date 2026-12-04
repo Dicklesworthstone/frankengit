@@ -865,10 +865,14 @@ mod tests {
             ),
             (
                 "POST /repo/api/v1/source/log HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
-                None,
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
             ),
             (
                 "GET /repo/api/v1/source/verified-blob?ref_hex=726566732f68656164732f6d61696e HTTP/1.1\r\nHost: local\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_VERIFIED_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/bundle/export HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
                 None,
             ),
         ] {
@@ -876,10 +880,11 @@ mod tests {
                 fgit_wire::smart_http::head::parse(raw.as_bytes(), HttpLimits::default())
                     .unwrap()
                     .unwrap();
-            assert_eq!(
-                Request::parse(&envelope).unwrap().agent_operation(),
-                expected
-            );
+            let op = Request::parse(&envelope).unwrap().agent_operation();
+            assert_eq!(op, expected);
+            if expected != Some(fgit_identity::agent::SOURCE_READ) {
+                assert_ne!(op, Some(fgit_identity::agent::SOURCE_READ));
+            }
         }
     }
     #[test]
