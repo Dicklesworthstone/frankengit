@@ -196,9 +196,16 @@ outcomes and recovery identities.
 
 The same command targeting an otherwise permitted present ref receives
 `stale info` and cannot delete it. This preserves the old-ID assertion and is
-the explicit DIV-TA-004 safety divergence below. Hidden-ref authorization runs before either the
-no-op or expected-old comparison, so both hidden-present and hidden-absent
-targets receive the existing generic hidden-ref refusal.
+the explicit DIV-TA-004 safety divergence below. In atomic mode, because one
+sealed transaction and one canonical `TerminalOutcome` govern every command in
+the push (ensuring byte-identical retry/recovery replay and preserving
+hidden-ref nondisclosure), every command in an atomic `DIV-TA-004` /
+expected-old refusal reports that transaction's `stale info` diagnostic and
+publishes nothing (consistent across `git://`, SSH, and Smart HTTP, and
+analogous to upstream Git's uniform `ref_transaction_commit` failure across all
+commands in an atomic expected-old mismatch). Hidden-ref authorization runs
+before either the no-op or expected-old comparison, so both hidden-present and
+hidden-absent targets receive the existing generic hidden-ref refusal.
 
 Default-branch protection still refuses deletion of an existing HEAD target,
 including a zero-old request. An unborn HEAD target has no branch to delete,
@@ -388,7 +395,10 @@ decision and target ref must still match:
 - DIV-TA-004: a raw all-zero old/new command targeting a present ref. Upstream
   permits a zero-old delete as an unconditional corruption-recovery operation.
   `fg` retains `ExpectedOld::Absent` and refuses with `stale info`, preserving
-  the present ref; existing default-branch and hidden-ref protections retain
+  the present ref (in atomic mode, every command in the aborted single-decision
+  transaction reports `stale info` uniformly across `git://`, SSH, and Smart
+  HTTP so retries and post-restart recovery replay identically without leaking
+  hidden-ref presence); existing default-branch and hidden-ref protections retain
   their own refusals. An absent target succeeds in both implementations, and a
   delete carrying the correct nonzero old ID remains supported. This single
   precondition case deliberately differs in acceptance; it does not relax

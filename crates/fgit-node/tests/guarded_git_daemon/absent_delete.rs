@@ -101,17 +101,17 @@ fn zero_old_preserves_present_refs_and_only_atomic_mode_refuses_the_other_comman
                 }
             ));
             // DIV-TA-004 preserves this command's stale-old refusal in both
-            // modes. Only its otherwise-valid sibling receives the atomic
-            // group-abort text; the present ref must remain unchanged.
+            // modes. In atomic mode, one sealed transaction and one canonical
+            // TerminalOutcome govern every command so retries and post-restart
+            // recovery emit byte-identical wire status without revealing hidden
+            // ref state (matching Smart HTTP in receive_transport_parity.rs).
             assert_eq!(rows[1], b"ng refs/tags/present stale info\n".as_slice());
-            assert_eq!(
-                rows[2],
-                if atomic {
-                    b"ng refs/tags/created atomic push failed\n".as_slice()
-                } else {
-                    b"ok refs/tags/created\n".as_slice()
-                }
-            );
+            if atomic {
+                assert_eq!(result.commands[0], result.commands[1]);
+                assert_eq!(rows[2], b"ng refs/tags/created stale info\n".as_slice());
+            } else {
+                assert_eq!(rows[2], b"ok refs/tags/created\n".as_slice());
+            }
             let current = state(&node).1;
             assert_eq!(
                 current.get(&RefName::try_new(b"refs/tags/present").unwrap()),
@@ -122,7 +122,7 @@ fn zero_old_preserves_present_refs_and_only_atomic_mode_refuses_the_other_comman
                 !atomic
             );
 
-            let (node, permitted, rows) = push(
+            let (node, permitted, permitted_rows) = push(
                 node,
                 &prefix(format, &[(oid, zero, "refs/tags/present")], atomic),
                 &[],
@@ -133,13 +133,26 @@ fn zero_old_preserves_present_refs_and_only_atomic_mode_refuses_the_other_comman
                 DecisionOutcome::Committed { .. }
             ));
             assert_eq!(
-                rows,
+                permitted_rows,
                 [b"unpack ok\n".to_vec(), b"ok refs/tags/present\n".to_vec()]
             );
             assert!(
                 !state(&node)
                     .1
                     .contains_key(&RefName::try_new(b"refs/tags/present").unwrap())
+            );
+
+            // Retrying the exact refused push after `refs/tags/present` is gone
+            // must replay the original terminal decision and byte-identical
+            // report-status rows without retroactively creating `created`.
+            let (node, retry, retried_rows) = push(node, &commands, &pack, false);
+            assert_eq!(retry.unwrap().unwrap(), result);
+            assert_eq!(retried_rows, rows);
+            assert_eq!(
+                state(&node)
+                    .1
+                    .contains_key(&RefName::try_new(b"refs/tags/created").unwrap()),
+                !atomic
             );
             node.shutdown().unwrap();
         }
