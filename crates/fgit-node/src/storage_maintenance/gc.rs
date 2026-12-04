@@ -1128,7 +1128,8 @@ fn sweep_abandoned_staging(
         count = count.saturating_add(1);
         reclaimable = reclaimable.saturating_add(bytes);
         if apply {
-            let removed = if path.is_dir() {
+            let is_real_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+            let removed = if is_real_dir {
                 fs::remove_dir_all(&path)
             } else {
                 fs::remove_file(&path)
@@ -1143,11 +1144,19 @@ fn sweep_abandoned_staging(
         }
     }
     // Reclaim orphaned, unlocked `.lease.<target>` files left by crashed writers
-    // whose target entry is already gone.
+    // whose target entry is already gone (honoring `min_age` when configured so
+    // an open-before-lock window in another process is never disrupted).
     if apply {
         for (target_name, lease_path) in lease_files {
             let target_path = staging_dir.join(&target_name);
+            let within_min_age = !min_age.is_zero()
+                && fs::symlink_metadata(&lease_path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age < min_age);
             if !target_path.exists()
+                && !within_min_age
                 && !is_node_staging_lease_active(&target_path)
                 && !is_path_flock_held(&lease_path)
             {
@@ -1225,7 +1234,8 @@ fn sweep_superseded_derived_caches(
             count = count.saturating_add(1);
             reclaimable = reclaimable.saturating_add(bytes);
             if apply {
-                let removed = if path.is_dir() {
+                let is_real_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+                let removed = if is_real_dir {
                     fs::remove_dir_all(&path)
                 } else {
                     fs::remove_file(&path)
@@ -1238,9 +1248,10 @@ fn sweep_superseded_derived_caches(
     }
 
     // 2. Reclaim obsolete `<maintenance_root>/raptorq/*.rq` bundles whose
-    //    manifest is absent/corrupt or covers objects no longer in `retained`.
-    //    Bundles covering exclusively currently-retained objects are ALWAYS kept
-    //    so GC-before-repair can still reconstruct damaged/missing live objects.
+    //    manifest is absent/corrupt or covers zero currently-retained objects.
+    //    Bundles covering at least one currently-retained object are ALWAYS kept
+    //    so partial-branch deletion never strips RaptorQ repair symbols from
+    //    surviving live objects sharing the same microsegment.
     let rq_dir = maintenance_root.join("raptorq");
     if let Ok(entries) = fs::read_dir(&rq_dir) {
         for entry in entries.flatten() {
@@ -1257,7 +1268,7 @@ fn sweep_superseded_derived_caches(
                         && manifest
                             .entries()
                             .iter()
-                            .all(|e| retained.contains(&e.object_identity()))
+                            .any(|e| retained.contains(&e.object_identity()))
                 });
             if is_live {
                 continue;
@@ -1337,7 +1348,7 @@ fn sweep_superseded_derived_caches(
                                 && manifest
                                     .entries()
                                     .iter()
-                                    .all(|e| retained.contains(&e.object_identity()))
+                                    .any(|e| retained.contains(&e.object_identity()))
                         }));
             if kept {
                 continue;

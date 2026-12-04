@@ -1244,10 +1244,32 @@ fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active
             vec![("100644", "live.txt".to_owned(), b_live)],
         );
         let c_live = write_commit(&git_dir, format, t_live, &[], "live", 10);
+        let b_ephemeral = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            b"ephemeral-branch-payload-sharing-microsegment\n",
+        );
+        let t_ephemeral = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", "ephemeral.txt".to_owned(), b_ephemeral)],
+        );
+        let c_ephemeral = write_commit(&git_dir, format, t_ephemeral, &[], "ephemeral", 11);
         fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
+        fs::write(
+            git_dir.join("refs/heads/ephemeral"),
+            format!("{c_ephemeral}\n"),
+        )
+        .expect("ephemeral");
         seed_node(&node, &git_dir, b"maint-artifact-seed");
 
-        // Create LIVE RaptorQ protection and LIVE current-head compaction files.
+        // Create LIVE RaptorQ protection covering BOTH `main` and `ephemeral`
+        // objects inside the same microsegment, then delete `refs/heads/ephemeral`
+        // so the `.rq` bundle holds a mix of retained (`b_live`) and unreachable
+        // (`b_ephemeral`) objects. GC must keep the `.rq` bundle whenever ANY
+        // covered object remains retained.
         let prot = node
             .runtime()
             .block_on(node.protect_raptorq_microsegments_in(
@@ -1256,6 +1278,26 @@ fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active
             ))
             .expect("protect live closure");
         assert!(prot.microsegments_created >= 1);
+
+        let del_sess = LoopbackReceiveSession::authenticated(
+            OWNER,
+            IdempotencyKey::new(b"delete-ephemeral-branch-for-partial-rq".to_vec()).unwrap(),
+        );
+        let _ = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &del_sess,
+                &[RefCommand {
+                    name: RefName::try_new(b"refs/heads/ephemeral").unwrap(),
+                    expected_old: ExpectedOld::Exactly(c_ephemeral),
+                    proposed_new: ProposedNew::Delete,
+                    force: false,
+                }],
+                Default::default(),
+            ))
+            .expect("delete ephemeral branch");
+
         let comp = node
             .runtime()
             .block_on(node.compact_segments_in(
@@ -1267,6 +1309,22 @@ fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active
             ))
             .expect("compact live closure");
         assert!(comp.output_segments >= 1);
+
+        // Plant a symlink inside `staging/` pointing to an external directory
+        // outside the node; GC must unlink only the symlink without traversing
+        // into or deleting external target files.
+        #[cfg(unix)]
+        let (staging_symlink, external_precious_file) = {
+            let ext_dir = scratch.0.join("external_precious_dir");
+            fs::create_dir_all(&ext_dir).expect("ext dir");
+            let ext_file = ext_dir.join("precious.txt");
+            fs::write(&ext_file, b"must-never-be-deleted-via-symlink\n").expect("ext file");
+            let staging_dir = scratch.0.join("node").join("staging");
+            fs::create_dir_all(&staging_dir).expect("staging dir");
+            let link = staging_dir.join(".fg-bundle-external-link");
+            std::os::unix::fs::symlink(&ext_dir, &link).expect("create staging symlink");
+            (link, ext_file)
+        };
 
         // Plant obsolete maintenance debris:
         // 1. Orphaned `.rq` file with no valid retained manifest.
@@ -1292,7 +1350,9 @@ fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active
         assert!(dry.superseded_cache_entries >= 3);
         assert!(stale_rq.exists() && stale_gen.exists() && stale_seg.exists());
 
-        // Apply removes the 3 stale artifacts while preserving live `.rq` and live compaction!
+        // Apply removes the 3 stale artifacts and unreachable ephemeral objects
+        // while preserving the mixed live `.rq` bundle, live compaction, and
+        // external symlink target!
         let applied = node
             .runtime()
             .block_on(node.run_gc_in(
@@ -1308,8 +1368,19 @@ fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active
         assert!(!stale_rq.exists());
         assert!(!stale_gen.exists());
         assert!(!stale_seg.exists());
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&staging_symlink).is_err(),
+                "stray staging symlink itself should be unlinked"
+            );
+            assert!(
+                external_precious_file.exists(),
+                "GC must NEVER follow staging symlinks into external directories"
+            );
+        }
 
-        // Prove the LIVE `.rq` bundle survived GC by deleting `b_live` and repairing it!
+        // Prove the mixed LIVE `.rq` bundle survived GC by deleting `b_live` and repairing it!
         fs::remove_file(node.local_object_file_path(b_live)).expect("delete b_live");
         let repaired = node
             .runtime()
