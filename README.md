@@ -1312,6 +1312,17 @@ context exits 0; bounded partial context reports its omissions and exits 3.
 See [the command and limits](docs/AGENT_CONTEXT_COMMAND.md) for setup, byte-safe
 selectors, exact-head preconditions and the JSON evidence contract.
 
+Native durable tasks can now retain source context in their original claim:
+`fg agent task native prepare-claim --context-spec` reads existing strict source
+indexes under explicitly granted read operations, then saves the ContextPacket,
+source/index/span/omission evidence, operator selection and fixed limits in the
+private request. Those identities bind the claim plan and later patch candidate.
+`fg agent task native context` verifies the original request/run pins and reads
+that saved observation after restart, expiry or source advancement without
+reissuing source reads. Existing requests without context remain compatible.
+See [native task source context](docs/NATIVE_AGENT_TASK_CONTEXT.md) for the bounded
+selection profile, combined preparation/patch budget, and verification scope.
+
 `fg agent task show` now reads an exact task through the concrete Beads adapter
 and binds its observation to a native authenticated repository head. It exposes
 an unclaimed-task snapshot when the row supports one, preserves stored claim

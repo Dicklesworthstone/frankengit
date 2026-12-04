@@ -2,7 +2,10 @@
 //! Hosts supply independent source-read authorization. Credential sponsorship is
 //! bound to that read credential, while trusted-local sponsorship is explicit
 //! operator attribution. These profiles create no durable run or write right.
+mod native_run;
 mod render;
+
+pub use native_run::retain_agent_context_for_run;
 
 use super::{
     AgentContextRead, AgentContextReadError, AgentContextSelection, AgentSourceContext,

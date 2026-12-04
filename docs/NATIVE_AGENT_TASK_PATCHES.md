@@ -43,6 +43,17 @@ amount granted above those minimums. A started attempt that later fails keeps
 that charge. The CLI grants only byte and CPU grades; the typed candidate
 lifecycle refuses returnable resource grades it cannot retain through work.
 
+When the original request includes [retained source context](NATIVE_AGENT_TASK_CONTEXT.md),
+add `read_derived_generation` to the grant and include its fixed preparation
+allowance. For the CLI's one-packet context profile, the combined minimum is
+**428,867,584 bytes (409 MiB)** and **60,000,000 CPU microseconds**. Add
+`--context-spec /absolute/private-context.json` to `prepare-claim`. The candidate
+input already binds the original request, so it also binds that context's source
+bytes, generations, spans, selection and omissions. Patch preparation validates
+the retained acquisition profile; it does not reacquire context or replenish the
+budget. The preparation allowance is retained outside the effect journal and is
+not a measurement or a complete controller spend ledger.
+
 An existing planning-only claim cannot add a missing operation or enlarge its
 budget. Release it and prepare a new explicitly granted claim. The new request
 must retain its own original run and source pins.

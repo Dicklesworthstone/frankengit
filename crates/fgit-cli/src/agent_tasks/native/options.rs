@@ -43,7 +43,9 @@ pub(super) enum Action {
         lifetime_secs: u64,
         approval: Digest,
         request_file: PathBuf,
+        context_spec: Option<PathBuf>,
     },
+    Context(OriginalRequest),
     Claim(OriginalRequest),
     RecoverClaim(OriginalRequest),
     PreparePatch {
@@ -91,6 +93,7 @@ impl Action {
             Self::Show { .. } => "show",
             Self::Situation { .. } => "situation",
             Self::PrepareClaim { .. } => "prepare-claim",
+            Self::Context(_) => "context",
             Self::Claim(_) => "claim",
             Self::RecoverClaim(_) => "recover-claim",
             Self::PreparePatch { .. } => "prepare-patch",
@@ -260,7 +263,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     .map_err(|error| error.to_string())?,
             ),
             request_file: absolute(required("--request-file")?, "request file")?,
+            context_spec: flags
+                .get("--context-spec")
+                .map(|path| absolute(path, "context specification"))
+                .transpose()?,
         },
+        "context" => Action::Context(original()?),
         "claim" => Action::Claim(original()?),
         "recover-claim" => Action::RecoverClaim(original()?),
         "prepare-patch" => Action::PreparePatch {
@@ -360,8 +368,9 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--lease-secs",
             "--approval-root",
             "--request-file",
+            "--context-spec",
         ]),
-        "claim" | "recover-claim" => {
+        "context" | "claim" | "recover-claim" => {
             Ok(&["--request-file", "--expected-request", "--expected-run"])
         }
         "prepare-patch" => Ok(&[

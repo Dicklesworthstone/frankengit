@@ -176,6 +176,20 @@ pub(super) fn request(value: &NativeTaskClaimRequest, file: &Path) -> Value {
         ("file", text(file.to_string_lossy())),
         ("request_id", text(hex(&value.request_id()))),
         ("expected_run", text(hex(&value.expected_run()))),
+        (
+            "context_packet_count",
+            number(value.context_packet_count() as u64),
+        ),
+        (
+            "context_packet_ids",
+            Value::Array(
+                value
+                    .context_packet_ids()
+                    .iter()
+                    .map(|id| text(hex(id)))
+                    .collect(),
+            ),
+        ),
         ("before_position", position(value.before_position())),
         ("claimed_position", position(value.claimed_position())),
         (

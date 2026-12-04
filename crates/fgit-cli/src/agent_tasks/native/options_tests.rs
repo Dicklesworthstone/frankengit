@@ -233,10 +233,12 @@ fn explicit_prepare_preserves_exact_authority_pins_scope_budgets_and_destination
         lifetime_secs,
         approval,
         request_file,
+        context_spec,
     } = options.action
     else {
         panic!("prepare action")
     };
+    assert!(context_spec.is_none());
     assert_eq!(
         expected,
         NativeTaskPosition {
@@ -901,4 +903,41 @@ fn situation_effect_inventory_requires_all_independent_pins_and_accepts_anchored
         ],
     );
     assert!(parse(&recover).is_err());
+}
+
+#[test]
+fn source_context_is_explicit_at_preparation_and_read_only_at_recovery() {
+    let mut args = prepare();
+    add(&mut args, &["--context-spec", "/private/context.json"]);
+    let Action::PrepareClaim { context_spec, .. } = parse(&args).unwrap().action else {
+        panic!("preparation")
+    };
+    assert_eq!(
+        context_spec.unwrap(),
+        PathBuf::from("/private/context.json")
+    );
+    assert!(parse(&replace(&args, "--context-spec", "relative.json")).is_err());
+    let context = recovery("context");
+    assert!(matches!(
+        parse(&context).unwrap().action,
+        Action::Context(_)
+    ));
+    for required in [
+        "--trusted-local",
+        "--request-file",
+        "--expected-request",
+        "--expected-run",
+    ] {
+        assert!(parse(&without(&context, required)).is_err(), "{required}");
+    }
+    for (flag, value) in [
+        ("--context-spec", "/private/replacement.json"),
+        ("--allow-operations", "publish_ref_transaction"),
+        ("--budget-bytes", "1000000000"),
+        ("--lease-secs", "1000"),
+    ] {
+        let mut changed = context.clone();
+        add(&mut changed, &[flag, value]);
+        assert!(parse(&changed).is_err(), "{flag}");
+    }
 }

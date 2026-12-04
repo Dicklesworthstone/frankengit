@@ -9,7 +9,11 @@ plan, task persistence, and activation checks.
 A claimed task can also prepare and durably retain a real Git patch candidate.
 See [Native task patch candidates](NATIVE_AGENT_TASK_PATCHES.md) for the
 `prepare-patch` and `recover-patch` commands, independent path grants, one-attempt
-budget lifecycle, and exact original-outcome recovery.
+budget lifecycle, and exact original-outcome recovery. Optional
+[source context for native tasks](NATIVE_AGENT_TASK_CONTEXT.md) binds real indexed
+source and its generation/span/omission evidence into that same original claim
+and later candidate. The `context` command inspects the saved observation using
+the original request/run pins.
 
 Each explicitly selected private directory holds **one task** in
 `task.journal`. Native tasks are separate from Beads. They do not update a Beads
@@ -44,10 +48,11 @@ Task text cannot supply or widen them. Sponsorship is local operator
 attribution; this interface does not authenticate a remote account or mint a
 bearer credential.
 
-The source repository is authenticated through the selected native node. A
-task situation includes the actual journal generation. The nine other
-situation components are explicitly `not_configured` in this profile. It does
-not invent source graphs, test results, peer activity, or obligation receipts.
+The source repository is authenticated through the selected native node. The
+claim's coordination situation includes the actual journal generation. Its nine
+other situation components remain explicitly `not_configured`. Optional retained
+ContextPackets enter the plan directly; they do not invent source-graph,
+test-result, peer-activity, or obligation collectors.
 One-task eligibility and the plan's declared conflict surface do not establish
 exclusive ownership of files across other task directories or controllers.
 
@@ -74,7 +79,8 @@ The operation-specific inputs are:
 | --- | --- |
 | `create` | `--definition /absolute/task-definition.json` |
 | `show` | Optional exact prefix: `--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX` |
-| `prepare-claim` | The three exact prefix flags, `--expected-generation HEX`, `--allow-operations CLASS,CLASS`, `--budget-bytes N`, `--budget-cpu-micros N`, `--lease-secs N`, `--approval-root HEX`, and `--request-file /absolute/original-request` |
+| `prepare-claim` | The three exact prefix flags, `--expected-generation HEX`, `--allow-operations CLASS,CLASS`, `--budget-bytes N`, `--budget-cpu-micros N`, `--lease-secs N`, `--approval-root HEX`, and `--request-file /absolute/original-request`; optional `--context-spec /absolute/private-context.json` |
+| `context` | `--request-file /absolute/original-request --expected-request HEX --expected-run HEX`; reads the retained original context without repeating retrieval |
 | `claim` | `--request-file /absolute/original-request --expected-request HEX --expected-run HEX` |
 | `release` | The same request/run pins and `--disposition open` or `--disposition rework` |
 
@@ -84,6 +90,15 @@ exactly the chosen classes and finite budgets. The preparation command reports
 the request and complete-run commitments needed by the subsequent commands.
 The approval root is an operator-supplied commitment to retained approval
 evidence; this command does not independently authenticate an external approver.
+
+`--context-spec` additionally requires explicit `read_canonical_object` and
+`read_derived_generation` grants, existing strict source indexes, and a 25 MiB /
+30,000,000 CPU-microsecond preparation allowance. Source bytes, native lineage,
+operator selection, limits and omissions are saved in the private `FGTREQ02`
+request. Requests without context keep the original `FGTREQ01` encoding and plan
+identities. See the [context guide](NATIVE_AGENT_TASK_CONTEXT.md) for the JSON
+specification, combined patch budget, and passive inspection after expiry or
+source advancement.
 
 Every command also accepts `--object-format sha1|sha256` (default `sha1`) and
 `--max-output-bytes N` (default 262,144, range 65,536–1,048,576). The object format
