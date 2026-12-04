@@ -124,7 +124,11 @@ pub(super) fn build(
             })
             .collect(),
     );
-    let plan = AgentChangePlan::build(&pulse, run, &[], spec)
+    // Reconstruct only with the original authenticated run. Retained source
+    // packets change the plan/claim identity; legacy empty-context plans keep
+    // their original identity through recovery and release.
+    let contexts = request.context_packets(run)?;
+    let plan = AgentChangePlan::build(&pulse, run, &contexts, spec)
         .map_err(|_| NativeTaskRefusal::Control("plan"))?;
     let evidence = digest(&request.origin);
     let application = before
