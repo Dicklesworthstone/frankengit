@@ -2665,7 +2665,12 @@ fn find_inline_assembly_construct(text: &str) -> Option<String> {
 }
 
 fn check_manifests(root: &Path, report: &mut Report) {
-    let allowed = load_allowed_dependency_patterns(root, report);
+    check_duplicate_active_dependency_patterns(root, report);
+    let allowed_rules = load_allowed_dependency_rules(root, report);
+    let allowed = allowed_rules
+        .iter()
+        .map(|rule| rule.crate_pattern.clone())
+        .collect::<Vec<_>>();
     let workspace_manifests = workspace_manifest_paths(root, report)
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -2691,13 +2696,19 @@ fn check_manifests(root: &Path, report: &mut Report) {
         }
 
         for dependency in manifest_dependency_names(&text) {
-            if !allowed
-                .iter()
-                .any(|pattern| dependency_pattern_matches(pattern, &dependency))
-            {
-                report.error(format!(
-                    "unregistered Cargo dependency `{dependency}` in {display}; add an explicit active allow row to registries/dependency_policy.tsv"
-                ));
+            match governing_allowed_dependency_rule(&allowed_rules, &dependency) {
+                None => {
+                    report.error(format!(
+                        "unregistered Cargo dependency `{dependency}` in {display}; add an explicit active allow row to registries/dependency_policy.tsv"
+                    ));
+                }
+                Some(rule) if !decision_permits_direct_manifest_dependency(&rule.decision) => {
+                    report.error(format!(
+                        "direct Cargo dependency `{dependency}` in {display} is governed only by transitive row `{}` (`{}`); promote it to `allow_direct_first_party` in registries/dependency_policy.tsv or remove the direct manifest edge",
+                        rule.id, rule.decision
+                    ));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -3733,6 +3744,7 @@ fn load_active_dependency_policies(root: &Path) -> Result<Vec<ActiveDependencyPo
     let text = fs::read_to_string(root.join("registries/dependency_policy.tsv"))
         .map_err(|error| format!("cannot read dependency policy registry: {error}"))?;
     let mut policies = Vec::new();
+    let mut seen_patterns = BTreeMap::<String, String>::new();
     for (line_number, line) in text.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') || line.starts_with("id\t") {
             continue;
@@ -3746,6 +3758,14 @@ fn load_active_dependency_policies(root: &Path) -> Result<Vec<ActiveDependencyPo
             ));
         }
         if fields[9] == "active" {
+            if let Some(previous_id) =
+                seen_patterns.insert(fields[1].to_owned(), fields[0].to_owned())
+            {
+                return Err(format!(
+                    "duplicate active dependency policy crate_pattern `{}` on rows `{previous_id}` and `{}`; consolidate into one governing row",
+                    fields[1], fields[0]
+                ));
+            }
             policies.push(ActiveDependencyPolicy {
                 id: fields[0].to_owned(),
                 crate_pattern: fields[1].to_owned(),
@@ -5911,13 +5931,20 @@ fn is_hex_digest(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn load_allowed_dependency_patterns(root: &Path, report: &mut Report) -> Vec<String> {
+#[derive(Debug, Clone)]
+struct AllowedDependencyRule {
+    id: String,
+    crate_pattern: String,
+    decision: String,
+}
+
+fn load_allowed_dependency_rules(root: &Path, report: &mut Report) -> Vec<AllowedDependencyRule> {
     let path = root.join("registries/dependency_policy.tsv");
     let Ok(text) = fs::read_to_string(&path) else {
         report.error("cannot read dependency policy registry");
         return Vec::new();
     };
-    let mut patterns = Vec::new();
+    let mut rules = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with('#') || line.starts_with("id\t") {
             continue;
@@ -5929,10 +5956,61 @@ fn load_allowed_dependency_patterns(root: &Path, report: &mut Report) -> Vec<Str
         let decision = fields[3];
         let status = fields[9];
         if status == "active" && decision.starts_with("allow") {
-            patterns.push(fields[1].to_owned());
+            rules.push(AllowedDependencyRule {
+                id: fields[0].to_owned(),
+                crate_pattern: fields[1].to_owned(),
+                decision: decision.to_owned(),
+            });
         }
     }
-    patterns
+    rules
+}
+
+fn governing_allowed_dependency_rule<'a>(
+    rules: &'a [AllowedDependencyRule],
+    dependency: &str,
+) -> Option<&'a AllowedDependencyRule> {
+    rules
+        .iter()
+        .filter(|rule| dependency_pattern_matches(&rule.crate_pattern, dependency))
+        .min_by(|left, right| {
+            let left_exact = left.crate_pattern == dependency;
+            let right_exact = right.crate_pattern == dependency;
+            right_exact
+                .cmp(&left_exact)
+                .then_with(|| right.crate_pattern.len().cmp(&left.crate_pattern.len()))
+                .then_with(|| left.id.cmp(&right.id))
+        })
+}
+
+fn decision_permits_direct_manifest_dependency(decision: &str) -> bool {
+    decision.starts_with("allow") && !decision.starts_with("allow_transitive_")
+}
+
+fn check_duplicate_active_dependency_patterns(root: &Path, report: &mut Report) {
+    let path = root.join("registries/dependency_policy.tsv");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let mut active_by_pattern = BTreeMap::<String, (String, usize)>::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let Some(fields) = dependency_policy_fields(line) else {
+            continue;
+        };
+        if fields[9] != "active" {
+            continue;
+        }
+        let id = fields[0];
+        let pattern = fields[1];
+        if let Some((previous_id, previous_line)) =
+            active_by_pattern.insert(pattern.to_owned(), (id.to_owned(), line_index + 1))
+        {
+            report.error(format!(
+                "registries/dependency_policy.tsv:{}: duplicate active crate_pattern `{pattern}` on `{id}` shadows/collides with `{previous_id}` (line {previous_line}); consolidate into a single active governing row",
+                line_index + 1
+            ));
+        }
+    }
 }
 
 fn dependency_pattern_matches(pattern: &str, dependency: &str) -> bool {
@@ -6169,6 +6247,7 @@ fn check_dependency_policy_rationale_versions(root: &Path, report: &mut Report) 
             .insert(package.version.clone());
     }
 
+    check_duplicate_active_dependency_patterns(root, report);
     for (line_index, line) in policy_text.lines().enumerate() {
         let Some(fields) = dependency_policy_fields(line) else {
             continue;
@@ -6183,8 +6262,7 @@ fn check_dependency_policy_rationale_versions(root: &Path, report: &mut Report) 
             continue;
         }
         if scope == "production"
-            && decision.starts_with("allow_")
-            && decision != "allow_by_audit"
+            && (decision == "allow" || decision.starts_with("allow_"))
             && pattern != "std"
         {
             let matches_lock = packages
@@ -8935,6 +9013,178 @@ impl CanonicalBody for EvidenceRecordBody {
         assert!(
             permitted.errors.is_empty(),
             "1:1 negative-evidence parity must pass: {:?}",
+            permitted.errors
+        );
+    }
+
+    #[test]
+    fn duplicate_active_dependency_patterns_fail_closed_instead_of_silently_shadowing() {
+        let workspace = fixture_workspace("admitted");
+        let registries_dir = workspace.root.join("registries");
+        fs::create_dir_all(&registries_dir).expect("create registries dir");
+
+        // Planted negative: two active rows declare the same exact crate_pattern `asupersync`.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-001\tasupersync\tproduction\tallow_transitive_admitted_runtime\tconcurrency\tasupersync_0.4.9_transitive_direct_parent_asupersync\tresolved_none\tledgered\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-257\tasupersync\tproduction\tallow_direct_first_party\tcrypto\tdirect first-party duplicate\tresolved_none\tledgered\tno_ffi\tactive\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write duplicate active dependency_policy.tsv");
+
+        let mut refused = Report::new();
+        check_duplicate_active_dependency_patterns(&workspace.root, &mut refused);
+        assert_error(
+            &refused,
+            "duplicate active crate_pattern `asupersync` on `DEP-257` shadows/collides with `DEP-001`",
+        );
+        let loader_err = load_active_dependency_policies(&workspace.root)
+            .expect_err("duplicate active crate_pattern must fail closed in active policy loader");
+        assert!(
+            loader_err.contains("duplicate active dependency policy crate_pattern `asupersync`"),
+            "unexpected loader error: {loader_err}"
+        );
+
+        // Near-identical permitted twin: consolidate into DEP-001 and mark DEP-257 rejected.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-001\tasupersync\tproduction\tallow_direct_first_party\tconcurrency\tdirect first-party admission; asupersync_0.4.9_transitive_direct_parent_asupersync\tresolved_none\tledgered\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-257\tasupersync\tproduction\tallow_direct_first_party\tcrypto\tconsolidated into DEP-001\tresolved_none\tledgered\tno_ffi\trejected\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write consolidated dependency_policy.tsv");
+
+        let mut permitted = Report::new();
+        check_duplicate_active_dependency_patterns(&workspace.root, &mut permitted);
+        assert!(
+            permitted.errors.is_empty(),
+            "consolidated single active row must pass: {:?}",
+            permitted.errors
+        );
+        assert_eq!(
+            load_active_dependency_policies(&workspace.root)
+                .expect("consolidated policies must load")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn direct_manifest_dependency_governed_only_by_transitive_row_is_refused() {
+        let workspace = fixture_workspace("admitted");
+        let registries_dir = workspace.root.join("registries");
+        fs::create_dir_all(&registries_dir).expect("create registries dir");
+
+        // The admitted fixture workspace declares `asupersync` directly in Cargo.toml
+        // and crates/fgit-runtime/Cargo.toml. Allowing it only via `allow_transitive_*`
+        // must fail closed in `check_manifests`.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-001\tasupersync\tproduction\tallow_transitive_admitted_runtime\tconcurrency\tasupersync_0.4.9_transitive_direct_parent_asupersync\tresolved_none\tledgered\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-013\tfgit-*\tproduction\tallow_first_party\tarchitecture\tfirst-party\tworkspace_pinned\tmust_forbid_first_party_unsafe\tno_ffi\tactive\tabsent\tabsent\n",
+            ),
+        )
+        .expect("write transitive-only dependency_policy.tsv");
+
+        let mut refused = Report::new();
+        check_manifests(&workspace.root, &mut refused);
+        assert_error(
+            &refused,
+            "direct Cargo dependency `asupersync` in crates/fgit-runtime/Cargo.toml is governed only by transitive row `DEP-001` (`allow_transitive_admitted_runtime`)",
+        );
+
+        // Near-identical permitted twin: promote DEP-001 to `allow_direct_first_party`.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-001\tasupersync\tproduction\tallow_direct_first_party\tconcurrency\tdirect first-party admission; asupersync_0.4.9_transitive_direct_parent_asupersync\tresolved_none\tledgered\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-013\tfgit-*\tproduction\tallow_first_party\tarchitecture\tfirst-party\tworkspace_pinned\tmust_forbid_first_party_unsafe\tno_ffi\tactive\tabsent\tabsent\n",
+            ),
+        )
+        .expect("write direct-admitted dependency_policy.tsv");
+
+        let mut permitted = Report::new();
+        check_manifests(&workspace.root, &mut permitted);
+        assert!(
+            permitted.errors.is_empty(),
+            "direct-admitted dependency must pass check_manifests: {:?}",
+            permitted.errors
+        );
+    }
+
+    #[test]
+    fn live_dependency_policy_has_no_shadowing_direct_transitive_edges_or_phantom_rows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut report = Report::new();
+        check_duplicate_active_dependency_patterns(root, &mut report);
+        check_manifests(root, &mut report);
+        check_dependency_policy_rationale_versions(root, &mut report);
+        assert!(
+            report.errors.is_empty(),
+            "live repository dependency policy must pass with zero shadowing, transitive-only direct deps, or phantom rows: {:?}",
+            report.errors
+        );
+        let policies =
+            load_active_dependency_policies(root).expect("live active dependency policies load");
+        assert!(
+            !policies.is_empty(),
+            "live active dependency policies must be non-empty"
+        );
+    }
+
+    #[test]
+    fn active_production_allow_by_audit_matching_zero_lock_packages_is_refused() {
+        let workspace = fixture_workspace("admitted");
+        let registries_dir = workspace.root.join("registries");
+        fs::create_dir_all(&registries_dir).expect("create registries dir");
+
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-004\tpure-rust-crypto\tproduction\tallow_by_audit\tcrypto\tphantom placeholder\texact\tledgered\tno_ffi\tactive\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write phantom allow_by_audit dependency_policy.tsv");
+
+        let mut refused = Report::new();
+        check_dependency_policy_rationale_versions(&workspace.root, &mut refused);
+        assert_error(
+            &refused,
+            "active production allow row `DEP-004` (`pure-rust-crypto`) matches zero packages in Cargo.lock",
+        );
+
+        // Near-identical permitted twin: mark the phantom placeholder `specified`.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-004\tpure-rust-crypto\tproduction\tallow_by_audit\tcrypto\tphantom placeholder\texact\tledgered\tno_ffi\tspecified\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write specified dependency_policy.tsv");
+
+        let mut permitted = Report::new();
+        check_dependency_policy_rationale_versions(&workspace.root, &mut permitted);
+        assert!(
+            permitted.errors.is_empty(),
+            "specified zero-match row must pass: {:?}",
             permitted.errors
         );
     }

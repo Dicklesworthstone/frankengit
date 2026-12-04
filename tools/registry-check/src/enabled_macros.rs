@@ -700,6 +700,7 @@ fn load_surface_rows(root: &Path) -> Result<Vec<SurfaceRow>, String> {
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut rows = Vec::new();
+    let mut seen_patterns = BTreeMap::<String, String>::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with('#') || line.starts_with("id\t") {
             continue;
@@ -712,6 +713,13 @@ fn load_surface_rows(root: &Path) -> Result<Vec<SurfaceRow>, String> {
         };
         if fields[9] != "active" {
             continue;
+        }
+        if let Some(previous_id) = seen_patterns.insert(fields[1].to_owned(), fields[0].to_owned())
+        {
+            return Err(format!(
+                "duplicate active dependency registry crate_pattern `{}` on rows `{previous_id}` and `{}`; consolidate into a single active row",
+                fields[1], fields[0]
+            ));
         }
         let build_script = SurfaceState::parse(fields[10]).ok_or_else(|| {
             format!(
