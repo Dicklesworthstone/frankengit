@@ -398,8 +398,13 @@ fn real_source_and_pr_tools_preserve_bytes_snapshots_and_independent_grants() {
         );
         assert_eq!(result(&search)["count"], json::number(1));
         assert_eq!(result(&search)["complete"], Value::Bool(true));
-        assert_eq!(result(&search)["snapshot_token"], result(&pr)["snapshot_token"]);
-        let Value::Array(found) = &result(&search)["pull_requests"] else { panic!("search rows") };
+        assert_eq!(
+            result(&search)["snapshot_token"],
+            result(&pr)["snapshot_token"]
+        );
+        let Value::Array(found) = &result(&search)["pull_requests"] else {
+            panic!("search rows")
+        };
         assert_eq!(found[0], result(&pr)["pull_request"]);
         let no_match = invoke(
             &mut server,

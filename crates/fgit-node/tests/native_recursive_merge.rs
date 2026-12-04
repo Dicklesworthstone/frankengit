@@ -305,7 +305,10 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                         &f,
                         style,
                         MergeProfile::RecursivePathMergeV1,
-                        PreparationLimits { max_objects: 1, ..Default::default() },
+                        PreparationLimits {
+                            max_objects: 1,
+                            ..Default::default()
+                        },
                     ),
                     Err(NodeWorkspaceRefusal::MergePreparation(
                         PreparationError::Budget("objects")
@@ -314,11 +317,19 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                 "virtual construction must consume the caller's aggregate object budget"
             );
             let prepared = prepare(
-                &f, style, MergeProfile::RecursivePathMergeV1, Default::default(),
-            ).unwrap();
+                &f,
+                style,
+                MergeProfile::RecursivePathMergeV1,
+                Default::default(),
+            )
+            .unwrap();
             let repeated = prepare(
-                &f, style, MergeProfile::RecursivePathMergeV1, Default::default(),
-            ).unwrap();
+                &f,
+                style,
+                MergeProfile::RecursivePathMergeV1,
+                Default::default(),
+            )
+            .unwrap();
             assert_eq!(prepared.source_head, before.basis().id());
             assert_eq!(prepared.subject, f.subject);
             assert_eq!(prepared.outcome, repeated.outcome);
@@ -331,7 +342,10 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
             let MergePreparation::Clean(plan) = prepared.outcome else {
                 panic!("the merged base makes both independent reverts unambiguous");
             };
-            let evidence = plan.recursive_base.as_ref().expect("explicit recursive receipt");
+            let evidence = plan
+                .recursive_base
+                .as_ref()
+                .expect("explicit recursive receipt");
             assert_eq!(evidence.bases, f.bases);
             assert_eq!(evidence.tree, f.virtual_tree);
             assert_eq!(plan.base, f.bases[0]);
@@ -339,7 +353,9 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
             assert!(f.node.read_git_object(plan.commit).is_err());
             assert!(f.node.read_git_object(f.virtual_tree).is_err());
             assert!(
-                plan.objects.iter().all(|object| object.id != f.virtual_tree),
+                plan.objects
+                    .iter()
+                    .all(|object| object.id != f.virtual_tree),
                 "virtual-only objects must not leak into the candidate closure"
             );
             let parents = match style {
@@ -361,21 +377,30 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                 merge_commit: plan.commit,
             };
             let request = f.node.request_context();
-            let inspected = f.node.runtime().block_on(f.node.inspect_pull_request_bundle_in(
-                &request,
-                &f.subject,
-                CandidateBinding { merge_base: plan.base, commit: plan.commit },
-                &bundle,
-                &RefVisibility::new(),
-                &Default::default(),
-            )).unwrap();
+            let inspected = f
+                .node
+                .runtime()
+                .block_on(f.node.inspect_pull_request_bundle_in(
+                    &request,
+                    &f.subject,
+                    CandidateBinding {
+                        merge_base: plan.base,
+                        commit: plan.commit,
+                    },
+                    &bundle,
+                    &RefVisibility::new(),
+                    &Default::default(),
+                ))
+                .unwrap();
             assert_eq!(inspected.parents, parents);
             assert_eq!(inspected.candidate_commit_body, expected_body);
             assert_eq!(snapshot(&f.node).basis(), before.basis());
             let actor = PrincipalId::from_bytes([2; 16]);
             let expected_version = ExpectedVersion::Exactly(AggregateVersion::FIRST);
-            let accepted = f.node.runtime().block_on(
-                f.node.apply_merge_bundle_with_method_durable_in(
+            let accepted = f
+                .node
+                .runtime()
+                .block_on(f.node.apply_merge_bundle_with_method_durable_in(
                     &request,
                     actor,
                     b"land-recursive",
@@ -384,8 +409,8 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                     &merge,
                     &bundle,
                     method,
-                ),
-            ).unwrap();
+                ))
+                .unwrap();
             committed(&accepted.1);
             let after = snapshot(&f.node);
             assert_eq!(
@@ -393,20 +418,30 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                 before.basis().generation().get() + 1
             );
             assert_eq!(after.snapshot().refs[&f.subject.target_ref], plan.commit);
-            assert_eq!(after.snapshot().refs[&f.subject.source_ref], f.subject.source_tip);
-            assert_eq!(after.snapshot().outbox.len(), before.snapshot().outbox.len() + 1);
+            assert_eq!(
+                after.snapshot().refs[&f.subject.source_ref],
+                f.subject.source_tip
+            );
+            assert_eq!(
+                after.snapshot().outbox.len(),
+                before.snapshot().outbox.len() + 1
+            );
             assert_ne!(
                 after.basis().body().forge_position_root,
                 before.basis().body().forge_position_root
             );
-            assert_eq!(f.node.read_git_object(plan.commit).unwrap().payload(), expected_body);
+            assert_eq!(
+                f.node.read_git_object(plan.commit).unwrap().payload(),
+                expected_body
+            );
             assert!(f.node.read_git_object(f.virtual_tree).is_err());
             f.node.shutdown().unwrap();
             let mut reopened = OneNode::open_existing(config(&scratch.0, format)).unwrap();
             reopened.bring_into_service(HeadGeneration::FIRST).unwrap();
             let request = reopened.request_context();
-            let retry = reopened.runtime().block_on(
-                reopened.apply_merge_bundle_with_method_durable_in(
+            let retry = reopened
+                .runtime()
+                .block_on(reopened.apply_merge_bundle_with_method_durable_in(
                     &request,
                     actor,
                     b"land-recursive",
@@ -415,11 +450,14 @@ fn recursive_criss_cross_preserves_both_reverts_and_publishes_with_real_ancestry
                     &merge,
                     &[],
                     method,
-                ),
-            ).unwrap();
+                ))
+                .unwrap();
             assert_eq!(retry, accepted);
             assert_eq!(snapshot(&reopened).basis(), after.basis());
-            assert_eq!(reopened.read_git_object(plan.commit).unwrap().payload(), expected_body);
+            assert_eq!(
+                reopened.read_git_object(plan.commit).unwrap().payload(),
+                expected_body
+            );
             reopened.shutdown().unwrap();
         }
     }

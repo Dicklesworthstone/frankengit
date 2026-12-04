@@ -48,7 +48,12 @@ fn exact_old_target_absence_and_raw_byte_names_are_distinct_in_both_hash_domains
         assert!(parse(&args, format).is_err());
         args.insert("expect_no_default".into(), Value::Bool(true));
         assert!(parse(&args, format).unwrap().expected_head.is_none());
-        for bad in [Value::Bool(false), Value::Null, text("true"), json::number(1)] {
+        for bad in [
+            Value::Bool(false),
+            Value::Null,
+            text("true"),
+            json::number(1),
+        ] {
             args.insert("expect_no_default".into(), bad);
             assert_eq!(
                 parse(&args, format).unwrap_err().code,
@@ -84,7 +89,11 @@ fn command_grammar_rejects_authority_overrides_wrong_domains_and_invalid_names()
         for value in [
             text("00".repeat(format.digest_len())),
             text("AB".repeat(format.digest_len())),
-            text("ab".repeat(if format == GitHashAlgorithm::Sha1 { 32 } else { 20 })),
+            text("ab".repeat(if format == GitHashAlgorithm::Sha1 {
+                32
+            } else {
+                20
+            })),
             text("latest"),
             Value::Null,
             json::number(1),
@@ -114,7 +123,10 @@ fn command_grammar_rejects_authority_overrides_wrong_domains_and_invalid_names()
         }
         let mut same_target = command(format);
         same_target.insert("reference".into(), text("refs/heads/main"));
-        assert!(parse(&same_target, format).is_ok(), "native admission owns same-target no-ops");
+        assert!(
+            parse(&same_target, format).is_ok(),
+            "native admission owns same-target no-ops"
+        );
     }
 }
 
@@ -125,14 +137,21 @@ fn tool_discovery_matches_registry_and_requires_exclusive_operand_encodings() {
         let schema = tool.schema.object().unwrap();
         let properties = schema["properties"].object().unwrap();
         let served: BTreeSet<_> = properties.keys().map(String::as_str).collect();
-        let declared: BTreeSet<_> = contract.input_fields.iter().map(|field| field.name).collect();
+        let declared: BTreeSet<_> = contract
+            .input_fields
+            .iter()
+            .map(|field| field.name)
+            .collect();
         assert_eq!(served, declared);
         assert_eq!(schema["additionalProperties"], Value::Bool(false));
         let Value::Array(required) = &schema["required"] else {
             panic!("required fields");
         };
         assert_eq!(
-            required.iter().map(|field| field.text().unwrap()).collect::<BTreeSet<_>>(),
+            required
+                .iter()
+                .map(|field| field.text().unwrap())
+                .collect::<BTreeSet<_>>(),
             contract
                 .input_fields
                 .iter()
@@ -154,10 +173,15 @@ fn tool_discovery_matches_registry_and_requires_exclusive_operand_encodings() {
         assert_eq!(choices.len(), count);
     }
     assert_eq!(
-        schema["properties"].object().unwrap()["expect_no_default"].object().unwrap()["const"],
+        schema["properties"].object().unwrap()["expect_no_default"]
+            .object()
+            .unwrap()["const"],
         Value::Bool(true)
     );
-    assert_eq!(find_tool(WRITE).unwrap().principal, PrincipalRequirement::OperatorBound);
+    assert_eq!(
+        find_tool(WRITE).unwrap().principal,
+        PrincipalRequirement::OperatorBound
+    );
 }
 
 #[test]
@@ -182,7 +206,10 @@ fn read_source_writes_default_administration_and_recovery_are_independent() {
                 args.push("--allow-default-branch-writes".into());
             }
             let mut options = parse_options(&args).unwrap();
-            let names: BTreeSet<_> = tools_for_options(&options).iter().map(|tool| tool.name).collect();
+            let names: BTreeSet<_> = tools_for_options(&options)
+                .iter()
+                .map(|tool| tool.name)
+                .collect();
             assert_eq!(names.contains(READ), read);
             assert_eq!(names.contains(WRITE), write);
             assert!(!options.outcomes);

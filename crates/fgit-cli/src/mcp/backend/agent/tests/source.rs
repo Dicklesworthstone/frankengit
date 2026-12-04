@@ -374,7 +374,10 @@ fn sponsored_source_tools_read_real_objects_and_indexes_in_both_formats() {
             &text(fixture.fixture.tip.to_string())
         );
         assert_eq!(field(&default, &["read_only"]), &Value::Bool(true));
-        assert_eq!(field(&default, &["transaction_created"]), &Value::Bool(false));
+        assert_eq!(
+            field(&default, &["transaction_created"]),
+            &Value::Bool(false)
+        );
         assert_eq!(
             super::super::super::default_branch::read(&backend, &Object::new())
                 .unwrap_err()

@@ -1,6 +1,6 @@
 //! Raw ref bytes stay exact through bounded parsing and source revalidation.
-use super::{ImportControl, LooseGitImportRefusal, read_packed_refs};
 use super::super::{CanonicalRefState, layout::SourceLayout};
+use super::{ImportControl, LooseGitImportRefusal, read_packed_refs};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RefusalCode};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -46,7 +46,13 @@ fn read(
     limit: usize,
 ) -> Result<BTreeMap<RefName, GitOid>, LooseGitImportRefusal> {
     let mut live = || true;
-    read_packed_refs(&root.0, format, limit, false, &ImportControl::new(&mut live))
+    read_packed_refs(
+        &root.0,
+        format,
+        limit,
+        false,
+        &ImportControl::new(&mut live),
+    )
 }
 
 #[test]
@@ -87,11 +93,7 @@ fn distinct_raw_names_share_the_original_limits_and_cancellation_boundary() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();
         let identity = oid(format);
-        let bytes = [
-            line(identity, FIRST, b"\n"),
-            line(identity, SECOND, b"\n"),
-        ]
-        .concat();
+        let bytes = [line(identity, FIRST, b"\n"), line(identity, SECOND, b"\n")].concat();
         fs::write(root.0.join("packed-refs"), &bytes).unwrap();
         assert_eq!(read(&root, format, 2).unwrap().len(), 2);
         assert!(matches!(
@@ -147,7 +149,11 @@ fn source_revalidation_compares_ref_bytes_without_lossy_name_collisions() {
         fs::create_dir_all(admin.join("objects")).unwrap();
         fs::create_dir(&checkout).unwrap();
         fs::write(checkout.join(".git"), b"gitdir: ../admin.git\n").unwrap();
-        fs::write(admin.join("HEAD"), [b"ref: ".as_slice(), FIRST, b"\n"].concat()).unwrap();
+        fs::write(
+            admin.join("HEAD"),
+            [b"ref: ".as_slice(), FIRST, b"\n"].concat(),
+        )
+        .unwrap();
         fs::write(admin.join("packed-refs"), line(oid(format), FIRST, b"\n")).unwrap();
         let mut live = || true;
         let control = ImportControl::new(&mut live);
@@ -165,7 +171,10 @@ fn source_revalidation_compares_ref_bytes_without_lossy_name_collisions() {
 
         // Both names have the same replacement-character rendering. Changing
         // only the invalid UTF-8 byte must still invalidate the source snapshot.
-        assert_eq!(String::from_utf8_lossy(FIRST), String::from_utf8_lossy(SECOND));
+        assert_eq!(
+            String::from_utf8_lossy(FIRST),
+            String::from_utf8_lossy(SECOND)
+        );
         fs::write(admin.join("packed-refs"), line(oid(format), SECOND, b"\n")).unwrap();
         assert!(matches!(
             layout.revalidate(format, 1, &selected, &control),

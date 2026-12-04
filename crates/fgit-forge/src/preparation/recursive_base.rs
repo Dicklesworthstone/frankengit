@@ -33,7 +33,12 @@ impl<S: MergeObjectSource> History<'_, S> {
         self.source.checkpoint()?;
         let tree = match node {
             Node::Original(id) => self.source.commit(id)?.tree,
-            Node::Virtual(index) => self.virtuals.get(index).ok_or(PreparationError::InvalidTree)?.tree,
+            Node::Virtual(index) => {
+                self.virtuals
+                    .get(index)
+                    .ok_or(PreparationError::InvalidTree)?
+                    .tree
+            }
         };
         if tree.is_zero() || tree.algorithm() != self.format {
             return Err(PreparationError::InvalidTree);
@@ -56,7 +61,9 @@ impl<S: MergeObjectSource> History<'_, S> {
         if self.virtuals.len() == limits.max_commits {
             return Err(PreparationError::Budget("virtual merge bases"));
         }
-        self.virtuals.try_reserve(1).map_err(|_| PreparationError::Budget("virtual merge-base allocation"))?;
+        self.virtuals
+            .try_reserve(1)
+            .map_err(|_| PreparationError::Budget("virtual merge-base allocation"))?;
         let node = Node::Virtual(self.virtuals.len());
         self.virtuals.push(VirtualNode { tree, parents });
         Ok(node)
@@ -71,21 +78,33 @@ impl<S: MergeObjectSource> CommitGraph for History<'_, S> {
         self.parents_with_order_hint(id).map(|(parents, _)| parents)
     }
 
-    fn parents_with_order_hint(&self, id: &Node) -> Result<(ParentSet<Node>, i64), MergeSourceError> {
+    fn parents_with_order_hint(
+        &self,
+        id: &Node,
+    ) -> Result<(ParentSet<Node>, i64), MergeSourceError> {
         self.source.checkpoint()?;
         match id {
             Node::Original(id) => {
-                let (parents, hint) = Graph { source: self.source, format: self.format }.parents_with_order_hint(id)?;
+                let (parents, hint) = Graph {
+                    source: self.source,
+                    format: self.format,
+                }
+                .parents_with_order_hint(id)?;
                 Ok((
                     match parents {
-                        ParentSet::Complete(parents) => ParentSet::Complete(parents.into_iter().map(Node::Original).collect()),
+                        ParentSet::Complete(parents) => {
+                            ParentSet::Complete(parents.into_iter().map(Node::Original).collect())
+                        }
                         ParentSet::ShallowBoundary => ParentSet::ShallowBoundary,
                     },
                     hint,
                 ))
             }
             Node::Virtual(index) => {
-                let node = self.virtuals.get(*index).ok_or(MergeSourceError::OutsideSelection)?;
+                let node = self
+                    .virtuals
+                    .get(*index)
+                    .ok_or(MergeSourceError::OutsideSelection)?;
                 Ok((ParentSet::Complete(node.parents.to_vec()), i64::MAX))
             }
         }
@@ -102,10 +121,23 @@ pub(super) fn select<H: MergeObjectSource, S: MergeObjectSource>(
     incoming: GitOid,
     work: &mut AncestryQueryWork,
 ) -> Result<RecursiveMergeBase, PreparationError> {
-    let mut history = History { source, format: planner.format, virtuals: Vec::new() };
-    let bases = query(&history, Node::Original(target), Node::Original(incoming), planner.limits, work)?;
+    let mut history = History {
+        source,
+        format: planner.format,
+        virtuals: Vec::new(),
+    };
+    let bases = query(
+        &history,
+        Node::Original(target),
+        Node::Original(incoming),
+        planner.limits,
+        work,
+    )?;
     let node = synthesize(&mut history, planner, &bases, work, 0)?;
-    Ok(RecursiveMergeBase { bases, tree: history.tree(node)? })
+    Ok(RecursiveMergeBase {
+        bases,
+        tree: history.tree(node)?,
+    })
 }
 
 fn query<S: MergeObjectSource>(
@@ -116,11 +148,19 @@ fn query<S: MergeObjectSource>(
     work: &mut AncestryQueryWork,
 ) -> Result<Vec<GitOid>, PreparationError> {
     let remaining = MergeBaseLimits {
-        max_commits: limits.max_commits.checked_sub(work.visited_commits).ok_or(PreparationError::Budget("merge-base commits"))?,
-        max_edges: limits.max_edges.checked_sub(work.examined_edges).ok_or(PreparationError::Budget("merge-base edges"))?,
+        max_commits: limits
+            .max_commits
+            .checked_sub(work.visited_commits)
+            .ok_or(PreparationError::Budget("merge-base commits"))?,
+        max_edges: limits
+            .max_edges
+            .checked_sub(work.examined_edges)
+            .ok_or(PreparationError::Budget("merge-base edges"))?,
     };
     let mut query_work = AncestryQueryWork::default();
-    let result = frontier_merge_bases_all(history, left, right, remaining, &mut query_work, || history.source.checkpoint());
+    let result = frontier_merge_bases_all(history, left, right, remaining, &mut query_work, || {
+        history.source.checkpoint()
+    });
     // Frontier counts never exceed the remaining limits, even on a refusal.
     // Repeated visits through a different query still consume work.
     work.visited_commits += query_work.visited_commits;
@@ -133,10 +173,13 @@ fn query<S: MergeObjectSource>(
     // edges cannot refer to our private virtual nodes, so every common ancestor
     // must be original. Reject a violated invariant rather than inventing an
     // original identity for a virtual node.
-    bases.into_iter().map(|node| match node {
-        Node::Original(id) => Ok(id),
-        Node::Virtual(_) => Err(PreparationError::InvalidTree),
-    }).collect()
+    bases
+        .into_iter()
+        .map(|node| match node {
+            Node::Original(id) => Ok(id),
+            Node::Virtual(_) => Err(PreparationError::InvalidTree),
+        })
+        .collect()
 }
 
 fn synthesize<H: MergeObjectSource, S: MergeObjectSource>(
@@ -172,7 +215,10 @@ fn synthesize<H: MergeObjectSource, S: MergeObjectSource>(
             if !planner.conflicts.is_empty() {
                 let mut conflicts = std::mem::take(&mut planner.conflicts);
                 conflicts.sort_by(|left, right| left.path.cmp(&right.path));
-                return Err(PreparationError::RecursiveBaseConflict { bases: bases.to_vec(), conflicts });
+                return Err(PreparationError::RecursiveBaseConflict {
+                    bases: bases.to_vec(),
+                    conflicts,
+                });
             }
             merged.ok_or(PreparationError::InvalidTree)?
         };
@@ -182,15 +228,28 @@ fn synthesize<H: MergeObjectSource, S: MergeObjectSource>(
     Ok(current)
 }
 
-fn graph_error(error: MergeBaseError<Node, MergeSourceError>, limits: PreparationLimits) -> PreparationError {
+fn graph_error(
+    error: MergeBaseError<Node, MergeSourceError>,
+    limits: PreparationLimits,
+) -> PreparationError {
     use MergeBaseError as Error;
     PreparationError::Graph(match error {
         Error::Source(error) => Error::Source(error),
-        Error::ShallowBoundary { commit: Node::Original(commit) } => Error::ShallowBoundary { commit },
-        Error::DuplicateParent { commit: Node::Original(commit) } => Error::DuplicateParent { commit },
-        Error::GraphClosureViolation | Error::ShallowBoundary { .. } | Error::DuplicateParent { .. } => Error::GraphClosureViolation,
+        Error::ShallowBoundary {
+            commit: Node::Original(commit),
+        } => Error::ShallowBoundary { commit },
+        Error::DuplicateParent {
+            commit: Node::Original(commit),
+        } => Error::DuplicateParent { commit },
+        Error::GraphClosureViolation
+        | Error::ShallowBoundary { .. }
+        | Error::DuplicateParent { .. } => Error::GraphClosureViolation,
         Error::Cycle => Error::Cycle,
-        Error::CommitLimitExceeded { .. } => Error::CommitLimitExceeded { limit: limits.max_commits },
-        Error::EdgeLimitExceeded { .. } => Error::EdgeLimitExceeded { limit: limits.max_edges },
+        Error::CommitLimitExceeded { .. } => Error::CommitLimitExceeded {
+            limit: limits.max_commits,
+        },
+        Error::EdgeLimitExceeded { .. } => Error::EdgeLimitExceeded {
+            limit: limits.max_edges,
+        },
     })
 }

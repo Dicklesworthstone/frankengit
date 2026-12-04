@@ -47,8 +47,12 @@ impl BinaryReply {
 }
 fn binary_exchange(client: &Endpoint, bytes: &[u8], half_close: bool) -> BinaryReply {
     let mut socket = TcpStream::connect(client.address).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-    socket.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
     socket.write_all(bytes).unwrap();
     if half_close {
         socket.shutdown(Shutdown::Write).unwrap();
@@ -58,7 +62,10 @@ fn binary_exchange(client: &Endpoint, bytes: &[u8], half_close: bool) -> BinaryR
         .take(2 * 1024 * 1024)
         .read_to_end(&mut response)
         .unwrap();
-    let boundary = response.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
+    let boundary = response
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .unwrap();
     let head = String::from_utf8(response[..boundary].to_vec()).unwrap();
     assert_eq!(head.matches("HTTP/1.1 ").count(), 1, "{head}");
     assert!(!head.contains("100 Continue"));
@@ -108,7 +115,10 @@ struct Member {
     link: Vec<u8>,
 }
 fn field(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len())]
+    &bytes[..bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len())]
 }
 fn octal(bytes: &[u8]) -> u64 {
     let text = std::str::from_utf8(field(bytes)).unwrap().trim();
@@ -129,7 +139,13 @@ fn members(bytes: &[u8]) -> BTreeMap<Vec<u8>, Member> {
         let checksum: u64 = header
             .iter()
             .enumerate()
-            .map(|(i, byte)| if (148..156).contains(&i) { 32 } else { u64::from(*byte) })
+            .map(|(i, byte)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    u64::from(*byte)
+                }
+            })
             .sum();
         assert_eq!(octal(&header[148..156]), checksum);
         for range in [108..116, 116..124, 136..148] {
@@ -228,8 +244,12 @@ fn safe_fixture_with_name(
     let commit = loose(&git, format, GitObjectKind::Commit, body.as_bytes());
     fs::write(git.join("refs/heads/main"), format!("{commit}\n")).unwrap();
     let (mut node, _) = OneNode::init(root.config(format)).unwrap();
-    let selected = node.runtime().block_on(node.authenticate_authority_head()).unwrap();
-    node.bring_into_service(selected.receipt().generation()).unwrap();
+    let selected = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .unwrap();
+    node.bring_into_service(selected.receipt().generation())
+        .unwrap();
     let imported = node
         .runtime()
         .block_on(node.import_loose_git_directory_durable_in(
@@ -240,8 +260,10 @@ fn safe_fixture_with_name(
         ))
         .unwrap();
     assert!(
-        imported.commands.iter().all(|command|
-            matches!(command.terminal.outcome, DecisionOutcome::Committed { .. }))
+        imported
+            .commands
+            .iter()
+            .all(|command| matches!(command.terminal.outcome, DecisionOutcome::Committed { .. }))
     );
     (node, commit, tree)
 }
@@ -271,7 +293,10 @@ fn complete_native_archives_preserve_bytes_and_modes_in_both_domains_and_after_r
         ] {
             assert_eq!(first.header(name), value);
         }
-        assert_eq!(first.header("X-FrankenGit-Source-Commit"), commit.to_string());
+        assert_eq!(
+            first.header("X-FrankenGit-Source-Commit"),
+            commit.to_string()
+        );
         assert_eq!(first.header("X-FrankenGit-Root-Tree"), tree.to_string());
         assert_eq!(first.header("X-FrankenGit-Selected-Tree"), tree.to_string());
         let files = members(&first.body);
@@ -298,10 +323,18 @@ fn complete_native_archives_preserve_bytes_and_modes_in_both_domains_and_after_r
         assert_eq!(repeated.status, 200);
         assert_eq!(repeated.body, first.body);
         assert_eq!(repeated.head, first.head);
-        let subtree = archive(&server.client, 'a', &(pinned.clone() + "&path_hex=646972"), false);
+        let subtree = archive(
+            &server.client,
+            'a',
+            &(pinned.clone() + "&path_hex=646972"),
+            false,
+        );
         assert_eq!(subtree.status, 200);
         assert_eq!(subtree.header("X-FrankenGit-Root-Tree"), tree.to_string());
-        assert_ne!(subtree.header("X-FrankenGit-Selected-Tree"), tree.to_string());
+        assert_ne!(
+            subtree.header("X-FrankenGit-Selected-Tree"),
+            tree.to_string()
+        );
         let selected = members(&subtree.body);
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[b"source/run".as_slice()].mode, 0o755);
@@ -342,7 +375,10 @@ fn unsafe_symlink_refuses_the_whole_export_without_hiding_its_safe_subtree() {
         let message = std::str::from_utf8(&refused.body).unwrap();
         assert!(!message.contains("outside-secret") && !message.contains("../../"));
         let permitted = archive(
-            &server.client, 'a', &(common(format) + "&path_hex=646972"), true,
+            &server.client,
+            'a',
+            &(common(format) + "&path_hex=646972"),
+            true,
         );
         assert_eq!(permitted.status, 200);
         assert_eq!(
@@ -372,10 +408,17 @@ fn archive_authentication_precedes_body_intake_and_read_scope_never_grants_mutat
     for (token, extra, expected, code) in [
         ('b', "", 403, "forbidden"),
         ('c', "", 403, "forbidden"),
-        ('a', "Idempotency-Key: forbidden-read-key\r\n", 400, "source_read_has_no_transaction_key"),
+        (
+            'a',
+            "Idempotency-Key: forbidden-read-key\r\n",
+            400,
+            "source_read_has_no_transaction_key",
+        ),
     ] {
         let wire = request(
-            &server.client, "/api/v1/source/archive", token,
+            &server.client,
+            "/api/v1/source/archive",
+            token,
             &format!(
                 "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\nExpect: 100-continue\r\n{extra}"
             ),
@@ -389,7 +432,9 @@ fn archive_authentication_precedes_body_intake_and_read_scope_never_grants_mutat
     }
     let form = common(format);
     let incomplete = request(
-        &server.client, "/api/v1/source/archive", 'a',
+        &server.client,
+        "/api/v1/source/archive",
+        'a',
         &format!(
             "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
             form.len() + 1
@@ -403,7 +448,9 @@ fn archive_authentication_precedes_body_intake_and_read_scope_never_grants_mutat
     let mutation = exchange(
         &server.client,
         &request(
-            &server.client, "/api/v1/issues/1/open", 'a',
+            &server.client,
+            "/api/v1/issues/1/open",
+            'a',
             &format!(
                 "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nIdempotency-Key: source-cannot-write\r\n",
                 body.len()
@@ -435,7 +482,9 @@ fn archive_head_preconditions_reject_intervening_forge_writes_and_wrong_commits(
     let changed = exchange(
         &server.client,
         &request(
-            &server.client, "/api/v1/issues/1/open", 'b',
+            &server.client,
+            "/api/v1/issues/1/open",
+            'b',
             &format!(
                 "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nIdempotency-Key: source-archive-pin-change\r\n",
                 body.len()
@@ -446,7 +495,8 @@ fn archive_head_preconditions_reject_intervening_forge_writes_and_wrong_commits(
     );
     status(&changed, 200);
     let stale = archive(
-        &server.client, 'a',
+        &server.client,
+        'a',
         &format!(
             "{form}&expected_head={}&expected_commit={commit}",
             first.header("X-FrankenGit-Snapshot-Token")
@@ -455,13 +505,20 @@ fn archive_head_preconditions_reject_intervening_forge_writes_and_wrong_commits(
     );
     stale.error(409, "source_snapshot_moved");
     let wrong = archive(
-        &server.client, 'a',
-        &format!("{form}&expected_commit={}", "ab".repeat(format.digest_len())),
+        &server.client,
+        'a',
+        &format!(
+            "{form}&expected_commit={}",
+            "ab".repeat(format.digest_len())
+        ),
         false,
     );
     wrong.error(409, "source_commit_moved");
     let fresh = archive(
-        &server.client, 'a', &format!("{form}&expected_commit={commit}"), true,
+        &server.client,
+        'a',
+        &format!("{form}&expected_commit={commit}"),
+        true,
     );
     assert_eq!(fresh.status, 200);
     assert_eq!(fresh.body, first.body);

@@ -85,7 +85,10 @@ fn round_trip(storage: RefStorage) {
             );
             expected.insert(name(alias), source.commit);
         }
-        assert_eq!(String::from_utf8_lossy(FIRST), String::from_utf8_lossy(SECOND));
+        assert_eq!(
+            String::from_utf8_lossy(FIRST),
+            String::from_utf8_lossy(SECOND)
+        );
         let config = scratch.config(format, "node", 0x72);
         let imported = node(config.clone());
         let first = import(&imported, &checkout).unwrap();

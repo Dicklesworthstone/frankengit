@@ -8,7 +8,7 @@
 
 use super::composition::NativeHasher;
 use super::{ReceivedPackCache, ReceivedPackPayload, ReceivedPackReceipt, check, selective};
-use crate::pack_spool::{PackSpool, SpooledPack, SpoolTemporary};
+use crate::pack_spool::{PackSpool, SpoolTemporary, SpooledPack};
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_git_object::ObjectType;
 use fgit_pack::{
@@ -121,7 +121,9 @@ pub(super) fn prepare(
     // Native object totals and inflated delta-program totals are independent
     // bounds. Reserving their maximum leaves room for either native form.
     let Some(expanded) = limits.max_total_expanded_bytes.checked_sub(
-        receipt.total_object_bytes().max(selection.total_entry_bytes),
+        receipt
+            .total_object_bytes()
+            .max(selection.total_entry_bytes),
     ) else {
         return Ok(None);
     };
@@ -196,17 +198,18 @@ impl PartialReceivedPack {
                 }
                 .into());
             }
-            native_entry_bytes = native_entry_bytes
-                .checked_add(member.input_bytes)
-                .ok_or(PackError::IntegerOverflow {
+            native_entry_bytes = native_entry_bytes.checked_add(member.input_bytes).ok_or(
+                PackError::IntegerOverflow {
                     context: "hybrid native entry bytes",
-                })?;
+                },
+            )?;
         }
-        let total_entries = self.total_entry_bytes.checked_add(native_entry_bytes).ok_or(
-            PackError::IntegerOverflow {
+        let total_entries = self
+            .total_entry_bytes
+            .checked_add(native_entry_bytes)
+            .ok_or(PackError::IntegerOverflow {
                 context: "hybrid inflated entry bytes",
-            },
-        )?;
+            })?;
         if total_entries > self.original_limits.max_total_expanded_bytes {
             return Err(PackError::TotalExpandedLimit {
                 actual: total_entries,
@@ -214,11 +217,12 @@ impl PartialReceivedPack {
             }
             .into());
         }
-        let object_count = reused.object_count().checked_add(written.object_count).ok_or(
-            PackError::IntegerOverflow {
+        let object_count = reused
+            .object_count()
+            .checked_add(written.object_count)
+            .ok_or(PackError::IntegerOverflow {
                 context: "hybrid entry count",
-            },
-        )?;
+            })?;
         let total_object_bytes = reused
             .total_object_bytes()
             .checked_add(written.total_object_bytes)
@@ -287,7 +291,9 @@ impl PartialReceivedPack {
         // left by promotion. Cancellation and every refusal leave no payload.
         spool.abort_temporary(temporary);
         let receipt = result?;
-        let pack = spool.into_promoted().ok_or(PackWriteError::PromotionRefused)?;
+        let pack = spool
+            .into_promoted()
+            .ok_or(PackWriteError::PromotionRefused)?;
         Ok((pack, receipt))
     }
 }
@@ -303,11 +309,12 @@ struct Output<'a, 'root> {
 
 impl Output<'_, '_> {
     fn emit(&mut self, bytes: &[u8]) -> Result<(), PackWriteError> {
-        let next = self.length.checked_add(bytes.len()).ok_or(
-            PackError::IntegerOverflow {
+        let next = self
+            .length
+            .checked_add(bytes.len())
+            .ok_or(PackError::IntegerOverflow {
                 context: "hybrid streamed output",
-            },
-        )?;
+            })?;
         if next > self.maximum {
             return Err(PackWriteError::OutputLimit {
                 attempted: next,
@@ -326,7 +333,8 @@ impl Output<'_, '_> {
         if self.length.checked_add(checksum.as_bytes().len()) != Some(self.maximum) {
             return Err(PackWriteError::TemporaryReadRefused);
         }
-        self.spool.write_temporary(self.temporary, checksum.as_bytes())?;
+        self.spool
+            .write_temporary(self.temporary, checksum.as_bytes())?;
         self.strong.update(checksum.as_bytes());
         Ok((checksum, self.strong.finish()))
     }
@@ -354,8 +362,8 @@ fn copy_run(
     let mut offset = 0usize;
     loop {
         check(live)?;
-        let chunk = read(super::HASH_CHUNK_BYTES)
-            .map_err(|_| PackWriteError::TemporaryReadRefused)?;
+        let chunk =
+            read(super::HASH_CHUNK_BYTES).map_err(|_| PackWriteError::TemporaryReadRefused)?;
         check(live)?;
         let Some(bytes) = chunk else { break };
         let end = offset
@@ -379,19 +387,18 @@ fn copy_run(
         }
         if end > trailer_at {
             let start = offset.max(trailer_at);
-            if bytes[start - offset..] != checksum.as_bytes()[start - trailer_at..end - trailer_at] {
+            if bytes[start - offset..] != checksum.as_bytes()[start - trailer_at..end - trailer_at]
+            {
                 return Err(PackError::TrailerChecksumMismatch.into());
             }
         }
         offset = end;
     }
-    if offset != length
-        || header[..8] != *b"PACK\0\0\0\x02"
-        || header[8..] != count.to_be_bytes()
-    {
+    if offset != length || header[..8] != *b"PACK\0\0\0\x02" || header[8..] != count.to_be_bytes() {
         return Err(PackWriteError::TemporaryReadRefused);
     }
-    if original.finish() != checksum || sha256.is_some_and(|expected| strong.finish() != *expected) {
+    if original.finish() != checksum || sha256.is_some_and(|expected| strong.finish() != *expected)
+    {
         return Err(PackError::TrailerChecksumMismatch.into());
     }
     check(live)?;

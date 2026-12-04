@@ -225,7 +225,12 @@ fn selection(
     if take(fields, "object_format")? != format.as_str() {
         return Err(ApiError::bad("object_format_mismatch"));
     }
-    let reference = super::super::ref_field::required_reference(fields, "ref", "ref_hex", "missing_history_field")?;
+    let reference = super::super::ref_field::required_reference(
+        fields,
+        "ref",
+        "ref_hex",
+        "missing_history_field",
+    )?;
     let expected_head = fields
         .remove("expected_head")
         .map(|text| parse_snapshot(&text))

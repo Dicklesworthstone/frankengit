@@ -18,9 +18,9 @@ use fgit_forge::source_symbols::{
     SymbolReadError, SymbolSearchReport, SymbolSyntaxErrorKind,
 };
 use fgit_treefs::TreePath;
-use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId};
 #[cfg(test)]
 use fgit_types::RefName;
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId};
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, head::Envelope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -169,8 +169,9 @@ fn command_fields(
                 kinds.push(kind(&value)?);
                 continue;
             }
-            "object_format" | "ref" | "ref_hex" | "expected_head" | "expected_commit" | "name_hex"
-            | "match" | "max_matches" | "max_bytes" | "max_file_bytes" | "max_work" => {}
+            "object_format" | "ref" | "ref_hex" | "expected_head" | "expected_commit"
+            | "name_hex" | "match" | "max_matches" | "max_bytes" | "max_file_bytes"
+            | "max_work" => {}
             _ => return Err(ApiError::bad("unknown_symbol_field")),
         }
         if fields.insert(name, value).is_some() {

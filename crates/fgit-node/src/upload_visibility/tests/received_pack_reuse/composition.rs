@@ -204,11 +204,17 @@ fn assert_hybrid_subset(
     let payload = materialize(node, head, selection);
     assert!(payload.receipt().received().is_none());
     assert!(payload.receipt().writer().is_none());
-    let receipt = payload.receipt().hybrid().expect("reuse the two independent metadata entries");
+    let receipt = payload
+        .receipt()
+        .hybrid()
+        .expect("reuse the two independent metadata entries");
     assert_eq!(receipt.reused().object_count(), 2);
     assert_eq!(receipt.reused().external_base_count(), 0);
     assert!(!receipt.written().profile.thin);
-    assert_eq!(receipt.written().object_count as usize, selection.keys.len() - 2);
+    assert_eq!(
+        receipt.written().object_count as usize,
+        selection.keys.len() - 2
+    );
     assert_eq!(receipt.object_count() as usize, selection.keys.len());
     assert_full_pack_selection(node, selection, payload);
 }

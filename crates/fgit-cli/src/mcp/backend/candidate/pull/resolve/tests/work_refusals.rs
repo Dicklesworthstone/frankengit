@@ -145,15 +145,9 @@ fn real_content_limits_remain_resource_errors_and_the_permitted_twin_resolves() 
             max_text_bytes: 128,
             ..PreparationLimits::default()
         };
-        let permitted = prepare_resolved_merge(
-            &source,
-            format,
-            inputs,
-            &resolutions,
-            &metadata,
-            limits,
-        )
-        .unwrap();
+        let permitted =
+            prepare_resolved_merge(&source, format, inputs, &resolutions, &metadata, limits)
+                .unwrap();
         assert_eq!(permitted.plan.target, target);
         assert_eq!(permitted.plan.source, incoming);
         assert_eq!(permitted.resolutions.len(), 1);
@@ -163,27 +157,14 @@ fn real_content_limits_remain_resource_errors_and_the_permitted_twin_resolves() 
         );
 
         source.cancelled.set(true);
-        let stopped = prepare_resolved_merge(
-            &source,
-            format,
-            inputs,
-            &resolutions,
-            &metadata,
-            limits,
-        )
-        .unwrap_err();
+        let stopped =
+            prepare_resolved_merge(&source, format, inputs, &resolutions, &metadata, limits)
+                .unwrap_err();
         assert_eq!(resolution_error(&stopped).code, "resolution_cancelled");
         source.cancelled.set(false);
         assert_eq!(
-            prepare_resolved_merge(
-                &source,
-                format,
-                inputs,
-                &resolutions,
-                &metadata,
-                limits,
-            )
-            .unwrap(),
+            prepare_resolved_merge(&source, format, inputs, &resolutions, &metadata, limits,)
+                .unwrap(),
             permitted
         );
     }
@@ -192,7 +173,11 @@ fn real_content_limits_remain_resource_errors_and_the_permitted_twin_resolves() 
 #[test]
 fn content_source_diagnostics_cannot_be_relabelled_as_a_work_refusal() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let private = git_object_id(format, GitObjectKind::Blob, b"private cancellation resource");
+        let private = git_object_id(
+            format,
+            GitObjectKind::Blob,
+            b"private cancellation resource",
+        );
         for error in [
             PreparationError::Source(MergeSourceError::Unavailable(private)),
             PreparationError::Source(MergeSourceError::InvalidObject(private)),

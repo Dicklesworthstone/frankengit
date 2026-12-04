@@ -288,8 +288,12 @@ fn bitmap_v1_binds_real_pack_order_and_encodes_full_commit_closure() {
         let offset = entries + row * (6 + ewah);
         assert_eq!(
             read_u32(bitmap.bytes(), offset),
-            u32::try_from(index_names.binary_search(commit).expect("index contains commit"))
-                .expect("fixture index position fits u32"),
+            u32::try_from(
+                index_names
+                    .binary_search(commit)
+                    .expect("index contains commit")
+            )
+            .expect("fixture index position fits u32"),
             "commit record names its sorted index position"
         );
         assert_eq!(bitmap.bytes()[offset + 4], 0, "no XOR dependency");
@@ -398,25 +402,31 @@ fn branched_source() -> (Source, [ObjectId; 4]) {
     for number in 0..80 {
         let body = format!("leaf {number}\n").into_bytes();
         let id = native(ObjectType::Blob, &body);
-        source.objects.insert(id, Object {
+        source.objects.insert(
             id,
-            kind: ObjectType::Blob,
-            body,
-            references: Vec::new(),
-            recency: 1,
-        });
+            Object {
+                id,
+                kind: ObjectType::Blob,
+                body,
+                references: Vec::new(),
+                recency: 1,
+            },
+        );
         tree_body.extend_from_slice(format!("100644 leaf-{number:02}\0").as_bytes());
         tree_body.extend_from_slice(id.as_bytes());
         references.push(id);
     }
     let tree = native(ObjectType::Tree, &tree_body);
-    source.objects.insert(tree, Object {
-        id: tree,
-        kind: ObjectType::Tree,
-        body: tree_body,
-        references,
-        recency: 2,
-    });
+    source.objects.insert(
+        tree,
+        Object {
+            id: tree,
+            kind: ObjectType::Tree,
+            body: tree_body,
+            references,
+            recency: 2,
+        },
+    );
     let right = commit(tree, &[root], 30, 30);
     let merged = commit(tree, &[left, right.id], 40, 40);
     let commits = [root, left, right.id, merged.id];
@@ -453,7 +463,9 @@ fn branched_bitmap_identifies_each_commits_exact_multiword_closure() {
     for commit in commits {
         for object in source.objects.keys() {
             assert_eq!(
-                bitmap.reaches(&pack, &commit, object, &mut || true).unwrap(),
+                bitmap
+                    .reaches(&pack, &commit, object, &mut || true)
+                    .unwrap(),
                 Some(exact_reaches(&source, commit, *object)),
                 "{commit} -> {object}"
             );

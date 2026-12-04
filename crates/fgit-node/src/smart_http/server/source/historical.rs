@@ -102,7 +102,12 @@ impl<'a> Request<'a> {
         if take(&mut fields, "object_format")? != format.as_str() {
             return Err(ApiError::bad("object_format_mismatch"));
         }
-        let reference = super::super::ref_field::required_reference(&mut fields, "ref", "ref_hex", "historical_source_selection_required")?;
+        let reference = super::super::ref_field::required_reference(
+            &mut fields,
+            "ref",
+            "ref_hex",
+            "historical_source_selection_required",
+        )?;
         let expected_head = parse_snapshot(&take(&mut fields, "expected_head")?)?;
         let expected_ref_tip = oid(&take(&mut fields, "expected_ref_tip")?, format)?;
         let commit = oid(&take(&mut fields, "at_commit")?, format)?;

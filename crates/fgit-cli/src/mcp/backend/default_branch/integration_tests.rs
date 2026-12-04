@@ -1,10 +1,10 @@
 //! Real native authority, policy, MCP dispatch and durable original-key recovery.
+use super::super::outcomes;
 use super::*;
 use crate::mcp::{
     Options, WriteGrants,
     protocol::{self, ReadTools},
 };
-use super::super::outcomes;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_forge::{
     AggregateVersion, ExpectedVersion,
@@ -138,8 +138,16 @@ fn seed(node: &OneNode) -> GitOid {
 fn branch_change(node: &OneNode, name: &[u8], tip: GitOid, delete: bool, key: &str) {
     let command = RefCommand {
         name: reference(name),
-        expected_old: if delete { ExpectedOld::Exactly(tip) } else { ExpectedOld::Absent },
-        proposed_new: if delete { ProposedNew::Delete } else { ProposedNew::Update(tip) },
+        expected_old: if delete {
+            ExpectedOld::Exactly(tip)
+        } else {
+            ExpectedOld::Absent
+        },
+        proposed_new: if delete {
+            ProposedNew::Delete
+        } else {
+            ProposedNew::Update(tip)
+        },
         force: false,
     };
     let result = node
@@ -156,7 +164,13 @@ fn branch_change(node: &OneNode, name: &[u8], tip: GitOid, delete: bool, key: &s
         DecisionOutcome::Committed { .. }
     ));
 }
-fn state(node: &OneNode) -> (RepositoryAuthorityHeadId, Option<RefName>, BTreeMap<RefName, GitOid>) {
+fn state(
+    node: &OneNode,
+) -> (
+    RepositoryAuthorityHeadId,
+    Option<RefName>,
+    BTreeMap<RefName, GitOid>,
+) {
     let selected = node
         .runtime()
         .block_on(node.materialize_admission_in(&node.request_context()))
@@ -167,7 +181,13 @@ fn state(node: &OneNode) -> (RepositoryAuthorityHeadId, Option<RefName>, BTreeMa
         selected.snapshot().refs.clone(),
     )
 }
-fn policy(node: &OneNode, principal: PrincipalId, administrator: PrincipalId, version: ExpectedVersion, key: &str) {
+fn policy(
+    node: &OneNode,
+    principal: PrincipalId,
+    administrator: PrincipalId,
+    version: ExpectedVersion,
+    key: &str,
+) {
     let selected = node
         .runtime()
         .block_on(node.materialize_admission_in(&node.request_context()))
@@ -190,7 +210,10 @@ fn policy(node: &OneNode, principal: PrincipalId, administrator: PrincipalId, ve
             Default::default(),
         ))
         .unwrap();
-    assert!(matches!(result.1.outcome, DecisionOutcome::Committed { .. }));
+    assert!(matches!(
+        result.1.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
 }
 fn command(old: Option<&[u8]>, target: &[u8], tip: GitOid, key: &str) -> Object {
     let mut args = object([
@@ -228,7 +251,10 @@ fn message(id: u64, name: &str, args: Object) -> String {
         ("jsonrpc", text("2.0")),
         ("id", json::number(id)),
         ("method", text("tools/call")),
-        ("params", object([("name", text(name)), ("arguments", Value::Object(args))])),
+        (
+            "params",
+            object([("name", text(name)), ("arguments", Value::Object(args))]),
+        ),
     ])
     .encode(json::MAX_INPUT)
     .unwrap()
@@ -241,16 +267,25 @@ fn observations_preserve_unborn_absent_and_raw_names_without_publishing() {
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
         let before = state(&backend.node);
         let unborn = backend.call(READ, &Object::new()).unwrap();
-        assert_eq!(unborn.object().unwrap()["default_reference_hex"], text(hex(MAIN)));
+        assert_eq!(
+            unborn.object().unwrap()["default_reference_hex"],
+            text(hex(MAIN))
+        );
         assert_eq!(unborn.object().unwrap()["tip"], Value::Null);
         assert_eq!(unborn.object().unwrap()["unborn"], Value::Bool(true));
-        assert_eq!(unborn.object().unwrap()["transaction_created"], Value::Bool(false));
+        assert_eq!(
+            unborn.object().unwrap()["transaction_created"],
+            Value::Bool(false)
+        );
         assert_eq!(state(&backend.node), before);
 
         // A missing symbolic target differs from an unborn one. The renderer
         // must preserve this native shape instead of guessing main/master.
         let absent = observation(&backend, before.0, None, None, None).unwrap();
-        assert_eq!(absent.object().unwrap()["default_reference_hex"], Value::Null);
+        assert_eq!(
+            absent.object().unwrap()["default_reference_hex"],
+            Value::Null
+        );
         assert_eq!(absent.object().unwrap()["default_reference"], Value::Null);
         assert_eq!(absent.object().unwrap()["unborn"], Value::Bool(false));
 
@@ -270,10 +305,16 @@ fn observations_preserve_unborn_absent_and_raw_names_without_publishing() {
         assert_eq!(fields["tip"], text(tip.to_string()));
         assert_eq!(fields["unborn"], Value::Bool(false));
         let pinned = object([("expected_head", fields["snapshot_token"].clone())]);
-        assert_eq!(backend.call(READ, pinned.object().unwrap()).unwrap(), observed);
+        assert_eq!(
+            backend.call(READ, pinned.object().unwrap()).unwrap(),
+            observed
+        );
         let stale = object([("expected_head", text(super::super::head_token(before.0)))]);
         assert_eq!(
-            backend.call(READ, stale.object().unwrap()).unwrap_err().code,
+            backend
+                .call(READ, stale.object().unwrap())
+                .unwrap_err()
+                .code,
             "snapshot_moved"
         );
         assert!(observation(&backend, before.0, None, Some(tip), None).is_err());
@@ -322,17 +363,30 @@ fn current_administrator_policy_refuses_nonadmins_and_historical_refusals_stay_r
         let fixture = Fixture::new(format, true);
         let tip = fixture.tip.unwrap();
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
-        policy(&backend.node, actor(), other(), ExpectedVersion::NewStream, "install-policy");
+        policy(
+            &backend.node,
+            actor(),
+            other(),
+            ExpectedVersion::NewStream,
+            "install-policy",
+        );
         let before = state(&backend.node);
         let denied = command(Some(MAIN), TOPIC, tip, "not-administrator");
         let refused = backend.call(WRITE, &denied).unwrap();
         assert_eq!(refused.object().unwrap()["outcome"], text("refused"));
-        assert_eq!(refused.object().unwrap()["refusal_code"], text("PublicationPolicyRefused"));
+        assert_eq!(
+            refused.object().unwrap()["refusal_code"],
+            text("PublicationPolicyRefused")
+        );
         assert_eq!(state(&backend.node).1, before.1);
         assert_eq!(state(&backend.node).2, before.2);
 
         backend.options.principal = Some(other());
-        committed(&backend.call(WRITE, &command(Some(MAIN), TOPIC, tip, "administrator")).unwrap());
+        committed(
+            &backend
+                .call(WRITE, &command(Some(MAIN), TOPIC, tip, "administrator"))
+                .unwrap(),
+        );
         policy(
             &backend.node,
             other(),
@@ -344,9 +398,18 @@ fn current_administrator_policy_refuses_nonadmins_and_historical_refusals_stay_r
         let held = state(&backend.node);
         assert_eq!(backend.call(WRITE, &denied).unwrap(), refused);
         assert_eq!(state(&backend.node), held);
-        committed(&backend.call(WRITE, &command(Some(TOPIC), MAIN, tip, "new-administrator")).unwrap());
-        let recovered = backend.call(outcomes::NAME, &recovery("not-administrator")).unwrap();
-        assert_eq!(recovered.object().unwrap()["tx_id"], refused.object().unwrap()["tx_id"]);
+        committed(
+            &backend
+                .call(WRITE, &command(Some(TOPIC), MAIN, tip, "new-administrator"))
+                .unwrap(),
+        );
+        let recovered = backend
+            .call(outcomes::NAME, &recovery("not-administrator"))
+            .unwrap();
+        assert_eq!(
+            recovered.object().unwrap()["tx_id"],
+            refused.object().unwrap()["tx_id"]
+        );
         assert_eq!(recovered.object().unwrap()["outcome"], text("refused"));
         backend.close().unwrap();
     }
@@ -361,9 +424,19 @@ fn original_key_retry_survives_changed_default_deleted_target_policy_rotation_an
         let original = command(Some(MAIN), TOPIC, tip, "original-default");
         let accepted = backend.call(WRITE, &original).unwrap();
         committed(&accepted);
-        committed(&backend.call(WRITE, &command(Some(TOPIC), MAIN, tip, "return-default")).unwrap());
+        committed(
+            &backend
+                .call(WRITE, &command(Some(TOPIC), MAIN, tip, "return-default"))
+                .unwrap(),
+        );
         branch_change(&backend.node, TOPIC, tip, true, "delete-former-default");
-        policy(&backend.node, actor(), other(), ExpectedVersion::NewStream, "replace-admin");
+        policy(
+            &backend.node,
+            actor(),
+            other(),
+            ExpectedVersion::NewStream,
+            "replace-admin",
+        );
         let held = state(&backend.node);
         assert_eq!(backend.call(WRITE, &original).unwrap(), accepted);
         assert_eq!(state(&backend.node), held);
@@ -383,8 +456,13 @@ fn original_key_retry_survives_changed_default_deleted_target_policy_rotation_an
             options,
         };
         assert_eq!(stopped.call(WRITE, &original).unwrap(), accepted);
-        let recovered = stopped.call(outcomes::NAME, &recovery("original-default")).unwrap();
-        assert_eq!(recovered.object().unwrap()["tx_id"], accepted.object().unwrap()["tx_id"]);
+        let recovered = stopped
+            .call(outcomes::NAME, &recovery("original-default"))
+            .unwrap();
+        assert_eq!(
+            recovered.object().unwrap()["tx_id"],
+            accepted.object().unwrap()["tx_id"]
+        );
         assert_eq!(recovered.object().unwrap()["outcome"], text("committed"));
         assert_eq!(state(&stopped.node), held);
         stopped.close().unwrap();
@@ -400,23 +478,40 @@ fn cancellation_and_missing_host_grants_never_become_administrator_authority() {
     let before = state(&backend.node);
     backend.options.writes.default_branch = false;
     backend.options.writes.source = true;
-    assert_eq!(backend.call(WRITE, &args).unwrap_err().code, "tool_not_granted");
+    assert_eq!(
+        backend.call(WRITE, &args).unwrap_err().code,
+        "tool_not_granted"
+    );
     assert_eq!(write(&backend, &args).unwrap_err().code, "tool_not_granted");
     backend.options.writes.default_branch = true;
     backend.options.incarnation = None;
-    assert_eq!(write(&backend, &args).unwrap_err().code, "repository_incarnation_not_bound");
+    assert_eq!(
+        write(&backend, &args).unwrap_err().code,
+        "repository_incarnation_not_bound"
+    );
     backend.options.incarnation = fixture.options.incarnation;
     backend.options.principal = None;
-    assert_eq!(write(&backend, &args).unwrap_err().code, "principal_not_bound");
+    assert_eq!(
+        write(&backend, &args).unwrap_err().code,
+        "principal_not_bound"
+    );
     backend.options.principal = Some(actor());
     assert_eq!(state(&backend.node), before);
 
     let cancelled = backend.node.request_context();
     cancelled.cancel();
-    assert_eq!(read_in(&backend, &Object::new(), &cancelled).unwrap_err().code, "read_cancelled");
+    assert_eq!(
+        read_in(&backend, &Object::new(), &cancelled)
+            .unwrap_err()
+            .code,
+        "read_cancelled"
+    );
     let error = write_in(&backend, &args, &cancelled).unwrap_err();
     assert_eq!(error.code, "default_branch_mutation_outcome_unknown");
-    assert!(!error.invalid, "an interrupted mutation must retain noncommit uncertainty");
+    assert!(
+        !error.invalid,
+        "an interrupted mutation must retain noncommit uncertainty"
+    );
     assert_eq!(state(&backend.node), before);
     committed(&backend.call(WRITE, &args).unwrap());
     backend.close().unwrap();
@@ -424,10 +519,16 @@ fn cancellation_and_missing_host_grants_never_become_administrator_authority() {
 
 #[test]
 fn lost_default_reply_recovers_original_key_and_does_not_run_the_next_command() {
-    struct Lost { flushed: bool }
+    struct Lost {
+        flushed: bool,
+    }
     impl Write for Lost {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.flushed { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(bytes.len()) }
+            if self.flushed {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(bytes.len())
+            }
         }
         fn flush(&mut self) -> io::Result<()> {
             self.flushed = true;
@@ -441,23 +542,36 @@ fn lost_default_reply_recovers_original_key_and_does_not_run_the_next_command() 
     let first = message(2, WRITE, original.clone());
     let second = message(3, WRITE, command(Some(TOPIC), MAIN, tip, "unread-default"));
     let transcript = format!("{INIT}\n{READY}\n{first}\n{second}\n");
-    assert!(protocol::serve(
-        &mut Cursor::new(transcript),
-        &mut Lost { flushed: false },
-        &mut backend,
-        10,
-    ).is_err());
+    assert!(
+        protocol::serve(
+            &mut Cursor::new(transcript),
+            &mut Lost { flushed: false },
+            &mut backend,
+            10,
+        )
+        .is_err()
+    );
     backend.close().unwrap();
     let mut reopened = NodeTools::open(fixture.options.clone()).unwrap();
     let held = state(&reopened.node);
     assert_eq!(held.1, Some(reference(TOPIC)));
-    let recovered = reopened.call(outcomes::NAME, &recovery("lost-default")).unwrap();
+    let recovered = reopened
+        .call(outcomes::NAME, &recovery("lost-default"))
+        .unwrap();
     assert_eq!(recovered.object().unwrap()["outcome"], text("committed"));
-    let unread = reopened.call(outcomes::NAME, &recovery("unread-default")).unwrap();
-    assert_eq!(unread.object().unwrap()["observation"], text("key_not_observed"));
+    let unread = reopened
+        .call(outcomes::NAME, &recovery("unread-default"))
+        .unwrap();
+    assert_eq!(
+        unread.object().unwrap()["observation"],
+        text("key_not_observed")
+    );
     let retried = reopened.call(WRITE, &original).unwrap();
     committed(&retried);
-    assert_eq!(retried.object().unwrap()["tx_id"], recovered.object().unwrap()["tx_id"]);
+    assert_eq!(
+        retried.object().unwrap()["tx_id"],
+        recovered.object().unwrap()["tx_id"]
+    );
     assert_eq!(state(&reopened.node), held);
     reopened.close().unwrap();
 }

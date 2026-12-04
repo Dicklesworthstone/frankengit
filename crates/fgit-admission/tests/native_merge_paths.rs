@@ -480,7 +480,6 @@ fn changed_path_count_depth_length_and_total_bytes_have_complete_boundaries() {
     );
 }
 
-
 #[test]
 fn narrow_source_scope_can_create_first_and_remove_last_nested_file() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -509,13 +508,9 @@ fn narrow_source_scope_can_create_first_and_remove_last_nested_file() {
                 b"src/new/component/lib.rs".to_vec(),
             ];
             assert_eq!(paths(&objects, &merge), structural);
-            let rebase = verify_rebase_paths(
-                &objects,
-                &merge,
-                MergeObjectLimits::default(),
-                &mut || true,
-            )
-            .unwrap();
+            let rebase =
+                verify_rebase_paths(&objects, &merge, MergeObjectLimits::default(), &mut || true)
+                    .unwrap();
             assert_eq!(rebase.changed_paths(), structural.as_slice());
         }
     }
@@ -535,10 +530,7 @@ fn narrow_source_scope_cannot_replace_an_ungranted_file_with_a_directory_or_back
             for (before, after) in [(scalar, directory), (directory, scalar)] {
                 let merge = objects.merge(before, after);
                 let changed = source_paths(&objects, &merge);
-                assert_eq!(
-                    changed,
-                    [b"src".to_vec(), b"src/component/file".to_vec()]
-                );
+                assert_eq!(changed, [b"src".to_vec(), b"src/component/file".to_vec()]);
                 assert!(!changed.iter().all(|path| scope.permits_path(path)));
             }
         }

@@ -543,8 +543,12 @@ fn a_server_produced_v2_object_envelope_verifies_across_multi_commit_and_refusal
             .body()
             .expect("head body decodes");
         assert_eq!(
-            floor.accept(&head).expect("authenticated predecessor matches"),
-            FreshnessVerdict::Advances { to: head.generation }
+            floor
+                .accept(&head)
+                .expect("authenticated predecessor matches"),
+            FreshnessVerdict::Advances {
+                to: head.generation
+            }
         );
         head
     };

@@ -248,7 +248,14 @@ fn build_rich_git_dir(git_dir: &Path, format: GitHashAlgorithm, chain_len: usize
             ("100644", "shared.txt".into(), shared_blob),
         ],
     );
-    let root = write_commit(git_dir, format, root_tree, &[], "root commit", 1_700_000_000);
+    let root = write_commit(
+        git_dir,
+        format,
+        root_tree,
+        &[],
+        "root commit",
+        1_700_000_000,
+    );
 
     let mut cur = root;
     let mut main_base = root;
@@ -534,17 +541,19 @@ fn persistent_graph_ancestry_round_trips_across_restart_and_gc_harmonizes_genera
             OWNER,
             IdempotencyKey::new(b"nff-branch-update".to_vec()).expect("key"),
         );
-        let nff_err = node.runtime().block_on(node.admit_branch_updates_durable_in(
-            &node.request_context(),
-            &nff_session,
-            &[RefCommand {
-                name: ref_name("refs/heads/main"),
-                expected_old: ExpectedOld::Exactly(topo.main_tip),
-                proposed_new: ProposedNew::Update(topo.topic_tip),
-                force: false,
-            }],
-            Default::default(),
-        ));
+        let nff_err = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &nff_session,
+                &[RefCommand {
+                    name: ref_name("refs/heads/main"),
+                    expected_old: ExpectedOld::Exactly(topo.main_tip),
+                    proposed_new: ProposedNew::Update(topo.topic_tip),
+                    force: false,
+                }],
+                Default::default(),
+            ));
         assert!(nff_err.is_err(), "non-fast-forward update must refuse");
 
         // New authority head must have its own refreshed .fggraph1 file.
@@ -789,7 +798,9 @@ fn corrupt_and_stale_persistent_index_fails_closed_to_canonical_walk() {
         let stale_check_node = reopen_cold_node(&storage, format, false);
         let stale_status = stale_check_node
             .runtime()
-            .block_on(stale_check_node.graph_ancestry_status_in(&stale_check_node.request_context()))
+            .block_on(
+                stale_check_node.graph_ancestry_status_in(&stale_check_node.request_context()),
+            )
             .expect("stale status");
         assert!(!stale_status.index_present);
         assert!(stale_status.stale);
@@ -804,7 +815,9 @@ fn corrupt_and_stale_persistent_index_fails_closed_to_canonical_walk() {
             .expect("fallback on stale index");
         assert_eq!(mb.path_used, GraphAncestryPath::CanonicalWalk);
         assert_eq!(mb.bases, vec![topo.main_base]);
-        stale_check_node.shutdown().expect("shutdown stale_check_node");
+        stale_check_node
+            .shutdown()
+            .expect("shutdown stale_check_node");
     }
 }
 
@@ -832,7 +845,10 @@ fn planted_index_disagreement_fails_closed_evicts_cache_and_logs_counter() {
                 },
             ))
             .expect("planted disagreement is_ancestor");
-        assert!(anc.is_ancestor, "must return canonical truth (true), not planted false");
+        assert!(
+            anc.is_ancestor,
+            "must return canonical truth (true), not planted false"
+        );
         assert!(anc.oracle_verified);
         assert!(anc.disagreement_detected);
         assert_eq!(
@@ -917,12 +933,10 @@ fn replace_refs_and_source_grafts_refused_with_near_identical_permitted_twins() 
         .expect("write info/grafts");
         let err_graft = node_c
             .runtime()
-            .block_on(
-                node_c.build_graph_ancestry_index_with_graft_check_in(
-                    &node_c.request_context(),
-                    Some(&graft_dir),
-                ),
-            )
+            .block_on(node_c.build_graph_ancestry_index_with_graft_check_in(
+                &node_c.request_context(),
+                Some(&graft_dir),
+            ))
             .expect_err("info/grafts must be refused");
         assert!(matches!(
             err_graft,
@@ -933,12 +947,10 @@ fn replace_refs_and_source_grafts_refused_with_near_identical_permitted_twins() 
         init_bare_git_dir(&clean_source_dir, format);
         let ok_no_graft = node_c
             .runtime()
-            .block_on(
-                node_c.build_graph_ancestry_index_with_graft_check_in(
-                    &node_c.request_context(),
-                    Some(&clean_source_dir),
-                ),
-            )
+            .block_on(node_c.build_graph_ancestry_index_with_graft_check_in(
+                &node_c.request_context(),
+                Some(&clean_source_dir),
+            ))
             .expect("clean source dir without info/grafts must succeed");
         assert!(ok_no_graft.commit_count >= 10);
         node_c.shutdown().expect("shutdown node_c");
@@ -982,7 +994,10 @@ fn pr_fast_forward_admission_accelerates_on_graph_001_and_matches_deleted_index(
                 AdmissionLimits::default(),
             ))
             .expect("open pr on node A");
-        assert!(matches!(open_out_a.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            open_out_a.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         // Build GRAPH-001 bound to the post-PR-open authority head, then cold-reopen.
         let built_a = node_a
             .runtime()
@@ -1008,7 +1023,10 @@ fn pr_fast_forward_admission_accelerates_on_graph_001_and_matches_deleted_index(
                 AdmissionLimits::default(),
             ))
             .expect("open pr on node B");
-        assert!(matches!(open_out_b.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            open_out_b.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         let derived_dir_b = node_b.storage_root().join("derived-index-generations");
         node_b.shutdown().expect("shutdown node B");
         if derived_dir_b.exists() {

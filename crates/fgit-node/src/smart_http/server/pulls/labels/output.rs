@@ -4,8 +4,10 @@
 use fgit_admission::merge::native::pull_request::{PullRequestPage, PullRequestView};
 use fgit_authority::TerminalOutcome;
 use fgit_forge::ExpectedVersion;
-use fgit_forge::event::pull_request_labels::{PullRequestLabelsCommand, PullRequestLabelsIntent, validate_labels};
 use fgit_forge::PullRequestNumber;
+use fgit_forge::event::pull_request_labels::{
+    PullRequestLabelsCommand, PullRequestLabelsIntent, validate_labels,
+};
 use fgit_types::{DecisionOutcome, PrincipalId, TxId};
 
 use super::super::super::issues::{ApiError, Page, quote};
@@ -120,7 +122,14 @@ pub(super) fn addition_publication(
     if intent.labels.is_empty() {
         return Err(ApiError::unknown());
     }
-    publication_fields(&binding(node, principal), intent.number, &intent.labels, None, tx, terminal)
+    publication_fields(
+        &binding(node, principal),
+        intent.number,
+        &intent.labels,
+        None,
+        tx,
+        terminal,
+    )
 }
 
 fn publication_with_binding(
@@ -133,7 +142,14 @@ fn publication_with_binding(
         ExpectedVersion::NewStream => 0,
         ExpectedVersion::Exactly(version) => version.get(),
     };
-    publication_fields(binding, command.number, &command.labels, Some(expected), tx, terminal)
+    publication_fields(
+        binding,
+        command.number,
+        &command.labels,
+        Some(expected),
+        tx,
+        terminal,
+    )
 }
 
 fn publication_fields(
@@ -148,15 +164,20 @@ fn publication_fields(
     let (action, profile) = if expected.is_some() {
         ("set-labels", "")
     } else {
-        ("add-labels", "\"command_profile\":\"pull-request.add-labels.v1\",")
+        (
+            "add-labels",
+            "\"command_profile\":\"pull-request.add-labels.v1\",",
+        )
     };
     let (outcome, version, commit, refusal, code, code_point) = match terminal.outcome {
         DecisionOutcome::Committed {
             repository_commit_id,
         } => (
             "committed",
-            expected.map(|version| version.checked_add(1).ok_or_else(ApiError::unknown))
-                .transpose()?.map_or_else(|| "null".to_owned(), |version| version.to_string()),
+            expected
+                .map(|version| version.checked_add(1).ok_or_else(ApiError::unknown))
+                .transpose()?
+                .map_or_else(|| "null".to_owned(), |version| version.to_string()),
             quote(&repository_commit_id.to_string()),
             "null".to_owned(),
             "null".to_owned(),

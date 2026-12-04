@@ -33,11 +33,16 @@ fn pins_exact_private_file_bytes_and_refuses_duplicate_or_unknown_fields() {
     assert!(Spec::parse(&reformatted, &pin).is_err());
     let mut unknown = specification();
     if let Value::Object(fields) = &mut unknown {
-        fields.insert("script".into(), text("untrusted task text is not a command grant"));
+        fields.insert(
+            "script".into(),
+            text("untrusted task text is not a command grant"),
+        );
     }
     assert!(parse(unknown).is_err());
-    let duplicate = String::from_utf8(bytes).unwrap()
-        .replacen("{", "{\"schema\":\"native-task-check-v1\",", 1).into_bytes();
+    let duplicate = String::from_utf8(bytes)
+        .unwrap()
+        .replacen("{", "{\"schema\":\"native-task-check-v1\",", 1)
+        .into_bytes();
     assert!(Spec::parse(&duplicate, &sha256_digest(&duplicate)).is_err());
 }
 
@@ -79,7 +84,10 @@ fn intake_time_spends_original_command_and_approval_lifetimes() {
     if let Value::Object(fields) = &mut value {
         fields.insert("run_timeout_secs".into(), number(120));
         fields.insert("step_timeout_secs".into(), number(60));
-        fields.insert("expires_at_unix_nanos".into(), number(origin + 200_000_000_000));
+        fields.insert(
+            "expires_at_unix_nanos".into(),
+            number(origin + 200_000_000_000),
+        );
     }
     let spec = parse(value).unwrap();
     let limits = spec.remaining_limits(&clock).unwrap();
@@ -92,6 +100,9 @@ fn intake_time_spends_original_command_and_approval_lifetimes() {
     earlier.expires_at = origin + 80_000_000_000;
     assert!(earlier.remaining_limits(&clock).is_err());
     earlier.expires_at = u64::MAX;
-    let expired_command = Clock { expiry: LogicalTime::new(origin + 80_000_000_000), ..clock };
+    let expired_command = Clock {
+        expiry: LogicalTime::new(origin + 80_000_000_000),
+        ..clock
+    };
     assert!(earlier.remaining_limits(&expired_command).is_err());
 }

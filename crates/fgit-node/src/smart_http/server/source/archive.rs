@@ -63,9 +63,7 @@ pub(super) fn produce(
         format,
         maximum,
         |page| {
-            checkpoint(live).map_err(|_| NodeWorkspaceRefusal::Cancelled {
-                exhaustion: None,
-            })?;
+            checkpoint(live).map_err(|_| NodeWorkspaceRefusal::Cancelled { exhaustion: None })?;
             drive_request_while(
                 node,
                 context,

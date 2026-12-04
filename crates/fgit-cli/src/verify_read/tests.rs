@@ -409,20 +409,27 @@ fn proof_token_files_admit_both_closed_bearer_profiles_without_changing_their_by
         assert!(!error_json(&error).contains(&ordinary));
     }
     std::fs::write(&path, &sponsored).unwrap();
-    assert_eq!(token(&path, Instant::now()).unwrap_err().kind, "deadline_exceeded");
+    assert_eq!(
+        token(&path, Instant::now()).unwrap_err().kind,
+        "deadline_exceeded"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            token(&path, Instant::now() + Duration::from_secs(2)).unwrap_err().kind,
+            token(&path, Instant::now() + Duration::from_secs(2))
+                .unwrap_err()
+                .kind,
             "credential_file"
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = scratch.0.join("token-link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert_eq!(
-            token(&link, Instant::now() + Duration::from_secs(2)).unwrap_err().kind,
+            token(&link, Instant::now() + Duration::from_secs(2))
+                .unwrap_err()
+                .kind,
             "credential_file"
         );
     }

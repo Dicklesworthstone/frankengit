@@ -129,7 +129,9 @@ impl<'a> Request<'a> {
             return Err(ApiError::too_large());
         }
         let mut labels = Vec::new();
-        for (key, value) in parse_form_with_field_limit(bytes, MAX_LABELS, "label", MAX_LABEL_BYTES)? {
+        for (key, value) in
+            parse_form_with_field_limit(bytes, MAX_LABELS, "label", MAX_LABEL_BYTES)?
+        {
             if key != "label" {
                 return Err(ApiError::bad("unknown_duplicate_or_inapplicable_field"));
             }
@@ -140,7 +142,10 @@ impl<'a> Request<'a> {
         }
         labels.sort();
         validate_labels(&labels).map_err(|_| ApiError::bad("invalid_labels"))?;
-        Ok(PullRequestLabelsIntent { number: self.number, labels })
+        Ok(PullRequestLabelsIntent {
+            number: self.number,
+            labels,
+        })
     }
 
     pub(super) fn command(&self, bytes: &[u8]) -> Result<PullRequestLabelsCommand, ApiError> {

@@ -225,14 +225,13 @@ impl ProtectedMicrosegment {
     /// every authentication tag, microsegment digest, Merkle root, and current
     /// authority head.
     pub fn encode_wire(&self) -> Result<Vec<u8>, RaptorRefusal> {
-        let ns_len =
-            u16::try_from(self.scope.namespace.len()).map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
-        let sym_count = u16::try_from(self.symbols.len()).map_err(|_| {
-            RaptorRefusal::DecodeBudgetExceeded {
+        let ns_len = u16::try_from(self.scope.namespace.len())
+            .map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
+        let sym_count =
+            u16::try_from(self.symbols.len()).map_err(|_| RaptorRefusal::DecodeBudgetExceeded {
                 offered: self.symbols.len(),
                 maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
-            }
-        })?;
+            })?;
         let mut out = Vec::new();
         out.extend_from_slice(b"FGRQMS01");
         out.extend_from_slice(&ns_len.to_be_bytes());
@@ -252,10 +251,11 @@ impl ProtectedMicrosegment {
             });
             out.extend_from_slice(scoped.tag.as_bytes());
             let data = scoped.symbol.data();
-            let data_len = u16::try_from(data.len()).map_err(|_| RaptorRefusal::SymbolSizeMismatch {
-                offered: data.len(),
-                expected: usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES),
-            })?;
+            let data_len =
+                u16::try_from(data.len()).map_err(|_| RaptorRefusal::SymbolSizeMismatch {
+                    offered: data.len(),
+                    expected: usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES),
+                })?;
             out.extend_from_slice(&data_len.to_be_bytes());
             out.extend_from_slice(data);
         }
@@ -1800,8 +1800,8 @@ mod tests {
             .encode_wire()
             .expect("protected microsegment encodes canonically");
 
-        let decoded = ProtectedMicrosegment::decode_wire(&wire)
-            .expect("valid wire payload decodes cleanly");
+        let decoded =
+            ProtectedMicrosegment::decode_wire(&wire).expect("valid wire payload decodes cleanly");
         assert_eq!(decoded.scope(), protected.scope());
         assert_eq!(decoded.symbols().len(), protected.symbols().len());
 

@@ -63,7 +63,10 @@ fn issue_feedback(fixture: &mut Fixture) -> FeedbackCredential {
             Default::default(),
         ))
         .unwrap();
-    assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+    assert!(matches!(
+        terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
     let bearer = format!("fgagent_{}", "f4".repeat(32));
     let prior = format!("fgagent_{}", "f5".repeat(32));
     let expired = format!("fgagent_{}", "f6".repeat(32));

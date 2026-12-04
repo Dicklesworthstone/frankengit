@@ -10,10 +10,7 @@ use fgit_authority::{
     ExpectedOld, IdempotencyKey, ProposedNew, RefCommand, authority_head_identity,
 };
 use fgit_crypto::{GitObjectKind, git_object_id};
-use fgit_node::{
-    LoopbackReceiveSession, OneNode, VerifiedReadQuery,
-    VerifiedReadServingRefusal,
-};
+use fgit_node::{LoopbackReceiveSession, OneNode, VerifiedReadQuery, VerifiedReadServingRefusal};
 use fgit_types::native::{GitOidSha1, GitOidSha256};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId,
@@ -47,14 +44,19 @@ fn read(
     oid: GitOid,
     expected: RepositoryAuthorityHeadId,
 ) -> Result<VerifiedReadEnvelopeV2, VerifiedReadServingRefusal> {
-    let served = node.runtime().block_on(node.serve_current_verified_read_in(
-        &node.request_context(),
-        visibility,
-        ReadLabel::current(),
-        VerifiedReadCapability::EnvelopeV2,
-        VerifiedReadQuery::Object(oid),
-    ))?;
-    assert_eq!(authority_head_identity(served.authority_head()).unwrap(), expected);
+    let served = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            visibility,
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::Object(oid),
+        ))?;
+    assert_eq!(
+        authority_head_identity(served.authority_head()).unwrap(),
+        expected
+    );
     let ReadResponse::VerifiedV2(envelope) = served.response() else {
         panic!("a V2 object request must return its complete canonical envelope")
     };
@@ -289,7 +291,6 @@ fn historical_queries_keep_their_exact_graph_and_intersect_the_current_deny_scop
     }
 }
 
-
 #[test]
 fn unrestricted_admission_proofs_retain_deleted_objects_without_visible_graph_replay() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -297,7 +298,12 @@ fn unrestricted_admission_proofs_retain_deleted_objects_without_visible_graph_re
         let config = scratch.config(format).with_root_layout(LAYOUT);
         let (node, tip) = fixture_with_config(&scratch, format, config.clone());
         let members = descendants(format, tip);
-        add_ref(&node, b"refs/heads/public-base", members[1], b"retained-base");
+        add_ref(
+            &node,
+            b"refs/heads/public-base",
+            members[1],
+            b"retained-base",
+        );
         // The default branch cannot be deleted. Move HEAD through the
         // supported publication boundary before removing its former target.
         let default_session = LoopbackReceiveSession::authenticated(
@@ -322,24 +328,38 @@ fn unrestricted_admission_proofs_retain_deleted_objects_without_visible_graph_re
             DecisionOutcome::Committed { .. }
         ));
         let session = LoopbackReceiveSession::authenticated(
-            OWNER, IdempotencyKey::new(b"delete-object-proof-tip".to_vec()).unwrap(),
+            OWNER,
+            IdempotencyKey::new(b"delete-object-proof-tip".to_vec()).unwrap(),
         );
-        let result = node.runtime().block_on(node.admit_branch_updates_durable_in(
-            &node.request_context(),
-            &session,
-            &[RefCommand {
-                name: RefName::try_new(b"refs/heads/main").unwrap(),
-                expected_old: ExpectedOld::Exactly(tip),
-                proposed_new: ProposedNew::Delete,
-                force: false,
-            }],
-            Default::default(),
-        )).unwrap();
-        assert!(matches!(result.commands[0].terminal.outcome, DecisionOutcome::Committed { .. }));
+        let result = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &session,
+                &[RefCommand {
+                    name: RefName::try_new(b"refs/heads/main").unwrap(),
+                    expected_old: ExpectedOld::Exactly(tip),
+                    proposed_new: ProposedNew::Delete,
+                    force: false,
+                }],
+                Default::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            result.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
         let (expected, trusted) = pin(&node);
         let mut scoped = RefVisibility::new();
-        scoped.push_rule(b"refs/private/not-present", &WireLimits::default()).unwrap();
-        assert_answer(&trusted, members[1], true, &read(&node, &scoped, members[1], expected).unwrap());
+        scoped
+            .push_rule(b"refs/private/not-present", &WireLimits::default())
+            .unwrap();
+        assert_answer(
+            &trusted,
+            members[1],
+            true,
+            &read(&node, &scoped, members[1], expected).unwrap(),
+        );
         for oid in [tip, members[3], members[4], absent(format, 0x80)] {
             assert!(matches!(
                 read(&node, &scoped, oid, expected),
@@ -355,25 +375,43 @@ fn unrestricted_admission_proofs_retain_deleted_objects_without_visible_graph_re
         // placement/parser ceiling cannot replay the visible commit graph.
         let node = support::reopen(&config.with_max_object_bytes(1));
         assert_answer(
-            &trusted, tip, true,
+            &trusted,
+            tip,
+            true,
             &read(&node, &RefVisibility::new(), tip, expected).unwrap(),
         );
-        let standalone = node.runtime().block_on(node.verified_object_in(
-            &node.request_context(), &RefVisibility::new(), &tip, expected,
-        )).unwrap();
+        let standalone = node
+            .runtime()
+            .block_on(node.verified_object_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                &tip,
+                expected,
+            ))
+            .unwrap();
         assert_answer(&trusted, tip, true, &standalone);
         for oid in [members[1], absent(format, 0x80)] {
-            assert!(matches!(
-                read(&node, &scoped, oid, expected),
-                Err(VerifiedReadServingRefusal::ObjectDisclosure(_))
-            ), "a restricted query cannot turn an incomplete graph into a proof or absence");
+            assert!(
+                matches!(
+                    read(&node, &scoped, oid, expected),
+                    Err(VerifiedReadServingRefusal::ObjectDisclosure(_))
+                ),
+                "a restricted query cannot turn an incomplete graph into a proof or absence"
+            );
         }
         let cancelled = node.request_context();
         cancelled.cancel();
-        assert!(node.runtime().block_on(node.serve_current_verified_read_in(
-            &cancelled, &scoped, ReadLabel::current(), VerifiedReadCapability::EnvelopeV2,
-            VerifiedReadQuery::Object(members[1]),
-        )).is_err());
+        assert!(
+            node.runtime()
+                .block_on(node.serve_current_verified_read_in(
+                    &cancelled,
+                    &scoped,
+                    ReadLabel::current(),
+                    VerifiedReadCapability::EnvelopeV2,
+                    VerifiedReadQuery::Object(members[1]),
+                ))
+                .is_err()
+        );
         assert_eq!(pin(&node).0, expected);
         node.shutdown().unwrap();
     }

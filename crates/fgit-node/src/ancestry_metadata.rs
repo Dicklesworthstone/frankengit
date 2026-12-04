@@ -244,7 +244,9 @@ impl AncestryMetadataCache {
         if let Ok(mut state) = self.state.try_lock()
             && let Some(evicted) = state.index.take()
         {
-            state.retained_bytes = state.retained_bytes.saturating_sub(evicted.retained_bytes());
+            state.retained_bytes = state
+                .retained_bytes
+                .saturating_sub(evicted.retained_bytes());
         }
     }
 

@@ -169,10 +169,7 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             }
         };
     }
-    if arguments
-        .first()
-        .is_some_and(|argument| argument == "gc")
-    {
+    if arguments.first().is_some_and(|argument| argument == "gc") {
         return match maintenance::run_gc(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {

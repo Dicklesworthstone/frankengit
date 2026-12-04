@@ -255,7 +255,10 @@ fn discarding_output_does_not_reset_expansion_limits_or_hide_cancellation() {
             Ok(other) => panic!("expected cumulative output refusal, got {other:?}"),
         }
     };
-    assert!(discarded >= 4096, "several earlier drains must have succeeded");
+    assert!(
+        discarded >= 4096,
+        "several earlier drains must have succeeded"
+    );
     assert!(matches!(
         refusal,
         InflateRefusal::ResourceLimit {

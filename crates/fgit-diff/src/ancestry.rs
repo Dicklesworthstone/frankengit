@@ -428,7 +428,14 @@ impl<C: Clone + Ord> CommitAncestryIndex<C> {
     where
         F: FnMut() -> Result<(), E>,
     {
-        self.is_ancestor_with_visits(ancestor, descendant, scratch, limits, checkpoint, |_| Ok(()))
+        self.is_ancestor_with_visits(
+            ancestor,
+            descendant,
+            scratch,
+            limits,
+            checkpoint,
+            |_| Ok(()),
+        )
     }
 
     /// Exact reachability with one caller visit for each discovered commit,

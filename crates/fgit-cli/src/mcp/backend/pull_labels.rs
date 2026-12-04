@@ -1,10 +1,10 @@
 //! Independent PR label reads, exact replacement and explicit additive intents.
 mod addition;
-pub(super) use addition::{ADD, add, add_tool};
 use super::super::json::{self, Object, Value, object, text};
 use super::super::protocol::{Tool, ToolError};
 use super::mutations as common;
 use super::{NodeTools, decimal_schema, head, require_fields};
+pub(super) use addition::{ADD, add, add_tool};
 use fgit_admission::merge::native::pull_request::PullRequestView;
 use fgit_forge::event::pull_request_labels::{
     MAX_LABEL_BYTES, MAX_LABELS, PullRequestLabelsCommand, validate_labels,

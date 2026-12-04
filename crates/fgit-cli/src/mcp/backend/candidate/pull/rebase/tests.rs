@@ -213,9 +213,9 @@ fn pr_rebase_preserves_direct_and_wrapped_work_refusals() {
             ),
         ] {
             let error = if wrapped {
-                NodeWorkspaceRefusal::RebasePreparation(Box::new(
-                    RebasePreparationRefusal::Pack(Box::new(error)),
-                ))
+                NodeWorkspaceRefusal::RebasePreparation(Box::new(RebasePreparationRefusal::Pack(
+                    Box::new(error),
+                )))
             } else {
                 NodeWorkspaceRefusal::MergePack(Box::new(error))
             };
@@ -242,9 +242,7 @@ fn pr_rebase_preserves_direct_and_wrapped_work_refusals() {
             "pull_subject_moved",
         ),
         (
-            NodeWorkspaceRefusal::RebasePreparation(Box::new(
-                RebasePreparationRefusal::TipMoved,
-            )),
+            NodeWorkspaceRefusal::RebasePreparation(Box::new(RebasePreparationRefusal::TipMoved)),
             "pull_subject_moved",
         ),
     ] {

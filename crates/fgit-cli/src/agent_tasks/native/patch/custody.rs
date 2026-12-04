@@ -28,7 +28,11 @@ impl Directory {
     #[cfg(target_os = "linux")]
     pub fn check_slot(&self, identity: &[u8; 32], create: bool) -> Result<Self, String> {
         self.check()?;
-        let result = Self::open_named(&self.path, &format!("check-{}", super::hex(identity)), create)?;
+        let result = Self::open_named(
+            &self.path,
+            &format!("check-{}", super::hex(identity)),
+            create,
+        )?;
         self.check()?;
         Ok(result)
     }
@@ -93,7 +97,10 @@ impl Directory {
 
     pub fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.check()?;
-        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json") {
+        if !matches!(
+            name,
+            "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json"
+        ) {
             return Err("unsupported attempt artifact name".into());
         }
         let mut file = self.create_file(name)?;
@@ -116,7 +123,10 @@ impl Directory {
 
     pub fn read(&self, name: &str, maximum: usize) -> Result<Vec<u8>, String> {
         self.check()?;
-        if !matches!(name, "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json") {
+        if !matches!(
+            name,
+            "input.json" | "candidate.fgpatch" | "failure.json" | "grant.json" | "receipt.json"
+        ) {
             return Err("unsupported attempt artifact name".into());
         }
         let result = files::read(&self.path.join(name), maximum, true)?;

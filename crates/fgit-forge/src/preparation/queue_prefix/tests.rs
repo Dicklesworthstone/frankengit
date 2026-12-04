@@ -243,36 +243,81 @@ fn recursive_prefix_reuses_generated_history_without_publishing_virtual_bases() 
             MergeProfile::RecursivePathMergeV1,
         ));
         let mut oracle = Source::new(format);
-        let comparison = oracle.write_tree(&[
-            (b"a", b"1\n", 0o100644),
-            (b"b", b"1\n", 0o100644),
-        ]);
+        let comparison = oracle.write_tree(&[(b"a", b"1\n", 0o100644), (b"b", b"1\n", 0o100644)]);
         let root_tree = source.commits[&root].tree;
         let mut initial_bases = vec![a, b];
         initial_bases.sort();
         assert_eq!(plan.steps[0].tree, root_tree);
-        assert_eq!(plan.steps[0].recursive_base, Some(RecursiveMergeBase {
-            bases: initial_bases,
-            tree: comparison,
-        }));
+        assert_eq!(
+            plan.steps[0].recursive_base,
+            Some(RecursiveMergeBase {
+                bases: initial_bases,
+                tree: comparison,
+            })
+        );
         let mut later_bases = vec![target, first];
         later_bases.sort();
         assert_eq!(plan.steps[1].projected_target, plan.steps[0].commit);
         assert_eq!(plan.steps[1].tree, source.commits[&next].tree);
-        assert_eq!(plan.steps[1].recursive_base, Some(RecursiveMergeBase {
-            bases: later_bases,
-            tree: root_tree,
-        }));
-        assert_eq!(plan.objects.iter().filter(|object| object.kind == GitObjectKind::Commit).count(), 2);
+        assert_eq!(
+            plan.steps[1].recursive_base,
+            Some(RecursiveMergeBase {
+                bases: later_bases,
+                tree: root_tree,
+            })
+        );
+        assert_eq!(
+            plan.objects
+                .iter()
+                .filter(|object| object.kind == GitObjectKind::Commit)
+                .count(),
+            2
+        );
         assert!(plan.objects.iter().all(|object| object.id != comparison));
         assert_eq!(source.objects, original);
-        assert_eq!(plan, clean(run(&source, target, &request, PreparationLimits::default(), MergeProfile::RecursivePathMergeV1)));
+        assert_eq!(
+            plan,
+            clean(run(
+                &source,
+                target,
+                &request,
+                PreparationLimits::default(),
+                MergeProfile::RecursivePathMergeV1
+            ))
+        );
         // First: comparison tree, result tree, commit. The discarded comparison
         // still consumes work when the second step synthesizes it again.
-        let limits = PreparationLimits { max_objects: 3, ..PreparationLimits::default() };
-        clean(run(&source, target, &request[..1], limits, MergeProfile::RecursivePathMergeV1));
-        assert!(matches!(run(&source, target, &request, limits, MergeProfile::RecursivePathMergeV1), Err(PreparationError::Budget("objects"))));
-        assert!(matches!(run(&source, target, &request, PreparationLimits::default(), MergeProfile::PathMergeV1), Err(PreparationError::MultipleMergeBases(_))));
+        let limits = PreparationLimits {
+            max_objects: 3,
+            ..PreparationLimits::default()
+        };
+        clean(run(
+            &source,
+            target,
+            &request[..1],
+            limits,
+            MergeProfile::RecursivePathMergeV1,
+        ));
+        assert!(matches!(
+            run(
+                &source,
+                target,
+                &request,
+                limits,
+                MergeProfile::RecursivePathMergeV1
+            ),
+            Err(PreparationError::Budget("objects"))
+        ));
+        assert!(matches!(
+            run(
+                &source,
+                target,
+                &request,
+                PreparationLimits::default(),
+                MergeProfile::PathMergeV1
+            ),
+            Err(PreparationError::MultipleMergeBases(_))
+        ));
     }
 }
 

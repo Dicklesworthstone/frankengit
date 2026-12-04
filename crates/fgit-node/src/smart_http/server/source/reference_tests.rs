@@ -9,7 +9,12 @@ pub(super) fn assert_forms(
     query: &str,
     missing: &str,
 ) {
-    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let expected = "a".repeat(format.digest_len() * 2);
         let base = format!(
@@ -27,7 +32,10 @@ pub(super) fn assert_forms(
             if core::str::from_utf8(reference).is_ok() {
                 selectors.push(format!(
                     "ref={}",
-                    reference.iter().map(|byte| format!("%{byte:02x}")).collect::<String>()
+                    reference
+                        .iter()
+                        .map(|byte| format!("%{byte:02x}"))
+                        .collect::<String>()
                 ));
             }
             for selector in selectors {
@@ -52,7 +60,10 @@ pub(super) fn assert_forms(
                 "&ref=refs/heads/main&ref_hex=726566732f68656164732f6d61696e",
                 "exactly_one_ref_encoding_required",
             ),
-            ("&ref=refs/heads/main&ref=refs/heads/main", "duplicate_field"),
+            (
+                "&ref=refs/heads/main&ref=refs/heads/main",
+                "duplicate_field",
+            ),
             ("&ref_hex=ff&ref_hex=ff", "duplicate_field"),
         ] {
             let error = parse(format!("{base}{selectors}").as_bytes(), format).unwrap_err();

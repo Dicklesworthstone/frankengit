@@ -202,7 +202,6 @@ fn the_input_ceiling_applies_to_the_stream_not_only_a_slice() {
     assert!(matches!(refusal, PackError::InputLimit { .. }));
 }
 
-
 fn checksummed_pack(format: ObjectFormat, entries: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = fixtures::pack_with_entries(entries);
     bytes.truncate(bytes.len() - fixtures::SHA1_TRAILER.len());
@@ -214,13 +213,17 @@ fn checksummed_pack(format: ObjectFormat, entries: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn compressed_entry(body: &[u8], profile: fgit_deflate::DeflateProfile) -> Vec<u8> {
-    let member =
-        fgit_deflate::deflate_zlib(body, fgit_deflate::DeflateLimits::GIT_OBJECT, profile)
-            .expect("bounded compressed fixture");
+    let member = fgit_deflate::deflate_zlib(body, fgit_deflate::DeflateLimits::GIT_OBJECT, profile)
+        .expect("bounded compressed fixture");
     fixtures::declared_entry(3, body.len(), &member)
 }
 
-fn assert_completed(scan: &PackBoundaryScanner, status: ScanStatus, pack_len: usize, suffix: &[u8]) {
+fn assert_completed(
+    scan: &PackBoundaryScanner,
+    status: ScanStatus,
+    pack_len: usize,
+    suffix: &[u8],
+) {
     assert_eq!(
         status,
         ScanStatus::Finished {
@@ -301,7 +304,10 @@ fn every_compressed_member_split_preserves_the_pack_trailer() {
         let body = vec![b'z'; 2 * fgit_pack::STREAM_PACK_CHUNK_BYTES + 97];
         let pack = checksummed_pack(
             format,
-            &[compressed_entry(&body, fgit_deflate::DeflateProfile::DYNAMIC)],
+            &[compressed_entry(
+                &body,
+                fgit_deflate::DeflateProfile::DYNAMIC,
+            )],
         );
         for split in 0..=pack.len() {
             let mut scan = PackBoundaryScanner::new(format, PackLimits::default());
@@ -321,7 +327,10 @@ fn cancellation_inside_compressed_work_is_terminal_and_the_live_twin_finishes() 
         let body = vec![b'x'; 256 * 1024];
         let pack = checksummed_pack(
             format,
-            &[compressed_entry(&body, fgit_deflate::DeflateProfile::DYNAMIC)],
+            &[compressed_entry(
+                &body,
+                fgit_deflate::DeflateProfile::DYNAMIC,
+            )],
         );
         // This member fits in one compressed input fragment but needs many
         // output drains. Merely checking around the whole inflate misses this

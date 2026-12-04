@@ -90,7 +90,11 @@ pub(super) fn write_tool() -> Tool {
             "allOf".into(),
             Value::Array(
                 [
-                    vec!["expected_default", "expected_default_hex", "expect_no_default"],
+                    vec![
+                        "expected_default",
+                        "expected_default_hex",
+                        "expect_no_default",
+                    ],
                     vec!["reference", "reference_hex"],
                 ]
                 .into_iter()
@@ -100,9 +104,7 @@ pub(super) fn write_tool() -> Tool {
                         Value::Array(
                             names
                                 .into_iter()
-                                .map(|name| {
-                                    object([("required", Value::Array(vec![text(name)]))])
-                                })
+                                .map(|name| object([("required", Value::Array(vec![text(name)]))]))
                                 .collect(),
                         ),
                     )])
@@ -169,7 +171,11 @@ fn read_in(
     let (observed, target, tip) = backend
         .node
         .runtime()
-        .block_on(backend.node.read_default_branch_in(request, &Default::default()))
+        .block_on(
+            backend
+                .node
+                .read_default_branch_in(request, &Default::default()),
+        )
         .map_err(read_error)?;
     observation(backend, observed, target.as_ref(), tip, expected)
 }

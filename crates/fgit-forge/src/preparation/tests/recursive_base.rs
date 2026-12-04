@@ -111,8 +111,14 @@ fn criss_cross_reverts_use_the_joint_base_not_either_individual_ancestor() {
         );
         // This comparison tree is transient; only the final candidate closure
         // belongs in the bundle, and the sole constructed commit is the result.
-        assert!(plan.objects.iter().all(|object| object.id != fixture.comparison));
-        let commits: Vec<_> = plan.objects.iter()
+        assert!(
+            plan.objects
+                .iter()
+                .all(|object| object.id != fixture.comparison)
+        );
+        let commits: Vec<_> = plan
+            .objects
+            .iter()
             .filter(|object| object.kind == GitObjectKind::Commit)
             .collect();
         assert_eq!(commits.len(), 1);
@@ -128,14 +134,17 @@ fn criss_cross_reverts_use_the_joint_base_not_either_individual_ancestor() {
         );
         for base in &fixture.bases {
             let mut planner = Planner::new(&source, format, PreparationLimits::default());
-            let arbitrary = planner.directory(
-                Some(source.commit(*base).unwrap().tree),
-                source.commit(fixture.target).unwrap().tree,
-                source.commit(fixture.incoming).unwrap().tree,
-                &[],
-                0,
-                false,
-            ).unwrap().unwrap();
+            let arbitrary = planner
+                .directory(
+                    Some(source.commit(*base).unwrap().tree),
+                    source.commit(fixture.target).unwrap().tree,
+                    source.commit(fixture.incoming).unwrap().tree,
+                    &[],
+                    0,
+                    false,
+                )
+                .unwrap()
+                .unwrap();
             assert_ne!(arbitrary, fixture.result);
         }
         let swapped = clean(recursive(
@@ -164,7 +173,8 @@ fn criss_cross_reverts_use_the_joint_base_not_either_individual_ancestor() {
 
 fn nested_cross(source: &mut Source) -> Cross {
     let tree = |source: &mut Source, values: &[u8; 6]| {
-        let entries = (b'a'..=b'f').zip(values)
+        let entries = (b'a'..=b'f')
+            .zip(values)
             .map(|(name, value)| source.file(&[name], &[*value, b'\n'], 0o100644))
             .collect();
         source.store_tree(entries)
@@ -189,7 +199,13 @@ fn nested_cross(source: &mut Source) -> Cross {
     let result = tree(source, b"110011");
     source.trees.remove(&comparison);
     source.trees.remove(&result);
-    Cross { bases, target, incoming, comparison, result }
+    Cross {
+        bases,
+        target,
+        incoming,
+        comparison,
+        result,
+    }
 }
 
 #[test]
@@ -197,17 +213,30 @@ fn nested_criss_cross_uses_the_ancestors_own_recursive_base() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = Source::new(format);
         let fixture = nested_cross(&mut source);
-        let plan = clean(recursive(&source, fixture.target, fixture.incoming, PreparationLimits::default()));
+        let plan = clean(recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits::default(),
+        ));
         assert_eq!(plan.tree, fixture.result);
-        assert_eq!(plan.recursive_base, Some(RecursiveMergeBase {
-            bases: fixture.bases,
-            tree: fixture.comparison,
-        }));
+        assert_eq!(
+            plan.recursive_base,
+            Some(RecursiveMergeBase {
+                bases: fixture.bases,
+                tree: fixture.comparison,
+            })
+        );
         assert!(matches!(
-            recursive(&source, fixture.target, fixture.incoming, PreparationLimits {
-                max_depth: 1,
-                ..PreparationLimits::default()
-            }),
+            recursive(
+                &source,
+                fixture.target,
+                fixture.incoming,
+                PreparationLimits {
+                    max_depth: 1,
+                    ..PreparationLimits::default()
+                }
+            ),
             Err(PreparationError::Budget("merge-base recursion depth"))
         ));
     }
@@ -218,7 +247,8 @@ fn three_bases_use_all_virtual_parents_and_are_independent_of_parent_order() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = Source::new(format);
         let tree = |source: &mut Source, values: &[u8; 3]| {
-            let entries = (b'a'..=b'c').zip(values)
+            let entries = (b'a'..=b'c')
+                .zip(values)
                 .map(|(name, value)| source.file(&[name], &[*value, b'\n'], 0o100644))
                 .collect();
             source.store_tree(entries)
@@ -243,13 +273,29 @@ fn three_bases_use_all_virtual_parents_and_are_independent_of_parent_order() {
         let right_tree = tree(&mut source, b"100");
         let target = source.store_commit(left_tree, &[a, b, c], "revert a");
         let incoming = source.store_commit(right_tree, &[c, b, a], "revert b c");
-        let plan = clean(recursive(&source, target, incoming, PreparationLimits::default()));
+        let plan = clean(recursive(
+            &source,
+            target,
+            incoming,
+            PreparationLimits::default(),
+        ));
         let mut bases = vec![a, b, c];
         bases.sort();
         assert_eq!(plan.tree, root_tree);
-        assert_eq!(plan.recursive_base, Some(RecursiveMergeBase { bases, tree: comparison }));
+        assert_eq!(
+            plan.recursive_base,
+            Some(RecursiveMergeBase {
+                bases,
+                tree: comparison
+            })
+        );
         let permuted = source.store_commit(right_tree, &[b, a, c], "same tree different parents");
-        let repeated = clean(recursive(&source, target, permuted, PreparationLimits::default()));
+        let repeated = clean(recursive(
+            &source,
+            target,
+            permuted,
+            PreparationLimits::default(),
+        ));
         assert_eq!(repeated.tree, plan.tree);
         assert_eq!(repeated.recursive_base, plan.recursive_base);
     }
@@ -259,19 +305,34 @@ fn content_cross(source: &mut Source, conflicting: bool) -> Cross {
     let base_tree = files(source, &[(b"text", b"one\ntwo\nthree\nfour\nfive\n")]);
     let root = source.store_commit(base_tree, &[], "root");
     let a_tree = files(source, &[(b"text", b"ONE\ntwo\nthree\nfour\nfive\n")]);
-    let b_tree = files(source, &[(b"text", if conflicting {
-        b"OTHER\ntwo\nthree\nfour\nfive\n"
-    } else {
-        b"one\ntwo\nthree\nfour\nFIVE\n"
-    })]);
+    let b_tree = files(
+        source,
+        &[(
+            b"text",
+            if conflicting {
+                b"OTHER\ntwo\nthree\nfour\nfive\n"
+            } else {
+                b"one\ntwo\nthree\nfour\nFIVE\n"
+            },
+        )],
+    );
     let a = source.store_commit(a_tree, &[root], "a");
     let b = source.store_commit(b_tree, &[root], "b");
     let target = source.store_commit(b_tree, &[a, b], "revert a");
     let incoming = source.store_commit(a_tree, &[b, a], "revert b");
-    let comparison = expected_files(source.format, &[(b"text", b"ONE\ntwo\nthree\nfour\nFIVE\n")]);
+    let comparison = expected_files(
+        source.format,
+        &[(b"text", b"ONE\ntwo\nthree\nfour\nFIVE\n")],
+    );
     let mut bases = vec![a, b];
     bases.sort();
-    Cross { bases, target, incoming, comparison, result: base_tree }
+    Cross {
+        bases,
+        target,
+        incoming,
+        comparison,
+        result: base_tree,
+    }
 }
 
 #[test]
@@ -282,14 +343,26 @@ fn virtual_blob_merges_share_the_final_merges_content_budget() {
         // The effective base's blob is available only through the planner's
         // generated-object overlay during the final two-sided content merge.
         let plan = clean(recursive(
-            &source, fixture.target, fixture.incoming,
-            PreparationLimits { max_content_merges: 2, ..PreparationLimits::default() },
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits {
+                max_content_merges: 2,
+                ..PreparationLimits::default()
+            },
         ));
         assert_eq!(plan.tree, fixture.result);
         assert_eq!(plan.recursive_base.unwrap().tree, fixture.comparison);
         assert!(matches!(
-            recursive(&source, fixture.target, fixture.incoming,
-                PreparationLimits { max_content_merges: 1, ..PreparationLimits::default() }),
+            recursive(
+                &source,
+                fixture.target,
+                fixture.incoming,
+                PreparationLimits {
+                    max_content_merges: 1,
+                    ..PreparationLimits::default()
+                }
+            ),
             Err(PreparationError::Budget("content merges"))
         ));
     }
@@ -300,7 +373,12 @@ fn conflicts_between_best_bases_refuse_instead_of_manufacturing_a_clean_base() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = Source::new(format);
         let fixture = content_cross(&mut source, true);
-        match recursive(&source, fixture.target, fixture.incoming, PreparationLimits::default()) {
+        match recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits::default(),
+        ) {
             Err(PreparationError::RecursiveBaseConflict { bases, conflicts }) => {
                 assert_eq!(bases, fixture.bases);
                 assert_eq!(conflicts.len(), 1);
@@ -312,7 +390,13 @@ fn conflicts_between_best_bases_refuse_instead_of_manufacturing_a_clean_base() {
         let mut permitted = Source::new(format);
         let clean_fixture = content_cross(&mut permitted, false);
         assert_eq!(
-            clean(recursive(&permitted, clean_fixture.target, clean_fixture.incoming, PreparationLimits::default())).tree,
+            clean(recursive(
+                &permitted,
+                clean_fixture.target,
+                clean_fixture.incoming,
+                PreparationLimits::default()
+            ))
+            .tree,
             clean_fixture.result,
         );
     }
@@ -328,10 +412,18 @@ fn unrelated_or_missing_inner_ancestors_never_use_an_empty_comparison_base() {
         let b = source.store_commit(b_tree, &[], "unrelated b");
         let target = source.store_commit(a_tree, &[a, b], "left");
         let incoming = source.store_commit(b_tree, &[b, a], "right");
-        assert!(matches!(recursive(&source, target, incoming, PreparationLimits::default()), Err(PreparationError::NoCommonAncestor)));
+        assert!(matches!(
+            recursive(&source, target, incoming, PreparationLimits::default()),
+            Err(PreparationError::NoCommonAncestor)
+        ));
         let mut permitted = Source::new(format);
         let fixture = reverted_cross(&mut permitted);
-        clean(recursive(&permitted, fixture.target, fixture.incoming, PreparationLimits::default()));
+        clean(recursive(
+            &permitted,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits::default(),
+        ));
         let root = permitted.commits[&fixture.bases[0]].parents[0];
         permitted.commits.remove(&root);
         assert!(matches!(
@@ -351,9 +443,19 @@ fn final_conflicts_keep_the_real_ancestry_anchor_and_the_comparison_tree() {
         let target = source.store_commit(left_tree, &fixture.bases, "left conflict");
         let incoming = source.store_commit(right_tree, &fixture.bases, "right conflict");
         match recursive(&source, target, incoming, PreparationLimits::default()).unwrap() {
-            MergePreparation::Conflicted { base, recursive_base, conflicts } => {
+            MergePreparation::Conflicted {
+                base,
+                recursive_base,
+                conflicts,
+            } => {
                 assert_eq!(base, fixture.bases[0]);
-                assert_eq!(recursive_base, Some(RecursiveMergeBase { bases: fixture.bases, tree: fixture.comparison }));
+                assert_eq!(
+                    recursive_base,
+                    Some(RecursiveMergeBase {
+                        bases: fixture.bases,
+                        tree: fixture.comparison
+                    })
+                );
                 assert_eq!(conflicts.len(), 1);
                 assert_eq!(conflicts[0].path, b"a");
                 assert_eq!(conflicts[0].kind, ConflictKind::Content);
@@ -370,31 +472,60 @@ fn recursive_queries_and_discarded_objects_share_one_preparation_budget() {
     let limits = PreparationLimits::default();
     let mut initial_work = AncestryQueryWork::default();
     frontier_merge_bases_all(
-        &Graph { source: &source, format: source.format },
+        &Graph {
+            source: &source,
+            format: source.format,
+        },
         fixture.target,
         fixture.incoming,
-        MergeBaseLimits { max_commits: limits.max_commits, max_edges: limits.max_edges },
+        MergeBaseLimits {
+            max_commits: limits.max_commits,
+            max_edges: limits.max_edges,
+        },
         &mut initial_work,
         || source.checkpoint(),
-    ).unwrap();
+    )
+    .unwrap();
     assert!(matches!(
-        recursive(&source, fixture.target, fixture.incoming, PreparationLimits {
-            max_commits: initial_work.visited_commits, ..limits
-        }),
-        Err(PreparationError::Graph(MergeBaseError::CommitLimitExceeded { .. }))
+        recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits {
+                max_commits: initial_work.visited_commits,
+                ..limits
+            }
+        ),
+        Err(PreparationError::Graph(
+            MergeBaseError::CommitLimitExceeded { .. }
+        ))
     ));
     assert!(matches!(
-        recursive(&source, fixture.target, fixture.incoming, PreparationLimits {
-            max_edges: initial_work.examined_edges, ..limits
-        }),
-        Err(PreparationError::Graph(MergeBaseError::EdgeLimitExceeded { .. }))
+        recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits {
+                max_edges: initial_work.examined_edges,
+                ..limits
+            }
+        ),
+        Err(PreparationError::Graph(
+            MergeBaseError::EdgeLimitExceeded { .. }
+        ))
     ));
     let plan = clean(recursive(&source, fixture.target, fixture.incoming, limits));
     // Pruning the temporary tree does not refund the work that created it.
     assert!(matches!(
-        recursive(&source, fixture.target, fixture.incoming, PreparationLimits {
-            max_objects: plan.objects.len(), ..limits
-        }),
+        recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits {
+                max_objects: plan.objects.len(),
+                ..limits
+            }
+        ),
         Err(PreparationError::Budget("objects"))
     ));
 }
@@ -402,9 +533,15 @@ fn recursive_queries_and_discarded_objects_share_one_preparation_budget() {
 struct CancelBlob<'a>(&'a Source, Cell<bool>);
 
 impl MergeObjectSource for CancelBlob<'_> {
-    fn checkpoint(&self) -> Result<(), MergeSourceError> { self.0.checkpoint() }
-    fn commit(&self, id: GitOid) -> Result<CommitInput, MergeSourceError> { self.0.commit(id) }
-    fn tree(&self, id: GitOid) -> Result<Vec<MergeEntry>, MergeSourceError> { self.0.tree(id) }
+    fn checkpoint(&self) -> Result<(), MergeSourceError> {
+        self.0.checkpoint()
+    }
+    fn commit(&self, id: GitOid) -> Result<CommitInput, MergeSourceError> {
+        self.0.commit(id)
+    }
+    fn tree(&self, id: GitOid) -> Result<Vec<MergeEntry>, MergeSourceError> {
+        self.0.tree(id)
+    }
     fn blob(&self, _id: GitOid) -> Result<Vec<u8>, MergeSourceError> {
         self.1.set(true);
         Err(MergeSourceError::Cancelled)
@@ -429,7 +566,15 @@ fn cancellation_during_virtual_content_construction_returns_no_candidate() {
         Err(PreparationError::Source(MergeSourceError::Cancelled))
     ));
     assert!(cancelled.1.get());
-    assert!(recursive(&source, fixture.target, fixture.incoming, PreparationLimits::default()).is_ok());
+    assert!(
+        recursive(
+            &source,
+            fixture.target,
+            fixture.incoming,
+            PreparationLimits::default()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -440,15 +585,55 @@ fn recursive_profile_preserves_single_base_bytes_squash_and_integrated_results()
         let b = source.file(b"a", b"1\n", 0o100644);
         let c = source.file(b"b", b"2\n", 0o100644);
         let (target, incoming) = branch_pair(&mut source, vec![a.clone()], vec![b], vec![a, c]);
-        let legacy = clean(prepare_merge(&source, format, target, incoming, &metadata(), PreparationLimits::default()));
-        let mut plan = clean(recursive(&source, target, incoming, PreparationLimits::default()));
-        assert_eq!(plan.recursive_base.take(), Some(RecursiveMergeBase { bases: vec![legacy.base], tree: source.commit(legacy.base).unwrap().tree }));
+        let legacy = clean(prepare_merge(
+            &source,
+            format,
+            target,
+            incoming,
+            &metadata(),
+            PreparationLimits::default(),
+        ));
+        let mut plan = clean(recursive(
+            &source,
+            target,
+            incoming,
+            PreparationLimits::default(),
+        ));
+        assert_eq!(
+            plan.recursive_base.take(),
+            Some(RecursiveMergeBase {
+                bases: vec![legacy.base],
+                tree: source.commit(legacy.base).unwrap().tree
+            })
+        );
         assert_eq!(plan, legacy);
-        let squash = clean(prepare_merge_with_options(&source, format, target, incoming, &metadata(), PreparationLimits::default(), MergeProfile::RecursivePathMergeV1, MergeCommitStyle::Squash));
+        let squash = clean(prepare_merge_with_options(
+            &source,
+            format,
+            target,
+            incoming,
+            &metadata(),
+            PreparationLimits::default(),
+            MergeProfile::RecursivePathMergeV1,
+            MergeCommitStyle::Squash,
+        ));
         assert_eq!(squash.tree, legacy.tree);
-        let commit = squash.objects.iter().find(|object| object.id == squash.commit).unwrap();
-        assert_eq!(String::from_utf8_lossy(&commit.body).lines().filter(|line| line.starts_with("parent ")).collect::<Vec<_>>(), vec![format!("parent {target}")]);
-        assert_eq!(recursive(&source, target, legacy.base, PreparationLimits::default()).unwrap(), MergePreparation::AlreadyUpToDate { target });
+        let commit = squash
+            .objects
+            .iter()
+            .find(|object| object.id == squash.commit)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&commit.body)
+                .lines()
+                .filter(|line| line.starts_with("parent "))
+                .collect::<Vec<_>>(),
+            vec![format!("parent {target}")]
+        );
+        assert_eq!(
+            recursive(&source, target, legacy.base, PreparationLimits::default()).unwrap(),
+            MergePreparation::AlreadyUpToDate { target }
+        );
     }
 }
 

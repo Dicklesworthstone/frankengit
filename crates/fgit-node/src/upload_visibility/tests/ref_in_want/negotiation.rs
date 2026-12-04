@@ -67,7 +67,10 @@ fn native_rounds_ack_only_visible_history_and_end_cleanly_after_restart() {
             ..
         } = fixture(format);
         delete_private(&node, private);
-        let before = node.runtime().block_on(node.materialize_admission()).unwrap();
+        let before = node
+            .runtime()
+            .block_on(node.materialize_admission())
+            .unwrap();
         let missing = git_object_id(format, GitObjectKind::Blob, b"not admitted");
         for reopened in [false, true] {
             if reopened {
@@ -89,12 +92,22 @@ fn native_rounds_ack_only_visible_history_and_end_cleanly_after_restart() {
             expected.extend(acknowledgments(&[]));
             assert_eq!(after_advertisement(&response), expected);
             assert!(!response.windows(4).any(|bytes| bytes == b"PACK"));
-            assert!(!response.windows(b"ready\n".len()).any(|bytes| bytes == b"ready\n"));
-            assert!(node.read_git_object(private).is_ok(), "retention is not disclosure");
+            assert!(
+                !response
+                    .windows(b"ready\n".len())
+                    .any(|bytes| bytes == b"ready\n")
+            );
+            assert!(
+                node.read_git_object(private).is_ok(),
+                "retention is not disclosure"
+            );
         }
         assert_eq!(
             before.basis(),
-            node.runtime().block_on(node.materialize_admission()).unwrap().basis()
+            node.runtime()
+                .block_on(node.materialize_admission())
+                .unwrap()
+                .basis()
         );
         node.shutdown().unwrap();
     }
@@ -139,8 +152,16 @@ fn a_waiting_named_ref_round_cannot_contaminate_the_following_full_fetch() {
         assert!(receipt.pack_request().deepen.is_none());
         assert!(receipt.pack_request().haves.is_empty());
         assert_eq!(receipt.pack_request().wants, vec![public]);
-        assert!(!response.windows(b"wanted-refs\n".len()).any(|part| part == b"wanted-refs\n"));
-        assert!(!response.windows(b"shallow-info\n".len()).any(|part| part == b"shallow-info\n"));
+        assert!(
+            !response
+                .windows(b"wanted-refs\n".len())
+                .any(|part| part == b"wanted-refs\n")
+        );
+        assert!(
+            !response
+                .windows(b"shallow-info\n".len())
+                .any(|part| part == b"shallow-info\n")
+        );
         let pack = fgit_pack::read_verified_pack(
             &extract_pack(&response, 2),
             format,
@@ -174,9 +195,18 @@ fn http_have_only_rounds_reselect_current_visibility_without_requesting_a_pack()
             "GET {}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: loopback\r\nGit-Protocol: version=2\r\n\r\n",
             String::from_utf8_lossy(node.git_daemon_repository_path().as_bytes())
         );
-        let head = parse_head(discovery.as_bytes(), HttpLimits::default()).unwrap().unwrap();
-        let advertised = node.smart_http_upload_discovery_in(&head, WireLimits::default()).unwrap();
-        assert!(advertised.body().windows(b"wait-for-done".len()).any(|part| part == b"wait-for-done"));
+        let head = parse_head(discovery.as_bytes(), HttpLimits::default())
+            .unwrap()
+            .unwrap();
+        let advertised = node
+            .smart_http_upload_discovery_in(&head, WireLimits::default())
+            .unwrap();
+        assert!(
+            advertised
+                .body()
+                .windows(b"wait-for-done".len())
+                .any(|part| part == b"wait-for-done")
+        );
         for streamed in [false, true] {
             let (receipt, response) = http_fetch(&node, &negotiation(format, &[private]), streamed);
             assert!(!receipt.unwrap().pack_requested());
@@ -212,7 +242,10 @@ fn native_negotiation_checks_the_original_view_deadline_for_every_have_class() {
         } = fixture(format);
         delete_private(&node, private);
         let context = node.request_context();
-        let materialized = node.runtime().block_on(node.materialize_admission_in(&context)).unwrap();
+        let materialized = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&context))
+            .unwrap();
         let deadline = GitDaemonSessionDeadline::new(
             GitDaemonSessionTimeout::DEFAULT,
             GitDaemonSessionWorkScaling::FLAT,
@@ -237,7 +270,8 @@ fn native_negotiation_checks_the_original_view_deadline_for_every_have_class() {
         )
         .unwrap();
         for haves in [vec![public], vec![private], vec![]] {
-            let mut machine = fgit_wire::V2UploadPack::new(caps.clone(), WireLimits::default()).unwrap();
+            let mut machine =
+                fgit_wire::V2UploadPack::new(caps.clone(), WireLimits::default()).unwrap();
             assert_eq!(
                 machine.push_bytes(&negotiation(format, &haves), &repository),
                 Err(WireError::PackSourceRefused)
@@ -249,12 +283,20 @@ fn native_negotiation_checks_the_original_view_deadline_for_every_have_class() {
 
 #[test]
 fn a_completed_round_does_not_hide_an_incomplete_following_command() {
-    let Fixture { scratch: _scratch, node, public, .. } = fixture(GitHashAlgorithm::Sha1);
+    let Fixture {
+        scratch: _scratch,
+        node,
+        public,
+        ..
+    } = fixture(GitHashAlgorithm::Sha1);
     let mut input = negotiation(GitHashAlgorithm::Sha1, &[public]);
-    input.extend_from_slice(&encode_packets(
-        &[Packet::Data(b"command=fetch\n".to_vec())],
-        &WireLimits::default(),
-    ).unwrap());
+    input.extend_from_slice(
+        &encode_packets(
+            &[Packet::Data(b"command=fetch\n".to_vec())],
+            &WireLimits::default(),
+        )
+        .unwrap(),
+    );
     let (node, result, response) = raw_fetch(node, &input);
     assert!(result.is_err());
     assert!(!response.windows(4).any(|bytes| bytes == b"PACK"));

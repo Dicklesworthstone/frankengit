@@ -9,17 +9,15 @@ use super::super::types::{
     PrincipalRequirement, ReadMutationClass, SupportProfile,
 };
 
-const READ_INPUT: &[McpField] = &[
-    McpField {
-        name: "expected_head",
-        field_type: "string",
-        classification: FieldClassification::SelectorPosition,
-        description: "Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot.",
-        required: false,
-        max_bytes: Some(140),
-        pattern: None,
-    },
-];
+const READ_INPUT: &[McpField] = &[McpField {
+    name: "expected_head",
+    field_type: "string",
+    classification: FieldClassification::SelectorPosition,
+    description: "Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot.",
+    required: false,
+    max_bytes: Some(140),
+    pattern: None,
+}];
 const READ_OUTPUT: &[McpField] = &[
     McpField {
         name: "schema_version",
@@ -552,4 +550,3 @@ pub(super) const WRITE: McpToolEntry = McpToolEntry {
     cli_command: "fg branch set-default",
     rest_api_path: "POST /{repository}/api/v1/default-branch",
 };
-

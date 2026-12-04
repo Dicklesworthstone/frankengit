@@ -412,7 +412,9 @@ mod tests {
     fn byte_exact_reference_forms_preserve_both_indexed_symbol_modes() {
         for source in ["exact", "revalidated"] {
             super::super::super::reference_tests::assert_forms(
-                |bytes, format| indexed_command(bytes, format).map(|(command, _, _)| command.selection),
+                |bytes, format| {
+                    indexed_command(bytes, format).map(|(command, _, _)| command.selection)
+                },
                 &format!("name_hex=5468696e67&source_mode={source}"),
                 "missing_symbol_field",
             );

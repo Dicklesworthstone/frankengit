@@ -413,9 +413,9 @@ impl OneNode {
                             if source.session_checkpoint().is_err()
                                 || !source.database_read_is_live()
                             {
-                                return Err(fgit_forge::preparation::MergeSourceError::Unavailable(
-                                    oid,
-                                ));
+                                return Err(
+                                    fgit_forge::preparation::MergeSourceError::Unavailable(oid),
+                                );
                             }
                             Ok(())
                         },
@@ -555,11 +555,12 @@ impl OneNode {
             .await
             .map_err(admission_error)?
         };
-        if result
-            .commands
-            .iter()
-            .any(|c| matches!(c.terminal.outcome, fgit_types::DecisionOutcome::Committed { .. }))
-        {
+        if result.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        }) {
             self.refresh_graph_ancestry_index_best_effort_in(request)
                 .await;
         }

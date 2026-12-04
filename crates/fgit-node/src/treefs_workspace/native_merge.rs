@@ -1058,7 +1058,10 @@ impl NodeNativeMergeProjection<'_> {
             let objects = selected.selected_closure().closure().objects();
             let headers = NativeFrontierHeaders {
                 source: make_source(),
-                ancestry: AncestryMetadataAccess::for_node_at_head(self.node, selected.basis().id()),
+                ancestry: AncestryMetadataAccess::for_node_at_head(
+                    self.node,
+                    selected.basis().id(),
+                ),
                 selected: objects,
                 authority_selected: Some(selected.selected_closure()),
                 staging,

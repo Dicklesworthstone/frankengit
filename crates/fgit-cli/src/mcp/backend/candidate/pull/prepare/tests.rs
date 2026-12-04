@@ -671,8 +671,14 @@ fn merge_and_queue_pack_or_validation_work_refusals_remain_actionable() {
             NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::TemporaryReadRefused)),
             "pull_preparation_failed",
         ),
-        (NodeWorkspaceRefusal::RefUnavailable, "reference_unavailable"),
-        (NodeWorkspaceRefusal::StaleWorkspaceBase, "pull_subject_moved"),
+        (
+            NodeWorkspaceRefusal::RefUnavailable,
+            "reference_unavailable",
+        ),
+        (
+            NodeWorkspaceRefusal::StaleWorkspaceBase,
+            "pull_subject_moved",
+        ),
     ] {
         let public = preparation_error(error);
         assert_eq!(public.code, expected);

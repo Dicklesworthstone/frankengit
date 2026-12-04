@@ -238,11 +238,12 @@ impl OneNode {
             admission.as_mut().poll(cx)
         })
         .await?;
-        if result
-            .commands
-            .iter()
-            .any(|c| matches!(c.terminal.outcome, fgit_types::DecisionOutcome::Committed { .. }))
-        {
+        if result.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        }) {
             self.refresh_graph_ancestry_index_best_effort_in(request)
                 .await;
         }

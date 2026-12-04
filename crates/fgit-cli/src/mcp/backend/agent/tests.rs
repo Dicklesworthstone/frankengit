@@ -414,7 +414,11 @@ fn declared_agents_cannot_select_defaults_using_local_operator_provenance() {
             ("revoked-agent-default", true),
         ] {
             if revoke_first {
-                revoke(&backend.node, fixture.credential_id, "revoke-before-default");
+                revoke(
+                    &backend.node,
+                    fixture.credential_id,
+                    "revoke-before-default",
+                );
             }
             let command = object([
                 ("expected_default", text("refs/heads/main")),

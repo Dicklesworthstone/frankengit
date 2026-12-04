@@ -10,8 +10,8 @@ use crate::LoopbackReceiveSession;
 use fgit_authority::IdempotencyKey;
 use fgit_forge::{AggregateVersion, ExpectedVersion};
 use fgit_identity::agent::{
-    AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant,
-    ISSUES_READ, ISSUES_WRITE, SponsorKind, agent_credential_id,
+    AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant, ISSUES_READ, ISSUES_WRITE,
+    SponsorKind, agent_credential_id,
 };
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, HeadGeneration};
 use std::fs;

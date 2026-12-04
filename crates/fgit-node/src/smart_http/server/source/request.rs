@@ -128,8 +128,7 @@ impl<'a> Request<'a> {
         if take(&mut fields, "object_format")? != format.as_str() {
             return Err(ApiError::bad("object_format_mismatch"));
         }
-        let reference =
-            required_reference(&mut fields, "ref", "ref_hex", "missing_source_field")?;
+        let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_source_field")?;
         // The existing tree readers require a commit-valued ref. Annotated-tag
         // peeling is not silently added as another object-selection algorithm.
         let expected_head = fields

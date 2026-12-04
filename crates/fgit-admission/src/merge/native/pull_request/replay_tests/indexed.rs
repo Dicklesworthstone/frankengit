@@ -43,16 +43,33 @@ fn indexed_pr_pages_preserve_rows_filters_and_pagination_in_both_hash_domains() 
                             !hidden || source.as_bytes() != b"refs/heads/topic-1"
                         };
                         let expected = run(read_page_filtered_at(
-                            &fixture.store, &(), &fixture.basis, after, limit, &required,
-                            &visible, &|| false,
+                            &fixture.store,
+                            &(),
+                            &fixture.basis,
+                            after,
+                            limit,
+                            &required,
+                            &visible,
+                            &|| false,
                         ))
                         .unwrap();
                         let (actual, _) = run(read_page_filtered_indexed_at(
-                            &fixture.store, &(), &fixture.basis, after, limit, &required,
-                            &visible, Some(&index), INDEX_BYTES, &|| false,
+                            &fixture.store,
+                            &(),
+                            &fixture.basis,
+                            after,
+                            limit,
+                            &required,
+                            &visible,
+                            Some(&index),
+                            INDEX_BYTES,
+                            &|| false,
                         ))
                         .unwrap();
-                        assert_eq!(actual, expected, "after={after}, limit={limit}, hidden={hidden}");
+                        assert_eq!(
+                            actual, expected,
+                            "after={after}, limit={limit}, hidden={hidden}"
+                        );
                     }
                 }
             }
@@ -82,8 +99,16 @@ fn indexed_pr_reads_preserve_merge_metadata_and_optional_retention_failure() {
         let expected = fixture.page(0, 1);
         for budget in [0, 1, INDEX_BYTES] {
             let (page, index) = run(read_page_filtered_indexed_at(
-                &fixture.store, &(), &fixture.basis, 0, 1, &[], &|_, _| true,
-                None, budget, &|| false,
+                &fixture.store,
+                &(),
+                &fixture.basis,
+                0,
+                1,
+                &[],
+                &|_, _| true,
+                None,
+                budget,
+                &|| false,
             ))
             .unwrap();
             assert_eq!(page, expected);
@@ -92,18 +117,39 @@ fn indexed_pr_reads_preserve_merge_metadata_and_optional_retention_failure() {
             } else {
                 let index = index.unwrap();
                 let (warm, replacement) = run(read_page_filtered_indexed_at(
-                    &fixture.store, &(), &fixture.basis, 0, 1, &[], &|_, _| true,
-                    Some(&index), budget, &|| false,
+                    &fixture.store,
+                    &(),
+                    &fixture.basis,
+                    0,
+                    1,
+                    &[],
+                    &|_, _| true,
+                    Some(&index),
+                    budget,
+                    &|| false,
                 ))
                 .unwrap();
                 assert_eq!(warm, expected);
-                assert!(replacement.is_none(), "successful reuse retains the original index");
+                assert!(
+                    replacement.is_none(),
+                    "successful reuse retains the original index"
+                );
                 assert!(matches!(
                     run(read_page_filtered_indexed_at(
-                        &fixture.store, &(), &fixture.basis, 0, 1, &[], &|_, _| true,
-                        Some(&index), budget, &|| true,
+                        &fixture.store,
+                        &(),
+                        &fixture.basis,
+                        0,
+                        1,
+                        &[],
+                        &|_, _| true,
+                        Some(&index),
+                        budget,
+                        &|| true,
                     )),
-                    Err(AdmissionError::AsyncProjectionUnavailable(RefusalCode::CancellationInProgress))
+                    Err(AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::CancellationInProgress
+                    ))
                 ));
             }
         }
@@ -115,16 +161,29 @@ fn indexed_pr_cold_read_still_refuses_conflicting_active_history() {
     let mut fixture = Fixture::new(history(1, 2, GitHashAlgorithm::Sha1, 0));
     let fork = ForgeEventBatch::of_one(event(1, 2, GitHashAlgorithm::Sha1, 10));
     let root = stage(
-        &fixture.store, fixture.basis.body().repository_id, storage::EVENT_NAMESPACE, &fork,
+        &fixture.store,
+        fixture.basis.body().repository_id,
+        storage::EVENT_NAMESPACE,
+        &fork,
     );
     let mut entries = fixture.outbox.entries().to_vec();
     entries.push(fixture.entry(root, AsciiSlug::from_static("conflicting-projection")));
     fixture.select_outbox(entries);
     assert!(matches!(
         run(read_page_filtered_indexed_at(
-            &fixture.store, &(), &fixture.basis, 0, 1, &[], &|_, _| true,
-            None, INDEX_BYTES, &|| false,
+            &fixture.store,
+            &(),
+            &fixture.basis,
+            0,
+            1,
+            &[],
+            &|_, _| true,
+            None,
+            INDEX_BYTES,
+            &|| false,
         )),
-        Err(AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid))
+        Err(AdmissionError::AsyncProjectionUnavailable(
+            RefusalCode::EvidenceInvalid
+        ))
     ));
 }

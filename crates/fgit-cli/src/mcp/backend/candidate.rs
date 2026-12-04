@@ -40,9 +40,7 @@ fn preparation_work_refusal(
         NodeWorkspaceRefusal::RebasePreparation(error) => {
             (error.is_resource_refusal(), error.is_cancelled())
         }
-        NodeWorkspaceRefusal::MergePack(error) => {
-            (error.is_resource_limit(), error.is_cancelled())
-        }
+        NodeWorkspaceRefusal::MergePack(error) => (error.is_resource_limit(), error.is_cancelled()),
         NodeWorkspaceRefusal::MergeValidation(
             ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
             | ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded),

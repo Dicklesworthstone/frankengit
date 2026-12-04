@@ -22,9 +22,7 @@ use crate::pack::{
     parse_pack_header,
 };
 use crate::reader::{DeadlineProbe, inflate_limits};
-use crate::{
-    Deadline, ObjectFormat, PackError, PackLimits, STREAM_PACK_CHUNK_BYTES, checkpoint,
-};
+use crate::{Deadline, ObjectFormat, PackError, PackLimits, STREAM_PACK_CHUNK_BYTES, checkpoint};
 
 /// Progress of one incremental scan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

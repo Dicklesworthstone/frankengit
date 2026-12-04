@@ -152,7 +152,10 @@ fn have_only_rounds_ack_exact_visible_ids_once_in_request_order_in_both_hash_dom
             let mut machine = machine(format, http, WireLimits::default());
             let response = machine.push_bytes(&input, &repository).unwrap();
             assert_eq!(response.output, ack(&[ancestor, tip]));
-            assert!(response.events.is_empty(), "negotiation never selects a pack");
+            assert!(
+                response.events.is_empty(),
+                "negotiation never selects a pack"
+            );
             assert!(machine.has_completed_negotiation());
             assert_eq!(machine.is_http_negotiation_complete(), http);
             assert_eq!(machine.is_awaiting_command(), !http);
@@ -217,7 +220,10 @@ fn wait_for_done_suppresses_ready_even_when_every_wanted_tip_is_common() {
                 )
                 .unwrap();
             assert_eq!(response.output, vec![data(b"packfile\n")]);
-            assert!(matches!(response.events.as_slice(), [WireEvent::PackRequested(_)]));
+            assert!(matches!(
+                response.events.as_slice(),
+                [WireEvent::PackRequested(_)]
+            ));
             assert!(!completed.has_completed_negotiation());
         }
     }
@@ -289,7 +295,10 @@ fn persistent_rounds_discard_every_previous_fetch_argument_without_resetting_the
 fn http_rounds_remain_single_requests_and_connection_rounds_accept_explicit_session_end() {
     let format = GitObjectFormat::Sha1;
     let repository = Repository::new(format);
-    let input = request(format, &[b"wait-for-done\n".to_vec(), have(oid(format, "11"))]);
+    let input = request(
+        format,
+        &[b"wait-for-done\n".to_vec(), have(oid(format, "11"))],
+    );
     let mut http = machine(format, true, WireLimits::default());
     http.push_bytes(&input, &repository).unwrap();
     assert!(http.push_bytes(&input, &repository).is_err());
@@ -322,16 +331,16 @@ fn missing_wants_unadvertised_wait_and_duplicate_controls_stay_typed_refusals() 
             let mut machine = machine(format, http, WireLimits::default());
             assert!(matches!(
                 machine.push_bytes(
-                    &request(format, &[b"wait-for-done\n".to_vec(), b"wait-for-done\n".to_vec()]),
+                    &request(
+                        format,
+                        &[b"wait-for-done\n".to_vec(), b"wait-for-done\n".to_vec()]
+                    ),
                     &repository
                 ),
                 Err(WireError::MalformedRequestLine { .. })
             ));
-            let mut unsupported = V2UploadPack::new(
-                capabilities(format, b"shallow"),
-                WireLimits::default(),
-            )
-            .unwrap();
+            let mut unsupported =
+                V2UploadPack::new(capabilities(format, b"shallow"), WireLimits::default()).unwrap();
             if http {
                 unsupported = unsupported.with_stateless_http_rounds();
             }
@@ -354,22 +363,28 @@ fn have_and_response_limits_are_inclusive_and_refuse_without_completing_the_roun
         for http in [false, true] {
             let repository = Repository::new(format);
             let tip = oid(format, "11");
-            let input = request(
-                format,
-                &[b"wait-for-done\n".to_vec(), have(tip), have(tip)],
-            );
-            let exact = encode_packets(&ack(&[tip]), &WireLimits::default()).unwrap().len();
+            let input = request(format, &[b"wait-for-done\n".to_vec(), have(tip), have(tip)]);
+            let exact = encode_packets(&ack(&[tip]), &WireLimits::default())
+                .unwrap()
+                .len();
             let limits = WireLimits {
                 max_haves: 1,
                 max_outbound_bytes: exact,
                 ..WireLimits::default()
             };
             let mut permitted = machine(format, http, limits.clone());
-            assert_eq!(permitted.push_bytes(&input, &repository).unwrap().output, ack(&[tip]));
-            let mut bounded = machine(format, http, WireLimits {
-                max_outbound_bytes: exact - 1,
-                ..limits.clone()
-            });
+            assert_eq!(
+                permitted.push_bytes(&input, &repository).unwrap().output,
+                ack(&[tip])
+            );
+            let mut bounded = machine(
+                format,
+                http,
+                WireLimits {
+                    max_outbound_bytes: exact - 1,
+                    ..limits.clone()
+                },
+            );
             assert_eq!(
                 bounded.push_bytes(&input, &repository),
                 Err(WireError::OutboundBytesExceeded { limit: exact - 1 })
@@ -378,10 +393,20 @@ fn have_and_response_limits_are_inclusive_and_refuse_without_completing_the_roun
             let mut bounded = machine(format, http, limits);
             assert_eq!(
                 bounded.push_bytes(
-                    &request(format, &[b"wait-for-done\n".to_vec(), have(tip), have(oid(format, "22"))]),
+                    &request(
+                        format,
+                        &[
+                            b"wait-for-done\n".to_vec(),
+                            have(tip),
+                            have(oid(format, "22"))
+                        ]
+                    ),
                     &repository
                 ),
-                Err(WireError::TooManyObjectIds { field: "have", limit: 1 })
+                Err(WireError::TooManyObjectIds {
+                    field: "have",
+                    limit: 1
+                })
             );
             assert!(!bounded.has_completed_negotiation());
         }
@@ -395,7 +420,11 @@ fn every_live_checkpoint_in_known_unknown_and_empty_rounds_refuses_without_outpu
             for arguments in [
                 vec![b"wait-for-done\n".to_vec()],
                 vec![b"wait-for-done\n".to_vec(), have(oid(format, "33"))],
-                vec![b"wait-for-done\n".to_vec(), have(oid(format, "11")), have(oid(format, "22"))],
+                vec![
+                    b"wait-for-done\n".to_vec(),
+                    have(oid(format, "11")),
+                    have(oid(format, "22")),
+                ],
             ] {
                 let input = request(format, &arguments);
                 let repository = Repository::new(format);
@@ -428,7 +457,10 @@ fn visibility_wrappers_preserve_the_original_negotiation_cancellation_scope() {
     let mut machine = machine(format, false, WireLimits::default());
     assert_eq!(
         machine.push_bytes(
-            &request(format, &[b"wait-for-done\n".to_vec(), have(oid(format, "11"))]),
+            &request(
+                format,
+                &[b"wait-for-done\n".to_vec(), have(oid(format, "11"))]
+            ),
             &visible
         ),
         Err(WireError::PackSourceRefused)

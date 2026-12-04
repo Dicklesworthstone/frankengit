@@ -507,19 +507,26 @@ pub(super) fn partial(
         return Ok(None);
     }
     let mut missing = Vec::new();
-    if missing.try_reserve_exact(keys.len() - selected.len()).is_err() {
+    if missing
+        .try_reserve_exact(keys.len() - selected.len())
+        .is_err()
+    {
         return Ok(None);
     }
     let mut reused = 0usize;
     for key in keys {
         check(live)?;
-        if selected.get(reused).is_some_and(|selected| selected.id == key.id) {
+        if selected
+            .get(reused)
+            .is_some_and(|selected| selected.id == key.id)
+        {
             reused += 1;
         } else {
             missing.push(*key);
         }
     }
-    let Some(received) = materialize(&snapshot, &selected, choices, limits, &external, live)? else {
+    let Some(received) = materialize(&snapshot, &selected, choices, limits, &external, live)?
+    else {
         return Ok(None);
     };
     Ok(Some(PartialSelection {

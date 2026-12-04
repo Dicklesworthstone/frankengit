@@ -331,7 +331,9 @@ impl AncestryMetadataAccess<'_> {
             };
         }
         if let Some(previous) = state.index.take() {
-            state.retained_bytes = state.retained_bytes.saturating_sub(previous.retained_bytes());
+            state.retained_bytes = state
+                .retained_bytes
+                .saturating_sub(previous.retained_bytes());
         }
         if state
             .retained_bytes
@@ -366,12 +368,8 @@ impl AncestryMetadataAccess<'_> {
                 .fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(existing));
         }
-        let loaded = persistent::load_verified_cached_ancestry(
-            storage_root,
-            self.scope,
-            head,
-            selected,
-        )?;
+        let loaded =
+            persistent::load_verified_cached_ancestry(storage_root, self.scope, head, selected)?;
         self.cache.persistent_loads.fetch_add(1, Ordering::Relaxed);
         self.cache
             .persistent_index_hits

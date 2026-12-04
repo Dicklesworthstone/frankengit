@@ -66,7 +66,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     if args[0] != "ancestry" {
-        return Err(format!("unknown graph subcommand `{}`; expected `ancestry`\n{USAGE}", args[0]));
+        return Err(format!(
+            "unknown graph subcommand `{}`; expected `ancestry`\n{USAGE}",
+            args[0]
+        ));
     }
     let rest = &args[1..];
     if rest.is_empty() || rest == ["--help"] || rest == ["-h"] {
@@ -79,7 +82,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "check-ancestor" => run_check_ancestor(&rest[1..]),
         "merge-base" => run_merge_base(&rest[1..]),
         "verify" => run_verify(&rest[1..]),
-        other => Err(format!("unknown graph ancestry subcommand `{other}`\n{USAGE}")),
+        other => Err(format!(
+            "unknown graph ancestry subcommand `{other}`\n{USAGE}"
+        )),
     }
 }
 
@@ -135,15 +140,13 @@ fn run_build(args: &[String]) -> Result<u8, String> {
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
     let node = open_service_node(storage, tenant, repository, format)?;
     let request = fgit_cli::command_request_context(&node);
-    let result = node
-        .runtime()
-        .block_on(
-            node.build_graph_ancestry_index_with_graft_check_in(
+    let result =
+        node.runtime()
+            .block_on(node.build_graph_ancestry_index_with_graft_check_in(
                 &request,
                 source_git_dir.as_deref(),
-            ),
-        )
-        .map_err(|e| format_refusal(&e));
+            ))
+            .map_err(|e| format_refusal(&e));
     let shutdown_res = node.shutdown().map_err(|e| e.to_string());
     let report = result?;
     shutdown_res?;
@@ -402,8 +405,11 @@ fn run_merge_base(args: &[String]) -> Result<u8, String> {
         return Err("missing required --trusted-local".into());
     }
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
-    let left = GitOid::from_hex(format, left_hex.as_deref().ok_or("missing required --left")?)
-        .map_err(|e| e.to_string())?;
+    let left = GitOid::from_hex(
+        format,
+        left_hex.as_deref().ok_or("missing required --left")?,
+    )
+    .map_err(|e| e.to_string())?;
     let right = GitOid::from_hex(
         format,
         right_hex.as_deref().ok_or("missing required --right")?,

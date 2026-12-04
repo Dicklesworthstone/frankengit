@@ -80,21 +80,34 @@ pub(super) fn execute(
             let (tx, terminal) = drive_request_while(
                 node,
                 &context,
-                node.admit_pull_request_add_labels_durable_in(&context, session, &intent, Default::default()),
+                node.admit_pull_request_add_labels_durable_in(
+                    &context,
+                    session,
+                    &intent,
+                    Default::default(),
+                ),
                 &mut live,
-            ).map_err(admission_error)?;
+            )
+            .map_err(admission_error)?;
             let body = output::addition_publication(node, principal, &intent, tx, terminal)?;
             (tx, terminal, body)
         } else {
             let command = request.command(&body)?;
-            command.proposed_event(principal)
+            command
+                .proposed_event(principal)
                 .map_err(|_| ApiError::bad("invalid_pull_request_labels"))?;
             let (tx, terminal) = drive_request_while(
                 node,
                 &context,
-                node.admit_pull_request_labels_durable_in(&context, session, &command, Default::default()),
+                node.admit_pull_request_labels_durable_in(
+                    &context,
+                    session,
+                    &command,
+                    Default::default(),
+                ),
                 &mut live,
-            ).map_err(admission_error)?;
+            )
+            .map_err(admission_error)?;
             let body = output::publication(node, principal, &command, tx, terminal)?;
             (tx, terminal, body)
         };

@@ -390,7 +390,16 @@ where
     C: Fn() -> bool + Sync,
 {
     replay_selected_indexed(
-        store, cx, basis, forge, outbox, wanted, history_window, None, 0, cancelled,
+        store,
+        cx,
+        basis,
+        forge,
+        outbox,
+        wanted,
+        history_window,
+        None,
+        0,
+        cancelled,
     )
     .await
     .map(|(timelines, _)| timelines)
@@ -407,7 +416,13 @@ async fn replay_selected_indexed<S, C>(
     prior: Option<&VerifiedAggregateHistory>,
     max_retained_bytes: usize,
     cancelled: &C,
-) -> Result<(BTreeMap<IssueNumber, Timeline>, Option<VerifiedAggregateHistory>), AdmissionError>
+) -> Result<
+    (
+        BTreeMap<IssueNumber, Timeline>,
+        Option<VerifiedAggregateHistory>,
+    ),
+    AdmissionError,
+>
 where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,

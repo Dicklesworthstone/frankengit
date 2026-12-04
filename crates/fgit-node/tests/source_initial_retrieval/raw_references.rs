@@ -104,10 +104,7 @@ fn search(client: &Endpoint, operation: &str, form: &str) -> Reply {
     assert_eq!(raw.matches("HTTP/1.1 ").count(), 1, "{raw}");
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    assert!(
-        head.contains("Content-Type: application/x-ndjson"),
-        "{raw}"
-    );
+    assert!(head.contains("Content-Type: application/x-ndjson"), "{raw}");
     assert!(!head.contains("Content-Length: "), "{raw}");
     Reply {
         status,
@@ -134,13 +131,7 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     &value.object().unwrap()[key]
 }
 
-fn answer(
-    operation: &str,
-    body: &str,
-    reference: &RefName,
-    commit: GitOid,
-    scoped: bool,
-) {
+fn answer(operation: &str, body: &str, reference: &RefName, commit: GitOid, scoped: bool) {
     assert!(body.contains("\"read_only\":true"), "{body}");
     if operation == "agent-context" {
         let document = decode(body);

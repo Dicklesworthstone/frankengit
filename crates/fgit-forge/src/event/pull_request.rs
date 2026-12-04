@@ -418,12 +418,10 @@ mod tests {
 
                 let mut changed = candidate.clone();
                 if let ForgeEventPayload::PullRequestChangedNative(change) = &mut changed.payload {
-                    change.data.source_tip = GitOid::from_hex(
-                        other, &"a".repeat(other.digest_len() * 2),
-                    ).unwrap();
-                    change.data.target_tip = GitOid::from_hex(
-                        other, &"b".repeat(other.digest_len() * 2),
-                    ).unwrap();
+                    change.data.source_tip =
+                        GitOid::from_hex(other, &"a".repeat(other.digest_len() * 2)).unwrap();
+                    change.data.target_tip =
+                        GitOid::from_hex(other, &"b".repeat(other.digest_len() * 2)).unwrap();
                 }
                 assert_eq!(
                     validate_transition(Some(previous), &changed),

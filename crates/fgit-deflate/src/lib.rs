@@ -4576,5 +4576,4 @@ mod tests {
         assert_eq!(inflater.consumed_input_bytes(), encoded.len());
         inflater.finish().unwrap();
     }
-
 }

@@ -36,7 +36,9 @@ use fgit_diff::{
     AncestryQueryScratch, AncestryQueryWork, CommitAncestryIndex, CommitGraph, MergeBaseError,
     MergeBaseLimits, MergeBaseResult, ParentSet, frontier_merge_bases_all,
 };
-use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body};
+use fgit_git_object::{
+    AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body,
+};
 use fgit_graph::{GraphAuthorityClass, GraphViewId};
 use fgit_pack::{PackError, PackWriteError};
 use fgit_types::{
@@ -105,7 +107,10 @@ impl fmt::Display for GraphAncestryRefusal {
             }
             Self::GraphFailure(detail) => write!(f, "GRAPH-001 graph failure: {detail}"),
             Self::StorageIo { operation, detail } => {
-                write!(f, "GRAPH-001 storage I/O error during {operation}: {detail}")
+                write!(
+                    f,
+                    "GRAPH-001 storage I/O error during {operation}: {detail}"
+                )
             }
             Self::BudgetExceeded { detail } => {
                 write!(f, "GRAPH-001 resource budget exceeded: {detail}")
@@ -414,16 +419,14 @@ fn encode_persistent_graph(
             "row table length mismatch during GRAPH-001 encoding".into(),
         ));
     }
-    let commit_count_u32 = u32::try_from(commit_count).map_err(|_| {
-        GraphAncestryRefusal::BudgetExceeded {
+    let commit_count_u32 =
+        u32::try_from(commit_count).map_err(|_| GraphAncestryRefusal::BudgetExceeded {
             detail: "commit count exceeds u32".into(),
-        }
-    })?;
-    let edge_count_u32 = u32::try_from(edge_count).map_err(|_| {
-        GraphAncestryRefusal::BudgetExceeded {
+        })?;
+    let edge_count_u32 =
+        u32::try_from(edge_count).map_err(|_| GraphAncestryRefusal::BudgetExceeded {
             detail: "edge count exceeds u32".into(),
-        }
-    })?;
+        })?;
     let ref_count_u32 = u32::try_from(header.ref_count).unwrap_or(u32::MAX);
 
     let per_commit = oid_len * 2 + 1 + 8 + 8 + 4 + 4 + 4 + 4;
@@ -488,18 +491,16 @@ fn encode_persistent_graph(
         })?;
         out.extend_from_slice(&gen_u32.to_be_bytes());
         let parents = index.parent_ordinals(ordinal);
-        let p_count = u32::try_from(parents.len()).map_err(|_| {
-            GraphAncestryRefusal::BudgetExceeded {
+        let p_count =
+            u32::try_from(parents.len()).map_err(|_| GraphAncestryRefusal::BudgetExceeded {
                 detail: "parent count exceeds u32".into(),
-            }
-        })?;
+            })?;
         out.extend_from_slice(&p_count.to_be_bytes());
         for &parent_ord in parents {
-            let p_u32 = u32::try_from(parent_ord).map_err(|_| {
-                GraphAncestryRefusal::BudgetExceeded {
+            let p_u32 =
+                u32::try_from(parent_ord).map_err(|_| GraphAncestryRefusal::BudgetExceeded {
                     detail: "parent ordinal exceeds u32".into(),
-                }
-            })?;
+                })?;
             out.extend_from_slice(&p_u32.to_be_bytes());
         }
     }
@@ -634,9 +635,7 @@ fn decode_and_verify_persistent_graph(
         }
         for _ in 0..parent_count {
             let parent_ord = usize::try_from(u32::from_be_bytes(
-                take(&mut cursor, 4)?
-                    .try_into()
-                    .map_err(|_| "parent_ord")?,
+                take(&mut cursor, 4)?.try_into().map_err(|_| "parent_ord")?,
             ))
             .map_err(|_| "parent ordinal overflow")?;
             parents.push(parent_ord);
@@ -658,14 +657,11 @@ fn decode_and_verify_persistent_graph(
         return Err("edge count mismatch in GRAPH-001 payload".into());
     }
 
-    let index = CommitAncestryIndex::from_verified_parts(
-        identities,
-        offsets,
-        parents,
-        generations,
-        || Ok::<(), ()>(()),
-    )
-    .map_err(|error| format!("GRAPH-001 generation/DAG invariant failed: {error:?}"))?;
+    let index =
+        CommitAncestryIndex::from_verified_parts(identities, offsets, parents, generations, || {
+            Ok::<(), ()>(())
+        })
+        .map_err(|error| format!("GRAPH-001 generation/DAG invariant failed: {error:?}"))?;
 
     Ok(LoadedPersistentGraph {
         index,
@@ -744,7 +740,13 @@ pub(super) fn load_verified_cached_ancestry(
         return None;
     }
     let bytes = fs::read(&path).ok()?;
-    let loaded = decode_and_verify_persistent_graph(bytes.as_slice(), scope, authority_head, selected.root()).ok()?;
+    let loaded = decode_and_verify_persistent_graph(
+        bytes.as_slice(),
+        scope,
+        authority_head,
+        selected.root(),
+    )
+    .ok()?;
     let retained_bytes = loaded
         .index
         .allocation_bytes()
@@ -857,11 +859,13 @@ impl<'a> CanonicalCommitReader<'a> {
                 )
             }
             Err(_) => {
-                let (frontier, parsed) = FrontierCommitMetadata::verify(*id, &body, self.parse_limits)
-                    .map_err(|_| GraphAncestryRefusal::ObjectInvalid {
-                        oid: *id,
-                        detail: "commit parse failed".into(),
-                    })?;
+                let (frontier, parsed) =
+                    FrontierCommitMetadata::verify(*id, &body, self.parse_limits).map_err(
+                        |_| GraphAncestryRefusal::ObjectInvalid {
+                            oid: *id,
+                            detail: "commit parse failed".into(),
+                        },
+                    )?;
                 let tree = parsed
                     .tree_reference()
                     .and_then(|b| std::str::from_utf8(b).ok())
@@ -968,12 +972,13 @@ fn canonical_walk_is_ancestor(
         if source.session_checkpoint().is_err() || !source.database_read_is_live() {
             return Err(GraphAncestryRefusal::Cancelled);
         }
-        let (kind, body) = source.read_object(&id).map_err(|err| {
-            GraphAncestryRefusal::ObjectInvalid {
-                oid: id,
-                detail: err.to_string(),
-            }
-        })?;
+        let (kind, body) =
+            source
+                .read_object(&id)
+                .map_err(|err| GraphAncestryRefusal::ObjectInvalid {
+                    oid: id,
+                    detail: err.to_string(),
+                })?;
         if kind != ObjectType::Commit {
             return Err(GraphAncestryRefusal::ObjectInvalid {
                 oid: id,
@@ -1126,12 +1131,13 @@ fn peel_ref_to_commit(
                         detail: "invalid tag target".into(),
                     }
                 })?;
-                current = GitOid::from_hex(format, &target_hex.to_ascii_lowercase()).map_err(
-                    |_| GraphAncestryRefusal::ObjectInvalid {
-                        oid: current,
-                        detail: "invalid tag target oid".into(),
-                    },
-                )?;
+                current =
+                    GitOid::from_hex(format, &target_hex.to_ascii_lowercase()).map_err(|_| {
+                        GraphAncestryRefusal::ObjectInvalid {
+                            oid: current,
+                            detail: "invalid tag target oid".into(),
+                        }
+                    })?;
             }
             ObjectType::Blob | ObjectType::Tree => return Ok(None),
         }
@@ -1202,7 +1208,8 @@ impl OneNode {
             }
         }
 
-        let reader = CanonicalCommitReader::new(&source, self.object_format, closure, &parse_limits);
+        let reader =
+            CanonicalCommitReader::new(&source, self.object_format, closure, &parse_limits);
         let limits = MergeBaseLimits {
             max_commits: MAX_INDEX_COMMITS,
             max_edges: MAX_INDEX_EDGES,
@@ -1364,60 +1371,59 @@ impl OneNode {
             incarnation: self.repository_incarnation_id,
             format: self.object_format,
         };
-        let (index_present, index_valid, stale, commit_count, edge_count, max_generation, index_bytes, index_sha256, invalid_reason) =
-            if index_path.is_file() {
-                match fs::read(&index_path) {
-                    Ok(bytes) => match decode_and_verify_persistent_graph(
-                        &bytes,
-                        scope,
-                        authority_head,
-                        selected.root(),
-                    ) {
-                        Ok(loaded) => (
-                            true,
-                            true,
-                            false,
-                            loaded.index.commit_count(),
-                            loaded.index.edge_count(),
-                            loaded.index.max_generation(),
-                            loaded.file_bytes,
-                            Some(loaded.sha256_hex),
-                            None,
-                        ),
-                        Err(reason) => (
-                            true,
-                            false,
-                            reason.contains("stale"),
-                            0,
-                            0,
-                            0,
-                            bytes.len(),
-                            None,
-                            Some(reason),
-                        ),
-                    },
-                    Err(err) => (
+        let (
+            index_present,
+            index_valid,
+            stale,
+            commit_count,
+            edge_count,
+            max_generation,
+            index_bytes,
+            index_sha256,
+            invalid_reason,
+        ) = if index_path.is_file() {
+            match fs::read(&index_path) {
+                Ok(bytes) => match decode_and_verify_persistent_graph(
+                    &bytes,
+                    scope,
+                    authority_head,
+                    selected.root(),
+                ) {
+                    Ok(loaded) => (
+                        true,
                         true,
                         false,
-                        false,
-                        0,
-                        0,
-                        0,
-                        0,
+                        loaded.index.commit_count(),
+                        loaded.index.edge_count(),
+                        loaded.index.max_generation(),
+                        loaded.file_bytes,
+                        Some(loaded.sha256_hex),
                         None,
-                        Some(err.to_string()),
                     ),
-                }
-            } else {
-                let any_old = has_any_repo_persistent_index(
-                    &self.storage_root,
-                    self.tenant_id,
-                    self.repository_id,
-                    self.repository_incarnation_id,
-                    self.object_format,
-                );
-                (false, false, any_old, 0, 0, 0, 0, None, None)
-            };
+                    Err(reason) => (
+                        true,
+                        false,
+                        reason.contains("stale"),
+                        0,
+                        0,
+                        0,
+                        bytes.len(),
+                        None,
+                        Some(reason),
+                    ),
+                },
+                Err(err) => (true, false, false, 0, 0, 0, 0, None, Some(err.to_string())),
+            }
+        } else {
+            let any_old = has_any_repo_persistent_index(
+                &self.storage_root,
+                self.tenant_id,
+                self.repository_id,
+                self.repository_incarnation_id,
+                self.object_format,
+            );
+            (false, false, any_old, 0, 0, 0, 0, None, None)
+        };
 
         Ok(GraphAncestryStatusReport {
             view_id: graph_view_id_string(),
@@ -1755,13 +1761,9 @@ impl OneNode {
             incarnation: self.repository_incarnation_id,
             format: self.object_format,
         };
-        let loaded = decode_and_verify_persistent_graph(
-            &bytes,
-            scope,
-            authority_head,
-            selected.root(),
-        )
-        .map_err(GraphAncestryRefusal::GraphFailure)?;
+        let loaded =
+            decode_and_verify_persistent_graph(&bytes, scope, authority_head, selected.root())
+                .map_err(GraphAncestryRefusal::GraphFailure)?;
 
         let (max_object_bytes, parse_limits) = self.graph_parse_limits();
         let exhaustion = Cell::new(None);

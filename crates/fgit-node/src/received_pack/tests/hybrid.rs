@@ -116,11 +116,19 @@ fn native_bytes_with_profile(
         reads: RefCell::new(Vec::new()),
     };
     let selected = ids(plan.missing_keys());
-    let planned = PackPlanner::new(format, profile, plan.native_limits().clone())
-    .plan_selected(&source, &selected, &mut || true)?;
+    let planned = PackPlanner::new(format, profile, plan.native_limits().clone()).plan_selected(
+        &source,
+        &selected,
+        &mut || true,
+    )?;
     let result = PackWriter::new(plan.native_limits().clone()).write(&planned, &mut || true)?;
     assert_eq!(
-        source.reads.borrow().iter().copied().collect::<BTreeSet<_>>(),
+        source
+            .reads
+            .borrow()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
         selected.into_iter().collect::<BTreeSet<_>>(),
         "only uncovered native objects may be loaded by the residual writer"
     );
@@ -160,12 +168,9 @@ fn partial_reuse_keeps_a_closed_delta_chain_and_only_encodes_the_missing_object(
         let (native, written) = native_bytes(format, &plan, &[b"native"]).unwrap();
         let scratch = Scratch::new();
         let (output, receipt) = plan
-            .finish(
-                spool(&scratch.0, &native),
-                written,
-                &scratch.0,
-                &mut || true,
-            )
+            .finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                true
+            })
             .unwrap();
         let output = output.into_bytes().unwrap();
         assert_eq!(receipt.profile(), "received-pack-hybrid-v1");
@@ -203,7 +208,9 @@ fn relocating_a_real_native_ofs_delta_run_preserves_its_relative_base_distance()
         // 48 KiB common suffix. The frozen stored profile must therefore
         // choose one economical prefix/suffix delta against the other blob.
         // Its whole entry also crosses the joiner's 64 KiB copy boundary.
-        let first: Vec<u8> = (0..96 * 1024).map(|position| (position % 251) as u8).collect();
+        let first: Vec<u8> = (0..96 * 1024)
+            .map(|position| (position % 251) as u8)
+            .collect();
         let mut second = first.clone();
         second[48 * 1024] ^= 0x80;
         let bodies = [first.as_slice(), second.as_slice()];
@@ -218,7 +225,10 @@ fn relocating_a_real_native_ofs_delta_run_preserves_its_relative_base_distance()
         let (native, written) =
             native_bytes_with_profile(format, &plan, &bodies, PackWriteProfile::STORED_V1).unwrap();
         assert_eq!(written.object_count, 2);
-        assert_eq!(written.delta_count, 1, "fixture must exercise an actual OFS delta");
+        assert_eq!(
+            written.delta_count, 1,
+            "fixture must exercise an actual OFS delta"
+        );
         assert!(!written.profile.thin);
         assert!(native.len() > 64 * 1024);
         let parsed = fgit_pack::read_verified_pack(
@@ -239,12 +249,9 @@ fn relocating_a_real_native_ofs_delta_run_preserves_its_relative_base_distance()
         );
         let scratch = Scratch::new();
         let (output, receipt) = plan
-            .finish(
-                spool(&scratch.0, &native),
-                written,
-                &scratch.0,
-                &mut || true,
-            )
+            .finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                true
+            })
             .unwrap();
         let output = output.into_bytes().unwrap();
         assert_eq!(receipt.object_count(), 3);
@@ -290,12 +297,9 @@ fn an_unavailable_selected_parent_moves_its_delta_to_native_even_with_a_redundan
                 native_bytes(format, &plan, &[b"base", b"child", b"native"]).unwrap();
             let scratch = Scratch::new();
             let (output, _) = plan
-                .finish(
-                    spool(&scratch.0, &native),
-                    written,
-                    &scratch.0,
-                    &mut || true,
-                )
+                .finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                    true
+                })
                 .unwrap();
             selective::assert_objects(
                 &output.into_bytes().unwrap(),
@@ -347,12 +351,9 @@ fn thin_hybrid_requires_current_typed_proof_for_each_unselected_external_base() 
         let (native, written) = native_bytes(format, &plan, &[b"native"]).unwrap();
         let scratch = Scratch::new();
         let (output, receipt) = plan
-            .finish(
-                spool(&scratch.0, &native),
-                written,
-                &scratch.0,
-                &mut || true,
-            )
+            .finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                true
+            })
             .unwrap();
         assert_eq!(receipt.profile(), "received-pack-hybrid-thin-v1");
         assert!(!receipt.written().profile.thin);
@@ -465,13 +466,10 @@ fn corrupt_or_truncated_native_spool_never_becomes_a_completed_hybrid_artifact()
             }
             let scratch = Scratch::new();
             assert!(
-                plan.finish(
-                    spool(&scratch.0, &native),
-                    written,
-                    &scratch.0,
-                    &mut || true,
-                )
-                .is_err()
+                plan.finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                    true
+                },)
+                    .is_err()
             );
             scratch.assert_empty();
             assert_eq!(cache.retained_entries(), 1);
@@ -521,12 +519,9 @@ fn cancellation_drops_partial_selection_pins_and_never_promotes_a_partial_join()
     let (native, written) = native_bytes(format, &plan, &[b"native"]).unwrap();
     let scratch = Scratch::new();
     assert!(matches!(
-        plan.finish(
-            spool(&scratch.0, &native),
-            written,
-            &scratch.0,
-            &mut || false,
-        ),
+        plan.finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+            false
+        },),
         Err(PackWriteError::Pack(PackError::DeadlineExceeded))
     ));
     scratch.assert_empty();

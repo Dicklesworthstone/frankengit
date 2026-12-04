@@ -449,8 +449,14 @@ fn resolution_source_failures_keep_resource_cancellation_and_disclosure_boundari
             NodeWorkspaceRefusal::MergePack(Box::new(PackWriteError::TemporaryReadRefused)),
             "pull_resolution_failed",
         ),
-        (NodeWorkspaceRefusal::RefUnavailable, "reference_unavailable"),
-        (NodeWorkspaceRefusal::StaleWorkspaceBase, "pull_subject_moved"),
+        (
+            NodeWorkspaceRefusal::RefUnavailable,
+            "reference_unavailable",
+        ),
+        (
+            NodeWorkspaceRefusal::StaleWorkspaceBase,
+            "pull_subject_moved",
+        ),
     ] {
         let public = source_error(Some(&error));
         assert_eq!(public.code, expected);
