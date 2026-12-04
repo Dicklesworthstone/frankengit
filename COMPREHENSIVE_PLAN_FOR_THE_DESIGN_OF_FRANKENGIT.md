@@ -2554,7 +2554,9 @@ Human UI principles:
 
 The UI is a client of public APIs, not a privileged bypass.
 
-The first-party UI is pure Rust rather than JavaScript, but it is deliberately NOT one visual style forced across surfaces. There are three parallel front-ends over the same public APIs:
+> **2026-11-11 Amendment (Owner Decision OD-1, formerly cited as Owner Decision D1 in `x2mv.4.15`; distinct from Plan §47 D1 canonical codec):** On `main`, FrankenGit ratifies its owned pure-Rust HTTP gateway and embedded vanilla real-DOM browser UI (with native-verified JS contract tests and browser-side verified-read checking) as the primary web surface. The original 2026-08 pure-Rust/WASM (`Leptos`/`Dioxus`) specification below is retained as historical design rationale and non-precluded future option, alongside the permanently supported TypeScript/React alternative and the `frankentui` (`ftui`) terminal TUI / optional terminal-style web skin (see [`docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md`](docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md) and [`docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md`](docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md)).
+
+The original 2026-08 first-party UI specification planned pure Rust rather than JavaScript, and deliberately NOT one visual style forced across surfaces. It defined three parallel front-ends over the same public APIs:
 
 - the **primary web UI**: a familiar, GitHub-like browser experience built in a DOM-oriented pure-Rust to WebAssembly framework (Leptos or Dioxus, an open ADR), server-side-rendered with hydration and styled with Tailwind. Because Leptos/Dioxus render the **real DOM** (not a canvas), text selection, find-in-page, screen-reader accessibility, international input, native scroll, and SSR / SEO for public repositories all behave like any HTML page; the text-selection/a11y objection applies to canvas-painted WASM (egui/ftui), not to this. Most users see this;
 - the **terminal UI (TUI)**: an operator/agent/SSH console on the `frankentui` (ftui) widget kernel, for people working in the terminal;
@@ -3416,9 +3418,9 @@ A prospective final layering is:
 - `fgit-node`: self-hosted/hosted cell process;
 - `fgit-runner`: isolated job agent;
 - `fgit-ops`: scrub/restore/capacity/evidence tooling;
-- `fgit-gateway`/`fgit-api` are built on `fastapi_rust` (Asupersync-native routing + OpenAPI);
-- `fgit-tui`: the operator/agent terminal UI on the `frankentui` (ftui) kernel;
-- `fgit-web`: the PRIMARY browser UI, a familiar GitHub-like DOM-oriented pure-Rust to WebAssembly app (Leptos or Dioxus by ADR, SSR + Tailwind, real DOM), with franken_markdown rendering and the verified-read verifier as native Rust in the same build; a generated TypeScript client + a React reference are the supported alternative; NOT a canvas-painted UI;
+- `fgit-gateway`/`fgit-api`: originally specified on `fastapi_rust` (Asupersync-native routing + OpenAPI); under **Owner Decision OD-1 (`2026-11-11`, formerly D1; distinct from Plan §47 D1)**, FrankenGit ships its own pure-Rust HTTP gateway on `main` (see [`docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md`](docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md));
+- `fgit-tui`: the operator/agent terminal UI on the `frankentui` (ftui) kernel (`ftui-runtime 0.10.0` `specified` until linked);
+- `fgit-web` / primary browser UI: originally specified as a DOM-oriented pure-Rust to WebAssembly app (Leptos or Dioxus by ADR, SSR + Tailwind, real DOM); under **Owner Decision OD-1 (`2026-11-11`)**, the embedded vanilla real-DOM browser UI served by the owned pure-Rust HTTP gateway is ratified as the primary web surface on `main`, while the generated TypeScript client + React reference remain a permanently supported alternative and future Rust/WASM or `ftui` surfaces are not precluded (see [`docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md`](docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md));
 - ftui's WASM backend may additionally serve a parallel terminal-style web surface as an alternate; the generated TypeScript client remains a supported path for third-party/React front-ends.
 
 L3 siblings do not import one another to shortcut ownership; L4 orchestrates through public contracts. Dependency graph checks enforce the DAG.
@@ -3431,23 +3433,29 @@ L3 siblings do not import one another to shortcut ownership; L4 orchestrates thr
 - `franken_networkx` and `frankengraphdb`: stable factored graph/algorithm/storage/evidence surfaces;
 - `franken_markdown`: source-spanned safe rendering (native and WASM);
 - `frankenfs`: optional TreeFS/FUSE adapter and repair/epoch patterns;
-- `fastapi_rust`: the gateway/API framework — pure-Rust, Asupersync-native (no Tokio), with OpenAPI generation that feeds the schema registry;
+- `fastapi_rust`: originally selected for the gateway/API framework (pure-Rust, Asupersync-native); `fastapi-rust 0.5.0` later converged on `asupersync 0.5.0`, while **Owner Decision OD-1 (`2026-11-11`, formerly D1; distinct from Plan §47 D1)** ratified FrankenGit's owned pure-Rust HTTP gateway on `main` without linking `fastapi_rust` (see [`docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md`](docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md));
 - `sqlmodel_rust` (the `sqlmodel-frankensqlite` backend and its core/query/schema/macros/session/pool crates ONLY): the type-safe substrate for DERIVED PROJECTION read-models over FrankenSQLite — projections only, never canonical authority (the head-CAS decision stream remains the sole source of truth). Its `sqlmodel-sqlite` (C `libsqlite3-sys`), `sqlmodel-postgres`, and `sqlmodel-mysql` backends are EXCLUDED by the closed dependency universe and must never enter the graph;
-- `frankentui` (ftui) kernel crates on the `asupersync-executor` feature: the widget kernel for the terminal TUI, and (via ftui's WASM backend) an OPTIONAL parallel terminal-style web surface — NOT the primary web UI, which is a conventional GitHub-like Rust/WASM app. The demo/showcase crates and their transitive Tokio are excluded.
+- `frankentui` (ftui) kernel crates on the `asupersync-executor` feature: the widget kernel for the terminal TUI, and (via ftui's WASM backend) an OPTIONAL parallel terminal-style web surface — NOT the primary web UI. The demo/showcase crates and their transitive Tokio are excluded.
 
 Dependencies are pinned to one compatible constellation. The current admitted
 selection is recorded in [`constellation.lock`](constellation.lock), with
 source/checksum/feature evidence and the sibling-integration contract as the
-admission boundary. At source `875fd14b3e79887b07d692e198531fbe810df640`, this
-includes published Asupersync 0.4.9, FrankenSQLite 0.3.7 and sqlmodel 0.4.2;
-the projection crate consumes the published sqlmodel-FrankenSQLite backend.
-Earlier reviews requiring sqlmodel path-patch removal and runtime convergence
-are historical, not a current claim that all these siblings are absent.
-Gateway and TUI integration still require their own exact admitted profiles
-and product implementation. Cargo resolving two runtime versions is a failure,
-not reconciliation. A missing compatible sibling blocks its dependent work;
-it does not reopen the settled adoption decision or authorize a substitute
-framework.
+admission boundary. As reconciled on `2026-11-11` (`frankengit-root-doctrine-x2mv.4.15`,
+independently verified at `cb36aafb`, superseding the historical `875fd14b3e79887b07d692e198531fbe810df640`
+snapshot of Asupersync `0.4.9`, FrankenSQLite `0.3.7`, and `sqlmodel 0.4.2`),
+the admitted constellation pins published `asupersync 0.5.0`, `fsqlite 0.4.10`
+(with Owner Decision OD-4 / formerly D4 recording the narrow ledgered transitive
+`stacker 0.1.25 -> psm 0.1.32` [`DEP-262`] / `cc 1.4.3` [`DEP-182`] stack-probe
+stub carve-out; distinct from Plan §47 D4), and `sqlmodel-frankensqlite 0.5.0` /
+`sqlmodel-core 0.5.0` (consumed by `fgit-projection`, discharging `NEG-032`),
+while `ftui-runtime 0.10.0` / `ftui-a11y 0.10.0` remain `specified` until a
+first-party TUI crate links them. Earlier reviews requiring sqlmodel path-patch
+removal and runtime convergence are historical, not a current claim that all
+these siblings are absent. Cargo resolving two runtime versions is a failure,
+not reconciliation. Absent an explicit owner ruling (such as Owner Decision OD-1
+on `2026-11-11` for the owned HTTP gateway and embedded vanilla UI), a missing
+compatible sibling blocks its dependent work; an implementer may not unilaterally
+reopen a settled adoption decision or authorize a substitute framework.
 
 ### 43.4 External dependency policy
 
@@ -3711,7 +3719,11 @@ Several former “open decisions” are now constitutional:
 
 Remaining decisions follow ADRs with alternatives, migration, evidence, and non-claims.
 
+> **Identifier disambiguation (`2026-12-03`):** The `D1`..`D15` headings below are **Plan §47 design decisions** (`Plan D1` = canonical codec, `Plan D4` = pure-Rust DEFLATE, `Plan D14` = license model, etc.). The `2026-11-11` repository-owner constitutional alignment (`frankengit-root-doctrine-x2mv.4.15`) separately numbered two rulings as `D1` and `D4`, which are disambiguated across updated documents as **Owner Decision OD-1** (owned pure-Rust HTTP gateway + embedded vanilla UI on `main`, amending `D-WEB`, `ADR-0011`, and `ADR-0013`) and **Owner Decision OD-4** (narrow ledgered `stacker 0.1.25 -> psm 0.1.32` / `cc 1.4.3` `psm_s` stack-probe stub carve-out in `docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md` §5 and `NEG-046`).
+
 ### D1. Canonical codec and internal digest registry
+
+*(Plan §47 D1, resolved by [`docs/ADR-0002-CANONICAL-CODEC.md`](docs/ADR-0002-CANONICAL-CODEC.md); distinct from 2026-11-11 Owner Decision OD-1.)*
 
 Compare hand-owned binary framing, postcard-like/CBOR-like subsets, and purpose-built codecs on one-byte-string-per-value, bounded decoding, WASM, forward compatibility, auditability, and golden corpus. The digest registry must support domain separation and migration without confusing native Git IDs.
 
@@ -3724,6 +3736,8 @@ Benchmark/fault-test candidate object stores against the exact CAS suite, latenc
 Decide whether repository creation/import under SHA-256 is v1 or a follow-on. Type boundaries and codecs support both from the beginning; public compatibility waits for differential evidence.
 
 ### D4. Pure-Rust DEFLATE/compression profile
+
+*(Plan §47 D4, implemented in pure-Rust `fgit-pack`; distinct from 2026-11-11 Owner Decision OD-4 covering the transitive `psm_s` stack-probe stub carve-out.)*
 
 Select a fundamental safe Rust implementation or a small owned codec based on Git compatibility, bomb resistance, streaming/cancellation, deterministic output, dependency/unsafe audit, and performance. C zlib is excluded.
 
@@ -3765,7 +3779,9 @@ Define identity/key history, event classes, CRDT/coordination rules, spam/modera
 
 ### D-WEB. Web and UI stack
 
-Resolved by adoption (recorded here and in the implementation beads):
+> **2026-11-11 Owner Amendment (Owner Decision OD-1, formerly cited as Owner Decision D1 in `x2mv.4.15`; distinct from Plan §47 D1):** On `main`, the repository owner ratified FrankenGit's **owned pure-Rust HTTP gateway** and **embedded vanilla real-DOM browser UI** as the primary web surface, superseding the initial `fastapi_rust` gateway and WASM-first primary-UI bullets below. `sqlmodel-frankensqlite 0.5.0` is admitted in `constellation.lock` for derived projections; the generated TypeScript client + React reference remain a permanently supported alternative; `frankentui` (`ftui-runtime 0.10.0`, `specified`) remains the terminal TUI kernel; future Rust/WASM surfaces are not precluded; and the `#![forbid(unsafe_code)]` rule below remains completely unchanged (see [`docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md`](docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md), [`docs/ADR-0012-WEB2-PROJECTION-SUBSTRATE.md`](docs/ADR-0012-WEB2-PROJECTION-SUBSTRATE.md), [`docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md`](docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md), [`docs/ADR-0014-WEB4-FRANKENTUI-SCOPE.md`](docs/ADR-0014-WEB4-FRANKENTUI-SCOPE.md), and [`docs/ADR-0015-WEB5-NO-UNSAFE-EXCEPTION.md`](docs/ADR-0015-WEB5-NO-UNSAFE-EXCEPTION.md)).
+
+Original 2026-08 adoption baseline (retained for historical traceability):
 
 - **fastapi_rust** is the gateway/API framework — pure-Rust, Asupersync-native, OpenAPI generation feeding the schema registry. Alternative considered: a fully owned minimal HTTP surface; rejected because fastapi_rust already provides typed routing + OpenAPI on the sole runtime.
 - **sqlmodel_rust** (`sqlmodel-frankensqlite` backend only) is the projection read-model substrate — projections only, backend-feature-gated, with the C/Postgres/MySQL backends excluded.

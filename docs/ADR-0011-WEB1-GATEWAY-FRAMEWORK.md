@@ -1,11 +1,14 @@
 # ADR-0011: WEB-1 — fastapi_rust Is the Gateway and API Framework
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled adoption; the open item is its admission prerequisite
-- **Date:** 2026-08-21
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; **amended `2026-11-11` by Owner Decision OD-1** (formerly cited as Owner Decision D1 in `frankengit-root-doctrine-x2mv.4.15`; distinct from Plan §47 D1 canonical codec)
+- **Date:** 2026-08-21 (amended 2026-11-11; reconciled 2026-12-03)
 - **Decision owners:** FrankenGit architecture (gateway, API)
 - **Scope:** the HTTP gateway and typed API framework
 - **Binds:** `frankengit-fg048c-fastapi-admission-hogb`, `frankengit-fg096b-mcp-server-kr90`
 - **Spec sections:** plan §D-WEB and §43.3, `AGENTS.md` §3.2 (one runtime), §3.3 (closed dependency universe), `docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`
+
+> **2026-11-11 Amendment (Owner Decision OD-1 / formerly D1, `frankengit-root-doctrine-x2mv.4.15`, verified at `cb36aafb`):**
+> On `main`, the repository owner ratified FrankenGit's **owned pure-Rust HTTP gateway** (built directly on the sole admitted `asupersync 0.5.0` runtime without adding a second runtime or making generated schemas authoritative) rather than linking `fastapi_rust`. Although `fastapi-rust 0.5.0` / `fastapi-core 0.5.0` subsequently published on `asupersync 0.5.0`, `fastapi_rust` is not linked on `main`; the historical `0.4.3` + `futures-executor` negative guard remains active in `scripts/e2e/suites/checker/fastapi_admission_gate.sh`. The original 2026-08-21 decision text below is preserved intact as historical rationale (including the one-runtime and no-authoritative-OpenAPI invariants, which remain binding).
 
 ## Context
 

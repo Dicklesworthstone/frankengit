@@ -1,11 +1,14 @@
 # ADR-0015: WEB-5 — There Is No First-Party Unsafe Exception, Including for WASM
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled constitutional position and the mechanism that enforces it
-- **Date:** 2026-08-21
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled constitutional position and the mechanism that enforces it (`2026-11-11` constellation sync to `asupersync 0.5.0` / `fsqlite 0.4.10`; zero first-party unsafe relaxation)
+- **Date:** 2026-08-21 (reconciled 2026-12-03)
 - **Decision owners:** FrankenGit architecture
 - **Scope:** first-party unsafe policy across native and WebAssembly targets, and the sibling convergence prerequisite that gates every WEB adoption
 - **Binds:** `frankengit-fg048c-fastapi-admission-hogb`, `frankengit-fg093a-sqlmodel-admission-cm7y`, `frankengit-fg094a-ftui-admission-xxnu`, `frankengit-fg050-web-ui-5pt`
 - **Spec sections:** `AGENTS.md` §3.1 (every first-party crate forbids unsafe; no local lint exception), §3.3, plan §D-WEB and §43.3, `docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`
+
+> **2026-11-11 Constellation & Carve-Out Update (`frankengit-root-doctrine-x2mv.4.15`, verified at `cb36aafb`):**
+> The admitted runtime constellation is now `asupersync 0.5.0` and `fsqlite 0.4.10` (`constellation.lock`, superseding the historical `Asupersync 0.4.x` reference below). First-party `#![forbid(unsafe_code)]` has **zero** exceptions on native or WASM targets. For transitive dependency surface, Owner Decision OD-4 (`2026-11-11`, formerly cited as Owner Decision D4; distinct from Plan §47 D4 pure-Rust DEFLATE) recorded a narrow ledgered build-time carve-out for `fsqlite-core 0.4.10 -> stacker 0.1.25 -> psm 0.1.32` (`DEP-262`) assembling its architecture-specific stack-pointer probe stub (`psm_s`) via `cc 1.4.3` (`DEP-182`), audited in [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md) §5 and `NEG-046`.
 
 ## Context
 

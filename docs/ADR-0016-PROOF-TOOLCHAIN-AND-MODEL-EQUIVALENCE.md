@@ -289,8 +289,13 @@ admissible for the required lane.
 - This ADR selects only the pinned Lean checker described above. It does not
   select Coq, Isabelle, F*, Why3, a Rust-adjacent verifier, or a model checker.
 - The FG-041b Lean artifact provides machine-checked theorems over its named
-  model. This ADR does not claim a generated bridge, differential bridge, or
-  proof of Rust implementation equivalence exists today.
+  model, and the FG-041c trace-refinement bridge (`crates/fgit-proof-bridge`,
+  `proofs/fg041/Refinement.lean`, `./scripts/verify.sh proof`, `CLM-002`/`CLM-004`)
+  now checks bounded reference-model and DPOR histories against that model
+  (updating the initial FG-041b snapshot). This ADR still does **not** claim a
+  proof of universal equivalence for the full production Rust implementation or
+  storage engine; full production storage and crash-recovery refinement remain
+  governed by separate empirical lanes and `frankengit-root-doctrine-x2mv.4.67`.
 - It does not call a bounded Lab/DPOR/lincheck result a proof, an invariant, or
   an unbounded liveness result.
 - It does not make proof/model output canonical authority, authorization,

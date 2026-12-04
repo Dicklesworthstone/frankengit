@@ -1,11 +1,14 @@
 # ADR-0012: WEB-2 — sqlmodel_rust on FrankenSQLite Is the Projection Substrate, and Projections Are Never Authority
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled adoption; the open items are backend exclusion and admission
-- **Date:** 2026-08-21
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; **admitted on `main`** (`2026-11-11` constellation sync: `sqlmodel-frankensqlite 0.5.0` + `sqlmodel-core 0.5.0` on `asupersync 0.5.0` / `fsqlite 0.4.10`)
+- **Date:** 2026-08-21 (admission updated 2026-11-11; reconciled 2026-12-03)
 - **Decision owners:** FrankenGit architecture (projections)
 - **Scope:** the derived read-model substrate
 - **Binds:** `frankengit-fg093a-sqlmodel-admission-cm7y`, `frankengit-fg093b-projection-implementation-b9vp`, `frankengit-fg093c-projection-evidence-5qky`, `frankengit-fg029b-forge-evidence-bkk`
 - **Spec sections:** plan §D-WEB and §43.3, `AGENTS.md` §5.1 (routing, local rows and indexes are hints), §3.3, `docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`
+
+> **2026-11-11 Admission Update (`frankengit-root-doctrine-x2mv.4.15`, verified at `cb36aafb`):**
+> The historical admission prerequisite in rule 6 below (`Asupersync 0.4.x` convergence and removal of unpublished absolute local path patches, plus `NEG-032`'s `sqlmodel-core 0.4.x` `test-internals` blocker) is discharged. Published `sqlmodel-frankensqlite 0.5.0` and `sqlmodel-core 0.5.0` converged on the admitted `asupersync 0.5.0` / `fsqlite 0.4.10` constellation in `constellation.lock` and are consumed by `crates/fgit-projection` (with `check_sqlmodel_substrate_feature_profile` and `scripts/e2e/suites/admission/sqlmodel_dependency_admission.sh` enforcing backend exclusion). Rules 1–5 (projections are watermarked, rebuildable hints, never authority; C-SQLite/Postgres/MySQL backends remain mechanically excluded) remain binding unchanged; the 2026-08-21 text below is preserved intact for history.
 
 ## Context
 

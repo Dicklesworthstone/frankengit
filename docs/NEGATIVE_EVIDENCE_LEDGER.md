@@ -119,6 +119,8 @@ question stops being hypothetical.
 that is mostly unbuilt. An unenforced obligation that is *named* stays visible to the next reader; an
 unenforced obligation that is deleted becomes a gap nobody knows to look for.
 
+> **2026-12-03 update (`frankengit-root-doctrine-x2mv.4.85`):** `registries/calm_operations.tsv` has grown from 14 to 26 rows, and `fgit-calm` is now consulted in production forge-event admission (`fgit_forge::event::admission::classify_event` via `crates/fgit-admission/src/merge/native/metadata.rs:17,163`). Mechanical whole-workspace enumeration proving that no implemented operation lacks a registry row remains unenforced, so this weakness remains `active`.
+
 ## 4. Revisit protocol
 
 A rejected idea may be revisited only when the proposal identifies:
@@ -535,6 +537,8 @@ manifests, regenerate the lock, re-admit the closure rows, and rerun the lane;
 (2) asupersync moves `visibility` out of `test-internals` — same bump-and-verify
 path; (3) the checker grows an owned, ledgered exception mechanism sanctioned by a
 ruling — then and only then record the edge as an explicit exception instead.
+
+> **2026-11-11 / 2026-12-03 update (`frankengit-root-doctrine-x2mv.4.15`, `x2mv.4.85`):** Revisit condition (1) was discharged when `sqlmodel-core 0.5.0` and `sqlmodel-frankensqlite 0.5.0` dropped the `asupersync/test-internals` normal dependency and converged on `asupersync 0.5.0` / `fsqlite 0.4.10` (`constellation.lock`, [`docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`](ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md) §1). The historical `0.4.0`/`0.4.1` evidence and `derive_acquisitions` resolved-graph lesson remain retained here append-only so no future sibling upgrade can reintroduce silent normal-dependency proc-macro unification.
 
 ### NEG-028 — an ambient, unpinned, or silently downloaded proof assistant can support a FG-041 machine-proof claim
 

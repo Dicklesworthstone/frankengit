@@ -18,19 +18,19 @@ FrankenGit is not “GitHub rewritten in Rust.” It is a forge designed around 
 - **Git-object-aware adaptive transport, sparse semantic workspaces, typed graph fabrics, evidence-carrying agent changes, and locally reproducible releases;**
 - **repair, checkpoints, indexes, policy promotion, and release publication that all follow the same body-first/root-last, anti-rollback discipline.**
 
-The project is a synthesis of concrete machinery from Asupersync, FrankenSQLite, FrankenFS, FrankenSearch, franken_markdown, FrankenGraphDB, FrankenNetworkX, and Doodlestein Self-Releaser — with the gateway/API on fastapi_rust, projection read-models on sqlmodel_rust's FrankenSQLite backend, a familiar GitHub-like web UI (DOM-oriented pure-Rust/WASM, Leptos or Dioxus with SSR and Tailwind, native source-spanned rendering and trustless verified reads; a generated TypeScript client and React reference are the supported alternative), plus a terminal TUI (and an optional parallel terminal-style web surface) on the frankentui (ftui) kernel — combined with the object-store-native insight in Cursor’s “Git at Any Scale.” The detailed source-to-design map is in [`docs/FRANKEN_SUITE_DEEP_DIVE_SYNTHESIS.md`](docs/FRANKEN_SUITE_DEEP_DIVE_SYNTHESIS.md); the concrete defects found in the first-cut architecture and their dispositions are in [`docs/FRANKENSUITE_DEEP_AUDIT_2026-08-19.md`](docs/FRANKENSUITE_DEEP_AUDIT_2026-08-19.md).
+The project is a synthesis of concrete machinery from Asupersync, FrankenSQLite, FrankenFS, FrankenSearch, franken_markdown, FrankenGraphDB, FrankenNetworkX, and Doodlestein Self-Releaser — combined with the object-store-native insight in Cursor’s “Git at Any Scale.” The initial 2026-08 stack specification named `fastapi_rust` for the gateway/API, `sqlmodel_rust`'s FrankenSQLite backend for derived projection read-models, a DOM-oriented pure-Rust/WASM primary web UI (Leptos or Dioxus with SSR and Tailwind, with a generated TypeScript client and React reference as the supported alternative), and the `frankentui` (`ftui`) kernel for a terminal TUI and optional terminal-style web surface. The detailed source-to-design map is in [`docs/FRANKEN_SUITE_DEEP_DIVE_SYNTHESIS.md`](docs/FRANKEN_SUITE_DEEP_DIVE_SYNTHESIS.md); the concrete defects found in the first-cut architecture and their dispositions are in [`docs/FRANKENSUITE_DEEP_AUDIT_2026-08-19.md`](docs/FRANKENSUITE_DEEP_AUDIT_2026-08-19.md).
 
-Those product-stack choices remain the accepted architecture. Under the
-2026-11-11 constitutional alignment (`frankengit-root-doctrine-x2mv.4.15`,
+Under the 2026-11-11 constitutional alignment (`frankengit-root-doctrine-x2mv.4.15`,
 independently verified at `cb36aafb`), `constellation.lock`,
 [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md),
 and [`docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`](docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md)
 are synchronized on Asupersync `0.5.0`, FrankenSQLite `0.4.10`,
-`sqlmodel-frankensqlite 0.5.0`, and `ftui 0.10.0` (`specified`), with pure-Rust
-HTTP + embedded vanilla UI ratified as the primary web surface (Owner Decision
-D1) and the `stacker 0.1.25` / `psm 0.1.32` stack-probe assembly recorded as a
-narrow ledgered carve-out (Owner Decision D4). The exact runtime, cancellation,
-connection, retry, shutdown and verification obligations are in
+`sqlmodel-frankensqlite 0.5.0`, and `ftui 0.10.0` (`specified`):
+
+- **Owner Decision OD-1 (`2026-11-11`, formerly cited as Owner Decision D1; distinct from Plan §47 D1 canonical codec):** FrankenGit's owned pure-Rust HTTP gateway and embedded vanilla browser UI are ratified as the primary web surface on `main` (superseding the initial `fastapi_rust` / WASM-first gateway-UI requirement without dropping the TypeScript/React alternative or precluding future WASM or `ftui` surfaces; see [`docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md`](docs/ADR-0011-WEB1-GATEWAY-FRAMEWORK.md) and [`docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md`](docs/ADR-0013-WEB3-PRIMARY-WEB-UI.md)).
+- **Owner Decision OD-4 (`2026-11-11`, formerly cited as Owner Decision D4; distinct from Plan §47 D4 pure-Rust DEFLATE):** the transitive `stacker 0.1.25` -> `psm 0.1.32` (`DEP-262`) / `cc 1.4.3` (`DEP-182`) stack-pointer probe stub (`psm_s`) reached through `fsqlite-core 0.4.10` is recorded as a narrow ledgered carve-out (see [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md) §5 and `NEG-046`).
+
+The exact runtime, cancellation, connection, retry, shutdown and verification obligations remain in
 [`docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`](docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md).
 
 ## Current one-node integration boundary

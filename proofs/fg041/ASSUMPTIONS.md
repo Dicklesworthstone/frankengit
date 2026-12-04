@@ -12,7 +12,10 @@ named at the model boundary and have concrete empirical gates.
 | `publication_epochs_preserve_authenticated_head` | Interrupted publication leaves the last authenticated visible head intact; visibility and durability are separate. | `crates/fgit-authority-fsqlite/tests/publication_epochs.rs` | This is backend evidence for its declared profile, not a durable-acknowledgement proof. |
 
 The model has no ambient authority path, mutable accelerator, or partial
-ref/forge projection.  That is intentional: the five theorems are only about
-the ordered residue.  Trace-refinement and the differential bridge remain
-open work in `fg041c`; no theorem here upgrades the Rust implementation to a
-proof claim.
+ref/forge projection.  That is intentional: the theorems are only about
+the ordered residue.  The FG-041c trace-refinement and DPOR replay bridge
+(`crates/fgit-proof-bridge`, `Refinement.lean`, `./scripts/verify.sh proof`,
+`CLM-002`/`CLM-004`) checks bounded reference-model histories against this
+model; full production storage/crash-recovery refinement remains outside the
+bounded model (tracked under `frankengit-root-doctrine-x2mv.4.67`), and no
+theorem here upgrades the Rust implementation to a universal proof claim.

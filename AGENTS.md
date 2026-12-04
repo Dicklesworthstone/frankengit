@@ -63,7 +63,7 @@ If these disagree, stop and surface the contradiction. Do not implement the most
 
 - Every first-party crate must use `#![forbid(unsafe_code)]`.
 - Do not add an unsafe boundary crate, local lint exception, raw-pointer shortcut, inline assembly, or FFI shim.
-- Do not link C/C++ libraries or system native libraries to obtain Git, compression, TLS, crypto, database, search, graph, or sandbox behavior.
+- Do not link C/C++ libraries or system native libraries to obtain Git, compression, TLS, crypto, database, search, graph, or sandbox behavior. (Narrow ledgered transitive carve-out ratified by Owner Decision OD-4 / formerly D4 on `2026-11-11`, distinct from Plan §47 D4: `fsqlite-core 0.4.10 -> stacker 0.1.25 -> psm 0.1.32` [`DEP-262`] assembling its architecture-specific stack-pointer probe stub `psm_s` via `cc 1.4.3` [`DEP-182`], audited in [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md) §5 and `NEG-046`.)
 - Do not invoke `git`, `libgit2`, JGit, Dulwich, another VCS engine, or a helper that hides one in production.
 - Upstream Git may run only in pinned, sandboxed, explicitly non-production differential/conformance lanes.
 - Unsupported behavior returns a typed refusal. It never falls back secretly.

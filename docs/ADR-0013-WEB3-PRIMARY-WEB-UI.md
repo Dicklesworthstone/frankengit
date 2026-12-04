@@ -1,11 +1,14 @@
 # ADR-0013: WEB-3 — The Primary Web UI Is a Real-DOM Pure-Rust WASM App; Leptos Versus Dioxus Is the Open Choice
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; this is the one WEB decision with a genuinely open selection
-- **Date:** 2026-08-21
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; **amended `2026-11-11` by Owner Decision OD-1** (formerly cited as Owner Decision D1 in `frankengit-root-doctrine-x2mv.4.15`; distinct from Plan §47 D1 canonical codec)
+- **Date:** 2026-08-21 (amended 2026-11-11; reconciled 2026-12-03)
 - **Decision owners:** FrankenGit architecture (web UI)
 - **Scope:** the primary browser surface: framework, SSR and hydration, CSS, and toolchain
 - **Binds:** `frankengit-fg050-web-ui-5pt`, `frankengit-fg048c-fastapi-admission-hogb`
 - **Spec sections:** plan §D-WEB and §43.2, `AGENTS.md` §3.1 (pure Rust, no first-party unsafe), §3.3, §10 (claim rules)
+
+> **2026-11-11 Amendment (Owner Decision OD-1 / formerly D1, `frankengit-root-doctrine-x2mv.4.15`, verified at `cb36aafb`):**
+> On `main`, the repository owner ratified the **embedded vanilla real-DOM browser UI** served by FrankenGit's owned pure-Rust HTTP gateway (tested by native-backed JS contract suites and real-browser suites, with no npm frontend build dependency) as the primary web surface, superseding the requirement to block primary browser delivery on a Leptos-versus-Dioxus WASM framework spike. This amendment does **not** make the primary UI canvas-painted, does **not** drop the permanently supported generated TypeScript client + React reference alternative, does **not** relax `#![forbid(unsafe_code)]` (`ADR-0015`), and does **not** preclude a future Rust/WASM or `frankentui` surface. The original 2026-08-21 ADR text below is preserved intact as historical baseline and evaluation criteria for any future WASM UI spike.
 
 ## Context
 

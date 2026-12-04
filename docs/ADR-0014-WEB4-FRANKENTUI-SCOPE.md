@@ -1,11 +1,14 @@
 # ADR-0014: WEB-4 — FrankenTUI Owns the Terminal Surface and an Optional Web Skin, Never the Primary UI
 
-- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled scope boundary
-- **Date:** 2026-08-21
+- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1114)**; records a settled scope boundary (`2026-11-11` constellation update: `ftui-runtime 0.10.0` / `ftui-a11y 0.10.0` published on `asupersync 0.5.0`, rows `DEP-236..256` kept `specified` until a first-party TUI crate links them)
+- **Date:** 2026-08-21 (constellation updated 2026-11-11; reconciled 2026-12-03)
 - **Decision owners:** FrankenGit architecture (TUI)
 - **Scope:** the terminal operator and agent surface, and the optional terminal-style web skin
 - **Binds:** `frankengit-fg094a-ftui-admission-xxnu`, `frankengit-fg094b-tui-implementation-pa34`
 - **Spec sections:** plan §D-WEB and §43.2, `AGENTS.md` §3.2, §3.3
+
+> **2026-11-11 Constellation Update (`frankengit-root-doctrine-x2mv.4.15`, verified at `cb36aafb`):**
+> Published `ftui-runtime 0.10.0` and `ftui-a11y 0.10.0` now resolve against the single admitted `asupersync 0.5.0` runtime (superseding the historical `Asupersync 0.4.x` convergence note in rule 5 below) and are pre-verified by `scripts/e2e/suites/ftui/ftui_dependency_admission.sh`; rows `DEP-236..256` remain `specified` until a first-party `fgit-tui` crate links `ftui-runtime`. Per Owner Decision OD-1 (`2026-11-11`, formerly D1; see [`ADR-0013`](ADR-0013-WEB3-PRIMARY-WEB-UI.md)), the primary web UI on `main` is the embedded vanilla real-DOM browser UI; `frankentui`'s scope boundary (TUI + optional alternate web skin, never primary web UI, demo/showcase/Tokio excluded, no privileged authority path) remains unchanged.
 
 ## Context
 

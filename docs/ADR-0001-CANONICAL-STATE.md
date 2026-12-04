@@ -1,6 +1,6 @@
 # ADR-0001: Canonical Repository State Is an Immutable Decision Stream, Not a Mutable Git Directory
 
-- **Status:** proposed; revision 2 of this ADR, aligned with the v3 architecture (supersedes the original draft ADR text)
+- **Status:** proposed 2026-08-19 (revision 2, aligned with the v3 architecture, superseding the original draft ADR text); **active implementation governance** on `main` for `fgit-authority`, `fgit-chronicle`, and `fgit-authority-fsqlite` (reconciled `2026-12-03` under `frankengit-root-doctrine-x2mv.4.85`)
 - **Date:** 2026-08-19
 - **Decision owners:** FrankenGit architecture
 - **Scope:** repository truth, publication, recovery, materialization, and compatibility

@@ -353,6 +353,18 @@ valid placement"* — true of the bytes.
 - No claim is made that `allow_direct_first_party` is enforced. See the
   residual gap above.
 
+> **Provenance update (`2026-12-03`, `frankengit-root-doctrine-x2mv.4.83` at `3fe4b49e`):**
+> Three historical facts from `2026-08-21` above have since changed on `main`:
+> (1) the admitted runtime constellation advanced from `asupersync 0.4.9` to
+> `asupersync 0.5.0` (recorded in `constellation.lock` and
+> `docs/ASUPERSYNC_AND_FRANKENSQLITE_INTEGRATION_PROFILE.md`); (2) phantom
+> placeholder row `DEP-004` (`pure-rust-crypto`) was retired from `active` to
+> `specified`; and (3) `tools/registry-check` now mechanically enforces
+> `allow_direct_first_party` on direct first-party manifest dependencies and
+> fails closed on duplicate active `crate_pattern` rows, closing the residual
+> enforcement gap noted above. The original 2026-08-21 amendment text is
+> retained intact for audit traceability.
+
 ## Non-claims
 
 This ADR does not claim that reuse makes the reused crates correct, that

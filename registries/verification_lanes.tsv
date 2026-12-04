@@ -8,3 +8,6 @@ LANE-005	./scripts/verify.sh release	local_dsr_native_matrix	signed_root_last_re
 LANE-006	./scripts/verify.sh tier-a	local_or_dsr_act	tier_a_receipt_per_compatibility_tier_row	yes	active
 LANE-007	./scripts/e2e/run_all.sh scripts/e2e/suites/operator/contract_tests.sh	local_node_profile	operator_and_script_tap_with_native_child_cells	no	active
 LANE-008	./scripts/verify.sh operator	local_or_dsr_act	implemented_operator_campaign_receipt_and_module_tap	no	active
+LANE-009	./scripts/verify.sh e2e	local_or_dsr_act	product_e2e_binary_browser_js_receipts	yes	active
+LANE-010	./scripts/verify.sh proof	local_or_dsr_act	pinned_lean_fg041_proof_and_bridge_receipt	yes	active
+LANE-011	./scripts/verify.sh lab-admission	local_or_dsr_act	deterministic_pct_admission_schedule_receipt	no	active

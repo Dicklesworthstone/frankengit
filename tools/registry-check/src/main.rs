@@ -1961,6 +1961,146 @@ fn check_contract_phrases(root: &Path, report: &mut Report) {
             ));
         }
     }
+
+    check_verification_lanes_coverage(root, report);
+}
+
+/// Parses primary top-level lanes from `scripts/verify.sh` (`print_usage`) and
+/// dispatched lanes from `run_lane()`, then verifies bidirectional consistency
+/// against `registries/verification_lanes.tsv` so newly added top-level lanes
+/// cannot go unregistered and deleted lanes cannot linger as dead rows.
+fn check_verification_lanes_coverage(root: &Path, report: &mut Report) {
+    let verify_path = root.join("scripts/verify.sh");
+    let verify_text = match fs::read_to_string(&verify_path) {
+        Ok(text) => text,
+        Err(error) => {
+            report.error(format!(
+                "cannot read scripts/verify.sh for verification_lanes coverage: {error}"
+            ));
+            return;
+        }
+    };
+    let lanes_path = root.join("registries/verification_lanes.tsv");
+    let lanes_text = match fs::read_to_string(&lanes_path) {
+        Ok(text) => text,
+        Err(error) => {
+            report.error(format!(
+                "cannot read registries/verification_lanes.tsv for verification_lanes coverage: {error}"
+            ));
+            return;
+        }
+    };
+
+    let mut usage_lanes = BTreeSet::new();
+    for line in verify_text.lines() {
+        if let Some(after_prefix) = line.split("usage: %s [--no-artifact] {").nth(1)
+            && let Some((inside, _)) = after_prefix.split_once('}')
+        {
+            for lane in inside.split('|') {
+                let lane = lane.trim();
+                if !lane.is_empty() {
+                    usage_lanes.insert(lane.to_owned());
+                }
+            }
+            break;
+        }
+    }
+    if usage_lanes.is_empty() {
+        report.error(
+            "scripts/verify.sh: failed to parse primary top-level lanes from print_usage(); \
+             verification_lanes coverage check would be vacuous",
+        );
+        return;
+    }
+
+    let mut dispatched_lanes = BTreeSet::new();
+    let mut in_run_lane_case = false;
+    for line in verify_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("run_lane()") {
+            in_run_lane_case = true;
+            continue;
+        }
+        if !in_run_lane_case {
+            continue;
+        }
+        if trimmed == "esac" {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("case ") {
+            continue;
+        }
+        if let Some((pattern, _)) = trimmed.split_once(')') {
+            let pattern = pattern.trim();
+            if pattern == "*" || pattern.contains(' ') || pattern.contains('$') {
+                continue;
+            }
+            for arm in pattern.split('|') {
+                let arm = arm.trim();
+                if !arm.is_empty()
+                    && arm
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                {
+                    dispatched_lanes.insert(arm.to_owned());
+                }
+            }
+        }
+    }
+    if dispatched_lanes.is_empty() {
+        report.error(
+            "scripts/verify.sh: failed to parse dispatched lanes from run_lane(); \
+             verification_lanes coverage check would be vacuous",
+        );
+        return;
+    }
+
+    let mut registered_verify_lanes = BTreeSet::new();
+    let mut saw_header = false;
+    for line in lanes_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if let Some(command) = fields.get(1)
+            && let Some(rest) = command.trim().strip_prefix("./scripts/verify.sh ")
+            && let Some(lane) = rest.split_whitespace().next()
+        {
+            registered_verify_lanes.insert(lane.to_owned());
+        }
+    }
+
+    let mut required_lanes = usage_lanes;
+    for cross_cutting in ["tier-a", "lab-admission"] {
+        if dispatched_lanes.contains(cross_cutting) {
+            required_lanes.insert(cross_cutting.to_owned());
+        }
+    }
+
+    for lane in &required_lanes {
+        if !dispatched_lanes.contains(lane) {
+            report.error(format!(
+                "scripts/verify.sh print_usage() advertises lane `{lane}` missing from run_lane()"
+            ));
+        }
+        if !registered_verify_lanes.contains(lane) {
+            report.error(format!(
+                "registries/verification_lanes.tsv missing row for scripts/verify.sh lane `{lane}`"
+            ));
+        }
+    }
+    for lane in &registered_verify_lanes {
+        if !dispatched_lanes.contains(lane) {
+            report.error(format!(
+                "registries/verification_lanes.tsv references unknown scripts/verify.sh lane `{lane}`"
+            ));
+        }
+    }
 }
 
 /// Runs the focused first-party crate-graph scan. It is also the implementation
@@ -9295,6 +9435,121 @@ impl CanonicalBody for EvidenceRecordBody {
         assert!(
             report.errors.is_empty(),
             "live repository .github/workflows and ops/dsr must pass check_workflows: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn verification_lanes_coverage_enforces_bidirectional_verify_sh_parity() {
+        let workspace = empty_fixture_workspace("verification-lanes-coverage");
+        let scripts_dir = workspace.root.join("scripts");
+        let registries_dir = workspace.root.join("registries");
+        fs::create_dir_all(&scripts_dir).expect("create scripts dir");
+        fs::create_dir_all(&registries_dir).expect("create registries dir");
+
+        fs::write(
+            scripts_dir.join("verify.sh"),
+            concat!(
+                "#!/usr/bin/env bash\n",
+                "print_usage() {\n",
+                "  printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|full|release}\\n' \"$0\"\n",
+                "}\n",
+                "run_lane() {\n",
+                "  case \"$1\" in\n",
+                "    docs) run_docs ;;\n",
+                "    constitution) run_constitution ;;\n",
+                "    fast) run_fast ;;\n",
+                "    e2e) run_e2e ;;\n",
+                "    operator) run_operator ;;\n",
+                "    proof) run_proof ;;\n",
+                "    full) run_full ;;\n",
+                "    release) run_release ;;\n",
+                "    tier-a) exec tier_a ;;\n",
+                "    lab-admission) exec lab_admission ;;\n",
+                "    *) return 2 ;;\n",
+                "  esac\n",
+                "}\n",
+            ),
+        )
+        .expect("write fixture verify.sh");
+
+        // Planted negative: omits `e2e`, `proof`, and `lab-admission`, and adds an orphaned `ghost`.
+        fs::write(
+            registries_dir.join("verification_lanes.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "id\tcommand\texecution\tartifacts\trelease_blocking\tstatus\n",
+                "LANE-001\t./scripts/verify.sh docs\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-002\t./scripts/verify.sh constitution\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-003\t./scripts/verify.sh fast\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-004\t./scripts/verify.sh full\tlocal_dsr_native_matrix\treport\tyes\tspecified\n",
+                "LANE-005\t./scripts/verify.sh release\tlocal_dsr_native_matrix\treport\tyes\tspecified\n",
+                "LANE-006\t./scripts/verify.sh tier-a\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-007\t./scripts/verify.sh operator\tlocal_or_dsr_act\treport\tno\tactive\n",
+                "LANE-008\t./scripts/verify.sh ghost\tlocal_or_dsr_act\treport\tno\tactive\n",
+            ),
+        )
+        .expect("write incomplete verification_lanes.tsv");
+
+        let mut refused = Report::new();
+        check_verification_lanes_coverage(&workspace.root, &mut refused);
+        assert_error(
+            &refused,
+            "registries/verification_lanes.tsv missing row for scripts/verify.sh lane `e2e`",
+        );
+        assert_error(
+            &refused,
+            "registries/verification_lanes.tsv missing row for scripts/verify.sh lane `proof`",
+        );
+        assert_error(
+            &refused,
+            "registries/verification_lanes.tsv missing row for scripts/verify.sh lane `lab-admission`",
+        );
+        assert_error(
+            &refused,
+            "registries/verification_lanes.tsv references unknown scripts/verify.sh lane `ghost`",
+        );
+
+        // Near-identical permitted twin: registers all required lanes and removes `ghost`.
+        fs::write(
+            registries_dir.join("verification_lanes.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "id\tcommand\texecution\tartifacts\trelease_blocking\tstatus\n",
+                "LANE-001\t./scripts/verify.sh docs\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-002\t./scripts/verify.sh constitution\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-003\t./scripts/verify.sh fast\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-004\t./scripts/verify.sh full\tlocal_dsr_native_matrix\treport\tyes\tspecified\n",
+                "LANE-005\t./scripts/verify.sh release\tlocal_dsr_native_matrix\treport\tyes\tspecified\n",
+                "LANE-006\t./scripts/verify.sh tier-a\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-007\t./scripts/verify.sh operator\tlocal_or_dsr_act\treport\tno\tactive\n",
+                "LANE-008\t./scripts/verify.sh e2e\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-009\t./scripts/verify.sh proof\tlocal_or_dsr_act\treport\tyes\tactive\n",
+                "LANE-010\t./scripts/verify.sh lab-admission\tlocal_or_dsr_act\treport\tno\tactive\n",
+            ),
+        )
+        .expect("write complete verification_lanes.tsv");
+
+        let mut permitted = Report::new();
+        check_verification_lanes_coverage(&workspace.root, &mut permitted);
+        assert!(
+            permitted.errors.is_empty(),
+            "complete verification_lanes.tsv must pass: {:?}",
+            permitted.errors
+        );
+    }
+
+    #[test]
+    fn live_repository_verification_lanes_cover_verify_sh() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut report = Report::new();
+        check_verification_lanes_coverage(root, &mut report);
+        assert!(
+            report.errors.is_empty(),
+            "live repository scripts/verify.sh and registries/verification_lanes.tsv must stay aligned: {:?}",
             report.errors
         );
     }

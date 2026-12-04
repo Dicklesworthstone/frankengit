@@ -181,9 +181,11 @@ The profile preserves case and Unicode byte distinctions when the host does;
 exclusive creation/alias checks refuse collisions. Host symlink creation,
 special files, cross-mount traversal, and shared host hardlinks are
 unsupported. The immutable `Arc<SparseManifest>` is shared between runs;
-each host workspace copies its input payloads and has private changes. The
-receipt reports copied bytes and **zero shared host bytes**. This is no claim
-of reflink/FUSE performance or million-workspace scale.
+each host workspace copies its input payloads and has private changes. Under
+this `sparse_copy` baseline profile, the receipt reports copied bytes and **zero
+shared host bytes** (an explicit reflink copy-on-write profile is reported
+separately where supported by the host filesystem). Neither profile claims
+FUSE performance or million-workspace scale.
 
 Opaque gitlink inputs are a supported extension of the same sparse-directory
 writer. Their exact source OID and distinct entry kind remain in the manifest
@@ -262,11 +264,12 @@ The required capability is race-resistant descriptor-relative filesystem
 access, unavailable in safe std path APIs. The inspected FrankenFS checkout
 uses Asupersync 0.3.9 and a local patched fuser edge, and supplies image/VFS
 operations rather than this host-directory contract. Importing that closure
-would conflict with the selected Asupersync 0.4.9 constellation.
+conflicted with the then-selected Asupersync 0.4.9 constellation (subsequently
+advanced to `asupersync 0.5.0` in `constellation.lock`).
 
 The adapter directly uses the already locked rustix 1.1.4 with default
 features disabled, std and fs. DEP-118 is reclassified in place under
-ADR-0003 Amendment 2's single-winning-row rule; no duplicate row can shadow
+ADR-0003 Amendment 1's single-winning-row rule; no duplicate row can shadow
 it. No package version or checksum is added. The existing runtime closure
 already enables these APIs. Its transitive unsafe OS-ABI implementation and
 compile-probing build script remain ledgered; no proc macro, native engine,

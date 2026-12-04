@@ -1,6 +1,6 @@
 # ADR-0002: The Canonical Encoding Is a Hand-Owned Versioned Binary Framing, Not a General Serialization Format
 
-- **Status:** proposed; resolves open decision D1 (canonical codec) from `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENGIT.md` section 47
+- **Status:** proposed 2026-08-21; resolves **Plan §47 D1** (canonical codec; distinct from `2026-11-11` Owner Decision OD-1) from `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENGIT.md` section 47; **active implementation governance** on `main` for `crates/fgit-codec` and `fgit-codec-verify` (reconciled `2026-12-03` under `frankengit-root-doctrine-x2mv.4.85`)
 - **Date:** 2026-08-21
 - **Decision owners:** FrankenGit canonical state and codec
 - **Scope:** the byte encoding of every immutable FrankenGit body whose digest is an identity, the framing that separates schemas, decode bounds, forward compatibility, and the signed-envelope convention
@@ -227,7 +227,7 @@ On top of that, FG-002c adds the adversarial half:
 - **The one-byte-string-per-value property is a design property supported by tests, not a proof.** No exhaustive search or mechanized argument has been performed. It is not claimed for any body type not represented in the corpus.
 - **Forward compatibility is claimed only for additive minor versions.** A higher major is refused, by design, and no claim of any kind is made about decoding one.
 - **Bound values are engineering defaults, not measured limits.** They were chosen for canonical protocol bodies and have not been derived from a workload.
-- **This ADR deliberately refines the written head schema in one place.** The normative contract types the head's latest decision and repository sequences as plain sequences, but a repository at genesis has neither. Both are optional here, with an explicit presence tag, rather than reserving a zero sentinel that would travel disguised as a real sequence. This is a narrowing of representable states, not a change to any protocol rule; if the contract owners prefer the sentinel, this ADR yields.
+- **This ADR deliberately refines the written head schema in one place.** The normative contract types the head's latest decision and repository sequences as plain sequences, but a repository at genesis has neither. Both are optional here, with an explicit presence tag, rather than reserving a zero sentinel that would travel disguised as a real sequence. This is a narrowing of representable states, not a change to any protocol rule; if the contract owners prefer the sentinel, this ADR yields. *(Provenance note `2026-12-03`: the optional genesis-sequence encoding is implemented in `crates/fgit-codec` and verified against the committed canonical golden corpus; any future text harmonization in `docs/NORMATIVE_PROTOCOL_CONTRACTS.md` remains an explicit contract-owner edit rather than silent drift.)*
 - **No performance claim is made.** No benchmark has been run, and the size cost relative to a varint encoding has been reasoned about rather than measured.
 
 ## Supersession rule

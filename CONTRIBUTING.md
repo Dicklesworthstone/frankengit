@@ -1,6 +1,6 @@
 # Contributing to FrankenGit
 
-FrankenGit is in a spec-first, pre-implementation phase. Contributions should remove ambiguity, add executable evidence, or deliver one complete final-abstraction vertical slice. Empty crate scaffolds, placeholder APIs, foreign-Git fallbacks, and performance claims without replay artifacts are not accepted.
+FrankenGit is in active implementation and pre-release integration (spec-first design, transitioning from pre-implementation). Contributions should remove ambiguity, add executable evidence, or deliver one complete final-abstraction vertical slice. Empty crate scaffolds, placeholder APIs, foreign-Git fallbacks, and performance claims without replay artifacts are not accepted.
 
 ## Read before changing anything
 
@@ -47,7 +47,7 @@ GitHub-hosted Actions are not a project dependency. Run repository-owned lanes l
 - Production is clean-room pure Rust on the pinned dated nightly.
 - First-party crates use `#![forbid(unsafe_code)]`.
 - Asupersync is the sole runtime.
-- Production never links or invokes C Git, `libgit2`, JGit, Dulwich, another Git engine, or a C/C++ runtime library.
+- Production never links or invokes C Git, `libgit2`, JGit, Dulwich, another Git engine, or a C/C++ runtime library (the sole ledgered transitive build-time assembly carve-out is the `psm_s` stack-pointer probe stub under `fsqlite-core 0.4.10 -> stacker 0.1.25 -> psm 0.1.32` [`DEP-262` / `DEP-182`], ratified by Owner Decision OD-4 / formerly D4 on `2026-11-11` and audited in [`docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md`](docs/DEPENDENCY_AND_MEMORY_SAFETY_CONSTITUTION.md) §5 and `NEG-046`).
 - New dependencies require an explicit `registries/dependency_policy.tsv` row and evidence under the dependency constitution.
 - Crates enter the workspace only with a real vertical slice; no empty architecture cosplay.
 

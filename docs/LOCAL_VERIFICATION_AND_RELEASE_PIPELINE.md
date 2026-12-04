@@ -29,8 +29,11 @@ export CARGO_TARGET_DIR=/data/frankengit-targets/verify-my-pane
 ./scripts/verify.sh fast
 ./scripts/verify.sh e2e
 ./scripts/verify.sh operator
+./scripts/verify.sh proof
 ./scripts/verify.sh full
 ./scripts/verify.sh release
+./scripts/verify.sh tier-a
+./scripts/verify.sh lab-admission
 ```
 
 Build-backed lanes require `CARGO_TARGET_DIR`. Compilation follows the caller's
@@ -46,10 +49,14 @@ target metadata without losing spaces, quotes or backslashes in paths.
 When `CARGO_BUILD_JOBS` is set, native tool builds pass it explicitly as Cargo
 `--jobs`, so remote compilation and scheduler admission use the same bound.
 
-- `docs`: Markdown links, fences, required status/contract phrases, registry schemas/rows, and workflow portability.
-- `constitution`: required files, first-party unsafe/FFI/foreign-Git source scan, manifest and Cargo.lock closed-world dependency checks, toolchain pin, and forbidden artifacts. Layering, license-compatibility, and claim-registry checks join this lane as the corresponding machinery lands; they are not implemented yet.
+- `docs`: Markdown links, fences, required status/contract phrases, registry schemas/rows, README claim-table bindings (`claims::check_readme`), verification-lane coverage, and workflow portability.
+- `constitution`: required files, first-party unsafe/FFI/foreign-Git source scan, workspace crate-graph anti-placeholder checks, crate-layering enforcement (`evaluate_crate_layers` / `registries/crate_layers.tsv`), manifest and `Cargo.lock` closed-world dependency checks (`allow_direct_first_party` + transitive policy), `constellation.lock` pinning, unsafe-ledger and build-script/proc-macro surface checks, toolchain pin, and forbidden artifacts. Standalone `fgit-registry-check claims` and `layer-report` commands inspect claims and layering directly, and `scripts/license_gate.sh` enforces the D14 license invariant in `release`.
 - `fast`: the `docs` and `constitution` lanes plus verifier command-contract tests, `cargo fmt --check`, `cargo check`, generated-schema checks, full workspace tests, and `cargo clippy -D warnings`.
+- `e2e`: prebuilds `fg` and `fg-mcp` once and runs every discovered product suite (`e2e-binary`, `real-browser`, `js-unit`, and smoke campaigns) through `scripts/e2e/run_all.sh`.
 - `operator`: the currently implemented live operator campaigns and operator/script module suites, using one native `fg` build and the shared pinned Node identity. This is not the complete every-entrypoint qualification required by `x2mv.4.59`.
+- `proof`: runs the pinned offline FG-041 Lean 4.32.0 ordered-residue proof, planted false-theorem check, `fgit-proof-bridge` trace-refinement replay, and claims-demotion drill (`scripts/e2e/suites/proof/proof_lane.sh`).
+- `tier-a`: runs the pinned upstream-Git differential compatibility matrix (`scripts/verify_tier_a.sh`).
+- `lab-admission`: runs the deterministic PCT admission schedule simulation (`scripts/e2e/suites/lab/admission_pct_simulation.sh`).
 - `full`: future workspace/conformance/deterministic-lab/fuzz/corpus/artifact gate.
 - `release`: future full lane plus target-native binaries, packaging, checksums, SBOM, signatures, installer smoke, reproducibility, and root-last manifest.
 
