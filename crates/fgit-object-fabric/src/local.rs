@@ -156,11 +156,24 @@ impl StageFile {
 
 impl Drop for StageFile {
     fn drop(&mut self) {
-        self.unregister();
-        drop(self.file.take());
-        if !self.path.as_os_str().is_empty() {
-            let _cleanup = fs::remove_file(&self.path);
+        // On Unix, unlink while still holding the exclusive OS flock and
+        // in-process registration so concurrent GC cannot observe a dropping
+        // staging file as unleased/abandoned.
+        #[cfg(unix)]
+        {
+            if !self.path.as_os_str().is_empty() {
+                let _cleanup = fs::remove_file(&self.path);
+            }
+            drop(self.file.take());
         }
+        #[cfg(not(unix))]
+        {
+            drop(self.file.take());
+            if !self.path.as_os_str().is_empty() {
+                let _cleanup = fs::remove_file(&self.path);
+            }
+        }
+        self.unregister();
     }
 }
 

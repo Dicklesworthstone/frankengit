@@ -148,11 +148,23 @@ impl StagingLease {
 
 impl Drop for StagingLease {
     fn drop(&mut self) {
+        // On Unix, unlink the lease file while still holding the exclusive OS
+        // flock so a concurrent acquirer cannot create/lock the same path
+        // between unlock and unlink and have its live lease unlinked out from
+        // under it. Remove the in-process registration last.
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&self.lease_file_path);
+            drop(self.lock_file.take());
+        }
+        #[cfg(not(unix))]
+        {
+            drop(self.lock_file.take());
+            let _ = fs::remove_file(&self.lease_file_path);
+        }
         if let Ok(mut active) = active_node_staging_leases().lock() {
             active.remove(&self.protected_entry_path);
         }
-        drop(self.lock_file.take());
-        let _ = fs::remove_file(&self.lease_file_path);
     }
 }
 
@@ -1070,11 +1082,15 @@ fn is_staging_entry_protected(
     {
         return true;
     }
-    // 5. Optional minimum age grace for unleased entries.
+    // 5. Optional minimum age grace for unleased entries (a future mtime from
+    //    clock step-back fails closed as younger than `min_age`).
     if !min_age.is_zero()
         && let Ok(meta) = fs::symlink_metadata(path)
         && let Ok(modified) = meta.modified()
-        && modified.elapsed().is_ok_and(|age| age < min_age)
+        && match modified.elapsed() {
+            Ok(age) => age < min_age,
+            Err(_) => true,
+        }
     {
         return true;
     }
@@ -1153,8 +1169,10 @@ fn sweep_abandoned_staging(
                 && fs::symlink_metadata(&lease_path)
                     .and_then(|meta| meta.modified())
                     .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age < min_age);
+                    .is_some_and(|modified| match modified.elapsed() {
+                        Ok(age) => age < min_age,
+                        Err(_) => true,
+                    });
             if !target_path.exists()
                 && !within_min_age
                 && !is_node_staging_lease_active(&target_path)
