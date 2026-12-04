@@ -1600,9 +1600,22 @@ fn check_workflows(root: &Path, report: &mut Report) {
         }
         for (line_number, line) in text.lines().enumerate() {
             let trimmed = line.trim();
+            let without_comment = line.split('#').next().unwrap_or("").trim();
             if is_hosted_trigger_line(trimmed) {
                 report.error(format!(
                     "workflow {display}:{} enables hosted automatic execution; FrankenGit workflows are local/dispatch manifests",
+                    line_number + 1
+                ));
+            }
+            if without_comment.contains("RCH_CARGO_WRAPPER_BYPASS") {
+                report.error(format!(
+                    "workflow {display}:{} sets prohibited RCH_CARGO_WRAPPER_BYPASS (violates AGENTS.md §16.2 default RCH offloading)",
+                    line_number + 1
+                ));
+            }
+            if without_comment.contains("rustup toolchain install") {
+                report.error(format!(
+                    "workflow {display}:{} hardcodes `rustup toolchain install` instead of consuming the single authoritative rust-toolchain.toml pin",
                     line_number + 1
                 ));
             }
@@ -1618,9 +1631,23 @@ fn check_workflows(root: &Path, report: &mut Report) {
                     line_number + 1
                 ));
             }
+            if is_prohibited_hosted_service_action(action) {
+                report.error(format!(
+                    "workflow {display}:{} uses prohibited hosted GitHub Actions service `{action}` (violates DSR-only policy and docs/LOCAL_VERIFICATION_AND_RELEASE_PIPELINE.md)",
+                    line_number + 1
+                ));
+            }
         }
     }
     check_dsr_workflow_mappings(root, report);
+}
+
+fn is_prohibited_hosted_service_action(action: &str) -> bool {
+    let base = action.split('@').next().unwrap_or(action).trim();
+    matches!(
+        base,
+        "actions/upload-artifact" | "actions/download-artifact" | "actions/cache"
+    ) || base.starts_with("actions/cache/")
 }
 
 fn check_dsr_workflow_mappings(root: &Path, report: &mut Report) {
@@ -9186,6 +9213,89 @@ impl CanonicalBody for EvidenceRecordBody {
             permitted.errors.is_empty(),
             "specified zero-match row must pass: {:?}",
             permitted.errors
+        );
+    }
+
+    #[test]
+    fn workflow_policy_refuses_rch_bypass_hosted_service_actions_and_hardcoded_rustup() {
+        let workspace = empty_fixture_workspace("workflow-policy");
+        let workflows = workspace.root.join(".github/workflows");
+        fs::create_dir_all(&workflows).expect("create workflows dir");
+
+        // Planted negative: violates all three new workflow rules simultaneously.
+        fs::write(
+            workflows.join("bad.yml"),
+            concat!(
+                "name: Bad local adapter\n",
+                "on:\n",
+                "  workflow_dispatch:\n",
+                "jobs:\n",
+                "  bad:\n",
+                "    runs-on: ubuntu-latest\n",
+                "    env:\n",
+                "      RCH_CARGO_WRAPPER_BYPASS: '1'\n",
+                "    steps:\n",
+                "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+                "      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684\n",
+                "      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n",
+                "      - run: rustup toolchain install nightly-2026-08-31 --profile minimal\n",
+                "      - run: ./scripts/verify.sh docs\n",
+            ),
+        )
+        .expect("write bad workflow");
+
+        let mut refused = Report::new();
+        check_workflows(&workspace.root, &mut refused);
+        assert_error(&refused, "prohibited RCH_CARGO_WRAPPER_BYPASS");
+        assert_error(
+            &refused,
+            "prohibited hosted GitHub Actions service `actions/cache/restore@",
+        );
+        assert_error(
+            &refused,
+            "prohibited hosted GitHub Actions service `actions/upload-artifact@",
+        );
+        assert_error(&refused, "hardcodes `rustup toolchain install`");
+
+        // Near-identical permitted twin: removes all three prohibited directives.
+        fs::write(
+            workflows.join("bad.yml"),
+            concat!(
+                "name: Clean local adapter\n",
+                "on:\n",
+                "  workflow_dispatch:\n",
+                "jobs:\n",
+                "  good:\n",
+                "    runs-on: ubuntu-latest\n",
+                "    steps:\n",
+                "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+                "      - run: rustc -Vv\n",
+                "      - run: ./scripts/verify.sh docs\n",
+            ),
+        )
+        .expect("write clean workflow");
+
+        let mut permitted = Report::new();
+        check_workflows(&workspace.root, &mut permitted);
+        assert!(
+            permitted.errors.is_empty(),
+            "clean local DSR/act adapter workflow must pass: {:?}",
+            permitted.errors
+        );
+    }
+
+    #[test]
+    fn live_repository_workflows_satisfy_dsr_and_rch_policy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut report = Report::new();
+        check_workflows(root, &mut report);
+        assert!(
+            report.errors.is_empty(),
+            "live repository .github/workflows and ops/dsr must pass check_workflows: {:?}",
+            report.errors
         );
     }
 }

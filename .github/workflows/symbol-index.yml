@@ -9,8 +9,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
-      - name: Install repository-pinned toolchain
-        run: rustup toolchain install nightly-2026-08-31 --profile minimal
+      - name: Verify repository-pinned toolchain from rust-toolchain.toml
+        run: rustc -Vv
       - name: Execute repository-owned index lane
         run: ./scripts/verify.sh symbol-index
   native-check:
@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
-      - name: Install repository-pinned toolchain
-        run: rustup toolchain install nightly-2026-08-31 --profile minimal
+      - name: Verify repository-pinned toolchain from rust-toolchain.toml
+        run: rustc -Vv
       - name: Execute repository-owned native index lane
         run: ./scripts/verify.sh symbol-index-native
   maintenance:
@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
-      - name: Install repository-pinned toolchain
-        run: rustup toolchain install nightly-2026-08-31 --profile minimal
+      - name: Verify repository-pinned toolchain from rust-toolchain.toml
+        run: rustc -Vv
       - name: Execute repository-owned maintenance lane
         run: ./scripts/verify.sh symbol-index-maintenance

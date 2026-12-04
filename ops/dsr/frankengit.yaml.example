@@ -18,6 +18,10 @@ checks:
 # conformance/fault/native-artifact gates exist. DSR must not publish a release
 # manifest from this architecture-only repository.
 
+# Initial Unix bootstrap target list. Windows native-host targets
+# (windows/amd64, windows/arm64, per docs/LOCAL_VERIFICATION_AND_RELEASE_PIPELINE.md §4)
+# remain explicitly excluded from this bootstrap manifest until Windows native-host
+# build/smoke qualification opens under FG-035/FG-091.
 targets:
   - linux/amd64
   - linux/arm64
