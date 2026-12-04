@@ -22,7 +22,7 @@ use fgit_agent::{
 use fgit_resource::RegionId;
 use std::{cell::RefCell, rc::Rc};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Sink(Rc<RefCell<(EffectJournalEncoder, Vec<u8>)>>);
 impl EffectJournalSink for Sink {
     fn run_commitment(&self) -> IntentRunCommitment {

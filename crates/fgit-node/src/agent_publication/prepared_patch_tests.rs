@@ -512,7 +512,6 @@ fn candidate_scope() -> ClassSet {
     ])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_candidate<A: GitHashAlgorithm, C: Fn() -> LogicalTime>(
     node: &OneNode,
     request: &crate::NodeRequestContext,

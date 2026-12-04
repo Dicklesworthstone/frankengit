@@ -377,7 +377,6 @@ impl FileOutputStore {
 
     /// Retain an eligible successful execution without replacing its producer.
     /// A validated exact replay returns the existing pin without another append.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_execution(
         &mut self,
         trust: TrustDomain,

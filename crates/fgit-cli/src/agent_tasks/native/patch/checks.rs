@@ -16,7 +16,6 @@ use super::{
 };
 
 #[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn check(
     _node: &OneNode,
     _request: &NodeRequestContext,
@@ -34,7 +33,6 @@ pub(in crate::agent_tasks::native) fn check(
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn recover_check(
     _node: &OneNode,
     _request: &NodeRequestContext,

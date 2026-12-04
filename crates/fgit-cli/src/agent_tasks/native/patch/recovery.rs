@@ -4,7 +4,6 @@
 use super::*;
 use fgit_node::agent_journal::NativeRecoveredWorkspaceRefusal;
 
-#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn reconcile(
     node: &OneNode,
     request: &NodeRequestContext,

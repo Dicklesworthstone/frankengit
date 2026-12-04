@@ -118,7 +118,6 @@ fn begin(report: &mut Report) {
     report.put("repository_published", Value::Bool(false));
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn check(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -246,7 +245,6 @@ pub(in crate::agent_tasks::native) fn check(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn recover_check(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -303,7 +301,6 @@ impl<'a> RetainedCheck<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native::patch) fn with_recovered_check(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -451,7 +448,6 @@ pub(in crate::agent_tasks::native::patch) fn with_recovered_check(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_run(
     run: &TrustedWorkflowRun,
     candidate: &RetainedCandidate<'_>,
@@ -500,7 +496,6 @@ struct Verified {
     observation: VerifiedLocalObservation,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_native(
     directory: &Path,
     candidate: &RetainedCandidate<'_>,

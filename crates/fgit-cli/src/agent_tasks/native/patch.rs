@@ -83,7 +83,6 @@ pub(super) fn with_situation_journal<T>(
     Ok(observed)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -233,7 +232,6 @@ pub(super) fn prepare(
     attempted
 }
 
-#[allow(clippy::too_many_arguments)]
 fn attempt(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -602,7 +600,6 @@ struct RetainedCandidate<'a> {
     effect_receipt: [u8; 32],
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn recover(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -649,7 +646,6 @@ pub(super) fn recover(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn with_recovered_candidate(
     node: &OneNode,
     request: &NodeRequestContext,

@@ -94,7 +94,6 @@ fn historical(
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn publish(
     node: &OneNode,
     request: &NodeRequestContext,
@@ -180,7 +179,6 @@ pub(in crate::agent_tasks::native) fn publish(
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
 pub(in crate::agent_tasks::native) fn publish(
     _node: &OneNode,
     _request: &NodeRequestContext,

@@ -165,7 +165,6 @@ impl Spec {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(any(target_os = "linux", test))]
     fn bind_selected(
         &self,
