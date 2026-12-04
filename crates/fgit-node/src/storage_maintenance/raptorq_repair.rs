@@ -743,7 +743,9 @@ fn unwrap_protected_bundle(
     Ok(ProtectedMicrosegment::decode_wire(&bytes[..split])?)
 }
 
-fn parse_manifest_id_hex(hex_str: &str) -> Result<SegmentManifestId, StorageMaintenanceRefusal> {
+pub(crate) fn parse_manifest_id_hex(
+    hex_str: &str,
+) -> Result<SegmentManifestId, StorageMaintenanceRefusal> {
     if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(StorageMaintenanceRefusal::InvalidQuery(
             "invalid manifest digest hex",

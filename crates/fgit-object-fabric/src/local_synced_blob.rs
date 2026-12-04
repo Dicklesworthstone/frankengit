@@ -567,6 +567,7 @@ impl PrivateBlobStage {
         };
         // Disarm StageFile's unconditional path cleanup even on refusal: a
         // foreign replacement must never be unlinked by either destructor.
+        self.stage.unregister();
         self.stage.path.clear();
         result
     }

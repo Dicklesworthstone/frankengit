@@ -334,12 +334,22 @@ impl OneNode {
                 "{}.gen.json",
                 hex_encode(generation_id.as_internal_object_id().digest().as_bytes())
             );
+            let manifest_digests_json: Vec<String> = segment_manifests
+                .iter()
+                .map(|id| {
+                    format!(
+                        "\"{}\"",
+                        hex_encode(id.as_internal_object_id().digest().as_bytes())
+                    )
+                })
+                .collect();
             let meta = format!(
-                "{{\"schema\":\"frankengit.compaction_generation.v1\",\"generation_id\":\"{generation_id}\",\"input_head\":\"{authority_head}\",\"segments\":{},\"objects_packed\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{}}}\n",
+                "{{\"schema\":\"frankengit.compaction_generation.v1\",\"generation_id\":\"{generation_id}\",\"input_head\":\"{authority_head}\",\"segments\":{},\"objects_packed\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{},\"manifest_digests\":[{}]}}\n",
                 segment_manifests.len(),
                 packed_oids.len(),
                 raw_object_bytes,
                 compacted_segment_bytes,
+                manifest_digests_json.join(","),
             );
             atomic_write_synced(&comp_dir.join(meta_name), meta.as_bytes())?;
         }

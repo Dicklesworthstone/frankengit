@@ -875,6 +875,28 @@ pub struct DurableAdmissionMaterializer {
     closure_cache: Option<Arc<closure_selection::AdmissionClosureCache>>,
 }
 
+impl DurableAdmissionMaterializer {
+    /// Non-authoritative derived-cache lookup for exact-head accelerator cross-checking.
+    ///
+    /// Returns `Some(is_present)` only when this materializer already caches a
+    /// verified admission snapshot for `head`; returns `None` if uncached or on
+    /// a different head. Callers MUST still evaluate exact authority reachability
+    /// and treat any disagreement as fail-closed refusal.
+    #[must_use]
+    pub(crate) fn cached_derived_closure_contains(
+        &self,
+        head: RepositoryAuthorityHeadId,
+        oid: GitOid,
+    ) -> Option<bool> {
+        let guard = self.materialized.read().ok()?;
+        let state = guard.as_ref()?;
+        if state.basis.id() != head {
+            return None;
+        }
+        Some(state.selected_closure.closure().objects().contains(&oid))
+    }
+}
+
 /// An [`AdmissionEvidence`] provider whose roots have been read from the
 /// durable immutable authority store and re-derived from their decoded bodies.
 ///

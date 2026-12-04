@@ -20,6 +20,7 @@ Drives the compiled `fg` binary across SHA-1 and SHA-256 persisted repositories:
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import subprocess
@@ -104,6 +105,23 @@ def run_format(binary: str, algorithm: str) -> dict:
         staging_file.parent.mkdir(parents=True, exist_ok=True)
         staging_file.write_bytes(b"abandoned-staging-residue" * 4)
 
+        # Hold a REAL cross-process OS flock on an active staging file while `fg gc --apply` runs!
+        active_staging_file = node / "staging" / "active-concurrent-writer.stage"
+        active_staging_file.write_bytes(b"in-flight-staged-upload-must-survive")
+
+        # Plant obsolete maintenance debris (.rq and superseded compaction files).
+        stale_rq = node / "maintenance" / "raptorq" / (("ab" * 32) + ".rq")
+        stale_rq.parent.mkdir(parents=True, exist_ok=True)
+        stale_rq.write_bytes(b"obsolete-raptorq-bundle" * 8)
+
+        stale_gen = node / "maintenance" / "compaction" / (("cd" * 32) + ".gen.json")
+        stale_gen.parent.mkdir(parents=True, exist_ok=True)
+        stale_gen.write_text(
+            '{"schema":"frankengit.compaction_generation.v1","generation_id":"old","input_head":"stale-head","manifest_digests":[]}\n'
+        )
+        stale_seg = node / "maintenance" / "compaction" / (("ef" * 32) + ".microseg")
+        stale_seg.write_bytes(b"obsolete-compaction-segment" * 8)
+
         received_pack_file = node / "received-packs" / "superseded.pack"
         received_pack_file.parent.mkdir(parents=True, exist_ok=True)
         received_pack_file.write_bytes(b"superseded-pack-bytes" * 4)
@@ -112,26 +130,102 @@ def run_format(binary: str, algorithm: str) -> dict:
         derived_gen_dir.mkdir(parents=True, exist_ok=True)
         (derived_gen_dir / "old.idx").write_bytes(b"superseded-index-bytes" * 4)
 
-        # Dry-run GC must report reclaimable bytes and touch nothing on disk.
-        gc_dry = document(invoke(binary, ["gc", *common]))
-        require(gc_dry["schema"] == "frankengit.cli.gc.v1", f"unexpected gc schema: {gc_dry}")
-        require(gc_dry["apply"] is False, "gc dry-run must report apply=false")
-        require(gc_dry["total_reclaimable_bytes"] > 0, "gc dry-run must find reclaimable bytes")
-        require(gc_dry["total_freed_bytes"] == 0, "gc dry-run must free 0 bytes")
-        require(orphan_file.exists() and staging_file.exists(), "gc dry-run must not delete files")
+        with active_staging_file.open("r+b") as active_lock_fh:
+            fcntl.flock(active_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        # Apply GC must delete planted residue and preserve every live object.
-        gc_apply = document(invoke(binary, ["gc", *common, "--apply"]))
-        require(gc_apply["apply"] is True, "gc --apply must report apply=true")
-        require(gc_apply["retention_root_published"] is True, "gc --apply must publish retention root")
-        require(gc_apply["physically_deleted_objects"] >= 1, "gc --apply must delete orphan object")
-        require(gc_apply["abandoned_staging_entries"] >= 1, "gc --apply must sweep staging residue")
-        require(gc_apply["superseded_cache_entries"] >= 2, "gc --apply must sweep superseded caches")
-        require(gc_apply["total_freed_bytes"] > 0, "gc --apply must free >0 bytes")
-        require(not orphan_file.exists(), "orphan object must be removed by gc --apply")
-        require(not staging_file.exists(), "staging residue must be removed by gc --apply")
-        require(not received_pack_file.exists(), "received-pack residue must be removed")
-        require(not derived_gen_dir.exists(), "superseded derived-index gen must be removed")
+            # Dry-run GC must report reclaimable bytes and touch nothing on disk.
+            gc_dry = document(invoke(binary, ["gc", *common]))
+            require(gc_dry["schema"] == "frankengit.cli.gc.v1", f"unexpected gc schema: {gc_dry}")
+            require(gc_dry["apply"] is False, "gc dry-run must report apply=false")
+            require(gc_dry["total_reclaimable_bytes"] > 0, "gc dry-run must find reclaimable bytes")
+            require(gc_dry["total_freed_bytes"] == 0, "gc dry-run must free 0 bytes")
+            require(gc_dry["protected_staging_entries"] >= 1, "gc dry-run must recognize active locked staging")
+            require(orphan_file.exists() and staging_file.exists(), "gc dry-run must not delete files")
+
+            # Grace-horizon persistence check (--grace-generations 1 across fresh processes):
+            # Step 2a: tombstones orphan on gen G without deleting it!
+            gc_grace_1 = document(invoke(binary, ["gc", *common, "--grace-generations", "1", "--apply"]))
+            require(gc_grace_1["tombstoned_in_grace"] >= 1, "gc --grace-generations 1 must tombstone orphan")
+            require(gc_grace_1["persisted_tombstones"] >= 1, "gc must persist tombstone across restarts")
+            require(gc_grace_1["physically_deleted_objects"] == 0, "orphan in grace must not be deleted yet")
+            require(orphan_file.exists(), "orphan in grace must still exist on disk")
+            require(active_staging_file.exists(), "cross-process flocked staging file MUST survive fg gc --apply")
+            require(gc_grace_1["protected_staging_entries"] >= 1, "protected_staging_entries must count flocked file")
+            require(not staging_file.exists(), "unleased abandoned staging file must be removed")
+            require(not stale_rq.exists(), "obsolete .rq artifact must be removed")
+            require(not stale_gen.exists() and not stale_seg.exists(), "obsolete compaction artifacts must be removed")
+            require(not received_pack_file.exists(), "received-pack residue must be removed")
+            require(not derived_gen_dir.exists(), "superseded derived-index gen must be removed")
+
+            # Step 2b: advance authority head by 1 generation (create a tag/branch ref)
+            # then re-run `fg gc --grace-generations 1 --apply` in a fresh process ->
+            # persisted grace horizon matures and deletes the orphan!
+            main_tip = before_refs[b"refs/heads/main"]
+            invoke(
+                binary,
+                [
+                    "branch",
+                    "create",
+                    node,
+                    TENANT,
+                    REPOSITORY,
+                    "--trusted-local",
+                    "--object-format",
+                    algorithm,
+                    "--principal",
+                    PRINCIPAL,
+                    "--idempotency-key",
+                    "gc-grace-advance",
+                    "--ref",
+                    "refs/heads/gc-grace-step",
+                    "--target",
+                    main_tip,
+                ],
+            )
+            gc_apply = document(invoke(binary, ["gc", *common, "--grace-generations", "1", "--apply"]))
+            require(gc_apply["apply"] is True, "gc --apply must report apply=true")
+            require(gc_apply["retention_root_published"] is True, "gc --apply must publish retention root")
+            require(gc_apply["physically_deleted_objects"] >= 1, "matured orphan must be deleted after grace")
+            require(gc_apply["persisted_tombstones"] == 0, "tombstone store must prune deleted orphan")
+            require(not orphan_file.exists(), "matured orphan must be removed by gc --apply")
+            require(active_staging_file.exists(), "active flocked staging file must still survive second gc")
+
+        # After releasing the OS flock, `fg gc --apply` reclaims the now-unleased staging file!
+        gc_after_unlock = document(invoke(binary, ["gc", *common, "--apply"]))
+        require(not active_staging_file.exists(), "unlocked staging file must be reclaimed after lease release")
+        # Remove helper branch so post-maintenance bundle matches baseline refs identically.
+        invoke(
+            binary,
+            [
+                "branch",
+                "delete",
+                node,
+                TENANT,
+                REPOSITORY,
+                "--trusted-local",
+                "--object-format",
+                algorithm,
+                "--principal",
+                PRINCIPAL,
+                "--idempotency-key",
+                "gc-grace-cleanup",
+                "--ref",
+                "refs/heads/gc-grace-step",
+                "--expected-tip",
+                main_tip,
+            ],
+        )
+        gc_grace_matured = (
+            gc_grace_1["tombstoned_in_grace"] >= 1
+            and gc_grace_1["physically_deleted_objects"] == 0
+            and gc_apply["physically_deleted_objects"] >= 1
+            and gc_apply["persisted_tombstones"] == 0
+        )
+        staging_lease_protected = (
+            gc_grace_1["protected_staging_entries"] >= 1
+            and gc_after_unlock["abandoned_staging_entries"] >= 1
+        )
+        stale_maint_reclaimed = (not stale_rq.exists()) and (not stale_gen.exists()) and (not stale_seg.exists())
 
         # 3. Protect node closure with RaptorQ microsegments.
         protect = document(invoke(binary, ["repair", "protect", *common]))
@@ -256,8 +350,11 @@ def run_format(binary: str, algorithm: str) -> dict:
         require(restore_identical, "post-maintenance bundle does not match baseline")
 
         return {
-            "gc_reclaimed": gc_apply["total_freed_bytes"] > 0,
-            "gc_freed_bytes": gc_apply["total_freed_bytes"],
+            "gc_reclaimed": (gc_grace_1["total_freed_bytes"] + gc_apply["total_freed_bytes"]) > 0,
+            "gc_freed_bytes": gc_grace_1["total_freed_bytes"] + gc_apply["total_freed_bytes"],
+            "gc_grace_matured": gc_grace_matured,
+            "staging_lease_protected": staging_lease_protected,
+            "stale_maint_reclaimed": stale_maint_reclaimed,
             "objects_protected": protect["objects_protected"],
             "coding_amplification_per_mille": protect["coding_amplification_per_mille"],
             "scrub_detected_faults": len(scrub_broken_doc["findings"]) >= 2,

@@ -12,6 +12,7 @@
 //! but none may manufacture a sweep candidate or authorize deletion.
 
 use core::fmt;
+use core::future::Future;
 use std::error::Error;
 
 use asupersync::{Cx, Outcome};
@@ -411,6 +412,50 @@ pub trait AuthenticatedGcAuthority: AuthenticatedRetentionRegistry {
     ) -> Result<GcCandidateRevalidation, GcRefusal>;
 }
 
+/// Asynchronous counterpart of [`AuthenticatedGcAuthority`] for callers executing
+/// on the Asupersync runtime, avoiding any nested `block_on` during live-head
+/// revalidation.
+pub trait AsyncAuthenticatedGcAuthority {
+    /// Loads at most `limit` strictly ordered candidates following `after`.
+    fn load_candidates(
+        &self,
+        after: Option<GitOid>,
+        limit: u16,
+    ) -> Result<GcCandidateBatch, GcRefusal>;
+
+    /// Computes exact reachability from the epoch's authenticated root set.
+    fn exact_reachable(&self, epoch: &GcEpoch, identity: GitOid) -> Result<bool, GcRefusal>;
+
+    /// Optionally reports an accelerator result for a consistency check.
+    fn accelerator_reachable(
+        &self,
+        epoch: &GcEpoch,
+        identity: GitOid,
+    ) -> Result<Option<bool>, GcRefusal>;
+
+    /// Durably appends the root-proof-carrying logical tombstone.
+    fn stage_tombstone(&self, tombstone: &GcTombstone) -> Result<(), GcRefusal>;
+
+    /// Revalidates that the pinned retention root proposal still matches live
+    /// authority before sweeping a mature tombstone.
+    fn revalidate_root_async(
+        &self,
+        proposal: &RetentionRootProposal,
+    ) -> impl Future<Output = Result<(), StoreRefusal>>;
+
+    /// Asynchronously re-reads current authority for a mature tombstone
+    /// immediately before physical deletion.
+    fn revalidate_candidate_async(
+        &self,
+        tombstone: &GcTombstone,
+    ) -> impl Future<Output = Result<GcCandidateRevalidation, GcRefusal>>;
+
+    /// Returns a synchronous retention registry attesting the candidate
+    /// revalidation just completed by [`Self::revalidate_root_async`] and
+    /// [`Self::revalidate_candidate_async`], without re-entering the runtime.
+    fn attested_deletion_registry(&self) -> impl AuthenticatedRetentionRegistry + '_;
+}
+
 /// Small deletion adapter that keeps the GC protocol bound to object fabric.
 ///
 /// The blanket implementation below is the production path. This narrow
@@ -696,6 +741,172 @@ impl GcWorker {
                         continue;
                     }
                     match fabric.delete_if_authorized(authority, candidate.identity()) {
+                        Ok(DeletionReceipt::Deleted) => {
+                            dispositions.push(GcCandidateDisposition::PhysicallyDeleted {
+                                identity: candidate.identity(),
+                            });
+                        }
+                        Ok(DeletionReceipt::AlreadyAbsent) => {
+                            dispositions.push(GcCandidateDisposition::AlreadyPhysicallyAbsent {
+                                identity: candidate.identity(),
+                            });
+                        }
+                        Err(refusal) => return Outcome::Err(GcRefusal::PhysicalDeletion(refusal)),
+                    }
+                }
+            }
+        }
+        Outcome::Ok(GcReport {
+            epoch: batch.epoch().clone(),
+            dispositions,
+            remaining_candidates: batch.remaining_candidates(),
+            resume_after,
+        })
+    }
+
+    /// Executes one cancellable GC page asynchronously, awaiting live-authority
+    /// revalidation directly on the caller's runtime without nested blocking.
+    pub async fn sweep_async<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        authority: &impl AsyncAuthenticatedGcAuthority,
+        fabric: &impl GcPhysicalStore,
+        after: Option<GitOid>,
+    ) -> Outcome<GcReport, GcRefusal> {
+        if let Some(outcome) = checkpoint(cx) {
+            return outcome;
+        }
+        let batch = match authority.load_candidates(after, self.profile.max_candidates()) {
+            Ok(batch) => batch,
+            Err(refusal) => return Outcome::Err(refusal),
+        };
+        if batch.candidates().len() > usize::from(self.profile.max_candidates()) {
+            return Outcome::Err(GcRefusal::BatchTooLarge {
+                offered: batch.candidates().len(),
+                maximum: self.profile.max_candidates(),
+            });
+        }
+
+        let mut preflight = Vec::with_capacity(batch.candidates().len());
+        let mut resume_after = after;
+        for candidate in batch.candidates() {
+            if let Some(outcome) = checkpoint(cx) {
+                return outcome;
+            }
+            if let Some(previous) = resume_after
+                && candidate.identity() <= previous
+            {
+                return Outcome::Err(GcRefusal::ResumeNotAdvanced {
+                    previous,
+                    observed: candidate.identity(),
+                });
+            }
+            resume_after = Some(candidate.identity());
+            let exact_reachable =
+                match authority.exact_reachable(batch.epoch(), candidate.identity()) {
+                    Ok(reachable) => reachable,
+                    Err(refusal) => return Outcome::Err(refusal),
+                };
+            let accelerated =
+                match authority.accelerator_reachable(batch.epoch(), candidate.identity()) {
+                    Ok(reachable) => reachable,
+                    Err(refusal) => return Outcome::Err(refusal),
+                };
+            if let Some(accelerator_reachable) = accelerated
+                && accelerator_reachable != exact_reachable
+            {
+                return Outcome::Err(GcRefusal::AcceleratorDisagrees {
+                    identity: candidate.identity(),
+                    exact_reachable,
+                    accelerator_reachable,
+                });
+            }
+            if exact_reachable {
+                preflight.push(PreflightDisposition::Retained(*candidate));
+            } else if candidate.creation().decision_sequence() > batch.epoch().sequence() {
+                preflight.push(PreflightDisposition::ProtectedByNewerCreation(*candidate));
+            } else {
+                preflight.push(PreflightDisposition::ExactUnreachable(*candidate));
+            }
+        }
+
+        let mut dispositions = Vec::with_capacity(preflight.len());
+        for disposition in preflight {
+            if let Some(outcome) = checkpoint(cx) {
+                return outcome;
+            }
+            match disposition {
+                PreflightDisposition::Retained(candidate) => {
+                    dispositions.push(GcCandidateDisposition::Retained {
+                        identity: candidate.identity(),
+                    });
+                }
+                PreflightDisposition::ProtectedByNewerCreation(candidate) => {
+                    dispositions.push(GcCandidateDisposition::ProtectedByNewerCreation {
+                        identity: candidate.identity(),
+                        creation_sequence: candidate.creation().decision_sequence(),
+                        basis_sequence: batch.epoch().sequence(),
+                    });
+                }
+                PreflightDisposition::ExactUnreachable(candidate) => {
+                    let tombstone = GcTombstone::new(
+                        batch.epoch().clone(),
+                        candidate,
+                        GcTombstoneReason::ExactUnreachable,
+                    );
+                    if let Err(refusal) = authority.stage_tombstone(&tombstone) {
+                        return Outcome::Err(refusal);
+                    }
+                    if !candidate.horizons().is_mature_at(batch.epoch().sequence()) {
+                        dispositions.push(GcCandidateDisposition::Tombstoned {
+                            identity: candidate.identity(),
+                            grace_until: candidate.horizons().latest(),
+                        });
+                        continue;
+                    }
+                    if let Err(refusal) = authority
+                        .revalidate_root_async(batch.epoch().root_proposal())
+                        .await
+                    {
+                        return Outcome::Err(GcRefusal::RootRevalidation(refusal));
+                    }
+                    match authority.revalidate_candidate_async(&tombstone).await {
+                        Ok(GcCandidateRevalidation::StillUnretained) => {}
+                        Ok(GcCandidateRevalidation::NowRetained) => {
+                            dispositions.push(GcCandidateDisposition::RetainedOnRevalidation {
+                                identity: candidate.identity(),
+                            });
+                            continue;
+                        }
+                        Ok(GcCandidateRevalidation::CreatedAfterBasis(receipt)) => {
+                            dispositions.push(GcCandidateDisposition::ProtectedOnRevalidation {
+                                identity: candidate.identity(),
+                                creation_sequence: receipt.decision_sequence(),
+                            });
+                            continue;
+                        }
+                        Ok(GcCandidateRevalidation::GraceExtended(horizons)) => {
+                            dispositions.push(
+                                GcCandidateDisposition::GraceExtendedOnRevalidation {
+                                    identity: candidate.identity(),
+                                    grace_until: horizons.latest(),
+                                },
+                            );
+                            continue;
+                        }
+                        Err(refusal) => return Outcome::Err(refusal),
+                    }
+                    if !fabric
+                        .capabilities()
+                        .supports(FabricCapability::ConditionalDeletion)
+                    {
+                        dispositions.push(GcCandidateDisposition::PhysicalDeletionUnsupported {
+                            identity: candidate.identity(),
+                        });
+                        continue;
+                    }
+                    let deletion_registry = authority.attested_deletion_registry();
+                    match fabric.delete_if_authorized(&deletion_registry, candidate.identity()) {
                         Ok(DeletionReceipt::Deleted) => {
                             dispositions.push(GcCandidateDisposition::PhysicallyDeleted {
                                 identity: candidate.identity(),

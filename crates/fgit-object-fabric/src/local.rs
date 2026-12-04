@@ -26,11 +26,12 @@ mod blob_write;
 mod synced_blob;
 pub use synced_blob::SyncedBlob;
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asupersync::runtime::JoinError;
@@ -57,6 +58,11 @@ const OBJECT_MAGIC: &[u8; 4] = b"FGOB";
 const MAX_STAGE_ATTEMPTS: u64 = 1_024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 static STAGE_PREFIX: OnceLock<String> = OnceLock::new();
+static ACTIVE_STAGING_PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn active_staging_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
+    ACTIVE_STAGING_PATHS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
 
 /// This process's stage-name prefix: its pid and start time.
 ///
@@ -80,14 +86,32 @@ fn stage_prefix() -> &'static str {
 /// staging directory: they close the handle and remove this one known path.
 struct StageFile {
     path: PathBuf,
+    registered_path: Option<PathBuf>,
     file: Option<File>,
 }
 
 impl StageFile {
-    const fn new(path: PathBuf, file: File) -> Self {
+    fn new(path: PathBuf, file: File) -> Self {
+        // Hold an advisory exclusive OS file lock while open so concurrent
+        // cross-process GC sweeps observe an active writer and refuse to
+        // reclaim this staging entry, while recording the exact path in-process
+        // so the brief post-close/pre-link window is also protected.
+        let _ = file.try_lock();
+        if let Ok(mut active) = active_staging_paths().lock() {
+            active.insert(path.clone());
+        }
         Self {
+            registered_path: Some(path.clone()),
             path,
             file: Some(file),
+        }
+    }
+
+    fn unregister(&mut self) {
+        if let Some(registered) = self.registered_path.take()
+            && let Ok(mut active) = active_staging_paths().lock()
+        {
+            active.remove(&registered);
         }
     }
 
@@ -132,8 +156,11 @@ impl StageFile {
 
 impl Drop for StageFile {
     fn drop(&mut self) {
+        self.unregister();
         drop(self.file.take());
-        let _cleanup = fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _cleanup = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -346,6 +373,14 @@ impl LocalFilesystemFabric {
             .map_err(|error| storage_error(StorageOperation::PublishImmutableBody, error))?;
         sync_directory(parent)?;
         Ok(PublicationState::new(true, true, true))
+    }
+
+    /// Returns whether `path` is currently owned by a live `StageFile` in this process.
+    #[must_use]
+    pub fn is_staging_path_active(&self, path: &Path) -> bool {
+        active_staging_paths()
+            .lock()
+            .is_ok_and(|active| active.contains(path))
     }
 
     fn staging_dir(&self) -> PathBuf {

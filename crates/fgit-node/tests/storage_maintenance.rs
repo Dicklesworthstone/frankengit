@@ -14,7 +14,7 @@ use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{
-    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions,
+    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions, StagingLease,
     StorageMaintenanceRefusal,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, StoredObject};
@@ -931,4 +931,465 @@ fn storage_amplification_and_repair_vs_replication_cost_measured_honestly() {
 
     node_packed.shutdown().expect("shutdown");
     node_tiny.shutdown().expect("shutdown");
+}
+
+#[test]
+fn gc_grace_horizons_mature_across_restarts_revive_safely_and_reject_corrupt_store() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-persist");
+        let (node, config) = open_node(&scratch.0, "node", format);
+
+        let git_dir = scratch.0.join("git");
+        init_bare_git_dir(&git_dir, format);
+        let b_live = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"live\n");
+        let t_live = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", "live.txt".to_owned(), b_live)],
+        );
+        let c_live = write_commit(&git_dir, format, t_live, &[], "live commit", 10);
+        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
+        seed_node(&node, &git_dir, b"grace-seed");
+
+        let orphan_reclaim = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"orphan-reclaimed-after-grace-2\n",
+        );
+
+        let revive_git = scratch.0.join("revive-git");
+        init_bare_git_dir(&revive_git, format);
+        let b_revive = write_loose_object(
+            &revive_git,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            b"orphan-revived-during-grace\n",
+        );
+        let t_revive = write_tree(
+            &revive_git,
+            format,
+            vec![("100644", "revived.txt".to_owned(), b_revive)],
+        );
+        let c_revive = write_commit(&revive_git, format, t_revive, &[], "revive commit", 20);
+        fs::write(
+            revive_git.join("refs/heads/revived"),
+            format!("{c_revive}\n"),
+        )
+        .expect("revived");
+        let _ = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"orphan-revived-during-grace\n",
+        );
+
+        // Run 1 at gen G with --grace-generations 2: both orphans tombstoned, 0 deleted.
+        let run1 = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 2,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc run 1");
+        assert_eq!(run1.tombstoned_in_grace, 2);
+        assert_eq!(run1.persisted_tombstones, 2);
+        assert_eq!(run1.physically_deleted_objects, 0);
+        assert!(node.local_object_file_path(orphan_reclaim).exists());
+        assert!(node.local_object_file_path(b_revive).exists());
+
+        // Cold restart to prove persisted tombstone store survives reopen.
+        node.shutdown().expect("shutdown 1");
+        let node = reopen_node(&config);
+
+        // Advance head G -> G+1 by committing `revive_git`, reviving `b_revive`!
+        seed_node(&node, &revive_git, b"revive-during-grace");
+
+        // Run 2 at gen G+1: `b_revive` is retained and its tombstone cleared;
+        // `orphan_reclaim` is still in grace (G+1 < G+2) and MUST NOT be deleted yet.
+        let run2 = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 2,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc run 2");
+        assert_eq!(run2.generation, run1.generation + 1);
+        assert_eq!(run2.tombstoned_in_grace, 1);
+        assert_eq!(run2.persisted_tombstones, 1);
+        assert_eq!(run2.physically_deleted_objects, 0);
+        assert!(node.local_object_file_path(orphan_reclaim).exists());
+        assert!(node.read_git_object(b_revive).is_ok());
+
+        // Corrupting `tombstones.v1` MUST fail closed rather than silently dropping grace!
+        let store_path = node.maintenance_root().join("tombstones.v1");
+        let original_store = fs::read(&store_path).expect("read tombstones.v1");
+        let mut tampered = original_store.clone();
+        tampered[0] ^= 0xFF;
+        fs::write(&store_path, &tampered).expect("write tampered store");
+        let corrupt_err = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 2,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect_err("corrupt tombstones.v1 must fail closed");
+        assert!(matches!(
+            corrupt_err,
+            StorageMaintenanceRefusal::InvalidQuery(_)
+        ));
+        assert!(node.local_object_file_path(orphan_reclaim).exists());
+        fs::write(&store_path, &original_store).expect("restore tombstones.v1");
+
+        // Cold restart again, then advance head G+1 -> G+2 via a branch ref update.
+        node.shutdown().expect("shutdown 2");
+        let node = reopen_node(&config);
+        let sess = LoopbackReceiveSession::authenticated(
+            OWNER,
+            IdempotencyKey::new(b"advance-gen-for-grace-maturation".to_vec()).unwrap(),
+        );
+        let _ = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &sess,
+                &[RefCommand {
+                    name: RefName::try_new(b"refs/heads/mature-step").unwrap(),
+                    expected_old: ExpectedOld::Absent,
+                    proposed_new: ProposedNew::Update(c_live),
+                    force: false,
+                }],
+                Default::default(),
+            ))
+            .expect("advance to G+2");
+
+        // Dry-run at G+2 sees matured reclaimable bytes without mutating disk.
+        let dry3 = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: false,
+                    grace_generations: 2,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("dry run 3");
+        assert_eq!(dry3.generation, run1.generation + 2);
+        assert!(dry3.reclaimable_object_bytes > 0);
+        assert_eq!(dry3.physically_deleted_objects, 0);
+        assert!(node.local_object_file_path(orphan_reclaim).exists());
+
+        // Apply at G+2: persisted grace horizon matures -> orphan_reclaim deleted,
+        // tombstone store pruned to 0, revived object 100% preserved!
+        let run3 = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 2,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc run 3");
+        assert_eq!(run3.physically_deleted_objects, 1);
+        assert_eq!(run3.persisted_tombstones, 0);
+        assert!(!node.local_object_file_path(orphan_reclaim).exists());
+        assert_eq!(
+            node.read_git_object(b_revive)
+                .expect("revived survives")
+                .payload(),
+            b"orphan-revived-during-grace\n"
+        );
+        node.shutdown().expect("shutdown 3");
+    }
+}
+
+#[test]
+fn gc_staging_sweep_preserves_leased_flocked_and_aged_entries_while_reclaiming_abandoned() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-staging-lease");
+        let (node, _) = open_node(&scratch.0, "node", format);
+
+        let git_dir = scratch.0.join("git");
+        init_bare_git_dir(&git_dir, format);
+        let b_live = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"ok\n");
+        let t_live = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", "ok.txt".to_owned(), b_live)],
+        );
+        let c_live = write_commit(&git_dir, format, t_live, &[], "seed", 10);
+        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
+        seed_node(&node, &git_dir, b"lease-seed");
+
+        let staging_dir = node.storage_root().join("staging");
+        fs::create_dir_all(&staging_dir).expect("staging dir");
+
+        // 1. Active StagingLease-protected staging directory (simulating live import).
+        let leased_name = ".fg-bundle-import-deadbeef-00000000000000000000000000000001";
+        let lease = StagingLease::acquire(&staging_dir, leased_name).expect("acquire lease");
+        let leased_dir = staging_dir.join(leased_name);
+        fs::create_dir_all(&leased_dir).expect("leased dir");
+        fs::write(leased_dir.join("pack.part"), vec![0x11; 1024]).expect("leased file");
+
+        // 2. Independently OS-flocked staging file (simulating cross-process writer).
+        let flocked_path = staging_dir.join("cross-proc-active.stage");
+        let flocked_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&flocked_path)
+            .expect("open flocked");
+        std::io::Write::write_all(&mut &flocked_file, &[0x22; 512]).expect("write flocked");
+        flocked_file.try_lock().expect("lock flocked file");
+
+        // 3. Genuinely abandoned staging entries (unleased + unlocked stale lease).
+        let abandoned_dead_pid =
+            staging_dir.join("deadbeef-00000000000000000000000000000001-0000000000000001.stage");
+        fs::write(&abandoned_dead_pid, vec![0x33; 768]).expect("abandoned dead pid");
+        let abandoned_stale = staging_dir.join("crashed-writer.stage");
+        fs::write(&abandoned_stale, vec![0x44; 512]).expect("abandoned stale");
+        let stale_lease = staging_dir.join(".lease.crashed-writer.stage");
+        fs::write(&stale_lease, b"").expect("stale unlocked lease");
+
+        // Run GC --apply: MUST protect leased & flocked entries and reclaim abandoned ones!
+        let report = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc with active staging leases");
+        assert_eq!(report.protected_staging_entries, 2);
+        assert_eq!(report.abandoned_staging_entries, 2);
+        assert!(leased_dir.join("pack.part").exists());
+        assert!(flocked_path.exists());
+        assert!(!abandoned_dead_pid.exists());
+        assert!(!abandoned_stale.exists());
+        assert!(!stale_lease.exists());
+
+        // Release both leases -> permitted twin: GC with staging_min_age=3600s protects
+        // them by age, then staging_min_age=0s reclaims both cleanly!
+        drop(lease);
+        drop(flocked_file);
+
+        let age_protected = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    staging_min_age: std::time::Duration::from_secs(3600),
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc with staging_min_age");
+        assert_eq!(age_protected.protected_staging_entries, 2);
+        assert_eq!(age_protected.abandoned_staging_entries, 0);
+        assert!(leased_dir.exists() && flocked_path.exists());
+
+        let reclaimed = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc reclaims unleased entries");
+        assert_eq!(reclaimed.protected_staging_entries, 0);
+        assert_eq!(reclaimed.abandoned_staging_entries, 2);
+        assert!(!leased_dir.exists());
+        assert!(!flocked_path.exists());
+        node.shutdown().expect("shutdown");
+    }
+}
+
+#[test]
+fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-maint-artifacts");
+        let (node, _) = open_node(&scratch.0, "node", format);
+
+        let git_dir = scratch.0.join("git");
+        init_bare_git_dir(&git_dir, format);
+        let b_live = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            b"live-protected-artifact-payload\n",
+        );
+        let t_live = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", "live.txt".to_owned(), b_live)],
+        );
+        let c_live = write_commit(&git_dir, format, t_live, &[], "live", 10);
+        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
+        seed_node(&node, &git_dir, b"maint-artifact-seed");
+
+        // Create LIVE RaptorQ protection and LIVE current-head compaction files.
+        let prot = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions::default(),
+            ))
+            .expect("protect live closure");
+        assert!(prot.microsegments_created >= 1);
+        let comp = node
+            .runtime()
+            .block_on(node.compact_segments_in(
+                &node.request_context(),
+                NodeCompactionOptions {
+                    apply: true,
+                    ..NodeCompactionOptions::default()
+                },
+            ))
+            .expect("compact live closure");
+        assert!(comp.output_segments >= 1);
+
+        // Plant obsolete maintenance debris:
+        // 1. Orphaned `.rq` file with no valid retained manifest.
+        let rq_dir = node.maintenance_root().join("raptorq");
+        let stale_rq = rq_dir.join(format!("{}.rq", "ab".repeat(32)));
+        fs::write(&stale_rq, vec![0x55; 1024]).expect("stale rq");
+        // 2. Superseded `.gen.json` (old input_head) + unreferenced `.microseg`.
+        let comp_dir = node.maintenance_root().join("compaction");
+        let stale_gen = comp_dir.join(format!("{}.gen.json", "cd".repeat(32)));
+        fs::write(
+            &stale_gen,
+            "{\"schema\":\"frankengit.compaction_generation.v1\",\"generation_id\":\"old\",\"input_head\":\"stale-old-head\",\"manifest_digests\":[]}\n",
+        )
+        .expect("stale gen");
+        let stale_seg = comp_dir.join(format!("{}.microseg", "ef".repeat(32)));
+        fs::write(&stale_seg, vec![0x66; 2048]).expect("stale seg");
+
+        // Dry-run reports all 3 stale artifacts without removing anything.
+        let dry = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect("dry gc");
+        assert!(dry.superseded_cache_entries >= 3);
+        assert!(stale_rq.exists() && stale_gen.exists() && stale_seg.exists());
+
+        // Apply removes the 3 stale artifacts while preserving live `.rq` and live compaction!
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("apply gc");
+        assert!(applied.superseded_cache_entries >= 3);
+        assert!(applied.freed_cache_bytes >= 1024 + 2048);
+        assert!(!stale_rq.exists());
+        assert!(!stale_gen.exists());
+        assert!(!stale_seg.exists());
+
+        // Prove the LIVE `.rq` bundle survived GC by deleting `b_live` and repairing it!
+        fs::remove_file(node.local_object_file_path(b_live)).expect("delete b_live");
+        let repaired = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("repair using preserved live .rq");
+        assert_eq!(repaired.objects_repaired, 1);
+        assert_eq!(
+            node.read_git_object(b_live)
+                .expect("b_live restored")
+                .payload(),
+            b"live-protected-artifact-payload\n"
+        );
+        node.shutdown().expect("shutdown");
+    }
+}
+
+#[test]
+fn gc_runs_natively_async_without_nested_block_on_alongside_concurrent_reads() {
+    let scratch = Scratch::new("gc-native-async");
+    let (node, _) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha256);
+
+    let git_dir = scratch.0.join("git");
+    init_bare_git_dir(&git_dir, GitHashAlgorithm::Sha256);
+    let b1 = write_loose_object(
+        &git_dir,
+        GitHashAlgorithm::Sha256,
+        GitObjectKind::Blob,
+        "blob",
+        b"async-gc-blob\n",
+    );
+    let t1 = write_tree(
+        &git_dir,
+        GitHashAlgorithm::Sha256,
+        vec![("100644", "a.txt".to_owned(), b1)],
+    );
+    let c1 = write_commit(
+        &git_dir,
+        GitHashAlgorithm::Sha256,
+        t1,
+        &[],
+        "async seed",
+        10,
+    );
+    fs::write(git_dir.join("refs/heads/main"), format!("{c1}\n")).expect("main");
+    seed_node(&node, &git_dir, b"async-seed");
+
+    let orphan = place_unreferenced_orphan(
+        &node,
+        fgit_git_object::ObjectType::Blob,
+        b"async-orphan-to-reclaim\n",
+    );
+
+    // Run GC directly inside an async block on the Asupersync runtime (zero nested block_on)
+    // followed immediately by an async materialize_admission_in on the same runtime invocation.
+    let (gc_report, post_count) = node.runtime().block_on(async {
+        let req = node.request_context();
+        let report = node
+            .run_gc_in(
+                &req,
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            )
+            .await
+            .expect("native async gc succeeds");
+        let mat = node
+            .materialize_admission_in(&req)
+            .await
+            .expect("concurrent/subsequent async read succeeds");
+        (report, mat.selected_closure().closure().objects().len())
+    });
+    assert_eq!(gc_report.physically_deleted_objects, 1);
+    assert!(!node.local_object_file_path(orphan).exists());
+    assert_eq!(post_count, 3);
+    node.shutdown().expect("shutdown");
 }

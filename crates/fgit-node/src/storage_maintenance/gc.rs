@@ -1,41 +1,160 @@
 //! Authenticated root-mark-grace-revalidate-sweep garbage collection for `OneNode`.
 //!
-//! Wires `fgit_repair::gc::GcWorker` and `LocalFilesystemFabric`'s
+//! Wires `fgit_repair::gc::GcWorker::sweep_async` and `LocalFilesystemFabric`'s
 //! `publish_retention_root` / `delete_if_unretained` onto the live
-//! `RepositoryAuthorityHead`. Dry-run by default (`apply = false`).
+//! `RepositoryAuthorityHead` natively asynchronously (zero nested `block_on`).
+//! Dry-run by default (`apply = false`).
 //!
 //! Invariant 21:
 //! - Retention roots come ONLY from re-authenticating `RepositoryAuthorityHead`
 //!   plus active staged custody and caller-declared holds.
 //! - Derived indexes/caches never authorize deletion; an accelerator mismatch
 //!   refuses the entire page before any object is deleted.
-//! - Every candidate marked unreachable is durably tombstoned first, then
-//!   revalidated against a FRESH authority head read immediately before
-//!   `LocalFilesystemFabric::delete_if_unretained`, protecting objects that
-//!   became live via a concurrent push!
+//! - Every candidate marked unreachable is durably tombstoned first in a
+//!   checksummed, atomically-written tombstone store (`tombstones.v1`) so
+//!   `--grace-generations N > 0` genuinely matures across restarts and clears
+//!   cleanly if an object is revived by a concurrent push or hold.
+//! - Every mature candidate is revalidated asynchronously against a FRESH
+//!   authority head read immediately before `LocalFilesystemFabric::delete_if_unretained`.
+//! - `sweep_abandoned_staging` fences active writers via OS `flock` leases,
+//!   in-process active-staging tracking, live-PID verification, and optional
+//!   minimum staging age so concurrent push/import/export sessions cannot lose
+//!   in-flight staged files.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use asupersync::Outcome;
+use fgit_authority::authority_head_identity;
+use fgit_crypto::sha256_digest;
 use fgit_object_fabric::fabric::{
     AuthenticatedRetentionRegistry, DeletionReceipt, FabricCapabilities, ImmutableObjectFabric,
     RetentionRootProposal, StoreRefusal,
 };
+use fgit_object_fabric::local::LocalFilesystemFabric;
 use fgit_repair::gc::{
-    AuthenticatedGcAuthority, GcCandidate, GcCandidateBatch, GcCandidateDisposition,
+    AsyncAuthenticatedGcAuthority, GcCandidate, GcCandidateBatch, GcCandidateDisposition,
     GcCandidateRevalidation, GcCreationReceipt, GcEpoch, GcGraceHorizons, GcPhysicalStore,
     GcProfile, GcRefusal, GcReport, GcRootClass, GcTombstone, GcWorker,
 };
 use fgit_types::cell::{ReadMode, admits_read};
-use fgit_types::{GitOid, RepositoryAuthorityHeadId};
+use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
+use fgit_types::{
+    CANONICAL_CODEC_VERSION, GitHashAlgorithm, GitOid, InternalObjectId, RepositoryAuthorityHeadId,
+};
 
-use super::{StorageMaintenanceRefusal, append_line_synced, sha256_type_digest};
+use super::raptorq_repair::parse_manifest_id_hex;
+use super::{
+    StorageMaintenanceRefusal, append_line_synced, atomic_write_synced, hex_encode,
+    sha256_type_digest,
+};
 use crate::{NodeRequestContext, OneNode};
 
 const MAX_GC_PHYSICAL_SCAN: usize = 65_536;
+const TOMBSTONE_STORE_HEADER: &str = "frankengit.gc_tombstone_store.v1";
+const TOMBSTONE_STORE_FILE: &str = "tombstones.v1";
+const LEASE_PREFIX: &str = ".lease.";
+
+static ACTIVE_NODE_STAGING_LEASES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn active_node_staging_leases() -> &'static Mutex<BTreeSet<PathBuf>> {
+    ACTIVE_NODE_STAGING_LEASES.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn is_node_staging_lease_active(path: &Path) -> bool {
+    active_node_staging_leases()
+        .lock()
+        .is_ok_and(|active| active.contains(path))
+}
+
+/// Active-writer ownership lease fencing one staging entry against concurrent GC.
+///
+/// Holds both an OS-level exclusive advisory file lock (`File::try_lock`) on
+/// `<staging_dir>/.lease.<entry_name>` (released automatically by the kernel on
+/// drop or `SIGKILL`) and an in-process registration for `<staging_dir>/<entry_name>`.
+#[derive(Debug)]
+pub struct StagingLease {
+    lease_file_path: PathBuf,
+    protected_entry_path: PathBuf,
+    lock_file: Option<File>,
+}
+
+impl StagingLease {
+    /// Acquires an exclusive staging lease protecting `<staging_dir>/<entry_name>`.
+    pub fn acquire(
+        staging_dir: &Path,
+        entry_name: &str,
+    ) -> Result<Self, StorageMaintenanceRefusal> {
+        if entry_name.is_empty()
+            || entry_name == "."
+            || entry_name == ".."
+            || entry_name.contains('/')
+            || entry_name.contains('\\')
+            || entry_name.starts_with(LEASE_PREFIX)
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "invalid staging lease entry name",
+            ));
+        }
+        fs::create_dir_all(staging_dir).map_err(|e| StorageMaintenanceRefusal::Io {
+            operation: "create_staging_lease_dir",
+            detail: e.to_string(),
+        })?;
+        let lease_file_path = staging_dir.join(format!("{LEASE_PREFIX}{entry_name}"));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lease_file_path)
+            .map_err(|e| StorageMaintenanceRefusal::Io {
+                operation: "open_staging_lease",
+                detail: e.to_string(),
+            })?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StorageMaintenanceRefusal::InvalidQuery(
+                    "staging entry lease is already held by an active writer",
+                ));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "lock_staging_lease",
+                    detail: err.to_string(),
+                });
+            }
+        }
+        let protected_entry_path = staging_dir.join(entry_name);
+        if let Ok(mut active) = active_node_staging_leases().lock() {
+            active.insert(protected_entry_path.clone());
+        }
+        Ok(Self {
+            lease_file_path,
+            protected_entry_path,
+            lock_file: Some(lock_file),
+        })
+    }
+
+    /// The protected staging entry path covered by this lease.
+    #[must_use]
+    pub fn protected_path(&self) -> &Path {
+        &self.protected_entry_path
+    }
+}
+
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_node_staging_leases().lock() {
+            active.remove(&self.protected_entry_path);
+        }
+        drop(self.lock_file.take());
+        let _ = fs::remove_file(&self.lease_file_path);
+    }
+}
 
 /// Configuration for `OneNode::run_gc_controlled_in`.
 #[derive(Clone, Debug)]
@@ -55,6 +174,9 @@ pub struct NodeGcOptions {
     /// Test/audit hook: inject a simulated derived-index accelerator answer for
     /// one OID to verify fail-closed refusal when accelerator != exact authority.
     pub injected_accelerator_disagreement: Option<(GitOid, bool)>,
+    /// Optional minimum age before an unleased staging entry may be swept.
+    /// Lease ownership and live-PID fencing ALWAYS apply even when zero.
+    pub staging_min_age: Duration,
 }
 
 impl Default for NodeGcOptions {
@@ -66,12 +188,13 @@ impl Default for NodeGcOptions {
             held_objects: BTreeSet::new(),
             extra_candidates: Vec::new(),
             injected_accelerator_disagreement: None,
+            staging_min_age: Duration::ZERO,
         }
     }
 }
 
 /// Typed GC execution report across physical objects, abandoned staging, and
-/// superseded pack/index caches.
+/// superseded pack/index/maintenance caches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeGcReport {
     pub authority_head: RepositoryAuthorityHeadId,
@@ -82,10 +205,12 @@ pub struct NodeGcReport {
     pub retained_objects: usize,
     pub retained_on_revalidation: usize,
     pub tombstoned_in_grace: usize,
+    pub persisted_tombstones: usize,
     pub physically_deleted_objects: usize,
     pub reclaimable_object_bytes: u64,
     pub freed_object_bytes: u64,
     pub abandoned_staging_entries: usize,
+    pub protected_staging_entries: usize,
     pub reclaimable_staging_bytes: u64,
     pub freed_staging_bytes: u64,
     pub superseded_cache_entries: usize,
@@ -94,6 +219,13 @@ pub struct NodeGcReport {
     pub total_reclaimable_bytes: u64,
     pub total_freed_bytes: u64,
     pub gc_pages: Vec<GcReport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PersistedTombstone {
+    first_head: RepositoryAuthorityHeadId,
+    first_generation: u64,
+    grace_until: u64,
 }
 
 struct DryRunPhysicalStore;
@@ -114,6 +246,58 @@ impl GcPhysicalStore for DryRunPhysicalStore {
     }
 }
 
+/// Zero-`block_on` synchronous registry used to publish a retention root after
+/// `authenticate_authority_head_in` has already been awaited asynchronously.
+struct LiveHeadRootRegistry {
+    live_head: RepositoryAuthorityHeadId,
+}
+
+impl AuthenticatedRetentionRegistry for LiveHeadRootRegistry {
+    fn revalidate_root(&self, proposal: &RetentionRootProposal) -> Result<(), StoreRefusal> {
+        if self.live_head != proposal.authority_head() {
+            return Err(StoreRefusal::RetentionRevalidationFailed);
+        }
+        Ok(())
+    }
+
+    fn permits_placement_deletion(&self, _object: GitOid) -> Result<(), StoreRefusal> {
+        Err(StoreRefusal::RetentionRevalidationFailed)
+    }
+}
+
+/// Zero-`block_on` synchronous deletion guard attesting the exact candidate
+/// just asynchronously revalidated by `NodeGcAuthority`.
+struct AttestedDeletionRegistry<'a> {
+    initial_head: RepositoryAuthorityHeadId,
+    attested: Option<(RepositoryAuthorityHeadId, GitOid)>,
+    held_objects: &'a BTreeSet<GitOid>,
+    initial_retained: &'a BTreeSet<GitOid>,
+}
+
+impl AuthenticatedRetentionRegistry for AttestedDeletionRegistry<'_> {
+    fn revalidate_root(&self, proposal: &RetentionRootProposal) -> Result<(), StoreRefusal> {
+        if proposal.authority_head() != self.initial_head {
+            return Err(StoreRefusal::RetentionRevalidationFailed);
+        }
+        match self.attested {
+            Some((head, _)) if head == proposal.authority_head() => Ok(()),
+            _ => Err(StoreRefusal::RetentionRevalidationFailed),
+        }
+    }
+
+    fn permits_placement_deletion(&self, object: GitOid) -> Result<(), StoreRefusal> {
+        if self.held_objects.contains(&object) || self.initial_retained.contains(&object) {
+            return Err(StoreRefusal::DeletionRetained);
+        }
+        match self.attested {
+            Some((head, attested_oid)) if head == self.initial_head && attested_oid == object => {
+                Ok(())
+            }
+            _ => Err(StoreRefusal::RetentionRevalidationFailed),
+        }
+    }
+}
+
 struct NodeGcAuthority<'a, F: FnMut()> {
     node: &'a OneNode,
     request: &'a NodeRequestContext,
@@ -121,58 +305,28 @@ struct NodeGcAuthority<'a, F: FnMut()> {
     initial_retained: BTreeSet<GitOid>,
     held_objects: BTreeSet<GitOid>,
     candidates: Vec<GcCandidate>,
-    tombstone_log_path: std::path::PathBuf,
+    tombstone_log_path: PathBuf,
     apply: bool,
     injected_accelerator: Option<(GitOid, bool)>,
-    revalidated_retained: RefCell<BTreeSet<GitOid>>,
-    before_revalidate_hook: RefCell<Option<F>>,
+    attested_candidate: Mutex<Option<(RepositoryAuthorityHeadId, GitOid)>>,
+    before_revalidate_hook: Mutex<Option<F>>,
 }
 
-impl<'a, F: FnMut()> NodeGcAuthority<'a, F> {
-    fn fresh_retained_set(&self) -> Result<BTreeSet<GitOid>, GcRefusal> {
-        let materialized = self
+impl<F: FnMut()> NodeGcAuthority<'_, F> {
+    async fn live_authority_head_id(&self) -> Result<RepositoryAuthorityHeadId, StoreRefusal> {
+        let authenticated = self
             .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-            .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)?;
-        let mut retained = materialized.selected_closure().closure().objects().clone();
-        for &held in &self.held_objects {
-            retained.insert(held);
-        }
-        Ok(retained)
+            .authenticate_authority_head_in(self.request)
+            .await
+            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
+        let body = authenticated
+            .body()
+            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
+        authority_head_identity(&body).map_err(|_| StoreRefusal::RetentionRevalidationFailed)
     }
 }
 
-impl<F: FnMut()> AuthenticatedRetentionRegistry for NodeGcAuthority<'_, F> {
-    fn revalidate_root(&self, proposal: &RetentionRootProposal) -> Result<(), StoreRefusal> {
-        let materialized = self
-            .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
-        if materialized.basis().id() != proposal.authority_head() {
-            return Err(StoreRefusal::RetentionRevalidationFailed);
-        }
-        Ok(())
-    }
-
-    fn permits_placement_deletion(&self, object: GitOid) -> Result<(), StoreRefusal> {
-        if self.held_objects.contains(&object) {
-            return Err(StoreRefusal::DeletionRetained);
-        }
-        // Always check freshly revalidated authority state right at the deletion boundary!
-        let retained = self
-            .fresh_retained_set()
-            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
-        if retained.contains(&object) {
-            return Err(StoreRefusal::DeletionRetained);
-        }
-        *self.revalidated_retained.borrow_mut() = retained;
-        Ok(())
-    }
-}
-
-impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
+impl<F: FnMut()> AsyncAuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
     fn load_candidates(
         &self,
         after: Option<GitOid>,
@@ -200,7 +354,7 @@ impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
 
     fn accelerator_reachable(
         &self,
-        _epoch: &GcEpoch,
+        epoch: &GcEpoch,
         identity: GitOid,
     ) -> Result<Option<bool>, GcRefusal> {
         if let Some((target, answer)) = self.injected_accelerator
@@ -208,7 +362,16 @@ impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
         {
             return Ok(Some(answer));
         }
-        Ok(None)
+        // Transient operator holds are external to the derived admission
+        // closure cache; consult the real derived cache for all non-held OIDs
+        // so any cache-vs-authority drift fails closed.
+        if self.held_objects.contains(&identity) {
+            return Ok(None);
+        }
+        Ok(self
+            .node
+            .admission_materializer
+            .cached_derived_closure_contains(epoch.authority_head(), identity))
     }
 
     fn stage_tombstone(&self, tombstone: &GcTombstone) -> Result<(), GcRefusal> {
@@ -227,20 +390,90 @@ impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
             .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)
     }
 
-    fn revalidate_candidate(
+    async fn revalidate_root_async(
+        &self,
+        proposal: &RetentionRootProposal,
+    ) -> Result<(), StoreRefusal> {
+        // Optional test/race hook invoked right before live-head revalidation.
+        let hook = self
+            .before_revalidate_hook
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(mut hook) = hook {
+            hook();
+        }
+        let live_head = self.live_authority_head_id().await?;
+        if live_head != proposal.authority_head() {
+            if let Ok(mut attested) = self.attested_candidate.lock() {
+                *attested = None;
+            }
+            return Err(StoreRefusal::RetentionRevalidationFailed);
+        }
+        Ok(())
+    }
+
+    async fn revalidate_candidate_async(
         &self,
         tombstone: &GcTombstone,
     ) -> Result<GcCandidateRevalidation, GcRefusal> {
-        // Optional test/race hook invoked right before current-authority revalidation!
-        if let Some(mut hook) = self.before_revalidate_hook.borrow_mut().take() {
-            hook();
-        }
-        let fresh_retained = self.fresh_retained_set()?;
-        *self.revalidated_retained.borrow_mut() = fresh_retained.clone();
-        if fresh_retained.contains(&tombstone.candidate().identity()) {
+        let oid = tombstone.candidate().identity();
+        if self.held_objects.contains(&oid) {
+            if let Ok(mut attested) = self.attested_candidate.lock() {
+                *attested = None;
+            }
             return Ok(GcCandidateRevalidation::NowRetained);
         }
-        Ok(GcCandidateRevalidation::StillUnretained)
+        let live_head = self
+            .live_authority_head_id()
+            .await
+            .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)?;
+        // O(1) fast path: the pinned authority head is content-addressed and
+        // immutable, so when the live head has not moved its exact retained
+        // closure is identically `initial_retained` without re-materializing.
+        if live_head == self.initial_epoch.authority_head() {
+            if self.initial_retained.contains(&oid) {
+                if let Ok(mut attested) = self.attested_candidate.lock() {
+                    *attested = None;
+                }
+                return Ok(GcCandidateRevalidation::NowRetained);
+            }
+            if let Ok(mut attested) = self.attested_candidate.lock() {
+                *attested = Some((live_head, oid));
+            }
+            return Ok(GcCandidateRevalidation::StillUnretained);
+        }
+        // Concurrent head advance observed: materialize the new head once
+        // asynchronously to detect revival, and fail closed otherwise.
+        if let Ok(mut attested) = self.attested_candidate.lock() {
+            *attested = None;
+        }
+        let materialized = self
+            .node
+            .materialize_admission_in(self.request)
+            .await
+            .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)?;
+        if materialized
+            .selected_closure()
+            .closure()
+            .objects()
+            .contains(&oid)
+        {
+            return Ok(GcCandidateRevalidation::NowRetained);
+        }
+        Err(GcRefusal::RootRevalidation(
+            StoreRefusal::RetentionRevalidationFailed,
+        ))
+    }
+
+    fn attested_deletion_registry(&self) -> impl AuthenticatedRetentionRegistry + '_ {
+        let attested = self.attested_candidate.lock().ok().and_then(|guard| *guard);
+        AttestedDeletionRegistry {
+            initial_head: self.initial_epoch.authority_head(),
+            attested,
+            held_objects: &self.held_objects,
+            initial_retained: &self.initial_retained,
+        }
     }
 }
 
@@ -267,7 +500,7 @@ impl OneNode {
             .await
     }
 
-    /// GC run exposing a deterministic hook immediately before candidate
+    /// GC run exposing a deterministic hook immediately before live-authority
     /// revalidation so race tests can commit a concurrent push between mark and
     /// physical sweep and prove newly referenced objects survive.
     pub async fn run_gc_with_revalidation_hook_in<F: FnMut()>(
@@ -296,6 +529,11 @@ impl OneNode {
             initial_retained.insert(held);
         }
 
+        // Load and integrity-verify persisted grace tombstones across restarts.
+        // Any corruption in `tombstones.v1` fails closed before mark/sweep.
+        let tombstone_store_path = self.maintenance_root().join(TOMBSTONE_STORE_FILE);
+        let persisted_tombstones = load_tombstone_store(&tombstone_store_path, self.object_format)?;
+
         // Compute deterministic canonical retention root digest over the
         // immutable authority closure for `authority_head` (so repeated GC runs
         // or extra transient `--hold` pins at the same authority head publish
@@ -322,19 +560,43 @@ impl OneNode {
             }
         }
 
-        let grace_target = generation.saturating_add(options.grace_generations);
-        let horizons = GcGraceHorizons::new(
-            grace_target,
-            grace_target,
-            grace_target,
-            grace_target,
-            grace_target,
-        );
-        let creation = GcCreationReceipt::new(authority_head, generation);
         let candidates: Vec<GcCandidate> = size_by_oid
             .keys()
             .copied()
-            .map(|oid| GcCandidate::new(oid, creation, horizons))
+            .map(|oid| {
+                if let Some(existing) = persisted_tombstones.get(&oid) {
+                    let effective_grace = if options.grace_generations == 0 {
+                        generation
+                    } else {
+                        existing.grace_until.max(
+                            existing
+                                .first_generation
+                                .saturating_add(options.grace_generations),
+                        )
+                    };
+                    let horizons = GcGraceHorizons::new(
+                        effective_grace,
+                        effective_grace,
+                        effective_grace,
+                        effective_grace,
+                        effective_grace,
+                    );
+                    let creation =
+                        GcCreationReceipt::new(existing.first_head, existing.first_generation);
+                    GcCandidate::new(oid, creation, horizons)
+                } else {
+                    let grace_target = generation.saturating_add(options.grace_generations);
+                    let horizons = GcGraceHorizons::new(
+                        grace_target,
+                        grace_target,
+                        grace_target,
+                        grace_target,
+                        grace_target,
+                    );
+                    let creation = GcCreationReceipt::new(authority_head, generation);
+                    GcCandidate::new(oid, creation, horizons)
+                }
+            })
             .collect();
         let total_candidates = candidates.len();
 
@@ -348,8 +610,8 @@ impl OneNode {
             tombstone_log_path: self.maintenance_root().join("tombstones.log"),
             apply: options.apply,
             injected_accelerator: options.injected_accelerator_disagreement,
-            revalidated_retained: RefCell::new(initial_retained),
-            before_revalidate_hook: RefCell::new(before_revalidate),
+            attested_candidate: Mutex::new(None),
+            before_revalidate_hook: Mutex::new(before_revalidate),
         };
 
         let mut retention_root_published = false;
@@ -357,7 +619,14 @@ impl OneNode {
             if !caller_live() || !request.is_live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            let _ = self.fabric.publish_retention_root(&authority, &proposal)?;
+            let live_head = authority
+                .live_authority_head_id()
+                .await
+                .map_err(|err| StorageMaintenanceRefusal::Gc(GcRefusal::RootRevalidation(err)))?;
+            let root_registry = LiveHeadRootRegistry { live_head };
+            let _ = self
+                .fabric
+                .publish_retention_root(&root_registry, &proposal)?;
             retention_root_published = true;
         }
 
@@ -374,15 +643,20 @@ impl OneNode {
         let mut physically_deleted_objects = 0_usize;
         let mut reclaimable_object_bytes = 0_u64;
         let mut freed_object_bytes = 0_u64;
+        let mut next_tombstones: BTreeMap<GitOid, PersistedTombstone> = BTreeMap::new();
 
         loop {
             if !caller_live() || !request.is_live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
             let outcome = if options.apply {
-                worker.sweep(&cx, &authority, &self.fabric, after)
+                worker
+                    .sweep_async(&cx, &authority, &self.fabric, after)
+                    .await
             } else {
-                worker.sweep(&cx, &authority, &DryRunPhysicalStore, after)
+                worker
+                    .sweep_async(&cx, &authority, &DryRunPhysicalStore, after)
+                    .await
             };
             let report = match outcome {
                 Outcome::Ok(report) => report,
@@ -392,23 +666,47 @@ impl OneNode {
                 }
             };
             for disp in &report.dispositions {
-                let sz = size_by_oid.get(&disp.identity()).copied().unwrap_or(0);
-                match disp {
+                let oid = disp.identity();
+                let sz = size_by_oid.get(&oid).copied().unwrap_or(0);
+                match *disp {
                     GcCandidateDisposition::Retained { .. }
                     | GcCandidateDisposition::ProtectedByNewerCreation { .. } => {
                         retained_objects = retained_objects.saturating_add(1);
                     }
                     GcCandidateDisposition::RetainedOnRevalidation { .. }
-                    | GcCandidateDisposition::ProtectedOnRevalidation { .. }
-                    | GcCandidateDisposition::GraceExtendedOnRevalidation { .. } => {
+                    | GcCandidateDisposition::ProtectedOnRevalidation { .. } => {
                         retained_on_revalidation = retained_on_revalidation.saturating_add(1);
                     }
-                    GcCandidateDisposition::Tombstoned { .. } => {
+                    GcCandidateDisposition::GraceExtendedOnRevalidation { grace_until, .. } => {
+                        retained_on_revalidation = retained_on_revalidation.saturating_add(1);
+                        let prior = persisted_tombstones.get(&oid).copied();
+                        next_tombstones.insert(
+                            oid,
+                            PersistedTombstone {
+                                first_head: prior.map_or(authority_head, |p| p.first_head),
+                                first_generation: prior.map_or(generation, |p| p.first_generation),
+                                grace_until,
+                            },
+                        );
+                    }
+                    GcCandidateDisposition::Tombstoned { grace_until, .. } => {
                         tombstoned_in_grace = tombstoned_in_grace.saturating_add(1);
+                        let prior = persisted_tombstones.get(&oid).copied();
+                        next_tombstones.insert(
+                            oid,
+                            PersistedTombstone {
+                                first_head: prior.map_or(authority_head, |p| p.first_head),
+                                first_generation: prior.map_or(generation, |p| p.first_generation),
+                                grace_until,
+                            },
+                        );
                     }
                     GcCandidateDisposition::PhysicalDeletionUnsupported { .. } => {
                         // Dry-run mode: passed exact mark, grace, AND live revalidation!
                         reclaimable_object_bytes = reclaimable_object_bytes.saturating_add(sz);
+                        if let Some(prior) = persisted_tombstones.get(&oid).copied() {
+                            next_tombstones.insert(oid, prior);
+                        }
                     }
                     GcCandidateDisposition::PhysicallyDeleted { .. } => {
                         physically_deleted_objects = physically_deleted_objects.saturating_add(1);
@@ -426,13 +724,40 @@ impl OneNode {
             }
         }
 
-        // Sweep abandoned quarantine/staging residue under `<fabric_root>/staging/`.
-        let (abandoned_staging_entries, reclaimable_staging_bytes, freed_staging_bytes) =
-            sweep_abandoned_staging(&self.fabric.root().join("staging"), options.apply)?;
+        // Persist updated tombstone store atomically only on `--apply` so
+        // grace horizons mature across restarts and revived/deleted OIDs prune.
+        let persisted_tombstones_count = if options.apply {
+            save_tombstone_store(&tombstone_store_path, &next_tombstones)?;
+            next_tombstones.len()
+        } else {
+            persisted_tombstones.len()
+        };
 
-        // Sweep superseded received-pack caches and old derived index generations.
+        // Sweep genuinely abandoned quarantine/staging residue under `<fabric_root>/staging/`
+        // while preserving every leased, locked, or live-process-owned entry.
+        let (
+            abandoned_staging_entries,
+            protected_staging_entries,
+            reclaimable_staging_bytes,
+            freed_staging_bytes,
+        ) = sweep_abandoned_staging(
+            &self.fabric,
+            &self.fabric.root().join("staging"),
+            options.staging_min_age,
+            options.apply,
+        )?;
+
+        // Sweep superseded received-pack caches, old derived index generations,
+        // and obsolete maintenance/raptorq + maintenance/compaction debris.
         let (superseded_cache_entries, reclaimable_cache_bytes, freed_cache_bytes) =
-            sweep_superseded_derived_caches(&self.storage_root, &authority_head, options.apply)?;
+            sweep_superseded_derived_caches(
+                &self.storage_root,
+                &self.maintenance_root(),
+                &self.fabric,
+                &authority_head,
+                &initial_retained,
+                options.apply,
+            )?;
 
         let total_reclaimable_bytes = reclaimable_object_bytes
             .saturating_add(reclaimable_staging_bytes)
@@ -450,10 +775,12 @@ impl OneNode {
             retained_objects,
             retained_on_revalidation,
             tombstoned_in_grace,
+            persisted_tombstones: persisted_tombstones_count,
             physically_deleted_objects,
             reclaimable_object_bytes,
             freed_object_bytes,
             abandoned_staging_entries,
+            protected_staging_entries,
             reclaimable_staging_bytes,
             freed_staging_bytes,
             superseded_cache_entries,
@@ -464,6 +791,168 @@ impl OneNode {
             gc_pages,
         })
     }
+}
+
+fn serialize_head_id(head: RepositoryAuthorityHeadId) -> String {
+    let internal = head.as_internal_object_id();
+    format!(
+        "{}:{}",
+        internal.algorithm().code_point(),
+        hex_encode(internal.digest().as_bytes())
+    )
+}
+
+fn parse_head_id(raw: &str) -> Result<RepositoryAuthorityHeadId, StorageMaintenanceRefusal> {
+    let (alg_str, hex_str) = raw
+        .split_once(':')
+        .ok_or(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ))?;
+    let alg_code: u16 = alg_str.parse().map_err(|_| {
+        StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+    })?;
+    let alg = DigestAlgorithmId::try_new(alg_code).map_err(|_| {
+        StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+    })?;
+    if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ));
+    }
+    let mut bytes = [0_u8; 32];
+    for (idx, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        bytes[idx] = (hi << 4) | lo;
+    }
+    let digest = DigestBytes::try_new(&bytes).map_err(|_| {
+        StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+    })?;
+    let internal = InternalObjectId::new(
+        alg,
+        RepositoryAuthorityHeadId::DOMAIN_TAG,
+        CANONICAL_CODEC_VERSION,
+        digest,
+    );
+    RepositoryAuthorityHeadId::from_internal_object_id(internal).map_err(|_| {
+        StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+    })
+}
+
+const fn hex_nibble(byte: u8) -> Result<u8, StorageMaintenanceRefusal> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        )),
+    }
+}
+
+fn load_tombstone_store(
+    path: &Path,
+    format: GitHashAlgorithm,
+) -> Result<BTreeMap<GitOid, PersistedTombstone>, StorageMaintenanceRefusal> {
+    let raw_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(StorageMaintenanceRefusal::Io {
+                operation: "read_tombstone_store",
+                detail: err.to_string(),
+            });
+        }
+    };
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
+        StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+    })?;
+    let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+    let (body_without_nl, trailer) =
+        trimmed
+            .rsplit_once('\n')
+            .ok_or(StorageMaintenanceRefusal::InvalidQuery(
+                "corrupt persisted GC tombstone store",
+            ))?;
+    let expected_hex =
+        trailer
+            .strip_prefix("sha256:")
+            .ok_or(StorageMaintenanceRefusal::InvalidQuery(
+                "corrupt persisted GC tombstone store",
+            ))?;
+    let body_with_nl = format!("{body_without_nl}\n");
+    let computed_hex = hex_encode(&sha256_digest(body_with_nl.as_bytes()));
+    if computed_hex != expected_hex {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ));
+    }
+    let mut lines = body_without_nl.lines();
+    if lines.next() != Some(TOMBSTONE_STORE_HEADER) {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ));
+    }
+    let mut entries = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(' ').collect();
+        if parts.len() != 4 {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "corrupt persisted GC tombstone store",
+            ));
+        }
+        let oid = GitOid::from_hex(format, parts[0]).map_err(|_| {
+            StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+        })?;
+        let first_head = parse_head_id(parts[1])?;
+        let first_generation: u64 = parts[2].parse().map_err(|_| {
+            StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+        })?;
+        let grace_until: u64 = parts[3].parse().map_err(|_| {
+            StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
+        })?;
+        if entries
+            .insert(
+                oid,
+                PersistedTombstone {
+                    first_head,
+                    first_generation,
+                    grace_until,
+                },
+            )
+            .is_some()
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "corrupt persisted GC tombstone store",
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+fn save_tombstone_store(
+    path: &Path,
+    entries: &BTreeMap<GitOid, PersistedTombstone>,
+) -> Result<(), StorageMaintenanceRefusal> {
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    body.push_str(TOMBSTONE_STORE_HEADER);
+    body.push('\n');
+    for (oid, entry) in entries {
+        let _ = writeln!(
+            &mut body,
+            "{oid} {} {} {}",
+            serialize_head_id(entry.first_head),
+            entry.first_generation,
+            entry.grace_until,
+        );
+    }
+    let digest_hex = hex_encode(&sha256_digest(body.as_bytes()));
+    let _ = writeln!(&mut body, "sha256:{digest_hex}");
+    atomic_write_synced(path, body.as_bytes())
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -485,13 +974,122 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn sweep_abandoned_staging(
+/// Parses an embedded PID from FrankenGit staging naming conventions:
+/// - `<8-hex-pid>-<32-hex-start>-<16-hex-seq>.stage` (LocalFilesystemFabric)
+/// - `.fg-bundle-import-<8-hex-pid>-<hex>` / `.fg-bundle-incremental-<8-hex-pid>-<hex>`
+/// - `.fg-stream-<8-hex-pid>-<hex>`
+/// - `.tmp-<dec-pid>-<hex>` (atomic_write_synced)
+fn parse_embedded_staging_pid(name: &str) -> Option<u32> {
+    if name.ends_with(".stage") {
+        let (prefix, _) = name.split_once('-')?;
+        if prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u32::from_str_radix(prefix, 16).ok();
+        }
+        return None;
+    }
+    if let Some(rest) = name
+        .strip_prefix(".fg-bundle-import-")
+        .or_else(|| name.strip_prefix(".fg-bundle-incremental-"))
+        .or_else(|| name.strip_prefix(".fg-stream-"))
+    {
+        let (prefix, _) = rest.split_once('-')?;
+        if prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u32::from_str_radix(prefix, 16).ok();
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix(".tmp-") {
+        let (pid_str, _) = rest.split_once('-')?;
+        if !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            return pid_str.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_other_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+    let Ok(stat) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().as_bytes().first().copied());
+    !matches!(state, Some(b'Z' | b'X' | b'x'))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_other_process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Checks whether a file or directory currently has an OS advisory lock held by
+/// another open file description (in this process or another process).
+fn is_path_flock_held(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+fn is_staging_entry_protected(
+    fabric: &LocalFilesystemFabric,
     staging_dir: &Path,
+    name: &str,
+    path: &Path,
+    min_age: Duration,
+) -> bool {
+    // 1. In-process active StageFile / StagingLease ownership (protects even
+    //    the post-close/pre-link window in batch object placement).
+    if fabric.is_staging_path_active(path) || is_node_staging_lease_active(path) {
+        return true;
+    }
+    // 2. Sibling OS flock lease file `.lease.<entry_name>`.
+    let lease_path = staging_dir.join(format!("{LEASE_PREFIX}{name}"));
+    if lease_path.exists() && is_path_flock_held(&lease_path) {
+        return true;
+    }
+    // 3. Direct OS flock held on the staging entry itself.
+    if is_path_flock_held(path) {
+        return true;
+    }
+    // 4. Cross-process live-PID fence for entries carrying an owner PID.
+    if let Some(pid) = parse_embedded_staging_pid(name)
+        && is_other_process_alive(pid)
+    {
+        return true;
+    }
+    // 5. Optional minimum age grace for unleased entries.
+    if !min_age.is_zero()
+        && let Ok(meta) = fs::symlink_metadata(path)
+        && let Ok(modified) = meta.modified()
+        && modified.elapsed().is_ok_and(|age| age < min_age)
+    {
+        return true;
+    }
+    false
+}
+
+fn sweep_abandoned_staging(
+    fabric: &LocalFilesystemFabric,
+    staging_dir: &Path,
+    min_age: Duration,
     apply: bool,
-) -> Result<(usize, u64, u64), StorageMaintenanceRefusal> {
+) -> Result<(usize, usize, u64, u64), StorageMaintenanceRefusal> {
     let entries = match fs::read_dir(staging_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0, 0)),
         Err(err) => {
             return Err(StorageMaintenanceRefusal::Io {
                 operation: "read_staging_dir",
@@ -500,22 +1098,32 @@ fn sweep_abandoned_staging(
         }
     };
     let mut count = 0_usize;
+    let mut protected = 0_usize;
     let mut reclaimable = 0_u64;
     let mut freed = 0_u64;
+    let mut lease_files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| StorageMaintenanceRefusal::Io {
             operation: "read_staging_entry",
             detail: e.to_string(),
         })?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_abandoned = name.ends_with(".stage")
+        if let Some(target_name) = name.strip_prefix(LEASE_PREFIX) {
+            lease_files.push((target_name.to_owned(), entry.path()));
+            continue;
+        }
+        let is_staging_candidate = name.ends_with(".stage")
             || name.starts_with(".fg-bundle-")
             || name.starts_with(".fg-stream-")
             || name.starts_with(".tmp-");
-        if !is_abandoned {
+        if !is_staging_candidate {
             continue;
         }
         let path = entry.path();
+        if is_staging_entry_protected(fabric, staging_dir, &name, &path, min_age) {
+            protected = protected.saturating_add(1);
+            continue;
+        }
         let bytes = dir_size_bytes(&path);
         count = count.saturating_add(1);
         reclaimable = reclaimable.saturating_add(bytes);
@@ -527,24 +1135,76 @@ fn sweep_abandoned_staging(
             };
             if removed.is_ok() {
                 freed = freed.saturating_add(bytes);
+                let stale_lease = staging_dir.join(format!("{LEASE_PREFIX}{name}"));
+                if stale_lease.exists() && !is_path_flock_held(&stale_lease) {
+                    let _ = fs::remove_file(&stale_lease);
+                }
             }
         }
     }
-    Ok((count, reclaimable, freed))
+    // Reclaim orphaned, unlocked `.lease.<target>` files left by crashed writers
+    // whose target entry is already gone.
+    if apply {
+        for (target_name, lease_path) in lease_files {
+            let target_path = staging_dir.join(&target_name);
+            if !target_path.exists()
+                && !is_node_staging_lease_active(&target_path)
+                && !is_path_flock_held(&lease_path)
+            {
+                let _ = fs::remove_file(&lease_path);
+            }
+        }
+    }
+    Ok((count, protected, reclaimable, freed))
+}
+
+fn extract_json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("\"{key}\":\"");
+    let start = json.find(&pattern)? + pattern.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let pattern = format!("\"{key}\":[");
+    let Some(start) = json.find(&pattern).map(|pos| pos + pattern.len()) else {
+        return Vec::new();
+    };
+    let rest = &json[start..];
+    let Some(end) = rest.find(']') else {
+        return Vec::new();
+    };
+    let inner = &rest[..end];
+    let mut items = Vec::new();
+    let mut cursor = inner;
+    while let Some(open) = cursor.find('"') {
+        let after_open = &cursor[open + 1..];
+        let Some(close) = after_open.find('"') else {
+            break;
+        };
+        items.push(after_open[..close].to_owned());
+        cursor = &after_open[close + 1..];
+    }
+    items
 }
 
 fn sweep_superseded_derived_caches(
     storage_root: &Path,
+    maintenance_root: &Path,
+    fabric: &LocalFilesystemFabric,
     current_head: &RepositoryAuthorityHeadId,
+    retained: &BTreeSet<GitOid>,
     apply: bool,
 ) -> Result<(usize, u64, u64), StorageMaintenanceRefusal> {
-    let head_hex = super::hex_encode(current_head.as_internal_object_id().digest().as_bytes());
+    let head_hex = hex_encode(current_head.as_internal_object_id().digest().as_bytes());
+    let current_head_display = current_head.to_string();
     let mut count = 0_usize;
     let mut reclaimable = 0_u64;
     let mut freed = 0_u64;
 
-    // Derived cache directories whose stale/superseded entries are safely rebuildable
-    // from canonical authority and object fabric.
+    // 1. Derived cache directories whose stale/superseded entries are safely
+    //    rebuildable from canonical authority and object fabric.
     for sub in [
         "received-packs",
         "derived-index-generations",
@@ -576,5 +1236,120 @@ fn sweep_superseded_derived_caches(
             }
         }
     }
+
+    // 2. Reclaim obsolete `<maintenance_root>/raptorq/*.rq` bundles whose
+    //    manifest is absent/corrupt or covers objects no longer in `retained`.
+    //    Bundles covering exclusively currently-retained objects are ALWAYS kept
+    //    so GC-before-repair can still reconstruct damaged/missing live objects.
+    let rq_dir = maintenance_root.join("raptorq");
+    if let Ok(entries) = fs::read_dir(&rq_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".rq") else {
+                continue;
+            };
+            let is_live = parse_manifest_id_hex(stem)
+                .ok()
+                .and_then(|manifest_id| fabric.read_manifest(manifest_id).ok())
+                .is_some_and(|manifest| {
+                    !manifest.entries().is_empty()
+                        && manifest
+                            .entries()
+                            .iter()
+                            .all(|e| retained.contains(&e.object_identity()))
+                });
+            if is_live {
+                continue;
+            }
+            let bytes = dir_size_bytes(&path);
+            count = count.saturating_add(1);
+            reclaimable = reclaimable.saturating_add(bytes);
+            if apply && fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(bytes);
+            }
+        }
+    }
+
+    // 3. Reclaim superseded `<maintenance_root>/compaction/*.gen.json` and
+    //    `*.microseg` files not belonging to the active published compaction
+    //    generation or the current authority head.
+    let comp_dir = maintenance_root.join("compaction");
+    if let Ok(entries) = fs::read_dir(&comp_dir) {
+        let mut active_generation_id: Option<String> = None;
+        let mut live_manifest_digests: BTreeSet<String> = BTreeSet::new();
+        for pointer_name in ["active.gen.json", "active.json"] {
+            if let Ok(text) = fs::read_to_string(comp_dir.join(pointer_name)) {
+                if let Some(gen_id) = extract_json_string_field(&text, "generation_id") {
+                    active_generation_id = Some(gen_id.to_owned());
+                }
+                for digest in extract_json_string_array(&text, "manifest_digests") {
+                    live_manifest_digests.insert(digest);
+                }
+            }
+        }
+        let mut gen_files = Vec::new();
+        let mut microseg_files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "active.gen.json" || name == "active.json" {
+                continue;
+            }
+            if name.ends_with(".gen.json") {
+                gen_files.push((name, path));
+            } else if let Some(stem) = name.strip_suffix(".microseg") {
+                microseg_files.push((stem.to_owned(), path));
+            }
+        }
+        let mut has_legacy_kept_gen = false;
+        for (_name, path) in gen_files {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let input_head_matches = extract_json_string_field(&text, "input_head")
+                .is_some_and(|head| head == current_head_display || head.contains(&head_hex));
+            let active_gen_matches = active_generation_id.as_deref().is_some_and(|active| {
+                extract_json_string_field(&text, "generation_id") == Some(active)
+            });
+            if input_head_matches || active_gen_matches {
+                let digests = extract_json_string_array(&text, "manifest_digests");
+                if digests.is_empty() {
+                    has_legacy_kept_gen = true;
+                } else {
+                    live_manifest_digests.extend(digests);
+                }
+                continue;
+            }
+            let bytes = dir_size_bytes(&path);
+            count = count.saturating_add(1);
+            reclaimable = reclaimable.saturating_add(bytes);
+            if apply && fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(bytes);
+            }
+        }
+        for (stem, path) in microseg_files {
+            let kept = live_manifest_digests.contains(&stem)
+                || (has_legacy_kept_gen
+                    && parse_manifest_id_hex(&stem)
+                        .ok()
+                        .and_then(|manifest_id| fabric.read_manifest(manifest_id).ok())
+                        .is_some_and(|manifest| {
+                            !manifest.entries().is_empty()
+                                && manifest
+                                    .entries()
+                                    .iter()
+                                    .all(|e| retained.contains(&e.object_identity()))
+                        }));
+            if kept {
+                continue;
+            }
+            let bytes = dir_size_bytes(&path);
+            count = count.saturating_add(1);
+            reclaimable = reclaimable.saturating_add(bytes);
+            if apply && fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(bytes);
+            }
+        }
+    }
+
     Ok((count, reclaimable, freed))
 }

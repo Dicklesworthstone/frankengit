@@ -19,12 +19,12 @@ use super::publication_support::{quote, set_once};
 
 const GC_USAGE: &str = "usage: fg gc <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--grace-generations <N>]
-  [--max-candidates <1..65535>] [--hold <native-oid>...]
+  [--max-candidates <1..65535>] [--staging-min-age-secs <N>] [--hold <native-oid>...]
 
 Dry-run by default: runs authenticated root-mark-grace-revalidate via fgit-repair
 against the live RepositoryAuthorityHead and reports exact reclaimable bytes without
 deleting files. Pass --apply to publish the retention root and physically reclaim
-unreferenced objects, abandoned staging files, and superseded derived caches.
+matured unreferenced objects, unleased abandoned staging files, and superseded caches.
 Exit 0: ok; 2: error or refusal.";
 
 const REPAIR_USAGE: &str =
@@ -81,6 +81,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let mut apply = false;
     let mut grace_generations = None;
     let mut max_candidates = None;
+    let mut staging_min_age_secs = None;
     let mut raw_holds = Vec::new();
     let mut idx = 3;
     while idx < args.len() {
@@ -129,6 +130,12 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
                         }
                         set_once(&mut max_candidates, parsed, flag)?;
                     }
+                    "--staging-min-age-secs" => {
+                        let parsed: u64 = value
+                            .parse()
+                            .map_err(|_| "invalid --staging-min-age-secs integer".to_owned())?;
+                        set_once(&mut staging_min_age_secs, parsed, flag)?;
+                    }
                     "--hold" => raw_holds.push(value.clone()),
                     _ => return Err(format!("unknown fg gc option {flag}")),
                 }
@@ -149,6 +156,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
         grace_generations: grace_generations.unwrap_or(0),
         max_candidates: max_candidates.unwrap_or(4096),
         held_objects,
+        staging_min_age: std::time::Duration::from_secs(staging_min_age_secs.unwrap_or(0)),
         ..NodeGcOptions::default()
     };
     let node = open_service_node(storage, tenant, repository, format)?;
@@ -157,7 +165,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"persisted_tombstones\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"protected_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
@@ -167,10 +175,12 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
         report.retained_objects,
         report.retained_on_revalidation,
         report.tombstoned_in_grace,
+        report.persisted_tombstones,
         report.physically_deleted_objects,
         report.reclaimable_object_bytes,
         report.freed_object_bytes,
         report.abandoned_staging_entries,
+        report.protected_staging_entries,
         report.freed_staging_bytes,
         report.superseded_cache_entries,
         report.freed_cache_bytes,

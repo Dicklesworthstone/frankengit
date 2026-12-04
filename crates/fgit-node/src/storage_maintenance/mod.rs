@@ -33,7 +33,7 @@ use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 use crate::{AdmissionMaterializationRefusal, NodeRefusal, OneNode};
 
 pub use compaction::{NodeCompactionOptions, NodeCompactionReport};
-pub use gc::{NodeGcOptions, NodeGcReport};
+pub use gc::{NodeGcOptions, NodeGcReport, StagingLease};
 pub use raptorq_repair::{
     NodeRepairOptions, NodeRepairReport, RaptorProtectOptions, RaptorProtectReport,
 };
