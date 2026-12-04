@@ -725,6 +725,18 @@ fn a_synced_batch_links_nothing_holds_no_descriptor_and_publishes_like_a_blockin
         assert_eq!(staged_count(&synced_root), count);
         #[cfg(target_os = "linux")]
         assert_eq!(open_staged_files(&synced_root.0.join("staging")), 0);
+        #[cfg(unix)]
+        {
+            // A closed data descriptor does not release a batch's staging
+            // custody. Reopened owners share the kernel gate before publish.
+            let maintenance = synced_root.fabric(None);
+            let report = maintenance
+                .sweep_abandoned_staging_controlled(true, 2048, &mut || true)
+                .unwrap();
+            assert!(report.active_owners);
+            assert_eq!(report.removed_files, 0);
+            assert_eq!(staged_count(&synced_root), count);
+        }
         for object in &input {
             assert!(matches!(
                 synced.read_whole(object.identity()),

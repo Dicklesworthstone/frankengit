@@ -26,11 +26,15 @@ mod blob_write;
 mod synced_blob;
 pub use synced_blob::SyncedBlob;
 
+#[path = "local_staging.rs"]
+mod staging;
+pub use staging::{StagingSweepFailure, StagingSweepRefusal, StagingSweepReport};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asupersync::runtime::JoinError;
@@ -58,18 +62,19 @@ const MAX_STAGE_ATTEMPTS: u64 = 1_024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 static STAGE_PREFIX: OnceLock<String> = OnceLock::new();
 
-/// This process's stage-name prefix: its pid and start time.
+/// Versioned custody protocol, process ID and start time for stage names.
 ///
-/// The sequence restarts with every process and a crash's residue is never
-/// reclaimed, so bare sequence names collide with a dead predecessor's files;
+/// The sequence restarts with every process, so bare sequence names collide
+/// with a dead predecessor's files before bounded cleanup can reclaim them;
 /// [`MAX_STAGE_ATTEMPTS`] of them in a row refused every placement of the
-/// next process (frankengit-tz5z).
+/// next process (frankengit-tz5z). The protocol prefix distinguishes stages
+/// protected by a keeper from legacy files whose ownership is unknown.
 fn stage_prefix() -> &'static str {
     STAGE_PREFIX.get_or_init(|| {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        format!("{:08x}-{started:032x}", std::process::id())
+        format!("leased-v1-{:08x}-{started:032x}", std::process::id())
     })
 }
 
@@ -81,13 +86,17 @@ fn stage_prefix() -> &'static str {
 struct StageFile {
     path: PathBuf,
     file: Option<File>,
+    // Independent of the data descriptor: close() and the sync-worker handoff
+    // must not make a live, unpublished placement look abandoned to cleanup.
+    _staging_lease: Arc<staging::StageLease>,
 }
 
 impl StageFile {
-    const fn new(path: PathBuf, file: File) -> Self {
+    fn new(path: PathBuf, file: File, staging_lease: Arc<staging::StageLease>) -> Self {
         Self {
             path,
             file: Some(file),
+            _staging_lease: staging_lease,
         }
     }
 
@@ -220,6 +229,7 @@ pub struct LocalFilesystemFabric {
     max_stored_object_bytes: u64,
     envelope_limits: SegmentLimits,
     crash_point: Option<LocalCrashPoint>,
+    staging_leases: Arc<staging::StageLeases>,
 }
 
 impl LocalFilesystemFabric {
@@ -245,6 +255,7 @@ impl LocalFilesystemFabric {
             max_stored_object_bytes: config.max_stored_object_bytes,
             envelope_limits: config.envelope_limits,
             crash_point: config.crash_point,
+            staging_leases: Arc::default(),
         };
         for directory in [
             fabric.root.clone(),
@@ -288,16 +299,21 @@ impl LocalFilesystemFabric {
             .objects_dir()
             .join(hex(&self.namespace))
             .join(hex(&format.code_point().to_be_bytes()));
+        if !self.managed_directory_exists(&dir, StorageOperation::ReadBody)? {
+            return Ok(Vec::new());
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
         };
         let mut found = Vec::new();
-        for entry in entries {
+        for (visited, entry) in entries.enumerate() {
             let entry = entry.map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
-            if found.len() >= max_entries {
-                break;
+            if visited >= max_entries {
+                return Err(StoreRefusal::PhysicalInventoryLimitExceeded {
+                    maximum: max_entries,
+                });
             }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
@@ -305,8 +321,12 @@ impl LocalFilesystemFabric {
             let Ok(oid) = GitOid::from_hex(format, &name) else {
                 continue;
             };
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            found.push((oid, size));
+            let metadata = fs::symlink_metadata(entry.path())
+                .map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            found.push((oid, metadata.len()));
         }
         found.sort_by_key(|(oid, _)| *oid);
         found.dedup_by_key(|(oid, _)| *oid);
@@ -392,6 +412,35 @@ impl LocalFilesystemFabric {
 
     fn create_directory(&self, directory: &Path) -> Result<(), StoreRefusal> {
         self.create_directory_syncing(directory, true)
+    }
+
+    /// Rejects links and non-directories within the managed fabric tree.
+    /// The root itself is the operator's selected path; aliases in that choice
+    /// do not authorize links in the object/namespace/format directories below
+    /// it. As with local placement, the operator must keep directories stable
+    /// during an operation; this check is not a hostile-filesystem sandbox.
+    fn managed_directory_exists(
+        &self,
+        directory: &Path,
+        operation: StorageOperation,
+    ) -> Result<bool, StoreRefusal> {
+        for managed in directory_chain(&self.root, directory)?.iter().skip(1) {
+            match fs::symlink_metadata(managed) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(storage_error(
+                        operation,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "unsafe managed object directory",
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(storage_error(operation, error)),
+            }
+        }
+        Ok(true)
     }
 
     /// [`Self::create_directory`] without the sync of a directory that already
@@ -605,11 +654,14 @@ impl LocalFilesystemFabric {
 
     fn fresh_stage_prepared(&self) -> Result<StageFile, StoreRefusal> {
         let directory = self.staging_dir();
+        // Acquire custody before publishing even an empty stage name. The
+        // sweeper takes the exclusive side of this same persistent gate.
+        let staging_lease = self.staging_leases.acquire(&self.root, &directory)?;
         for _ in 0..MAX_STAGE_ATTEMPTS {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let path = directory.join(format!("{}-{sequence:016x}.stage", stage_prefix()));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(StageFile::new(path, file)),
+                Ok(file) => return Ok(StageFile::new(path, file, staging_lease)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(storage_error(StorageOperation::WriteStage, error)),
             }
@@ -1058,7 +1110,15 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
         identity: GitOid,
     ) -> Result<DeletionReceipt, StoreRefusal> {
         registry.permits_placement_deletion(identity)?;
-        match fs::remove_file(self.object_path(identity)) {
+        let path = self.object_path(identity);
+        let parent = path.parent().ok_or(StoreRefusal::MalformedStoredObject)?;
+        // Recheck after authority callbacks, not just during inventory: a
+        // substituted managed parent must not route the unlink outside this
+        // fabric. Missing parents already establish an absent placement.
+        if !self.managed_directory_exists(parent, StorageOperation::RemoveBody)? {
+            return Ok(DeletionReceipt::AlreadyAbsent);
+        }
+        match fs::remove_file(path) {
             Ok(()) => Ok(DeletionReceipt::Deleted),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(DeletionReceipt::AlreadyAbsent)

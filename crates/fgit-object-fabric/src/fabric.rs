@@ -58,6 +58,10 @@ pub enum StoreRefusal {
     EmptyNamespace,
     NamespaceTooLarge,
     TooManyEntries,
+    /// A physical directory inventory exceeded its complete-scan work bound.
+    PhysicalInventoryLimitExceeded {
+        maximum: usize,
+    },
     TooManyPlacements,
     NonCanonicalObjectOrder,
     DuplicateObjectIdentity,
@@ -126,6 +130,10 @@ impl fmt::Display for StoreRefusal {
             Self::EmptyNamespace => formatter.write_str("manifest namespace must not be empty"),
             Self::NamespaceTooLarge => formatter.write_str("manifest namespace exceeds its bound"),
             Self::TooManyEntries => formatter.write_str("manifest entry count exceeds its bound"),
+            Self::PhysicalInventoryLimitExceeded { maximum } => write!(
+                formatter,
+                "physical object inventory exceeds its {maximum}-entry bound"
+            ),
             Self::TooManyPlacements => {
                 formatter.write_str("manifest placement count exceeds its bound")
             }
