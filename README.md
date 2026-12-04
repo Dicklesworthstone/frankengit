@@ -853,6 +853,12 @@ objects explicitly. Reviewed workspace and merge candidates still place objects
 before their additional validation. Objects published before a later CAS loss
 and residue after a process crash still require garbage collection.
 
+The [native garbage collector](docs/NATIVE_GARBAGE_COLLECTION.md) now preserves
+active staging custody, fences physical deletion against native publication,
+and keeps bounded grace observations across restarts. It retains historically
+admitted objects and unknown staging/cache entries. The wider retention and
+repair acceptance remains open under `.4.10`.
+
 **What still blocks the product:**
 
 - Merge preparation reads only the history above the merge base (rffg) and

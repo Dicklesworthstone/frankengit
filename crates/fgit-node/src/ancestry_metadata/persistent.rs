@@ -313,8 +313,8 @@ fn graph_view_id_string() -> String {
 
 /// Canonical derived path for the `GRAPH-001` file bound to one authority head.
 ///
-/// The filename embeds the current `authority_head` digest so `fg gc --apply`
-/// automatically retains the live generation and sweeps superseded files.
+/// The filename binds this cache to an exact `authority_head`. Reclamation
+/// requires an owning-store protocol; `fg gc` preserves these generations.
 pub(crate) fn persistent_index_path(
     storage_root: &Path,
     tenant: TenantId,

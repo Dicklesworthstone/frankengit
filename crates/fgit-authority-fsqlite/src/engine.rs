@@ -364,6 +364,17 @@ impl FsqliteAuthorityStore {
         self.limits
     }
 
+    /// Whether an earlier operation may still mutate the owned connection.
+    ///
+    /// This is a conservative nonblocking observation: an active operation and
+    /// a dropped operation awaiting worker recovery both return true. False
+    /// means idle and finalized at this instant; a caller starting a new
+    /// operation must still establish its own external resource custody first.
+    #[must_use]
+    pub fn may_have_unfinalized_operation(&self) -> bool {
+        self.operations.may_have_unfinalized_operation()
+    }
+
     /// Execute one named statement from the closed set.
     async fn execute<Caps>(
         &self,

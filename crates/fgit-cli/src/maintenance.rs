@@ -24,7 +24,8 @@ const GC_USAGE: &str = "usage: fg gc <storage-root> <tenant-id> <repository-id> 
 Dry-run by default: runs authenticated root-mark-grace-revalidate via fgit-repair
 against the live RepositoryAuthorityHead and reports exact reclaimable bytes without
 deleting files. Pass --apply to publish the retention root and physically reclaim
-unreferenced objects, abandoned staging files, and superseded derived caches.
+unreferenced objects and custody-verified abandoned staging files. Legacy
+staging and derived caches without an ownership-aware eviction path are retained.
 Exit 0: ok; 2: error or refusal.";
 
 const REPAIR_USAGE: &str =

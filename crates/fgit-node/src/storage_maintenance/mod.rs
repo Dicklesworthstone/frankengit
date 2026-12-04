@@ -13,6 +13,7 @@
 
 pub mod compaction;
 pub mod gc;
+mod local_io;
 pub mod raptorq_repair;
 
 use std::fs::{self, File, OpenOptions};
@@ -51,6 +52,7 @@ pub enum StorageMaintenanceRefusal {
     Fabric(Box<StoreRefusal>),
     Segment(FabricError),
     Gc(GcRefusal),
+    StagingGc(fgit_object_fabric::local::StagingSweepRefusal),
     Scrub(ScrubRefusal),
     Raptor(RaptorRefusal),
     Compaction(CompactionRefusal),
@@ -76,6 +78,7 @@ impl std::fmt::Display for StorageMaintenanceRefusal {
             Self::Fabric(err) => write!(f, "object fabric refusal: {err}"),
             Self::Segment(err) => write!(f, "microsegment error: {err:?}"),
             Self::Gc(err) => write!(f, "GC refusal: {err}"),
+            Self::StagingGc(err) => write!(f, "staging reclamation refusal: {err:?}"),
             Self::Scrub(err) => write!(f, "scrub refusal: {err}"),
             Self::Raptor(err) => write!(f, "RaptorQ refusal: {err}"),
             Self::Compaction(err) => write!(f, "compaction refusal: {err}"),
@@ -265,25 +268,7 @@ pub(crate) fn atomic_write_synced(
 }
 
 pub(crate) fn append_line_synced(path: &Path, line: &str) -> Result<(), StorageMaintenanceRefusal> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "create_log_dir",
-            detail: e.to_string(),
-        })?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "open_append_log",
-            detail: e.to_string(),
-        })?;
-    writeln!(file, "{line}").map_err(|e| StorageMaintenanceRefusal::Io {
-        operation: "append_log_line",
-        detail: e.to_string(),
-    })?;
-    file.sync_all().map_err(|e| StorageMaintenanceRefusal::Io {
+    local_io::append_line_synced(path, line).map_err(|e| StorageMaintenanceRefusal::Io {
         operation: "sync_append_log",
         detail: e.to_string(),
     })

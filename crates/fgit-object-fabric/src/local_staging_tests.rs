@@ -410,6 +410,87 @@ fn object_deletion_rechecks_managed_parents_after_authority_callback() {
 }
 
 #[test]
+fn ordinary_writes_and_staging_sweeps_preserve_the_operators_explicit_root_alias() {
+    use crate::fabric::{PlacementAdmission, PutIfAbsent, VerifiedObject};
+    use crate::{ObjectEnvelope, ObjectKind};
+    use fgit_crypto::{GitObjectKind, git_object_id, git_payload_commitment};
+    use fgit_resource::{Grade, LeakDisposition, ObligationLedger, RegionId, ResourceVector};
+    use fgit_types::CANONICAL_CODEC_VERSION;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let selected = Root::new();
+        let storage = Root::new();
+        let alias = selected.0.join("selected-root");
+        symlink(&storage.0, &alias).unwrap();
+        let store = fabric_at(alias.clone());
+        let physical = storage.fabric();
+        let payload = b"aliased writer";
+        let identity = git_object_id(format, GitObjectKind::Blob, payload);
+        let commitment =
+            git_payload_commitment(GitObjectKind::Blob, payload, CANONICAL_CODEC_VERSION);
+        let digest: [u8; 32] = commitment.digest().as_bytes().try_into().unwrap();
+        let envelope = ObjectEnvelope::new(
+            b"custody".to_vec(),
+            identity,
+            ObjectKind::Blob,
+            payload.len() as u64,
+            digest,
+            b"raw".to_vec(),
+            digest,
+            None,
+            &SegmentLimits::default(),
+        )
+        .unwrap();
+        let object = VerifiedObject::new(envelope, payload.to_vec()).unwrap();
+        let amount = ResourceVector::from_grades(&[
+            (Grade::Bytes, payload.len() as u64),
+            (Grade::Objects, 1),
+        ]);
+        let ledger = ObligationLedger::root(RegionId::new(1), LeakDisposition::FailFast, amount);
+        let grant = ledger.grant(amount).unwrap();
+        assert!(matches!(
+            store
+                .put_if_absent(object.clone(), PlacementAdmission::new(&ledger, grant))
+                .unwrap(),
+            PutIfAbsent::Created { .. }
+        ));
+        assert!(ledger.close().is_quiescent());
+        assert_eq!(physical.read_whole(identity).unwrap().object, object);
+
+        let abandoned = store.staging_dir().join(orphan_name(1));
+        fs::write(&abandoned, b"orphan").unwrap();
+        let mut live = store.fresh_stage().unwrap();
+        live.write_all(b"live stage").unwrap();
+        live.close();
+        assert!(sweep(&store, true).active_owners);
+        assert!(sweep(&physical, true).active_owners);
+        assert!(abandoned.exists());
+        drop(live);
+        let report = sweep(&store, true);
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(report.removed_bytes, 6);
+        assert!(!abandoned.exists());
+        assert_eq!(physical.read_whole(identity).unwrap().object, object);
+        assert!(alias.is_symlink());
+
+        // Accepting the selected root alias does not accept managed child links.
+        let external = Root::new();
+        let foreign = external.0.join(orphan_name(2));
+        fs::write(&foreign, b"foreign stage").unwrap();
+        fs::remove_dir(store.staging_dir()).unwrap();
+        symlink(&external.0, store.staging_dir()).unwrap();
+        assert!(store.fresh_stage().is_err());
+        let refused = store
+            .sweep_abandoned_staging_controlled(true, 64, &mut || true)
+            .unwrap_err();
+        assert_eq!(refused.reason, StagingSweepFailure::UnsafePath);
+        assert_eq!(refused.progress.removed_files, 0);
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign stage");
+        assert!(alias.is_symlink());
+    }
+}
+
+#[test]
 fn object_maintenance_preserves_the_operators_explicit_root_alias() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let selected = Root::new();

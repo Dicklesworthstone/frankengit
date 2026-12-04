@@ -34,6 +34,17 @@ impl OperationGate {
         }
     }
 
+    /// Conservative nonblocking observation of worker mutation custody. A busy
+    /// gate may be in BEGIN/COMMIT; an idle unfinalized gate can still have a
+    /// command queued by a dropped future. Only idle and finalized rules out a
+    /// late effect from an earlier operation.
+    pub(super) fn may_have_unfinalized_operation(&self) -> bool {
+        match self.state.try_lock() {
+            Ok(state) => state.unfinalized,
+            Err(_) => true,
+        }
+    }
+
     /// Wait without issuing SQL, observing both local and native cancellation.
     pub(super) async fn acquire<Caps>(&self, cx: &Cx<Caps>) -> Result<OperationLease, EngineError>
     where
@@ -441,6 +452,7 @@ mod tests {
     fn dropping_a_dispatched_begin_requires_a_worker_barrier_before_reuse() {
         let (node, mut store, cx) = fixture();
         let body_key = key(b"after-drop");
+        assert!(!store.may_have_unfinalized_operation());
         let mut observed_pending = false;
         for _ in 0..32 {
             let mut lease = node.block_on(store.operation(&cx)).expect("owner");
@@ -454,7 +466,9 @@ mod tests {
                 Poll::Pending => {
                     observed_pending = true;
                     assert!(lease.needs_recovery());
+                    assert!(store.may_have_unfinalized_operation());
                     drop(lease);
+                    assert!(store.may_have_unfinalized_operation());
                     let cancelled = context(&node);
                     cancelled.cancel();
                     assert_eq!(
@@ -470,6 +484,7 @@ mod tests {
                         !store.connection.in_transaction(),
                         "recovery awaited the worker and rollback"
                     );
+                    assert!(!store.may_have_unfinalized_operation());
                     assert_eq!(
                         node.block_on(store.put_if_absent(&cx, &body_key, b"new"))
                             .expect("new transaction"),

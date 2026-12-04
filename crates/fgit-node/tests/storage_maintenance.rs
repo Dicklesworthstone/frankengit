@@ -213,6 +213,41 @@ fn place_unreferenced_orphan(
     }
 }
 
+/// Advance the real authority stream with a new branch and its native objects.
+/// No test-only generation mutation can mature a persisted GC observation.
+fn advance_gc_head(node: &OneNode, root: &Path, format: GitHashAlgorithm, ordinal: u32) -> GitOid {
+    let git_dir = root.join(format!("gc-progress-{ordinal}"));
+    init_bare_git_dir(&git_dir, format);
+    let body = format!("GC authority progress {ordinal}\n");
+    let blob = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        body.as_bytes(),
+    );
+    let tree = write_tree(
+        &git_dir,
+        format,
+        vec![("100644", "progress.txt".to_owned(), blob)],
+    );
+    let commit = write_commit(
+        &git_dir,
+        format,
+        tree,
+        &[],
+        &format!("GC progress {ordinal}"),
+        100 + u64::from(ordinal),
+    );
+    fs::write(
+        git_dir.join(format!("refs/heads/gc-progress-{ordinal}")),
+        format!("{commit}\n"),
+    )
+    .expect("write progress ref");
+    seed_node(node, &git_dir, format!("gc-progress-{ordinal}").as_bytes());
+    blob
+}
+
 #[test]
 fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_push() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -265,7 +300,8 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             b"raced-concurrent-push-content\n",
         );
 
-        // Plant abandoned quarantine/staging files + superseded packs + old derived index generations.
+        // A lease-versioned stage can be reclaimed only when its owning fabric
+        // has no active stage. Legacy and foreign entries have no custody proof.
         let staging_dir = node
             .local_object_file_path(b_live)
             .parent()
@@ -278,8 +314,11 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             .unwrap()
             .join("staging");
         fs::create_dir_all(&staging_dir).expect("staging dir");
-        let stale_stage = staging_dir.join("abandoned-crash.stage");
+        let stale_stage = staging_dir
+            .join("leased-v1-00000001-00000000000000000000000000000001-0000000000000001.stage");
         fs::write(&stale_stage, vec![0xAA; 1024]).expect("stale stage");
+        let legacy_stage = staging_dir.join("abandoned-crash.stage");
+        fs::write(&legacy_stage, b"ownership unknown").expect("legacy stage");
         let stale_bundle_dir = staging_dir.join(".fg-bundle-incremental-deadbeef");
         fs::create_dir_all(&stale_bundle_dir).expect("stale bundle dir");
         fs::write(stale_bundle_dir.join("pack.tmp"), vec![0xBB; 1536]).expect("stale pack");
@@ -321,7 +360,9 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             .expect("dry run gc");
         assert!(!dry.apply);
         assert_eq!(dry.total_freed_bytes, 0);
-        assert!(dry.total_reclaimable_bytes >= 4096 + 1024 + 1536 + 2048 + 512);
+        assert!(dry.total_reclaimable_bytes >= 4096 + 1024);
+        assert_eq!(dry.superseded_cache_entries, 0);
+        assert_eq!(dry.reclaimable_cache_bytes, 0);
         assert!(node.local_object_file_path(garbage_blob).exists());
         assert!(stale_stage.exists());
 
@@ -340,6 +381,10 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
         assert!(graced.tombstoned_in_grace >= 1);
         assert_eq!(graced.physically_deleted_objects, 0);
         assert!(node.local_object_file_path(garbage_blob).exists());
+
+        // An earlier grace promise cannot be shortened by setting the next
+        // invocation's policy to zero. Mature it through an actual publication.
+        advance_gc_head(&node, &scratch.0, format, 99);
 
         // 4. REAL CONCURRENT PUSH RACE + HOLD TEST:
         //    Right before GC revalidates its first marked candidate, commit `raced_git`
@@ -384,7 +429,7 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
 
         // 5. Re-running GC at the fresh authority head H2 converges cleanly:
         //    retains `b_raced` + `held_blob` + all live objects, and physically
-        //    reclaims unreachable orphans + abandoned staging + superseded caches!
+        //    reclaims unreachable orphans and stages with proven retired custody.
         let garbage_blob_2 =
             place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, &vec![b'Q'; 4096]);
         let applied = node
@@ -417,13 +462,17 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             "object referenced by concurrent push MUST survive GC!"
         );
         assert!(
-            !stale_stage.exists() && !stale_bundle_dir.exists(),
-            "abandoned staging residue must be reclaimed"
+            !stale_stage.exists(),
+            "lease-versioned abandoned staging residue must be reclaimed"
         );
         assert!(
-            !superseded_packs.join("old-pack-0001.pack").exists()
-                && !old_indexes.join("gen-0001.idx").exists(),
-            "superseded pack and derived index generations must be reclaimed"
+            legacy_stage.exists() && stale_bundle_dir.join("pack.tmp").exists(),
+            "a suggestive filename does not prove that custody was abandoned"
+        );
+        assert!(
+            superseded_packs.join("old-pack-0001.pack").exists()
+                && old_indexes.join("gen-0001.idx").exists(),
+            "unknown cache entries require their owning store's eviction protocol"
         );
 
         // Verify live objects & refs remain 100% intact after reopen and full bundle export!
@@ -449,6 +498,227 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
         }
         assert!(reopened.read_git_object(b_raced).is_ok());
         reopened.shutdown().expect("shutdown reopened");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_grace_matures_across_real_authority_changes_and_restart_without_resetting() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-restart");
+        let (node, config) = open_node(&scratch.0, "node", format);
+        let orphan =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, &vec![b'O'; 8192]);
+        let state_path = node.maintenance_root().join("gc-grace.v1");
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            ..NodeGcOptions::default()
+        };
+        let first = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("first durable grace observation");
+        assert_eq!(first.physically_deleted_objects, 0);
+        assert_eq!(first.tombstoned_in_grace, 1);
+        let original_state = fs::read(&state_path).expect("persisted grace snapshot");
+
+        let repeated = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("repeat at the same authority generation");
+        assert_eq!(repeated.generation, first.generation);
+        assert_eq!(repeated.physically_deleted_objects, 0);
+        assert_eq!(fs::read(&state_path).unwrap(), original_state);
+
+        let shorter = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("a shorter new policy retains the existing grace promise");
+        assert_eq!(shorter.tombstoned_in_grace, 1);
+        assert_eq!(shorter.physically_deleted_objects, 0);
+        assert_eq!(fs::read(&state_path).unwrap(), original_state);
+
+        let live_one = advance_gc_head(&node, &scratch.0, format, 1);
+        let live_two = advance_gc_head(&node, &scratch.0, format, 2);
+        let canonical_before = snapshot_refs_and_objects(&node);
+        node.shutdown().expect("stop before GC restart");
+        let reopened = reopen_node(&config);
+        let dry = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(
+                &reopened.request_context(),
+                NodeGcOptions {
+                    apply: false,
+                    ..options.clone()
+                },
+            ))
+            .expect("dry-run reuses mature observation after reopening");
+        assert_eq!(dry.generation, first.generation + 2);
+        assert_eq!(dry.tombstoned_in_grace, 0);
+        assert_eq!(dry.physically_deleted_objects, 0);
+        assert!(dry.reclaimable_object_bytes >= 8192);
+        assert!(reopened.local_object_file_path(orphan).exists());
+        assert_eq!(
+            fs::read(&state_path).unwrap(),
+            original_state,
+            "dry-run cannot rewrite the saved basis or retire the observation"
+        );
+
+        let applied = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(&reopened.request_context(), options))
+            .expect("the original grace horizon now permits reclamation");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(applied.freed_object_bytes >= 8192);
+        assert!(!reopened.local_object_file_path(orphan).exists());
+        assert!(reopened.read_git_object(live_one).is_ok());
+        assert!(reopened.read_git_object(live_two).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&reopened), canonical_before);
+        reopened.shutdown().expect("close reopened node");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_hold_and_replaced_placement_each_require_a_new_grace_observation() {
+    use std::os::unix::fs::MetadataExt;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-placement");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let held_body = b"an explicit hold retires its old unreachable observation";
+        let replacement_body = b"same Git identity, distinct physical placement";
+        let held = place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, held_body);
+        let replaced =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, replacement_body);
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            ..NodeGcOptions::default()
+        };
+        let first = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("mark both orphan placements");
+        assert_eq!(first.tombstoned_in_grace, 2);
+        let live_one = advance_gc_head(&node, &scratch.0, format, 1);
+        let held_report = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    held_objects: BTreeSet::from([held]),
+                    ..options.clone()
+                },
+            ))
+            .expect("hold clears the older observation");
+        assert_eq!(held_report.generation, first.generation + 1);
+        assert_eq!(held_report.tombstoned_in_grace, 1);
+        assert!(node.local_object_file_path(held).exists());
+
+        // Keep the original inode allocated so a same-OID replacement is
+        // deterministically a different placement, without relying on clocks.
+        let placement_path = node.local_object_file_path(replaced);
+        let original_metadata = fs::metadata(&placement_path).unwrap();
+        let retired_path = scratch.0.join("retired-placement");
+        fs::rename(&placement_path, &retired_path)
+            .expect("retain original placement outside fabric");
+        let same_oid =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, replacement_body);
+        assert_eq!(same_oid, replaced);
+        assert_ne!(
+            fs::metadata(&placement_path).unwrap().ino(),
+            original_metadata.ino()
+        );
+        let remarked = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("released hold and replacement start fresh observations");
+        assert_eq!(remarked.tombstoned_in_grace, 2);
+        assert_eq!(remarked.physically_deleted_objects, 0);
+
+        let live_two = advance_gc_head(&node, &scratch.0, format, 2);
+        let old_horizon = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("the old observation horizon cannot reclaim either new observation");
+        assert_eq!(old_horizon.generation, first.generation + 2);
+        assert_eq!(old_horizon.tombstoned_in_grace, 2);
+        assert_eq!(old_horizon.physically_deleted_objects, 0);
+        assert!(node.read_git_object(held).is_ok());
+        assert!(node.read_git_object(replaced).is_ok());
+
+        let live_three = advance_gc_head(&node, &scratch.0, format, 3);
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("both fresh grace windows mature");
+        assert_eq!(applied.physically_deleted_objects, 2);
+        assert!(!node.local_object_file_path(held).exists());
+        assert!(!node.local_object_file_path(replaced).exists());
+        assert!(retired_path.exists(), "GC owns only its fabric placements");
+        for live in [live_one, live_two, live_three] {
+            assert!(node.read_git_object(live).is_ok());
+        }
+        node.shutdown().expect("close node");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_truncated_grace_snapshot_refuses_before_deletion_and_original_snapshot_recovers() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-corrupt");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"must survive a corrupt grace snapshot",
+        );
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 1,
+            ..NodeGcOptions::default()
+        };
+        node.runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("durable initial observation");
+        let state_path = node.maintenance_root().join("gc-grace.v1");
+        let valid_state = fs::read(&state_path).unwrap();
+        let live = advance_gc_head(&node, &scratch.0, format, 1);
+        let canonical_before = snapshot_refs_and_objects(&node);
+        fs::write(&state_path, &valid_state[..valid_state.len() - 7])
+            .expect("plant a truncated persisted snapshot");
+        let refused = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect_err("truncated observations cannot authorize reclaiming bytes");
+        assert!(
+            matches!(refused, StorageMaintenanceRefusal::InvalidQuery(_)),
+            "{refused:?}"
+        );
+        assert!(node.read_git_object(orphan).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&node), canonical_before);
+
+        // The exact original snapshot is the permitted twin; no fixture
+        // regeneration or changed horizon is needed to recover normal GC.
+        fs::write(&state_path, valid_state).expect("restore original snapshot bytes");
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("original authenticated-basis observation permits the matured sweep");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(!node.local_object_file_path(orphan).exists());
+        assert!(node.read_git_object(live).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&node), canonical_before);
+        node.shutdown().expect("close node");
     }
 }
 
@@ -931,4 +1201,77 @@ fn storage_amplification_and_repair_vs_replication_cost_measured_honestly() {
 
     node_packed.shutdown().expect("shutdown");
     node_tiny.shutdown().expect("shutdown");
+}
+
+#[test]
+fn gc_cancellation_during_revalidation_prevents_the_pending_unlink() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-cancel-before-unlink");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"cancellation must preserve this pending placement",
+        );
+        let live = std::cell::Cell::new(true);
+        let result = node
+            .runtime()
+            .block_on(node.run_gc_with_revalidation_hook_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+                Some(|| live.set(false)),
+                &mut || live.get(),
+            ));
+        assert!(matches!(result, Err(StorageMaintenanceRefusal::Cancelled)));
+        assert!(node.read_git_object(orphan).is_ok());
+        node.shutdown().expect("shutdown after cancelled GC");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_a_tombstone_log_alias_without_corrupting_retained_bytes() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-log-alias");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let retained = advance_gc_head(&node, &scratch.0, format, 1);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"an orphan cannot redirect a diagnostic write into retained bytes",
+        );
+        let before = snapshot_refs_and_objects(&node);
+        fs::create_dir_all(node.maintenance_root()).unwrap();
+        let log = node.maintenance_root().join("tombstones.log");
+        std::os::unix::fs::symlink(node.local_object_file_path(retained), &log).unwrap();
+        let options = NodeGcOptions {
+            apply: true,
+            ..NodeGcOptions::default()
+        };
+        let refused = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()));
+        assert!(matches!(
+            refused,
+            Err(StorageMaintenanceRefusal::Gc(
+                GcRefusal::AuthorityEvidenceUnavailable
+            ))
+        ));
+        assert_eq!(snapshot_refs_and_objects(&node), before);
+        assert!(node.read_git_object(orphan).is_ok());
+        assert!(fs::symlink_metadata(&log).unwrap().file_type().is_symlink());
+
+        fs::remove_file(&log).unwrap();
+        let recovered = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("ordinary log custody restores the same GC operation");
+        assert_eq!(recovered.physically_deleted_objects, 1);
+        assert_eq!(snapshot_refs_and_objects(&node), before);
+        node.shutdown()
+            .expect("shutdown after rejecting redirected log");
+    }
 }

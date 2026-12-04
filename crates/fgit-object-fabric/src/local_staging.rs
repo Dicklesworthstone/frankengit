@@ -91,7 +91,7 @@ impl StageLeases {
         directory: &Path,
     ) -> Result<Arc<StageLease>, StoreRefusal> {
         let acquire = || -> io::Result<Arc<StageLease>> {
-            checked_directory(root)?;
+            checked_root(root)?;
             checked_directory(directory)?;
             let mut current = self
                 .current
@@ -156,6 +156,16 @@ fn invalid_path() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "unsafe staging custody path")
 }
 
+// The operator-selected root may be an alias, matching local placement. Links
+// in the managed staging directory or custody anchor remain invalid.
+fn checked_root(path: &Path) -> io::Result<()> {
+    if fs::metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(invalid_path())
+    }
+}
+
 fn checked_directory(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.file_type().is_dir() {
         Ok(())
@@ -191,7 +201,7 @@ fn same_anchor(path: &Path, file: &File) -> io::Result<()> {
 }
 
 fn open_anchor(root: &Path) -> io::Result<File> {
-    checked_directory(root)?;
+    checked_root(root)?;
     let path = root.join(ANCHOR);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -311,7 +321,7 @@ fn sweep(
     if max_entries == 0 || max_entries > MAX_SWEEP_ENTRIES {
         return Err(StagingSweepFailure::InvalidLimit);
     }
-    checked_directory(&fabric.root).map_err(|e| io_failure("inspect root", e))?;
+    checked_root(&fabric.root).map_err(|e| io_failure("inspect root", e))?;
     let directory = fabric.staging_dir();
     checked_directory(&directory).map_err(|e| io_failure("inspect staging", e))?;
     let anchor = open_anchor(&fabric.root).map_err(|e| io_failure("open custody", e))?;
