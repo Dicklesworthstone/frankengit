@@ -1275,3 +1275,46 @@ fn gc_refuses_a_tombstone_log_alias_without_corrupting_retained_bytes() {
             .expect("shutdown after rejecting redirected log");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_through_an_operator_selected_storage_root_alias_keeps_owned_path_checks() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-selected-root-alias");
+        let (node, _) = open_node(&scratch.0, "physical", format);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"an operator-selected root alias preserves ordinary GC",
+        );
+        let physical_object = node.local_object_file_path(orphan);
+        node.shutdown().unwrap();
+        let alias = scratch.0.join("selected");
+        std::os::unix::fs::symlink(scratch.0.join("physical"), &alias).unwrap();
+        let alias_config = NodeConfig::new(alias.clone(), TENANT, REPO)
+            .with_object_format(format)
+            .with_worker_threads(2);
+        let reopened = reopen_node(&alias_config);
+        let applied = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(
+                &reopened.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("GC anchors managed paths beneath the selected storage root");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(!physical_object.exists());
+        assert!(alias.is_symlink());
+        assert!(scratch.0.join("physical/maintenance/gc-grace.v1").is_file());
+        assert!(
+            scratch
+                .0
+                .join("physical/maintenance/tombstones.log")
+                .is_file()
+        );
+        reopened.shutdown().unwrap();
+    }
+}

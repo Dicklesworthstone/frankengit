@@ -123,6 +123,7 @@ pub struct NodeRepairReport {
 }
 
 struct FileDurabilityHealthLedger {
+    storage_root: PathBuf,
     log_path: PathBuf,
     records: RefCell<Vec<HealthRecord>>,
     apply: bool,
@@ -135,7 +136,7 @@ impl DurabilityHealthLedger for FileDurabilityHealthLedger {
                 "{{\"schema\":\"frankengit.durability_health.v1\",\"sequence\":{},\"record\":\"{record:?}\"}}",
                 record.sequence()
             );
-            append_line_synced(&self.log_path, &line)
+            append_line_synced(&self.storage_root, &self.log_path, &line)
                 .map_err(|_| ScrubRefusal::HealthLedgerAppendFailed)?;
         }
         self.records.borrow_mut().push(record);
@@ -655,6 +656,7 @@ impl OneNode {
         let worker = ScrubWorker::new(profile, microsegment_limits(self));
         let security = raptorq_security_context(self);
         let health_ledger = FileDurabilityHealthLedger {
+            storage_root: self.storage_root.clone(),
             log_path: self.maintenance_root().join("health.log"),
             records: RefCell::new(Vec::new()),
             apply: options.apply,

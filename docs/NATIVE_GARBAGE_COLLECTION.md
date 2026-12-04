@@ -14,7 +14,9 @@ treating a truncated directory as the complete candidate set.
 Managed object directories are checked for links before inventory and again
 at deletion. Maintenance log appends likewise require a regular file with a
 single link and verified identity, so a tombstone log cannot redirect a write
-into an object or block on a FIFO.
+into an object or block on a FIFO. The operator-selected storage root may use
+filesystem aliases; maintenance opens that root once and resolves managed
+subdirectories relative to its descriptor without following their links.
 
 ## Staging custody
 

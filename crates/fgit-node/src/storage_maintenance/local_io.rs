@@ -14,24 +14,32 @@ use std::os::unix::fs::MetadataExt;
 
 #[cfg(unix)]
 pub(super) fn open_directory(
+    root: &Path,
     path: &Path,
     create: bool,
     live: &mut impl FnMut() -> bool,
 ) -> io::Result<Option<File>> {
     use std::path::Component;
 
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    if absolute.as_os_str().len() > 4096 {
+    // The operator selects the root, including any aliases in that path.
+    // Open it once; every managed descendant is resolved relative to its
+    // descriptor with NOFOLLOW, rather than trusting the process root path.
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid("maintenance directory is outside the selected storage root"))?;
+    if path.as_os_str().len() > 4096 || root.as_os_str().len() > 4096 {
         return Err(invalid("maintenance directory path exceeds bound"));
     }
-    let flags =
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::DIRECTORY;
-    let mut directory = File::from(rustix::fs::open("/", flags, Mode::empty())?);
-    for (index, component) in absolute.components().enumerate() {
+    if !live() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "maintenance cancelled",
+        ));
+    }
+    let root_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::DIRECTORY;
+    let flags = root_flags | OFlags::NOFOLLOW;
+    let mut directory = File::from(rustix::fs::open(root, root_flags, Mode::empty())?);
+    for (index, component) in relative.components().enumerate() {
         if !live() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -42,7 +50,7 @@ pub(super) fn open_directory(
             return Err(invalid("maintenance directory depth exceeds bound"));
         }
         let name = match component {
-            Component::RootDir => continue,
+            Component::CurDir => continue,
             Component::Normal(name) => name,
             _ => return Err(invalid("maintenance directory path is not canonical")),
         };
@@ -64,7 +72,7 @@ pub(super) fn open_directory(
 }
 
 #[cfg(unix)]
-pub(super) fn append_line_synced(path: &Path, line: &str) -> io::Result<()> {
+pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Result<()> {
     if line.len() > 64 * 1024 || line.contains(['\n', '\r']) {
         return Err(invalid("maintenance log record is not one bounded line"));
     }
@@ -74,7 +82,7 @@ pub(super) fn append_line_synced(path: &Path, line: &str) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| invalid("maintenance log has no filename"))?;
-    let directory = open_directory(parent, true, &mut || true)?
+    let directory = open_directory(root, parent, true, &mut || true)?
         .ok_or_else(|| invalid("maintenance log parent is absent"))?;
     let mut file = File::from(rustix::fs::openat(
         &directory,
@@ -116,7 +124,7 @@ pub(super) fn same_file_identity(named: &rustix::fs::Stat, metadata: &std::fs::M
 }
 
 #[cfg(not(unix))]
-pub(super) fn append_line_synced(_path: &Path, _line: &str) -> io::Result<()> {
+pub(super) fn append_line_synced(_root: &Path, _path: &Path, _line: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "maintenance log custody requires the Unix local-store profile",
@@ -160,12 +168,12 @@ mod tests {
     fn appends_complete_records_and_refuses_a_busy_log() {
         let root = Scratch::new();
         let path = root.0.join("maintenance/tombstones.log");
-        append_line_synced(&path, "first").unwrap();
-        append_line_synced(&path, "second").unwrap();
+        append_line_synced(&root.0, &path, "first").unwrap();
+        append_line_synced(&root.0, &path, "second").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
         let held = File::open(&path).unwrap();
         held.lock().unwrap();
-        assert!(append_line_synced(&path, "busy").is_err());
+        assert!(append_line_synced(&root.0, &path, "busy").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
     }
 
@@ -176,10 +184,10 @@ mod tests {
         let log = root.0.join("tombstones.log");
         fs::write(&object, b"retained object").unwrap();
         std::os::unix::fs::symlink(&object, &log).unwrap();
-        assert!(append_line_synced(&log, "tombstone").is_err());
+        assert!(append_line_synced(&root.0, &log, "tombstone").is_err());
         fs::remove_file(&log).unwrap();
         fs::hard_link(&object, &log).unwrap();
-        assert!(append_line_synced(&log, "tombstone").is_err());
+        assert!(append_line_synced(&root.0, &log, "tombstone").is_err());
         assert_eq!(fs::read(&object).unwrap(), b"retained object");
     }
 
@@ -190,17 +198,55 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         let linked = root.0.join("maintenance");
         std::os::unix::fs::symlink(&outside, &linked).unwrap();
-        assert!(append_line_synced(&linked.join("tombstones.log"), "record").is_err());
+        assert!(append_line_synced(&root.0, &linked.join("tombstones.log"), "record").is_err());
         assert!(!outside.join("tombstones.log").exists());
-        let fifo = root.0.join("fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        assert!(append_line_synced(&fifo, "record").is_err());
+        // rustix exposes mknodat on Linux but not on Apple platforms.
+        #[cfg(target_os = "linux")]
+        {
+            let fifo = root.0.join("fifo");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert!(append_line_synced(&root.0, &fifo, "record").is_err());
+        }
+    }
+
+    #[test]
+    fn selected_root_aliases_work_but_managed_aliases_and_escape_paths_refuse() {
+        let root = Scratch::new();
+        let physical = root.0.join("physical");
+        fs::create_dir(&physical).unwrap();
+        let alias = root.0.join("selected");
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let log = alias.join("maintenance/nested/tombstones.log");
+        append_line_synced(&alias, &log, "owned record").unwrap();
+        assert_eq!(
+            fs::read(physical.join("maintenance/nested/tombstones.log")).unwrap(),
+            b"owned record\n"
+        );
+        assert!(alias.is_symlink());
+
+        let outside = root.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let managed_alias = alias.join("maintenance/redirect");
+        std::os::unix::fs::symlink(&outside, &managed_alias).unwrap();
+        assert!(append_line_synced(&alias, &managed_alias.join("log"), "refused").is_err());
+        assert!(!outside.join("log").exists());
+        assert!(append_line_synced(&alias, &alias.join("../escape.log"), "refused").is_err());
+        assert!(!root.0.join("escape.log").exists());
+        assert!(append_line_synced(&alias, &outside.join("log"), "refused").is_err());
+        assert!(!outside.join("log").exists());
+        assert_eq!(
+            open_directory(&alias, &alias.join("cancelled"), true, &mut || false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!physical.join("cancelled").exists());
     }
 }

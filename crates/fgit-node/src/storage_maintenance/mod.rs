@@ -267,8 +267,12 @@ pub(crate) fn atomic_write_synced(
     Ok(())
 }
 
-pub(crate) fn append_line_synced(path: &Path, line: &str) -> Result<(), StorageMaintenanceRefusal> {
-    local_io::append_line_synced(path, line).map_err(|e| StorageMaintenanceRefusal::Io {
+pub(crate) fn append_line_synced(
+    root: &Path,
+    path: &Path,
+    line: &str,
+) -> Result<(), StorageMaintenanceRefusal> {
+    local_io::append_line_synced(root, path, line).map_err(|e| StorageMaintenanceRefusal::Io {
         operation: "sync_append_log",
         detail: e.to_string(),
     })

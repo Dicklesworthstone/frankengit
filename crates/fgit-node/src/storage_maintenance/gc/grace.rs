@@ -247,7 +247,12 @@ impl GraceState {
         let mut live = || caller_live() && request.is_live();
         checkpoint(&mut live)?;
         let binding = binding(node);
-        let store = LocalStore::open(&node.maintenance_root(), apply, &mut live)?;
+        let store = LocalStore::open(
+            &node.storage_root,
+            &node.maintenance_root(),
+            apply,
+            &mut live,
+        )?;
         let saved = match &store {
             Some(store) => store.read(&mut live)?,
             None => None,
@@ -439,11 +444,12 @@ struct LocalStore {
 impl LocalStore {
     #[cfg(unix)]
     fn open(
+        root: &Path,
         path: &Path,
         create: bool,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Option<Self>, StorageMaintenanceRefusal> {
-        let Some(directory) = open_directory(path, create, live)? else {
+        let Some(directory) = open_directory(root, path, create, live)? else {
             return Ok(None);
         };
         checkpoint(live)?;
@@ -480,6 +486,7 @@ impl LocalStore {
 
     #[cfg(not(unix))]
     fn open(
+        _root: &Path,
         _path: &Path,
         _create: bool,
         _live: &mut impl FnMut() -> bool,
@@ -608,11 +615,12 @@ fn read_flags() -> OFlags {
 
 #[cfg(unix)]
 fn open_directory(
+    root: &Path,
     path: &Path,
     create: bool,
     live: &mut impl FnMut() -> bool,
 ) -> Result<Option<File>, StorageMaintenanceRefusal> {
-    super::super::local_io::open_directory(path, create, live).map_err(|error| {
+    super::super::local_io::open_directory(root, path, create, live).map_err(|error| {
         if error.kind() == std::io::ErrorKind::Interrupted {
             StorageMaintenanceRefusal::Cancelled
         } else {
@@ -820,16 +828,16 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.0.join("maintenance");
         assert!(
-            LocalStore::open(&path, false, &mut || true)
+            LocalStore::open(&scratch.0, &path, false, &mut || true)
                 .unwrap()
                 .is_none()
         );
         assert!(!path.exists(), "a fresh dry-run cannot create custody");
-        let store = LocalStore::open(&path, true, &mut || true)
+        let store = LocalStore::open(&scratch.0, &path, true, &mut || true)
             .unwrap()
             .unwrap();
-        assert!(LocalStore::open(&path, true, &mut || true).is_err());
-        assert!(LocalStore::open(&path, false, &mut || true).is_err());
+        assert!(LocalStore::open(&scratch.0, &path, true, &mut || true).is_err());
+        assert!(LocalStore::open(&scratch.0, &path, false, &mut || true).is_err());
         let first = snapshot(GitHashAlgorithm::Sha1)
             .encode(&mut || true)
             .unwrap();
@@ -853,7 +861,7 @@ mod tests {
         );
         drop(store);
 
-        let reopened = LocalStore::open(&path, true, &mut || true)
+        let reopened = LocalStore::open(&scratch.0, &path, true, &mut || true)
             .unwrap()
             .unwrap();
         assert_eq!(reopened.read(&mut || true).unwrap().unwrap(), first);
@@ -866,9 +874,14 @@ mod tests {
     #[test]
     fn mature_marks_are_retired_before_unlink_and_dry_run_preserves_them() {
         let scratch = Scratch::new();
-        let store = LocalStore::open(&scratch.0.join("maintenance"), true, &mut || true)
-            .unwrap()
-            .unwrap();
+        let store = LocalStore::open(
+            &scratch.0,
+            &scratch.0.join("maintenance"),
+            true,
+            &mut || true,
+        )
+        .unwrap()
+        .unwrap();
         let mut saved = snapshot(GitHashAlgorithm::Sha1);
         saved.generation = 8;
         let fingerprints = saved
@@ -925,13 +938,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn custody_accepts_the_selected_root_alias_and_reopens_the_same_snapshot() {
+        use std::os::unix::fs::symlink;
+
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let scratch = Scratch::new();
+            let physical = scratch.0.join("physical-root");
+            fs::create_dir(&physical).unwrap();
+            let selected = scratch.0.join("selected-root");
+            symlink(&physical, &selected).unwrap();
+            let path = selected.join("maintenance");
+            assert!(
+                LocalStore::open(&selected, &path, false, &mut || true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!path.exists());
+            let store = LocalStore::open(&selected, &path, true, &mut || true)
+                .unwrap()
+                .unwrap();
+            let bytes = snapshot(format).encode(&mut || true).unwrap();
+            store.write(&bytes, &mut || true).unwrap();
+            drop(store);
+
+            let reopened =
+                LocalStore::open(&physical, &physical.join("maintenance"), false, &mut || {
+                    true
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened.read(&mut || true).unwrap().unwrap(), bytes);
+            assert!(selected.is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn custody_refuses_symlinked_state_and_directory_without_touching_targets() {
         use std::os::unix::fs::symlink;
         let scratch = Scratch::new();
         let outside = scratch.0.join("unrelated");
         fs::write(&outside, b"preserve these bytes").unwrap();
         let path = scratch.0.join("maintenance");
-        let store = LocalStore::open(&path, true, &mut || true)
+        let store = LocalStore::open(&scratch.0, &path, true, &mut || true)
             .unwrap()
             .unwrap();
         symlink(&outside, path.join(STATE_FILE)).unwrap();
@@ -939,6 +988,6 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"preserve these bytes");
         let alias = scratch.0.join("alias");
         symlink(&path, &alias).unwrap();
-        assert!(LocalStore::open(&alias, true, &mut || true).is_err());
+        assert!(LocalStore::open(&scratch.0, &alias, true, &mut || true).is_err());
     }
 }

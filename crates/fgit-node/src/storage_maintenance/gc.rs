@@ -284,7 +284,7 @@ impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
             tombstone.candidate().horizons().latest(),
             tombstone.reason(),
         );
-        append_line_synced(&self.tombstone_log_path, &line)
+        append_line_synced(&self.node.storage_root, &self.tombstone_log_path, &line)
             .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)
     }
 
