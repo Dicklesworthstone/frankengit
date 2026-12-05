@@ -331,3 +331,204 @@ fn protection_read_interruption_remains_nonterminal_and_integrity_twins_stay_dis
         node.shutdown().unwrap();
     }
 }
+
+fn assert_interruption_not_integrity(label: &str, rendered: &str, allow_budget: bool) {
+    for forbidden in [
+        "AuthorityReceiptInvalid",
+        "EvidenceInvalid",
+        "EvidenceMissing",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "x2mv.4.51 acceptance 1 ({label}): interruption misclassified as {forbidden}: {rendered}"
+        );
+    }
+    let is_cancellation = rendered.contains("CancellationInProgress")
+        || rendered.contains("Cancelled")
+        || rendered.contains("Timeout")
+        || rendered.contains("DeadlineExceeded");
+    let is_budget = allow_budget && rendered.contains("ResourceBudgetExceeded");
+    assert!(
+        is_cancellation || is_budget,
+        "x2mv.4.51 acceptance 1 ({label}): expected cancellation/budget refusal, got: {rendered}"
+    );
+}
+
+#[test]
+fn named_deadline_expired_operations_surface_cancellation_not_integrity_refusals() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = ScratchDirectory::new();
+        let config = test_config(scratch.path().to_path_buf()).with_object_format(format);
+        let (mut node, _) = OneNode::init(config).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let expired_context = || {
+            let ctx = node.request_context();
+            ctx.authority()
+                .set_native_cx(node.runtime.request_cx_with_budget(
+                    ClassLimits::finite(Duration::ZERO, 1_000, 1_000).at(node.runtime.now()),
+                ));
+            ctx
+        };
+        let principal = PrincipalId::from_bytes([0x41; 16]);
+        let session = |key: &[u8]| {
+            crate::LoopbackReceiveSession::authenticated(
+                principal,
+                crate::IdempotencyKey::new(key.to_vec()).unwrap(),
+            )
+        };
+
+        // 1. Branch lifecycle operation (treefs_workspace::branches) under expired deadline
+        let target_oid = GitOid::from_hex(
+            format,
+            &"11".repeat(if format == GitHashAlgorithm::Sha1 {
+                20
+            } else {
+                32
+            }),
+        )
+        .unwrap();
+        let branch_cmd = [fgit_authority::RefCommand {
+            name: RefName::try_new(b"refs/heads/expired-branch").unwrap(),
+            expected_old: fgit_authority::ExpectedOld::Absent,
+            proposed_new: fgit_authority::ProposedNew::Update(target_oid),
+            force: false,
+        }];
+        let expired = expired_context();
+        let branch_err = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &expired,
+                &session(b"x2mv-4-51-branch-expired"),
+                &branch_cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        assert_interruption_not_integrity("branch_lifecycle", &format!("{branch_err:?}"), true);
+        let live_branch_err = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &node.request_context(),
+                &session(b"x2mv-4-51-branch-expired"),
+                &branch_cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(live_branch_err, crate::NodeWorkspaceRefusal::RefUnavailable),
+            "control twin: live deadline reaches closure validation cleanly, got {live_branch_err:?}"
+        );
+
+        // 2. Receive-session admission projection under expired deadline + live permitted twin
+        let receive_session = session(b"x2mv-4-51-receive-expired");
+        let admission_ctx = AdmissionContext {
+            head_key: node.head_key.clone(),
+            tenant_id: node.tenant_id,
+            repository_id: node.repository_id,
+            principal_id: principal,
+            idempotency_key: receive_session
+                .authenticated_session()
+                .unwrap()
+                .client_idempotency_key()
+                .clone(),
+            object_format: format,
+        };
+        let live = node.request_context();
+        let selected = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&live))
+            .unwrap();
+        let projection = node.durable_admission_projection(&admission_ctx).unwrap();
+        let expired = expired_context();
+        let snapshot_err = node
+            .runtime()
+            .block_on(fgit_admission::AsyncAdmissionProjection::snapshot_async(
+                &projection,
+                &node.authority,
+                expired.authority(),
+                selected.basis(),
+                selected.authenticated(),
+            ))
+            .unwrap_err();
+        assert_interruption_not_integrity(
+            "receive_projection_snapshot",
+            &format!("{snapshot_err:?}"),
+            true,
+        );
+        let live_snapshot = node
+            .runtime()
+            .block_on(fgit_admission::AsyncAdmissionProjection::snapshot_async(
+                &projection,
+                &node.authority,
+                live.authority(),
+                selected.basis(),
+                selected.authenticated(),
+            ))
+            .expect("permitted twin: live receive projection snapshot succeeds");
+        assert!(live_snapshot.refs.is_empty());
+
+        // 3. Review-protection admission (initial_commit / protection) under expired deadline + live twin
+        let command = fgit_forge::event::protection::ProtectionCommand {
+            expected_version: fgit_forge::ExpectedVersion::NewStream,
+            expected_epoch: fgit_types::PolicyEpoch::FIRST,
+            protection: fgit_forge::event::protection::ReviewProtection {
+                ref_policy: None,
+                administrators: vec![principal],
+                branches: vec![fgit_forge::event::protection::ProtectedBranch {
+                    path_reviews: Vec::new(),
+                    required_candidate_checks: Vec::new(),
+                    require_merge_queue: false,
+                    required_approvals: 1,
+                    required_checks: Vec::new(),
+                    name: RefName::try_new(b"refs/heads/main").unwrap(),
+                    reviewers: vec![PrincipalId::from_bytes([0x43; 16])],
+                }],
+            },
+        };
+        let expired = expired_context();
+        let protection_budget_err = node
+            .runtime()
+            .block_on(node.admit_review_protection_durable_in(
+                &expired,
+                &session(b"x2mv-4-51-protection-expired"),
+                &command,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        assert_interruption_not_integrity(
+            "review_protection_deadline",
+            &format!("{protection_budget_err:?}"),
+            true,
+        );
+        let cancelled = node.request_context();
+        cancelled.authority().cancel();
+        let protection_cancel_err = node
+            .runtime()
+            .block_on(node.admit_review_protection_durable_in(
+                &cancelled,
+                &session(b"x2mv-4-51-protection-expired"),
+                &command,
+                AdmissionLimits::default(),
+            ))
+            .unwrap_err();
+        assert_interruption_not_integrity(
+            "review_protection_cancel",
+            &format!("{protection_cancel_err:?}"),
+            false,
+        );
+        let live_protection = node
+            .runtime()
+            .block_on(node.admit_review_protection_durable_in(
+                &live,
+                &session(b"x2mv-4-51-protection-expired"),
+                &command,
+                AdmissionLimits::default(),
+            ))
+            .expect("permitted twin: retrying same key with live deadline commits");
+        assert!(matches!(
+            live_protection.1.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ));
+
+        node.shutdown().unwrap();
+    }
+}
