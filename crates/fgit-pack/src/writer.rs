@@ -1493,8 +1493,10 @@ pub trait PackEntryEncoder {
         emit: &mut dyn FnMut(&[u8]) -> Result<(), PackWriteError>,
     ) -> Result<DeflateReceipt, PackWriteError>;
 
-    /// Encodes a payload for an already verified native object. The default
-    /// preserves custom encoders; memoizing encoders also bind this identity.
+    /// Encodes the full body of an already verified native canonical object
+    /// (never a delta program). The default preserves custom encoders;
+    /// memoizing encoders key whole objects by this verified identity and
+    /// exact length without re-hashing `input`.
     fn encode_object_entry(
         &mut self,
         _id: ObjectId,
@@ -1890,7 +1892,7 @@ fn emit_planned_entry<S: PackArtifactSink>(
                 .try_reserve(1)
                 .map_err(|_| PackError::AllocationFailed { requested: 1 })?;
             offsets.push(offset);
-            let payload = match entry.delta.as_ref() {
+            let receipt = match entry.delta.as_ref() {
                 Some(delta) => {
                     match delta.base {
                         PlannedDeltaBase::Pack(base_index) => {
@@ -1908,20 +1910,27 @@ fn emit_planned_entry<S: PackArtifactSink>(
                             emitter.emit_hashed(base.as_bytes())?;
                         }
                     }
-                    delta.program.as_slice()
+                    // Delta programs have no object ID; encode_entry keys them
+                    // by exact payload bytes in a namespace disjoint from whole objects.
+                    encoder.encode_entry(delta.program.as_slice(), deadline, &mut |bytes| {
+                        emitter.emit_hashed(bytes)
+                    })?
                 }
                 None => {
                     emitter.emit_hashed(&encode_entry_header(
                         entry.object.object_type.type_code(),
                         entry.object.body.len(),
                     )?)?;
-                    entry.object.body.as_slice()
+                    // Full canonical objects were verified by PackPlanner; key
+                    // by verified native object ID without re-hashing the body.
+                    encoder.encode_object_entry(
+                        entry.object.id,
+                        entry.object.body.as_slice(),
+                        deadline,
+                        &mut |bytes| emitter.emit_hashed(bytes),
+                    )?
                 }
             };
-            let receipt =
-                encoder.encode_object_entry(entry.object.id, payload, deadline, &mut |bytes| {
-                    emitter.emit_hashed(bytes)
-                })?;
             Ok((receipt, entry.delta.is_some()))
         }
     }
@@ -2300,24 +2309,22 @@ impl<'limits> DeltaSelector<'limits> {
         let profile = self.profile;
         let limits = self.limits;
         let max_delta_fanout = limits.max_delta_fanout;
-        let window = &self.window;
-        let indexes = &mut self.indexes;
         checkpoint(deadline)?;
-        let window_start = window.start;
+        let window_start = self.window.start;
         // The candidates the window offers, nearest first, with the chain depth
         // a delta against each would have.
-        let offered = window.len() - window_start;
+        let offered = self.window.len() - window_start;
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         candidates
             .try_reserve(offered)
             .map_err(|_| PackError::AllocationFailed { requested: offered })?;
-        for base_index in (window_start..window.len()).rev() {
+        for base_index in (window_start..self.window.len()).rev() {
             checkpoint(deadline)?;
-            let base = window.get(base_index);
+            let base = self.window.get(base_index);
             if base.object.object_type != object.object_type {
                 continue;
             }
-            if window.fanout(base_index) >= max_delta_fanout {
+            if self.window.fanout(base_index) >= max_delta_fanout {
                 continue;
             }
             let base_depth = base.delta.as_ref().map_or(0, PlannedDelta::depth);
@@ -2359,62 +2366,36 @@ impl<'limits> DeltaSelector<'limits> {
             let scans = allowance - thin.len();
             if candidates.len() > scans {
                 if profile.delta_search == DeltaSearch::IndexedBlocks {
-                    candidates = rank_for_budget(
-                        &candidates,
-                        &object.body,
-                        window,
-                        indexes,
-                        profile.delta_window,
-                        limits,
-                        deadline,
-                    )?;
+                    candidates = self.rank_for_budget(&candidates, object, deadline)?;
                 }
                 candidates.truncate(scans);
             }
         }
         // Every index this decision scans, then one live set over all of them
-        // (frankengit-sctx). Indexes are a cache, so building them first
-        // changes no decision.
-        let mut thin_indexes: Vec<Option<BaseDeltaIndex>> = Vec::new();
-        thin_indexes
-            .try_reserve_exact(thin.len())
-            .map_err(|_| PackError::AllocationFailed {
-                requested: thin.len(),
-            })?;
-        let mut live = None;
-        if profile.delta_search == DeltaSearch::IndexedBlocks {
-            for &position in &thin {
-                thin_indexes.push(BaseDeltaIndex::build(
-                    &external.objects[position].body,
-                    limits,
-                    deadline,
-                )?);
-            }
-            for &(base_index, _) in &candidates {
-                ensure_index(
-                    indexes,
-                    base_index,
-                    &window.get(base_index).object.body,
-                    profile.delta_window,
-                    limits,
-                    deadline,
-                )?;
-            }
-            let mut scanned: Vec<&BaseDeltaIndex> = thin_indexes.iter().flatten().collect();
-            scanned.extend(
-                candidates
-                    .iter()
-                    .filter_map(|&(base_index, _)| cached_index(indexes, base_index)),
-            );
-            // One scan gains nothing from a pass that costs about as much.
-            if scanned.len() >= 2 {
-                live = LivePositions::build(&object.body, &scanned, deadline)?;
-            }
-        } else {
-            thin_indexes.resize_with(thin.len(), || None);
+        // (frankengit-sctx). Indexes are a cache, so deferring their build
+        // until the first computation-cache miss preserves every decision while
+        // avoiding wasted index/filter work on warm hits.
+        let cache = self.cache.as_deref();
+        let cache_fingerprint = self.cache_fingerprint;
+        let window = &self.window;
+        let mut search = LazyDeltaSearch {
+            profile,
+            limits,
+            object_body: &object.body,
+            thin: &thin,
+            external,
+            candidates: &candidates,
+            window,
+            indexes: &mut self.indexes,
+            thin_indexes: Vec::new(),
+            live: None,
+            prepared: false,
+        };
+        if cache.is_none() {
+            search.prepare(deadline)?;
         }
         let mut selected: Option<PlannedDelta> = None;
-        for (position, index) in thin.into_iter().zip(&thin_indexes) {
+        for (thin_slot, &position) in thin.iter().enumerate() {
             let base = &external.objects[position];
             // A REF_DELTA also carries the base ID, and every client-held base
             // it names is one more object stock git appends to the stored pack
@@ -2427,20 +2408,21 @@ impl<'limits> DeltaSelector<'limits> {
                 })
                 .saturating_sub(base.id.as_bytes().len());
             checkpoint(deadline)?;
-            let compute = |deadline: &mut D| {
+            let mut compute = |deadline: &mut D| {
+                search.prepare(deadline)?;
                 make_delta_program_with(
                     &base.body,
                     &object.body,
                     profile.delta_search,
-                    index.as_ref(),
-                    live.as_ref(),
+                    search.thin_indexes[thin_slot].as_ref(),
+                    search.live.as_ref(),
                     bound,
                     deadline,
                 )
             };
-            let program = match &self.cache {
+            let program = match cache {
                 Some(cache) => cache.delta(
-                    &self.cache_fingerprint,
+                    &cache_fingerprint,
                     base.id,
                     object.id,
                     bound,
@@ -2466,12 +2448,8 @@ impl<'limits> DeltaSelector<'limits> {
                 });
             }
         }
-        for (base_index, depth) in candidates {
+        for &(base_index, depth) in &candidates {
             let base = window.get(base_index);
-            let index = match profile.delta_search {
-                DeltaSearch::PrefixSuffix => None,
-                DeltaSearch::IndexedBlocks => cached_index(indexes, base_index),
-            };
             // A candidate replaces the current choice only when strictly
             // shorter (candidates are visited nearest-first -- best-probed
             // first under a binding budget -- so an equal length never wins
@@ -2482,20 +2460,25 @@ impl<'limits> DeltaSelector<'limits> {
                 current.effective_len().min(object.body.len())
             });
             checkpoint(deadline)?;
-            let compute = |deadline: &mut D| {
+            let mut compute = |deadline: &mut D| {
+                search.prepare(deadline)?;
+                let index = match profile.delta_search {
+                    DeltaSearch::PrefixSuffix => None,
+                    DeltaSearch::IndexedBlocks => cached_index(search.indexes, base_index),
+                };
                 make_delta_program_with(
                     &base.object.body,
                     &object.body,
                     profile.delta_search,
                     index,
-                    live.as_ref(),
+                    search.live.as_ref(),
                     bound,
                     deadline,
                 )
             };
-            let program = match &self.cache {
+            let program = match cache {
                 Some(cache) => cache.delta(
-                    &self.cache_fingerprint,
+                    &cache_fingerprint,
                     base.object.id,
                     object.id,
                     bound,
@@ -2528,6 +2511,123 @@ impl<'limits> DeltaSelector<'limits> {
             }
         }
         Ok(selected)
+    }
+
+    /// Orders candidates for a budget that cannot scan them all.
+    ///
+    /// Each candidate is scored by [`probe_score`]; a candidate the probe finds
+    /// nothing in is dropped, and the rest are ordered by score, the nearer
+    /// candidate first on a tie. The order is total and depends only on bytes.
+    fn rank_for_budget<D: Deadline>(
+        &mut self,
+        candidates: &[(usize, usize)],
+        target: &CanonicalPackObject,
+        deadline: &mut D,
+    ) -> Result<Vec<(usize, usize)>, PackWriteError> {
+        let mut scored: Vec<(usize, usize, usize, usize)> = Vec::new();
+        scored
+            .try_reserve(candidates.len())
+            .map_err(|_| PackError::AllocationFailed {
+                requested: candidates.len(),
+            })?;
+        let cache = self.cache.as_deref();
+        let cache_fingerprint = self.cache_fingerprint;
+        let window_limit = self.profile.delta_window;
+        let limits = self.limits;
+        let entries = &self.window;
+        let indexes = &mut self.indexes;
+        for (nearness, &(base_index, depth)) in candidates.iter().enumerate() {
+            let base_entry = entries.get(base_index);
+            let base = &base_entry.object.body;
+            let mut compute = |deadline: &mut D| {
+                Ok(
+                    match ensure_index(indexes, base_index, base, window_limit, limits, deadline)? {
+                        Some(index) => probe_score(index, base, &target.body, deadline)?,
+                        None => 0,
+                    },
+                )
+            };
+            let score = match cache {
+                Some(cache) => cache.probe_score(
+                    &cache_fingerprint,
+                    base_entry.object.id,
+                    target.id,
+                    deadline,
+                    compute,
+                )?,
+                None => compute(deadline)?,
+            };
+            if score > 0 {
+                scored.push((score, nearness, base_index, depth));
+            }
+        }
+        scored.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+        Ok(scored
+            .into_iter()
+            .map(|(_, _, base_index, depth)| (base_index, depth))
+            .collect())
+    }
+}
+
+/// Deferred per-decision search structures built at most once, on the first
+/// computation-cache miss (or eagerly when no computation cache is attached).
+struct LazyDeltaSearch<'a> {
+    profile: PackWriteProfile,
+    limits: &'a PackLimits,
+    object_body: &'a [u8],
+    thin: &'a [usize],
+    external: &'a ExternalBases,
+    candidates: &'a [(usize, usize)],
+    window: &'a DeltaWindow,
+    indexes: &'a mut VecDeque<(usize, Option<BaseDeltaIndex>)>,
+    thin_indexes: Vec<Option<BaseDeltaIndex>>,
+    live: Option<LivePositions>,
+    prepared: bool,
+}
+
+impl LazyDeltaSearch<'_> {
+    fn prepare(&mut self, deadline: &mut impl Deadline) -> Result<(), PackWriteError> {
+        if self.prepared {
+            return Ok(());
+        }
+        self.thin_indexes
+            .try_reserve_exact(self.thin.len())
+            .map_err(|_| PackError::AllocationFailed {
+                requested: self.thin.len(),
+            })?;
+        if self.profile.delta_search == DeltaSearch::IndexedBlocks {
+            for &position in self.thin {
+                self.thin_indexes.push(BaseDeltaIndex::build(
+                    &self.external.objects[position].body,
+                    self.limits,
+                    deadline,
+                )?);
+            }
+            for &(base_index, _) in self.candidates {
+                ensure_index(
+                    self.indexes,
+                    base_index,
+                    &self.window.get(base_index).object.body,
+                    self.profile.delta_window,
+                    self.limits,
+                    deadline,
+                )?;
+            }
+            let mut scanned: Vec<&BaseDeltaIndex> = self.thin_indexes.iter().flatten().collect();
+            scanned.extend(
+                self.candidates
+                    .iter()
+                    .filter_map(|&(base_index, _)| cached_index(self.indexes, base_index)),
+            );
+            // One scan gains nothing from a pass that costs about as much.
+            if scanned.len() >= 2 {
+                self.live = LivePositions::build(self.object_body, &scanned, deadline)?;
+            }
+        } else {
+            self.thin_indexes.resize_with(self.thin.len(), || None);
+        }
+        self.prepared = true;
+        Ok(())
     }
 }
 
@@ -2567,43 +2667,6 @@ fn cached_index(
         .iter()
         .find(|(cached, _)| *cached == base_index)
         .and_then(|(_, built)| built.as_ref())
-}
-
-/// Orders candidates for a budget that cannot scan them all.
-///
-/// Each candidate is scored by [`probe_score`]; a candidate the probe finds
-/// nothing in is dropped, and the rest are ordered by score, the nearer
-/// candidate first on a tie. The order is total and depends only on bytes.
-fn rank_for_budget(
-    candidates: &[(usize, usize)],
-    target: &[u8],
-    entries: &DeltaWindow,
-    indexes: &mut VecDeque<(usize, Option<BaseDeltaIndex>)>,
-    window: usize,
-    limits: &PackLimits,
-    deadline: &mut impl Deadline,
-) -> Result<Vec<(usize, usize)>, PackWriteError> {
-    let mut scored: Vec<(usize, usize, usize, usize)> = Vec::new();
-    scored
-        .try_reserve(candidates.len())
-        .map_err(|_| PackError::AllocationFailed {
-            requested: candidates.len(),
-        })?;
-    for (nearness, &(base_index, depth)) in candidates.iter().enumerate() {
-        let base = &entries.get(base_index).object.body;
-        let score = match ensure_index(indexes, base_index, base, window, limits, deadline)? {
-            Some(index) => probe_score(index, base, target, deadline)?,
-            None => 0,
-        };
-        if score > 0 {
-            scored.push((score, nearness, base_index, depth));
-        }
-    }
-    scored.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    Ok(scored
-        .into_iter()
-        .map(|(_, _, base_index, depth)| (base_index, depth))
-        .collect())
 }
 
 /// Target samples a binding budget probes per candidate.

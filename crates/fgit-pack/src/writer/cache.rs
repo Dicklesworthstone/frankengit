@@ -3,10 +3,10 @@
 //! objects before consulting this accelerator.
 
 use super::{
-    BTreeMap, CanonicalBlobReader, DELTA_INDEX_BLOCK_BYTES, DELTA_MAX_MATCH_CHAIN, Deadline,
-    DeflateLimits, DeflateReceipt, DeterministicPackEncoder, DigestHasher,
-    ENCODER_INPUT_CHUNK_BYTES, ObjectId, PackEntryEncoder, PackLimits, PackWriteError,
-    PackWriteProfile, Sha256Hasher, checkpoint,
+    BTreeMap, CanonicalBlobReader, DELTA_INDEX_BLOCK_BYTES, DELTA_MAX_MATCH_CHAIN,
+    DELTA_PROBE_SAMPLES, Deadline, DeflateLimits, DeflateReceipt, DeterministicPackEncoder,
+    DigestHasher, ENCODER_INPUT_CHUNK_BYTES, ObjectId, PackEntryEncoder, PackLimits,
+    PackWriteError, PackWriteProfile, Sha256Hasher, checkpoint,
 };
 use std::sync::{Arc, Mutex};
 
@@ -109,6 +109,7 @@ struct Entry {
 enum Value {
     Compressed { receipt: DeflateReceipt, work: u64 },
     Delta { present: bool },
+    Probe { score: usize },
 }
 
 impl Entry {
@@ -139,6 +140,9 @@ impl Entry {
             Value::Delta { present } => {
                 Ok(self.chunks.is_empty() && (present || self.payload.is_empty()))
             }
+            Value::Probe { score } => Ok(self.chunks.is_empty()
+                && self.payload.is_empty()
+                && score <= DELTA_PROBE_SAMPLES),
         }
     }
 
@@ -388,7 +392,7 @@ impl PackComputationCache {
                 Value::Compressed { .. } => {
                     state.stats.compression_hits = state.stats.compression_hits.saturating_add(1);
                 }
-                Value::Delta { .. } => {
+                Value::Delta { .. } | Value::Probe { .. } => {
                     state.stats.delta_hits = state.stats.delta_hits.saturating_add(1);
                 }
             }
@@ -461,6 +465,39 @@ impl PackComputationCache {
         }
         Ok(program)
     }
+
+    pub(super) fn probe_score<D: Deadline + ?Sized>(
+        &self,
+        fingerprint: &[u8; 32],
+        base: ObjectId,
+        target: ObjectId,
+        deadline: &mut D,
+        compute: impl FnOnce(&mut D) -> Result<usize, PackWriteError>,
+    ) -> Result<usize, PackWriteError> {
+        if self.max_bytes < ENTRY_OVERHEAD {
+            return compute(deadline);
+        }
+        let mut hash = Sha256Hasher::new();
+        hash.update(CACHE_VERSION);
+        hash.update(b"probe\0");
+        hash.update(fingerprint);
+        hash.update(&[base.as_bytes().len() as u8]);
+        hash.update(base.as_bytes());
+        hash.update(target.as_bytes());
+        let key = hash.finish();
+        if let Some(entry) = self.lookup(&key, deadline)?
+            && let Value::Probe { score } = entry.value
+        {
+            return Ok(score);
+        }
+        let score = compute(deadline)?;
+        if score <= DELTA_PROBE_SAMPLES
+            && let Some(reservation) = self.reserve(ENTRY_OVERHEAD)
+        {
+            reservation.insert(key, Value::Probe { score }, deadline)?;
+        }
+        Ok(score)
+    }
 }
 
 pub(super) fn delta_fingerprint(profile: PackWriteProfile, limits: &PackLimits) -> [u8; 32] {
@@ -471,16 +508,20 @@ pub(super) fn delta_fingerprint(profile: PackWriteProfile, limits: &PackLimits) 
     hash.update(format!("{profile:?}/{limits:?}").as_bytes());
     hash.update(&(DELTA_INDEX_BLOCK_BYTES as u64).to_be_bytes());
     hash.update(&(DELTA_MAX_MATCH_CHAIN as u64).to_be_bytes());
+    hash.update(&(DELTA_PROBE_SAMPLES as u64).to_be_bytes());
     hash.finish()
 }
 
 /// The ordinary deterministic encoder with bounded per-entry memoization.
 ///
-/// Keys bind the verified native identity (when called by the pack writer),
-/// the EXACT payload bytes, full frozen profile, and every encoder limit.
-/// A changed work ceiling is therefore a miss and runs the original encoder,
-/// preserving its refusal code and observed count. Successful hits retain
-/// the original work charge and check cancellation between output chunks.
+/// Whole canonical objects (`encode_object_entry`) are keyed by their verified
+/// native identity, byte length, full frozen profile, and every encoder limit
+/// without re-hashing the uncompressed body. Delta programs and unkeyed slices
+/// (`encode_entry`) bind the exact payload SHA-256 digest in a disjoint key
+/// namespace. A changed work ceiling is therefore a miss and runs the original
+/// encoder, preserving its refusal code and observed count. Successful hits
+/// verify the cached entry's length and checksum, retain the original work
+/// charge, and check cancellation between output chunks.
 #[derive(Debug)]
 pub struct MemoizedPackEncoder {
     encoder: DeterministicPackEncoder,
@@ -549,24 +590,32 @@ impl MemoizedPackEncoder {
             hash.update(&(ENCODER_INPUT_CHUNK_BYTES as u64).to_be_bytes());
             match identity {
                 Some(id) => {
+                    // Whole canonical objects are already verified against
+                    // their native Git object ID by PackPlanner; key by
+                    // (profile, limits, id, exact byte length) without
+                    // re-hashing the uncompressed body on every warm hit.
                     hash.update(&[id.as_bytes().len() as u8]);
                     hash.update(id.as_bytes());
+                    hash.update(&(input.len() as u64).to_be_bytes());
                 }
-                None => hash.update(&[0]),
+                None => {
+                    hash.update(&[0]);
+                    // Delta payloads have no object ID and depend on the chosen
+                    // base; bind the exact payload bytes in a disjoint key space.
+                    let mut payload_hash = Sha256Hasher::new();
+                    for chunk in input.chunks(ENCODER_INPUT_CHUNK_BYTES) {
+                        checkpoint(deadline)?;
+                        payload_hash.update(chunk);
+                    }
+                    hash.update(&payload_hash.finish());
+                }
             }
-            // Delta payloads are distinct from their target's full object
-            // body, and from programs against another base. Bind the bytes.
-            let mut payload_hash = Sha256Hasher::new();
-            for chunk in input.chunks(ENCODER_INPUT_CHUNK_BYTES) {
-                checkpoint(deadline)?;
-                payload_hash.update(chunk);
-            }
-            hash.update(&payload_hash.finish());
             Some(hash.finish())
         };
         if let Some(key) = key
             && let Some(entry) = self.cache.lookup(&key, deadline)?
             && let Value::Compressed { receipt, work } = entry.value
+            && receipt.input_bytes == input.len()
         {
             let mut position = 0;
             for length in &entry.chunks {
