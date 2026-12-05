@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Contested writes and concurrent additive comments on one persisted HTTP node.
+"""Contested writes and concurrent additive comments/labels on one persisted HTTP node.
 
-x2mv.4.27 acceptance 3. Eight stock git clients push distinct children of
-one base to refs/heads/main while eight HTTP clients edit issue #1 at the same
-expected version, all released by one barrier. A second barrier releases eight
-append-comment requests against that same issue, with distinct actors and keys
-and no expected versions. Strict edits and additive comments repeat their exact
-requests before and after a server restart. The campaign records facts and
-prints one JSON summary; scripts/e2e/suites/node/concurrent_writers.sh
+x2mv.4.27 acceptance 3 and x2mv.4.39 acceptance 1 & 3. Eight stock git clients
+push distinct children of one base to refs/heads/main while eight HTTP clients
+edit issue #1 at the same expected version, all released by one barrier. A
+second barrier releases eight append-comment requests and a third barrier
+releases eight add-labels requests against that same issue, with distinct
+actors and keys and no expected versions. Strict edits and additive intents
+repeat their exact requests before and after a server restart. The campaign
+records facts and prints one JSON summary; scripts/e2e/suites/node/concurrent_writers.sh
 asserts each property under its own acceptance ID.
 """
 
@@ -183,7 +184,13 @@ def exercise(fg: str, git: str, root: Path) -> dict:
                    fields={"body": f"Appended by writer {writer}"},
                    key=f"concurrent-comment-{writer}")
 
-    def comment_receipt(response, index: int) -> dict:
+    def add_label(url: str, index: int):
+        writer = PUSHERS + index
+        return api(url, "/api/v1/issues/1/add-labels", tokens[writer],
+                   fields={"label": f"calm-label-{index:02d}"},
+                   key=f"concurrent-label-{writer}")
+
+    def additive_receipt(response, index: int, expected_action: str, expected_profile: str | None = None) -> dict:
         status, body = response
         try:
             value = json.loads(body)
@@ -195,7 +202,8 @@ def exercise(fg: str, git: str, root: Path) -> dict:
         if (value.get("schema_version") != 1 or value.get("tenant_id") != TENANT
                 or value.get("repository_id") != REPOSITORY or value.get("number") != 1
                 or value.get("principal_id") != principal(PUSHERS + index + 1)
-                or value.get("action") != "append-comment"
+                or value.get("action") != expected_action
+                or (expected_profile is not None and value.get("command_profile") != expected_profile)
                 or value.get("expected_version", "missing") is not None
                 or not isinstance(value.get("tx_id"), str) or not value["tx_id"]
                 or outcome not in ("committed", "refused")
@@ -203,6 +211,12 @@ def exercise(fg: str, git: str, root: Path) -> dict:
             return {}
         record = "repository_commit_id" if outcome == "committed" else "refusal_record_id"
         return value if isinstance(value.get(record), str) and value[record] else {}
+
+    def comment_receipt(response, index: int) -> dict:
+        return additive_receipt(response, index, "append-comment")
+
+    def label_receipt(response, index: int) -> dict:
+        return additive_receipt(response, index, "add-labels", "issue.add-labels.v1")
 
     def issue_observation(response) -> tuple:
         status, body = response
@@ -319,6 +333,40 @@ def exercise(fg: str, git: str, root: Path) -> dict:
         summary["comments_unchanged_by_retries"] = issue_observation(
             api(url, "/api/v1/issues/1?limit=100", admin)) == comment_history
 
+        # Second CALM additive barrier: eight distinct labels added concurrently
+        # with no expected_version. All eight must commit without 409s and retry
+        # byte-identically before and after restart.
+        label_barrier = threading.Barrier(ISSUE_EDITORS)
+        def label_contest(index: int):
+            label_barrier.wait(timeout=120)
+            started = time.monotonic()
+            reply = add_label(url, index)
+            return (index, reply, time.monotonic() - started)
+        with ThreadPoolExecutor(max_workers=ISSUE_EDITORS) as pool:
+            label_results = list(pool.map(label_contest, range(ISSUE_EDITORS)))
+        (root / "labels.json").write_text(json.dumps(
+            [{"client": index, "status": reply[0], "output": reply[1], "seconds": seconds}
+             for index, reply, seconds in label_results], indent=1))
+        label_receipts = [label_receipt(reply, index) for index, reply, _ in label_results]
+        summary["label_committed"] = sum(r.get("outcome") == "committed" for r in label_receipts)
+        summary["label_refused"] = sum(r.get("outcome") == "refused" for r in label_receipts)
+        summary["label_unknown"] = sum(not r for r in label_receipts)
+        summary["label_transactions_unique"] = len({r.get("tx_id") for r in label_receipts if r}) == ISSUE_EDITORS
+        summary["slowest_label_s"] = round(max(seconds for _, _, seconds in label_results), 3)
+        label_history = issue_observation(api(url, "/api/v1/issues/1?limit=100", admin))
+        labeled_issue, labeled_events = label_history
+        expected_labels = [f"calm-label-{index:02d}" for index in range(ISSUE_EDITORS)]
+        summary["issue_version_after_labels"] = labeled_issue["version"]
+        summary["issue_events_after_labels"] = len(labeled_events)
+        summary["issue_labels_exact"] = sorted(labeled_issue["labels"]) == expected_labels
+        summary["labels_preserve_issue_fields"] = all(
+            labeled_issue[field] == current[field] for field in ("title", "body", "comments", "state", "assignees"))
+        label_retries = [add_label(url, index) for index, _, _ in label_results]
+        summary["label_retries_identical"] = all(
+            retry == reply for retry, (_, reply, _) in zip(label_retries, label_results))
+        summary["labels_unchanged_by_retries"] = issue_observation(
+            api(url, "/api/v1/issues/1?limit=100", admin)) == label_history
+
         # Exact retries before restart: each client repeats its command. A
         # terminal original must replay byte-identically; an original with
         # no reported outcome must now resolve to a terminal one.
@@ -347,12 +395,17 @@ def exercise(fg: str, git: str, root: Path) -> dict:
     with serve(fg, node, root, grants, 2) as url:
         summary["main_survives_restart"] = remote_main(url) == winning_tip is not None
         summary["issue_survives_restart"] = issue_observation(
-            api(url, "/api/v1/issues/1?limit=100", admin)) == comment_history
+            api(url, "/api/v1/issues/1?limit=100", admin)) == label_history
         comment_retries = [append_comment(url, index) for index, _, _ in comments]
         summary["comment_retries_identical_after_restart"] = all(
             retry == reply for retry, (_, reply, _) in zip(comment_retries, comments))
         summary["comments_unchanged_after_restart_retries"] = issue_observation(
-            api(url, "/api/v1/issues/1?limit=100", admin)) == comment_history
+            api(url, "/api/v1/issues/1?limit=100", admin)) == label_history
+        label_retries = [add_label(url, index) for index, _, _ in label_results]
+        summary["label_retries_identical_after_restart"] = all(
+            retry == reply for retry, (_, reply, _) in zip(label_retries, label_results))
+        summary["labels_unchanged_after_restart_retries"] = issue_observation(
+            api(url, "/api/v1/issues/1?limit=100", admin)) == label_history
         edit_retries = [edit(url, r[1]) for r in edits]
         summary["edit_retries_identical_after_restart"] = all(
             (retry[0], retry[1]) == (r[2], r[3])

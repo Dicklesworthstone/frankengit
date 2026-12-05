@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# e2e: contested writers and eight additive comments on one persisted HTTP node.
-# Bead: frankengit-root-doctrine-x2mv.4.27 (acceptance 2 and 3)
+# e2e: contested writers and concurrent additive comments/labels on one persisted HTTP node.
+# Beads: frankengit-root-doctrine-x2mv.4.27 (acceptance 2 and 3), frankengit-root-doctrine-x2mv.4.39 (acceptance 1 and 3)
 #
 # Eight stock git clients push distinct children of one base to
 # refs/heads/main while eight HTTP clients edit issue #1 at the same expected
 # version, all released by one barrier (scripts/e2e/concurrent_writers_smoke.py).
-# A second barrier releases eight append-comment requests on the same issue;
-# every comment must publish without a caller-supplied expected version.
-# Strict edits and additive comments repeat exactly before and after restart.
+# A second barrier releases eight append-comment requests and a third barrier
+# releases eight add-labels requests on the same issue; every additive CALM
+# intent must publish without a caller-supplied expected version.
+# Strict edits and additive intents repeat exactly before and after restart.
 # Checks exactly one winner per contested target, typed refusals for
 # the losers, no unknown outcomes, no duplicate publication, idempotent exact
 # retries on a persisted node, and (acceptance 2) that a reply lost after a
@@ -23,7 +24,7 @@ fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.27
 fge_context evidence_class e2e_binary_stock_client
 fge_context git_version "$(git --version)"
-fge_context non_claim 'One node, one host: 16 writers on two contested targets followed by 8 concurrent comments on the same issue; not a throughput, multi-node or hostile-network claim.'
+fge_context non_claim 'One node, one host: 16 writers on two contested targets followed by 8 concurrent comments and 8 concurrent additive label additions on the same issue; not a throughput, multi-node or hostile-network claim.'
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -43,6 +44,7 @@ field() {
 fge_context campaign_artifacts "$(field artifacts)"
 fge_context slowest_writer_s "$(field slowest_writer_s)"
 fge_context slowest_comment_s "$(field slowest_comment_s)"
+fge_context slowest_label_s "$(field slowest_label_s)"
 
 fge_assert_eq CW-010 1 "$(field push_winners)" 'exactly one of 8 concurrent pushes to refs/heads/main wins'
 fge_assert_eq CW-011 7 "$(field push_typed_refusals)" 'the other 7 pushes receive a typed report-status refusal'
@@ -76,6 +78,19 @@ fge_assert_eq CW-070 True "$(field comment_retries_identical)" 'each comment ret
 fge_assert_eq CW-071 True "$(field comments_unchanged_by_retries)" 'same-server retries append no duplicate comments'
 fge_assert_eq CW-072 True "$(field comment_retries_identical_after_restart)" 'comment retries after restart retain the original terminal replies'
 fge_assert_eq CW-073 True "$(field comments_unchanged_after_restart_retries)" 'post-restart retries preserve the exact canonical issue and comment history'
+# x2mv.4.39 CALM additive issue labels: 8 distinct labels added concurrently with zero 409s.
+fge_assert_eq CW-080 8 "$(field label_committed)" 'all 8 concurrent add-labels intents commit'
+fge_assert_eq CW-081 0 "$(field label_refused)" 'additive issue labels have no stale-version losers'
+fge_assert_eq CW-082 0 "$(field label_unknown)" 'each additive label returns its typed canonical terminal receipt'
+fge_assert_eq CW-083 True "$(field label_transactions_unique)" 'distinct additive labels retain distinct canonical transaction identities'
+fge_assert_eq CW-084 18 "$(field issue_version_after_labels)" 'eight additive labels advance the issue from version 10 to 18'
+fge_assert_eq CW-085 18 "$(field issue_events_after_labels)" 'history contains open, winning edit, eight comments, and eight label additions'
+fge_assert_eq CW-086 True "$(field issue_labels_exact)" 'canonical issue state contains all eight concurrently added labels'
+fge_assert_eq CW-087 True "$(field labels_preserve_issue_fields)" 'additive labels preserve winning title, body, comments, state and assignees'
+fge_assert_eq CW-090 True "$(field label_retries_identical)" 'each additive label retry returns its original receipt byte for byte'
+fge_assert_eq CW-091 True "$(field labels_unchanged_by_retries)" 'same-server label retries append no duplicate events'
+fge_assert_eq CW-092 True "$(field label_retries_identical_after_restart)" 'additive label retries after restart retain the original terminal replies'
+fge_assert_eq CW-093 True "$(field labels_unchanged_after_restart_retries)" 'post-restart label retries preserve exact canonical issue state'
 # Acceptance 2: a lost response after a successful CAS is recovered by key.
 fge_assert_eq CW-050 True "$(field planted_lost_reply_committed)" 'an edit whose client closed before reading its reply still commits'
 fge_assert_eq CW-051 True "$(field planted_lost_reply_logged)" 'the server records that the reply was lost after the canonical outcome'
