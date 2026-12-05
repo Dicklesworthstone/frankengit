@@ -238,6 +238,7 @@ pub(super) fn require_updates<E>(
     live: &mut impl FnMut() -> bool,
 ) -> Result<(), AncestryFailure<E>> {
     let mut work = maximum_work.min(MAX_ANCESTRY_WORK);
+    let mut proved = BTreeSet::new();
     for mapping in mappings {
         checkpoint(live)?;
         let target = *selected
@@ -252,6 +253,14 @@ pub(super) fn require_updates<E>(
             {
                 return Err(Refusal::TagChanged.into());
             }
+            continue;
+        }
+        // The spool and update policy are fixed for this request. A successful
+        // walk proves the same native tip/old pair for any branch destination.
+        // Keep the per-mapping work charge even when no spool read is needed.
+        let pair = (target, mapping.expected_old);
+        if proved.contains(&pair) {
+            charge(&mut work)?;
             continue;
         }
         let mut pending = BTreeSet::from([target]);
@@ -305,6 +314,7 @@ pub(super) fn require_updates<E>(
         if !found {
             return Err(Refusal::NonFastForward.into());
         }
+        proved.insert(pair);
     }
     checkpoint(live)?;
     Ok(())

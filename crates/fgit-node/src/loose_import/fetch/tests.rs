@@ -462,12 +462,12 @@ fn all_mappings_share_one_ancestry_budget_and_final_cancellation_wins() {
     ]);
     let objects = BTreeMap::from([(base, base_object), (tip, tip_object)]);
     assert!(matches!(
-        proof(&maps, &selected, &objects, 5, &mut || true),
+        proof(&maps, &selected, &objects, 3, &mut || true),
         Err(AncestryFailure::Refused(Refusal::WorkLimit))
     ));
-    proof(&maps, &selected, &objects, 6, &mut || true).unwrap();
+    proof(&maps, &selected, &objects, 4, &mut || true).unwrap();
     let polls = Cell::new(0usize);
-    proof(&maps, &selected, &objects, 6, &mut || {
+    proof(&maps, &selected, &objects, 4, &mut || {
         polls.set(polls.get() + 1);
         true
     })
@@ -475,12 +475,61 @@ fn all_mappings_share_one_ancestry_budget_and_final_cancellation_wins() {
     let final_poll = polls.get();
     polls.set(0);
     assert!(matches!(
-        proof(&maps, &selected, &objects, 6, &mut || {
+        proof(&maps, &selected, &objects, 4, &mut || {
             polls.set(polls.get() + 1);
             polls.get() < final_poll
         }),
         Err(AncestryFailure::Refused(Refusal::Cancelled))
     ));
     assert_eq!(polls.get(), final_poll);
-    proof(&maps, &selected, &objects, 6, &mut || true).unwrap();
+    proof(&maps, &selected, &objects, 4, &mut || true).unwrap();
+}
+
+#[test]
+fn identical_mapped_updates_walk_once_but_distinct_tips_and_old_ids_need_their_own_proofs() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (base, base_object) = commit(format, &[], "base");
+        let (tip, tip_object) = commit(format, &[base], "advance");
+        let (unrelated, unrelated_object) = commit(format, &[], "divergent");
+        let maps = [
+            mapping(b"refs/heads/main", b"refs/heads/a", Some(base)),
+            mapping(b"refs/heads/main", b"refs/remotes/origin/a", Some(base)),
+        ];
+        let selected = BTreeMap::from([
+            (maps[0].destination.clone(), tip),
+            (maps[1].destination.clone(), tip),
+        ]);
+        let objects = BTreeMap::from([
+            (base, base_object),
+            (tip, tip_object),
+            (unrelated, unrelated_object),
+        ]);
+        let mut reads = Vec::new();
+        require_fast_forwards(
+            &maps,
+            &selected,
+            &limits(format),
+            4,
+            |id| {
+                reads.push(id);
+                objects.get(&id).cloned().ok_or(id)
+            },
+            &mut || true,
+        )
+        .unwrap();
+        assert_eq!(reads, [tip, base]);
+
+        let mut different_old = maps.clone();
+        different_old[1].expected_old = Some(unrelated);
+        assert!(matches!(
+            proof(&different_old, &selected, &objects, 12, &mut || true),
+            Err(AncestryFailure::Refused(Refusal::NonFastForward))
+        ));
+        let mut different_tip = selected.clone();
+        different_tip.insert(maps[1].destination.clone(), unrelated);
+        assert!(matches!(
+            proof(&maps, &different_tip, &objects, 12, &mut || true),
+            Err(AncestryFailure::Refused(Refusal::NonFastForward))
+        ));
+    }
 }

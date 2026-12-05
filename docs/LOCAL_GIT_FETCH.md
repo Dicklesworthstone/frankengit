@@ -138,7 +138,10 @@ The default native-body ceiling remains 512 MiB.
 `--max-expanded-mib 1..16384` selects the existing bounded import profile.
 Packed-input, per-object, graph and ref limits remain independent. A single
 ancestry work allowance covers every mapping, so adding a mapping cannot
-renew the proof budget. A local or leading global `--timeout-secs` covers the
+renew the proof budget. Branch and tracking mappings with identical new and
+expected-old tips share a verified ancestry walk within that fetch. Each
+destination still consumes one work unit and carries its own expected-old check
+through admission. A local or leading global `--timeout-secs` covers the
 whole operation; when both are supplied the smaller ceiling wins. Source reads,
 proofs, private custody, admission and cooperative signal cancellation share
 the caller's original request context.
