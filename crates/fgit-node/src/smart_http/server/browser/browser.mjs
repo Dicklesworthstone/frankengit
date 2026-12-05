@@ -406,7 +406,13 @@ export function searchRows(reply) {
 export async function boundedJson(response, maximum = MAX_RESPONSE_BYTES, signal = null) {
   if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_RESPONSE_BYTES) throw new Error('Invalid response byte limit.');
   const declared = response.headers.get('Content-Length');
-  if (declared !== null && (declared.length > 20 || !/^(0|[1-9][0-9]*)$/.test(declared) || BigInt(declared) > BigInt(maximum))) {
+  // Fetch retains the wire length when a reverse proxy compresses the reply.
+  // Its body stream contains decoded bytes; only an identity length can bound
+  // or attest the size of that stream.
+  const encoded = (response.headers.get('Content-Encoding') ?? '').split(',')
+    .some(coding => coding.trim() !== '' && coding.trim().toLowerCase() !== 'identity');
+  if (declared !== null && (declared.length > 20 || !/^(0|[1-9][0-9]*)$/.test(declared) ||
+      (!encoded && BigInt(declared) > BigInt(maximum)))) {
     cancelSourceBody(response.body); throw new Error('Invalid or excessive API response length.');
   }
   if (!response.body) throw new Error('Empty API response.');
@@ -423,7 +429,7 @@ export async function boundedJson(response, maximum = MAX_RESPONSE_BYTES, signal
       if (count > maximum) throw new Error('API response exceeded the browser byte limit.');
       chunks.push(next.value);
     }
-    if (declared !== null && BigInt(declared) !== BigInt(count)) throw new Error('Truncated or inconsistent API response length.');
+    if (!encoded && declared !== null && BigInt(declared) !== BigInt(count)) throw new Error('Truncated or inconsistent API response length.');
     const bytes = new Uint8Array(count); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     signal?.throwIfAborted();
