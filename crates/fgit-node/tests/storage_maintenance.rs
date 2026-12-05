@@ -1464,3 +1464,91 @@ fn gc_runs_natively_async_without_nested_block_on_alongside_concurrent_reads() {
     assert_eq!(post_count, 3);
     node.shutdown().expect("shutdown");
 }
+
+#[test]
+fn gc_staging_lease_and_tombstone_hardening_reject_symlinks_and_preserve_live_acquire_race() {
+    let scratch = Scratch::new("gc-lease-hardening");
+    let (node, _) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
+    let staging_dir = scratch.0.join("staging-hardening");
+    fs::create_dir_all(&staging_dir).expect("create staging dir");
+
+    // 1. Rapid concurrent acquire/drop across threads exercises the Unix
+    //    unlink-before-unlock (dev, ino) verification loop: every acquired
+    //    lease MUST still exist as a regular on-disk file while held, and two
+    //    writers must never hold the same lease simultaneously.
+    let shared_dir = std::sync::Arc::new(staging_dir.clone());
+    let active_holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let dir = std::sync::Arc::clone(&shared_dir);
+        let holders = std::sync::Arc::clone(&active_holders);
+        handles.push(std::thread::spawn(move || {
+            let mut acquired = 0usize;
+            for _ in 0..40 {
+                match StagingLease::acquire(&dir, ".tmp-race-entry") {
+                    Ok(lease) => {
+                        let prev = holders.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(prev, 0, "two writers held the same StagingLease concurrently");
+                        let lease_file = dir.join(".lease..tmp-race-entry");
+                        assert!(
+                            fs::symlink_metadata(&lease_file)
+                                .is_ok_and(|m| m.file_type().is_file()),
+                            "acquired StagingLease must correspond to a live regular on-disk lease file"
+                        );
+                        std::thread::yield_now();
+                        holders.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        drop(lease);
+                        acquired += 1;
+                    }
+                    Err(StorageMaintenanceRefusal::InvalidQuery(_)) => {
+                        std::thread::yield_now();
+                    }
+                    Err(other) => panic!("unexpected staging lease error: {other}"),
+                }
+            }
+            acquired
+        }));
+    }
+    let total_acquired: usize = handles.into_iter().map(|h| h.join().expect("thread")).sum();
+    assert!(
+        total_acquired >= 4,
+        "expected multiple successful lease acquisitions"
+    );
+
+    // 2. Unix symlink hardening: StagingLease::acquire refuses a pre-planted
+    //    symlink at `.lease.<entry>`, and GC refuses a symlinked `tombstones.v1`
+    //    without touching the external target.
+    #[cfg(unix)]
+    {
+        let external = scratch.0.join("external-sentinel.txt");
+        fs::write(&external, b"do-not-touch").expect("write external sentinel");
+        let planted_lease = staging_dir.join(".lease..tmp-linked");
+        std::os::unix::fs::symlink(&external, &planted_lease).expect("symlink lease");
+        let err = StagingLease::acquire(&staging_dir, ".tmp-linked")
+            .expect_err("symlinked lease path must be refused");
+        assert!(matches!(err, StorageMaintenanceRefusal::InvalidQuery(_)));
+        assert_eq!(fs::read(&external).expect("read sentinel"), b"do-not-touch");
+        fs::remove_file(&planted_lease).expect("remove symlink lease");
+        // Permitted twin: regular path acquires cleanly.
+        let valid_lease =
+            StagingLease::acquire(&staging_dir, ".tmp-linked").expect("regular lease succeeds");
+        drop(valid_lease);
+
+        let tombstones_dir = node.maintenance_root();
+        fs::create_dir_all(&tombstones_dir).expect("create maintenance dir");
+        let tombstones_link = tombstones_dir.join("tombstones.v1");
+        std::os::unix::fs::symlink(&external, &tombstones_link).expect("symlink tombstones");
+        let gc_err = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect_err("symlinked tombstones.v1 must fail closed");
+        assert!(matches!(gc_err, StorageMaintenanceRefusal::InvalidQuery(_)));
+        fs::remove_file(&tombstones_link).expect("remove symlink tombstones");
+        // Permitted twin: absent/regular tombstones succeeds cleanly.
+        node.runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect("permitted twin without symlink tombstones succeeds");
+    }
+
+    node.shutdown().expect("shutdown");
+}

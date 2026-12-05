@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -54,6 +55,8 @@ use super::{
 use crate::{NodeRequestContext, OneNode};
 
 const MAX_GC_PHYSICAL_SCAN: usize = 65_536;
+const MAX_TOMBSTONE_STORE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LEASE_ACQUIRE_ATTEMPTS: usize = 8;
 const TOMBSTONE_STORE_HEADER: &str = "frankengit.gc_tombstone_store.v1";
 const TOMBSTONE_STORE_FILE: &str = "tombstones.v1";
 const LEASE_PREFIX: &str = ".lease.";
@@ -104,30 +107,7 @@ impl StagingLease {
             detail: e.to_string(),
         })?;
         let lease_file_path = staging_dir.join(format!("{LEASE_PREFIX}{entry_name}"));
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lease_file_path)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "open_staging_lease",
-                detail: e.to_string(),
-            })?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(StorageMaintenanceRefusal::InvalidQuery(
-                    "staging entry lease is already held by an active writer",
-                ));
-            }
-            Err(TryLockError::Error(err)) => {
-                return Err(StorageMaintenanceRefusal::Io {
-                    operation: "lock_staging_lease",
-                    detail: err.to_string(),
-                });
-            }
-        }
+        let lock_file = Self::open_and_lock_regular_lease(&lease_file_path)?;
         let protected_entry_path = staging_dir.join(entry_name);
         if let Ok(mut active) = active_node_staging_leases().lock() {
             active.insert(protected_entry_path.clone());
@@ -137,6 +117,100 @@ impl StagingLease {
             protected_entry_path,
             lock_file: Some(lock_file),
         })
+    }
+
+    fn open_and_lock_regular_lease(
+        lease_file_path: &Path,
+    ) -> Result<File, StorageMaintenanceRefusal> {
+        for _ in 0..MAX_LEASE_ACQUIRE_ATTEMPTS {
+            match fs::symlink_metadata(lease_file_path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "staging lease path must be a regular file, not a link or special file",
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "stat_staging_lease",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(lease_file_path)
+                .map_err(|e| StorageMaintenanceRefusal::Io {
+                    operation: "open_staging_lease",
+                    detail: e.to_string(),
+                })?;
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "staging entry lease is already held by an active writer",
+                    ));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "lock_staging_lease",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+            // On Unix, Drop unlinks `.lease.<entry>` before releasing the flock.
+            // Confirm the path still resolves to the exact regular inode we just
+            // locked; if a concurrent dropper unlinked it between open and lock,
+            // release and retry on the freshly created inode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fd_meta = lock_file
+                    .metadata()
+                    .map_err(|e| StorageMaintenanceRefusal::Io {
+                        operation: "stat_locked_staging_lease",
+                        detail: e.to_string(),
+                    })?;
+                if !fd_meta.file_type().is_file() {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "staging lease path must be a regular file, not a link or special file",
+                    ));
+                }
+                match fs::symlink_metadata(lease_file_path) {
+                    Ok(path_meta)
+                        if path_meta.file_type().is_file()
+                            && path_meta.dev() == fd_meta.dev()
+                            && path_meta.ino() == fd_meta.ino() =>
+                    {
+                        return Ok(lock_file);
+                    }
+                    Ok(path_meta) if !path_meta.file_type().is_file() => {
+                        return Err(StorageMaintenanceRefusal::InvalidQuery(
+                            "staging lease path must be a regular file, not a link or special file",
+                        ));
+                    }
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(StorageMaintenanceRefusal::Io {
+                            operation: "verify_staging_lease_path",
+                            detail: err.to_string(),
+                        });
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(lock_file);
+            }
+        }
+        Err(StorageMaintenanceRefusal::InvalidQuery(
+            "staging entry lease contended across bounded retry attempts",
+        ))
     }
 
     /// The protected staging entry path covered by this lease.
@@ -866,8 +940,23 @@ fn load_tombstone_store(
     path: &Path,
     format: GitHashAlgorithm,
 ) -> Result<BTreeMap<GitOid, PersistedTombstone>, StorageMaintenanceRefusal> {
-    let raw_bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(StorageMaintenanceRefusal::Io {
+                operation: "stat_tombstone_store",
+                detail: err.to_string(),
+            });
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_TOMBSTONE_STORE_BYTES {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ));
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => {
             return Err(StorageMaintenanceRefusal::Io {
@@ -876,6 +965,18 @@ fn load_tombstone_store(
             });
         }
     };
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_TOMBSTONE_STORE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|err| StorageMaintenanceRefusal::Io {
+            operation: "read_tombstone_store",
+            detail: err.to_string(),
+        })?;
+    if raw_bytes.len() as u64 > MAX_TOMBSTONE_STORE_BYTES {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "corrupt persisted GC tombstone store",
+        ));
+    }
     let raw = String::from_utf8(raw_bytes).map_err(|_| {
         StorageMaintenanceRefusal::InvalidQuery("corrupt persisted GC tombstone store")
     })?;
@@ -1039,9 +1140,17 @@ fn is_other_process_alive(_pid: u32) -> bool {
     false
 }
 
-/// Checks whether a file or directory currently has an OS advisory lock held by
+/// Checks whether a regular file currently has an OS advisory lock held by
 /// another open file description (in this process or another process).
+/// Refuses to open symlinks, FIFOs, sockets, or directories so a hostile entry
+/// cannot block or redirect GC.
 fn is_path_flock_held(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -1069,7 +1178,9 @@ fn is_staging_entry_protected(
     }
     // 2. Sibling OS flock lease file `.lease.<entry_name>`.
     let lease_path = staging_dir.join(format!("{LEASE_PREFIX}{name}"));
-    if lease_path.exists() && is_path_flock_held(&lease_path) {
+    if fs::symlink_metadata(&lease_path).is_ok_and(|meta| meta.file_type().is_file())
+        && is_path_flock_held(&lease_path)
+    {
         return true;
     }
     // 3. Direct OS flock held on the staging entry itself.
@@ -1153,7 +1264,10 @@ fn sweep_abandoned_staging(
             if removed.is_ok() {
                 freed = freed.saturating_add(bytes);
                 let stale_lease = staging_dir.join(format!("{LEASE_PREFIX}{name}"));
-                if stale_lease.exists() && !is_path_flock_held(&stale_lease) {
+                if fs::symlink_metadata(&stale_lease).is_ok()
+                    && !is_node_staging_lease_active(&path)
+                    && !is_path_flock_held(&stale_lease)
+                {
                     let _ = fs::remove_file(&stale_lease);
                 }
             }
@@ -1173,7 +1287,7 @@ fn sweep_abandoned_staging(
                         Ok(age) => age < min_age,
                         Err(_) => true,
                     });
-            if !target_path.exists()
+            if fs::symlink_metadata(&target_path).is_err()
                 && !within_min_age
                 && !is_node_staging_lease_active(&target_path)
                 && !is_path_flock_held(&lease_path)
@@ -1333,7 +1447,11 @@ fn sweep_superseded_derived_caches(
         }
         let mut has_legacy_kept_gen = false;
         for (_name, path) in gen_files {
-            let text = fs::read_to_string(&path).unwrap_or_default();
+            let text = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+                fs::read_to_string(&path).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let input_head_matches = extract_json_string_field(&text, "input_head")
                 .is_some_and(|head| head == current_head_display || head.contains(&head_hex));
             let active_gen_matches = active_generation_id.as_deref().is_some_and(|active| {
