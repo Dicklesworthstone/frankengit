@@ -172,6 +172,9 @@ fn crash_worker_helper() {
     };
     let mode = std::env::var("FGIT_PROJ_CRASH_WORKER_MODE").unwrap_or_else(|_| "fold".to_owned());
     let stream: Vec<DecisionRecord> = (1..=80).map(record).collect();
+    // Separate marker lines from libtest's `test crash_worker_helper ... ` prefix.
+    println!();
+    std::io::Write::flush(&mut std::io::stdout()).expect("flush");
     run_async(|cx| async move {
         if mode == "fold" {
             let s = ProjectionSession::new(
@@ -413,6 +416,17 @@ fn sigkill_mid_fold_and_mid_schema_rebuild_recover_to_exact_canonical_state() {
                         let (final_pages, final_wm) = read_prefix(&s2, &cx).await?;
                         assert_eq!(final_wm, Some(ProjectionPosition::new(80)));
                         assert_eq!(final_pages, expected_pages);
+                    } else {
+                        // Old generation-1 must remain intact and complete (20 decisions).
+                        let s1_conn = FrankenConnection::open_file(&db).unwrap_or_else(|err| {
+                            panic!("step s1_gen1_open failed on {db}: {err}");
+                        });
+                        let s1 = ProjectionSession::new(s1_conn, identity(1, 1));
+                        let (p1, wm1) = read_prefix(&s1, &cx).await?;
+                        assert_eq!(wm1, Some(ProjectionPosition::new(20)));
+                        let flat: usize = p1.iter().map(|p| p.decisions.len()).sum();
+                        assert_eq!(flat, 20);
+                        s1.close(&cx).await?;
                     }
                     s2.close(&cx).await?;
                 }

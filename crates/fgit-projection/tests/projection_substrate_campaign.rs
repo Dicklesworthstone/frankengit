@@ -771,6 +771,11 @@ fn leak_check_worker_helper() {
     let fds_before = open_fd_count();
     #[cfg(target_os = "linux")]
     let threads_before = wait_for_thread_count_settle(baseline_threads, Duration::from_millis(500));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        threads_before, baseline_threads,
+        "warmup cycle leaked threads: baseline={baseline_threads} after_warmup={threads_before}"
+    );
 
     for step in 2..=13_u64 {
         let db = db.clone();

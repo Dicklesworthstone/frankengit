@@ -93,7 +93,7 @@ main() {
   fge_phase action
   fge_step action-campaign 'running fgit-projection unit, boundary, inbox, and substrate campaign suites'
   fge_capture 'projection-substrate-campaign' \
-    cargo test --locked -j 2 -p fgit-projection --lib --test projection_substrate_campaign -- --nocapture \
+    cargo test --locked -p fgit-projection --lib --test projection_substrate_campaign -- --nocapture \
     || campaign_exit=$?
   campaign_stdout_file="${FGE_LAST_STDOUT_FILE:-}"
   campaign_stderr_file="${FGE_LAST_STDERR_FILE:-}"

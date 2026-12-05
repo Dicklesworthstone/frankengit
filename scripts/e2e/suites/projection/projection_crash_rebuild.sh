@@ -88,7 +88,7 @@ main() {
   fge_phase action
   fge_step action-crash 'running real OS SIGKILL, wipe/rebuild, cancellation, and panic suite'
   fge_capture 'projection-crash-rebuild' \
-    cargo test --locked -j 2 -p fgit-projection --test projection_crash_rebuild -- --nocapture \
+    cargo test --locked -p fgit-projection --test projection_crash_rebuild -- --nocapture \
     || crash_exit=$?
   crash_stdout_file="${FGE_LAST_STDOUT_FILE:-}"
   crash_stderr_file="${FGE_LAST_STDERR_FILE:-}"
