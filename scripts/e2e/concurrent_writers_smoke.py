@@ -72,13 +72,16 @@ def checked(args: list, env: dict[str, str], cwd: Path | None = None) -> str:
 
 
 @contextlib.contextmanager
-def serve(fg: str, node: Path, root: Path, grants: Path, ordinal: int):
+def serve(fg: str, node: Path, root: Path, grants: Path, ordinal: int,
+          authority_retry_policy: str | None = None):
     stop = root / f"stop-{ordinal}"
     stdout, stderr = root / f"server-{ordinal}.out", root / f"server-{ordinal}.err"
     args = [fg, "serve-http", node, TENANT, REPOSITORY, "127.0.0.1:0", "--trusted-local",
             "--credentials-file", grants, "--allow-receive", "--allow-issues", "--allow-outcomes",
             "--max-in-flight", "16", "--session-timeout-secs", "300",
             "--processing-timeout-secs", "300", "--continuous", "--stop-file", stop]
+    if authority_retry_policy is not None:
+        args.extend(["--authority-retry-policy", authority_retry_policy])
     with stdout.open("wb") as out, stderr.open("wb") as err:
         process = subprocess.Popen([str(a) for a in args], stdout=out, stderr=err)
         try:
@@ -138,7 +141,29 @@ def find(value, name):
     return None
 
 
-def exercise(fg: str, git: str, root: Path) -> dict:
+def parse_retry_diagnostics(stderr_path: Path) -> tuple[dict | None, list[dict]]:
+    retry_summary: dict | None = None
+    epochs: list[dict] = []
+    if not stderr_path.exists():
+        return retry_summary, epochs
+    for line in stderr_path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        with contextlib.suppress(json.JSONDecodeError):
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                continue
+            kind = record.get("type")
+            if kind == "statistical_policy_epoch":
+                epochs.append(record)
+            elif kind == "authority_retry_summary":
+                retry_summary = record
+    return retry_summary, epochs
+
+
+def exercise(fg: str, git: str, root: Path,
+             authority_retry_policy: str | None = None) -> dict:
     env = git_env(root / "home")
     node = root / "node"
     checked([fg, "init", node, TENANT, REPOSITORY, "sha1"], env)
@@ -233,8 +258,9 @@ def exercise(fg: str, git: str, root: Path) -> dict:
         return refs.split()[0] if refs else None
 
     summary: dict = {"type": "concurrent_writers_summary", "writers": PUSHERS + ISSUE_EDITORS,
-                     "comment_writers": ISSUE_EDITORS}
-    with serve(fg, node, root, grants, 1) as url:
+                     "comment_writers": ISSUE_EDITORS,
+                     "authority_retry_policy_flag": authority_retry_policy or "default"}
+    with serve(fg, node, root, grants, 1, authority_retry_policy) as url:
         setup = run([git, "-c", f"http.extraHeader=Authorization: Bearer {admin}", "-C", base,
                      "push", url, "HEAD:refs/heads/main"], env)
         require(setup.returncode == 0, f"initial push failed: {setup.stderr[-4000:]}")
@@ -283,10 +309,19 @@ def exercise(fg: str, git: str, root: Path) -> dict:
             1 for r in edits if r[2] == 409 and '"outcome":"refused"' in r[3])
         summary["edit_unknown"] = sum(1 for r in edits if r[2] not in (200, 409))
         summary["slowest_writer_s"] = round(max(r[4] for r in results), 3)
+        push_loser_ms = sorted(round(r[4] * 1000.0, 3) for r in pushes if r[2] != 0)
+        edit_loser_ms = sorted(round(r[4] * 1000.0, 3) for r in edits if r[2] == 409)
+        summary["push_winner_latency_ms"] = (
+            round(winners[0][4] * 1000.0, 3) if len(winners) == 1 else None)
+        summary["push_loser_latencies_ms"] = push_loser_ms
+        summary["edit_loser_latencies_ms"] = edit_loser_ms
+        summary["all_loser_latencies_ms"] = sorted(push_loser_ms + edit_loser_ms)
 
         status, shown = api(url, "/api/v1/issues/1", admin)
         issue = json.loads(shown) if status == 200 else {}
         winning_edit = [r for r in edits if r[2] == 200]
+        summary["edit_winner_latency_ms"] = (
+            round(winning_edit[0][4] * 1000.0, 3) if len(winning_edit) == 1 else None)
         summary["issue_version"] = find(issue, "version")
         summary["issue_title_is_the_winner"] = bool(winning_edit) and find(issue, "title") == (
             f"Edited by writer {PUSHERS + winning_edit[0][1]}")
@@ -392,7 +427,7 @@ def exercise(fg: str, git: str, root: Path) -> dict:
         summary["main_unchanged_by_retries"] = remote_main(url) == winning_tip
 
     # Restart on the same persisted node: state and exact retries survive.
-    with serve(fg, node, root, grants, 2) as url:
+    with serve(fg, node, root, grants, 2, authority_retry_policy) as url:
         summary["main_survives_restart"] = remote_main(url) == winning_tip is not None
         summary["issue_survives_restart"] = issue_observation(
             api(url, "/api/v1/issues/1?limit=100", admin)) == label_history
@@ -449,6 +484,20 @@ def exercise(fg: str, git: str, root: Path) -> dict:
         decision.get("kind") if isinstance(decision, dict) else None)
     summary["planted_lost_reply_logged"] = "reply lost after canonical outcome" in (
         (root / "server-2.err").read_text(errors="replace"))
+    s1_retry, s1_epochs = parse_retry_diagnostics(root / "server-1.err")
+    s2_retry, s2_epochs = parse_retry_diagnostics(root / "server-2.err")
+    summary["server_1_retry_summary"] = s1_retry
+    summary["server_2_retry_summary"] = s2_retry
+    summary["server_1_retry_epochs"] = s1_epochs
+    summary["server_2_retry_epochs"] = s2_epochs
+    retries = [s for s in (s1_retry, s2_retry) if isinstance(s, dict)]
+    summary["total_store_attempts"] = sum(int(s.get("total_store_attempts", 0)) for s in retries)
+    summary["total_retry_attempts"] = sum(int(s.get("total_retry_attempts", 0)) for s in retries)
+    summary["total_observations"] = sum(int(s.get("total_observations", 0)) for s in retries)
+    summary["total_contended_observations"] = sum(
+        int(s.get("contended_observations", 0)) for s in retries)
+    summary["total_dropped_observations"] = sum(
+        int(s.get("dropped_observations", 0)) for s in retries)
     return summary
 
 
@@ -459,6 +508,12 @@ def main() -> None:
     parser.add_argument("--git", default="git")
     parser.add_argument("--pushers", type=int, default=PUSHERS)
     parser.add_argument("--editors", type=int, default=ISSUE_EDITORS)
+    parser.add_argument(
+        "--authority-retry-policy",
+        choices=("adaptive", "fixed"),
+        default=None,
+        help="forward --authority-retry-policy to fg serve-http",
+    )
     parser.add_argument("--summary", type=Path, help="also write the JSON summary here")
     options = parser.parse_args()
     PUSHERS, ISSUE_EDITORS = options.pushers, options.editors
@@ -466,7 +521,7 @@ def main() -> None:
         parser.error("pushers and editors must each be between 1 and 16")
     root = Path(tempfile.mkdtemp(prefix="fg-concurrent-writers-"))
     try:
-        summary = exercise(options.fg, options.git, root)
+        summary = exercise(options.fg, options.git, root, options.authority_retry_policy)
     except BaseException:
         print(json.dumps({"type": "concurrent_writers_failed", "artifacts": str(root)}), flush=True)
         raise

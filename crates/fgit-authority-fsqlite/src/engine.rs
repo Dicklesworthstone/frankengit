@@ -49,6 +49,7 @@ use fgit_authority::{
 };
 use fsqlite::{AsyncConnection, FrankenError, Row, SqliteValue};
 use fsqlite_types::cx::{Cx, cap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -229,8 +230,9 @@ pub struct FsqliteAuthorityStore {
     limits: AuthorityLimits,
     /// Write-once bodies already read or accepted; see [`BodyCache`].
     bodies: BodyCache,
-    /// Adaptive authority-CAS retry controller (`frankengit-root-doctrine-x2mv.4.37`).
-    contention_retry: SharedAdaptiveRetryController,
+    /// Adaptive authority-CAS retry controller (`frankengit-root-doctrine-x2mv.4.37`),
+    /// optionally shared across a serving node's pooled `NodeLanes` children.
+    contention_retry: Arc<SharedAdaptiveRetryController>,
 }
 
 impl FsqliteAuthorityStore {
@@ -256,6 +258,39 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
+        Self::open_with_retry_controller(
+            cx,
+            path,
+            instance,
+            limits,
+            Arc::new(SharedAdaptiveRetryController::new()),
+        )
+        .await
+    }
+
+    /// Open a store attached to a caller-shared [`SharedAdaptiveRetryController`].
+    ///
+    /// Serving processes share one controller across their pooled `NodeLanes`
+    /// connections so contention observations, e-process regime transitions,
+    /// and `AGENTS.md` §8 epoch logs span the whole service rather than
+    /// resetting on each reopened handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the classified engine failure, or
+    /// [`EngineError::SchemaVersionMismatch`] if the store was written by a
+    /// build with a different schema generation.
+    pub async fn open_with_retry_controller<Caps>(
+        cx: &Cx<Caps>,
+        path: impl Into<String>,
+        instance: StoreInstanceId,
+        limits: AuthorityLimits,
+        contention_retry: Arc<SharedAdaptiveRetryController>,
+    ) -> Result<Self, EngineError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
         let connection = AsyncConnection::open(cx, path)
             .await
             .map_err(|error| EngineError::from(&error))?;
@@ -266,7 +301,7 @@ impl FsqliteAuthorityStore {
             instance,
             limits,
             bodies: BodyCache::new(),
-            contention_retry: SharedAdaptiveRetryController::new(),
+            contention_retry,
         };
         let instance = store.establish(cx, instance).await?;
         Ok(Self { instance, ..store })

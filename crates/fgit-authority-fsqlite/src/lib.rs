@@ -185,7 +185,7 @@ mod token;
 
 pub use crate::adaptive_retry::{
     AdaptiveRetryConfig, AdaptiveRetryController, AdaptiveRetryEpochLog, AdaptiveRetryRefusal,
-    AdaptiveRetrySnapshot, AdaptiveRetryStep, CANDIDATE_BACKOFF_BASE_MS,
+    AdaptiveRetrySnapshot, AdaptiveRetryStep, AuthorityRetryPolicy, CANDIDATE_BACKOFF_BASE_MS,
     CANDIDATE_BACKOFF_CEILING_MS, CANDIDATE_POLICY_SLUG, DEFAULT_MAX_RETAINED_OBSERVATIONS,
     DEFAULT_MIN_SUPPORT_OBSERVATIONS, FALLBACK_BACKOFF_BASE_MS, FALLBACK_BACKOFF_CEILING_MS,
     FALLBACK_POLICY_SLUG, MAX_EPOCH_HISTORY, METRIC_SLUG, POPULATION_SLUG, SELECTION_SLUG,

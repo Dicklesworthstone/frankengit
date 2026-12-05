@@ -139,7 +139,10 @@ use fgit_authority::{
     read_repository_incarnation_configuration_async, record_creation_attempt_async,
     stage_latest_repository_incarnation_configuration_async,
 };
-use fgit_authority_fsqlite::{EngineError, FsqliteAuthorityStore};
+pub use fgit_authority_fsqlite::{
+    AdaptiveRetryEpochLog, AdaptiveRetrySnapshot, AuthorityRetryPolicy,
+};
+use fgit_authority_fsqlite::{EngineError, FsqliteAuthorityStore, SharedAdaptiveRetryController};
 use fgit_chronicle::{PublicationBasis, PublicationVerdict, VerifiedPublication, publish_async};
 use fgit_codec::schema::{
     CreationAttemptBody, RepositoryAuthorityHeadBody, RepositoryCommitRecord,
@@ -8153,6 +8156,11 @@ pub struct NodeConfig {
     selected_pack_blob_limit: Option<usize>,
     /// Opt-in adaptive Huffman coding for newly constructed served/exported packs.
     adaptive_pack_compression: bool,
+    /// Shared authority-CAS contention retry controller (`frankengit-root-doctrine-x2mv.4.37`).
+    /// Reopened service children (`NodeLanes`, per-connection handlers) attach to
+    /// the same controller so contention observations, e-process regime shifts,
+    /// and `AGENTS.md` §8 epoch logs accumulate across the whole process.
+    authority_retry_controller: Arc<SharedAdaptiveRetryController>,
     /// Explicit blob allowance for the private file-backed full-bundle importer.
     bundle_import_blob_limit: Option<usize>,
     /// Disposable deterministic pack computations, shared by this service's
@@ -8290,6 +8298,7 @@ impl NodeConfig {
             selected_pack_limits: default_selected_pack_limits(),
             selected_pack_blob_limit: None,
             adaptive_pack_compression: false,
+            authority_retry_controller: Arc::new(SharedAdaptiveRetryController::new()),
             bundle_import_blob_limit: None,
             pack_computation_cache: Arc::new(PackComputationCache::new(DEFAULT_PACK_CACHE_BYTES)),
             received_pack_cache: Arc::new(received_pack::ReceivedPackCache::new(
@@ -8813,6 +8822,22 @@ impl NodeConfig {
     #[must_use]
     pub const fn adaptive_pack_compression(&self) -> bool {
         self.adaptive_pack_compression
+    }
+
+    /// Selects the authority-CAS contention retry policy (`Adaptive` or `Fixed`)
+    /// for this node and every child opened from this configuration
+    /// (`frankengit-root-doctrine-x2mv.4.37`).
+    #[must_use]
+    pub fn with_authority_retry_policy(mut self, policy: AuthorityRetryPolicy) -> Self {
+        self.authority_retry_controller =
+            Arc::new(SharedAdaptiveRetryController::with_policy(policy));
+        self
+    }
+
+    /// Returns the authority-CAS contention retry policy configured on this node.
+    #[must_use]
+    pub fn authority_retry_policy(&self) -> AuthorityRetryPolicy {
+        self.authority_retry_controller.policy_mode()
     }
 
     fn select_pack_compression(&self, profile: PackWriteProfile) -> PackWriteProfile {
@@ -9665,11 +9690,12 @@ impl OneNode {
         let admission_cache_scope = admission_cache_scope().map_err(NodeRefusal::from)?;
         let opening_cx = authority_context_for(&runtime);
         let authority = runtime
-            .block_on(FsqliteAuthorityStore::open(
+            .block_on(FsqliteAuthorityStore::open_with_retry_controller(
                 &opening_cx,
                 authority_path,
                 config.store_instance,
                 config.authority_limits,
+                Arc::clone(&config.authority_retry_controller),
             ))
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
@@ -9735,6 +9761,16 @@ impl OneNode {
     #[must_use]
     pub fn pack_cache_stats(&self) -> PackCacheStats {
         self.service_config.pack_computation_cache.stats()
+    }
+
+    /// Observes this service's shared authority-CAS contention retry
+    /// controller (`frankengit-root-doctrine-x2mv.4.37`), including
+    /// observations, total store attempts, and `AGENTS.md` §8 decision epochs
+    /// recorded across pooled/reopened service children. Advisory statistics
+    /// never decide commit, ref atomicity, or authorization.
+    #[must_use]
+    pub fn authority_retry_snapshot(&self) -> AdaptiveRetrySnapshot {
+        self.service_config.authority_retry_controller.snapshot()
     }
 
     pub(crate) fn ancestry_metadata_cache(&self) -> &ancestry_metadata::AncestryMetadataCache {
@@ -17220,6 +17256,75 @@ mod tests {
         );
 
         node.shutdown().expect("node closes cleanly");
+    }
+
+    #[test]
+    fn reopened_service_children_share_authority_retry_controller_and_policy() {
+        for policy in [
+            super::AuthorityRetryPolicy::Adaptive,
+            super::AuthorityRetryPolicy::Fixed,
+        ] {
+            let scratch = ScratchDirectory::new();
+            let config = NodeConfig::new(
+                scratch.root.clone(),
+                TenantId::from_bytes([0x51; 16]),
+                RepositoryId::from_bytes([0x52; 16]),
+            )
+            .with_authority_retry_policy(policy);
+            let (node, _) = OneNode::init(config).expect("init node");
+            let before = node.authority_retry_snapshot().total_observations;
+            assert!(before > 0, "init records authority observations");
+            let child_config = node.service_config.clone();
+            let child = OneNode::open_existing(child_config).expect("reopen shared child");
+            for _ in 0..10 {
+                let _ = child
+                    .runtime()
+                    .block_on(child.authenticate_authority_head())
+                    .expect("child read head");
+            }
+            let after_child = node.authority_retry_snapshot();
+            assert!(
+                after_child.total_observations > before,
+                "parent snapshot must see observations recorded by pooled/reopened children"
+            );
+            assert_eq!(after_child.policy_mode, policy);
+            assert_eq!(
+                after_child.total_store_attempts,
+                after_child.total_observations + after_child.total_retry_attempts
+            );
+            match policy {
+                super::AuthorityRetryPolicy::Adaptive => {
+                    assert_eq!(
+                        after_child.active_base_ticks,
+                        fgit_authority_fsqlite::CANDIDATE_BACKOFF_BASE_MS
+                    );
+                    assert_eq!(
+                        after_child.active_ceiling_ticks,
+                        fgit_authority_fsqlite::CANDIDATE_BACKOFF_CEILING_MS
+                    );
+                    assert!(
+                        after_child.epoch_history.len() >= 2,
+                        "adaptive policy publishes warmup + candidate decision epochs"
+                    );
+                }
+                super::AuthorityRetryPolicy::Fixed => {
+                    assert_eq!(
+                        after_child.active_base_ticks,
+                        fgit_authority_fsqlite::FALLBACK_BACKOFF_BASE_MS
+                    );
+                    assert_eq!(
+                        after_child.active_ceiling_ticks,
+                        fgit_authority_fsqlite::FALLBACK_BACKOFF_CEILING_MS
+                    );
+                    assert!(
+                        !after_child.active_selection.admits_candidate(),
+                        "fixed policy never admits candidate bounds"
+                    );
+                }
+            }
+            child.shutdown().expect("child shuts down cleanly");
+            node.shutdown().expect("parent shuts down cleanly");
+        }
     }
 }
 #[cfg(test)]

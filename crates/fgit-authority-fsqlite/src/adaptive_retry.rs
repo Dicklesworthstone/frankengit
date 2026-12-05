@@ -76,6 +76,30 @@ pub const FALLBACK_BACKOFF_BASE_MS: u64 = 2;
 /// Pinned deterministic fallback ceiling backoff in milliseconds.
 pub const FALLBACK_BACKOFF_CEILING_MS: u64 = 512;
 
+/// Explicit operator retry-backoff policy mode for authority-CAS contention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthorityRetryPolicy {
+    /// E-process + CUSUM adaptive backoff (`1..=256 ms` candidate with
+    /// fail-closed `2..=512 ms` deterministic fallback).
+    #[default]
+    Adaptive,
+    /// Pinned deterministic fallback only (`2..=512 ms`), recording the same
+    /// observation and epoch-evidence telemetry without ever admitting the
+    /// candidate backoff bounds.
+    Fixed,
+}
+
+impl AuthorityRetryPolicy {
+    /// Canonical lowercase CLI/JSON slug for this policy mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
 /// Configuration for [`AdaptiveRetryController`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdaptiveRetryConfig {
@@ -282,6 +306,8 @@ pub struct AdaptiveRetryStep {
 /// Read-only point-in-time snapshot of the store's adaptive retry controller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdaptiveRetrySnapshot {
+    /// Configured operator retry policy mode (`Adaptive` or `Fixed`).
+    pub policy_mode: AuthorityRetryPolicy,
     /// Current policy epoch.
     pub current_epoch: PolicyEpoch,
     /// Current policy selection (`Candidate` or `Fallback(FallbackTrigger)`).
@@ -290,12 +316,18 @@ pub struct AdaptiveRetrySnapshot {
     pub active_base_ticks: u64,
     /// Active ceiling backoff in milliseconds.
     pub active_ceiling_ticks: u64,
-    /// Total observations processed across the store's lifetime.
+    /// Total observations retained across the store's lifetime.
     pub total_observations: u64,
     /// Observations retained in the current window.
     pub retained_observations: u32,
     /// Total observations that experienced transient contention.
     pub contended_observations: u64,
+    /// Total whole-transaction store attempts executed (1 initial attempt + retries per operation).
+    pub total_store_attempts: u64,
+    /// Total transient retry attempts executed across observed operations.
+    pub total_retry_attempts: u64,
+    /// Observations skipped because the optional statistics mutex was busy (`WouldBlock`).
+    pub dropped_observations: u64,
     /// Current e-process wealth in parts per million.
     pub e_process_wealth_ppm: u128,
     /// Whether the e-process regime alarm is currently latched.
@@ -306,12 +338,100 @@ pub struct AdaptiveRetrySnapshot {
     pub epoch_history: Vec<AdaptiveRetryEpochLog>,
 }
 
+impl AdaptiveRetrySnapshot {
+    /// Formats a deterministic single-line JSON summary of the controller's
+    /// operational state and attempt counters for operator diagnostics.
+    #[must_use]
+    pub fn summary_json_line(&self) -> String {
+        let active_selection = match self.active_selection {
+            PolicySelection::Candidate => "candidate".to_owned(),
+            PolicySelection::Fallback(trigger) => {
+                format!("fallback:{}", fallback_trigger_slug(trigger))
+            }
+        };
+        let selected_policy_id = if self.active_selection.admits_candidate() {
+            CANDIDATE_POLICY_SLUG
+        } else {
+            FALLBACK_POLICY_SLUG
+        };
+        format!(
+            concat!(
+                "{{\"type\":\"authority_retry_summary\",",
+                "\"schema_version\":1,",
+                "\"policy_mode\":\"{}\",",
+                "\"active_selection\":\"{}\",",
+                "\"selected_policy_id\":\"{}\",",
+                "\"active_base_ms\":{},",
+                "\"active_ceiling_ms\":{},",
+                "\"current_epoch\":{},",
+                "\"total_observations\":{},",
+                "\"retained_observations\":{},",
+                "\"contended_observations\":{},",
+                "\"total_store_attempts\":{},",
+                "\"total_retry_attempts\":{},",
+                "\"dropped_observations\":{},",
+                "\"e_process_wealth_ppm\":{},",
+                "\"e_process_alarmed\":{},",
+                "\"epochs_emitted\":{}}}"
+            ),
+            self.policy_mode.as_str(),
+            active_selection,
+            selected_policy_id,
+            self.active_base_ticks,
+            self.active_ceiling_ticks,
+            self.current_epoch.get(),
+            self.total_observations,
+            self.retained_observations,
+            self.contended_observations,
+            self.total_store_attempts,
+            self.total_retry_attempts,
+            self.dropped_observations,
+            self.e_process_wealth_ppm,
+            self.e_process_alarmed,
+            self.epoch_history.len(),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StaticEvidenceIdentity {
+    metric: AsciiSlug,
+    candidate_policy: AsciiSlug,
+    fallback_policy: AsciiSlug,
+    population: AsciiSlug,
+    selection: AsciiSlug,
+    assumptions: AssumptionSet,
+    fingerprint: Digest,
+}
+
+impl StaticEvidenceIdentity {
+    fn build() -> Result<Self, AdaptiveRetryRefusal> {
+        let assumptions = AssumptionSet::try_new(vec![
+            slug("bernoulli-eprocess-submartingale"),
+            slug("bounded-attempt-excursion"),
+            slug("monotone-sequence-window"),
+        ])
+        .map_err(AdaptiveRetryRefusal::Binding)?;
+        Ok(Self {
+            metric: slug(METRIC_SLUG),
+            candidate_policy: slug(CANDIDATE_POLICY_SLUG),
+            fallback_policy: slug(FALLBACK_POLICY_SLUG),
+            population: slug(POPULATION_SLUG),
+            selection: slug(SELECTION_SLUG),
+            assumptions,
+            fingerprint: sha256_digest(TOOLCHAIN_FINGERPRINT_PREIMAGE),
+        })
+    }
+}
+
 /// Adaptive authority-CAS retry controller combining an anytime-valid
 /// [`EProcess`] contention-rate detector with an integer [`Cusum`] retry-depth
 /// detector and fail-closed [`PolicyGate`] fallback selection.
 #[derive(Clone, Debug)]
 pub struct AdaptiveRetryController {
     config: AdaptiveRetryConfig,
+    policy_mode: AuthorityRetryPolicy,
+    static_identity: StaticEvidenceIdentity,
     e_process: EProcess,
     cusum: Cusum,
     gate: PolicyGate,
@@ -322,6 +442,7 @@ pub struct AdaptiveRetryController {
     retained: u32,
     total_observations: u64,
     contended_observations: u64,
+    total_retry_attempts: u64,
     current_evidence: Option<AdaptiveRetryEpochLog>,
     epoch_history: VecDeque<AdaptiveRetryEpochLog>,
 }
@@ -336,6 +457,18 @@ impl AdaptiveRetryController {
     ///
     /// Returns [`AdaptiveRetryRefusal`] if any detector assumption or bound is invalid.
     pub fn new(config: AdaptiveRetryConfig) -> Result<Self, AdaptiveRetryRefusal> {
+        Self::new_with_policy(config, AuthorityRetryPolicy::Adaptive)
+    }
+
+    /// Constructs a controller with an explicit [`AuthorityRetryPolicy`] mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdaptiveRetryRefusal`] if any detector assumption or bound is invalid.
+    pub fn new_with_policy(
+        config: AdaptiveRetryConfig,
+        policy_mode: AuthorityRetryPolicy,
+    ) -> Result<Self, AdaptiveRetryRefusal> {
         if config.min_support_observations == 0
             || config.max_retained_observations == 0
             || config.min_support_observations > config.max_retained_observations
@@ -363,8 +496,11 @@ impl AdaptiveRetryController {
         }
         let e_process = EProcess::new(config.e_process).map_err(AdaptiveRetryRefusal::EProcess)?;
         let cusum = Cusum::new(config.cusum).map_err(AdaptiveRetryRefusal::Cusum)?;
+        let static_identity = StaticEvidenceIdentity::build()?;
         Ok(Self {
             config,
+            policy_mode,
+            static_identity,
             e_process,
             cusum,
             gate: PolicyGate::all_clear(),
@@ -376,6 +512,7 @@ impl AdaptiveRetryController {
             retained: 0,
             total_observations: 0,
             contended_observations: 0,
+            total_retry_attempts: 0,
             current_evidence: None,
             epoch_history: VecDeque::with_capacity(MAX_EPOCH_HISTORY),
         })
@@ -384,7 +521,13 @@ impl AdaptiveRetryController {
     /// Builds the default production controller.
     #[must_use]
     pub fn default_production() -> Self {
-        Self::new(AdaptiveRetryConfig::default())
+        Self::default_production_with_policy(AuthorityRetryPolicy::Adaptive)
+    }
+
+    /// Builds the default production controller with an explicit policy mode.
+    #[must_use]
+    pub fn default_production_with_policy(policy_mode: AuthorityRetryPolicy) -> Self {
+        Self::new_with_policy(AdaptiveRetryConfig::default(), policy_mode)
             .expect("default production AdaptiveRetryConfig satisfies all detector assumptions")
     }
 
@@ -486,6 +629,9 @@ impl AdaptiveRetryController {
 
         self.retained = self.retained.saturating_add(1);
         self.total_observations = self.total_observations.saturating_add(1);
+        self.total_retry_attempts = self
+            .total_retry_attempts
+            .saturating_add(u64::from(retry_attempts));
         if contended {
             self.contended_observations = self.contended_observations.saturating_add(1);
         }
@@ -494,19 +640,29 @@ impl AdaptiveRetryController {
         }
 
         // Determine effective selection: latched disqualifiers take priority in
-        // canonical `FallbackTrigger::ALL` order; otherwise insufficient sample
+        // canonical `FallbackTrigger::ALL` order; in `Fixed` mode the candidate
+        // policy is never admitted so the pinned deterministic fallback remains
+        // active with identical telemetry; in `Adaptive` mode insufficient sample
         // support (`retained < min_support_observations`) selects `SupportFailure`
         // without latching once the warmup window is satisfied.
         let gated = self.gate.select();
-        let effective_selection = match gated {
-            PolicySelection::Fallback(trigger) => PolicySelection::Fallback(trigger),
-            PolicySelection::Candidate => {
-                if self.retained < self.config.min_support_observations {
+        let effective_selection = match self.policy_mode {
+            AuthorityRetryPolicy::Fixed => match gated {
+                PolicySelection::Fallback(trigger) => PolicySelection::Fallback(trigger),
+                PolicySelection::Candidate => {
                     PolicySelection::Fallback(FallbackTrigger::SupportFailure)
-                } else {
-                    PolicySelection::Candidate
                 }
-            }
+            },
+            AuthorityRetryPolicy::Adaptive => match gated {
+                PolicySelection::Fallback(trigger) => PolicySelection::Fallback(trigger),
+                PolicySelection::Candidate => {
+                    if self.retained < self.config.min_support_observations {
+                        PolicySelection::Fallback(FallbackTrigger::SupportFailure)
+                    } else {
+                        PolicySelection::Candidate
+                    }
+                }
+            },
         };
 
         let is_first_observation = self.retained == 1;
@@ -575,6 +731,7 @@ impl AdaptiveRetryController {
     pub fn snapshot(&self) -> AdaptiveRetrySnapshot {
         let (active_base_ticks, active_ceiling_ticks) = self.active_bounds_ticks();
         AdaptiveRetrySnapshot {
+            policy_mode: self.policy_mode,
             current_epoch: self.epoch,
             active_selection: self.active_selection,
             active_base_ticks,
@@ -582,6 +739,11 @@ impl AdaptiveRetryController {
             total_observations: self.total_observations,
             retained_observations: self.retained,
             contended_observations: self.contended_observations,
+            total_store_attempts: self
+                .total_observations
+                .saturating_add(self.total_retry_attempts),
+            total_retry_attempts: self.total_retry_attempts,
+            dropped_observations: 0,
             e_process_wealth_ppm: self.e_process.wealth_parts_per_million(),
             e_process_alarmed: self.e_process.alarmed(),
             current_evidence: self.current_evidence.clone(),
@@ -596,38 +758,26 @@ impl AdaptiveRetryController {
         selection: PolicySelection,
         decision: AdvisoryDecision,
     ) -> Result<AdaptiveRetryEpochLog, AdaptiveRetryRefusal> {
-        let metric = slug(METRIC_SLUG);
-        let candidate_policy = slug(CANDIDATE_POLICY_SLUG);
-        let fallback_policy = slug(FALLBACK_POLICY_SLUG);
-        let population = slug(POPULATION_SLUG);
-        let selection_slug = slug(SELECTION_SLUG);
         let window =
             SequenceWindow::try_new(first_seq, last_seq).map_err(AdaptiveRetryRefusal::Binding)?;
         let regime = RegimeBinding::from_detector(self.epoch.get(), &self.cusum);
-        let assumptions = AssumptionSet::try_new(vec![
-            slug("bernoulli-eprocess-submartingale"),
-            slug("bounded-attempt-excursion"),
-            slug("monotone-sequence-window"),
-        ])
-        .map_err(AdaptiveRetryRefusal::Binding)?;
-        let fingerprint = sha256_digest(TOOLCHAIN_FINGERPRINT_PREIMAGE);
         let evidence = StatisticalEvidenceBody {
-            population,
-            selection: selection_slug,
+            population: self.static_identity.population.clone(),
+            selection: self.static_identity.selection.clone(),
             window,
             regime,
             policy: selection,
-            assumptions,
-            fingerprint,
+            assumptions: self.static_identity.assumptions.clone(),
+            fingerprint: self.static_identity.fingerprint.clone(),
         };
         let encoded = encode_body(&evidence)
             .expect("StatisticalEvidenceBody with bounded slugs encodes within canonical limits");
         let evidence_canonical_sha256 = sha256_digest(&encoded);
         Ok(AdaptiveRetryEpochLog {
             epoch: self.epoch,
-            metric,
-            candidate_policy,
-            fallback_policy,
+            metric: self.static_identity.metric.clone(),
+            candidate_policy: self.static_identity.candidate_policy.clone(),
+            fallback_policy: self.static_identity.fallback_policy.clone(),
             e_process_wealth_ppm: self.e_process.wealth_parts_per_million(),
             e_process_alarmed: self.e_process.alarmed(),
             decision,
@@ -640,7 +790,11 @@ impl AdaptiveRetryController {
 /// Thread-safe contention retry controller attached to an [`FsqliteAuthorityStore`].
 #[derive(Debug)]
 pub struct SharedAdaptiveRetryController {
+    policy_mode: AuthorityRetryPolicy,
     sequence: AtomicU64,
+    total_store_attempts: AtomicU64,
+    total_retry_attempts: AtomicU64,
+    dropped_observations: AtomicU64,
     candidate_ready: AtomicBool,
     evidence_gap: AtomicBool,
     inner: Mutex<AdaptiveRetryController>,
@@ -653,15 +807,33 @@ impl Default for SharedAdaptiveRetryController {
 }
 
 impl SharedAdaptiveRetryController {
-    /// Creates a new shared controller with the default production configuration.
+    /// Creates a new shared controller with the default adaptive production configuration.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_policy(AuthorityRetryPolicy::Adaptive)
+    }
+
+    /// Creates a new shared controller pinned to the selected [`AuthorityRetryPolicy`].
+    #[must_use]
+    pub fn with_policy(policy_mode: AuthorityRetryPolicy) -> Self {
         Self {
+            policy_mode,
             sequence: AtomicU64::new(0),
+            total_store_attempts: AtomicU64::new(0),
+            total_retry_attempts: AtomicU64::new(0),
+            dropped_observations: AtomicU64::new(0),
             candidate_ready: AtomicBool::new(false),
             evidence_gap: AtomicBool::new(false),
-            inner: Mutex::new(AdaptiveRetryController::default_production()),
+            inner: Mutex::new(AdaptiveRetryController::default_production_with_policy(
+                policy_mode,
+            )),
         }
+    }
+
+    /// Returns the configured operator retry policy mode.
+    #[must_use]
+    pub const fn policy_mode(&self) -> AuthorityRetryPolicy {
+        self.policy_mode
     }
 
     /// Returns the active [`BackoffPlan`] for a new whole-transaction operation.
@@ -674,7 +846,8 @@ impl SharedAdaptiveRetryController {
         if self.inner.is_poisoned() {
             self.evidence_gap.store(true, Ordering::Release);
         }
-        if self.candidate_ready.load(Ordering::Acquire)
+        if self.policy_mode == AuthorityRetryPolicy::Adaptive
+            && self.candidate_ready.load(Ordering::Acquire)
             && !self.evidence_gap.load(Ordering::Acquire)
         {
             BackoffPlan::new(
@@ -714,6 +887,12 @@ impl SharedAdaptiveRetryController {
         retry_attempts: u32,
         incomplete: bool,
     ) -> Option<AdaptiveRetryStep> {
+        self.total_store_attempts.fetch_add(
+            u64::from(retry_attempts).saturating_add(1),
+            Ordering::Relaxed,
+        );
+        self.total_retry_attempts
+            .fetch_add(u64::from(retry_attempts), Ordering::Relaxed);
         if incomplete {
             self.evidence_gap.store(true, Ordering::Release);
         }
@@ -727,6 +906,7 @@ impl SharedAdaptiveRetryController {
                 // Do not delay delivery of a committed/ambiguous authority
                 // result for statistics. Leave an actual hole in the stream,
                 // and make all subsequent selections fail closed immediately.
+                self.dropped_observations.fetch_add(1, Ordering::Relaxed);
                 self.evidence_gap.store(true, Ordering::Release);
                 let _ = self.next_sequence();
                 return None;
@@ -738,8 +918,11 @@ impl SharedAdaptiveRetryController {
         if let Some(sequence) = self.next_sequence()
             && let Ok(step) = guard.observe(sequence, contended, retry_attempts)
         {
-            self.candidate_ready
-                .store(step.selection.admits_candidate(), Ordering::Release);
+            self.candidate_ready.store(
+                self.policy_mode == AuthorityRetryPolicy::Adaptive
+                    && step.selection.admits_candidate(),
+                Ordering::Release,
+            );
             return Some(step);
         }
         // Counter exhaustion or a refused evidence body must not leave the
@@ -774,6 +957,10 @@ impl SharedAdaptiveRetryController {
                 error.into_inner().snapshot()
             }
         };
+        snapshot.policy_mode = self.policy_mode;
+        snapshot.total_store_attempts = self.total_store_attempts.load(Ordering::Relaxed);
+        snapshot.total_retry_attempts = self.total_retry_attempts.load(Ordering::Relaxed);
+        snapshot.dropped_observations = self.dropped_observations.load(Ordering::Relaxed);
         if self.evidence_gap.load(Ordering::Acquire)
             && snapshot.active_selection != PolicySelection::Fallback(FallbackTrigger::EvidenceGap)
         {
@@ -1176,5 +1363,75 @@ mod tests {
         assert!(adaptive_delays[p50_idx] <= baseline_delays[p50_idx]);
         assert!(adaptive_delays[p95_idx] <= baseline_delays[p95_idx]);
         assert!(adaptive_snap.current_evidence.is_some());
+    }
+
+    #[test]
+    fn fixed_policy_mode_never_admits_candidate_bounds_while_retaining_full_telemetry() {
+        let fixed = SharedAdaptiveRetryController::with_policy(AuthorityRetryPolicy::Fixed);
+        let adaptive = SharedAdaptiveRetryController::with_policy(AuthorityRetryPolicy::Adaptive);
+        for _ in 0..(DEFAULT_MIN_SUPPORT_OBSERVATIONS * 2) {
+            let f_step = fixed.record_operation(false, 0).expect("fixed observation");
+            let a_step = adaptive
+                .record_operation(false, 0)
+                .expect("adaptive observation");
+            assert_eq!(
+                f_step.selection,
+                PolicySelection::Fallback(FallbackTrigger::SupportFailure)
+            );
+            assert_eq!(f_step.base_ticks, FALLBACK_BACKOFF_BASE_MS);
+            assert_eq!(f_step.ceiling_ticks, FALLBACK_BACKOFF_CEILING_MS);
+            assert_eq!(
+                fixed.backoff_plan(11),
+                BackoffPlan::new(FALLBACK_BACKOFF_BASE_MS, FALLBACK_BACKOFF_CEILING_MS, 11)
+            );
+            let _ = a_step;
+        }
+        // Record one contended operation with 2 retries (= 3 total store attempts) in both modes.
+        fixed.record_operation(true, 2).expect("contended fixed");
+        adaptive
+            .record_operation(true, 2)
+            .expect("contended adaptive");
+
+        let fixed_snap = fixed.snapshot();
+        let adaptive_snap = adaptive.snapshot();
+        assert_eq!(fixed_snap.policy_mode, AuthorityRetryPolicy::Fixed);
+        assert_eq!(adaptive_snap.policy_mode, AuthorityRetryPolicy::Adaptive);
+        assert_eq!(
+            fixed_snap.active_selection,
+            PolicySelection::Fallback(FallbackTrigger::SupportFailure)
+        );
+        assert_eq!(adaptive_snap.active_selection, PolicySelection::Candidate);
+        assert_eq!(
+            fixed_snap.total_observations,
+            u64::from(DEFAULT_MIN_SUPPORT_OBSERVATIONS * 2) + 1
+        );
+        assert_eq!(fixed_snap.total_retry_attempts, 2);
+        assert_eq!(
+            fixed_snap.total_store_attempts,
+            fixed_snap.total_observations + 2
+        );
+        assert_eq!(fixed_snap.dropped_observations, 0);
+        assert_eq!(
+            adaptive_snap.total_store_attempts,
+            fixed_snap.total_store_attempts
+        );
+        let summary_json = fixed_snap.summary_json_line();
+        assert!(summary_json.contains("\"type\":\"authority_retry_summary\""));
+        assert!(summary_json.contains("\"policy_mode\":\"fixed\""));
+        assert!(summary_json.contains("\"active_base_ms\":2"));
+        assert!(summary_json.contains("\"active_ceiling_ms\":512"));
+        assert!(summary_json.contains(&format!(
+            "\"total_store_attempts\":{}",
+            fixed_snap.total_store_attempts
+        )));
+        let epoch_json = fixed_snap
+            .current_evidence
+            .expect("fixed mode still binds full evidence")
+            .to_json_line();
+        assert!(
+            epoch_json
+                .contains("\"selected_policy_id\":\"pinned-exponential-jitter-2ms-512ms-v1\"")
+        );
+        assert!(epoch_json.contains("\"advisory_backoff_micros\":2000"));
     }
 }

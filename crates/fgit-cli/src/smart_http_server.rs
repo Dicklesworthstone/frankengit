@@ -11,8 +11,8 @@ use std::time::Duration;
 use fgit_crypto::sha256_digest;
 use fgit_node::index_maintenance::{IndexKind, MaintenanceConfig, MaintenanceGroup};
 use fgit_node::{
-    GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
-    GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
+    AuthorityRetryPolicy, GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits,
+    GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
 };
 use fgit_types::{
     GitHashAlgorithm, PrincipalId, RefName, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -42,7 +42,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-expanded-mib <1..65536>] [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
@@ -505,6 +505,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--pack-compression"
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
+                    | "--authority-retry-policy"
                     | "--trusted-origin"
                     | "--index-state-dir"
                     | "--index-symbol-state-dir"
@@ -842,6 +843,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             fgit_cli::parse_received_pack_cache_mib(value).map_err(|error| error.to_string())?,
         );
     }
+    if let Some(value) = flags.get("--authority-retry-policy") {
+        config = config.with_authority_retry_policy(parse_authority_retry_policy(value)?);
+    }
     if allow_discussions {
         config = config.with_http_discussions();
     }
@@ -897,6 +901,16 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         #[cfg(target_os = "linux")]
         workflow_service,
     })
+}
+
+fn parse_authority_retry_policy(value: &str) -> Result<AuthorityRetryPolicy, String> {
+    match value {
+        "adaptive" => Ok(AuthorityRetryPolicy::Adaptive),
+        "fixed" => Ok(AuthorityRetryPolicy::Fixed),
+        _ => Err(format!(
+            "unsupported --authority-retry-policy {value:?}: expected adaptive or fixed"
+        )),
+    }
 }
 
 fn token_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -1204,7 +1218,16 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         }
         .map_err(|e| e.to_string())
     })();
+    let retry_snapshot = node.authority_retry_snapshot();
     let cleanup = node.shutdown().map_err(|e| e.to_string());
+    {
+        let mut diag = io::stderr().lock();
+        for epoch in &retry_snapshot.epoch_history {
+            let _ = writeln!(diag, "{}", epoch.to_json_line());
+        }
+        let _ = writeln!(diag, "{}", retry_snapshot.summary_json_line());
+        let _ = diag.flush();
+    }
     let receipt = match (serving, cleanup) {
         (Ok(receipt), Ok(())) => receipt,
         (Err(error), Ok(())) => return Err(error),
@@ -1293,6 +1316,49 @@ mod tests {
                 "adaptive",
             ],
             vec!["--pack-compression", "--pack-max-expanded-mib", "64"],
+        ] {
+            let mut args = arguments();
+            args.extend(extra.iter().copied().map(str::to_owned));
+            assert!(parse(&args).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn authority_retry_policy_requires_one_explicit_supported_mode() {
+        let baseline = parse(&arguments()).unwrap();
+        assert_eq!(
+            baseline.config.authority_retry_policy(),
+            AuthorityRetryPolicy::Adaptive
+        );
+        for (value, expected) in [
+            ("adaptive", AuthorityRetryPolicy::Adaptive),
+            ("fixed", AuthorityRetryPolicy::Fixed),
+        ] {
+            let mut args = arguments();
+            args.extend(["--authority-retry-policy", value].map(str::to_owned));
+            let selected = parse(&args).unwrap();
+            assert_eq!(selected.config.authority_retry_policy(), expected);
+            assert!(!selected.allow_receive);
+        }
+        for extra in [
+            vec!["--authority-retry-policy"],
+            vec!["--authority-retry-policy", ""],
+            vec!["--authority-retry-policy", "ADAPTIVE"],
+            vec!["--authority-retry-policy", "default"],
+            vec!["--authority-retry-policy", "fixed "],
+            vec![
+                "--authority-retry-policy",
+                "adaptive",
+                "--authority-retry-policy",
+                "fixed",
+            ],
+            vec![
+                "--authority-retry-policy",
+                "fixed",
+                "--authority-retry-policy",
+                "fixed",
+            ],
+            vec!["--authority-retry-policy", "--pack-max-expanded-mib", "64"],
         ] {
             let mut args = arguments();
             args.extend(extra.iter().copied().map(str::to_owned));
