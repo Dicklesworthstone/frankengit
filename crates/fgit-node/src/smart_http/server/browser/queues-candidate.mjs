@@ -23,12 +23,11 @@ export function queueCandidateSubject(raw, expected, number, algorithm) {
       queueReference(raw, 'source_ref') !== expected.source_ref_hex || queueReference(raw, 'target_ref') !== expected.target_ref_hex ||
       oid(raw.source_tip, algorithm) !== expected.source_tip || oid(raw.target_tip, algorithm) !== expected.target_tip) fail('Queue candidate subject changed; no implicit version, reference, policy or tip refresh.');
 }
-export function queuePreparationRequest(number, fields, metadata, scope) {
-  queueInteger(number, 'queue number', 1); queueScope(scope);
-  const normalized = normalizeQueueFields('land', fields, scope.format);
+function commitParameters(metadata) {
   keys(metadata, ['author', 'committer', 'timestamp', 'message', 'message_hex', 'profile', 'method']);
-  const method = metadata.method ?? 'merge-commit', action = queueCandidateAction(method);
-  const command = queueCommand('land', normalized, scope);
+  const command = {};
+  const method = metadata.method ?? 'merge-commit';
+  queueCandidateAction(method);
   for (const name of ['author', 'committer']) {
     command[name] = text(metadata[name], 1024, name, true);
     if (!/^[^<>\r\n]+ <[^<>\r\n]+>$/.test(command[name])) fail('Commit identities must use Name <email> syntax.');
@@ -45,6 +44,13 @@ export function queuePreparationRequest(number, fields, metadata, scope) {
   }
   command.profile = mergeProfile(metadata.profile ?? 'path-merge-v1');
   if (method === 'squash') command.method = method;
+  return command;
+}
+export function queuePreparationRequest(number, fields, metadata, scope) {
+  queueInteger(number, 'queue number', 1); queueScope(scope);
+  const normalized = normalizeQueueFields('land', fields, scope.format);
+  const method = metadata.method ?? 'merge-commit', action = queueCandidateAction(method);
+  const command = { ...queueCommand('land', normalized, scope), ...commitParameters(metadata) };
   const body = form(command);
   if (utf8.encode(body).length > FORM_LIMIT) fail('Queue preparation form exceeds 256 KiB.');
   return { number, fields: normalized, profile: command.profile, method, action, command, body, path: `queues/${number}/prepare` };
@@ -98,15 +104,7 @@ export async function queuePreparationReply(response, request, scope, crypto) {
     if (response.status !== 200 || metadata.conflicts.length) fail('Invalid up-to-date queue result.');
   } else if (metadata.state === 'conflicted') {
     if (response.status !== 409 || !metadata.conflicts.length || metadata.conflicts.length > 128) fail('Invalid bounded queue conflict result.');
-    oid(metadata.merge_base, scope.format); let previous = '';
-    for (const conflict of metadata.conflicts) {
-      closed(conflict, ['path_hex', 'kind', 'base', 'ours', 'theirs']); checkedPath(conflict.path_hex);
-      if (conflict.path_hex <= previous || !['content', 'binary', 'modify_delete', 'type_change', 'mode', 'opaque', 'attributes_require_driver'].includes(conflict.kind)) fail('Invalid queue conflict paths or type.');
-      previous = conflict.path_hex;
-      for (const side of ['base', 'ours', 'theirs']) if (conflict[side] !== null) {
-        closed(conflict[side], ['mode', 'oid']); integer(conflict[side].mode, 'conflict mode', 1, 0xffffffff); oid(conflict[side].oid, scope.format);
-      }
-    }
+    oid(metadata.merge_base, scope.format); checkConflicts(metadata.conflicts, scope.format);
   } else fail('Unsupported queue preparation state.');
   return { ...selected, metadata, artifact: null };
 }
@@ -130,4 +128,105 @@ export function queueCandidateRequest(number, fields, scope, commandForm, bundle
 export function queueCandidateSummary(artifact, metadata, inspection) {
   return { number: artifact.queue, pull_request: artifact.number, method: artifact.method, fields: copy(artifact.queueFields), scope: copy(artifact.scope),
     sha256: artifact.sha256, bundle_bytes: artifact.bundle.length, metadata: copy(metadata), inspection: copy(inspection) };
+}
+
+function checkConflicts(conflicts, algorithm) {
+  let previous = '';
+  for (const conflict of conflicts) {
+    closed(conflict, ['path_hex', 'kind', 'base', 'ours', 'theirs']); checkedPath(conflict.path_hex);
+    if (conflict.path_hex <= previous || !['content', 'binary', 'modify_delete', 'type_change', 'mode', 'opaque', 'attributes_require_driver'].includes(conflict.kind)) fail('Invalid queue conflict paths or type.');
+    previous = conflict.path_hex;
+    for (const side of ['base', 'ours', 'theirs']) if (conflict[side] !== null) {
+      closed(conflict[side], ['mode', 'oid']); integer(conflict[side].mode, 'conflict mode', 1, 0xffffffff); oid(conflict[side].oid, algorithm);
+    }
+  }
+}
+
+export function prefixRequest(queue, rows, epoch, metadata, scope) {
+  queueInteger(rows.length, 'queue prefix length', 1, Math.min(16, queue.order.length));
+  queueInteger(epoch, 'policy epoch', 1);
+  if (queue.active_batch !== null) fail('The selected queue has an active batch.');
+  if ((metadata.method ?? 'merge-commit') !== 'merge-commit') fail('Queue prefixes require merge commits.');
+  const command = { ...commitParameters(metadata), object_format: scope.format, expected_incarnation: scope.incarnation,
+    expected_version: queue.version, expected_policy_epoch: epoch, target_ref_hex: queue.target_ref_hex, entry_count: rows.length };
+  const subjects = rows.map((row, index) => {
+    const entry = queue.entries[index];
+    if (!row || row.state !== 'open' || row.number !== entry.pull_request || row.data?.target_ref_hex !== queue.target_ref_hex ||
+        row.data.source_ref_hex !== entry.source_ref_hex || oid(row.data.source_tip, scope.format) !== oid(entry.head_tip, scope.format)) {
+      fail('Queued PR and snapshot coordinates disagree. Reload the queue and check its membership.');
+    }
+    const target = oid(row.data.target_tip, scope.format), source = oid(row.data.source_tip, scope.format);
+    if (index === 0) command.expected_target_tip = target;
+    if (target !== command.expected_target_tip) fail('Queue prefix PRs must share the original target tip.');
+    command[`pull_request_${index}`] = row.number;
+    command[`expected_pull_request_version_${index}`] = row.version;
+    command[`source_ref_hex_${index}`] = entry.source_ref_hex;
+    command[`expected_source_tip_${index}`] = source;
+    return { pull_request: row.number, pull_request_version: row.version, policy_epoch: epoch, source_ref_hex: entry.source_ref_hex,
+      target_ref_hex: queue.target_ref_hex, source_tip: source, target_tip: target };
+  });
+  const body = form(command);
+  if (utf8.encode(body).length > FORM_LIMIT) fail('Queue prefix form exceeds 256 KiB.');
+  return { path: `queues/${queue.number}/prepare-prefix`, body, number: queue.number, version: queue.version, profile: command.profile, subjects };
+}
+
+export async function prefixReply(response, request, scope, crypto) {
+  const { metadata, bundle } = preparationEnvelope(response);
+  if (response.status === 409 && metadata.type === 'merge_queue_error' && metadata.code === 'preparation_subject_moved') {
+    fail('Queue prefix changed. Reload the queue and review its order before preparing again.');
+  }
+  recursivePreparationFailure(response, metadata, request.profile, 'merge_queue_error');
+  const selected = pinned(metadata, scope), algorithm = scope.format, subjects = request.subjects;
+  noEffects(metadata);
+  closed(metadata, ['type', 'schema_version', 'tenant_id', 'repository_id', 'repository_incarnation', 'object_format',
+    'source_head', 'snapshot_token', 'profile', 'method', 'read_only', 'objects_staged', 'transaction_created', 'published',
+    'merge_authorized', 'publication_supported', 'queue', 'entry_count', 'preparation_id', 'initial_target', 'original_subjects',
+    'projected_steps', 'state', 'candidate', 'bundle', 'stop']);
+  closed(metadata.queue, ['number', 'expected_version']);
+  if (metadata.type !== 'queue_prefix_preparation' || metadata.publication_supported !== false || metadata.method !== 'merge-commit' ||
+      metadata.profile !== request.profile || metadata.queue.number !== request.number || metadata.queue.expected_version !== request.version ||
+      metadata.entry_count !== subjects.length || !Array.isArray(metadata.original_subjects) || metadata.original_subjects.length !== subjects.length ||
+      !Array.isArray(metadata.projected_steps) || metadata.projected_steps.length > subjects.length) fail('Invalid prefix preparation coordinates.');
+  subjects.forEach((expected, index) => {
+    const { index: position, ...raw } = metadata.original_subjects[index];
+    if (position !== index) fail('Queue prefix order changed.');
+    queueCandidateSubject(raw, expected, expected.pull_request, algorithm);
+  });
+  let target = oid(metadata.initial_target, algorithm);
+  if (target !== subjects[0].target_tip) fail('Prefix initial target changed.');
+  const recursive = request.profile === 'recursive-path-merge-v1' ? ['recursive_base'] : [];
+  for (const [index, step] of metadata.projected_steps.entries()) {
+    closed(step, ['index', 'source_tip', 'projected_target_tip', 'merge_base', 'commit', 'tree', ...recursive]);
+    const commit = oid(step.commit, algorithm);
+    if (step.index !== index || oid(step.source_tip, algorithm) !== subjects[index].source_tip ||
+        oid(step.projected_target_tip, algorithm) !== target || commit === target) fail('Broken projected merge sequence.');
+    oid(step.merge_base, algorithm); oid(step.tree, algorithm);
+    recursiveBase({ ...step, profile: request.profile, state: 'clean', candidate: step }, algorithm);
+    target = commit;
+  }
+  const completed = metadata.projected_steps.length;
+  if (metadata.state === 'clean') {
+    closed(metadata.candidate, ['commit', 'tree', 'new_object_count']); closed(metadata.bundle, ['bytes', 'sha256']);
+    queueInteger(metadata.candidate.new_object_count, 'candidate object count', 1);
+    if (response.status !== 200 || !bundle || metadata.stop !== null || completed !== subjects.length ||
+        typeof metadata.preparation_id !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.preparation_id) ||
+        oid(metadata.candidate.commit, algorithm) !== target ||
+        oid(metadata.candidate.tree, algorithm) !== oid(metadata.projected_steps.at(-1).tree, algorithm) ||
+        metadata.bundle.bytes !== bundle.length || metadata.bundle.sha256 !== await digest(bundle, crypto)) fail('Incomplete or mismatched prefix bundle.');
+  } else {
+    if (metadata.state !== 'stopped' || response.status !== 409 || bundle || metadata.bundle !== null || metadata.candidate !== null ||
+        metadata.preparation_id !== null || completed >= subjects.length) fail('Invalid stopped queue prefix.');
+    const stop = metadata.stop;
+    closed(stop, ['index', 'pull_request', 'source_tip', 'projected_target_tip', 'reason', 'merge_base', 'conflicts',
+      ...(stop.reason === 'conflicted' ? recursive : [])]);
+    if (stop.index !== completed || stop.pull_request !== subjects[completed].pull_request ||
+        oid(stop.source_tip, algorithm) !== subjects[completed].source_tip || oid(stop.projected_target_tip, algorithm) !== target ||
+        !Array.isArray(stop.conflicts)) fail('Prefix stop does not identify the first unfinished member.');
+    if (stop.reason === 'conflicted') {
+      if (!stop.conflicts.length || stop.conflicts.length > 128) fail('Invalid bounded prefix conflicts.');
+      oid(stop.merge_base, algorithm); checkConflicts(stop.conflicts, algorithm);
+      recursiveBase({ ...stop, profile: request.profile, state: 'conflicted' }, algorithm);
+    } else if (stop.reason !== 'already_integrated' || stop.merge_base !== null || stop.conflicts.length) fail('Invalid prefix stop reason.');
+  }
+  return { ...selected, metadata, bundle };
 }

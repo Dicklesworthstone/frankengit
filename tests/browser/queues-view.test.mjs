@@ -512,3 +512,96 @@ test('switching a queue candidate method invalidates inspection before any landi
   assert.equal(h.app.client.pending, null);
   assert.equal(h.calls.some(call => call.headers['Idempotency-Key']), false);
 });
+
+function prefixHarness(algorithm, adjust = () => {}) {
+  const f = queueFixture(algorithm, true), width = f.fields.expected_source_tip.length;
+  f.queue.entries.push({ ...f.queue.entries[0], pull_request: 2, source_ref_hex: hex('refs/heads/next'), head_tip: 'c'.repeat(width) });
+  f.queue.order.push(2);
+  const { subject, landing, conflicts, candidate, ...common } = f.metadata;
+  const subjects = f.queue.entries.map((entry, index) => ({ ...subject, index, pull_request: entry.pull_request,
+    source_ref: entry.source_ref, source_ref_hex: entry.source_ref_hex, source_tip: entry.head_tip, pull_request_version: index + 4 }));
+  const steps = subjects.map((item, index) => ({ index, source_tip: item.source_tip, projected_target_tip: index ? candidate.commit : subject.target_tip,
+    commit: index ? '2'.repeat(width) : candidate.commit, tree: candidate.tree, merge_base: candidate.merge_base }));
+  const report = { ...common, type: 'queue_prefix_preparation', publication_supported: false, entry_count: 2,
+    initial_target: subject.target_tip, original_subjects: subjects, projected_steps: steps,
+    preparation_id: '1'.repeat(64), candidate: { commit: steps[1].commit, tree: steps[1].tree, new_object_count: 2 }, stop: null };
+  const h = harness(call => {
+    const url = new URL(call.url);
+    if (url.pathname.endsWith('/queues')) return json(f.page);
+    if (url.pathname.endsWith('/queues/7')) return json(f.show);
+    if (url.pathname.includes('/pulls/')) {
+      assert.equal(url.searchParams.get('expected_head'), head);
+      const number = Number(url.pathname.split('/').at(-1)), item = subjects[number - 1];
+      return json(prShow({ number, object_format: algorithm, pull_request: row(number, {
+        version: item.pull_request_version, data: data({ ...f.refs, object_format: algorithm, source_ref: item.source_ref,
+          source_ref_hex: item.source_ref_hex, source_tip: item.source_tip, target_tip: subject.target_tip }) }) }));
+    }
+    assert.ok(url.pathname.endsWith('/queues/7/prepare-prefix'));
+    const fields = new URLSearchParams(call.body);
+    assert.equal(fields.get('entry_count'), '2'); assert.equal(fields.get('expected_version'), '3');
+    assert.equal(fields.get('expected_target_tip'), subject.target_tip); assert.equal(fields.get('expected_policy_epoch'), '1');
+    for (const item of subjects) {
+      assert.equal(fields.get(`pull_request_${item.index}`), String(item.pull_request));
+      assert.equal(fields.get(`expected_pull_request_version_${item.index}`), String(item.pull_request_version));
+      assert.equal(fields.get(`source_ref_hex_${item.index}`), item.source_ref_hex);
+      assert.equal(fields.get(`expected_source_tip_${item.index}`), item.source_tip);
+    }
+    assert.equal(call.headers['Idempotency-Key'], undefined);
+    const result = structuredClone(report); adjust(result);
+    return result.state === 'stopped' ? json(result, 409) : f.prepared(result);
+  });
+  const prepare = async () => {
+    await h.connect(); await h.open(); await h.action('prepare-prefix');
+    h.nodes['prefix-count'].value = '2'; h.nodes['policy-epoch'].value = '1';
+    for (const name of ['author', 'committer', 'timestamp', 'message']) h.nodes[`candidate-${name}`].value = String(f.commitMetadata[name]);
+    h.nodes['candidate-prepare'].fire('click'); await settled();
+  };
+  return { h, prepare, f, report };
+}
+
+test('ordered prefix reads exact subjects and exports a complete read-only preview in both hash domains', async () => {
+  for (const algorithm of ['sha1', 'sha256']) {
+    const { h, prepare, f, report } = prefixHarness(algorithm);
+    await prepare();
+    assert.equal(h.nodes['prefix-section'].hidden, false, h.nodes.status.textContent);
+    assert.match(h.nodes['prefix-report'].textContent, /PR #1.*PR #2/s);
+    assert.equal(h.nodes.prepare.disabled, true);
+    assert.equal(h.app.client.pending, null); assert.equal(h.app.client.candidateReady, false);
+    h.nodes['prefix-download'].fire('click'); await settled();
+    h.nodes['prefix-report-download'].fire('click'); await settled();
+    assert.deepEqual(h.downloads[0].contents, f.bundle);
+    assert.deepEqual(JSON.parse(h.downloads[1].contents), report);
+    assert.equal(h.calls.filter(call => call.method === 'POST').length, 1);
+    h.nodes['prefix-count'].fire('input');
+    assert.equal(h.nodes['prefix-section'].hidden, true);
+    assert.equal(h.nodes['prefix-download'].disabled, true);
+  }
+});
+
+test('stopped prefix identifies the conflicting PR and retains only its diagnostic report', async () => {
+  const { h, prepare } = prefixHarness('sha1', result => {
+    const step = result.projected_steps.pop();
+    result.state = 'stopped'; result.preparation_id = null; result.candidate = null; result.bundle = null;
+    result.stop = { index: 1, pull_request: 2, source_tip: step.source_tip, projected_target_tip: step.projected_target_tip,
+      reason: 'conflicted', merge_base: step.merge_base, conflicts: [{ path_hex: hex('src/main.rs'), kind: 'content', base: null, ours: null, theirs: null }] };
+  });
+  await prepare();
+  assert.equal(h.nodes['prefix-download'].disabled, true); assert.equal(h.nodes['prefix-report-download'].disabled, false, h.nodes.status.textContent);
+  assert.match(h.nodes['prefix-report'].textContent, /Stopped at PR #2: conflicted.*src\/main.rs/s);
+  assert.equal(h.app.client.pending, null);
+});
+
+test('prefix preview rejects changed subjects, broken projected ancestry and corrupt bundle checksums', async () => {
+  for (const adjust of [
+    report => { report.original_subjects.reverse(); },
+    report => { report.original_subjects[1].pull_request_version++; },
+    report => { report.projected_steps[1].projected_target_tip = report.initial_target; },
+    report => { report.bundle.sha256 = '0'.repeat(64); },
+  ]) {
+    const { h, prepare } = prefixHarness('sha1', adjust);
+    await prepare();
+    assert.equal(h.nodes['prefix-section'].hidden, true);
+    assert.equal(h.nodes['prefix-download'].disabled, true); assert.equal(h.app.client.pending, null);
+    assert.match(h.nodes.status.textContent, /changed|Broken|mismatched/);
+  }
+});

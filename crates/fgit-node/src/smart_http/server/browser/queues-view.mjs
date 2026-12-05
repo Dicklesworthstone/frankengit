@@ -17,10 +17,10 @@ const IDS = ['connection', 'token', 'recovery-only', 'original-principal', 'conn
   'pull-observation', 'pull-version', 'source-kind', 'source-ref', 'source-tip', 'target-tip', 'priority-field', 'priority',
   'dequeue-fields', 'dequeue-number', 'dequeue-reason', 'reorder-fields', 'queue-order', 'landing-fields', 'policy-epoch', 'prepare',
   'candidate-fields', 'candidate-author', 'candidate-committer', 'candidate-timestamp', 'candidate-message-kind', 'candidate-message', 'candidate-profile',
-  'candidate-prepare', 'candidate-section', 'candidate-report', 'candidate-bundle-download', 'candidate-inspection-download', 'candidate-review-download',
+  'prefix-count', 'prefix-fields', 'prefix-section', 'prefix-report', 'prefix-download', 'prefix-report-download', 'candidate-prepare', 'candidate-section', 'candidate-report', 'candidate-bundle-download', 'candidate-inspection-download', 'candidate-review-download',
   'pending-section', 'pending', 'receipt-download', 'confirm', 'send', 'recover', 'discard', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
 const DRAFTS = ['queue-number', 'queue-version', 'target-ref', 'pull-number', 'pull-version', 'source-ref', 'source-tip', 'target-tip',
-  'dequeue-number', 'dequeue-reason', 'queue-order', 'policy-epoch', 'show-number', 'candidate-author', 'candidate-committer', 'candidate-timestamp', 'candidate-message'];
+  'dequeue-number', 'dequeue-reason', 'queue-order', 'policy-epoch', 'show-number', 'candidate-author', 'candidate-committer', 'candidate-timestamp', 'candidate-message', 'prefix-count'];
 const isLanding = action => action === 'land' || isQueueCandidate(action);
 const candidateMethod = action => action === 'land-squash' ? 'squash' : 'merge-commit';
 
@@ -53,6 +53,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   nodes['queue-action'].value ||= 'enqueue'; nodes['target-kind'].value ||= 'text'; nodes['source-kind'].value ||= 'text';
   nodes['page-limit'].value ||= '20'; nodes.priority.value ||= '0';
   nodes['candidate-message-kind'].value ||= 'text'; nodes['candidate-profile'].value ||= 'path-merge-v1';
+  let prefix = null;
   let generation = 0, operation = null, selected = null, page = null;
   const dynamic = new Set();
   const text = (tag, value = '') => { const node = doc.createElement(tag); node.textContent = displayText(value); return node; };
@@ -89,12 +90,20 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     nodes['pr-fields'].disabled = nodes['pr-fields'].hidden || !ordinary || busy;
     nodes['dequeue-fields'].hidden = action !== 'dequeue'; nodes['dequeue-fields'].disabled = action !== 'dequeue' || !ordinary || busy;
     nodes['reorder-fields'].hidden = action !== 'reorder'; nodes['reorder-fields'].disabled = action !== 'reorder' || !ordinary || busy;
-    nodes['landing-fields'].hidden = !isLanding(action); nodes['landing-fields'].disabled = !isLanding(action) || !ordinary || busy;
-    nodes['candidate-fields'].hidden = !isQueueCandidate(action); nodes['candidate-fields'].disabled = !isQueueCandidate(action) || !ordinary || busy;
+    const preparingPrefix = action === 'prepare-prefix';
+    nodes['landing-fields'].hidden = !isLanding(action) && !preparingPrefix;
+    nodes['landing-fields'].disabled = nodes['landing-fields'].hidden || !ordinary || busy;
+    nodes['prefix-fields'].hidden = !preparingPrefix;
+    nodes['prefix-fields'].disabled = !preparingPrefix || !ordinary || busy;
+    nodes['candidate-fields'].hidden = !isQueueCandidate(action) && !preparingPrefix; nodes['candidate-fields'].disabled = nodes['candidate-fields'].hidden || !ordinary || busy;
     nodes['priority-field'].hidden = action !== 'enqueue'; nodes.priority.disabled = action !== 'enqueue';
     nodes['load-pull'].disabled = !ordinary || busy;
-    nodes['candidate-prepare'].disabled = !ordinary || busy || Boolean(pending) || !isQueueCandidate(action) || !selected?.row;
-    nodes.prepare.disabled = !ordinary || busy || Boolean(pending) || !client.binding || (isQueueCandidate(action) && !client.candidateReady);
+    nodes['candidate-prepare'].disabled = !ordinary || busy || Boolean(pending) || (!isQueueCandidate(action) && !preparingPrefix) || !selected?.row;
+    nodes['candidate-prepare'].textContent = preparingPrefix ? 'Prepare ordered prefix' : 'Prepare and inspect complete candidate';
+    nodes.prepare.hidden = preparingPrefix;
+    nodes['prefix-download'].disabled = !ordinary || busy || !prefix?.bundle;
+    nodes['prefix-report-download'].disabled = !ordinary || busy || !prefix;
+    nodes.prepare.disabled = preparingPrefix || !ordinary || busy || Boolean(pending) || !client.binding || (isQueueCandidate(action) && !client.candidateReady);
     nodes.prepare.textContent = isQueueCandidate(action) ? 'Stage this inspected candidate landing — do not send' : 'Prepare exact request — do not send';
     for (const id of ['candidate-bundle-download', 'candidate-inspection-download', 'candidate-review-download']) nodes[id].disabled = !ordinary || busy || !client.candidateReady;
     nodes['pending-section'].hidden = !pending;
@@ -119,6 +128,8 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     clearCandidate();
   }
   function clearCandidate() {
+    prefix?.bundle?.fill(0); prefix = null;
+    nodes['prefix-report'].replaceChildren(); nodes['prefix-section'].hidden = true;
     client.invalidateCandidate(); nodes['candidate-report'].replaceChildren(); nodes['candidate-section'].hidden = true;
   }
   function disconnect() {
@@ -361,15 +372,42 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   on('load-pull', 'click', loadPull);
   on('candidate-prepare', 'click', () => run('read', async guard => {
     const action = nodes['queue-action'].value;
-    if (!isQueueCandidate(action)) throw new Error('Choose queue-head merge or squash candidate preparation explicitly.');
-    const fields = stageFields(action), draft = () => JSON.stringify([...DRAFTS, 'queue-action', 'target-kind', 'source-kind', 'candidate-message-kind', 'candidate-profile'].map(id => nodes[id].value));
+    const draft = () => JSON.stringify([...DRAFTS, 'queue-action', 'target-kind', 'source-kind', 'candidate-message-kind', 'candidate-profile'].map(id => nodes[id].value));
     const original = draft(), metadata = { author: nodes['candidate-author'].value, committer: nodes['candidate-committer'].value,
       timestamp: number('candidate-timestamp', 1), profile: nodes['candidate-profile'].value, method: candidateMethod(action),
       [nodes['candidate-message-kind'].value === 'hex' ? 'message_hex' : 'message']: nodes['candidate-message'].value };
+    if (action === 'prepare-prefix') {
+      const selection = requireSelection(), count = number('prefix-count', 1);
+      status('Reading the selected PRs and preparing their ordered merges…');
+      const result = await client.preparePrefix(selection.number, selection.version, selection.head, count, number('policy-epoch', 1), metadata);
+      guard();
+      if (draft() !== original) throw new Error('Queue prefix draft changed during preparation.');
+      prefix = result; drawBinding(result);
+      const report = nodes['prefix-report'], { projected_steps: steps, original_subjects: subjects, stop } = result.metadata;
+      for (const [index, step] of steps.entries()) report.append(text('pre',
+        `PR #${subjects[index].pull_request} · ${step.commit}\nParents: ${step.projected_target_tip}, ${step.source_tip}\nTree: ${step.tree}`));
+      if (stop) {
+        report.append(text('h3', `Stopped at PR #${stop.pull_request}: ${stop.reason}`));
+        for (const conflict of stop.conflicts) report.append(text('pre', `${conflict.kind}: ${nativeBytes(conflict.path_hex)}`));
+      } else report.append(text('p', `Bundle ${result.metadata.bundle.bytes} bytes · SHA-256 ${result.metadata.bundle.sha256}`));
+      nodes['prefix-section'].hidden = false;
+      status(stop ? 'Prefix stopped. Download the report for the completed steps and stop details.' : 'Queue prefix prepared. The bundle is available for local testing.');
+      return;
+    }
+    if (!isQueueCandidate(action)) throw new Error('Choose queue-head merge or squash candidate preparation explicitly.');
+    const fields = stageFields(action);
     status(`Constructing the selected queue-head ${candidateMethod(action)}, then inspecting its complete native bundle…`);
     const result = await client.prepareCandidate(number('queue-number', 1), fields, metadata); guard();
     if (draft() !== original) { clearCandidate(); throw new Error('Draft changed during preparation. Prepare and inspect the new coordinates explicitly.'); }
     drawCandidate(result);
+  }));
+  on('prefix-download', 'click', () => run('export', async () => {
+    if (!prefix?.bundle) throw new Error('Prepare a complete queue prefix first.');
+    download('frankengit-queue-prefix.bundle', prefix.bundle.slice(), 'application/x-git-bundle');
+  }));
+  on('prefix-report-download', 'click', () => run('export', async () => {
+    if (!prefix) throw new Error('Prepare the queue prefix first.');
+    download('frankengit-queue-prefix.json', JSON.stringify(prefix.metadata, null, 2));
   }));
   on('queue-change', 'submit', () => run('stage', async guard => {
     const action = nodes['queue-action'].value, fields = stageFields(action);

@@ -66,8 +66,7 @@ command, including its method-specific route. It then
 uploads those exact bytes to `pulls/{number}/inspect`, using raw reference hex
 alternatives throughout. Neither request carries a publication key or creates
 a transaction. Conflicts and already-up-to-date results produce no candidate;
-there is no prefix batching, partial candidate, conflict-resolution fallback,
-or automatic publication.
+the single-head operation always uses the first PR.
 
 The complete native inspection must bind the same PR/policy/ref/tip subject,
 bundle SHA-256 and candidate identity. The browser also checks the native Git
@@ -107,6 +106,22 @@ queue completion. Draft changes, selection changes, cancellation and disconnect
 invalidate the inspected candidate; they cannot rewrite an already staged or
 dispatched command. No uninspected candidate can be staged through the ordinary
 queue management method.
+
+## Test an ordered prefix
+
+Select a queue and choose **Test an ordered prefix of this queue**. Enter the
+number of PRs, expected policy epoch and commit parameters. The browser reads
+each of the first 1–16 PRs at the displayed queue snapshot. The original
+sources, target and recorded tips must agree across these reads.
+
+**Prepare ordered prefix** submits those guards to the native prefix endpoint.
+Each projected merge uses its predecessor as its first parent. The browser
+checks the ordered subjects, projected parents, final commit and tree, bundle
+length and SHA-256. A complete preview offers the bundle (up to 16 MiB) and a
+JSON report for download. A stopped preview identifies the first unfinished
+PR and lists any conflict paths. Draft edits and disconnect clear the preview.
+Queue-head landing uses its separate candidate inspection and publication flow.
+[Native protocol](NATIVE_HTTP_QUEUE_PREFIX_PREPARATION.md)
 
 ## Save, send and recover
 

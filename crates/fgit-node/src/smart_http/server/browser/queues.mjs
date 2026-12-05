@@ -2,7 +2,7 @@
 import { Transport, copy, fail, hex, integer, keys, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
 import { base64, fromBase64, recovery } from './pulls-actions.mjs';
 import { makeBoundary, PREPARATION_LIMIT } from './pulls-candidate.mjs';
-import { queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
+import { prefixReply, prefixRequest, queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
 import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
   queuePublication, queueRequestKey, queueScope, queueShow } from './queues-protocol.mjs';
 export { RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT } from './queues-protocol.mjs';
@@ -69,7 +69,7 @@ export class QueueClient {
     const response = await this.#transport.request(`queues?${query}`);
     const checked = queuePage(response.value, { after, limit, head, scope: this.#scope });
     this.#scope = checked.binding;
-    for (const row of checked.reply.queues) this.#observed.set(row.number, copy(row));
+    for (const row of checked.reply.queues) this.#observed.set(row.number, { row: copy(row), head: checked.head });
     return checked;
   }
   async show(number, head = null) {
@@ -79,7 +79,7 @@ export class QueueClient {
     const checked = queueShow(response.value, number, { head, scope: this.#scope });
     if (checked.reply.found !== (response.status === 200)) fail('Queue presence and HTTP status disagree.');
     this.#scope = checked.binding;
-    if (checked.reply.found) this.#observed.set(number, copy(checked.reply.queue));
+    if (checked.reply.found) this.#observed.set(number, { row: copy(checked.reply.queue), head: checked.head });
     else this.#observed.delete(number);
     return checked;
   }
@@ -93,7 +93,7 @@ export class QueueClient {
     this.#scope = checked.binding; return checked;
   }
   #validateObserved(number, action, fields) {
-    const observed = this.#observed.get(number);
+    const observed = this.#observed.get(number)?.row;
     const exact = observed && observed.version === fields.expected_version && observed.target_ref_hex === fields.target_ref_hex;
     if ((action === 'reorder' || isQueueCandidate(action)) && !exact) fail('Read the exact queue version before reordering or preparing its candidate.');
     if (!exact) return;
@@ -111,33 +111,61 @@ export class QueueClient {
     if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
     const request = queuePreparationRequest(number, fields, metadata, scope);
     this.#validateObserved(number, request.action, request.fields);
+    return this.#runPreparation(async check => {
+      let artifact;
+      try {
+        const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
+          statuses: [200, 409], maximum: PREPARATION_LIMIT });
+        check();
+        const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
+        artifact = result.artifact; check();
+        if (artifact) {
+          const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
+          const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
+          check();
+          const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
+          artifact.metadata = copy(result.metadata); artifact.inspection = copy(inspected.reply); this.#artifact = artifact;
+        }
+        return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
+      } finally {
+        if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
+      }
+    });
+  }
+  async preparePrefix(number, version, head, count, policyEpoch, metadata) {
+    const scope = this.#selected(), observed = this.#observed.get(number), queue = observed?.row;
+    if (this.#pending || this.#busy) fail('Finish the current queue operation first.');
+    if (!queue || observed.head !== head || queue.version !== version || queue.active_batch !== null) fail('Read the exact inactive queue before preparing a prefix.');
+    snapshot(head); queueInteger(count, 'queue prefix length', 1, Math.min(16, queue.order.length));
+    return this.#runPreparation(async check => {
+      const rows = [];
+      for (const pull of queue.order.slice(0, count)) {
+        const observation = await this.pull(pull, head); check();
+        rows.push(observation.reply.pull_request);
+      }
+      const request = prefixRequest(queue, rows, policyEpoch, metadata, scope);
+      const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
+        statuses: [200, 409], maximum: PREPARATION_LIMIT });
+      check();
+      const result = await prefixReply(response, request, scope, this.#transport.crypto); check();
+      return result;
+    });
+  }
+  async #runPreparation(work) {
     this.invalidateCandidate();
     const serial = this.#serial, epoch = this.#transport.epoch;
-    let expired = false, artifact = null;
+    let expired = false;
     const check = () => {
-      if (expired) fail('Queue candidate operation exceeded its total read deadline.');
+      if (expired) fail('Queue preparation exceeded its total read deadline.');
       this.#check(epoch);
-      if (serial !== this.#serial) fail('Queue candidate preparation cancelled or selection changed.');
+      if (serial !== this.#serial) fail('Queue preparation cancelled or selection changed.');
     };
     const timer = setTimeout(() => { expired = true; this.#transport.cancelReads(); }, this.#timeout);
     this.#busy = true;
     try {
-      const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
-        statuses: [200, 409], maximum: PREPARATION_LIMIT });
-      check();
-      const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
-      artifact = result.artifact; check();
-      if (artifact) {
-        const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
-        const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
-        check();
-        const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
-        artifact.metadata = copy(result.metadata); artifact.inspection = copy(inspected.reply); this.#artifact = artifact;
-      }
-      return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
+      return await work(check);
     } finally {
       clearTimeout(timer); this.#busy = false;
-      if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
     }
   }
   exportCandidateBundle() {

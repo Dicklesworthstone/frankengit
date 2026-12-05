@@ -46,7 +46,7 @@
         <label>Expected queue version<input id="queue-version" inputmode="numeric" autocomplete="off" required></label>
         <label>Target reference format<select id="target-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
         <label>Full target branch reference<input id="target-ref" autocomplete="off" maxlength="2048" spellcheck="false" required placeholder="refs/heads/main"></label>
-        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option></select></label>
+        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="prepare-prefix">Test an ordered prefix of this queue</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option></select></label>
 
         <fieldset id="pr-fields">
           <legend>Exact pull request coordinates</legend>
@@ -71,12 +71,17 @@
           <p class="hint">Include every current member exactly once. This request reorders the queue; it does not add or remove members.</p>
         </fieldset>
         <fieldset id="landing-fields" hidden disabled>
-          <legend>Explicit queue-head landing</legend>
+          <legend>Policy guard</legend>
           <label>Expected policy epoch<input id="policy-epoch" inputmode="numeric" autocomplete="off" required></label>
           <p>The node checks the queue and PR versions, both branch tips, ancestry, current policy, independent reviews, and required checks. A failed gate does not move the branch or remove the queued PR. Choose fast-forward, a two-parent merge commit, or a squash commit with the target as its sole parent.</p>
         </fieldset>
+        <fieldset id="prefix-fields" hidden disabled>
+          <legend>Ordered prefix</legend>
+          <label>Number of PRs from the front of the queue (1–16)<input id="prefix-count" inputmode="numeric" required></label>
+          <p>Every PR is read at the selected queue snapshot. Each successful merge becomes the target of the next. The resulting bundle is for local testing.</p>
+        </fieldset>
         <fieldset id="candidate-fields" hidden disabled>
-          <legend>Construct the queue head's selected merge or squash commit</legend>
+          <legend>Commit parameters</legend>
           <label>Author<input id="candidate-author" maxlength="1024" autocomplete="off" required placeholder="Name &lt;email&gt;"></label>
           <label>Committer<input id="candidate-committer" maxlength="1024" autocomplete="off" required placeholder="Name &lt;email&gt;"></label>
           <label>Commit timestamp (Unix seconds)<input id="candidate-timestamp" inputmode="numeric" autocomplete="off" required></label>
@@ -98,6 +103,13 @@
       <button id="candidate-inspection-download" type="button">Save complete inspection and native landing form</button>
       <button id="candidate-review-download" type="button">Export candidate for independent PR review</button>
       <p class="hint">For text branch refs, a reviewer can import that candidate on the Pull requests page using their own credential. Reviews and checks bind this exact candidate and remain separate from landing. Native byte refs are retained in the bundle and inspection downloads.</p>
+    </section>
+
+    <section id="prefix-section" aria-labelledby="prefix-heading" hidden>
+      <h2 id="prefix-heading">Queue prefix preparation</h2>
+      <div id="prefix-report"></div>
+      <button id="prefix-download" type="button">Save prefix bundle</button>
+      <button id="prefix-report-download" type="button">Save preparation report</button>
     </section>
 
     <section id="pending-section" aria-labelledby="pending-heading" hidden>
