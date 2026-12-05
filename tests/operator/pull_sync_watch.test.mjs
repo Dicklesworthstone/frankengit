@@ -100,6 +100,24 @@ test('all-open watch saves a bounded batch and reports the deferred PRs', async 
   assert.deepEqual(writes(f).map(call => call.path.split('/').at(-2)), ['1', '2']);
 });
 
+test('a full batch drains, then the next sweep refreshes the remaining PR from its current tip', async t => {
+  const f = await setup(t, 'sha256', 129);
+  const first = await once(f.config, TOKEN);
+  assert.equal(first.committed, 128);
+  assert.equal(first.deferred_updates, 1);
+  assert.equal(first.limit_reached, true);
+  f.state.tips.set('refs/heads/topic-129', 'f'.repeat(64));
+  f.state.rows[128].version++;
+  const next = await once(f.config, TOKEN);
+  assert.equal(next.deferred_updates, 0);
+  assert.equal(next.committed, 1);
+  assert.equal(next.limit_reached, false);
+  assert.equal(writes(f).length, 129);
+  assert.equal(f.decisions.size, 129);
+  assert.equal(f.state.rows[128].data.source_tip, 'f'.repeat(64));
+  assert.equal((await once(f.config, TOKEN)).updates, 0);
+});
+
 test('all-open discovers new PRs but explicit selection never widens', async t => {
   const f = await setup(t, 'sha1', 2, { selected: [1] }); await once(f.config, TOKEN);
   assert.equal(writes(f).length, 1); assert.equal(f.state.rows[1].version, 3);

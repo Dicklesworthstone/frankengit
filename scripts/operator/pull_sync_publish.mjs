@@ -205,9 +205,10 @@ async function owned(state, name, work) {
 }
 function controls(options, writing) {
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Object.keys(options).some(key => !['endpoint', 'confirmation', 'retry', 'maxRequests', 'timeoutMs', 'signal', 'ca', 'onObservation'].includes(key))) fail('invalid_sync_operation_controls');
+      Object.keys(options).some(key => !['endpoint', 'confirmation', 'retry', 'maxRequests', 'timeoutMs', 'signal', 'ca', 'onObservation', 'stopAfterRequest'].includes(key))) fail('invalid_sync_operation_controls');
   options = { ...options };
   outcomeEndpoint(options.endpoint);
+  if (options.stopAfterRequest !== undefined && !(options.stopAfterRequest instanceof AbortSignal)) fail('invalid_sync_stop_signal');
   if (writing) {
     if (typeof options.confirmation !== 'string' || !/^[0-9a-f]{64}$/.test(options.confirmation) ||
         (options.retry !== undefined && typeof options.retry !== 'boolean')) fail('explicit_sync_confirmation_required');
@@ -218,6 +219,9 @@ function controls(options, writing) {
 }
 async function operate(state, token, supplied, writing) {
   tokenValue(token); const options = controls(supplied, writing), cx = options.cx;
+  // The watcher drains an in-flight write on shutdown. The ordinary operator
+  // signal can also interrupt transport when the caller chooses that policy.
+  const stopped = () => cx.signal?.aborted === true || options.stopAfterRequest?.aborted === true;
   return owned(state, writing ? 'owner.lock' : 'recovery.lock', async () => {
     const data = await inventory(state), plan = data.plan;
     if (options.endpoint !== plan.discovery.destination.endpoint) fail('sync_independent_endpoint_mismatch');
@@ -226,11 +230,11 @@ async function operate(state, token, supplied, writing) {
     let requests = 0, updates = 0, lookups = 0;
     for (const row of data.rows) {
       if (row.terminal || (!writing && !row.started)) continue;
-      if (requests === options.maxRequests || cx.signal?.aborted) break;
+      if (requests === options.maxRequests || stopped()) break;
       requests++;
       try {
         if (row.started) { await lookup(state, data, row, token, cx); lookups++; }
-        if (writing && !row.terminal && !cx.signal?.aborted) {
+        if (writing && !row.terminal && !stopped()) {
           cx.remaining();
           if (!row.started) {
             await writeNew(recordPath(state, 'started', row.index), encode({ schema: 'frankengit-pr-sync-start-v1',
@@ -252,7 +256,7 @@ async function operate(state, token, supplied, writing) {
         error.retained_result = summary(data); throw error;
       }
     }
-    return { ...summary(data), updates, lookups, stopped: cx.signal?.aborted === true,
+    return { ...summary(data), updates, lookups, stopped: stopped(),
       limit_reached: requests === options.maxRequests && data.rows.some(row => !row.terminal && (writing || row.started)) };
   });
 }

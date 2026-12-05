@@ -145,22 +145,18 @@ async function sweep(config, token, options) {
     }
   }
   let updates = 0, committed = 0, refused = 0;
-  if (active) {
-    while (active.status.jobs.some(isPending) && updates < options.maxUpdates && !options.signal?.aborted) {
-      check();
-      // Drain one bounded publication on SIGTERM rather than destroying its
-      // socket. Stop is checked between jobs; there is no automatic resend.
-      const result = await send(active.path, token, { endpoint: config.destination.endpoint, confirmation: active.sha,
-        maxRequests: 1, timeoutMs: Math.min(remaining(), 30000), ca: options.ca,
-        onObservation: async event => {
-          if (event.outcome === 'committed') committed++; else refused++;
-          await emit(options, { ...event, batch: active.index, state_directory: active.path });
-        } });
-      updates += result.updates;
-      active.status = await planStatus(active.path);
-      if (active.status.jobs.some(job => job.state === 'unknown')) fail('sync_watch_unresolved_publication_use_original_recovery');
-      if (result.updates === 0 && active.status.jobs.some(isPending)) fail('sync_watch_no_publication_progress');
-    }
+  if (active && !options.signal?.aborted) {
+    check();
+    const result = await send(active.path, token, { endpoint: config.destination.endpoint, confirmation: active.sha,
+      maxRequests: options.maxUpdates, timeoutMs: remaining(), ca: options.ca, stopAfterRequest: options.signal,
+      onObservation: async event => {
+        if (event.outcome === 'committed') committed++; else refused++;
+        await emit(options, { ...event, batch: active.index, state_directory: active.path });
+      } });
+    updates = result.updates;
+    active.status = await planStatus(active.path);
+    if (active.status.jobs.some(job => job.state === 'unknown')) fail('sync_watch_unresolved_publication_use_original_recovery');
+    if (!updates && active.status.jobs.some(isPending) && !options.signal?.aborted) fail('sync_watch_no_publication_progress');
   }
   return { type: 'pull_sync_watch_sweep', schema_version: 1, updates, committed, refused,
     scanned: discovery?.scanned ?? null, deferred_updates: deferred, unchanged: discovery?.unchanged ?? null,
