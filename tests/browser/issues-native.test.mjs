@@ -287,3 +287,37 @@ test('append publication rejects strict-comment and invented-version terminal en
     assert.equal(client.pending.key, key); assert.equal(client.pending.sent, true);
   }
 });
+
+for (const [kind, status, media, size] of [
+  ['HTTP refusal', 403, 'application/json', 0],
+  ['wrong media type', 200, 'text/html', 0],
+  ['oversized receipt', 200, 'application/json', 16385],
+]) {
+  test(kind + ' releases mutation custody for original-key recovery even if body cancellation stalls', { timeout: 1500 }, async () => {
+    let cancellations = 0;
+    const calls = [];
+    const stream = new ReadableStream({
+      start(controller) { if (size) controller.enqueue(new Uint8Array(size)); },
+      cancel() { cancellations++; return new Promise(() => {}); },
+    });
+    const client = await staged((url, options) => {
+      calls.push({ url, options });
+      if (calls.length === 1) return new Response(stream, { status, headers: { 'Content-Type': media } });
+      return json({ ...ids, type: 'transaction_outcome', repository_incarnation: 'inc', principal_id: 'actor',
+        selector: 'transaction', command_index: null, state: 'committed', terminal: true, transaction: { tx_id: 'tx' },
+        decision: { kind: 'committed', decision_sequence: 2, repository_commit_id: 'rcr' },
+        read_only: true, request_reexecuted: false, absence_proves_non_commit: false, session_completeness_established: false });
+    });
+    const key = client.pending.key;
+    await assert.rejects(client.send(), error => error.outcomeUnknown === true);
+    assert.equal(cancellations, 1);
+    assert.equal(stream.locked, false);
+    assert.equal(client.busy, false);
+    assert.equal(client.pending.key, key);
+    assert.equal((await client.recover()).outcome, 'committed');
+    assert.equal(client.pending, null);
+    assert.match(String(calls[1].url), /\/outcomes$/);
+    assert.equal(calls[1].options.headers['Idempotency-Key'], key);
+    assert.equal(calls[1].options.body, undefined);
+  });
+}

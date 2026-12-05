@@ -379,12 +379,19 @@ export function recoveredOutcome(reply, pending) {
     rcr: decision.repository_commit_id ?? null, refusal: decision.code ?? null };
 }
 
+// A stream may close to its reader immediately while its underlying source
+// takes arbitrarily long to finish cancellation. Recovery must remain available
+// as soon as the response is refused.
+function cancelBody(body) {
+  if (body) void body.cancel().catch(() => {});
+}
+
 export async function readJson(response, signal, maximum = MAX_REPLY_BYTES) {
   if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '') || !response.body) {
-    await response.body?.cancel(); fail('Expected a bounded JSON API reply.');
+    cancelBody(response.body); fail('Expected a bounded JSON API reply.');
   }
   const reader = response.body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const cancel = () => cancelBody(reader);
   signal?.addEventListener('abort', cancel, { once: true });
   const chunks = []; let size = 0;
   try {
@@ -402,7 +409,7 @@ export async function readJson(response, signal, maximum = MAX_REPLY_BYTES) {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   } finally {
     signal?.removeEventListener('abort', cancel);
-    await reader.cancel().catch(() => {}); reader.releaseLock();
+    cancelBody(reader); reader.releaseLock();
   }
 }
 function rootFor(href, kind = 'issue') {
@@ -522,7 +529,7 @@ export class IssueClient {
       throw error;
     } finally {
       clearTimeout(timer); this.#controllers.delete(controller); this.#readControllers.delete(controller);
-      if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
+      if (response?.body && !response.body.locked) cancelBody(response.body);
     }
   }
   async read(number = null, { after = 0, limit = 20, head = null, render = false, unreadOnly = false, includeMuted = false } = {}) {
