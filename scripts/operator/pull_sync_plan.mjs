@@ -70,7 +70,6 @@ export async function discover(dest, token, selected, options = {}) {
       scanned += page.reply.pull_requests.length;
       if (scanned > LIMITS.pulls) fail('sync_pull_inventory_limit');
       rows.push(...page.reply.pull_requests.filter(row => row.state === 'open'));
-      if (rows.length > LIMITS.changes) fail('sync_open_pr_limit');
       after = page.reply.next_after;
     } while (after !== null);
   } else {
@@ -114,7 +113,8 @@ function checkedDiscovery(value) {
   if (value.schema !== 'frankengit-pr-sync-discovery-v1' || value.read_only !== true || value.approvals_carried_forward !== false) fail('invalid_sync_discovery');
   const dest = destination(value.destination), selected = selection(value.selected);
   snapshot(value.snapshot_token); opaque(value.source_head); integer(value.scanned, 'scanned PRs', 0, LIMITS.pulls);
-  if (!Array.isArray(value.unchanged) || !Array.isArray(value.changes) || value.changes.length + value.unchanged.length > LIMITS.changes) fail('sync_change_limit');
+  if (!Array.isArray(value.unchanged) || !Array.isArray(value.changes) || value.changes.length > LIMITS.changes ||
+      value.changes.length + value.unchanged.length > value.scanned) fail('sync_change_limit');
   const seen = new Set();
   const choose = number => {
     integer(number, 'PR number', 1);

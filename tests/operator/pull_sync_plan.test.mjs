@@ -151,10 +151,24 @@ test('explicit selection is mandatory and bounded, with no request for invalid i
   for (const selected of [undefined, [], [1, 1], [0], ['1'], [-1], Array.from({ length: 129 }, (_, i) => i + 1), 'all']) await assert.rejects(discover(f.dest, TOKEN, selected));
   assert.equal(f.calls.length, 0);
 });
-test('open-PR capacity refuses before branch discovery or publication', async t => {
-  const f = await fixture(t, 'sha1', 129); await assert.rejects(discover(f.dest, TOKEN, 'all-open'), /open_pr_limit/);
-  assert.ok(f.calls.every(c => !c.path.endsWith('/refs')));
-});
+for (const format of ['sha1', 'sha256']) {
+  test(`${format}: all-open discovers the full inventory and caps writes per plan`, async t => {
+    const f = await fixture(t, format, LIMITS.changes + 1);
+    const backlog = await discover(f.dest, TOKEN, 'all-open');
+    assert.equal(backlog.changes.length, 129);
+    assert.throws(() => freezePlan(backlog, TOKEN, nonce), /sync_change_limit/);
+    for (const row of f.state.rows.slice(0, -1)) {
+      row.data.source_tip = f.state.tips.get(row.data.source_ref);
+      row.data.target_tip = f.state.tips.get(row.data.target_ref);
+    }
+    const plan = freezePlan(await discover(f.dest, TOKEN, 'all-open'), TOKEN, nonce);
+    assert.deepEqual(validatePlan(plan), plan);
+    assert.equal(plan.discovery.scanned, 129);
+    assert.equal(plan.discovery.unchanged.length, 128);
+    assert.deepEqual(plan.requests.map(request => request.number), [129]);
+    assert.equal(f.decisions.size, 0);
+  });
+}
 test('plan changes to text, version, refs, keys, scope or selection cannot survive validation', async t => {
   const f = await fixture(t), plan = freezePlan(await discover(f.dest, TOKEN, [1]), TOKEN, nonce);
   for (const change of [p => p.requests[0].fields.title += 'changed', p => p.requests[0].fields.expected_version++,
