@@ -1,7 +1,11 @@
 """Exercise a prebuilt fg with real HTTP, durable authority and cold processes.
 
-No Cargo, substitute forge, exactly-once or canonical settlement claim. Python
-independently checks the HMAC and payload against fg's canonical inspection.
+Covers both observation-only legacy dispatch/replay (.4.57) and canonical RCR
+settlement, active outbox retirement, receipt recovery, strict SSRF/legacy
+refusals, guarded canonical dead-letter replay, and ambiguous-reply escalation
+(.4.55). No Cargo, substitute forge, HTTPS/TLS, or receiver-side exactly-once
+claim. Python independently checks the HMAC and payload against fg's canonical
+inspection.
 """
 import argparse
 import contextlib
@@ -46,6 +50,9 @@ class Receiver:
                     with transcript.open("a", encoding="utf-8") as output:
                         output.write(json.dumps({**record, "body_hex": body.hex(),
                                                  "body": None}) + "\n")
+                if owner.status is None:
+                    self.close_connection = True
+                    return
                 self.send_response(owner.status)
                 self.send_header("Content-Length", "2")
                 self.send_header("Connection", "close")
@@ -64,18 +71,20 @@ class Receiver:
         self.worker.join(timeout=5)
         assert not self.worker.is_alive(), "receiver did not drain"
 
-    def check(self, index, secret, inspected, attempt):
+    def check(self, index, secret, inspected, attempt, delivery_id=None):
         record = self.records[index]
         headers = {key.lower(): value for key, value in record["headers"].items()}
         body = record["body"]
+        expected_id = inspected["delivery_id"] if delivery_id is None else delivery_id
         expected = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
         assert hmac.compare_digest(headers["x-frankengit-signature-256"], expected)
         assert headers["x-frankengit-attempt"] == str(attempt)
-        assert headers["x-frankengit-delivery"] == inspected["delivery_id"]
+        assert headers["x-frankengit-delivery"] == expected_id
         assert headers["user-agent"].startswith("FrankenGit-Webhook/")
         payload = json.loads(body)
         assert payload["schema"] == "frankengit.webhook.v1"
-        for field in ("delivery_id", "destination", "payload_root", "events_count", "events"):
+        assert payload["delivery_id"] == expected_id, "delivery_id"
+        for field in ("destination", "payload_root", "events_count", "events"):
             assert payload[field] == inspected[field], field
         assert len(payload["events"]) == payload["events_count"] == 1
         assert bytes.fromhex(payload["events"][0]["canonical_frame_hex"])
@@ -85,7 +94,7 @@ class Receiver:
 class Campaign:
     def __init__(self, fg, root):
         self.fg, self.root = str(pathlib.Path(fg).resolve(strict=True)), root
-        self.counter, self.facts = 0, {}
+        self.counter, self.facts, self.last_stderr = 0, {}, ""
 
     def run(self, label, args, expected=0):
         self.counter += 1
@@ -94,6 +103,7 @@ class Campaign:
         result = subprocess.run(argv, capture_output=True, timeout=180, check=False)
         (self.root / f"{stem}.out").write_bytes(result.stdout)
         (self.root / f"{stem}.err").write_bytes(result.stderr)
+        self.last_stderr = result.stderr.decode("utf-8", errors="replace")
         with (self.root / "commands.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps({"step": stem, "argv": argv,
                                       "exit_code": result.returncode}) + "\n")
@@ -222,6 +232,274 @@ class Campaign:
             (self.root / f"{fmt}-receiver.json").write_text(json.dumps([
                 {**record, "body": record["body"].decode("utf-8")}
                 for record in receiver.records], indent=2) + "\n", encoding="utf-8")
+            self.exercise_canonical(fmt, legacy_storage=storage, legacy_outbox=before)
+
+    def exercise_canonical(self, fmt, legacy_storage, legacy_outbox):
+        storage = self.root / f"node-canonical-{fmt}"
+        scope = [storage, TENANT, REPOSITORY, "--trusted-local"]
+        format_args = ["--object-format", fmt]
+
+        def command(label, verb, extra=(), expected=0, formatted=True):
+            return json.loads(self.run(f"{fmt}-canon-{label}", ["webhook", *verb, *scope,
+                              *extra, *(format_args if formatted else [])], expected))
+
+        def register(identifier, url, permissive=True, expected=0):
+            self.run(f"{fmt}-canon-register-{identifier}", ["webhook", "register", *scope,
+                     "--id", identifier, "--url", url, "--secret", SECRET.hex(),
+                     *(["--permissive-for-tests"] if permissive else [])], expected)
+
+        def open_issue(number, key_suffix, title):
+            self.run(f"{fmt}-canon-issue-{number}", ["issue", "open", *scope[:3], str(number),
+                     "--trusted-local", "--principal", PRINCIPAL,
+                     "--idempotency-key", f"canonical-{fmt}-{key_suffix}",
+                     "--expected-version", "0", "--title", title,
+                     "--body", f"Canonical delivery payload #{number}: \u03c0\n", *format_args])
+
+        def dispatch_lines(label, webhook_id, destination, permissive=True, expected=0):
+            raw = self.run(f"{fmt}-canon-{label}", [
+                "webhook", "dispatch", *scope,
+                "--id", str(webhook_id), "--destination", destination,
+                "--at-least-once", "--canonical-principal", PRINCIPAL,
+                *(["--permissive-for-tests"] if permissive else []),
+                *format_args,
+            ], expected)
+            return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        self.run(f"{fmt}-canon-init", ["init", storage, TENANT, REPOSITORY, fmt])
+        with contextlib.ExitStack() as owned:
+            receiver = Receiver(self.root / f"{fmt}-canonical-receiver.jsonl")
+            owned.callback(receiver.close)
+
+            # 1. Positive: canonical dispatch settles RCR, advances head, retires active slot,
+            #    and authenticates retired receipt via fg webhook receipt.
+            open_issue(1, "ack", "Canonical settled issue")
+            before = command("outbox-1", ["outbox"])
+            assert before["node_closed"] and len(before["entries"]) == 1
+            entry1 = before["entries"][0]
+            sel1 = ["--delivery-id", entry1["delivery_id"], "--destination", entry1["destination"]]
+            inspected1 = command("inspect-1", ["inspect"], sel1)
+            register(10, receiver.url)
+            lines = dispatch_lines("dispatch-ack", 10, entry1["destination"], permissive=True, expected=0)
+            assert len(lines) == 2
+            delivery_row, sweep_row = lines
+            assert delivery_row["type"] == "webhook_dispatch_canonical"
+            assert delivery_row["delivery_id"] == entry1["delivery_id"]
+            assert delivery_row["attempts"] == 1
+            assert delivery_row["canonical_settled"] is True
+            assert delivery_row["active_retired"] is True
+            assert sweep_row["type"] == "webhook_dispatch_canonical_sweep"
+            assert sweep_row["attempts"] == 1 and sweep_row["accepted_routes"] == 1
+            assert sweep_row["node_closed"] is True
+            receiver.check(0, SECRET, inspected1, 1)
+            after1 = command("outbox-1-after", ["outbox"])
+            assert after1["source_head"] != before["source_head"], "canonical head did not advance"
+            assert after1["entries"] == [], "settled entry was not retired from active outbox"
+            receipt1 = command("receipt-1", ["receipt"], sel1)
+            assert receipt1["retired"] is True and receipt1["canonical_settled"] is True
+            assert receipt1["disposition"] == "acknowledged"
+            assert receipt1["payload_root"] == entry1["payload_root"]
+            assert bytes.fromhex(receipt1["canonical_frame_hex"])
+            # Idempotent second sweep sends zero new requests and leaves authority head unchanged.
+            idle_lines = dispatch_lines("dispatch-idle", 10, entry1["destination"], permissive=True, expected=0)
+            assert len(idle_lines) == 1 and idle_lines[0]["attempts"] == 0
+            assert len(receiver.records) == 1
+            assert command("outbox-1-idle", ["outbox"])["source_head"] == after1["source_head"]
+            self.facts[f"{fmt}_canonical_dispatch_settle_retire"] = True
+
+            # 2. Refusal twins: strict SSRF refuses without TCP connect and canonically retires
+            #    as terminally_refused; legacy journal observation refuses retroactive claim.
+            open_issue(2, "ssrf", "Canonical strict SSRF refusal")
+            before2 = command("outbox-2", ["outbox"])
+            assert len(before2["entries"]) == 1
+            entry2 = before2["entries"][0]
+            sel2 = ["--delivery-id", entry2["delivery_id"], "--destination", entry2["destination"]]
+            ssrf_sock = owned.enter_context(socket.socket())
+            ssrf_sock.bind(("127.0.0.1", 0))
+            ssrf_sock.listen(1)
+            ssrf_sock.setblocking(False)
+            register(11, f"http://127.0.0.1:{ssrf_sock.getsockname()[1]}/hook", permissive=True)
+            ssrf_lines = dispatch_lines("dispatch-ssrf", 11, entry2["destination"], permissive=False, expected=2)
+            assert len(ssrf_lines) == 2
+            assert ssrf_lines[0]["canonical_settled"] is True and ssrf_lines[0]["active_retired"] is True
+            assert ssrf_lines[1]["rejected_routes"] == 1
+            try:
+                conn, _ = ssrf_sock.accept()
+                conn.close()
+                raise AssertionError("strict SSRF canonical dispatch opened a loopback connection")
+            except BlockingIOError:
+                pass
+            after2 = command("outbox-2-after", ["outbox"])
+            assert after2["source_head"] != before2["source_head"]
+            assert after2["entries"] == []
+            receipt2 = command("receipt-2", ["receipt"], sel2)
+            assert receipt2["retired"] is True and receipt2["disposition"] == "terminally_refused"
+            dl2 = command("dl-ssrf", ["dead-letter", "list"], formatted=False)
+            assert any(row["webhook_id"] == 11 and row["delivery_id"] == entry2["delivery_id"]
+                       for row in dl2["dead_letters"])
+            # Legacy journal observation on legacy_storage refuses retroactive canonical claim.
+            legacy_scope = [legacy_storage, TENANT, REPOSITORY, "--trusted-local"]
+            legacy_dest = legacy_outbox["entries"][0]["destination"]
+            self.run(f"{fmt}-canon-legacy-refusal", [
+                "webhook", "dispatch", *legacy_scope,
+                "--id", "2", "--destination", legacy_dest,
+                "--at-least-once", "--canonical-principal", PRINCIPAL,
+                "--permissive-for-tests", *format_args,
+            ], expected=2)
+            assert "legacy journal observation" in self.last_stderr, self.last_stderr
+            legacy_after = json.loads(self.run(f"{fmt}-canon-legacy-check", [
+                "webhook", "outbox", *legacy_scope, *format_args,
+            ]))
+            assert legacy_after["source_head"] == legacy_outbox["source_head"]
+            self.facts[f"{fmt}_canonical_ssrf_and_legacy_refusal"] = True
+
+            # 3. Non-2xx permanent rejection + guarded canonical dead-letter replay +
+            #    stale-head EvidenceStale refusal + lost-response idempotent recovery.
+            open_issue(3, "replay", "Canonical non-2xx and guarded replay")
+            before3 = command("outbox-3", ["outbox"])
+            assert len(before3["entries"]) == 1
+            entry3 = before3["entries"][0]
+            sel3 = ["--delivery-id", entry3["delivery_id"], "--destination", entry3["destination"]]
+            inspected3 = command("inspect-3", ["inspect"], sel3)
+            register(12, receiver.url)
+            receiver.status = 400
+            fail_lines = dispatch_lines("dispatch-400", 12, entry3["destination"], permissive=True, expected=2)
+            assert len(fail_lines) == 2
+            assert fail_lines[0]["attempts"] == 1
+            assert fail_lines[0]["canonical_settled"] is True and fail_lines[0]["active_retired"] is True
+            assert fail_lines[1]["rejected_routes"] == 1
+            receiver.check(1, SECRET, inspected3, 1)
+            after3_fail = command("outbox-3-fail", ["outbox"])
+            assert after3_fail["source_head"] != before3["source_head"]
+            assert after3_fail["entries"] == []
+            receipt3_orig = command("receipt-3-orig", ["receipt"], sel3)
+            assert receipt3_orig["disposition"] == "terminally_refused"
+            receiver.status = 200
+            replay_base = [
+                "--id", "12", *sel3, "--at-least-once",
+                "--canonical-principal", PRINCIPAL, "--permissive-for-tests",
+            ]
+            # Stale expected-head refuses with EvidenceStale without contacting receiver.
+            self.run(f"{fmt}-canon-replay-stale", [
+                "webhook", "dead-letter", "replay", *scope, *replay_base,
+                "--replay-key", "canonical-replay-1",
+                "--expected-head", before3["snapshot_token"], *format_args,
+            ], expected=2)
+            assert "EvidenceStale" in self.last_stderr, self.last_stderr
+            assert len(receiver.records) == 2
+            assert command("outbox-3-stale", ["outbox"])["source_head"] == after3_fail["source_head"]
+            # Permitted canonical replay at current head settles and retires new delivery ID.
+            replayed = command("replay-ok", ["dead-letter", "replay"], [
+                *replay_base, "--replay-key", "canonical-replay-1",
+                "--expected-head", after3_fail["snapshot_token"],
+            ], expected=0)
+            assert replayed["type"] == "webhook_replay_canonical"
+            assert replayed["original_delivery_id"] == entry3["delivery_id"]
+            replay_id = replayed["delivery_id"]
+            assert replay_id != entry3["delivery_id"]
+            assert replayed["attempts"] == 1
+            assert replayed["canonical_settled"] is True and replayed["active_retired"] is True
+            assert replayed["original_diagnostic_retained"] is True and replayed["node_closed"] is True
+            assert replayed["result_head"] != after3_fail["source_head"]
+            receiver.check(2, SECRET, inspected3, 1, delivery_id=replay_id)
+            assert command("outbox-3-replayed", ["outbox"])["entries"] == []
+            receipt3_replay = command("receipt-3-replay", ["receipt"], [
+                "--delivery-id", replay_id, "--destination", entry3["destination"],
+            ])
+            assert receipt3_replay["disposition"] == "acknowledged" and receipt3_replay["retired"] is True
+            # Lost-response idempotent recovery with original key and now-old expected-head.
+            recovered = command("replay-recover", ["dead-letter", "replay"], [
+                *replay_base, "--replay-key", "canonical-replay-1",
+                "--expected-head", after3_fail["snapshot_token"],
+            ], expected=0)
+            assert recovered["delivery_id"] == replay_id and recovered["attempts"] == 0
+            assert recovered["active_retired"] is True
+            assert len(receiver.records) == 3
+            # Genuinely new replay key under stale expected-head still refuses with EvidenceStale.
+            self.run(f"{fmt}-canon-replay-stale-new", [
+                "webhook", "dead-letter", "replay", *scope, *replay_base,
+                "--replay-key", "canonical-replay-2",
+                "--expected-head", after3_fail["snapshot_token"], *format_args,
+            ], expected=2)
+            assert "EvidenceStale" in self.last_stderr, self.last_stderr
+            assert len(receiver.records) == 3
+            self.facts[f"{fmt}_canonical_non2xx_and_guarded_replay"] = True
+
+            # 4. Canonical fanout partial-budget pause & resume: route 14's ack cannot retire
+            #    owed route 15; resuming sends only route 15, then settles & retires active slot.
+            open_issue(4, "fanout", "Canonical multi-route fanout")
+            before4 = command("outbox-4", ["outbox"])
+            assert len(before4["entries"]) == 1
+            entry4 = before4["entries"][0]
+            sel4 = ["--delivery-id", entry4["delivery_id"], "--destination", entry4["destination"]]
+            inspected4 = command("inspect-4", ["inspect"], sel4)
+            register(14, receiver.url)
+            register(15, receiver.url)
+            fanout_cmd = [
+                "webhook", "dispatch", "fanout", *scope,
+                "--route", f"14:{entry4['destination']}",
+                "--route", f"15:{entry4['destination']}",
+                "--at-least-once", "--canonical-principal", PRINCIPAL,
+                "--permissive-for-tests", *format_args,
+            ]
+            raw_part = self.run(f"{fmt}-canon-fanout-one", [*fanout_cmd, "--max-total-deliveries", "1"], 1)
+            part_lines = [json.loads(line) for line in raw_part.splitlines() if line.strip()]
+            assert len(part_lines) == 2
+            assert part_lines[0]["delivery_id"] == entry4["delivery_id"]
+            assert part_lines[0]["canonical_settled"] is False and part_lines[0]["active_retired"] is False
+            assert part_lines[1]["type"] == "webhook_dispatch_canonical_sweep"
+            assert part_lines[1]["attempts"] == 1 and part_lines[1]["accepted_routes"] == 1
+            assert part_lines[1]["pending_routes"] == 1
+            assert len(command("outbox-4-part", ["outbox"])["entries"]) == 1
+            raw_done = self.run(f"{fmt}-canon-fanout-resume", fanout_cmd, 0)
+            done_lines = [json.loads(line) for line in raw_done.splitlines() if line.strip()]
+            assert len(done_lines) == 2
+            assert done_lines[0]["delivery_id"] == entry4["delivery_id"]
+            assert done_lines[0]["canonical_settled"] is True and done_lines[0]["active_retired"] is True
+            assert done_lines[1]["attempts"] == 1 and done_lines[1]["accepted_routes"] == 2
+            assert command("outbox-4-done", ["outbox"])["entries"] == []
+            receiver.check(3, SECRET, inspected4, 1)
+            receiver.check(4, SECRET, inspected4, 1)
+            receipt4 = command("receipt-4", ["receipt"], sel4)
+            assert receipt4["disposition"] == "acknowledged" and receipt4["retired"] is True
+            self.facts[f"{fmt}_canonical_fanout_budget_resume"] = True
+
+            # 5. Ambiguous missing HTTP reply escalates (exit 3), stays active/unretired,
+            #    never automatically resends, and recovers via explicit canonical replay.
+            open_issue(5, "escalated", "Canonical missing reply escalation")
+            before5 = command("outbox-5", ["outbox"])
+            assert len(before5["entries"]) == 1
+            entry5 = before5["entries"][0]
+            sel5 = ["--delivery-id", entry5["delivery_id"], "--destination", entry5["destination"]]
+            inspected5 = command("inspect-5", ["inspect"], sel5)
+            register(13, receiver.url)
+            receiver.status = None
+            esc_lines = dispatch_lines("dispatch-drop", 13, entry5["destination"], permissive=True, expected=3)
+            assert len(esc_lines) == 2
+            assert esc_lines[0]["attempts"] == 1
+            assert esc_lines[0]["canonical_settled"] is True and esc_lines[0]["active_retired"] is False
+            assert esc_lines[1]["unknown_routes"] == 1
+            after5_esc = command("outbox-5-esc", ["outbox"])
+            assert after5_esc["source_head"] != before5["source_head"]
+            assert len(after5_esc["entries"]) == 1
+            assert len(receiver.records) == 6
+            # Re-running dispatcher never automatically resends an escalated delivery.
+            esc_again = dispatch_lines("dispatch-drop-again", 13, entry5["destination"], permissive=True, expected=3)
+            assert len(esc_again) == 2 and esc_again[0]["attempts"] == 0
+            assert esc_again[1]["attempts"] == 0 and esc_again[1]["unknown_routes"] == 1
+            assert len(receiver.records) == 6
+            assert command("outbox-5-still-esc", ["outbox"])["source_head"] == after5_esc["source_head"]
+            # Operator explicitly replays the escalated delivery after restoring receiver.
+            receiver.status = 200
+            esc_replay = command("replay-escalated", ["dead-letter", "replay"], [
+                "--id", "13", *sel5, "--at-least-once",
+                "--canonical-principal", PRINCIPAL, "--replay-key", "escalated-replay-1",
+                "--expected-head", after5_esc["snapshot_token"], "--permissive-for-tests",
+            ], expected=0)
+            assert esc_replay["original_delivery_id"] == entry5["delivery_id"]
+            assert esc_replay["attempts"] == 1
+            assert esc_replay["canonical_settled"] is True and esc_replay["active_retired"] is True
+            receiver.check(6, SECRET, inspected5, 1, delivery_id=esc_replay["delivery_id"])
+            self.facts[f"{fmt}_canonical_ambiguous_missing_reply_escalates"] = True
 
 
 def main():

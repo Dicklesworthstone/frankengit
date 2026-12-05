@@ -6,9 +6,9 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init fg046-webhook-delivery
 fge_kind e2e-binary
-fge_context bead frankengit-root-doctrine-x2mv.4.57
+fge_context bead 'frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
 fge_context evidence_class native_cli_loopback_http
-fge_context non_claim 'No canonical settlement, exactly-once delivery, HTTPS, Rust unit-test result, automatic backoff timing or power-loss proof.'
+fge_context non_claim 'No outbound HTTPS/TLS, receiver-side exactly-once delivery, Rust unit-test result, automatic backoff timing or power-loss proof.'
 fge_phase setup
 if [ -z "${FG_BIN:-}" ] || [ ! -x "$FG_BIN" ]; then
     fge_die 'FG_BIN must name a prebuilt native fg; this suite never runs Cargo'
@@ -45,6 +45,15 @@ for format in sha1 sha256; do
         index=$((index + 1))
     done
 done
+for format in sha1 sha256; do
+    for axis in canonical_dispatch_settle_retire canonical_ssrf_and_legacy_refusal \
+                canonical_non2xx_and_guarded_replay canonical_fanout_budget_resume \
+                canonical_ambiguous_missing_reply_escalates; do
+        printf -v assertion 'FG-046-NATIVE-%03d' "$index"
+        fge_assert_eq "$assertion" true "$(fact "${format}_${axis}")" "$format $axis through real fg"
+        index=$((index + 1))
+    done
+done
 if [ -f "$summary" ]; then fge_artifact "$summary" native-webhook-summary; fi
 if [ -f "$work/campaign/commands.jsonl" ]; then
     fge_artifact "$work/campaign/commands.jsonl" native-command-journal
@@ -52,6 +61,9 @@ fi
 for format in sha1 sha256; do
     if [ -f "$work/campaign/$format-receiver.jsonl" ]; then
         fge_artifact "$work/campaign/$format-receiver.jsonl" actual-http-requests
+    fi
+    if [ -f "$work/campaign/$format-canonical-receiver.jsonl" ]; then
+        fge_artifact "$work/campaign/$format-canonical-receiver.jsonl" actual-canonical-http-requests
     fi
 done
 fge_note replay "$(fge_replay_command)"
