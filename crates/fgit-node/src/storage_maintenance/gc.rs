@@ -107,7 +107,9 @@ struct NodePhysicalStore<'a>(&'a OneNode);
 
 impl GcPhysicalStore for NodePhysicalStore<'_> {
     fn capabilities(&self) -> FabricCapabilities {
-        self.0.fabric.capabilities()
+        // The fabric implements both traits; the blanket GcPhysicalStore impl
+        // returns this same value, so name the fabric's own method.
+        ImmutableObjectFabric::capabilities(&self.0.fabric)
     }
 
     fn delete_if_authorized(
