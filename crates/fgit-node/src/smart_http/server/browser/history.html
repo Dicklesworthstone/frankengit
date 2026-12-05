@@ -12,7 +12,7 @@
     <h1>Investigate an exact repository snapshot</h1>
     <p>Follow commit history, inspect historical files, and trace exact lines through all merge parents. Names, messages and source are inert data. Commit identity does not authenticate its author.</p>
     <form id="history-connect">
-      <label>Source-read token<input id="history-token" type="password" autocomplete="off" maxlength="64" spellcheck="false" required></label>
+      <label>History credential<input id="history-token" type="password" autocomplete="off" maxlength="72" spellcheck="false" required></label>
       <label>Full reference<input id="history-ref" value="refs/heads/main" autocomplete="off" spellcheck="false" maxlength="2052" required></label>
       <label>Object format<select id="history-format"><option value="sha1">SHA-1</option><option value="sha256">SHA-256</option></select></label>
       <label>History view<select id="history-mode"><option value="all">All parents — complete bounded graph</option><option value="first-parent">Recent first-parent chain — large repositories</option></select></label>

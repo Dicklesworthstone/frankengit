@@ -235,3 +235,29 @@ test('large verified blame results use bounded local row pages without widening 
   assert.match(h.get('status').textContent, /Displaying 200–201 of 201/);
   await one(h.get('paging'), 'Previous blame rows').fire('click'); assert.equal(buttons(h.get('content'), 'Verify origin').length, 200);
 });
+
+for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: a sponsored history credential opens the snapshot and follows blame in the mounted browser`, async () => {
+    const h = harness(fixture(algorithm));
+    const credential = 'fgagent_' + 'b'.repeat(64);
+    const input = html.match(/<input\b[^>]*\bid="history-token"[^>]*>/)[0];
+    assert.ok(Number(input.match(/maxlength="([0-9]+)"/)[1]) >= credential.length);
+    h.get('token').value = credential;
+    await h.get('connect').fire('submit');
+    await h.blame();
+    await one(h.get('content'), `Verify origin ${h.f.base.object_id.slice(0, 12)}:1`).fire('click');
+    assert.equal(h.get('token').value, '');
+    assert.match(h.get('status').textContent, /Exact attributed origin bytes checked/);
+    assert.deepEqual(h.f.calls.map(call => call.endpoint), ['log', 'blame', 'historical-blob']);
+    for (const { options } of h.f.calls) {
+      assert.equal(options.headers.Authorization, `Bearer ${credential}`);
+      assert.equal(options.body.includes(credential), false);
+    }
+    for (const malformed of [credential.toUpperCase(), credential.slice(1), credential + '0']) {
+      h.get('token').value = malformed;
+      await h.get('connect').fire('submit');
+      assert.equal(h.f.calls.length, 3);
+      assert.equal(h.client.connected, false);
+    }
+  });
+}

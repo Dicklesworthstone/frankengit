@@ -47,7 +47,9 @@ export class HistoryClient {
   get selection() { return this.#selection ? copy(this.#selection) : null; }
   connect(token) {
     this.disconnect();
-    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) fail('A 64-character lowercase hexadecimal token is required.');
+    if (typeof token !== 'string' || !/^(?:fgagent_)?[0-9a-f]{64}$/.test(token)) {
+      fail('Enter a repository read token or a sponsored credential with source-history-read.');
+    }
     this.#token = token;
   }
   cancel() { this.#generation++; this.#active?.abort(); this.#active = null; this.#blame = null; }

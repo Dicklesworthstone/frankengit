@@ -172,9 +172,11 @@ not treated as file creation, an attribution boundary or empty success.
 
 ## Authorization and failure boundaries
 
-The operator must enable the existing source gateway, and a credential must
-have explicit Git `read` scope. Receive, issue, PR, review and outcome scopes do
-not imply history-read permission. Authorization and route matching happen
+Enable the source gateway with `--allow-source`. The HTTP endpoints and the
+history browser accept repository tokens with Git `read` scope and sponsored
+`fgagent_` credentials with `source-history-read`. The browser sends the
+selected credential as a Bearer header on each history request.
+Authorization and route matching happen
 before request-body consumption. Credentials retain the existing rotation,
 incarnation binding, request quotas, loopback-only and external-TLS boundaries.
 Already admitted requests retain their bounded grant; instantaneous revocation
