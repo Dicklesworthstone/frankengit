@@ -1,0 +1,24 @@
+# FG-093c expected-suite manifest -- profile: projection
+#
+# Columns and semantics match manifests/harness.tsv (FG-091): this profile
+# owns the top-level `suites/projection` area and pins its exact release
+# surface by full-corpus suite id. Set equality is enforced against discovery:
+# no missing, no unregistered, no renamed alias.
+#
+# Root compatibility entrypoints `scripts/e2e/projection_substrate.sh` and
+# `scripts/e2e/projection_crash_rebuild.sh` forward directly to these two
+# suites so both root-path callers and `run_all.sh --profile projection`
+# execute the exact same implementation.
+#
+# columns, tab-separated:
+#   suite_id           the id run_all derives from the script path
+#   owning_bead        the capability bead that owns the suite
+#   gate               the gate/profile this entry belongs to
+#   script_path        repository-relative path
+#   targets            supported target classes, or "any"
+#   classification     required | optional
+#   proof_class        what a pass establishes, in claim-lattice terms
+#   expected_terminal  the terminal status a pass must carry
+#
+suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_crash_rebuild.sh	linux	required	mechanism	pass
+suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_substrate.sh	linux	required	mechanism	pass
