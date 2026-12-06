@@ -415,6 +415,8 @@ fn task_creation_projection_rechecks_current_visible_tip_at_each_deciding_basis(
             ))
         ));
 
+        drop(projection);
+
         let fresh_proof = creation.bind_branch(&task(), next.candidate_commit);
         let fresh_projection = node
             .durable_admission_projection(&context)
@@ -458,6 +460,7 @@ fn task_creation_projection_rechecks_current_visible_tip_at_each_deciding_basis(
                 RefusalCode::CapabilityScopeViolation
             ))
         ));
+        drop(fresh_projection);
         assert!(!refs(&node).contains_key(&task()));
         node.shutdown().unwrap();
     }

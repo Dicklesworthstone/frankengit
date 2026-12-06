@@ -15683,6 +15683,7 @@ mod tests {
                 RefusalCode::ExpectedOldRefMismatch,
             ))
             .expect("the production projection stages canonical refusal evidence");
+        drop(async_projection);
         let expected_refusal = RefusalEvidenceBodies::derive_with_authentication(
             &context,
             materialized.basis(),
