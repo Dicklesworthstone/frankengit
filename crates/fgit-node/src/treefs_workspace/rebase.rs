@@ -7,13 +7,14 @@ use crate::{
 use fgit_admission::ProjectionFailure;
 use fgit_admission::merge::native::objects::{MergeObjectLimits, ObjectFrontier};
 use fgit_forge::preparation::rebase::resolutions::{
-    RebaseCommitResolution, RebaseResolvedStep, prepare_resolved_rebase,
+    RebaseCommitResolution, RebaseResolvedStep, prepare_resolved_rebase_with_profile,
     validate_rebase_resolutions,
 };
 use fgit_forge::preparation::rebase::{
     PreparedRebase, RebaseCommitMetadata, RebaseCommitter, RebaseError, RebaseObjectSource,
     RebasePreparation, RebaseRequest, RebaseStepKind,
 };
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::{MergeObjectSource, MergeSourceError, PreparationLimits};
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body,
@@ -201,7 +202,34 @@ impl OneNode {
         committer: &RebaseCommitter,
         limits: PreparationLimits,
     ) -> Result<PreparedRebaseBundle, RebasePreparationRefusal> {
-        self.prepare_resolved_rebase_bundle_in(
+        self.prepare_rebase_bundle_with_profile_in(
+            request,
+            source_ref,
+            onto_ref,
+            inputs,
+            visibility,
+            expected_head,
+            committer,
+            limits,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Prepare using an explicit replay merge algorithm under the same selection and budgets.
+    pub async fn prepare_rebase_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        source_ref: &RefName,
+        onto_ref: &RefName,
+        inputs: RebaseRequest,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        committer: &RebaseCommitter,
+        limits: PreparationLimits,
+        profile: ReplayProfile,
+    ) -> Result<PreparedRebaseBundle, RebasePreparationRefusal> {
+        self.prepare_resolved_rebase_bundle_with_profile_in(
             request,
             source_ref,
             onto_ref,
@@ -211,6 +239,7 @@ impl OneNode {
             committer,
             limits,
             &[],
+            profile,
         )
         .await
         .map(|(bundle, _)| bundle)
@@ -237,7 +266,36 @@ impl OneNode {
         limits: PreparationLimits,
         resolutions: &[RebaseCommitResolution],
     ) -> Result<(PreparedRebaseBundle, Vec<RebaseResolvedStep>), RebasePreparationRefusal> {
-        self.prepare_resolved_rebase_bundle_for_reference_in(
+        self.prepare_resolved_rebase_bundle_with_profile_in(
+            request,
+            source_ref,
+            onto_ref,
+            inputs,
+            visibility,
+            expected_head,
+            committer,
+            limits,
+            resolutions,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Prepare using an explicit replay merge algorithm under the same selection and budgets.
+    pub async fn prepare_resolved_rebase_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        source_ref: &RefName,
+        onto_ref: &RefName,
+        inputs: RebaseRequest,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        committer: &RebaseCommitter,
+        limits: PreparationLimits,
+        resolutions: &[RebaseCommitResolution],
+        profile: ReplayProfile,
+    ) -> Result<(PreparedRebaseBundle, Vec<RebaseResolvedStep>), RebasePreparationRefusal> {
+        self.prepare_resolved_rebase_bundle_for_reference_with_profile_in(
             request,
             source_ref,
             onto_ref,
@@ -248,6 +306,7 @@ impl OneNode {
             committer,
             limits,
             resolutions,
+            profile,
         )
         .await
     }
@@ -266,6 +325,37 @@ impl OneNode {
         committer: &RebaseCommitter,
         limits: PreparationLimits,
         resolutions: &[RebaseCommitResolution],
+    ) -> Result<(PreparedRebaseBundle, Vec<RebaseResolvedStep>), RebasePreparationRefusal> {
+        self.prepare_resolved_rebase_bundle_for_reference_with_profile_in(
+            request,
+            source_ref,
+            onto_ref,
+            bundle_ref,
+            inputs,
+            visibility,
+            expected_head,
+            committer,
+            limits,
+            resolutions,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Prepare using an explicit replay merge algorithm under the same selection and budgets.
+    pub(in crate::treefs_workspace) async fn prepare_resolved_rebase_bundle_for_reference_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        source_ref: &RefName,
+        onto_ref: &RefName,
+        bundle_ref: &RefName,
+        inputs: RebaseRequest,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        committer: &RebaseCommitter,
+        limits: PreparationLimits,
+        resolutions: &[RebaseCommitResolution],
+        profile: ReplayProfile,
     ) -> Result<(PreparedRebaseBundle, Vec<RebaseResolvedStep>), RebasePreparationRefusal> {
         if bundle_ref != source_ref && bundle_ref != onto_ref {
             return Err(RebasePreparationRefusal::InvalidInput(
@@ -341,13 +431,14 @@ impl OneNode {
             read_bytes: Cell::new(0),
             budget_failed: Cell::new(false),
         };
-        let resolved = prepare_resolved_rebase(
+        let resolved = prepare_resolved_rebase_with_profile(
             &original,
             self.object_format,
             inputs,
             committer,
             limits,
             resolutions,
+            profile,
         )
         .map_err(preparation)?;
         let outcome = resolved.preparation;

@@ -5,7 +5,7 @@ mod resolution;
 use crate::merge_apply::preparation::{publish_new_bundle, render_conflict, require_absent};
 use crate::publication_support::{parse_oid, quote, read_bundle};
 use fgit_crypto::sha256_digest;
-use fgit_forge::preparation::replay::{ReplayDirection, ReplayPreparation, ReplayRequest};
+use fgit_forge::preparation::replay::{ReplayDirection, ReplayPreparation, ReplayProfile, ReplayRequest};
 use fgit_forge::preparation::{MergeMetadata, PreparationLimits};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: fg <cherry-pick|revert> <prepare|resolve> <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle>\n  --trusted-local --profile path-v1 --source-ref <visible-branch>\n  --expected-target <tip> --expected-source <tip> --commit <selected-historical-commit>\n  --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds>\n  (--message <text> | --message-file <raw-bytes>) [--mainline <one-based-parent>]\n  [--expected-head <snapshot-token>] [--target-ref-hex] [--source-ref-hex <bytes>]\n  [--max-commits <n>] [--max-edges <n>] [--max-output-bytes <n>]\n  resolve choices: --ours <path> | --theirs <path> | --base <path> | --delete <path>\n                   --file <path> <100644|100755> <local-file>\n  Choice flags also accept -hex suffixes for raw repository paths.\n\nresolve requires every and only actual conflicts; it is not a sequencer,\nand it creates no partial candidate. Revert's Theirs means the selected parent.\n\nExactly one selected commit, not a range or sequencer. Merge commits require\n--mainline; root commits use the empty tree. Source and target may be the same\nbranch. Conflicts and no-change results create no bundle. Metadata is explicit,\nnot inherited or authenticated. No Git process, hook, rename heuristic or\nexternal driver runs. Independently inspect and apply the saved single-parent\nbundle with workspace inspect/apply. Preparation never mutates the repository.\nExit 0: prepared or no-change; 3: conflicts; 2: input/infrastructure/output error.";
+const USAGE: &str = "usage: fg <cherry-pick|revert> <prepare|resolve> <storage-root> <tenant-id> <repository-id> <target-ref> <output-bundle>\n  --trusted-local --profile path-v1 --source-ref <visible-branch>\n  --expected-target <tip> --expected-source <tip> --commit <selected-historical-commit>\n  --author <name-and-email> [--committer <name-and-email>] --timestamp <unix-seconds>\n  (--message <text> | --message-file <raw-bytes>) [--mainline <one-based-parent>]\n  [--expected-head <snapshot-token>] [--target-ref-hex] [--source-ref-hex <bytes>]\n  [--merge-profile path-merge-v1|exact-renames-v1]\n  [--max-commits <n>] [--max-edges <n>] [--max-tree-entries <n>]\n  [--max-output-bytes <n>]\n  resolve choices: --ours <path> | --theirs <path> | --base <path> | --delete <path>\n                   --file <path> <100644|100755> <local-file>\n  Choice flags also accept -hex suffixes for raw repository paths.\n\nresolve requires every and only actual conflicts; it is not a sequencer,\nand it creates no partial candidate. Revert's Theirs means the selected parent.\n\nExactly one selected commit, not a range or sequencer. Merge commits require\n--mainline; root commits use the empty tree. Source and target may be the same\nbranch. Conflicts and no-change results create no bundle. Metadata is explicit,\nnot inherited or authenticated. No Git process, hook, rename heuristic or\nexternal driver runs. Independently inspect and apply the saved single-parent\nbundle with workspace inspect/apply. Preparation never mutates the repository.\nExit 0: prepared or no-change; 3: conflicts; 2: input/infrastructure/output error.";
 
 struct Options {
     storage: PathBuf,
@@ -30,6 +30,7 @@ struct Options {
     metadata: MergeMetadata,
     message_file: Option<PathBuf>,
     limits: PreparationLimits,
+    merge_profile: Option<ReplayProfile>,
     resolutions: Option<Vec<resolution::LocalResolution>>,
 }
 
@@ -66,7 +67,7 @@ pub fn run(args: &[String], direction: ReplayDirection) -> Result<u8, String> {
         match resolutions.as_deref() {
             Some(choices) => node
                 .runtime()
-                .block_on(node.prepare_resolved_replay_bundle_in(
+                .block_on(node.prepare_resolved_replay_bundle_with_profile_in(
                     &request,
                     &options.target,
                     &options.source,
@@ -76,12 +77,13 @@ pub fn run(args: &[String], direction: ReplayDirection) -> Result<u8, String> {
                     choices,
                     &options.metadata,
                     options.limits,
+                    options.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
                 ))
                 .map(|result| (result.artifact, result.resolutions))
                 .map_err(|error| error.to_string()),
             None => node
                 .runtime()
-                .block_on(node.prepare_replay_bundle_in(
+                .block_on(node.prepare_replay_bundle_with_profile_in(
                     &request,
                     &options.target,
                     &options.source,
@@ -90,6 +92,7 @@ pub fn run(args: &[String], direction: ReplayDirection) -> Result<u8, String> {
                     options.head,
                     &options.metadata,
                     options.limits,
+                    options.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
                 ))
                 .map(|artifact| (artifact, Vec::new()))
                 .map_err(|error| error.to_string()),
@@ -194,6 +197,7 @@ fn parse(args: &[String], direction: ReplayDirection) -> Result<Options, String>
             && !matches!(
                 flag,
                 "--profile"
+                    | "--merge-profile"
                     | "--source-ref"
                     | "--source-ref-hex"
                     | "--expected-source"
@@ -208,6 +212,7 @@ fn parse(args: &[String], direction: ReplayDirection) -> Result<Options, String>
                     | "--expected-head"
                     | "--max-commits"
                     | "--max-edges"
+                    | "--max-tree-entries"
                     | "--max-output-bytes"
             )
         {
@@ -232,6 +237,7 @@ fn parse(args: &[String], direction: ReplayDirection) -> Result<Options, String>
     if flags.get("--profile") != Some(&"path-v1") {
         return Err("explicit --profile path-v1 is required".into());
     }
+    let merge_profile = parse_merge_profile(flags.get("--merge-profile").copied())?;
     let required = |name| {
         flags
             .get(name)
@@ -300,6 +306,7 @@ fn parse(args: &[String], direction: ReplayDirection) -> Result<Options, String>
     for (name, field) in [
         ("--max-commits", &mut limits.max_commits),
         ("--max-edges", &mut limits.max_edges),
+        ("--max-tree-entries", &mut limits.max_tree_entries),
         ("--max-output-bytes", &mut limits.max_output_bytes),
     ] {
         if let Some(value) = flags.get(name) {
@@ -342,6 +349,7 @@ fn parse(args: &[String], direction: ReplayDirection) -> Result<Options, String>
         metadata,
         message_file,
         limits,
+        merge_profile,
         resolutions,
     })
 }
@@ -399,6 +407,15 @@ pub fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
         CANONICAL_CODEC_VERSION,
         digest,
     ))
+}
+
+pub(crate) fn parse_merge_profile(value: Option<&str>) -> Result<Option<ReplayProfile>, String> {
+    match value {
+        None => Ok(None),
+        Some("path-merge-v1") => Ok(Some(ReplayProfile::PathMergeV1)),
+        Some("exact-renames-v1") => Ok(Some(ReplayProfile::ExactRenamesV1)),
+        _ => Err("--merge-profile must be path-merge-v1 or exact-renames-v1".into()),
+    }
 }
 
 fn render(
@@ -482,6 +499,10 @@ fn render(
     let operation = match options.inputs.direction {
         ReplayDirection::CherryPick => "cherry-pick",
         ReplayDirection::Revert => "revert",
+    };
+    let details = match options.merge_profile {
+        Some(profile) => format!("\"merge_profile\":{},{}", quote(profile.as_str()), details),
+        None => details,
     };
     let receipt = format!(
         concat!(
@@ -570,6 +591,53 @@ mod tests {
         .map(str::to_owned)
         .collect()
     }
+
+    #[test]
+    fn explicit_merge_profiles_are_closed_and_echoed_without_changing_default_receipts() {
+        use fgit_forge::preparation::replay::ReplayCoordinates;
+        for width in [40, 64] {
+            let mut options = parse(&args(width), ReplayDirection::CherryPick).unwrap();
+            assert_eq!(options.merge_profile, None);
+            let head = parse_head(&format!("alg:1:{}", "ab".repeat(32))).unwrap();
+            let outcome = ReplayPreparation::NoChange {
+                coordinates: ReplayCoordinates {
+                    request: options.inputs,
+                    selected_parent: Some(options.inputs.target),
+                    selected_mainline: None,
+                },
+            };
+            let (default, _) = render(&options, head, &outcome, None, 0, 0).unwrap();
+            assert!(!default.contains("merge_profile"));
+            for (name, profile) in [
+                ("path-merge-v1", ReplayProfile::PathMergeV1),
+                ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+            ] {
+                let mut input = args(width);
+                input.extend(["--merge-profile".into(), name.into(), "--max-tree-entries".into(), "16".into()]);
+                let explicit = parse(&input, ReplayDirection::CherryPick).unwrap();
+                assert_eq!(explicit.merge_profile, Some(profile));
+                assert_eq!(explicit.limits.max_tree_entries, 16);
+                options.merge_profile = explicit.merge_profile;
+                let (receipt, _) = render(&options, head, &outcome, None, 0, 0).unwrap();
+                let field = format!("\"merge_profile\":\"{name}\",");
+                assert!(receipt.contains(&field));
+                assert_eq!(receipt.replace(&field, ""), default);
+            }
+        }
+        for value in ["", "path-v1", "recursive-v1", "builtin-v1", "EXACT-RENAMES-V1"] {
+            let mut input = args(40);
+            input.extend(["--merge-profile".into(), value.into()]);
+            assert!(parse(&input, ReplayDirection::CherryPick).is_err());
+            assert!(run(&input, ReplayDirection::CherryPick).is_err());
+        }
+        let mut duplicate = args(40);
+        duplicate.extend(["--merge-profile", "path-merge-v1", "--merge-profile", "exact-renames-v1"].map(str::to_owned));
+        assert!(parse(&duplicate, ReplayDirection::CherryPick).is_err());
+        let mut zero = args(40);
+        zero.extend(["--max-tree-entries".into(), "0".into()]);
+        assert!(parse(&zero, ReplayDirection::CherryPick).is_err());
+    }
+
     #[test]
     fn exact_coordinates_metadata_and_profile_are_required_for_both_hash_formats() {
         for width in [40, 64] {

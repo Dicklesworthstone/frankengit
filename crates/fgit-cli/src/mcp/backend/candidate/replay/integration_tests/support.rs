@@ -206,6 +206,16 @@ impl Fixture {
             genesis,
         }
     }
+
+    pub fn renamed(format: GitHashAlgorithm) -> Self {
+        let mut fixture = Self::new(format, true);
+        // Revert the target-only edit while moving the original base bytes.
+        // The selected source commit still edits README at its original path.
+        let patch = b"diff --git a/README b/README\ndeleted file mode 100644\n--- a/README\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\ndiff --git a/moved b/moved\nnew file mode 100755\n--- /dev/null\n+++ b/moved\n@@ -0,0 +1 @@\n+base\n";
+        fixture.target = apply_patch(&fixture.backend().node, &fixture.reference, fixture.target, patch, b"target-move");
+        fixture
+    }
+
     pub fn backend(&self) -> &NodeTools {
         self.backend.as_ref().unwrap()
     }
@@ -262,6 +272,9 @@ impl Fixture {
         args.insert("operation".into(), text(RESOLVE));
         // Retain the actual preparation snapshot, never the fixture's latest head.
         args.insert("expected_head".into(), prepared["snapshot_token"].clone());
+        if let Some(profile) = prepared.get("merge_profile") {
+            args.insert("merge_profile".into(), profile.clone());
+        }
         args.insert("resolutions".into(), Value::Array(rows));
         args
     }

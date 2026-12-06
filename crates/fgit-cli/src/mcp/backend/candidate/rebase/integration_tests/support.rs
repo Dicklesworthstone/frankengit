@@ -212,6 +212,16 @@ impl Fixture {
             genesis,
         }
     }
+
+    pub fn renamed(format: GitHashAlgorithm) -> Self {
+        let mut fixture = Self::new(format, History::Conflicted);
+        // Match the original source-parent bytes at a new path; both original
+        // commits still edit README, so the second step must realign again.
+        let patch = b"diff --git a/README b/README\ndeleted file mode 100644\n--- a/README\n+++ /dev/null\n@@ -1 +0,0 @@\n-onto\ndiff --git a/moved b/moved\nnew file mode 100755\n--- /dev/null\n+++ b/moved\n@@ -0,0 +1 @@\n+base\n";
+        fixture.onto_tip = apply(&fixture.backend().node, &fixture.onto, fixture.onto_tip, patch, b"onto-move");
+        fixture
+    }
+
     pub fn backend(&self) -> &NodeTools {
         self.backend.as_ref().unwrap()
     }
@@ -267,6 +277,9 @@ impl Fixture {
         let mut args = self.args();
         args.insert("operation".into(), text(RESOLVE));
         args.insert("expected_head".into(), prepared["snapshot_token"].clone());
+        if let Some(profile) = prepared.get("merge_profile") {
+            args.insert("merge_profile".into(), profile.clone());
+        }
         args.insert("empty".into(), prepared["empty"].clone());
         args.insert("resolutions".into(), Value::Array(rows));
         args

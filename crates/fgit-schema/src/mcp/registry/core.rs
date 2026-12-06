@@ -2834,7 +2834,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
         entity_kind: McpEntityKind::Tool,
         owner_subsystem: "git-core",
         support_profile: SupportProfile::Active,
-        description: "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool.",
+        description: "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. Replay and source rebase preparation/resolution optionally select merge_profile=exact-renames-v1 to follow unique equal-blob file moves; omission preserves path-merge-v1. Explicit merge_profile is echoed on every outcome and must be repeated for resolution. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool.",
         read_mutation: ReadMutationClass::ReadOnly,
         capability: CapabilityRequirement::READ_CANONICAL_OBJECT,
         principal: PrincipalRequirement::None,
@@ -2904,7 +2904,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
                 name: "merge_profile",
                 field_type: "string",
                 classification: FieldClassification::SelectorPosition,
-                description: "Optional merge construction profile for prepare_pull_merge and prepare_queue_merge; defaults to path-merge-v1. The selected profile preserves exact subject guards for either merge-commit or squash.",
+                description: "Optional merge construction profile. prepare_replay, resolve_replay, prepare_rebase and resolve_rebase accept only path-merge-v1 or exact-renames-v1; omission preserves the legacy path algorithm and response shape. Explicit selection is echoed and must be repeated with original pins for conflict resolution. prepare_pull_merge and prepare_queue_merge retain their existing profiles and exact subject guards. Inspection and publication accept no replay algorithm selector.",
                 required: false,
                 max_bytes: Some(32),
                 pattern: Some(
@@ -3224,6 +3224,17 @@ pub static REGISTRY: &[McpToolEntry] = &[
                 ),
             },
             McpField {
+                name: "merge_profile",
+                field_type: "string",
+                classification: FieldClassification::SystemMetadata,
+                description: "Effective merge algorithm. Pull and queue preparation always report their selected profile. Replay and source rebase preparation/resolution echo merge_profile only when explicitly supplied, including conflicted, no-change and stopped outcomes; omission retains legacy responses. This is not a publication grant or an independently verified replay-equivalence claim.",
+                required: false,
+                max_bytes: Some(32),
+                pattern: Some(
+                    "^(path-merge-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1)$",
+                ),
+            },
+            McpField {
                 name: "state",
                 field_type: "string",
                 classification: FieldClassification::SystemMetadata,
@@ -3478,6 +3489,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
             "invalid_merge_method",
             "queue_subject_moved",
             "unsupported_replay_profile",
+            "unsupported_replay_merge_profile",
             "invalid_replay_direction",
             "invalid_replay_inputs",
             "invalid_mainline",

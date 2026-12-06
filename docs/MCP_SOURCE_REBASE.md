@@ -1,5 +1,9 @@
 # Complete linear rebase through MCP
 
+For explicit exact file-move handling in preparation and conflict resolution,
+see [Native rename-aware replay](NATIVE_RENAME_REPLAY.md). Omitted selection
+preserves the existing path merge behavior and response bytes.
+
 `frankengit_source_candidate` exposes the native whole-series rebase engine
 through `prepare_rebase`, `resolve_rebase`, and `inspect_rebase`. These
 operations require the explicit operator source-read grant and
@@ -49,7 +53,8 @@ The preparation and resolution shapes are closed:
 | Input | Meaning |
 | --- | --- |
 | `operation` | `prepare_rebase` or `resolve_rebase`. |
-| `profile` | Required, exactly `linear-v1`. |
+| `profile` | Required, exactly `linear-v1`; this identifies the whole-series request grammar. |
+| `merge_profile` | Optional `path-merge-v1` or `exact-renames-v1` for preparation and resolution; retain the selection on every resolution rerun. Omission preserves the original algorithm and receipt shape. |
 | `reference` / `reference_hex` | Exactly one encoding of the original source branch to rebase. |
 | `onto_reference` / `onto_reference_hex` | Exactly one encoding of the distinct onto branch. |
 | `expected_source` | Exact current source tip, also the eventual publication lease. |
@@ -264,7 +269,7 @@ truncated successful candidate or inspection.
 
 Source reads and writes are independent grants. The sponsored agent profile
 cannot invoke these operations, including direct handler entry points. This
-profile does not add merge-preserving rebase, rename inference, mutable
+profile does not add merge-preserving rebase, similarity/copy inference, mutable
 continue/abort state, implicit force, signature authentication, or automatic
 conflict policy changes.
 

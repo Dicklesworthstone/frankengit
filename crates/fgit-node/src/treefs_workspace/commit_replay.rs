@@ -5,8 +5,8 @@ use std::cell::Cell;
 use fgit_admission::ProjectionFailure;
 use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_forge::preparation::replay::{
-    PreparedReplay, ReplayError, ReplayPreparation, ReplayRequest, prepare_replay,
-    prepare_resolved_replay,
+    PreparedReplay, ReplayError, ReplayPreparation, ReplayProfile, ReplayRequest,
+    prepare_replay_with_profile, prepare_resolved_replay_with_profile,
 };
 use fgit_forge::preparation::resolution::{ConflictResolution, ResolvedPath, validate_resolutions};
 use fgit_forge::preparation::{
@@ -147,6 +147,33 @@ impl OneNode {
         metadata: &MergeMetadata,
         limits: PreparationLimits,
     ) -> Result<PreparedReplayBundle, ReplayPreparationRefusal> {
+        self.prepare_replay_bundle_with_profile_in(
+            request,
+            target,
+            source_ref,
+            inputs,
+            visibility,
+            expected_head,
+            metadata,
+            limits,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Replay using an explicit merge algorithm while preserving exact source selection.
+    pub async fn prepare_replay_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        target: &RefName,
+        source_ref: &RefName,
+        inputs: ReplayRequest,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        metadata: &MergeMetadata,
+        limits: PreparationLimits,
+        profile: ReplayProfile,
+    ) -> Result<PreparedReplayBundle, ReplayPreparationRefusal> {
         self.prepare_replay_bundle_inner_in(
             request,
             target,
@@ -157,6 +184,7 @@ impl OneNode {
             metadata,
             limits,
             None,
+            profile,
         )
         .await
         .map(|result| result.artifact)
@@ -178,6 +206,35 @@ impl OneNode {
         metadata: &MergeMetadata,
         limits: PreparationLimits,
     ) -> Result<ResolvedReplayBundle, ReplayPreparationRefusal> {
+        self.prepare_resolved_replay_bundle_with_profile_in(
+            request,
+            target,
+            source_ref,
+            inputs,
+            visibility,
+            expected_head,
+            resolutions,
+            metadata,
+            limits,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Replay using an explicit merge algorithm while preserving exact source selection.
+    pub async fn prepare_resolved_replay_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        target: &RefName,
+        source_ref: &RefName,
+        inputs: ReplayRequest,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        resolutions: &[ConflictResolution],
+        metadata: &MergeMetadata,
+        limits: PreparationLimits,
+        profile: ReplayProfile,
+    ) -> Result<ResolvedReplayBundle, ReplayPreparationRefusal> {
         self.prepare_replay_bundle_inner_in(
             request,
             target,
@@ -188,6 +245,7 @@ impl OneNode {
             metadata,
             limits,
             Some(resolutions),
+            profile,
         )
         .await
     }
@@ -203,6 +261,7 @@ impl OneNode {
         metadata: &MergeMetadata,
         limits: PreparationLimits,
         resolutions: Option<&[ConflictResolution]>,
+        profile: ReplayProfile,
     ) -> Result<ResolvedReplayBundle, ReplayPreparationRefusal> {
         limits.validate().map_err(preparation)?;
         if let Some(choices) = resolutions {
@@ -278,19 +337,20 @@ impl OneNode {
         };
         let (outcome, resolutions) = match resolutions {
             Some(choices) => {
-                let result = prepare_resolved_replay(
+                let result = prepare_resolved_replay_with_profile(
                     &original,
                     self.object_format,
                     inputs,
                     choices,
                     metadata,
                     limits,
+                    profile,
                 )
                 .map_err(preparation)?;
                 (result.outcome, result.resolutions)
             }
             None => (
-                prepare_replay(&original, self.object_format, inputs, metadata, limits)
+                prepare_replay_with_profile(&original, self.object_format, inputs, metadata, limits, profile)
                     .map_err(preparation)?,
                 Vec::new(),
             ),

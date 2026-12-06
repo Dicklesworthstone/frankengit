@@ -2,7 +2,7 @@
 //! they do not turn an admitted object into a caller-readable source.
 
 use super::super::super::issues::{ApiError, parse_decimal, parse_form, parse_snapshot};
-use fgit_forge::preparation::replay::{ReplayDirection, ReplayRequest};
+use fgit_forge::preparation::replay::{ReplayDirection, ReplayProfile, ReplayRequest};
 use fgit_forge::preparation::{MergeMetadata, PreparationLimits};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
 use std::collections::BTreeMap;
@@ -15,6 +15,7 @@ pub(super) struct Command {
     pub(super) expected_head: Option<RepositoryAuthorityHeadId>,
     pub(super) metadata: MergeMetadata,
     pub(super) limits: PreparationLimits,
+    pub(super) merge_profile: Option<ReplayProfile>,
 }
 impl Command {
     pub(super) fn parse(
@@ -27,6 +28,7 @@ impl Command {
             if !matches!(
                 name.as_str(),
                 "profile"
+                    | "merge_profile"
                     | "object_format"
                     | "target_ref"
                     | "target_ref_hex"
@@ -70,6 +72,12 @@ impl Command {
         if take(&mut fields, "profile")? != "path-v1" {
             return Err(ApiError::bad("unsupported_replay_profile"));
         }
+        let merge_profile = match fields.remove("merge_profile").as_deref() {
+            None => None,
+            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
+            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
+            _ => return Err(ApiError::bad("unsupported_replay_merge_profile")),
+        };
         if take(&mut fields, "object_format")? != format.as_str() {
             return Err(ApiError::bad("object_format_mismatch"));
         }
@@ -145,6 +153,7 @@ impl Command {
             expected_head,
             metadata,
             limits,
+            merge_profile,
         })
     }
 }
@@ -209,6 +218,34 @@ mod tests {
             format.as_str()
         )
     }
+
+    #[test]
+    fn merge_profile_is_optional_closed_and_preserved_for_both_directions() {
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            for direction in [ReplayDirection::CherryPick, ReplayDirection::Revert] {
+                let input = form(format);
+                assert_eq!(Command::parse(input.as_bytes(), format, direction).unwrap().merge_profile, None);
+                for (name, profile) in [
+                    ("path-merge-v1", ReplayProfile::PathMergeV1),
+                    ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+                ] {
+                    let explicit = format!("{input}&merge_profile={name}&max_tree_entries=16");
+                    let parsed = Command::parse(explicit.as_bytes(), format, direction).unwrap();
+                    assert_eq!(parsed.merge_profile, Some(profile));
+                    assert_eq!(parsed.limits.max_tree_entries, 16);
+                }
+                for extra in [
+                    "&merge_profile=", "&merge_profile=path-v1", "&merge_profile=recursive-v1",
+                    "&merge_profile=builtin-v1",
+                    "&merge_profile=path-merge-v1&merge_profile=exact-renames-v1",
+                    "&merge_profile=exact-renames-v1&max_tree_entries=0",
+                ] {
+                    assert!(Command::parse(format!("{input}{extra}").as_bytes(), format, direction).is_err());
+                }
+            }
+        }
+    }
+
     #[test]
     fn both_formats_explicit_direction_mainline_and_raw_bytes_remain_exact() {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

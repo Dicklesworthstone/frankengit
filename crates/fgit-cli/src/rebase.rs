@@ -1,10 +1,11 @@
 //! Native branch rebase preparation, with a separate publication boundary.
 pub(crate) mod resolutions;
-use crate::commit_replay::{decimal, hex, parse_head, token, unhex, write_receipt};
+use crate::commit_replay::{decimal, hex, parse_head, parse_merge_profile, token, unhex, write_receipt};
 use crate::merge_apply::preparation::{publish_new_bundle, render_conflict, require_absent};
 use crate::publication_support::{parse_oid, quote};
 use fgit_crypto::sha256_digest;
 use fgit_forge::preparation::PreparationLimits;
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::rebase::resolutions::{RebaseCommitResolution, RebaseResolvedStep};
 use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest, RebaseStep,
@@ -15,7 +16,7 @@ use fgit_types::{HeadGeneration, RefName, RepositoryAuthorityHeadId, RepositoryI
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: fg rebase prepare <storage-root> <tenant-id> <repository-id> <source-ref> <output-bundle>\n  --trusted-local --profile path-v1 --onto-ref <visible-branch>\n  --expected-source <tip> --expected-onto <tip> --upstream <exclusive-old-base>\n  --committer <name-and-email> --timestamp <unix-seconds>\n  [--empty stop|drop|keep] [--expected-head <snapshot-token>]\n  [--source-ref-hex] [--onto-ref-hex <bytes>]\n  [--max-commits <n>] [--max-edges <n>] [--max-output-bytes <n>]
+const USAGE: &str = "usage: fg rebase prepare <storage-root> <tenant-id> <repository-id> <source-ref> <output-bundle>\n  --trusted-local --profile path-v1 --onto-ref <visible-branch>\n  --expected-source <tip> --expected-onto <tip> --upstream <exclusive-old-base>\n  --committer <name-and-email> --timestamp <unix-seconds>\n  [--empty stop|drop|keep] [--expected-head <snapshot-token>]\n  [--source-ref-hex] [--onto-ref-hex <bytes>]\n  [--merge-profile path-merge-v1|exact-renames-v1]\n  [--max-commits <n>] [--max-edges <n>] [--max-tree-entries <n>]\n  [--max-output-bytes <n>]
   [--resolve <original-oid>:<path-hex>:base|ours|theirs|delete]...
   [--resolve-file <original-oid>:<path-hex>:100644|100755:<local-file>]...\n\nReplay the linear suffix (upstream, source] onto the exact target, oldest first.\nOriginal author/time/timezone, message bytes and encoding are preserved; old\nsignatures are not reused. Merge commits in the suffix refuse. A conflict or\nnewly-empty stop creates no partial bundle. Original empty commits are kept.
 Resolutions bind original commit IDs, not mutable step numbers. Ours is the
@@ -35,6 +36,7 @@ struct Options {
     head: Option<RepositoryAuthorityHeadId>,
     committer: RebaseCommitter,
     limits: PreparationLimits,
+    merge_profile: Option<ReplayProfile>,
     resolutions: Vec<RebaseCommitResolution>,
 }
 
@@ -55,7 +57,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()
-            .block_on(node.prepare_resolved_rebase_bundle_in(
+            .block_on(node.prepare_resolved_rebase_bundle_with_profile_in(
                 &request,
                 &options.source,
                 &options.onto,
@@ -65,6 +67,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 &options.committer,
                 options.limits,
                 &options.resolutions,
+                options.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ))
             .map_err(|e| e.to_string())
     })();
@@ -132,6 +135,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             && !matches!(
                 flag,
                 "--profile"
+                    | "--merge-profile"
                     | "--onto-ref"
                     | "--onto-ref-hex"
                     | "--expected-source"
@@ -143,6 +147,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     | "--expected-head"
                     | "--max-commits"
                     | "--max-edges"
+                    | "--max-tree-entries"
                     | "--max-output-bytes"
                     | "--resolve"
                     | "--resolve-file"
@@ -176,6 +181,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if flags.get("--profile") != Some(&"path-v1") {
         return Err("explicit --profile path-v1 is required".into());
     }
+    let merge_profile = parse_merge_profile(flags.get("--merge-profile").copied())?;
     let required = |name| {
         flags
             .get(name)
@@ -225,6 +231,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     for (name, field) in [
         ("--max-commits", &mut limits.max_commits),
         ("--max-edges", &mut limits.max_edges),
+        ("--max-tree-entries", &mut limits.max_tree_entries),
         ("--max-output-bytes", &mut limits.max_output_bytes),
     ] {
         if let Some(value) = flags.get(name) {
@@ -256,6 +263,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         head,
         committer,
         limits,
+        merge_profile,
         resolutions: resolutions::parse(&resolution_args, source_tip.algorithm(), limits)?,
     })
 }
@@ -368,6 +376,10 @@ fn render(
         }
     }
     let resolution_details = resolutions::render(&options.resolutions, resolved_steps, outcome)?;
+    let detail = match options.merge_profile {
+        Some(profile) => format!("\"merge_profile\":{},{}", quote(profile.as_str()), detail),
+        None => detail,
+    };
     let receipt = format!(
         concat!(
             "{{\"type\":\"rebase_preparation\",\"schema_version\":1,\"profile\":\"path-v1\",",
@@ -453,6 +465,51 @@ mod tests {
         .map(str::to_owned)
         .collect()
     }
+
+    #[test]
+    fn explicit_merge_profiles_are_closed_and_echoed_on_stops() {
+        for width in [40, 64] {
+            let mut options = parse(&args(width)).unwrap();
+            assert_eq!(options.merge_profile, None);
+            let head = parse_head(&format!("alg:1:{}", "ab".repeat(32))).unwrap();
+            let outcome = RebasePreparation::Stopped {
+                request: options.inputs,
+                original: options.inputs.source_tip,
+                completed: vec![],
+                reason: RebaseStop::BecameEmpty,
+            };
+            let (default, _) = render(&options, head, &outcome, None, 0, 0, &[]).unwrap();
+            assert!(!default.contains("merge_profile"));
+            for (name, profile) in [
+                ("path-merge-v1", ReplayProfile::PathMergeV1),
+                ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+            ] {
+                let mut input = args(width);
+                input.extend(["--merge-profile".into(), name.into(), "--max-tree-entries".into(), "16".into()]);
+                let explicit = parse(&input).unwrap();
+                assert_eq!(explicit.merge_profile, Some(profile));
+                assert_eq!(explicit.limits.max_tree_entries, 16);
+                options.merge_profile = explicit.merge_profile;
+                let (receipt, _) = render(&options, head, &outcome, None, 0, 0, &[]).unwrap();
+                let field = format!("\"merge_profile\":\"{name}\",");
+                assert!(receipt.contains(&field));
+                assert_eq!(receipt.replace(&field, ""), default);
+            }
+        }
+        for value in ["", "path-v1", "linear-v1", "recursive-v1", "builtin-v1"] {
+            let mut input = args(40);
+            input.extend(["--merge-profile".into(), value.into()]);
+            assert!(parse(&input).is_err());
+            assert!(run(&input).is_err());
+        }
+        let mut duplicate = args(40);
+        duplicate.extend(["--merge-profile", "path-merge-v1", "--merge-profile", "exact-renames-v1"].map(str::to_owned));
+        assert!(parse(&duplicate).is_err());
+        let mut zero = args(40);
+        zero.extend(["--max-tree-entries".into(), "0".into()]);
+        assert!(parse(&zero).is_err());
+    }
+
     #[test]
     fn exact_pins_profile_and_new_committer_are_required_and_unique() {
         for width in [40, 64] {

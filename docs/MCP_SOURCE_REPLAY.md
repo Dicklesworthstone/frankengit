@@ -1,5 +1,9 @@
 # One-commit cherry-pick and revert through MCP
 
+For explicit exact file-move handling in preparation and conflict resolution,
+see [Native rename-aware replay](NATIVE_RENAME_REPLAY.md). Omitted selection
+preserves the existing path merge behavior and response bytes.
+
 The existing `frankengit_source_candidate` tool now supports
 `operation: "prepare_replay"` and `operation: "resolve_replay"`.
 They expose the native one-commit replay engine to an explicitly enabled local
@@ -28,7 +32,8 @@ Both operations use the following closed input shape:
 | Field | Contract |
 | --- | --- |
 | `operation` | `prepare_replay` or `resolve_replay`. |
-| `profile` | Required, exactly `path-v1`. |
+| `profile` | Required, exactly `path-v1`; this identifies the replay request grammar. |
+| `merge_profile` | Optional `path-merge-v1` or `exact-renames-v1`; repeat the explicit selection when resolving. Omission retains the original algorithm and receipt shape. |
 | `direction` | Required, `cherry-pick` or `revert`. |
 | `reference` / `reference_hex` | Exactly one encoding of the full target branch name. |
 | `source_reference` / `source_reference_hex` | Exactly one encoding of the visible source branch. |
@@ -187,7 +192,7 @@ sponsored agent tool profile remains closed to candidate replay, including a
 direct-handler check; repository text cannot enable it.
 
 This is one-commit path-v1 replay. It adds no range sequencer, persistent
-continue/abort state, linear rebase operation, rename inference, force update,
+continue/abort state, linear rebase operation, similarity/copy inference, force update,
 signature authentication or new publication primitive.
 
 ## Verification status

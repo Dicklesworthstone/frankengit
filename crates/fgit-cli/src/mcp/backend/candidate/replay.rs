@@ -10,7 +10,7 @@ mod tests;
 use super::super::{head, head_token};
 use super::*;
 use fgit_forge::preparation::replay::{
-    ReplayCoordinates, ReplayDirection, ReplayError, ReplayPreparation, ReplayRequest,
+    ReplayCoordinates, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile, ReplayRequest,
 };
 use fgit_forge::preparation::resolution::{
     ConflictResolution, ResolutionChoice, ResolutionError, ResolutionKind, ResolvedPath,
@@ -44,7 +44,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         backend
             .node
             .runtime()
-            .block_on(backend.node.prepare_resolved_replay_bundle_in(
+            .block_on(backend.node.prepare_resolved_replay_bundle_with_profile_in(
                 &request,
                 &input.reference,
                 &input.source,
@@ -54,13 +54,14 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 choices,
                 &input.metadata,
                 input.limits,
+                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ))
             .map(|resolved| (resolved.artifact, resolved.resolutions))
     } else {
         backend
             .node
             .runtime()
-            .block_on(backend.node.prepare_replay_bundle_in(
+            .block_on(backend.node.prepare_replay_bundle_with_profile_in(
                 &request,
                 &input.reference,
                 &input.source,
@@ -69,6 +70,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 input.expected_head,
                 &input.metadata,
                 input.limits,
+                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ))
             .map(|artifact| (artifact, Vec::new()))
     };

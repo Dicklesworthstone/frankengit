@@ -47,6 +47,8 @@ fn loose(
 }
 /// Mode 0 is clean, 1 conflicts independently at both original commits, and
 /// 2 already contains both changes so empty-commit policy is observable.
+/// 3 moves the unchanged first file, 4 also conflicts at the second step, and
+/// 5 moves the already-selected first file for inverse replay coverage.
 pub fn fixture(root: &Scratch, format: GitHashAlgorithm, mode: u8) -> (OneNode, History) {
     let source = root.0.join("rebase-source");
     fs::create_dir_all(source.join("refs/heads")).unwrap();
@@ -63,16 +65,20 @@ pub fn fixture(root: &Scratch, format: GitHashAlgorithm, mode: u8) -> (OneNode, 
     .unwrap();
     let tree = |a: &[u8], b: &[u8], extra: bool| {
         let mut body = Vec::new();
-        for (name, content) in [
-            (b"a\xff".as_slice(), a),
+        let moved = extra && matches!(mode, 3..=5);
+        let first_name = if moved { b"moved-\xfe".as_slice() } else { b"a\xff".as_slice() };
+        let mut entries = [
+            (first_name, a),
             (b"b".as_slice(), b),
             (b"onto".as_slice(), b"onto-only\n".as_slice()),
-        ] {
+        ];
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        for (name, content) in entries {
             if name == b"onto" && !extra {
                 continue;
             }
             let blob = loose(&source, format, GitObjectKind::Blob, "blob", content);
-            body.extend_from_slice(b"100644 ");
+            body.extend_from_slice(if moved && name == first_name { b"100755 " } else { b"100644 " });
             body.extend_from_slice(name);
             body.push(0);
             body.extend_from_slice(blob.as_bytes());
@@ -107,9 +113,12 @@ pub fn fixture(root: &Scratch, format: GitHashAlgorithm, mode: u8) -> (OneNode, 
         0 => tree(b"base-a\n", b"base-b\n", true),
         1 => tree(b"onto-a\n", b"onto-b\n", true),
         2 => tree(b"source-a\n", b"source-b\n", true),
+        3 => tree(b"base-a\n", b"base-b\n", true),
+        4 => tree(b"base-a\n", b"onto-b\n", true),
+        5 => tree(b"source-a\n", b"base-b\n", true),
         _ => panic!("fixture mode"),
     };
-    let onto = commit(onto_tree, Some(upstream), "onto");
+    let onto = commit(onto_tree, Some(if mode == 5 { first } else { upstream }), "onto");
     fs::write(source.join("refs/heads/main"), format!("{onto}\n")).unwrap();
     fs::write(source.join("refs/heads/topic"), format!("{source_tip}\n")).unwrap();
     let (mut node, _) = OneNode::init(root.config(format)).unwrap();

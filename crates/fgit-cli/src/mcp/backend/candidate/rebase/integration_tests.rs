@@ -260,13 +260,16 @@ fn original_bound_decisions_reconstruct_every_step_and_never_publish_a_successfu
         let mut fixture = Fixture::new(format, History::Conflicted);
         let before = fixture.head();
         let mut args = fixture.args();
+        args.insert("merge_profile".into(), text("exact-renames-v1"));
         let stop_prepared = fixture.call(&args).unwrap();
         let stop_prepared = stop_prepared.object().unwrap();
         stopped(stop_prepared, "conflicted");
+        assert_eq!(stop_prepared["merge_profile"].text(), Some("exact-renames-v1"));
         let stop_resolution = fixture.resolve(stop_prepared, vec![recipe(fixture.first, "ours")]);
         let empty = fixture.call(&stop_resolution).unwrap();
         let empty = empty.object().unwrap();
         stopped(empty, "became_empty");
+        assert_eq!(empty["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(
             empty["stopped_commit"].text(),
             Some(raw_oid(fixture.first).as_str())
@@ -302,6 +305,7 @@ fn original_bound_decisions_reconstruct_every_step_and_never_publish_a_successfu
         let partial = fixture.call(&first).unwrap();
         let partial = partial.object().unwrap();
         stopped(partial, "conflicted");
+        assert_eq!(partial["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(
             partial["stopped_commit"].text(),
             Some(raw_oid(fixture.source_tip).as_str())
@@ -329,6 +333,7 @@ fn original_bound_decisions_reconstruct_every_step_and_never_publish_a_successfu
         let resolved = fixture.call(&complete).unwrap();
         let resolved = resolved.object().unwrap();
         assert_eq!(resolved["state"].text(), Some("clean"));
+        assert_eq!(resolved["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(resolved["series_complete"], Value::Bool(true));
         assert_eq!(resolved["step_count"].text(), Some("2"));
         assert_eq!(resolved["resolution_consumed_commits"].text(), Some("2"));
@@ -475,5 +480,71 @@ fn snapshot_tip_budget_integrity_and_capability_refusals_leave_source_unchanged(
         );
         fixture.backend_mut().options.agent_token_file = None;
         assert_eq!(fixture.head(), before);
+    }
+}
+
+
+#[test]
+fn protocol_rebase_follows_the_same_move_through_every_step_and_preserves_publication_leases() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut fixture = Fixture::renamed(format);
+        let before = fixture.head();
+        let legacy = fixture.args();
+        let response = fixture.protocol_call(legacy.clone());
+        let conflicted = content(&response);
+        stopped(conflicted, "conflicted");
+        assert!(!conflicted.contains_key("merge_profile"));
+        let mut path = legacy.clone();
+        path.insert("merge_profile".into(), text("path-merge-v1"));
+        let path = fixture.call(&path).unwrap();
+        let mut path = path.object().unwrap().clone();
+        assert_eq!(path.remove("merge_profile"), Some(text("path-merge-v1")));
+        assert_eq!(&path, conflicted);
+
+        let mut args = legacy;
+        args.insert("merge_profile".into(), text("exact-renames-v1"));
+        let response = fixture.protocol_call(args.clone());
+        let prepared = content(&response);
+        assert_eq!(prepared["state"].text(), Some("clean"));
+        assert_eq!(prepared["merge_profile"].text(), Some("exact-renames-v1"));
+        assert_eq!(prepared["profile"].text(), Some("linear-v1"));
+        assert_eq!(prepared["step_count"].text(), Some("2"));
+        let inspection = prepared["inspection_arguments"].object().unwrap().clone();
+        assert!(!inspection.contains_key("merge_profile"));
+        let mut bad = inspection.clone();
+        bad.insert("merge_profile".into(), text("exact-renames-v1"));
+        assert_eq!(fixture.call(&bad).unwrap_err().code, "unknown_argument");
+        let response = fixture.protocol_call(inspection);
+        let inspected = content(&response);
+        assert_eq!(inspected["commit_count"].text(), Some("2"));
+        for commit in rows(inspected, "commits") {
+            let diff = commit.object().unwrap()["diff"].object().unwrap();
+            let changes = rows(diff, "entries");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].object().unwrap()["path_hex"].text(), Some(hex(b"moved").as_str()));
+        }
+        let mut bounded = args.clone();
+        bounded.insert("max_commits".into(), json::number(1));
+        assert_eq!(fixture.call(&bounded).unwrap_err().code, "resource_limit");
+        assert_eq!(fixture.head(), before);
+
+        let mut publication = prepared["publication_arguments"].object().unwrap().clone();
+        assert!(!publication.contains_key("merge_profile"));
+        publication.insert("idempotency_key".into(), text("exact-rename-series"));
+        assert_eq!(fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap_err().code, "tool_not_granted");
+        fixture.allow_publication();
+        let applied = fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap();
+        assert_eq!(applied.object().unwrap()["outcome"].text(), Some("committed"));
+        let blob_args = fields([
+            ("reference_hex", text(hex(fixture.source.as_bytes()))),
+            ("path_hex", text(hex(b"moved"))),
+        ]);
+        let blob = fixture.call_tool("frankengit_source_blob", &blob_args).unwrap();
+        assert_eq!(blob.object().unwrap()["bytes_hex"].text(), Some(hex(b"second\n").as_str()));
+        assert_eq!(fixture.refs()[&fixture.onto], fixture.onto_tip);
+        let options = fixture.backend().options.clone();
+        fixture.reopen(options);
+        assert_eq!(applied, fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap());
+        assert_eq!(fixture.call(&args).unwrap_err().code, "source_snapshot_moved");
     }
 }

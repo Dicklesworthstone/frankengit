@@ -163,6 +163,12 @@ pub(super) fn build(
                 .map_or_else(|| "null".into(), |n| n.to_string())
         ),
     )?;
+    if let Some(profile) = command.merge_profile {
+        append(
+            &mut metadata,
+            &format!("\"merge_profile\":{},", quote(profile.as_str())),
+        )?;
+    }
     if let Some((choices, paths)) = resolutions {
         super::resolution::append_receipts(
             &mut metadata,

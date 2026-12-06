@@ -1,6 +1,7 @@
 //! Authenticated one-commit cherry-pick and revert preparation. The source
 //! gateway owns read authorization before intake. Publishing is a separate
 //! ordinary source/apply request, never an implicit consequence of preparation.
+use fgit_forge::preparation::replay::ReplayProfile;
 
 mod output;
 mod request;
@@ -135,7 +136,7 @@ pub(super) fn execute(
         drive_request_while(
             node,
             &context,
-            node.prepare_resolved_replay_bundle_in(
+            node.prepare_resolved_replay_bundle_with_profile_in(
                 &context,
                 &command.target,
                 &command.source,
@@ -145,6 +146,7 @@ pub(super) fn execute(
                 choices,
                 &command.metadata,
                 command.limits,
+                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ),
             &mut live,
         )
@@ -153,7 +155,7 @@ pub(super) fn execute(
         drive_request_while(
             node,
             &context,
-            node.prepare_replay_bundle_in(
+            node.prepare_replay_bundle_with_profile_in(
                 &context,
                 &command.target,
                 &command.source,
@@ -162,6 +164,7 @@ pub(super) fn execute(
                 command.expected_head,
                 &command.metadata,
                 command.limits,
+                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ),
             &mut live,
         )

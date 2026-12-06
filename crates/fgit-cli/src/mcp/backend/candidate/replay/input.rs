@@ -12,6 +12,7 @@ const LIMITS: &[(&str, usize, usize)] = &[
 pub(super) const COMMON_FIELDS: &[&str] = &[
     "operation",
     "profile",
+    "merge_profile",
     "direction",
     "reference",
     "reference_hex",
@@ -39,6 +40,7 @@ pub(super) struct Input {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub metadata: MergeMetadata,
     pub limits: PreparationLimits,
+    pub merge_profile: Option<ReplayProfile>,
     pub resolutions: Option<Vec<ConflictResolution>>,
 }
 impl Input {
@@ -85,6 +87,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
     if required(args, "profile")? != "path-v1" {
         return Err(ToolError::invalid("unsupported_replay_profile"));
     }
+    let merge_profile = parse_merge_profile(args)?;
     let direction = match required(args, "direction")? {
         "cherry-pick" => ReplayDirection::CherryPick,
         "revert" => ReplayDirection::Revert,
@@ -137,6 +140,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
         expected_head,
         metadata: super::super::prepare::metadata(args)?,
         limits,
+        merge_profile,
         resolutions,
     })
 }
@@ -248,10 +252,30 @@ pub(in super::super) fn resolutions(args: &Object) -> Result<Vec<ConflictResolut
     Ok(result)
 }
 
+pub(in super::super) fn parse_merge_profile(args: &Object) -> Result<Option<ReplayProfile>, ToolError> {
+    let Some(value) = args.get("merge_profile") else {
+        return Ok(None);
+    };
+    match value.text() {
+        Some("path-merge-v1") => Ok(Some(ReplayProfile::PathMergeV1)),
+        Some("exact-renames-v1") => Ok(Some(ReplayProfile::ExactRenamesV1)),
+        _ => Err(ToolError::invalid("unsupported_replay_merge_profile")),
+    }
+}
+
+pub(in super::super) fn merge_profile_schema() -> Value {
+    object([
+        ("type", text("string")),
+        ("enum", Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")])),
+        ("description", text("Optional explicit replay merge algorithm. Omission preserves path-merge-v1 and the existing receipt. exact-renames-v1 follows unique equal-blob file moves under the same bounded work allowance; repeat the selection when resolving conflicts.")),
+    ])
+}
+
 pub(super) fn schema(resolving: bool) -> Value {
     let operation = if resolving { RESOLVE } else { PREPARE };
     let mut properties = common_properties(operation);
     properties.insert("profile".into(), object([("const", text("path-v1"))]));
+    properties.insert("merge_profile".into(), merge_profile_schema());
     properties.insert(
         "direction".into(),
         object([
@@ -390,7 +414,7 @@ pub(in super::super) fn resolution_schema() -> Value {
         (
             "description",
             text(
-                "Every and only actual PathMergeV1 conflict. At most 24 KiB decoded paths plus file bytes in total. Explicit file [] means empty; a missing side is never deletion.",
+                "Every and only actual conflict under the selected replay merge profile. At most 24 KiB decoded paths plus file bytes in total. Explicit file [] means empty; a missing side is never deletion.",
             ),
         ),
     ])
