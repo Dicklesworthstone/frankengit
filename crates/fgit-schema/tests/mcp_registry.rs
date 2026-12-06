@@ -291,8 +291,8 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 
 #[test]
 fn test_registry_is_valid_and_sorted() {
-    assert!(validate_registry(REGISTRY).is_ok());
-    assert_eq!(REGISTRY.len(), 112);
+    validate_registry(REGISTRY).expect("the full registry must retain bounded valid contracts");
+    assert_eq!(REGISTRY.len(), 113);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -625,8 +625,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 112"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 108"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 113"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 109"));
     assert!(
         mcp_tools
             .contents
@@ -649,7 +649,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 112"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 113"));
 }
 
 #[test]
@@ -659,7 +659,7 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 108);
+    assert_eq!(active_names.len(), 109);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));
@@ -1238,4 +1238,33 @@ fn default_branch_contract_reuses_native_read_and_operator_publication_boundarie
     ] {
         assert!(write.output_fields.iter().any(|field| field.name == name));
     }
+}
+
+#[test]
+fn related_source_registry_requires_bounded_history_evidence_without_publication() {
+    let tool = find_tool("frankengit_source_related").unwrap();
+    validate_tool_entry(tool).unwrap();
+    assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(tool.capability, CapabilityRequirement::READ_CANONICAL_OBJECT);
+    assert_eq!(tool.principal, PrincipalRequirement::None);
+    assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
+    assert_eq!(tool.pagination, PaginationRules::Unpaginated);
+    assert!(tool.description.contains("SOURCE_HISTORY_READ"));
+    assert_eq!(tool.cli_command, "fg related");
+    assert_eq!(tool.rest_api_path, "POST /{repository}/api/v1/source/related");
+    assert_eq!(tool.input_fields.len(), 7);
+    assert_eq!(
+        tool.input_fields.iter().filter(|f| f.required).map(|f| f.name).collect::<Vec<_>>(),
+        ["paths_hex"]
+    );
+    for field in ["files", "seed_paths_hex"] {
+        assert_eq!(
+            tool.output_fields.iter().find(|f| f.name == field).unwrap().classification,
+            FieldClassification::UntrustedContent
+        );
+    }
+    for field in ["history_complete", "results_truncated", "total_related_files"] {
+        assert!(tool.output_fields.iter().any(|f| f.name == field));
+    }
+    assert!(!tool.input_fields.iter().any(|f| matches!(f.name, "principal" | "force" | "idempotency_key")));
 }

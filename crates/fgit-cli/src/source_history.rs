@@ -375,10 +375,10 @@ fn decimal(text: &str) -> Result<u64, String> {
     }
     text.parse().map_err(|_| "integer overflow".into())
 }
-fn size(text: &str) -> Result<usize, String> {
+pub(super) fn size(text: &str) -> Result<usize, String> {
     usize::try_from(decimal(text)?).map_err(|_| "integer exceeds target width".into())
 }
-fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
     if text.is_empty()
         || text.len() > limit * 2
         || !text.len().is_multiple_of(2)
@@ -397,13 +397,13 @@ fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
         .map(|pair| digit(pair[0]) * 16 + digit(pair[1]))
         .collect())
 }
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn text(bytes: &[u8]) -> String {
     std::str::from_utf8(bytes).map_or_else(|_| "null".into(), quote)
 }
-fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub(super) fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     format!(
         "alg:{}:{}",
@@ -411,7 +411,7 @@ fn head_token(head: RepositoryAuthorityHeadId) -> String {
         hex(id.digest().as_bytes())
     )
 }
-fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
+pub(super) fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     let (algorithm, digest) = text
         .strip_prefix("head:")
         .unwrap_or(text)

@@ -31,6 +31,7 @@ mod service_stop;
 mod smart_http_server;
 mod source_browse;
 mod source_history;
+mod source_related;
 mod source_review;
 mod source_search;
 mod ssh_server;
@@ -701,6 +702,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     if let Some(mode) = review_mode {
         return match review_commands::run(&arguments[2..], mode) {
             Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("fg: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "related")
+    {
+        return match source_related::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("fg: {error}");
                 ExitCode::from(2)

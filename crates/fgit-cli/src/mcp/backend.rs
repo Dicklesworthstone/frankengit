@@ -25,6 +25,7 @@ mod pull_writes;
 mod pulls;
 mod queues;
 mod refs;
+mod related;
 mod retrieval;
 mod review;
 mod review_writes;
@@ -307,6 +308,7 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
     tools.extend(review::tools(options.source, options.pulls));
     if options.source {
         tools.extend(history::tools());
+        tools.push(related::tool());
     }
     if options.agent_token_file.is_some() {
         tools.retain(|tool| agent::operation(options, tool.name).is_some());
@@ -587,6 +589,9 @@ impl NodeTools {
         }
         if self.options.source && matches!(name, history::LOG | history::BLAME) {
             return history::call(self, name, args);
+        }
+        if self.options.source && name == related::NAME {
+            return related::call(self, args);
         }
         Err(ToolError::invalid("tool_not_granted"))
     }

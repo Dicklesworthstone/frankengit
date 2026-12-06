@@ -5106,6 +5106,63 @@
       },
       "additionalProperties": false
     },
+    "frankengit_source_related": {
+      "title": "frankengit_source_related",
+      "description": "Discover current regular files that changed alongside exact seed paths in bounded first-parent history. Requires SOURCE_HISTORY_READ; current-source and path-scoped publication grants do not confer history access. Snapshot-bound, deterministic-derived advisory evidence with exact witness commits; no blob contents, semantic inference, transaction or publication.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reference": {
+              "type": "string",
+              "description": "Full UTF-8 visible ref; supply exactly one reference encoding.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full raw visible ref in canonical lowercase hexadecimal, instead of reference.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "paths_hex": {
+              "type": "array",
+              "description": "1..16 exact raw seed paths in lowercase hex, each at most 4096 decoded bytes and subject to the aggregate request bound. Deleted seeds are permitted; directories are not recursive prefixes.",
+              "x-classification": "selector_position",
+              "maxLength": 131072
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Optional exact authority snapshot pin. A mismatch refuses; omitting it selects current authority.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            },
+            "expected_commit": {
+              "type": "string",
+              "description": "Optional exact selected ref-tip comparison in the launch hash domain; never an arbitrary object selector.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "max_commits": {
+              "type": "integer",
+              "description": "Recent first-parent change commits to analyze: 1..100, default 64. One extra predecessor may be read under the same budgets.",
+              "x-classification": "selector_position"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum current related files: 1..32, default 10.",
+              "x-classification": "selector_position"
+            }
+          },
+          "required": ["paths_hex"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_source_search": {
       "title": "frankengit_source_search",
       "description": "Search literal bytes or linear regex spans across regular files of a visible ref in one authority snapshot.",

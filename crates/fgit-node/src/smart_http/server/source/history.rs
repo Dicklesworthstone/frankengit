@@ -4,6 +4,7 @@
 
 mod blame;
 mod first_parent;
+mod related;
 
 #[cfg(test)]
 mod message_tests;
@@ -41,7 +42,13 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) struct Request<'a> {
     pub repository_route: &'a str,
-    blame: bool,
+    action: Action,
+}
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Log,
+    Blame,
+    Related,
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(head: &Envelope<'a>) -> Result<Option<Self>, ApiError> {
@@ -52,9 +59,12 @@ impl<'a> Request<'a> {
         let Some((repository_route, action)) = path.split_once("/api/v1/source/") else {
             return Ok(None);
         };
-        if !matches!(action, "log" | "blame") {
-            return Ok(None);
-        }
+        let action = match action {
+            "log" => Action::Log,
+            "blame" => Action::Blame,
+            "related" => Action::Related,
+            _ => return Ok(None),
+        };
         if repository_route.len() < 2
             || !repository_route.starts_with('/')
             || repository_route[1..].split('/').any(|part| {
@@ -84,7 +94,7 @@ impl<'a> Request<'a> {
         }
         Ok(Some(Self {
             repository_route,
-            blame: action == "blame",
+            action,
         }))
     }
 }
@@ -308,8 +318,10 @@ pub(super) fn execute(
         return Err(ApiError::new(Status::Unauthorized, "unauthorized"));
     }
     let bytes = read_form(reader, framing, http)?;
-    if request.blame {
-        return blame::execute(node, session, &bytes, maximum_response);
+    match request.action {
+        Action::Blame => return blame::execute(node, session, &bytes, maximum_response),
+        Action::Related => return related::execute(node, session, &bytes, maximum_response),
+        Action::Log => {}
     }
     let command = Command::parse(&bytes, node.object_format)?;
     let deadline = GitDaemonSessionDeadline::new(

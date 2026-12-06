@@ -500,6 +500,13 @@ and run under finite operation scopes, byte envelopes and expiry. An independent
 and authority-bound context with the actual agent and sponsor retained. The
 separate `source-history-read` grant enables bounded log, blame, historical
 tree/blob reads and comparisons of visible references through HTTP and MCP.
+That history grant also supports [related-source discovery](docs/RELATED_SOURCE_CONTEXT.md):
+`fg related`, `frankengit_source_related`, and the source `related` HTTP route
+find current files changed alongside exact seed paths in a bounded recent
+first-parent window. Each result carries its native commit witnesses, current
+blob identity, deterministic rank, and snapshot pins. History-window limits and
+result truncation are reported independently; these advisory relationships
+grant no additional source access.
 An independent `source-verified-read` grant exposes complete ref-anchored blob
 proofs for independent verification against the caller's pinned authority head.
 The separate `pulls-diff-read` grant enables HTTP and MCP comparison of the exact

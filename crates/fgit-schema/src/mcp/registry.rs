@@ -23,6 +23,7 @@ mod pull_retarget;
 mod pull_search;
 mod queues;
 mod rebase;
+mod related;
 mod tags;
 mod verified_blob;
 mod verified_object;
@@ -147,6 +148,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     historical::BLOB,
     historical::TREE,
     rebase::PUBLISH,
+    related::ENTRY,
     indexed_search::ENTRY,
     verified_blob::TOOL,
     verified_object::TOOL,

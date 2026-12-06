@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 112,
-  "active_count": 108,
+  "total_count": 113,
+  "active_count": 109,
   "unsupported_count": 4,
   "tools": [
     {
@@ -2778,6 +2778,34 @@
       "refusal_codes": ["tool_not_granted", "principal_not_bound", "unknown_argument", "required_argument_missing", "expected_string", "invalid_idempotency_key", "exactly_one_branch_encoding_required", "full_branch_required", "invalid_branch", "invalid_native_oid", "invalid_hex_bytes", "bundle_chunks_required", "bundle_chunk_limit", "bundle_chunk_must_be_hex", "invalid_bundle_chunk", "bundle_byte_limit", "allocation_refused", "source_mutation_outcome_unknown", "inconsistent_atomic_outcome"],
       "cli_command": "fg rebase apply",
       "rest_api_path": "/api/v1/source/rebase/apply"
+    },
+    {
+      "name": "frankengit_source_related",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Discover current regular files that changed alongside exact seed paths in bounded first-parent history. Requires SOURCE_HISTORY_READ; current-source and path-scoped publication grants do not confer history access. Snapshot-bound, deterministic-derived advisory evidence with exact witness commits; no blob contents, semantic inference, transaction or publication.",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "principal": "none",
+      "idempotency": "not_applicable",
+      "authority_root": "exact_snapshot_token",
+      "budget": {
+        "max_input_bytes": 65536,
+        "max_output_bytes": 1048576,
+        "max_depth": 16,
+        "max_items": 10000,
+        "max_fan_out": 1,
+        "max_duration_ms": 300000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "none",
+      "cancellation": "immediate_quiescent",
+      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "expected_array", "invalid_related_limit", "invalid_related_paths", "related_paths_required", "exactly_one_reference_required", "invalid_reference", "invalid_commit_pin", "invalid_related_options", "invalid_hex_bytes", "invalid_snapshot_token", "snapshot_moved", "reference_unavailable", "resource_limit", "read_cancelled", "related_read_failed", "source_commit_moved", "invalid_related_report", "related_response_limit"],
+      "cli_command": "fg related",
+      "rest_api_path": "POST /{repository}/api/v1/source/related"
     },
     {
       "name": "frankengit_source_search",
