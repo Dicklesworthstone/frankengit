@@ -1,7 +1,7 @@
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
-import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, logPage, firstParentCursor, firstParentPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
+import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
 export const HISTORICAL_FILE_LIMIT = 8 * 1024 * 1024;
 const ENDPOINTS = new Set(['log', 'blame', 'historical-tree', 'historical-blob', 'diff']);
 function rootFor(href) {
@@ -14,20 +14,23 @@ function rootFor(href) {
   return Object.freeze({ origin: page.origin, api: `${page.origin}${route}/api/v1/source/` });
 }
 function logOptions(options = {}) {
-  keys(options, ['after', 'limit', 'path_hex', 'first_parent', 'cursor']);
+  keys(options, ['after', 'limit', 'path_hex', 'message_contains_hex', 'first_parent', 'cursor']);
   if (Object.hasOwn(options, 'first_parent')) {
-    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'path_hex')) fail('First-parent history cannot combine with an offset or path filter.');
+    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'path_hex') || Object.hasOwn(options, 'message_contains_hex')) fail('First-parent history cannot combine with an offset, path or message filter.');
     const cursor = options.cursor ?? null;
     if (cursor !== null && (typeof cursor !== 'string' || cursor.length > 4096)) fail('Invalid first-parent cursor.');
     return { first_parent: true, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
   }
   if (Object.hasOwn(options, 'cursor')) fail('A cursor requires explicit first-parent history.');
+  const path_hex = bytePath(options.path_hex ?? null, true), message_contains_hex = messageQuery(options.message_contains_hex ?? null);
+  if (path_hex !== null && message_contains_hex !== null) fail('Choose either exact path history or commit message search.');
   return { after: integer(options.after ?? 0, 'history cursor', 0, HISTORY_LIMITS.commits),
-    limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex: bytePath(options.path_hex ?? null, true) };
+    limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex, message_contains_hex };
 }
 function logFields(query) {
   if (query.first_parent) return { first_parent: 'true', limit: query.limit, ...(query.cursor === null ? {} : { cursor: query.cursor }) };
-  return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }) };
+  return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }),
+    ...(query.message_contains_hex === null ? {} : { message_contains_hex: query.message_contains_hex }) };
 }
 function httpError(status) {
   const error = new Error(({ 401: 'Credential rejected or revoked.', 403: 'Source read permission is missing or disabled.',

@@ -4,7 +4,12 @@ import { fullRef, referenceHex } from './source-reference.mjs';
 export { fullRef, referenceField, referenceHex } from './source-reference.mjs';
 import { findBytes, joinBytes } from './pulls-candidate.mjs';
 export const HISTORY_LIMITS = Object.freeze({ reply: 8 * 1024 * 1024, commits: 4096, edges: 16384,
-  metadata: 4 * 1024 * 1024, commitBytes: 65536, blob: 1024 * 1024, lines: 20000, comparisons: 128 });
+  metadata: 4 * 1024 * 1024, commitBytes: 65536, blob: 1024 * 1024, lines: 20000, comparisons: 128, messageQuery: 4096 });
+export function messageQuery(value) {
+  if (value === null) return null;
+  if (!unhex(value, HISTORY_LIMITS.messageQuery).length) fail('Commit message search requires nonempty bytes.');
+  return value;
+}
 export function bytePath(value, root = false) {
   if (value === null && root) return null;
   const bytes = unhex(value, 4096);
@@ -67,23 +72,29 @@ export async function commitRecord(row, algorithm, crypto, check = () => {}) {
 }
 export async function logPage(reply, request, previous, options, crypto, check) {
   const selection = selected(reply, request, previous), { after, limit, path_hex } = options;
+  const message_contains_hex = messageQuery(options.message_contains_hex ?? null), filtered = path_hex !== null || message_contains_hex !== null;
   if (reply.author_identity_verified !== false || reply.type !== (path_hex === null ? 'source_log' : 'source_path_log') ||
       reply.ordering !== 'child-before-parent-native-id-v1' || reply.page_complete !== true || reply.after !== after || reply.limit !== limit) fail('Invalid native history page.');
   if (path_hex !== null && (reply.path_hex !== path_hex || reply.path_selection !== 'changed-against-any-parent-v1' ||
       reply.total_commits_scope !== 'matching-path' || reply.history_simplified !== false || reply.renames_followed !== false)) fail('Path history selection changed.');
-  integer(reply.total_commits, 'history count', path_hex === null ? 1 : 0, HISTORY_LIMITS.commits);
+  if (message_contains_hex !== null && (path_hex !== null || reply.message_contains_hex !== message_contains_hex ||
+      reply.message_selection !== 'byte-exact-contains-v1' || reply.total_commits_scope !== 'matching-message' ||
+      reply.history_simplified !== false || Object.hasOwn(reply, 'path_hex'))) fail('Commit message search selection changed.');
+  if (message_contains_hex === null && (Object.hasOwn(reply, 'message_contains_hex') || Object.hasOwn(reply, 'message_selection'))) fail('Unexpected commit message filter.');
+  integer(reply.total_commits, 'history count', filtered ? 0 : 1, HISTORY_LIMITS.commits);
   if (after > reply.total_commits || !Array.isArray(reply.commits) || reply.commits.length !== Math.min(limit, reply.total_commits - after)) fail('Incomplete history page.');
   const end = after + reply.commits.length;
   if (reply.next_after !== (end < reply.total_commits ? end : null)) fail('Invalid history continuation.');
-  const seen = new Set(), commits = []; let metadata = 0;
+  const seen = new Set(), commits = [], needle = message_contains_hex === null ? null : unhex(message_contains_hex, HISTORY_LIMITS.messageQuery); let metadata = 0;
   for (const row of reply.commits) {
     if (typeof row?.body_hex !== 'string' || (metadata += row.body_hex.length / 2) > HISTORY_LIMITS.metadata) fail('Commit metadata budget exceeded.');
     const commit = await commitRecord(row, selection.object_format, crypto, check);
+    if (needle !== null && findBytes(unhex(commit.message_hex, HISTORY_LIMITS.commitBytes), needle) < 0) fail('Returned commit message does not match the requested bytes.');
     if (seen.has(commit.id) || commit.parents.some(parent => seen.has(parent))) fail('Duplicate or non-topological commit page.');
     seen.add(commit.id); commits.push(commit);
   }
-  if (path_hex === null && after === 0 && commits[0]?.id !== selection.tip) fail('History does not start at its selected tip.');
-  check(); return { selection, commits, after, limit, path_hex, total: reply.total_commits, next: reply.next_after, raw: reply };
+  if (!filtered && after === 0 && commits[0]?.id !== selection.tip) fail('History does not start at its selected tip.');
+  check(); return { selection, commits, after, limit, path_hex, message_contains_hex, total: reply.total_commits, next: reply.next_after, raw: reply };
 }
 // The cursor is a comparison pin, not a new object selector. Bind every field
 // before sending it, and accept only the exact continuation for a checked page.

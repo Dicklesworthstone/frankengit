@@ -24,7 +24,7 @@ function harness(f = fixture()) {
     const node = new Element(match[1]); node.value = /\bvalue="([^"]*)"/.exec(match[0])?.[1] ?? ''; return [match[2], node];
   }));
   const get = name => { const value = elements.get(`history-${name}`); assert.ok(value, `missing ${name}`); return value; };
-  get('format').value = f.algorithm; get('path-kind').value = 'text'; get('ref').value = f.ref; get('mode').value = 'all';
+  get('format').value = f.algorithm; get('path-kind').value = 'text'; get('message-kind').value = 'text'; get('ref').value = f.ref; get('mode').value = 'all';
   const events = new Element('window'), downloads = [], doc = { body: new Element('body'), createElement: tag => new Element(tag), getElementById: id => elements.get(id) };
   const view = mountHistory(doc, { href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, events, download: data => downloads.push(data) });
   return { ...view, get, f, downloads, events, elements,
@@ -81,6 +81,44 @@ test('history continuation retains the applied path, limit and snapshot after fo
   assert.equal(form.get('path_hex'), h.f.path); assert.equal(form.get('limit'), '1'); assert.equal(form.get('after'), '1');
   assert.equal(form.get('expected_head'), h.f.head); assert.equal(form.get('ref'), h.f.ref);
   assert.match(h.get('content').textContent, /Exact path history: file/);
+});
+test('message search form finds older commits and continuations retain the applied bytes after edits', async () => {
+  const h = harness(); await h.connect();
+  h.get('message').value = 'root'; await h.get('query').fire('submit');
+  assert.match(h.get('content').textContent, /1 matching-message commits/);
+  assert.ok(h.get('content').textContent.includes(h.f.base.object_id));
+  assert.equal(h.f.calls.at(-1).form.get('message_contains_hex'), hex(bytes('root')));
+  h.get('message-kind').value = 'hex'; h.get('message').value = '0a'; h.get('limit').value = '1';
+  await h.get('query').fire('submit');
+  h.get('message').value = 'invalid-hex'; h.get('message-kind').value = 'unknown'; h.get('path').value = 'other'; h.get('limit').value = '100';
+  await one(h.get('paging'), 'Next history page').fire('click');
+  const form = h.f.calls.at(-1).form;
+  assert.equal(form.get('message_contains_hex'), '0a'); assert.equal(form.has('path_hex'), false);
+  assert.equal(form.get('limit'), '1'); assert.equal(form.get('after'), '1'); assert.equal(form.get('expected_head'), h.f.head);
+  assert.match(h.get('content').textContent, /2 matching-message commits/);
+  await one(h.get('paging'), 'Previous history page').fire('click');
+  assert.equal(h.f.calls.at(-1).form.get('message_contains_hex'), '0a');
+  assert.equal(h.f.calls.at(-1).form.get('after'), '0');
+});
+test('message search profile conflicts refuse without requests and clearing the query restores history', async () => {
+  const h = harness(); await h.connect(); h.get('message').value = 'root'; const before = h.f.calls.length;
+  h.get('mode').value = 'first-parent'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /Clear the message search/);
+  h.get('mode').value = 'all'; h.get('path').value = 'file'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /either exact path history or commit message search/);
+  await h.get('blame').fire('click'); assert.equal(h.f.calls.length, before);
+  assert.match(h.get('status').textContent, /Clear the message search/);
+  h.get('message').value = ''; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before + 1); assert.equal(h.f.calls.at(-1).form.has('message_contains_hex'), false);
+});
+test('an empty message result is explicit and the query clears on disconnect', async () => {
+  const h = harness(); await h.connect(); h.get('message').value = '<img src=x onerror=alert(1)>\u202e';
+  await h.get('query').fire('submit');
+  assert.match(h.get('content').textContent, /0 matching-message commits/);
+  assert.match(h.get('content').textContent, /No matching commits/);
+  assert.ok(h.get('content').textContent.includes('\\u{202e}'));
+  assert.ok(!descendants(h.get('content')).some(node => node.tagName === 'img'));
+  await h.events.fire('pagehide'); assert.equal(h.get('message').value, ''); assert.equal(h.get('content').textContent, '');
 });
 test('first-parent history opens directly and retains its profile and cursor after form edits', async () => {
   const h = harness(); h.get('mode').value = 'first-parent'; await h.connect();

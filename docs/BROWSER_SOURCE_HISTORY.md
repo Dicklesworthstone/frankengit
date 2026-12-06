@@ -20,6 +20,41 @@ rename following or simplified history. A filtered path can have zero matches;
 an empty full ancestry cannot be fabricated as a successful empty repository.
 Pagination applies the original filter and authority head before disclosure.
 
+### Commit-message search
+
+In **All parents** mode, clear the path filter and enter **Commit message
+contains**. The query is a literal, case-sensitive byte substring of the message
+body after the commit header separator. Author, committer, signature and parent
+headers are excluded. Spaces and newlines remain significant. Choose raw
+lowercase hex for non-UTF-8 or NUL bytes; the decoded query must contain 1–4,096
+bytes. A blank input disables the filter.
+
+The client API uses the same byte-preserving request:
+
+```javascript
+await client.log({ message_contains_hex: '666978', limit: 20 }); // literal "fix"
+```
+
+Filtering occurs in the native history reader before pagination. Counts and
+offsets describe matching commits, and the first result may be older than the
+selected tip. Zero matches is a complete empty search result. The browser binds
+the echoed query, byte-matching profile and matching-count scope, recomputes
+each returned commit's native ID, and checks its exact message bytes against
+the query. These checks do not independently prove the server's complete
+ancestry or result count.
+
+Previous/next controls retain the applied query, page size and snapshot even
+when the form is edited. Historical-file navigation still uses the original
+authorized ref tip. Message search cannot be combined with exact-path history,
+the recent first-parent profile, or the blame form; incompatible selections
+refuse before networking. Disconnect, credential rejection and page exit clear
+the query with other private inputs.
+
+The complete bounded ancestry scan and its metadata limits still apply to
+nonmatching commits. A search can therefore exceed the existing work limits
+even when its result page is small. This is exact native history search, without
+a regex, case-folding, semantic index or unbounded-history claim.
+
 ### Recent first-parent history
 
 Choose **Recent first-parent chain — large repositories** before connecting or
@@ -48,8 +83,8 @@ same pinned tip; selecting a new head requires an explicit reopen.
 Exact-path filtering requires **All parents**. Combining it with first-parent
 mode is refused before networking. Existing blame, historical-file and
 comparison tools keep their own traversal limits and all-parent semantics;
-opening a recent page does not relax those limits. Scoped sponsored-agent
-credentials still have no history grant.
+opening a recent page does not relax those limits. Sponsored-agent credentials
+require an explicit source-history-read scope at the native gateway.
 
 The client recomputes each returned commit's native SHA-1/SHA-256 identity and
 checks its tree/parent summary against the exact body. Arbitrary message and

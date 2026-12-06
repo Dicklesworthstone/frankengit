@@ -22,14 +22,17 @@
     <p class="hint">Recent first-parent history reads only the prefix needed for a page, so a long repository can open without a complete ancestry walk. Side-parent history is omitted. Continuations re-walk the prefix within the same finite budget; older pages can still exceed it. Choose all parents for exact-path history.</p>
     <pre id="history-snapshot" aria-label="Pinned repository snapshot"></pre>
     <form id="history-query">
-      <label>Exact file or directory path (blank means all history)<input id="history-path" autocomplete="off" spellcheck="false" maxlength="8192"></label>
+      <label>Exact file or directory path (optional)<input id="history-path" autocomplete="off" spellcheck="false" maxlength="8192"></label>
       <label>Path encoding<select id="history-path-kind"><option value="text">UTF-8 text</option><option value="hex">Raw lowercase hex bytes</option></select></label>
+      <label>Commit message contains (blank disables search)<textarea id="history-message" rows="2" autocomplete="off" spellcheck="false" maxlength="8192"></textarea></label>
+      <label>Message encoding<select id="history-message-kind"><option value="text">UTF-8 text</option><option value="hex">Raw lowercase hex bytes</option></select></label>
       <label>Commits per page<input id="history-limit" inputmode="numeric" value="20" required></label>
       <button id="history-log" type="submit">Show history</button>
       <label>Blame first line (zero-based)<input id="history-first" inputmode="numeric" value="0"></label>
       <label>Blame end line (exclusive; blank means end of file)<input id="history-end" inputmode="numeric"></label>
       <button id="history-blame" type="button">Blame file at selected ref tip</button>
     </form>
+    <p class="hint">Message search is case-sensitive and literal, including spaces and newlines. It searches the message body, excluding author and other headers. Use all-parent history and clear the path filter; up to 4,096 query bytes are accepted. Counts and pages describe matching commits in the pinned snapshot.</p>
     <p class="hint">Open a historical file to download its complete, hash-checked bytes up to 8 MiB. Larger files remain available as previews; complete downloads never release a partial prefix.</p>
     <p class="hint">Path history compares exact entries against every parent, without rename guesses. Blame is same-path line provenance, not proof of human authorship. A moved snapshot is refused rather than silently refreshed.</p>
     <section aria-labelledby="history-compare-heading">
