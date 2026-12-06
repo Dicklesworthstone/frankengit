@@ -181,9 +181,11 @@ export async function runInboxOperation(raw) {
       digest = (await saveOperatorRecord(path, bytes, check)).sha256;
       state = 'recorded_unknown'; progress('receipt_saved');
     } else {
-      await client.restoreReceipt(restoreRecord(bytes, o)); check();
+      const receipt = restoreRecord(bytes, o);
+      if (o.operation === 'status') return result(await client.lookupNotificationReceipt(receipt), false);
+      await client.restoreReceipt(receipt); check();
       const outcome = await client.recover();
-      if (outcome.terminal || o.operation === 'status') return result(outcome, false);
+      if (outcome.terminal) return result(outcome, false);
       progress('recovery_observed');
     }
     const synchronized = await readSynchronizedOperatorRecord(path, MAX_RECORD, check);

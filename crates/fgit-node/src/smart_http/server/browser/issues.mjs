@@ -624,13 +624,23 @@ export class IssueClient {
       request: this.#pending }, null, 2);
   }
   async restoreReceipt(serialized) {
+    return this.#useReceipt(serialized, false);
+  }
+  // Inbox requests bind the authenticated recipient and incarnation in their
+  // original form. A replacement reader can observe that exact outcome.
+  async lookupNotificationReceipt(serialized) {
+    if (!this.#notification) fail('Outcome lookup requires a recipient-bound notification receipt.');
+    return this.#useReceipt(serialized, true);
+  }
+  async #useReceipt(serialized, lookupOnly) {
     if (!this.connected || this.#pending || this.#busy) fail('Connect first and resolve any existing change.');
     text(serialized, MAX_RECEIPT_BYTES, 'recovery receipt');
     const receipt = object(JSON.parse(serialized)), request = object(receipt.request);
     const schema = `frankengit-${this.#kind}-retry-v1`;
     const keyPattern = new RegExp(`^${this.#keyPrefix}-[0-9a-f]{32}-[0-9a-f]{64}$`);
     if (receipt.schema !== schema || receipt.origin !== this.#root.origin || receipt.route !== this.#root.route ||
-        request.credential_fingerprint !== this.#fingerprint || typeof request.key !== 'string' || !keyPattern.test(request.key)) {
+        typeof request.credential_fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(request.credential_fingerprint) ||
+        (!lookupOnly && request.credential_fingerprint !== this.#fingerprint) || typeof request.key !== 'string' || !keyPattern.test(request.key)) {
       fail('Recovery receipt does not belong to this repository and credential.');
     }
     if (this.#notification) {
@@ -648,12 +658,13 @@ export class IssueClient {
         fail('Recovery receipt repository mismatch.');
       }
     }
-    const epoch = this.#epoch, fingerprint = this.#fingerprint;
+    const epoch = this.#epoch, fingerprint = request.credential_fingerprint;
     this.#busy = true;
     try {
       const key = await this.#requestKey(checked, fingerprint, request.key.split('-')[1]);
       if (epoch !== this.#epoch) fail('Connection superseded.');
       if (key !== request.key) fail('Recovery key does not commit to this exact request.');
+      if (lookupOnly) return await this.#lookupOutcome({ key, binding: request.binding });
       this.#pending = { ...checked, key, binding: request.binding && clone(request.binding),
         credential_fingerprint: fingerprint, sent: true, exported: true };
       return this.pending; // Imported records are ALWAYS treated as possibly sent.
@@ -674,14 +685,17 @@ export class IssueClient {
     } catch (error) { error.outcomeUnknown = true; throw error; }
     finally { this.#busy = false; }
   }
+  async #lookupOutcome(pending) {
+    const raw = await this.#request('outcomes', { method: 'POST', key: pending.key, maximum: 16 * 1024 });
+    return recoveredOutcome(raw, pending);
+  }
   async recover() {
     if (!this.connected || !this.#pending) fail('Connect and restore the original recovery receipt first.');
     if (this.#busy) fail('An issue request is already in flight.');
     this.#busy = true;
     const pending = this.#pending;
     try {
-      const raw = await this.#request('outcomes', { method: 'POST', key: pending.key, maximum: 16 * 1024 });
-      const result = recoveredOutcome(raw, pending);
+      const result = await this.#lookupOutcome(pending);
       if (result.terminal) this.#pending = null;
       return result;
     } finally { this.#busy = false; }
