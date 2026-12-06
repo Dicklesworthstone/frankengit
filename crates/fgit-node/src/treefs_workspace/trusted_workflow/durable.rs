@@ -176,7 +176,9 @@ impl Prepared {
                 "workflow proposals have not all transferred custody".to_owned(),
             ));
         }
-        if report.requires_containment() {
+        if recorded.requires_containment()
+            || report.jobs.iter().any(|job| job.requires_containment())
+        {
             // Preserve the containment report for the caller while explicitly
             // closing the coordinator's region ledger.
             let _ = self.coordinator.close_region();
