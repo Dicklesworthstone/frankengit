@@ -16,7 +16,7 @@ mod verdict;
 #[cfg(test)]
 mod writer_permit_tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::future::Future;
@@ -410,13 +410,17 @@ fn drive_request_while<F: Future>(
     future: F,
     is_live: &mut impl FnMut() -> bool,
 ) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    node.runtime.block_on(std::future::poll_fn(|cx| {
-        if !is_live() {
-            request.cancel();
-        }
-        future.as_mut().poll(cx)
-    }))
+    node.runtime
+        .block_on(crate::request_drain::drain_with_checkpoints(
+            node,
+            future,
+            || std::time::Duration::from_millis(100),
+            || {
+                if !is_live() {
+                    request.cancel();
+                }
+            },
+        ))
 }
 
 /// Places a waiting receive's verified objects while another writer holds
@@ -464,12 +468,93 @@ impl OneNode {
         request.repository_route.as_bytes() == self.git_daemon_repository_path.as_bytes()
     }
 
+    fn smart_http_upload_view(
+        &self,
+        limits: &WireLimits,
+        deadline: &GitDaemonSessionDeadline,
+        cancellation: &mut impl ReceiveCancellation,
+    ) -> Result<
+        (
+            super::MaterializedAdmission,
+            super::upload_visibility::VisibleUploadPack,
+        ),
+        NodeSmartHttpRefusal,
+    > {
+        if !cancellation.checkpoint() {
+            return Err(RpcError::Cancelled.into());
+        }
+
+        deadline
+            .check("materialize smart HTTP admission")
+            .map_err(NodeGitDaemonServeRefusal::from)?;
+        let node_request = self.upload_request_context(deadline);
+        let admission_deadline_expired = AtomicBool::new(false);
+        let admission_is_live = || {
+            if deadline.expired() {
+                admission_deadline_expired.store(true, Ordering::Relaxed);
+                return false;
+            }
+            true
+        };
+        // Admission polls and graph checkpoints share this peer's probe. A
+        // single observed reset stays latched while authority work drains.
+        let cancellation = RefCell::new(cancellation);
+        let stopped = Cell::new(false);
+        let live = || {
+            if !stopped.get() && !cancellation.borrow_mut().checkpoint() {
+                stopped.set(true);
+            }
+            !stopped.get()
+        };
+        let materialized = drive_request_while(
+            self,
+            &node_request,
+            self.materialize_admission_while_in(&node_request, &admission_is_live),
+            &mut || live() && !deadline.expired(),
+        );
+        if admission_deadline_expired.load(Ordering::Relaxed) || deadline.expired() {
+            return Err(NodeGitDaemonServeRefusal::from(
+                GitDaemonTransportRefusal::SessionDeadlineExceeded {
+                    operation: "materialize smart HTTP admission",
+                },
+            )
+            .into());
+        }
+        if !live() {
+            return Err(RpcError::Cancelled.into());
+        }
+        let materialized = materialized.map_err(NodeAdmissionViewRefusal::from)?;
+        let disclosure = self.prepare_visible_upload_pack_while(
+            &node_request,
+            &materialized,
+            limits,
+            deadline,
+            &live,
+        );
+        if !live() {
+            return Err(RpcError::Cancelled.into());
+        }
+        Ok((materialized, disclosure?))
+    }
+
     /// Build one complete upload-pack discovery response from authenticated
     /// canonical state, using the same visible graph as RPC negotiation.
     pub fn smart_http_upload_discovery_in(
         &self,
         request: &RequestHead<'_>,
         limits: WireLimits,
+    ) -> Result<NodeSmartHttpDiscovery, NodeSmartHttpRefusal> {
+        self.smart_http_upload_discovery_while(request, limits, &mut || true)
+    }
+
+    /// Build discovery while the peer can receive its response. Peer loss
+    /// cancels admission at poll boundaries and visible-object verification
+    /// at graph checkpoints.
+    pub fn smart_http_upload_discovery_while(
+        &self,
+        request: &RequestHead<'_>,
+        limits: WireLimits,
+        cancellation: &mut impl ReceiveCancellation,
     ) -> Result<NodeSmartHttpDiscovery, NodeSmartHttpRefusal> {
         if !self.smart_http_route_matches(request) {
             return Err(NodeSmartHttpRefusal::RepositoryRouteMismatch);
@@ -481,14 +566,7 @@ impl OneNode {
             self.git_daemon_session_timeout,
             self.git_daemon_session_work_scaling,
         );
-        let node_request = self.upload_request_context(&deadline);
-        let is_live = || !deadline.expired();
-        let materialized = self
-            .runtime
-            .block_on(self.materialize_admission_while_in(&node_request, &is_live))
-            .map_err(NodeAdmissionViewRefusal::from)?;
-        let disclosure =
-            self.prepare_visible_upload_pack(&node_request, &materialized, &limits, &deadline)?;
+        let (_, disclosure) = self.smart_http_upload_view(&limits, &deadline, cancellation)?;
         let repository = disclosure.repository();
         let capabilities =
             upload_capabilities(self, repository, request.requested_version, &limits)?;
@@ -595,44 +673,12 @@ impl OneNode {
         if request.operation != Operation::Rpc(Service::UploadPack) {
             return Err(NodeSmartHttpRefusal::UnsupportedOperation);
         }
-        if !cancellation.checkpoint() {
-            return Err(RpcError::Cancelled.into());
-        }
-
         let deadline = GitDaemonSessionDeadline::new(
             self.git_daemon_session_timeout,
             self.git_daemon_session_work_scaling,
         );
-        deadline
-            .check("materialize smart HTTP admission")
-            .map_err(NodeGitDaemonServeRefusal::from)?;
-        let node_request = self.upload_request_context(&deadline);
-        let admission_deadline_expired = AtomicBool::new(false);
-        let admission_is_live = || {
-            if deadline.expired() {
-                admission_deadline_expired.store(true, Ordering::Relaxed);
-                return false;
-            }
-            true
-        };
-        let materialized = drive_request_while(
-            self,
-            &node_request,
-            self.materialize_admission_while_in(&node_request, &admission_is_live),
-            &mut || cancellation.checkpoint() && !deadline.expired(),
-        );
-        if admission_deadline_expired.load(Ordering::Relaxed) || deadline.expired() {
-            return Err(NodeGitDaemonServeRefusal::from(
-                GitDaemonTransportRefusal::SessionDeadlineExceeded {
-                    operation: "materialize smart HTTP admission",
-                },
-            )
-            .into());
-        }
-        let materialized = materialized.map_err(NodeAdmissionViewRefusal::from)?;
-        let disclosure = self
-            .prepare_visible_upload_pack(&node_request, &materialized, &wire_limits, &deadline)
-            .map_err(NodeSmartHttpRefusal::from)?;
+        let (materialized, disclosure) =
+            self.smart_http_upload_view(&wire_limits, &deadline, cancellation)?;
         let repository = disclosure.repository();
         let capabilities =
             upload_capabilities(self, repository, request.requested_version, &wire_limits)?;
