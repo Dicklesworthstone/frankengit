@@ -45,12 +45,20 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub fn new(format: GitHashAlgorithm, conflict: bool) -> Self {
-        Self::history(format, conflict, false)
+        Self::history(format, conflict, false, false)
     }
     pub fn fast_forward(format: GitHashAlgorithm) -> Self {
-        Self::history(format, false, true)
+        Self::history(format, false, true, false)
     }
-    fn history(format: GitHashAlgorithm, conflict: bool, fast_forward: bool) -> Self {
+    pub fn renamed(format: GitHashAlgorithm, conflict: bool) -> Self {
+        Self::history(format, conflict, false, true)
+    }
+    fn history(
+        format: GitHashAlgorithm,
+        conflict: bool,
+        fast_forward: bool,
+        renamed: bool,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-mcp-pr-candidate-{}-{}",
             std::process::id(),
@@ -128,7 +136,17 @@ impl Fixture {
                 tips.push(base);
                 continue;
             }
-            let patch = if conflict {
+            let patch = if renamed {
+                let mut patch = if reference == &target_ref {
+                    "diff --git a/README b/README\ndeleted file mode 100644\n--- a/README\n+++ /dev/null\n@@ -1 +0,0 @@\n-base\ndiff --git a/moved b/moved\nnew file mode 100755\n--- /dev/null\n+++ b/moved\n@@ -0,0 +1 @@\n+base\n".to_owned()
+                } else {
+                    "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-base\n+topic\n".to_owned()
+                };
+                if conflict {
+                    patch.push_str(&format!("diff --git a/sibling b/sibling\n--- a/sibling\n+++ b/sibling\n@@ -1 +1 @@\n-unchanged\n+{name}\n"));
+                }
+                patch
+            } else if conflict {
                 format!(
                     "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-base\n+{name}\n"
                 )

@@ -13,6 +13,7 @@ use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest, RebaseStep,
     RebaseStepKind, RebaseStop,
 };
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::{ConflictKind, PreparationLimits};
 use fgit_node::NodeWorkspaceRefusal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ struct Input {
     request: RebaseRequest,
     committer: RebaseCommitter,
     limits: PreparationLimits,
+    merge_profile: Option<ReplayProfile>,
     resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {
@@ -91,7 +93,14 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
         _ => return Err(ToolError::invalid("unsupported_rebase_profile")),
     };
     let mut allowed = SUBJECT_FIELDS.to_vec();
-    allowed.extend(["profile", "upstream", "committer", "timestamp", "empty"]);
+    allowed.extend([
+        "profile",
+        "merge_profile",
+        "upstream",
+        "committer",
+        "timestamp",
+        "empty",
+    ]);
     allowed.extend(PREPARATION_LIMITS.iter().map(|row| row.0));
     if resolving {
         allowed.push("resolutions");
@@ -100,6 +109,7 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
     if required(args, "profile")? != "path-v1" {
         return Err(ToolError::invalid("unsupported_rebase_profile"));
     }
+    let merge_profile = super::super::replay::input::parse_merge_profile(args)?;
     let selection = selection(args, format)?;
     if resolving && selection.expected_head.is_none() {
         return Err(ToolError::invalid("resolution_snapshot_required"));
@@ -161,6 +171,7 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
         request,
         committer,
         limits,
+        merge_profile,
         resolutions,
     })
 }
@@ -171,6 +182,10 @@ pub(super) fn schema(operation: &str) -> Value {
     }
     let mut properties = subject_properties(operation);
     properties.insert("profile".into(), object([("const", text("path-v1"))]));
+    properties.insert(
+        "merge_profile".into(),
+        super::super::replay::input::merge_profile_schema(),
+    );
     properties.insert("upstream".into(), oid_schema());
     properties.insert("committer".into(), text_schema(1024));
     properties.insert("timestamp".into(), super::super::super::decimal_schema());
@@ -231,34 +246,42 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     checkpoint(&mut || context.is_live())?;
     let result = if let Some(recipes) = &input.resolutions {
         backend.node.runtime().block_on(
-            backend.node.prepare_resolved_pull_request_rebase_bundle_in(
-                &context,
-                &input.selection.subject,
-                &Default::default(),
-                input
-                    .selection
-                    .expected_head
-                    .ok_or(ToolError::invalid("resolution_snapshot_required"))?,
-                input.request.upstream,
-                &input.committer,
-                input.limits,
-                input.request.empty,
-                recipes,
-            ),
+            backend
+                .node
+                .prepare_resolved_pull_request_rebase_bundle_with_profile_in(
+                    &context,
+                    &input.selection.subject,
+                    &Default::default(),
+                    input
+                        .selection
+                        .expected_head
+                        .ok_or(ToolError::invalid("resolution_snapshot_required"))?,
+                    input.request.upstream,
+                    &input.committer,
+                    input.limits,
+                    input.request.empty,
+                    recipes,
+                    input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                ),
         )
     } else {
         backend
             .node
             .runtime()
-            .block_on(backend.node.prepare_pull_request_rebase_bundle_in(
-                &context,
-                &input.selection.subject,
-                &Default::default(),
-                input.request.upstream,
-                &input.committer,
-                input.limits,
-                input.request.empty,
-            ))
+            .block_on(
+                backend
+                    .node
+                    .prepare_pull_request_rebase_bundle_with_profile_in(
+                        &context,
+                        &input.selection.subject,
+                        &Default::default(),
+                        input.request.upstream,
+                        &input.committer,
+                        input.limits,
+                        input.request.empty,
+                        input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                    ),
+            )
             .map(|prepared| (prepared, Vec::new()))
     };
     let (prepared, resolved) =
@@ -367,6 +390,9 @@ fn render(
     let mut fields = backend.header(prepared.source_head);
     fields.extend(binding(backend));
     fields.extend(subject_fields(&prepared.subject));
+    if let Some(profile) = input.merge_profile {
+        fields.insert("merge_profile".into(), text(profile.as_str()));
+    }
     fields.extend([
         ("type".into(), text("pull_rebase_preparation")),
         ("schema_version".into(), json::number(1)),

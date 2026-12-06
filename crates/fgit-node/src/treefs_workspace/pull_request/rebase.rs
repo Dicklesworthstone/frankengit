@@ -7,6 +7,7 @@ use fgit_forge::preparation::rebase::resolutions::{
     RebaseCommitResolution, RebaseResolvedStep, validate_rebase_resolutions,
 };
 use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter, RebaseRequest};
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 use fgit_wire::visibility::RefVisibility;
 
@@ -43,6 +44,33 @@ impl OneNode {
         limits: PreparationLimits,
         empty_policy: EmptyCommitPolicy,
     ) -> Result<PreparedPullRequestRebaseBundle, NodeWorkspaceRefusal> {
+        self.prepare_pull_request_rebase_bundle_with_profile_in(
+            request,
+            subject,
+            visibility,
+            upstream,
+            committer,
+            limits,
+            empty_policy,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Prepare the same exact PR subject with an explicitly selected replay
+    /// merge algorithm. The profile changes construction, never publication
+    /// authority, target-only bundle prerequisites or the source branch.
+    pub async fn prepare_pull_request_rebase_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        subject: &ReviewSubject,
+        visibility: &RefVisibility,
+        upstream: GitOid,
+        committer: &RebaseCommitter,
+        limits: PreparationLimits,
+        empty_policy: EmptyCommitPolicy,
+        profile: ReplayProfile,
+    ) -> Result<PreparedPullRequestRebaseBundle, NodeWorkspaceRefusal> {
         self.prepare_pull_request_rebase_with_resolutions_in(
             request,
             subject,
@@ -53,6 +81,7 @@ impl OneNode {
             limits,
             empty_policy,
             &[],
+            profile,
         )
         .await
         .map(|(prepared, _)| prepared)
@@ -78,6 +107,37 @@ impl OneNode {
         resolutions: &[RebaseCommitResolution],
     ) -> Result<(PreparedPullRequestRebaseBundle, Vec<RebaseResolvedStep>), NodeWorkspaceRefusal>
     {
+        self.prepare_resolved_pull_request_rebase_bundle_with_profile_in(
+            request,
+            subject,
+            visibility,
+            expected_head,
+            upstream,
+            committer,
+            limits,
+            empty_policy,
+            resolutions,
+            ReplayProfile::PathMergeV1,
+        )
+        .await
+    }
+
+    /// Reconstruct original-commit conflict choices using the same explicit
+    /// replay algorithm selected by the stopped preparation.
+    pub async fn prepare_resolved_pull_request_rebase_bundle_with_profile_in(
+        &self,
+        request: &NodeRequestContext,
+        subject: &ReviewSubject,
+        visibility: &RefVisibility,
+        expected_head: RepositoryAuthorityHeadId,
+        upstream: GitOid,
+        committer: &RebaseCommitter,
+        limits: PreparationLimits,
+        empty_policy: EmptyCommitPolicy,
+        resolutions: &[RebaseCommitResolution],
+        profile: ReplayProfile,
+    ) -> Result<(PreparedPullRequestRebaseBundle, Vec<RebaseResolvedStep>), NodeWorkspaceRefusal>
+    {
         if resolutions.is_empty() {
             return Err(NodeWorkspaceRefusal::InvalidWorkspaceCandidate(
                 "PR rebase resolution requires original-commit conflict recipes",
@@ -93,6 +153,7 @@ impl OneNode {
             limits,
             empty_policy,
             resolutions,
+            profile,
         )
         .await
     }
@@ -108,6 +169,7 @@ impl OneNode {
         mut limits: PreparationLimits,
         empty_policy: EmptyCommitPolicy,
         resolutions: &[RebaseCommitResolution],
+        profile: ReplayProfile,
     ) -> Result<(PreparedPullRequestRebaseBundle, Vec<RebaseResolvedStep>), NodeWorkspaceRefusal>
     {
         limits
@@ -138,7 +200,7 @@ impl OneNode {
             return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
         }
         let (preparation, receipts) = self
-            .prepare_resolved_rebase_bundle_for_reference_in(
+            .prepare_resolved_rebase_bundle_for_reference_with_profile_in(
                 request,
                 &subject.source_ref,
                 &subject.target_ref,
@@ -154,6 +216,7 @@ impl OneNode {
                 committer,
                 limits,
                 resolutions,
+                profile,
             )
             .await
             .map_err(|error| NodeWorkspaceRefusal::RebasePreparation(Box::new(error)))?;

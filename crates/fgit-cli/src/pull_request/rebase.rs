@@ -12,6 +12,7 @@ use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest, RebaseStep,
     RebaseStepKind, RebaseStop,
 };
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::review::{ComparisonMode, ReviewOptions, SourceComparison};
 use fgit_forge::{AggregateVersion, PullRequestNumber};
 use fgit_node::{NodeConfig, OneNode, PreparedPullRequestRebaseBundle, RebaseBundleInspection};
@@ -32,7 +33,8 @@ usage: fg pr prepare-rebase <storage-root> <tenant-id> <repository-id> <number> 
   (--target-ref <branch> | --target-ref-hex <bytes>) --expected-target <oid>
   --policy-epoch <n> --upstream <exclusive-common-ancestor>
   --committer <name-and-email> --timestamp <unix-seconds> [--empty stop|drop|keep]
-  [--max-commits <1..256>] [--max-edges <n>] [--max-output-bytes <n>]
+  [--merge-profile path-merge-v1|exact-renames-v1]
+  [--max-commits <1..256>] [--max-edges <n>] [--max-tree-entries <n>] [--max-output-bytes <n>]
 usage: fg pr resolve-rebase <storage-root> <tenant-id> <repository-id> <number> <new-bundle>
   <the same exact PR, upstream, committer, profile and empty-policy arguments>
   --expected-head <snapshot-token>
@@ -52,6 +54,8 @@ The upstream must be a common ancestor. Original author and message bytes are
 preserved; the supplied committer/time replaces old signatures. A conflict or
 newly-empty stop creates no bundle. The output names the TARGET branch and has
 the target tip as its sole prerequisite; preparation never updates either ref.
+The optional merge profile follows unique exact-content regular-file moves;
+omission keeps the original path merge. Repeat the selected profile to resolve.
 Resolve requires at least one original-commit-bound path choice and the exact
 head from the stopped preparation. It reconstructs the entire suffix; every
 supplied choice must resolve an actual conflict. A later stop returns consumed
@@ -82,6 +86,7 @@ enum Operation {
         committer: RebaseCommitter,
         limits: PreparationLimits,
         empty: EmptyCommitPolicy,
+        merge_profile: Option<ReplayProfile>,
         resolutions: Option<(RepositoryAuthorityHeadId, Vec<RebaseCommitResolution>)>,
     },
     Inspect {
@@ -102,6 +107,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
             committer,
             limits,
             empty,
+            merge_profile,
             resolutions,
         } => {
             require_absent(&options.path)?;
@@ -112,21 +118,24 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                 let request = fgit_cli::command_request_context(&node);
                 if let Some((head, recipes)) = resolutions {
                     node.runtime()
-                        .block_on(node.prepare_resolved_pull_request_rebase_bundle_in(
-                            &request,
-                            &options.subject,
-                            &Default::default(),
-                            *head,
-                            options.upstream,
-                            committer,
-                            *limits,
-                            *empty,
-                            recipes,
-                        ))
+                        .block_on(
+                            node.prepare_resolved_pull_request_rebase_bundle_with_profile_in(
+                                &request,
+                                &options.subject,
+                                &Default::default(),
+                                *head,
+                                options.upstream,
+                                committer,
+                                *limits,
+                                *empty,
+                                recipes,
+                                merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                            ),
+                        )
                         .map_err(|error| error.to_string())
                 } else {
                     node.runtime()
-                        .block_on(node.prepare_pull_request_rebase_bundle_in(
+                        .block_on(node.prepare_pull_request_rebase_bundle_with_profile_in(
                             &request,
                             &options.subject,
                             &Default::default(),
@@ -134,6 +143,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                             committer,
                             *limits,
                             *empty,
+                            merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
                         ))
                         .map(|prepared| (prepared, Vec::new()))
                         .map_err(|error| error.to_string())
@@ -252,11 +262,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
             && matches!(
                 flag,
                 "--profile"
+                    | "--merge-profile"
                     | "--committer"
                     | "--timestamp"
                     | "--empty"
                     | "--max-commits"
                     | "--max-edges"
+                    | "--max-tree-entries"
             ))
             || (resolving && matches!(flag, "--expected-head" | "--resolve" | "--resolve-file"))
             || (!preparing
@@ -343,6 +355,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if flags.get("--profile") != Some(&"path-v1") {
             return Err("explicit --profile path-v1 is required".into());
         }
+        let merge_profile = match flags.get("--merge-profile").copied() {
+            None => None,
+            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
+            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
+            Some(_) => {
+                return Err("--merge-profile must be path-merge-v1 or exact-renames-v1".into());
+            }
+        };
         let committer = RebaseCommitter {
             identity: required("--committer")?.to_owned(),
             timestamp: decimal(required("--timestamp")?)?,
@@ -361,6 +381,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         for (name, field) in [
             ("--max-commits", &mut limits.max_commits),
             ("--max-edges", &mut limits.max_edges),
+            ("--max-tree-entries", &mut limits.max_tree_entries),
             ("--max-output-bytes", &mut limits.max_output_bytes),
         ] {
             if let Some(value) = flags.get(name) {
@@ -393,6 +414,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             committer,
             limits,
             empty,
+            merge_profile,
             resolutions,
         }
     } else {
@@ -476,6 +498,7 @@ fn render_preparation(
         committer,
         limits,
         empty,
+        merge_profile,
         resolutions,
     } = &options.operation
     else {
@@ -615,7 +638,7 @@ fn render_preparation(
             "\"method\":\"rebase\",\"outcome\":{},{},\"snapshot_token\":{},",
             "\"committer\":{},\"timestamp\":{},\"empty_policy\":{},\"steps\":[{}],",
             "\"bundle_created\":{},\"bundle_path\":{},\"published_to_repository\":false,",
-            "\"objects_staged\":false,\"approval_granted\":false,\"node_closed\":true,{}{}}}"
+            "\"objects_staged\":false,\"approval_granted\":false,\"node_closed\":true,{}{}{}}}"
         ),
         quote(label),
         subject_fields(options),
@@ -633,6 +656,10 @@ fn render_preparation(
             .bundle
             .as_ref()
             .map_or_else(|| "null".into(), |_| quote(&options.path.to_string_lossy())),
+        merge_profile.map_or_else(String::new, |profile| format!(
+            "\"merge_profile\":{},",
+            quote(profile.as_str())
+        )),
         resolution_details,
         details,
     );
@@ -995,6 +1022,55 @@ mod tests {
     }
 
     #[test]
+    fn explicit_merge_profile_applies_only_to_preparation_and_resolution() {
+        for width in [40, 64] {
+            for input in [args(width, true), resolution_args(width)] {
+                let parsed = parse(&input).unwrap();
+                assert!(matches!(
+                    parsed.operation,
+                    Operation::Prepare {
+                        merge_profile: None,
+                        ..
+                    }
+                ));
+                for (name, expected) in [
+                    ("path-merge-v1", ReplayProfile::PathMergeV1),
+                    ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+                ] {
+                    let mut selected = input.clone();
+                    selected.extend([
+                        "--merge-profile".into(),
+                        name.into(),
+                        "--max-tree-entries".into(),
+                        "9".into(),
+                    ]);
+                    assert!(
+                        matches!(parse(&selected).unwrap().operation, Operation::Prepare { merge_profile: Some(profile), limits, .. } if profile == expected && limits.max_tree_entries == 9)
+                    );
+                    selected.extend(["--merge-profile".into(), name.into()]);
+                    assert!(parse(&selected).is_err());
+                }
+                for invalid in [
+                    "",
+                    "automatic",
+                    "recursive-path-merge-v1",
+                    "builtin-attributes-v1",
+                ] {
+                    let mut selected = input.clone();
+                    selected.extend(["--merge-profile".into(), invalid.into()]);
+                    assert!(parse(&selected).is_err());
+                }
+                let mut zero = input;
+                zero.extend(["--max-tree-entries".into(), "0".into()]);
+                assert!(parse(&zero).is_err());
+            }
+            let mut inspection = args(width, false);
+            inspection.extend(["--merge-profile".into(), "exact-renames-v1".into()]);
+            assert!(parse(&inspection).is_err());
+        }
+    }
+
+    #[test]
     fn inspection_requires_complete_scope_and_the_exact_candidate() {
         for width in [40, 64] {
             let input = args(width, false);
@@ -1075,6 +1151,18 @@ mod tests {
         assert!(receipt.contains("\"candidate_commit\":null"));
         assert!(receipt.contains("\"bundle_created\":false"));
         assert!(receipt.contains("\"published_to_repository\":false"));
+        assert!(!receipt.contains("merge_profile"));
+        for profile in ["path-merge-v1", "exact-renames-v1"] {
+            let mut input = args(40, true);
+            input.extend(["--merge-profile".into(), profile.into()]);
+            let (selected, selected_code) =
+                render_preparation(&parse(&input).unwrap(), &artifact, &[]).unwrap();
+            assert_eq!(selected_code, code);
+            assert_eq!(
+                selected.replace(&format!("\"merge_profile\":\"{profile}\","), ""),
+                receipt
+            );
+        }
         artifact.preparation.bundle = Some(b"partial".to_vec());
         assert!(render_preparation(&options, &artifact, &[]).is_err());
         artifact.preparation.bundle = None;

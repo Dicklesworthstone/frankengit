@@ -82,7 +82,11 @@ fn history_with_conflicts(
         let mut body = Vec::new();
         for (name, bytes) in entries {
             let blob = loose(&source, format, GitObjectKind::Blob, bytes);
-            body.extend(b"100644 ");
+            body.extend(if conflicts >= 3 && *name == b"moved-\xff" {
+                b"100755 "
+            } else {
+                b"100644 "
+            });
             body.extend(*name);
             body.push(0);
             body.extend(blob.as_bytes());
@@ -102,7 +106,18 @@ fn history_with_conflicts(
         )
     };
     let base = commit(tree(&[(b"keep", b"unchanged\n")]), None, "base");
-    let target_tree = if conflicts == 2 {
+    let target_tree = if conflicts == 4 {
+        tree(&[
+            (b"final", b"conflicting target change\n"),
+            (b"moved-\xff", b"unchanged\n"),
+            (b"target", b"target-only\n"),
+        ])
+    } else if conflicts == 3 {
+        tree(&[
+            (b"moved-\xff", b"unchanged\n"),
+            (b"target", b"target-only\n"),
+        ])
+    } else if conflicts == 2 {
         tree(&[
             (b"final", b"conflicting target change\n"),
             (b"keep", b"unchanged\n"),
@@ -119,13 +134,23 @@ fn history_with_conflicts(
         tree(&[(b"keep", b"unchanged\n"), (b"target", b"target-only\n")])
     };
     let target = commit(target_tree, Some(base), "target");
+    let first_keep = if conflicts >= 3 {
+        b"first edit\n".as_slice()
+    } else {
+        b"unchanged\n"
+    };
+    let last_keep = if conflicts >= 3 {
+        b"second edit\n".as_slice()
+    } else {
+        b"unchanged\n"
+    };
     let first = commit(
-        tree(&[(b"keep", b"unchanged\n"), (b"zz-private", b"temporary\n")]),
+        tree(&[(b"keep", first_keep), (b"zz-private", b"temporary\n")]),
         Some(base),
         "first original message",
     );
     let tip = commit(
-        tree(&[(b"final", b"final-change\n"), (b"keep", b"unchanged\n")]),
+        tree(&[(b"final", b"final-change\n"), (b"keep", last_keep)]),
         Some(first),
         "second original message",
     );
@@ -381,6 +406,226 @@ fn candidate(reply: &BinaryReply, f: &History) -> (Candidate, String) {
         },
         metadata,
     )
+}
+
+#[test]
+fn exact_rename_pr_rebase_http_carries_both_source_steps_and_resolves_at_the_original_pin() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for mode in [3, 4] {
+            let root = Scratch::new();
+            let config = root.config(format);
+            let (node, f) = history_with_conflicts(&root, format, false, mode);
+            let before = generation(&node);
+            let path = root.0.join("credentials");
+            credentials(&node, &path);
+            let requests = if mode == 3 { 10 } else { 12 };
+            let server = Server::start(node, &path, requests, true, false);
+            committed(&post(
+                &server.client,
+                1,
+                "open",
+                'a',
+                "open-rename-rebase",
+                &form(&f.data, 0),
+                false,
+            ));
+            let legacy = preparation(&f);
+            let stopped = read_request(&server.client, "prepare-rebase", 'd', &legacy, None, false);
+            assert_eq!(stopped.status, 409);
+            let old = std::str::from_utf8(&stopped.body).unwrap();
+            assert_eq!(field(old, "stopped_commit"), f.first.to_string());
+            assert!(!old.contains("merge_profile"));
+            let path_profile = read_request(
+                &server.client,
+                "prepare-rebase",
+                'd',
+                &(legacy.clone() + "&merge_profile=path-merge-v1"),
+                None,
+                false,
+            );
+            assert_eq!(path_profile.status, 409);
+            assert_eq!(
+                std::str::from_utf8(&path_profile.body)
+                    .unwrap()
+                    .replace("\"merge_profile\":\"path-merge-v1\",", ""),
+                old
+            );
+            let mut selected = legacy.clone() + "&merge_profile=exact-renames-v1";
+            let mut action = "prepare-rebase";
+            let mut prepared = read_request(&server.client, action, 'd', &selected, None, true);
+            if mode == 4 {
+                assert_eq!(prepared.status, 409);
+                let stop = std::str::from_utf8(&prepared.body).unwrap();
+                assert_eq!(field(stop, "merge_profile"), "exact-renames-v1");
+                assert_eq!(field(stop, "stopped_commit"), f.data.source_tip.to_string());
+                assert_eq!(numeric(stop, "step_count"), 1);
+                assert!(stop.contains("\"path_hex\":\"66696e616c\""));
+                assert!(stop.contains("\"bundle\":null"));
+                selected.push_str(&format!(
+                    "&expected_head={}&resolution={}:66696e616c:theirs",
+                    field(stop, "snapshot_token"),
+                    f.data.source_tip
+                ));
+                action = "resolve-rebase";
+                let downgraded = read_request(
+                    &server.client,
+                    action,
+                    'd',
+                    &selected.replace("&merge_profile=exact-renames-v1", ""),
+                    None,
+                    false,
+                );
+                assert_eq!(downgraded.status, 409);
+                let downgrade = std::str::from_utf8(&downgraded.body).unwrap();
+                assert_eq!(field(downgrade, "stopped_commit"), f.first.to_string());
+                assert!(downgrade.contains("\"bundle\":null"));
+                prepared = read_request(&server.client, action, 'd', &selected, None, true);
+            }
+            let (candidate, metadata) = candidate(&prepared, &f);
+            assert_eq!(field(&metadata, "merge_profile"), "exact-renames-v1");
+            if mode == 4 {
+                assert_eq!(numeric(&metadata, "resolution_consumed_commits"), 1);
+            }
+            assert_eq!(
+                read_request(&server.client, action, 'd', &selected, None, false),
+                prepared
+            );
+            assert_eq!(
+                read_request(
+                    &server.client,
+                    "prepare-rebase",
+                    'd',
+                    &(legacy + "&merge_profile=builtin-attributes-v1"),
+                    None,
+                    false
+                )
+                .status,
+                400
+            );
+            assert_eq!(
+                read_request(
+                    &server.client,
+                    action,
+                    'd',
+                    &selected.replace("pull_request_version=1", "pull_request_version=2"),
+                    None,
+                    false
+                )
+                .status,
+                409
+            );
+            assert_eq!(
+                read_request(&server.client, action, 'f', &selected, None, false).status,
+                403
+            );
+            let inspection = common(&candidate);
+            let inspected = read_request(
+                &server.client,
+                "inspect-rebase",
+                'd',
+                &inspection,
+                Some(&candidate.bundle),
+                true,
+            );
+            assert_eq!(
+                inspected.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&inspected.body)
+            );
+            assert!(
+                std::str::from_utf8(&inspected.body)
+                    .unwrap()
+                    .contains("6d6f7665642dff")
+            );
+            assert_eq!(
+                read_request(
+                    &server.client,
+                    "inspect-rebase",
+                    'd',
+                    &(inspection + "&merge_profile=exact-renames-v1"),
+                    Some(&candidate.bundle),
+                    false
+                )
+                .status,
+                400
+            );
+            assert_eq!(server.finish().accepted_sessions(), requests);
+
+            let node = reopen(&config);
+            assert_eq!(
+                generation(&node),
+                before + 1,
+                "only opening the PR published"
+            );
+            let subject = ReviewSubject {
+                pull_request: PullRequestNumber::FIRST,
+                pull_request_version: AggregateVersion::FIRST,
+                source_ref: f.data.source_ref.clone(),
+                target_ref: f.data.target_ref.clone(),
+                source_tip: f.data.source_tip,
+                target_tip: f.data.target_tip,
+                policy_epoch: f.epoch,
+            };
+            let inspected = node
+                .runtime()
+                .block_on(node.inspect_pull_request_rebase_bundle_in(
+                    &node.request_context(),
+                    &subject,
+                    f.base,
+                    candidate.binding.commit,
+                    &candidate.bundle,
+                    &RefVisibility::new(),
+                    None,
+                    &Default::default(),
+                ))
+                .unwrap();
+            assert_eq!(inspected.commits.len(), 2);
+            let moved = inspected.comparisons[0]
+                .entries
+                .iter()
+                .find(|entry| entry.path == b"moved-\xff")
+                .unwrap();
+            let expected = git_object_id(format, GitObjectKind::Blob, b"second edit\n");
+            assert_eq!(moved.after.as_ref().unwrap().oid, expected);
+            assert_eq!(moved.after.as_ref().unwrap().mode, 0o100755);
+            assert!(
+                inspected.comparisons[0]
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == b"keep" && entry.after.is_none())
+            );
+            let limits = fgit_forge::preparation::PreparationLimits {
+                max_tree_entries: 1,
+                ..Default::default()
+            };
+            assert!(
+                node.runtime()
+                    .block_on(node.prepare_pull_request_rebase_bundle_with_profile_in(
+                        &node.request_context(),
+                        &subject,
+                        &RefVisibility::new(),
+                        f.base,
+                        &fgit_forge::preparation::rebase::RebaseCommitter {
+                            identity: "Rebaser <rebaser@example.invalid>".into(),
+                            timestamp: 100
+                        },
+                        limits,
+                        fgit_forge::preparation::rebase::EmptyCommitPolicy::Stop,
+                        fgit_forge::preparation::replay::ReplayProfile::ExactRenamesV1,
+                    ))
+                    .is_err()
+            );
+            assert!(node.read_git_object(candidate.binding.commit).is_err());
+            let state = node
+                .runtime()
+                .block_on(node.materialize_admission())
+                .unwrap();
+            assert_eq!(state.snapshot().refs[&f.data.source_ref], f.data.source_tip);
+            assert_eq!(state.snapshot().refs[&f.data.target_ref], f.data.target_tip);
+            node.shutdown().unwrap();
+        }
+    }
 }
 
 #[test]

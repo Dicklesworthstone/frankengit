@@ -311,38 +311,9 @@ impl OneNode {
         .await
     }
 
-    /// The PR profile exports the same immutable series for the target branch.
-    /// This selects an artifact name only; neither profile publishes a ref.
-    pub(in crate::treefs_workspace) async fn prepare_resolved_rebase_bundle_for_reference_in(
-        &self,
-        request: &NodeRequestContext,
-        source_ref: &RefName,
-        onto_ref: &RefName,
-        bundle_ref: &RefName,
-        inputs: RebaseRequest,
-        visibility: &RefVisibility,
-        expected_head: Option<RepositoryAuthorityHeadId>,
-        committer: &RebaseCommitter,
-        limits: PreparationLimits,
-        resolutions: &[RebaseCommitResolution],
-    ) -> Result<(PreparedRebaseBundle, Vec<RebaseResolvedStep>), RebasePreparationRefusal> {
-        self.prepare_resolved_rebase_bundle_for_reference_with_profile_in(
-            request,
-            source_ref,
-            onto_ref,
-            bundle_ref,
-            inputs,
-            visibility,
-            expected_head,
-            committer,
-            limits,
-            resolutions,
-            ReplayProfile::PathMergeV1,
-        )
-        .await
-    }
-
-    /// Prepare using an explicit replay merge algorithm under the same selection and budgets.
+    /// Prepare using an explicit replay merge algorithm under the same selection
+    /// and budgets. The PR profile exports the immutable series for the target
+    /// branch; that artifact name grants no publication authority.
     pub(in crate::treefs_workspace) async fn prepare_resolved_rebase_bundle_for_reference_with_profile_in(
         &self,
         request: &NodeRequestContext,

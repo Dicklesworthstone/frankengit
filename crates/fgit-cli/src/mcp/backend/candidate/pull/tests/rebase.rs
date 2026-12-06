@@ -33,6 +33,96 @@ fn resolution(f: &Fixture, choice: Value) -> Object {
 }
 
 #[test]
+fn exact_rename_pr_rebases_prepare_resolve_and_reopen_through_the_real_mcp_adapter() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for conflict in [false, true] {
+            let mut f = Fixture::renamed(format, conflict);
+            let before = f.head();
+            let legacy = preparation(&f);
+            let response = f.protocol_call(NAME, legacy.clone());
+            let stopped = content(&response);
+            assert_eq!(stopped["state"].text(), Some("conflicted"));
+            assert!(!stopped.contains_key("merge_profile"));
+            let mut explicit = legacy.clone();
+            explicit.insert("merge_profile".into(), text("path-merge-v1"));
+            let mut same = f.call(NAME, &explicit).unwrap().object().unwrap().clone();
+            assert_eq!(same.remove("merge_profile"), Some(text("path-merge-v1")));
+            assert_eq!(&same, stopped);
+
+            let mut selected = legacy;
+            selected.insert("merge_profile".into(), text("exact-renames-v1"));
+            let response = f.protocol_call(NAME, selected.clone());
+            let observed = content(&response);
+            assert_eq!(observed["merge_profile"].text(), Some("exact-renames-v1"));
+            if conflict {
+                assert_eq!(observed["state"].text(), Some("conflicted"));
+                let Value::Array(conflicts) = &observed["conflicts"] else {
+                    panic!()
+                };
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(
+                    conflicts[0].object().unwrap()["path_hex"].text(),
+                    Some(hex(b"sibling").as_str())
+                );
+                assert_eq!(observed["candidate_arguments"], Value::Null);
+                selected = resolution(
+                    &f,
+                    object([
+                        ("path_hex", text(hex(b"sibling"))),
+                        ("choice", text("theirs")),
+                    ]),
+                );
+                // Dropping the explicit algorithm reintroduces the unresolved
+                // README modify/delete conflict; it cannot adopt this recipe.
+                assert!(f.call(NAME, &selected).is_err());
+                selected.insert("merge_profile".into(), text("exact-renames-v1"));
+            }
+            let response = f.protocol_call(NAME, selected.clone());
+            let prepared = content(&response).clone();
+            assert_eq!(prepared["state"].text(), Some("clean"));
+            assert_eq!(prepared["merge_profile"].text(), Some("exact-renames-v1"));
+            assert_eq!(prepared["candidate_available"], Value::Bool(true));
+            assert_eq!(prepared["objects_staged"], Value::Bool(false));
+            assert_eq!(
+                prepared["resolution_consumed_commits"].text(),
+                Some(if conflict { "1" } else { "0" })
+            );
+            for field in [
+                "candidate_arguments",
+                "inspection_arguments",
+                "publication_arguments",
+            ] {
+                assert!(
+                    !prepared[field]
+                        .object()
+                        .unwrap()
+                        .contains_key("merge_profile")
+                );
+            }
+            let inspect = prepared["inspection_arguments"].object().unwrap().clone();
+            let inspected = f.protocol_call(NAME, inspect.clone());
+            assert_eq!(content(&inspected)["complete"], Value::Bool(true));
+            let mut invalid_inspection = inspect;
+            invalid_inspection.insert("merge_profile".into(), text("exact-renames-v1"));
+            assert!(f.call(NAME, &invalid_inspection).is_err());
+            let mut bounded = selected.clone();
+            bounded.insert("max_tree_entries".into(), json::number(1));
+            assert!(f.call(NAME, &bounded).is_err());
+            let mut stale = selected.clone();
+            stale.insert("expected_head".into(), text(head_token(f.genesis)));
+            assert!(f.call(NAME, &stale).is_err());
+            assert_eq!(f.head(), before);
+            f.reopen(f.options());
+            assert_eq!(
+                f.call(NAME, &selected).unwrap().object().unwrap(),
+                &prepared
+            );
+            assert_eq!(f.head(), before);
+        }
+    }
+}
+
+#[test]
 fn conflicted_pr_rebase_resolves_at_the_original_snapshot_then_inspects_reviews_and_merges() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut f = Fixture::new(format, true);

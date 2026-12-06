@@ -58,6 +58,27 @@ Its destination must not already exist; output uses the existing no-clobber
 bundle publisher after explicit node shutdown. `--source-ref-hex` and
 `--target-ref-hex` preserve non-UTF-8 branch names.
 
+Preparation and resolution optionally accept
+`--merge-profile exact-renames-v1`. This follows unique exact-content moves of
+regular files while replaying edits onto the target, including an executable
+mode change at the moved destination. The accumulated result of each replay is
+the next step's parent, so later source edits follow the same moved file. The
+default remains `path-merge-v1`; selecting that value explicitly has the same
+construction behavior. Ambiguous correspondences, divergent destinations,
+rename/delete and unsupported type or attribute interactions remain typed
+refusals. This is exact identity matching, not similarity-based rename detection.
+The existing finite preparation limits apply to correspondence discovery and
+resolution together; CLI callers can tighten `--max-tree-entries` as well as the
+existing commit, edge and output limits.
+
+The envelope still uses `--profile path-v1`. An explicit merge algorithm appears
+as `merge_profile` on every preparation receipt, including conflict and empty
+stops. Omission retains the previous receipt shape. Retain and repeat the exact
+selection when resolving a stopped preparation; changing it reconstructs a
+different merge and cannot adopt the earlier choices implicitly. Inspection,
+review and publication consume the actual candidate bytes and accept no such
+algorithm selector.
+
 Inspection independently validates the complete bundle and returns exact
 native commit bodies, the old-source-to-candidate comparison and every
 parent-to-child comparison in chronological order. A temporary change that is
@@ -70,7 +91,7 @@ become a complete inspection receipt.
 
 `fg pr resolve-rebase` reconstructs the entire original source suffix with
 explicit conflict choices. Supply the same exact subject, `path-v1` profile,
-upstream, committer, timestamp, empty policy and bounds as preparation, plus
+optional merge profile, upstream, committer, timestamp, empty policy and bounds as preparation, plus
 `--expected-head` set to the stopped preparation's `snapshot_token`. At least
 one original-commit recipe is required:
 
@@ -101,6 +122,9 @@ authority head and returns the ordinary prepared PR rebase bundle together with
 `Vec<RebaseResolvedStep>`. It validates the current open PR, policy and both tips
 at that head before invoking the shared source-rebase resolution engine.
 Publication still requires complete native inspection and ordinary protection.
+The additive `prepare_pull_request_rebase_bundle_with_profile_in` and
+`prepare_resolved_pull_request_rebase_bundle_with_profile_in` methods take a
+final `ReplayProfile` argument. The original methods retain their path behavior.
 
 ## Review and land
 
@@ -170,7 +194,9 @@ The [preparation](HTTP_CANDIDATE_PREPARATION_API.md),
 [original-commit resolution](HTTP_PULL_REBASE_RESOLUTION_API.md),
 [inspection](HTTP_CANDIDATE_INSPECTION_API.md), and
 [review/merge](HTTP_REVIEW_MERGE_API.md) guides specify exact fields and receipts.
-Browser preparation supports the direct path profile. A conflicted original
+HTTP preparation and resolution accept optional `merge_profile` with the closed
+values `path-merge-v1` and `exact-renames-v1`, and echo an explicit selection in
+the preparation metadata. A conflicted original
 commit opens the explicit resolution editor: **Original parent** selects base,
 **Current rebased parent** selects ours, and **Original commit** selects theirs.
 Deletion and exact regular/executable replacement files are also available.
@@ -197,8 +223,9 @@ MCP clients use `frankengit_source_candidate` with
 `"inspect_pull_rebase"`. Resolution requires `expected_head` and original-bound
 `resolutions: [{original, paths: [{path_hex, choice, mode?, bytes_hex_chunks?}]}]`.
 The MCP resolution profile admits at most 64 total paths and 24 KiB of decoded
-paths plus replacement bytes. These operations require
-ordinary source-read and PR-read grants together and return separate explicit
+paths plus replacement bytes. Preparation and resolution accept the same
+optional `merge_profile` selection; inspection rejects it. These operations
+require ordinary source-read and PR-read grants together and return separate explicit
 inspection, review and publication arguments. The existing review and merge
 tools accept `method: "rebase"` with their existing write grants; preparation
 does not grant either permission. The MCP profile deliberately caps bundles
