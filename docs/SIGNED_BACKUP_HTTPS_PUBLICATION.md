@@ -18,8 +18,10 @@ rechecks actual remote objects. Completed-target receipts survive later failures
 original source files are unnecessary after a successful seal. The job keeps
 this uploader's conditional archive-before-approval publication and uncertainty
 rules, with one aggregate payload budget and deadline across up to 16 targets.
-These v1 jobs remain **source-only**. They reject the direct uploader's optional
-LFS arguments and third target; no existing intent or target schema is widened.
+Version 1 jobs carry the Git archive and approval. Paired version 2 jobs also
+retain the independently pinned Git LFS companion and bind its destination at
+every mirror. [Resumable offsite publication](RESUMABLE_OFFSITE_BACKUP_PUBLICATION.md#carry-git-lfs-through-a-restart)
+lists the additional seal and restart inputs.
 
 ## Explicit conditional object service
 

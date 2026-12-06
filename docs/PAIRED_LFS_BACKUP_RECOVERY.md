@@ -132,9 +132,9 @@ establish non-publication.
 archive independently; it is not a combined two-file ceiling. One deadline
 spans native export, local streaming hashes, native verification and publication.
 The operator uses bounded streaming reads; it never loads the companion payload
-into memory. Native inventory and per-object limits still apply, including
-100,000 selected objects under this adapter and 512 MiB per LFS payload. The
-optional native LFS store requires a supported Unix host.
+into memory. The default inventory limit is 100,000 selected objects. Each LFS
+payload has a native 512 MiB limit. The optional native LFS store requires a
+supported Unix host.
 
 This preserves exact selected LFS custody. General `external_artifacts_*` fields
 remain false because packages, workflow outputs, other artifact classes,
@@ -148,8 +148,11 @@ publication](SIGNED_BACKUP_HTTPS_PUBLICATION.md) also supports the explicit pair
 with both remote bodies read back before a fresh approval. [Direct HTTPS
 acquisition](SIGNED_BACKUP_HTTPS_ACQUISITION.md) retrieves both independently
 pinned bodies and verifies their exact source/LFS relationship before local
-publication. Sealed jobs, replenishment and scrub retain their source-only
-contracts and do not automatically carry or validate the companion.
+publication. [Resumable offsite jobs](RESUMABLE_OFFSITE_BACKUP_PUBLICATION.md#carry-git-lfs-through-a-restart)
+can retain and publish the pair after losing the originals.
+[Replica replenishment](SIGNED_BACKUP_REPLENISHMENT.md) and
+[scrubbing](SIGNED_BACKUP_SCRUB.md) accept independent companion pins for
+paired local copies.
 
 ## Focused validation
 
