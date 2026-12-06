@@ -29,17 +29,8 @@ export function repositoryBackupReplicationCheckpoint(value) {
   return Object.freeze({ approval_sha256: value.approval_sha256, trusted_key_id: value.trusted_key_id });
 }
 
-export function repositoryBackupReplicationOptions(value) {
-  const keys = ['candidates', 'trustKey', 'policy', 'destination', 'maximumBytes',
-    'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
-    'lfsArchive', 'expectedLfsSha256', 'fg', 'verificationInstance', 'trustedLocal'];
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replication_options');
+export function repositoryBackupReplicaCompanion(value) {
   checkBackupInventoryLimits(value);
-  const checkpoint = repositoryBackupReplicationCheckpoint(value.checkpoint);
-  const candidates = repositoryBackupCandidates(value.candidates), policy = backupPolicy(value.policy);
-  const trustKey = resolve(backupPath(value.trustKey)), destination = resolve(backupPath(value.destination));
-  backupPath(trustKey); backupPath(destination);
   if ((value.lfsArchive !== undefined) !== (value.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
   let companion;
   if (value.lfsArchive !== undefined) {
@@ -53,6 +44,20 @@ export function repositoryBackupReplicationOptions(value) {
   } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(key => value[key] !== undefined)) {
     fail('backup_replication_inapplicable_native_option');
   }
+  return companion;
+}
+
+export function repositoryBackupReplicationOptions(value) {
+  const keys = ['candidates', 'trustKey', 'policy', 'destination', 'maximumBytes',
+    'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
+    'lfsArchive', 'expectedLfsSha256', 'fg', 'verificationInstance', 'trustedLocal'];
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replication_options');
+  const checkpoint = repositoryBackupReplicationCheckpoint(value.checkpoint);
+  const candidates = repositoryBackupCandidates(value.candidates), policy = backupPolicy(value.policy);
+  const trustKey = resolve(backupPath(value.trustKey)), destination = resolve(backupPath(value.destination));
+  backupPath(trustKey); backupPath(destination);
+  const companion = repositoryBackupReplicaCompanion(value);
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs,
     signal: value.signal, onProgress: value.onProgress, now: value.now });
   // Separate the archive size ceiling from all selection/copy/readback payload

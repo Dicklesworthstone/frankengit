@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { BACKUP_LIMITS, backupError, backupPath, backupLifetime } from './lib/repository-backup-io.mjs';
 import { backupDecimal } from './lib/repository-backup-approval.mjs';
 import { repositoryBackupReplenishmentOptions, replenishRepositoryBackups,
-  MAX_REPLENISHMENT_READ_BYTES } from './lib/repository-backup-replenishment.mjs';
+  MAX_PAIRED_REPLENISHMENT_READ_BYTES } from './lib/repository-backup-replenishment.mjs';
 import { withRepositoryBackupWitness } from './lib/repository-backup-witness.mjs';
 
 export const REPLENISHMENT_USAGE = `Usage: node scripts/replenish_repository_backups.mjs [OPTIONS]
@@ -17,9 +17,13 @@ export const REPLENISHMENT_USAGE = `Usage: node scripts/replenish_repository_bac
   --checkpoint APPROVAL_SHA KEY_ID  Pin an earlier result for exact restart
   --witness DIRECTORY             Existing independently retained checkpoint witness
   --max-archive-bytes N           Per-file ceiling, default 1 GiB, maximum 1 TiB
-  --max-total-read-bytes N        ALL selection/copy/readback/scrub payload reads
-                                 Default (1 + 4 x destinations) x archive ceiling
-                                 Maximum 128 TiB; never enlarges a single archive
+  --lfs-archive FILE --expected-lfs-sha256 HEX     Optional exact companion
+  --fg ABSOLUTE_PATH --trusted-local --verification-instance N   Required with LFS
+  --max-objects N --max-blob-bytes N               Optional native verification limits
+  --max-total-read-bytes N        Selection, publication and final scrub payload reads
+                                 Default (1 + 4 x destinations) x archive ceiling (max 128 TiB)
+                                 Paired: (1 + 7 x destinations) x ceiling (max 176 TiB)
+                                 Native verification has separate archive and inventory limits
   --timeout-secs N                One whole-operation deadline, 1..3600
   --progress-json                At most 17 milestone JSON lines on stderr
 
@@ -62,18 +66,25 @@ export function replenishmentArguments(args) {
     }
     if (seen.has(flag)) fail('backup_duplicate_option'); seen.add(flag);
     if (flag === '--progress-json') { progressJson = true; continue; }
+    if (flag === '--trusted-local') { raw.trustedLocal = true; continue; }
     if (flag === '--checkpoint') { raw.checkpoint = { approval_sha256: next(++i), trusted_key_id: next(++i) }; continue; }
     if (Object.hasOwn(POLICY, flag)) raw.policy[POLICY[flag]] = next(++i);
+    else if (flag === '--fg') raw.fg = next(++i);
+    else if (flag === '--verification-instance') raw.verificationInstance = next(++i);
+    else if (flag === '--lfs-archive') raw.lfsArchive = next(++i);
+    else if (flag === '--expected-lfs-sha256') raw.expectedLfsSha256 = next(++i);
+    else if (flag === '--max-objects') raw.maximumObjects = Number(backupDecimal(next(++i), BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') raw.maximumBlobBytes = Number(backupDecimal(next(++i), BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--trust-key') raw.trustKey = next(++i);
     else if (flag === '--witness') { witness = resolve(backupPath(next(++i))); backupPath(witness); }
     else if (flag === '--max-archive-bytes') raw.maximumBytes = Number(backupDecimal(next(++i), BigInt(BACKUP_LIMITS.maximumArchiveBytes)));
-    else if (flag === '--max-total-read-bytes') raw.maximumTotalBytes = Number(backupDecimal(next(++i), BigInt(MAX_REPLENISHMENT_READ_BYTES)));
+    else if (flag === '--max-total-read-bytes') raw.maximumTotalBytes = Number(backupDecimal(next(++i), BigInt(MAX_PAIRED_REPLENISHMENT_READ_BYTES)));
     else if (flag === '--timeout-secs') raw.timeoutMs = Number(backupDecimal(next(++i), 3600n)) * 1000;
     else fail('backup_unknown_option');
   }
   const options = repositoryBackupReplenishmentOptions(raw);
   if (witness && [options.trustKey, ...options.destinations, ...options.candidates.flatMap(r => [r.input, r.approval])]
-    .some(path => overlaps(path, witness))) fail('backup_witness_separate_path_required');
+    .concat(options.lfsArchive ? [options.lfsArchive, options.fg] : []).some(path => overlaps(path, witness))) fail('backup_witness_separate_path_required');
   return Object.freeze({ options, witness, progressJson });
 }
 const write = (output, text) => new Promise((resolve, reject) => output.write(text, error => error ? reject(error) : resolve()));
@@ -117,6 +128,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1;
     process.stderr.write(JSON.stringify({ type: 'repository_backup_replenishment_error', code: error.code ?? 'backup_replenishment_failed',
       replenishment: error.replenishment ?? null, publication_state: error.publication_state ?? null,
+      ...(error.lfs_publication_state === undefined ? {} : { lfs_archive: error.lfs_archive ?? null,
+        lfs_publication_state: error.lfs_publication_state, verification_scratch: error.verification_scratch ?? null,
+        approval_scratch: error.approval_scratch ?? null, native_receipt: error.native_receipt ?? null }),
       replica: error.replica ?? null, completed_result: error.completed_result ?? null,
       cleanup_error: error.cleanup_error ?? error.replenishment_cleanup_error ?? null,
       retained_temporary: error.retained_temporary ?? null,

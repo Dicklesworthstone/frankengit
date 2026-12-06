@@ -11,6 +11,10 @@ import { signRepositoryBackupFile } from '../lib/repository-backup-approval.mjs'
 import { replicateRepositoryBackup, repositoryBackupReplicationOptions } from '../lib/repository-backup-replication.mjs';
 import { replicationArguments, runReplicationCommand } from '../replicate_repository_backup_native.mjs';
 
+import { replenishRepositoryBackups } from '../lib/repository-backup-replenishment.mjs';
+import { runReplenishmentCommand } from '../replenish_repository_backups.mjs';
+import { sealRepositoryBackupJob } from '../lib/repository-backup-job.mjs';
+
 const ID = { tenant_id: '1'.repeat(32), repository_id: '2'.repeat(32), incarnation_id: '3'.repeat(32), object_format: 'sha256' };
 const POLICY = { ...ID, minimum_head_generation: '1' };
 const LFS = Buffer.alloc(65553, 0x61), sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -265,4 +269,72 @@ test('partial pairs and native-only options cannot downgrade to source-only repl
   assert.throws(() => repositoryBackupReplicationOptions({ ...base, fg }), { code: 'backup_replication_inapplicable_native_option' });
   assert.throws(() => repositoryBackupReplicationOptions({ ...base, lfsArchive, expectedLfsSha256, fg, verificationInstance }),
     { code: 'backup_explicit_local_operation_required' });
+});
+
+async function groupFixture(t, format) {
+  const f = await fixture(t, format), next = join(f.root, 'second');
+  await mkdir(next, { mode: 0o700 });
+  const { destination, ...pair } = f.options;
+  const options = { ...pair, destinations: [destination, next] };
+  return { ...f, next, options, run: extra => replenishRepositoryBackups({ ...options, ...extra }) };
+}
+
+for (const format of ['sha1', 'sha256']) test(`replenish and scrub two Git + LFS destinations with one budget (${format})`, async t => {
+  const f = await groupFixture(t, format), o = f.options, exact = 9 * f.bytes.length + 6 * LFS.length;
+  await assert.rejects(f.run({ maximumTotalBytes: exact - 1 }), { code: 'backup_replenishment_read_budget' });
+  assert.deepEqual(await f.calls(), []); assert.deepEqual(await readdir(f.destination), []);
+  const args = ['--candidate', f.row.input, f.row.approval, '--trust-key', o.trustKey,
+    ...o.destinations.flatMap(path => ['--replica-directory', path]),
+    ...Object.entries(o.policy).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value]),
+    '--fg', o.fg, '--trusted-local', '--verification-instance', o.verificationInstance,
+    '--lfs-archive', o.lfsArchive, '--expected-lfs-sha256', o.expectedLfsSha256,
+    '--max-objects', '100001', '--max-blob-bytes', '2147483648', '--max-total-read-bytes', String(exact)];
+  let printed;
+  const completed = await runReplenishmentCommand(args, { write(line, callback) { printed = JSON.parse(line); callback(); } });
+  assert.equal(printed.expected_lfs_sha256, sha(LFS)); assert(completed.all_pairs_verified);
+  assert.equal(completed.streaming.total_payload_bytes_read, String(exact));
+  assert.equal(completed.streaming.native_preflight_metered, false);
+  assert.equal(completed.final_scrub.lfs_companion.distinct_authenticated_files, 2);
+  assert.equal(completed.final_scrub.distinct_authenticated_files, 2);
+  assert.equal(completed.final_scrub.all_pairs_authenticated, true);
+  const calls = await f.calls(); assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call[call.indexOf('--max-objects') + 1], '100001');
+    assert.equal(call[call.indexOf('--max-blob-bytes') + 1], '2147483648');
+  }
+  for (const { receipt } of completed.completed_replicas) {
+    assert.deepEqual(await readFile(receipt.candidate.input), f.bytes);
+    assert.deepEqual(await readFile(receipt.lfs_archive), LFS);
+  }
+  await assert.rejects(sealRepositoryBackupJob({ ...o, jobDirectory: join(f.root, 'job') }), { code: 'backup_invalid_job_options' });
+  const retry = await f.run({ checkpoint: completed.checkpoint, maximumTotalBytes: exact });
+  assert(retry.all_pairs_verified);
+  assert.equal(retry.streaming.total_payload_bytes_read, String(exact - 2 * (f.bytes.length + LFS.length)));
+});
+
+test('final paired replenishment scrub detects a cross-location companion hard link', async t => {
+  const f = await groupFixture(t), paths = [];
+  // If publication receipts alone were accepted, this would count as two independent files.
+  await assert.rejects(f.run({ async onProgress(event) {
+    if (event.phase !== 'replica_complete') return;
+    paths.push(join(event.active_destination, `lfs-sha256-${sha(LFS)}.fglf`));
+    if (paths.length === 2) { await unlink(paths[1]); await link(paths[0], paths[1]); }
+  } }), error => {
+    assert.equal(error.code, 'backup_replenishment_verification_failed');
+    assert.equal(error.replenishment.final_scrub.lfs_companion.distinct_authenticated_files, 1);
+    assert.equal(error.replenishment.completed_replicas.length, 2); assert.equal(error.replenishment.all_pairs_verified, false);
+    return true;
+  });
+});
+
+test('paired replenishment handoff can finish after losing the original Git and LFS inputs', async t => {
+  const f = await groupFixture(t);
+  const done = await f.run({ sourceHandoff: true, async onProgress(event) {
+    if (event.phase === 'replica_complete' && event.completed_destinations === 1) {
+      await unlink(f.row.input); await unlink(f.row.approval); await unlink(f.options.lfsArchive);
+    }
+  } });
+  const calls = await f.calls(); assert.equal(calls.length, 2);
+  assert.equal(calls[1][calls[1].indexOf('--lfs-archive') + 1], done.completed_replicas[0].receipt.lfs_archive);
+  assert(done.all_pairs_verified);
 });

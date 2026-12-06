@@ -8,7 +8,8 @@ Comprehensive plan: §20.6 (scrub evidence), §21.6 (verified recovery materials
 replacement copies in explicitly selected private directories using the existing
 [replica publisher](SIGNED_BACKUP_REPLICA_PUBLICATION.md). It does not overwrite
 or delete the damaged originals, repair canonical object-fabric placement,
-re-sign an archive, run native `fg`, or change repository authority or routing.
+re-sign an archive, or change repository authority or routing. Paired LFS
+publication runs the configured native verifier.
 A conflict at an existing content-addressed output refuses: nominate a fresh
 location instead of expecting automatic destructive repair.
 
@@ -50,6 +51,32 @@ cannot be hidden by an earlier successful publication receipt. This sequential
 verification is not a simultaneous snapshot or a guarantee of future availability.
 The original selected source must remain available until copying finishes;
 previously completed output can be nominated explicitly as a retry's source.
+
+## Replenish Git and LFS together
+
+For a source checkpoint with a separate LFS archive, add the companion and
+its independently retained SHA-256 to the same command:
+
+```sh
+--lfs-archive "$COMPANION" --expected-lfs-sha256 "$LFS_SHA256" \
+--fg "$ABSOLUTE_FG" --verification-instance 42 --trusted-local
+```
+
+Each publisher verifies the signed Git checkpoint and its exact LFS snapshot
+through the native verifier before it makes either file visible. Optional
+`--max-objects` and `--max-blob-bytes` set the native inventory limits.
+The original approval signs the Git archive. Retain the independent LFS digest
+with the checkpoint pins and supply both again for a retry. The final scrub
+re-reads both bodies in every destination and checks for distinct files across
+the entire set. The receipt includes each destination's LFS path and the final
+per-file observations. A conflict leaves existing files available for inspection.
+
+For S source bytes, L companion bytes and D fresh destinations, a clean run
+charges `S + D × (4S + 3L)` payload bytes for source selection, publication,
+readback and final scrubbing. The paired default is `(1 + 7D) × archive ceiling`
+and the maximum is 176 TiB. Native preflight reads for each destination have
+their own archive, inventory and deadline limits and are outside this meter.
+Sealed v1 jobs retain their source-only intent.
 
 ## Partial completion and exact restart
 
@@ -101,9 +128,10 @@ or proof of the newest checkpoint beyond the explicitly supplied/retained set.
 `--max-archive-bytes` limits one archive, at most 1 TiB. The separate total read
 budget covers initial source selection, each publisher's source authentication,
 copying, destination readback, and final output scrub. At most 64 source candidates
-and 16 destinations are admitted; total payload allowance is capped at 128 TiB.
+and 16 destinations are admitted. Source-only replenishment has a 128 TiB
+aggregate ceiling.
 Small control reads and bounded one-byte EOF probes have separate fixed bounds.
-The default is `(1 + 4 × destinations) × archive ceiling`.
+The source-only default is `(1 + 4 × destinations) × archive ceiling`.
 
 After source selection, fresh-copy worst-case work for **all** targets and the
 final scrub must fit before any target is staged, including on retries. For two

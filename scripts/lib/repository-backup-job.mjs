@@ -136,6 +136,8 @@ export async function sealRepositoryBackupJob(raw, witness = null) {
   const { jobDirectory, ...rest } = raw;
   if (Object.hasOwn(rest, 'sourceHandoff')) fail('backup_invalid_job_options');
   const options = repositoryBackupReplenishmentOptions(rest), directory = absolute(jobDirectory);
+  // The sealed v1 manifest binds only Git source and approval. Never discard an LFS pin.
+  if (options.lfsArchive) fail('backup_invalid_job_options');
   const live = backupLifetime({ maximumBytes: options.maximumBytes, timeoutMs: options.timeoutMs,
     signal: options.signal, now: options.now });
   const owned = []; let completed, problem, job = null, state = 'not_started', selected;

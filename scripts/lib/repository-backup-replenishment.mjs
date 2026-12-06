@@ -7,17 +7,20 @@ import { BACKUP_LIMITS, backupError, backupPath, backupLifetime } from './reposi
 import { backupPolicy } from './repository-backup-approval.mjs';
 import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, selectRepositoryBackup,
   scrubRepositoryBackups } from './repository-backup-selection.mjs';
-import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
+import { replicateRepositoryBackup, repositoryBackupReplicaCompanion, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
 
 export const MAX_REPLENISHMENT_DESTINATIONS = 16;
 export const MAX_REPLENISHMENT_READ_BYTES = BACKUP_LIMITS.maximumArchiveBytes
   * (MAX_BACKUP_CANDIDATES + 4 * MAX_REPLENISHMENT_DESTINATIONS);
+export const MAX_PAIRED_REPLENISHMENT_READ_BYTES = BACKUP_LIMITS.maximumArchiveBytes
+  * (MAX_BACKUP_CANDIDATES + 7 * MAX_REPLENISHMENT_DESTINATIONS);
 const fail = code => { throw backupError(code); };
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const overlaps = (a, b) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
 
 export function repositoryBackupReplenishmentOptions(value) {
   const keys = ['candidates', 'destinations', 'trustKey', 'policy', 'checkpoint',
+    'expectedLfsSha256', 'lfsArchive', 'fg', 'trustedLocal', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes',
     'maximumBytes', 'maximumTotalBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'sourceHandoff'];
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replenishment_options');
@@ -31,12 +34,14 @@ export function repositoryBackupReplenishmentOptions(value) {
   if (destinations.some((path, i) => destinations.slice(0, i).some(other => overlaps(path, other)))) fail('backup_replenishment_destination_overlap');
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs,
     signal: value.signal, onProgress: value.onProgress, now: value.now });
-  const maximumTotalBytes = value.maximumTotalBytes ?? live.maximumBytes * (1 + 4 * destinations.length);
+  const companion = repositoryBackupReplicaCompanion(value);
+  const passes = companion ? 7 : 4;
+  const maximumTotalBytes = value.maximumTotalBytes ?? live.maximumBytes * (1 + passes * destinations.length);
   if (!Number.isSafeInteger(maximumTotalBytes) || maximumTotalBytes < 1
-    || maximumTotalBytes > MAX_REPLENISHMENT_READ_BYTES) fail('backup_replenishment_read_limit');
+    || maximumTotalBytes > (companion ? MAX_PAIRED_REPLENISHMENT_READ_BYTES : MAX_REPLENISHMENT_READ_BYTES)) fail('backup_replenishment_read_limit');
   return Object.freeze({ candidates, destinations: Object.freeze(destinations), policy, checkpoint, sourceHandoff: value.sourceHandoff === true,
     trustKey, maximumBytes: live.maximumBytes, maximumTotalBytes, timeoutMs: value.timeoutMs,
-    signal: live.signal, onProgress: live.onProgress, now: value.now });
+    signal: live.signal, onProgress: live.onProgress, now: value.now, ...companion });
 }
 
 /** Copy one highest uniquely signed checkpoint to every explicit destination,
@@ -53,19 +58,23 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     signal: options.signal, now: options.now });
   const targets = [], replicas = [];
   let selected, checkpoint = options.checkpoint ?? null, totalBytes = 0, active = null;
-  let state = 'not_started', finalScrub = null, completed = null, problem, source;
+  let state = 'not_started', finalScrub = null, completed = null, problem, source, companionInput = options.lfsArchive, companionPin;
   const remaining = () => options.maximumTotalBytes - totalBytes;
   const gate = () => { live.check(); selected?.checkCurrent(); };
   const snapshot = () => Object.freeze({ type: 'repository_backup_replenishment', schema_version: 1,
     state, checkpoint, destinations: options.destinations, active_destination: active,
     completed_replicas: Object.freeze(replicas.slice()), final_scrub: finalScrub,
     source_selection: selected?.report ?? null,
+    ...(options.lfsArchive ? { expected_lfs_sha256: options.expectedLfsSha256, lfs_companion: companionPin ?? null,
+      all_pairs_verified: state === 'complete', lfs_companion_signed: false } : {}),
     ...(witness ? { recovery_witness: witness.snapshot(), highest_retained_generation_enforced: true } : {}),
     all_destinations_verified: state === 'complete', atomic_publication: false,
-    native_content_verified: false, newest_checkpoint_verified: false, complete_capsule_verified: false,
+    native_content_verified: Boolean(options.lfsArchive) && state === 'complete', newest_checkpoint_verified: false, complete_capsule_verified: false,
     failure_domain_independence_verified: false, simultaneous_availability_verified: false,
     streaming: Object.freeze({ total_payload_bytes_read: String(totalBytes),
-      total_payload_byte_budget: String(options.maximumTotalBytes) }) });
+      total_payload_byte_budget: String(options.maximumTotalBytes),
+      ...(options.lfsArchive ? { byte_budget_scope: 'selection_replica_publication_and_final_scrub',
+        native_preflight_metered: false, native_preflight_maximum_archive_bytes: String(live.maximumBytes) } : {}) }) });
   function privateDirectory(stat) {
     if (typeof process.getuid !== 'function' || !stat.isDirectory()
       || stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n)) fail('backup_replenishment_private_directory_required');
@@ -82,7 +91,9 @@ export async function replenishRepositoryBackups(raw, witness = null) {
   async function checkWitnessInputs(includeSource = false) {
     if (!witness) return;
     const directory = witness.snapshot().directory, paths = [options.trustKey];
+    if (options.fg) paths.push(options.fg);
     if (includeSource && selected) {
+      if (companionInput) paths.push(companionInput);
       const currentSource = source ?? selected.report.selected;
       paths.push(currentSource.input, currentSource.approval);
     }
@@ -106,7 +117,10 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     try {
       return await method(candidates, options.trustKey, options.policy, {
         maximumBytes: live.maximumBytes,
-        maximumReplicaBytes: Math.min(remaining(), BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES),
+        maximumReplicaBytes: Math.min(remaining(), BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES
+          * (stage === 'verification' && companionPin ? 2 : 1)),
+        ...(stage === 'verification' && companionPin ? {
+          expectedLfsSha256: companionPin.sha256, expectedLfsBytes: companionPin.bytes } : {}),
         timeoutMs: live.remaining(), signal: live.signal, now: options.now,
         async onProgress(event) {
           if (typeof event.bytes_read === 'number') {
@@ -141,7 +155,14 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     const bytes = Number(selected.report.authentication.statement.artifact.bytes);
     // Reserve fresh-copy worst case for ALL destinations plus the final scrub.
     // Known insufficient work refuses before any target is staged, even on retry.
-    if (bytes * 4 * targets.length > remaining()) fail('backup_replenishment_read_budget');
+    let lfsBytes = 0;
+    if (companionInput) {
+      const stat = await lstat(companionInput, { bigint: true });
+      if (!stat.isFile() || stat.size < 1n || stat.size > BigInt(live.maximumBytes)) fail('backup_lfs_archive_size_or_type');
+      lfsBytes = Number(stat.size);
+      companionPin = Object.freeze({ sha256: options.expectedLfsSha256, bytes: String(lfsBytes) });
+    }
+    if ((4 * bytes + 3 * lfsBytes) * targets.length > remaining()) fail('backup_replenishment_read_budget');
     state = 'publishing';
     await progress('replenishment', { phase: 'checkpoint_pinned', checkpoint });
     source = { input: selected.report.selected.input, approval: selected.report.selected.approval };
@@ -151,7 +172,10 @@ export async function replenishRepositoryBackups(raw, witness = null) {
       try {
         const receipt = await replicateRepositoryBackup({ candidates: [source], trustKey: options.trustKey,
           policy: options.policy, checkpoint, destination: target.path, maximumBytes: live.maximumBytes,
-          maximumTotalBytes: Math.min(remaining(), BACKUP_LIMITS.maximumArchiveBytes * 4),
+          maximumTotalBytes: Math.min(remaining(), BACKUP_LIMITS.maximumArchiveBytes * (companionPin ? 8 : 4)),
+          ...(companionPin ? { lfsArchive: companionInput, expectedLfsSha256: companionPin.sha256, fg: options.fg,
+            verificationInstance: options.verificationInstance, trustedLocal: true,
+            maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes } : {}),
           timeoutMs: live.remaining(), signal: live.signal, now: options.now,
           async onProgress(event) {
             totalBytes = base + Number(event.total_payload_bytes_read);
@@ -163,7 +187,10 @@ export async function replenishRepositoryBackups(raw, witness = null) {
         // Explicit sealed-job mode can retire dependency on a lost original.
         // The next publisher still reauthenticates this exact envelope/key pin
         // and every archive byte; a receipt never replaces current readback.
-        if (options.sourceHandoff) source = receipt.candidate;
+        if (options.sourceHandoff) {
+          source = receipt.candidate;
+          if (companionPin) companionInput = receipt.lfs_archive;
+        }
       } catch (error) {
         if (error.streaming) totalBytes = base + Number(error.streaming.total_payload_bytes_read);
         if (error.completed_result) replicas.push(Object.freeze({ destination: target.path, receipt: error.completed_result }));
@@ -178,6 +205,13 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     if (!finalScrub.all_replicas_authenticated || finalScrub.distinct_authenticated_files !== targets.length
       || finalScrub.authentication.trusted_key_id !== checkpoint.trusted_key_id
       || finalScrub.candidates.some(row => row.approval_sha256 !== checkpoint.approval_sha256)) fail('backup_replenishment_verification_failed');
+    if (companionPin) {
+      const allBodies = [...finalScrub.replica_attempts, ...finalScrub.lfs_companion.replica_attempts];
+      if (!finalScrub.all_pairs_authenticated
+        || new Set(allBodies.map(row => JSON.stringify(row.file_identity))).size !== targets.length * 2) {
+        fail('backup_replenishment_verification_failed');
+      }
+    }
     state = 'complete'; completed = snapshot();
     // No new cancellation/freshness interpretation after confirmed completion.
     return completed;
