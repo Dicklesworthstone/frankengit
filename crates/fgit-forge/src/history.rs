@@ -7,6 +7,7 @@
 mod blame_frontier;
 /// Recent first-parent pages without traversing the complete ancestor DAG.
 pub mod first_parent;
+pub mod related;
 /// Byte-exact commit-message search over the complete bounded commit DAG.
 pub mod message;
 /// Exact file and directory change history, without history simplification.
