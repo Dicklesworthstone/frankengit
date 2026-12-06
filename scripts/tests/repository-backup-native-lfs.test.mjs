@@ -81,7 +81,7 @@ if (operation === 'restore') {
 const pins = nativeBackupApprovalBinding(envelope, key, policy);
 const receipt = { type: 'repository_source_backup_' + operation, schema_version: 1, sha256: hash(bytes),
   ...Object.fromEntries(['tenant_id','repository_id','incarnation_id','object_format'].map(k => [k, statement[k]])),
-  head_generation: BigInt(statement.head_generation), objects: 2, references: 1, payload_bytes: bytes.length - 9,
+  head_generation: BigInt(statement.head_generation), objects: mode.sourceObjects ?? 2, references: 1, payload_bytes: bytes.length - 9,
   complete: true, scope: 'authority_and_selected_git_objects', object_graph_verified: true,
   original_payload_commitments_verified: true, node_closed: true, signature_verified: true, routing_published: false,
   archive_bytes: bytes.length, transport_version: 1, retained_outcome_checkpoint_verified: false,
@@ -295,6 +295,38 @@ function cliArgs(f, operation = 'restore') {
   if (operation === 'restore') args.push('--destination', f.paths.destination, '--destination-instance', '12', '--approval-record', f.paths.approvalRecord);
   return args;
 }
+test('signed restore CLI applies the selected inventory and blob limits to both native passes', async t => {
+  const f = await fixture(t), args = cliArgs(f);
+  const count = 100_001;
+  await f.configure({ sourceObjects: count, companion: { objects: count } });
+  await assert.rejects(f.run(), failure('backup_native_receipt_mismatch'));
+  await f.configure({ companion: { objects: count } });
+  await assert.rejects(f.run(), failure('backup_native_lfs_receipt_mismatch'));
+  await assert.rejects(f.run({ maximumObjects: count - 1 }), failure('backup_native_lfs_receipt_mismatch'));
+  await absent(f.paths.destination); await absent(f.paths.approvalRecord);
+
+  for (const [flag, invalid] of [['--max-objects', '0'], ['--max-objects', '1000001'],
+    ['--max-blob-bytes', '1099511627777'], ['--max-blob-bytes', '01']]) {
+    assert.throws(() => nativeBackupArguments([...args, flag, invalid]), failure('backup_invalid_decimal'));
+  }
+  for (const invalid of [{ maximumObjects: 1.5 }, { maximumBlobBytes: -1 }]) {
+    assert.throws(() => repositoryBackupOptions({ ...f.options, ...invalid }), failure('backup_invalid_options'));
+  }
+  await f.configure({ sourceObjects: count, companion: { objects: count } });
+  const limits = ['--max-objects', String(count), '--max-blob-bytes', '67108864'];
+  const result = await runNativeProcess(process.execPath, [cli, ...args, ...limits], { timeoutMs: 10000 });
+  assert.equal(result.code, 0, result.stderr.toString());
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.native.objects, count); assert.equal(report.native.lfs_companion.objects, String(count));
+  const calls = await f.calls();
+  assert.deepEqual(calls.map(call => call.operation), ['verify', 'verify', 'verify', 'verify', 'restore']);
+  for (const { args: native } of calls.slice(-2)) {
+    for (const [flag, value] of [['--max-objects', String(count)], ['--max-blob-bytes', '67108864']]) {
+      assert.equal(native[native.indexOf(flag) + 1], value);
+    }
+  }
+});
+
 test('restore CLI carries both companion flags and enforces pair and duplicate grammar', async t => {
   const f = await fixture(t), args = cliArgs(f), parsed = nativeBackupArguments(args);
   assert.equal(parsed.lfsArchive, f.paths.lfsArchive); assert.equal(parsed.expectedLfsSha256, digest(LFS));

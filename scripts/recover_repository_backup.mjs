@@ -26,6 +26,8 @@ export const RECOVERY_USAGE = `Usage: node scripts/recover_repository_backup.mjs
   --lfs-archive FILE               Separate retained local LFS companion for this candidate
   --expected-lfs-sha256 HEX        Required independent checksum with --lfs-archive
   --cached-lfs-sha256 HEX          Use the companion already published in --cache-directory
+  --max-objects N                  Git and LFS object count per inventory (verify/restore, max 1,000,000)
+  --max-blob-bytes N               Per Git blob ceiling (verify/restore, max 1 TiB)
   --max-archive-bytes N            Individual archive bound (default 1 GiB, max 1 TiB)
   --max-acquisition-bytes N        Cache/download/publication payload work (default 4 x archive bound)
   --timeout-secs N                 One cooperative operation lifetime, 1..3600
@@ -120,10 +122,12 @@ export function recoveryArguments(args) {
     if (flag === '--progress-json') { progress = true; continue; }
     if (flag === '--checkpoint') { result.checkpoint = { approval_sha256: next(++at), trusted_key_id: next(++at) }; continue; }
     if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag)
-      && !['--timeout-secs', '--max-archive-bytes', '--max-acquisition-bytes'].includes(flag)) fail('backup_unknown_option');
+      && !['--timeout-secs', '--max-objects', '--max-blob-bytes', '--max-archive-bytes', '--max-acquisition-bytes'].includes(flag)) fail('backup_unknown_option');
     const value = next(++at);
     if (Object.hasOwn(FIELDS, flag)) result[FIELDS[flag]] = value;
     else if (Object.hasOwn(POLICY, flag)) result.policy[POLICY[flag]] = value;
+    else if (flag === '--max-objects') result.maximumObjects = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') result.maximumBlobBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--timeout-secs') result.timeoutMs = Number(backupDecimal(value, 3600n)) * 1000;
     else if (flag === '--max-archive-bytes') result.maximumBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes)));
     else result.maximumAcquisitionBytes = Number(backupDecimal(value, BigInt(MAX_RECOVERY_ACQUISITION_BYTES)));

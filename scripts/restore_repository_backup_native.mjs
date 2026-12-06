@@ -13,6 +13,8 @@ Restore also requires:
   --destination NEW_ROOT --destination-instance N --approval-record NEW_PRIVATE_FILE
 Resume requires those same identity/approval parameters and adds --resume.
 Optional: --max-archive-bytes N (default 1 GiB, at most 1 TiB),
+          --max-objects N (default 100,000, at most 1,000,000),
+          --max-blob-bytes N (default 32 MiB per Git blob, at most 1 TiB),
           --timeout-secs N (default 300, at most 3600), -- before a literal path.
 Optional exact LFS snapshot requires BOTH:
   --lfs-archive COMPANION --expected-lfs-sha256 64_LOWERCASE_HEX
@@ -51,7 +53,7 @@ export function nativeBackupArguments(args) {
   const operation = args[0], map = new Map(), paths = []; let literal = false;
   const allowed = ['--fg', '--approval', '--trust-key', '--tenant-id', '--repository-id', '--incarnation-id', '--object-format',
     '--minimum-head-generation', '--verification-instance', '--destination', '--destination-instance', '--approval-record',
-    '--max-archive-bytes', '--timeout-secs', '--trusted-local', '--resume', '--lfs-archive', '--expected-lfs-sha256'];
+    '--max-archive-bytes', '--max-objects', '--max-blob-bytes', '--timeout-secs', '--trusted-local', '--resume', '--lfs-archive', '--expected-lfs-sha256'];
   for (let at = 1; at < args.length; at++) {
     const arg = args[at];
     if (!literal && arg === '--') { literal = true; continue; }
@@ -69,6 +71,8 @@ export function nativeBackupArguments(args) {
     trustedLocal: get('--trusted-local'), verificationInstance: get('--verification-instance'), resume: get('--resume') ?? false,
     destination: get('--destination'), destinationInstance: get('--destination-instance'), approvalRecord: get('--approval-record'),
     lfsArchive: get('--lfs-archive'), expectedLfsSha256: get('--expected-lfs-sha256'),
+    maximumObjects: map.has('--max-objects') ? Number(backupDecimal(get('--max-objects'), BigInt(BACKUP_LIMITS.maximumObjects))) : undefined,
+    maximumBlobBytes: map.has('--max-blob-bytes') ? Number(backupDecimal(get('--max-blob-bytes'), BigInt(BACKUP_LIMITS.maximumBlobBytes))) : undefined,
     maximumBytes: Number(backupDecimal(get('--max-archive-bytes') ?? String(BACKUP_LIMITS.maximumBytes), BigInt(BACKUP_LIMITS.maximumArchiveBytes))),
     timeoutMs: 1000 * Number(backupDecimal(get('--timeout-secs') ?? '300', 3600n)) });
 }

@@ -222,6 +222,17 @@ instance, as enforced by the native engine. The wrapper does not infer the sourc
 instance. The executable is an explicitly trusted absolute path, never a PATH
 lookup, shell command, Git subprocess or fallback implementation.
 
+For a large repository, all three JavaScript recovery commands
+(`restore_repository_backup_native.mjs`, `select_repository_backup_native.mjs`
+and `recover_repository_backup.mjs`) accept `--max-objects` and
+`--max-blob-bytes` during verification and restore. For example, add
+`--max-objects 250000 --max-blob-bytes 67108864` to restore up to 250,000 Git
+objects with individual blobs up to 64 MiB. The same count ceiling applies
+separately to an optional LFS companion's inventory. Both native passes use
+the selected limits. The count defaults to 100,000 and can be set from 1 to
+1,000,000. The Git blob limit defaults to 32 MiB and can be set from 1 byte
+to 1 TiB. Use `--max-archive-bytes` to set the independent whole-file limit.
+
 The full signature/namespace/incarnation/format/generation policy and streamed
 artifact hash are verified before launching even the native preflight. A fresh
 private scratch root holds native verification metadata, not copied Git payloads.

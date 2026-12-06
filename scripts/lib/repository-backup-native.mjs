@@ -6,7 +6,7 @@ import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, dirname, basename, join, sep } from 'node:path';
 import { runImportProcess, importJson } from './native-import-process.mjs';
-import { BACKUP_LIMITS, backupError, backupPath, backupLifetime, exact, hashRepositoryBackup, readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupPath, backupLifetime, exact, hashRepositoryBackup, readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, authenticateRepositoryBackupFile } from './repository-backup-approval.mjs';
 import { stageNativeBackupApproval, assertNativeBackupApproval, nativeBackupApprovalBinding } from './repository-backup-native-approval.mjs';
 import { backupLfsSha256, validateBackupLfsReceipt } from './repository-backup-lfs.mjs';
@@ -37,7 +37,8 @@ export function validBackupCheckpoint(value, archiveBytes) {
     && /^2:[0-9a-f]{64}$/.test(value.retained_outcome_checkpoint_root)
     && BigInt(objects) > 0n && BigInt(bytes) > 0n;
 }
-export function repositoryBackupReceipt(process, operation, statement, instance, resume = false, approval, lfs) {
+export function repositoryBackupReceipt(process, operation, statement, instance, resume = false, approval, lfs, maximumObjects = BACKUP_LIMITS.defaultObjects) {
+  checkBackupInventoryLimits({ maximumObjects });
   if (process.code !== 0) { const e = backupError('backup_native_refused'); e.native_exit_code = process.code; e.native_diagnostic = process.stderr?.subarray(0, 4096).toString('utf8') ?? ''; throw e; }
   const v = importJson(process.stdout);
   const lfsFlag = operation === 'verify' ? 'lfs_payloads_verified' : 'lfs_payloads_restored';
@@ -47,7 +48,7 @@ export function repositoryBackupReceipt(process, operation, statement, instance,
     || IDENTITY.some(k => v[k] !== statement[k]) || v.sha256 !== statement.artifact.sha256
     || !nativeInteger(v.head_generation, 1n, 18446744073709551615n) || String(v.head_generation) !== statement.head_generation
     || !nativeInteger(v.archive_bytes, 1n, BigInt(BACKUP_LIMITS.maximumArchiveBytes)) || String(v.archive_bytes) !== statement.artifact.bytes
-    || !nativeInteger(v.objects, 0n, 100000n) || !nativeInteger(v.references, 0n, 100000n)
+    || !nativeInteger(v.objects, 0n, BigInt(maximumObjects)) || !nativeInteger(v.references, 0n, 100000n)
     || !nativeInteger(v.payload_bytes, 0n, BigInt(statement.artifact.bytes))
     || !validBackupCheckpoint(v, BigInt(statement.artifact.bytes))
     || ['complete', 'object_graph_verified', 'original_payload_commitments_verified', 'node_closed'].some(k => v[k] !== true)
@@ -65,7 +66,7 @@ export function repositoryBackupReceipt(process, operation, statement, instance,
   let companion;
   if (lfs) {
     if (v[lfsFlag] !== true) fail('backup_native_receipt_mismatch');
-    companion = validateBackupLfsReceipt(v.lfs_companion, BACKUP_LIMITS.maximumArchiveBytes, lfs);
+    companion = validateBackupLfsReceipt(v.lfs_companion, BACKUP_LIMITS.maximumArchiveBytes, lfs, maximumObjects);
   }
   // Stable lossless operator JSON without pretending these counters are JS-safe.
   return Object.freeze(Object.fromEntries(Object.entries(v).map(([k, value]) =>
@@ -74,7 +75,7 @@ export function repositoryBackupReceipt(process, operation, statement, instance,
 export function repositoryBackupOptions(value) {
   const keys = ['operation', 'fg', 'input', 'approval', 'trustKey', 'policy', 'verificationInstance', 'destination',
     'destinationInstance', 'approvalRecord', 'resume', 'trustedLocal', 'maximumBytes', 'timeoutMs', 'signal', 'onProgress', 'checkpoint',
-    'lfsArchive', 'expectedLfsSha256'];
+    'lfsArchive', 'expectedLfsSha256', 'maximumObjects', 'maximumBlobBytes'];
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k))
     || !['verify', 'restore'].includes(value.operation) || value.trustedLocal !== true) fail('backup_explicit_local_operation_required');
   const result = { ...value, policy: backupPolicy(value.policy), resume: value.resume ?? false, onProgress: value.onProgress ?? (() => {}) };
@@ -107,6 +108,7 @@ export function repositoryBackupOptions(value) {
     if (result.lfsArchive && (overlaps(result.lfsArchive, result.destination)
       || overlaps(result.lfsArchive, result.approvalRecord))) fail('backup_lfs_separate_path_required');
   } else if (result.resume || ['destination', 'destinationInstance', 'approvalRecord'].some(k => value[k] !== undefined)) fail('backup_inapplicable_restore_option');
+  checkBackupInventoryLimits(result);
   // Validate every lifetime field before any file, process or temporary directory.
   backupLifetime({ maximumBytes: result.maximumBytes, timeoutMs: result.timeoutMs, signal: result.signal });
   return result;
@@ -144,13 +146,15 @@ async function checkLfsArtifact(options, lfs, live) {
   const artifact = await hashRepositoryBackup(options.lfsArchive, live);
   if (artifact.sha256 !== lfs.sha256 || artifact.bytes !== lfs.bytes) fail('backup_lfs_changed_after_verification');
 }
-function nativeArgs(operation, input, output, statement, instance, live, approval, resume = false, lfsArchive, lfs) {
+function nativeArgs(operation, input, output, statement, instance, live, approval, options, lfs) {
   const args = ['backup', operation, input, output, '--trusted-local', '--expected-sha256', statement.artifact.sha256,
     operation === 'verify' ? '--verification-instance' : '--destination-instance', instance,
     '--max-archive-bytes', String(live.maximumBytes), '--timeout-secs', String(Math.ceil(live.remaining() / 1000))];
   args.push(...approval.args);
-  if (lfs) args.push('--lfs-archive', lfsArchive, '--expected-lfs-sha256', lfs.sha256);
-  if (resume) args.push('--resume');
+  if (options.maximumObjects !== undefined) args.push('--max-objects', String(options.maximumObjects));
+  if (options.maximumBlobBytes !== undefined) args.push('--max-blob-bytes', String(options.maximumBlobBytes));
+  if (lfs) args.push('--lfs-archive', options.lfsArchive, '--expected-lfs-sha256', lfs.sha256);
+  if (operation === 'restore' && options.resume) args.push('--resume');
   return args;
 }
 async function checkRecord(path, bytes, live) {
@@ -208,8 +212,8 @@ export async function runApprovedRepositoryBackup(raw) {
       const path = join(scratch, 'native'); live.check(); verified.checkCurrent();
       await nativeApproval.check();
       const result = await runImportProcess(options.fg, nativeArgs('verify', options.input, path, statement, options.verificationInstance,
-        live, nativeApproval, false, options.lfsArchive, lfs), live);
-      nativeReceipt = repositoryBackupReceipt(result, 'verify', statement, options.verificationInstance, false, nativeApproval.expected, lfs);
+        live, nativeApproval, options, lfs), live);
+      nativeReceipt = repositoryBackupReceipt(result, 'verify', statement, options.verificationInstance, false, nativeApproval.expected, lfs, options.maximumObjects);
       await absent(path);
       const current = await lstat(scratch, { bigint: true });
       if (!current.isDirectory() || !same(current, identity)) fail('backup_scratch_changed');
@@ -233,8 +237,8 @@ export async function runApprovedRepositoryBackup(raw) {
     // never authorizes changed bytes. Only the owned approval and public-key
     // snapshots are passed; no signing/private key enters the native process.
     const result = await runImportProcess(options.fg, nativeArgs('restore', options.input, options.destination, statement,
-      options.destinationInstance, live, nativeApproval, options.resume, options.lfsArchive, lfs), live);
-    nativeReceipt = repositoryBackupReceipt(result, 'restore', statement, options.destinationInstance, options.resume, nativeApproval.expected, lfs);
+      options.destinationInstance, live, nativeApproval, options, lfs), live);
+    nativeReceipt = repositoryBackupReceipt(result, 'restore', statement, options.destinationInstance, options.resume, nativeApproval.expected, lfs, options.maximumObjects);
     if (['objects', 'references', 'payload_bytes'].some(k => String(nativeReceipt[k]) !== String(preflight[k]))) fail('backup_restore_preflight_mismatch');
     if (lfs && ['sha256', 'bytes', 'objects', 'payload_bytes'].some(k => nativeReceipt.lfs_companion[k] !== preflight.lfs_companion[k])) fail('backup_restore_preflight_mismatch');
     state = 'complete';

@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { open, lstat, realpath } from 'node:fs/promises';
 import { resolve, dirname, basename, join, sep, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupPath, backupLifetime, readBackupControl } from './repository-backup-io.mjs';
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupPath, backupLifetime, readBackupControl } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, inspectRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { MAX_DOWNLOAD_SOURCES, downloadRepositoryBackup, repositoryBackupDownloadOptions } from './repository-backup-download.mjs';
 import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
@@ -44,10 +44,11 @@ function separated(paths) {
 export function repositoryBackupRecoveryOptions(raw) {
   const keys = ['operation', 'cacheDirectory', 'sourceFile', 'approval', 'trustKey', 'policy', 'witness',
     'fg', 'verificationInstance', 'destination', 'destinationInstance', 'approvalRecord', 'resume', 'trustedLocal',
-    'checkpoint', 'maximumBytes', 'maximumAcquisitionBytes', 'timeoutMs', 'signal', 'onProgress', 'caFile',
+    'checkpoint', 'maximumBytes', 'maximumObjects', 'maximumBlobBytes', 'maximumAcquisitionBytes', 'timeoutMs', 'signal', 'onProgress', 'caFile',
     'repairCatalog', 'repairReplicas', 'candidates', 'localInputs', 'lfsArchive', 'expectedLfsSha256', 'cachedLfsSha256'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))
     || !['verify', 'restore'].includes(raw.operation) || raw.trustedLocal !== true) fail('backup_explicit_recovery_required');
+  checkBackupInventoryLimits(raw);
   if (raw.candidates !== undefined) {
     if (ACQUISITION.some(k => raw[k] !== undefined)) fail('backup_recovery_mixed_candidates');
     if (!Array.isArray(raw.candidates) || !raw.candidates.length || raw.candidates.length > MAX_BACKUP_APPROVALS) fail('backup_candidate_limit');
@@ -326,6 +327,7 @@ export async function recoverRepositoryBackup(raw) {
             ...(paths.lfsArchive ? { lfsArchive: paths.lfsArchive, expectedLfsSha256: options.expectedLfsSha256 ?? options.cachedLfsSha256 } : {}),
             ...(options.operation === 'restore' ? { destination: paths.destination, approvalRecord: paths.approvalRecord,
               destinationInstance: options.destinationInstance, resume: options.resume } : {}),
+            maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
             checkpoint, maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal });
           await progress('recovery', { phase: 'checkpoint_pinned' });
           phase = 'acquiring';

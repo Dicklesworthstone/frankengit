@@ -13,6 +13,8 @@ export const SELECTION_USAGE = `Usage: node scripts/select_repository_backup_nat
   --trust-key PUBLIC_PEM          Independently trusted Ed25519 key
   --tenant-id HEX --repository-id HEX --incarnation-id HEX --object-format sha1|sha256
   --minimum-head-generation N     Independently retained minimum checkpoint
+  --max-objects N                  Git and LFS object count per inventory (verify/restore, max 1,000,000)
+  --max-blob-bytes N               Per Git blob ceiling (verify/restore, max 1 TiB)
   --max-archive-bytes N           Per-archive ceiling (default 1 GiB)
   --max-replica-bytes N           Aggregate selection read ceiling (default archive ceiling)
   --timeout-secs N                Whole selection/native operation, 1..3600
@@ -57,10 +59,12 @@ export function selectionArguments(args) {
     if (seen.has(flag)) fail('backup_duplicate_option'); seen.add(flag);
     if (flag === '--trusted-local') { result.trustedLocal = true; continue; }
     if (flag === '--resume') { result.resume = true; continue; }
-    if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag) && !['--max-archive-bytes', '--max-replica-bytes', '--timeout-secs'].includes(flag)) fail('backup_unknown_option');
+    if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag) && !['--max-objects', '--max-blob-bytes', '--max-archive-bytes', '--max-replica-bytes', '--timeout-secs'].includes(flag)) fail('backup_unknown_option');
     const value = next(++at);
     if (Object.hasOwn(FIELDS, flag)) result[FIELDS[flag]] = value;
     else if (Object.hasOwn(POLICY, flag)) result.policy[POLICY[flag]] = value;
+    else if (flag === '--max-objects') result.maximumObjects = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') result.maximumBlobBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--timeout-secs') result.timeoutMs = Number(backupDecimal(value, 3600n)) * 1000;
     else if (flag === '--max-replica-bytes') result.maximumReplicaBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES)));
     else result.maximumBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes)));
