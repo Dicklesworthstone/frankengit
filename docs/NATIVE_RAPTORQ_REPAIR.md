@@ -76,6 +76,14 @@ unsupported I/O refusal.
 
 ## Cancellation and retry
 
+Final repair publication acquires the node's exclusive native publication/GC
+lease. Under that custody it authenticates the current authority head again,
+requires the original exact head, and checks every candidate object against
+the originally authenticated membership proof. The earlier protocol
+revalidation is a preflight, not permission to publish after the basis moves.
+A competing publisher or GC operation makes this repair attempt refuse and
+permits an explicit retry after custody is released.
+
 `protect_raptorq_microsegments_controlled_in` adds a caller liveness callback to
 the existing request cancellation checks. Protection checks between metadata
 and body reads, encodes, and durable bundle publications. Cancellation can leave
@@ -84,7 +92,12 @@ the segment boundaries, manifest identities, and bundle bytes of that prefix.
 The maintenance writer removes unpublished temporary files and verifies the
 published name before reporting success.
 
-Repair also checks liveness while inventorying and reading bundles. An observed
+Repair also checks liveness while inventorying, reading bundles, probing native
+objects, revalidating authority, publishing replacements and recording health.
+Cancellation is latched; a callback becoming live again cannot convert the
+same attempt into a successful report. Each completed physical replacement is
+counted when it succeeds, and liveness is checked after probing immediately
+before a missing or corrupt object's replacement. An observed
 failed liveness check returns `Cancelled`; a kernel `Interrupted` error while
 the callback remains live is an I/O refusal. Neither result is a clean-health
 report. Cancellation does not establish that previously completed placements
@@ -99,3 +112,7 @@ or completion of the broader retention/repair bead
 `frankengit-root-doctrine-x2mv.4.10`. The source and tests for this bounded slice
 live under `crates/fgit-node/src/storage_maintenance/raptorq_repair/` and
 `crates/fgit-node/tests/storage_maintenance/raptorq_custody.rs`.
+The publication race, cancellation, occupied-custody and missing-object reopen
+regressions live in `raptorq_repair/publication_tests.rs`. This local replacement
+fence does not implement the separate distributed `RepairPlacementIntent`
+publication protocol.

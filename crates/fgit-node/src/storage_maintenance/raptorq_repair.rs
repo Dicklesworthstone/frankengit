@@ -52,6 +52,8 @@ use super::{
 use crate::{NodeRequestContext, OneNode};
 
 mod custody;
+#[cfg(all(test, unix))]
+mod publication_tests;
 
 use custody::ProtectedInventory;
 
@@ -123,15 +125,19 @@ pub struct NodeRepairReport {
     pub health: DurabilityHealthMetrics,
 }
 
-struct FileDurabilityHealthLedger {
+struct FileDurabilityHealthLedger<'a> {
     storage_root: PathBuf,
     log_path: PathBuf,
     records: RefCell<Vec<HealthRecord>>,
     apply: bool,
+    live: &'a dyn Fn() -> bool,
 }
 
-impl DurabilityHealthLedger for FileDurabilityHealthLedger {
+impl DurabilityHealthLedger for FileDurabilityHealthLedger<'_> {
     fn append(&self, record: HealthRecord) -> Result<(), ScrubRefusal> {
+        if !(self.live)() {
+            return Err(ScrubRefusal::HealthLedgerAppendFailed);
+        }
         if self.apply {
             let line = format!(
                 "{{\"schema\":\"frankengit.durability_health.v1\",\"sequence\":{},\"record\":\"{record:?}\"}}",
@@ -154,6 +160,47 @@ struct NodeScrubSource<'a, F: FnMut()> {
     objects_repaired: Cell<usize>,
     dry_run_repairable: Cell<usize>,
     before_revalidate_hook: RefCell<Option<F>>,
+    retained: &'a BTreeSet<GitOid>,
+    authority_basis: RepositoryAuthorityHeadId,
+    live: &'a dyn Fn() -> bool,
+}
+
+impl<F: FnMut()> NodeScrubSource<'_, F> {
+    fn current_authority(
+        &self,
+        manifest: &SegmentManifest,
+        authority_basis: RepositoryAuthorityHeadId,
+    ) -> AuthorityRevalidation {
+        if !(self.live)() || authority_basis != self.authority_basis {
+            return AuthorityRevalidation::HeadMoved;
+        }
+        let Ok(authenticated) = self
+            .node
+            .runtime()
+            .block_on(self.node.authenticate_authority_head_in(self.request))
+        else {
+            return AuthorityRevalidation::HeadMoved;
+        };
+        let Ok(current) = authenticated.body() else {
+            return AuthorityRevalidation::HeadMoved;
+        };
+        if !(self.live)()
+            || fgit_authority::authority_head_identity(&current).ok() != Some(authority_basis)
+        {
+            return AuthorityRevalidation::HeadMoved;
+        }
+        // Initial selection authenticated the complete admitted membership.
+        // Exact-head equality keeps that proof valid during restoration;
+        // an inventory entry cannot independently grant repair authority.
+        if manifest
+            .entries()
+            .iter()
+            .any(|entry| !self.retained.contains(&entry.object_identity()))
+        {
+            return AuthorityRevalidation::RetentionExpired;
+        }
+        AuthorityRevalidation::StillCurrent
+    }
 }
 
 impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
@@ -165,33 +212,18 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
         if let Some(mut hook) = self.before_revalidate_hook.borrow_mut().take() {
             hook();
         }
-        let Ok(current) = self
-            .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-        else {
-            return AuthorityRevalidation::HeadMoved;
-        };
-        if current.basis().id() != authority_basis {
-            return AuthorityRevalidation::HeadMoved;
-        }
-        let retained = current.selected_closure().closure().objects();
-        if manifest
-            .entries()
-            .iter()
-            .any(|entry| !retained.contains(&entry.object_identity()))
-        {
-            return AuthorityRevalidation::RetentionExpired;
-        }
-        AuthorityRevalidation::StillCurrent
+        self.current_authority(manifest, authority_basis)
     }
 
     fn publish_verified(
         &self,
         candidate: &VerifiedMicrosegment,
         manifest: &SegmentManifest,
-        _authority_basis: RepositoryAuthorityHeadId,
+        authority_basis: RepositoryAuthorityHeadId,
     ) -> Result<(), RaptorRefusal> {
+        if !(self.live)() {
+            return Err(RaptorRefusal::PlacementPublicationRefused);
+        }
         let seg_limits = microsegment_limits(self.node);
         let reader = MicrosegmentReader::open(candidate.bytes(), &CryptoDigest, &seg_limits)
             .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
@@ -203,6 +235,9 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
         // native Git SHA-1/SHA-256 identity, length, and payload commitment!).
         let mut rebuilt_objects = Vec::with_capacity(reader.len());
         for idx in 0..reader.len() {
+            if !(self.live)() {
+                return Err(RaptorRefusal::PlacementPublicationRefused);
+            }
             let record = reader
                 .record(idx)
                 .ok_or(RaptorRefusal::CandidateStructureMismatch)?;
@@ -221,6 +256,23 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
             rebuilt_objects.push(rebuilt);
         }
 
+        // The earlier repair-protocol revalidation is only a preflight. Hold
+        // exclusive native publication/GC custody across the final exact-head
+        // check and every physical replacement. A publisher or another repair
+        // already holding the fence makes this attempt refuse, never race.
+        let _lease = self
+            .node
+            .try_object_gc_lease()
+            .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
+        match self.current_authority(manifest, authority_basis) {
+            AuthorityRevalidation::StillCurrent => {}
+            AuthorityRevalidation::HeadMoved => return Err(RaptorRefusal::AuthorityHeadMoved),
+            AuthorityRevalidation::RetentionExpired => return Err(RaptorRefusal::RetentionExpired),
+        }
+        if !(self.live)() {
+            return Err(RaptorRefusal::PlacementPublicationRefused);
+        }
+
         if !self.apply {
             // Dry-run proved in-quarantine decode + commitment + authority revalidation
             // without modifying a single byte on disk.
@@ -229,23 +281,27 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
             return Err(RaptorRefusal::PlacementPublicationRefused);
         }
 
-        let mut restored = 0_usize;
         for object in &rebuilt_objects {
+            if !(self.live)() {
+                return Err(RaptorRefusal::PlacementPublicationRefused);
+            }
             if self
                 .node
                 .fabric
                 .read_whole_bounded(object.identity(), self.node.max_object_bytes)
                 .is_err()
             {
+                if !(self.live)() {
+                    return Err(RaptorRefusal::PlacementPublicationRefused);
+                }
                 self.node
                     .fabric
                     .repair_corrupt_or_missing_object(object)
                     .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
-                restored = restored.saturating_add(1);
+                self.objects_repaired
+                    .set(self.objects_repaired.get().saturating_add(1));
             }
         }
-        self.objects_repaired
-            .set(self.objects_repaired.get().saturating_add(restored));
         Ok(())
     }
 }
@@ -256,6 +312,9 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
         after: Option<SegmentManifestId>,
         limit: u16,
     ) -> Result<AuthenticatedScrubBatch, ScrubRefusal> {
+        if !(self.live)() {
+            return Err(ScrubRefusal::ManifestIdentityUnavailable);
+        }
         let start = self
             .targets
             .partition_point(|target| after.is_some_and(|cursor| target.identity() <= cursor));
@@ -277,12 +336,18 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
     }
 
     fn probe(&self, target: &AuthenticatedScrubTarget) -> Result<ScrubObservation, ScrubRefusal> {
+        if !(self.live)() {
+            return Err(ScrubRefusal::ManifestIdentityUnavailable);
+        }
         // Read manifest from fabric and independently verify every Git object in it.
         let Ok(manifest) = self.node.fabric.read_manifest(target.identity()) else {
             return Ok(ScrubObservation::Missing);
         };
         let mut saw_missing = false;
         for entry in manifest.entries() {
+            if !(self.live)() {
+                return Err(ScrubRefusal::ManifestIdentityUnavailable);
+            }
             match self
                 .node
                 .fabric
@@ -593,7 +658,14 @@ impl OneNode {
     ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(StorageMaintenanceRefusal::Cell)?;
-        if !caller_live() || !request.is_live() {
+        let caller_live = RefCell::new(caller_live);
+        let live_state = Cell::new(true);
+        let mut live = || {
+            let current = live_state.get() && (caller_live.borrow_mut())() && request.is_live();
+            live_state.set(current);
+            current
+        };
+        if !live() {
             return Err(StorageMaintenanceRefusal::Cancelled);
         }
         if options.max_targets == 0 {
@@ -618,11 +690,9 @@ impl OneNode {
             materialized.selected_closure().closure().objects().clone();
         let rq_dir = self.maintenance_root().join("raptorq");
         let mut targets = Vec::new();
-        if let Some(inventory) = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut || {
-            caller_live() && request.is_live()
-        })? {
+        if let Some(inventory) = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut live)? {
             for (manifest_id, name) in inventory.entries() {
-                ensure_live(request, caller_live)?;
+                ensure_live(request, &mut live)?;
                 // A named bundle with a missing/corrupt manifest is incomplete
                 // custody, not evidence that there are no protected targets.
                 let manifest = self.fabric.read_manifest(*manifest_id)?;
@@ -634,8 +704,7 @@ impl OneNode {
                 {
                     continue;
                 }
-                let bytes =
-                    inventory.read_bundle(name, &mut || caller_live() && request.is_live())?;
+                let bytes = inventory.read_bundle(name, &mut live)?;
                 let protected = unwrap_protected_bundle(&bytes)?;
                 let mut symbols: Vec<ScopedSymbol> = protected.symbols().to_vec();
                 if options.drop_source_symbols_for_drill > 0 {
@@ -659,9 +728,9 @@ impl OneNode {
                 )?;
                 targets.push(target);
             }
-            inventory.verify_unchanged(&mut || caller_live() && request.is_live())?;
+            inventory.verify_unchanged(&mut live)?;
         }
-        ensure_live(request, caller_live)?;
+        ensure_live(request, &mut live)?;
         let targets_loaded = targets.len();
 
         if targets_loaded == 0 {
@@ -710,6 +779,7 @@ impl OneNode {
             log_path: self.maintenance_root().join("health.log"),
             records: RefCell::new(Vec::new()),
             apply: options.apply,
+            live: &live,
         };
         let source = NodeScrubSource {
             node: self,
@@ -720,6 +790,9 @@ impl OneNode {
             objects_repaired: Cell::new(0),
             dry_run_repairable: Cell::new(0),
             before_revalidate_hook: RefCell::new(before_revalidate),
+            retained: &retained,
+            authority_basis: authority_head,
+            live: &live,
         };
 
         let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
@@ -729,12 +802,13 @@ impl OneNode {
         let mut after = None;
         let mut scrub_pages = Vec::new();
         let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
-            if !caller_live() || !request.is_live() {
+            if !live() {
                 break Err(StorageMaintenanceRefusal::Cancelled);
             }
             let outcome = worker.walk(&cx, &source, &ledger, &health_ledger, &security, after);
             let report = match outcome {
                 Outcome::Ok(report) => report,
+                Outcome::Err(_) if !live() => break Err(StorageMaintenanceRefusal::Cancelled),
                 Outcome::Err(refusal) => break Err(StorageMaintenanceRefusal::Scrub(refusal)),
                 Outcome::Cancelled(_) | Outcome::Panicked(_) => {
                     break Err(StorageMaintenanceRefusal::Cancelled);
@@ -754,6 +828,9 @@ impl OneNode {
             ));
         }
         walk_result?;
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
 
         let replayed = DurabilityHealth::replay(&health_ledger.records.borrow())?;
         Ok(NodeRepairReport {
