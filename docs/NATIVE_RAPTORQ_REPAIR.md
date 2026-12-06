@@ -84,6 +84,12 @@ revalidation is a preflight, not permission to publish after the basis moves.
 A competing publisher or GC operation makes this repair attempt refuse and
 permits an explicit retry after custody is released.
 
+Outcome-index and full repository checkpoint activation take the same shared
+publication custody through their authority update and receipt construction.
+They therefore cannot advance the head while repair holds exclusive custody.
+An already-current checkpoint remains a read-only no-op and does not need a
+publication lease.
+
 `protect_raptorq_microsegments_controlled_in` adds a caller liveness callback to
 the existing request cancellation checks. Protection checks between metadata
 and body reads, encodes, and durable bundle publications. Cancellation can leave
