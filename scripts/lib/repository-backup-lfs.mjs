@@ -11,6 +11,9 @@ export function backupLfsSha256(value) {
   if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) fail('backup_invalid_lfs_sha256');
   return value;
 }
+export function backupLfsReplicaName(sha256) {
+  return `lfs-sha256-${backupLfsSha256(sha256)}.fglf`;
+}
 export function validateBackupLfsReceipt(value, maximumBytes, expected = {}) {
   if (!exact(value, FIELDS) || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(value.sha256)
     || value.exact_snapshot !== true || Object.entries(COUNTS).some(([key, maximum]) =>

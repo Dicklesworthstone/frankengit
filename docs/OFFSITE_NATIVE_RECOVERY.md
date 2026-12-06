@@ -67,6 +67,16 @@ approval record and original control files. The recovery command does not downlo
 reconstruct, publish into the cache or remove this companion. The existing paired
 acquisition tools can prepare it separately before recovery.
 
+For a paired cache produced by `download_repository_backup.mjs` or
+`replicate_repository_backup_native.mjs`, use only
+`--cached-lfs-sha256 HEX` on the selected candidate. Supply the independently
+retained companion digest. Recovery opens the exact `lfs-sha256-HEX.fglf`
+entry in `--cache-directory`, checks the bytes under the normal archive limit,
+and passes them to the same signed native preflight and restore. An intact cache
+supports offline recovery after the remote URL capabilities expire. Supply the
+same digest for a resumed restore. A missing, corrupt or mismatched companion
+stops recovery at the selected checkpoint.
+
 The checksum is an independent equality constraint, not authority to add arbitrary
 LFS objects. The existing signed approval authenticates the source archive. Native
 preflight derives that source's exact LFS inventory and verifies the complete

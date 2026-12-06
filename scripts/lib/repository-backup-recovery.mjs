@@ -9,7 +9,7 @@ import { backupDecimal, backupPolicy, inspectRepositoryBackupApproval } from './
 import { MAX_DOWNLOAD_SOURCES, downloadRepositoryBackup, repositoryBackupDownloadOptions } from './repository-backup-download.mjs';
 import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
 import { repositoryBackupOptions, runApprovedRepositoryBackup } from './repository-backup-native.mjs';
-import { backupLfsSha256 } from './repository-backup-lfs.mjs';
+import { backupLfsReplicaName, backupLfsSha256 } from './repository-backup-lfs.mjs';
 import { MAX_REPAIR_REPLICAS, reconstructRepositoryBackup, validateRepositoryBackupChunkOptions } from './repository-backup-chunks.mjs';
 import { withRepositoryBackupWitness } from './repository-backup-witness.mjs';
 import { MAX_BACKUP_APPROVALS, selectRepositoryBackupApprovals } from './repository-backup-checkpoints.mjs';
@@ -20,7 +20,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const overlap = (a, b) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const ACQUISITION = ['approval', 'sourceFile', 'caFile', 'repairCatalog', 'repairReplicas', 'localInputs',
-  'lfsArchive', 'expectedLfsSha256'];
+  'lfsArchive', 'expectedLfsSha256', 'cachedLfsSha256'];
 export const MAX_RECOVERY_ACQUISITION_BYTES = (MAX_DOWNLOAD_SOURCES + 3) * BACKUP_LIMITS.maximumArchiveBytes;
 
 function separated(paths) {
@@ -45,7 +45,7 @@ export function repositoryBackupRecoveryOptions(raw) {
   const keys = ['operation', 'cacheDirectory', 'sourceFile', 'approval', 'trustKey', 'policy', 'witness',
     'fg', 'verificationInstance', 'destination', 'destinationInstance', 'approvalRecord', 'resume', 'trustedLocal',
     'checkpoint', 'maximumBytes', 'maximumAcquisitionBytes', 'timeoutMs', 'signal', 'onProgress', 'caFile',
-    'repairCatalog', 'repairReplicas', 'candidates', 'localInputs', 'lfsArchive', 'expectedLfsSha256'];
+    'repairCatalog', 'repairReplicas', 'candidates', 'localInputs', 'lfsArchive', 'expectedLfsSha256', 'cachedLfsSha256'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))
     || !['verify', 'restore'].includes(raw.operation) || raw.trustedLocal !== true) fail('backup_explicit_recovery_required');
   if (raw.candidates !== undefined) {
@@ -77,6 +77,10 @@ export function repositoryBackupRecoveryOptions(raw) {
   if (!isAbsolute(backupPath(raw.fg))) fail('backup_absolute_fg_required');
   for (const k of ['fg', 'cacheDirectory', 'witness', 'approval', 'trustKey']) result[k] = resolve(backupPath(raw[k]));
   for (const k of ['sourceFile', 'caFile']) if (raw[k] !== undefined) result[k] = resolve(backupPath(raw[k]));
+  if (raw.cachedLfsSha256 !== undefined) {
+    if (raw.lfsArchive !== undefined || raw.expectedLfsSha256 !== undefined) fail('backup_lfs_mixed_sources');
+    result.cachedLfsSha256 = backupLfsSha256(raw.cachedLfsSha256);
+  }
   if ((raw.lfsArchive !== undefined) !== (raw.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
   if (raw.lfsArchive !== undefined) {
     result.lfsArchive = resolve(backupPath(raw.lfsArchive));
@@ -181,12 +185,19 @@ async function physicalPaths(options, live, companionSelected) {
   // Do not even resolve a companion (or its parents) until selection/observation
   // has retained the winning source. Losing companions remain entirely unopened.
   if (companionSelected && options.lfsArchive) paths.lfsArchive = await physicalLocalInput(options.lfsArchive, live);
-  separated(paths); live.check(); return paths;
+  separated(paths);
+  // The only companion inside the writable cache is its exact publisher-owned
+  // filename. Do not resolve the leaf: the existing lstat and native no-follow
+  // checks must still see replacement symlinks.
+  if (companionSelected && options.cachedLfsSha256) {
+    paths.lfsArchive = join(paths.cacheDirectory, backupLfsReplicaName(options.cachedLfsSha256));
+  }
+  live.check(); return paths;
 }
 async function checkCompanionPaths(options, paths, live) {
   if (!paths.lfsArchive) return;
   live.check();
-  const identity = await lstat(options.lfsArchive, { bigint: true });
+  const identity = await lstat(options.lfsArchive ?? paths.lfsArchive, { bigint: true });
   if (!identity.isFile() || identity.size < 1n || identity.size > BigInt(live.maximumBytes)) fail('backup_file_size_or_type');
   // The native adapter protects its own cache/control inputs. This composition
   // also owns original acquisition controls and ALL observed approval files.
@@ -312,7 +323,7 @@ export async function recoverRepositoryBackup(raw) {
           const nativeOptions = repositoryBackupOptions({ operation: options.operation, fg: options.fg,
             input: candidate.input, approval: candidate.approval, trustKey: options.trustKey, policy: options.policy,
             verificationInstance: options.verificationInstance, trustedLocal: true,
-            ...(options.lfsArchive ? { lfsArchive: paths.lfsArchive, expectedLfsSha256: options.expectedLfsSha256 } : {}),
+            ...(paths.lfsArchive ? { lfsArchive: paths.lfsArchive, expectedLfsSha256: options.expectedLfsSha256 ?? options.cachedLfsSha256 } : {}),
             ...(options.operation === 'restore' ? { destination: paths.destination, approvalRecord: paths.approvalRecord,
               destinationInstance: options.destinationInstance, resume: options.resume } : {}),
             checkpoint, maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal });

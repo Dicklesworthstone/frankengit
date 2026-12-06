@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { recoverRepositoryBackup, repositoryBackupRecoveryOptions } from '../lib/repository-backup-recovery.mjs';
 import { catalogRepositoryBackupChunks } from '../lib/repository-backup-chunks.mjs';
 import { withRepositoryBackupWitness } from '../lib/repository-backup-witness.mjs';
+import { replicateRepositoryBackup } from '../lib/repository-backup-replication.mjs';
 import { recoveryArguments } from '../recover_repository_backup.mjs';
 import { recoveryFixture, digest } from './backup-recovery-fixture.mjs';
 
@@ -279,4 +280,47 @@ test('companion options reject incomplete pairs, mixed grouping, duplicate flags
   assert.throws(() => recoveryArguments([...commonArgs(f, 'verify'), '--candidate', f.approval,
     '--lfs-archive', f.options.lfsArchive, '--expected-lfs-sha256', digest(LFS), '--expected-lfs-sha256', digest(LFS)]), code('backup_duplicate_option'));
   assert.deepEqual(f.requests, []); await untouched(f);
+});
+
+test('a published source and LFS replica can be restored and resumed directly from its offline cache', async t => {
+  const f = await fixture(t);
+  await withRepositoryBackupWitness(f.witness, f.trustKey, f.options.policy, {}, () =>
+    replicateRepositoryBackup({ candidates: [{ input: f.local, approval: f.approval }], destination: f.destination,
+      trustKey: f.trustKey, policy: f.options.policy, fg: f.fg, trustedLocal: true,
+      verificationInstance: '11', maximumBytes: LFS.length, ...companion(f) }));
+  await Promise.all([f.local, f.options.lfsArchive, f.sourceFile, f.caFile].map(path => unlink(path)));
+  const args = [...commonArgs(f), '--candidate', f.approval, '--cached-lfs-sha256', digest(LFS)];
+  await f.configure({ mode: 'lose_restore_response' });
+  const unknown = await launch(t, args).done;
+  assert.equal(unknown.code, 1, unknown.stderr);
+  const failure = JSON.parse(unknown.stderr);
+  assert.equal(failure.state, 'restore_attempted_unknown');
+  const pin = failure.recovery.checkpoint;
+  await f.configure({});
+  const resumed = await launch(t, [...args, '--resume', '--checkpoint', pin.approval_sha256, pin.trusted_key_id]).done;
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const result = JSON.parse(resumed.stdout);
+  assert.equal(result.acquisition.mode, 'cached');
+  assert.equal(result.native.native.lfs_companion.sha256, digest(LFS));
+  assert.deepEqual(await readFile(join(f.options.destination, 'TEST_ONLY_COMPANION_BYTES')), LFS);
+  assert.deepEqual(f.requests, []);
+  assert((await f.events()).slice(1).every(event => event.lfs_archive === join(f.destination, `lfs-sha256-${digest(LFS)}.fglf`)));
+  await unlocked(f);
+});
+
+test('an unavailable or corrupt cached LFS pin refuses the selected restore', async t => {
+  const f = await fixture(t);
+  const { lfsArchive, expectedLfsSha256, ...base } = f.options;
+  const options = { ...base, cachedLfsSha256: expectedLfsSha256 };
+  const target = join(f.destination, `lfs-sha256-${expectedLfsSha256}.fglf`);
+  await assert.rejects(recoverRepositoryBackup(options), { code: 'ENOENT' });
+  await symlink(lfsArchive, target);
+  await assert.rejects(recoverRepositoryBackup(options), code('backup_file_size_or_type'));
+  await unlink(target);
+  await writeFile(target, Buffer.alloc(LFS.length, 0xc3));
+  await assert.rejects(recoverRepositoryBackup(options), code('backup_lfs_digest_mismatch'));
+  await untouched(f); await unlocked(f);
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, lfsArchive }), code('backup_lfs_mixed_sources'));
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, expectedLfsSha256 }), code('backup_lfs_mixed_sources'));
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, cachedLfsSha256: '../x' }), code('backup_invalid_lfs_sha256'));
 });

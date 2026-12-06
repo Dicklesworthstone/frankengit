@@ -10,7 +10,7 @@ import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupContr
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { repositoryBackupCandidates, selectRepositoryBackup } from './repository-backup-selection.mjs';
 import { runApprovedRepositoryBackup } from './repository-backup-native.mjs';
-import { backupLfsSha256, checkBackupLfsArtifact } from './repository-backup-lfs.mjs';
+import { backupLfsReplicaName, backupLfsSha256, checkBackupLfsArtifact } from './repository-backup-lfs.mjs';
 
 const CHUNK = 65536;
 const fields = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
@@ -298,7 +298,7 @@ export async function replicateRepositoryBackup(raw) {
     candidate = Object.freeze({ input: join(canonical, `archive-sha256-${artifact.sha256}.fgbackup`),
       approval: join(canonical, `checkpoint-sha256-${digest(envelope)}.approval.json`) });
     if (options.lfsArchive) {
-      lfsPath = join(canonical, `lfs-sha256-${options.expectedLfsSha256}.fglf`);
+      lfsPath = join(canonical, backupLfsReplicaName(options.expectedLfsSha256));
       await checkPairSeparation();
       source = await open(selected.report.selected.input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       handles.add(source); sourceIdentity = await source.stat({ bigint: true }); archiveStat(sourceIdentity, artifact);
