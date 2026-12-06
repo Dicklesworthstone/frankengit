@@ -46,7 +46,7 @@
         <label>Expected queue version<input id="queue-version" inputmode="numeric" autocomplete="off" required></label>
         <label>Target reference format<select id="target-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
         <label>Full target branch reference<input id="target-ref" autocomplete="off" maxlength="2048" spellcheck="false" required placeholder="refs/heads/main"></label>
-        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="prepare-prefix">Test an ordered prefix of this queue</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option></select></label>
+        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="refresh">Refresh the head PR after the target advances</option><option value="prepare-prefix">Test an ordered prefix of this queue</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option></select></label>
 
         <fieldset id="pr-fields">
           <legend>Exact pull request coordinates</legend>
@@ -73,7 +73,7 @@
         <fieldset id="landing-fields" hidden disabled>
           <legend>Policy guard</legend>
           <label>Expected policy epoch<input id="policy-epoch" inputmode="numeric" autocomplete="off" required></label>
-          <p>The node checks the queue and PR versions, both branch tips, ancestry, current policy, independent reviews, and required checks. A failed gate does not move the branch or remove the queued PR. Choose fast-forward, a two-parent merge commit, or a squash commit with the target as its sole parent.</p>
+          <p>For a target refresh, the browser reads the head PR and target branch at the queue snapshot. Review the old and new targets before sending. Refresh updates the PR version. Landing separately checks ancestry, policy, independent reviews and required checks.</p>
         </fieldset>
         <fieldset id="prefix-fields" hidden disabled>
           <legend>Ordered prefix</legend>
@@ -126,7 +126,7 @@
       <h2 id="restore-heading">Restore the original request</h2>
       <p>Connect the original credential, or explicitly choose recovery-only mode with the original principal. Importing never sends a request. Unknown outcomes retain the original body and key for recovery or an explicit identical retry.</p>
       <form id="receipt-import">
-        <label>Private recovery receipt (24 MiB for candidate landings; 256 KiB for queue management and fast-forward)<input id="receipt-import-file" type="file" accept="application/json,.json" required></label>
+        <label>Private recovery receipt (24 MiB for candidate landings; 512 KiB for target refresh; 256 KiB for other queue commands)<input id="receipt-import-file" type="file" accept="application/json,.json" required></label>
         <button id="receipt-import-submit" type="submit">Restore without sending</button>
       </form>
     </section>

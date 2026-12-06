@@ -107,6 +107,24 @@ invalidate the inspected candidate; they cannot rewrite an already staged or
 dispatched command. No uninspected candidate can be staged through the ordinary
 queue management method.
 
+## Continue after a target move
+
+Load the latest queue and select **Refresh target for PR** on its first entry.
+Enter the expected policy epoch and choose **Read target and prepare PR refresh**.
+The browser reads the open PR and the target branch at the selected snapshot
+using their exact byte names. The prepared form retains the original PR title
+and body, source and target names, source tip, old and live target tips, queue
+and PR versions, and policy epoch. Preparation requires queue-read, PR-read and
+source read access. Inspect the two target IDs, save the private recovery receipt
+and confirm before sending. The server requires both queue-write and PR-write
+grants on the same credential.
+
+A committed refresh advances the PR version by one. Load the queue again and
+prepare the next landing against the new subject. If the reply is interrupted,
+import the saved receipt and look up or retry the original request. Recovery
+retains the complete original title and body and needs no new branch or PR read.
+[Native refresh semantics](NATIVE_HTTP_QUEUES.md#refresh-the-next-queue-head-after-a-target-move)
+
 ## Test an ordered prefix
 
 Select a queue and choose **Test an ordered prefix of this queue**. Enter the
@@ -135,7 +153,7 @@ and original key. It
 contains no bearer token. Protect it as private repository data. Restoring a
 receipt validates its commitment and does not dispatch work.
 
-Existing management/fast-forward receipts retain the
+Target-refresh receipts allow up to 512 KiB for escaped PR body text. Existing management/fast-forward receipts retain the
 `frankengit-queue-retry-v1` format and 256 KiB limit. Candidate landings use
 `frankengit-queue-candidate-retry-v1` with a 24 MiB limit, including the exact
 original method-specific landing action, landing form and base64 bundle.

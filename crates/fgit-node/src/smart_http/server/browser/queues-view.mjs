@@ -91,7 +91,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     nodes['dequeue-fields'].hidden = action !== 'dequeue'; nodes['dequeue-fields'].disabled = action !== 'dequeue' || !ordinary || busy;
     nodes['reorder-fields'].hidden = action !== 'reorder'; nodes['reorder-fields'].disabled = action !== 'reorder' || !ordinary || busy;
     const preparingPrefix = action === 'prepare-prefix';
-    nodes['landing-fields'].hidden = !isLanding(action) && !preparingPrefix;
+    nodes['landing-fields'].hidden = !isLanding(action) && !preparingPrefix && action !== 'refresh';
     nodes['landing-fields'].disabled = nodes['landing-fields'].hidden || !ordinary || busy;
     nodes['prefix-fields'].hidden = !preparingPrefix;
     nodes['prefix-fields'].disabled = !preparingPrefix || !ordinary || busy;
@@ -103,8 +103,8 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     nodes.prepare.hidden = preparingPrefix;
     nodes['prefix-download'].disabled = !ordinary || busy || !prefix?.bundle;
     nodes['prefix-report-download'].disabled = !ordinary || busy || !prefix;
-    nodes.prepare.disabled = preparingPrefix || !ordinary || busy || Boolean(pending) || !client.binding || (isQueueCandidate(action) && !client.candidateReady);
-    nodes.prepare.textContent = isQueueCandidate(action) ? 'Stage this inspected candidate landing — do not send' : 'Prepare exact request — do not send';
+    nodes.prepare.disabled = preparingPrefix || (action === 'refresh' && (!selected?.row?.entries.length || selected.row.active_batch !== null)) || !ordinary || busy || Boolean(pending) || !client.binding || (isQueueCandidate(action) && !client.candidateReady);
+    nodes.prepare.textContent = action === 'refresh' ? 'Read target and prepare PR refresh' : isQueueCandidate(action) ? 'Stage this inspected candidate landing — do not send' : 'Prepare exact request — do not send';
     for (const id of ['candidate-bundle-download', 'candidate-inspection-download', 'candidate-review-download']) nodes[id].disabled = !ordinary || busy || !client.candidateReady;
     nodes['pending-section'].hidden = !pending;
     nodes.pending.textContent = pending ? [
@@ -208,6 +208,9 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
         nodes['queue-action'].value = 'dequeue'; nodes['dequeue-number'].value = String(pull); nodes['dequeue-reason'].value = ''; controls();
         status('Choose an explicit removal reason, then prepare the request. Nothing sent.');
       });
+      if (index === 0) button(article, `Refresh target for PR #${pull}`, () => {
+        fillQueue(queue); nodes['queue-action'].value = 'refresh'; configureAction();
+      });
       if (index === 0) button(article, `Prepare fast-forward landing of PR #${pull}`, () => {
         fillQueue(queue);
         nodes['queue-action'].value = 'land'; configureAction();
@@ -237,6 +240,10 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
   function configureAction() {
     clearCandidate();
     nodes['pull-observation'].replaceChildren();
+    if (nodes['queue-action'].value === 'refresh') {
+      nodes['policy-epoch'].value = '';
+      status('Enter the expected policy epoch. Preparation reads the head PR and target branch at the selected snapshot.');
+    }
     if (isLanding(nodes['queue-action'].value) && selected?.row) {
       const entry = selected.row.entries.find(entry => entry.pull_request === selected.row.order[0]);
       nodes['pull-number'].value = entry ? String(entry.pull_request) : '';
@@ -339,6 +346,7 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     clearViews(); nodes['queue-version'].value = ''; nodes.confirm.checked = false;
     status(`Canonical ${result.outcome} · ${action} · transaction ${result.tx}${result.refusal ? ` · ${result.refusal}` : ''}. ` +
       (result.outcome === 'committed' && isLanding(action) ? 'The original queue-head landing committed its target update and PR merge together. '
+        : action === 'refresh' ? (result.outcome === 'committed' ? 'The head PR now records the new target. Reload before collecting evidence for its new version. ' : 'The target refresh was refused. ')
         : isLanding(action) ? 'This landing was refused. ' : 'Queue management does not land a PR. ') +
       'Reload to observe current state. Delivery acknowledgement is not implied.');
   }
@@ -409,8 +417,16 @@ export function mountQueues(doc, { href = doc.defaultView.location.href, fetchIm
     if (!prefix) throw new Error('Prepare the queue prefix first.');
     download('frankengit-queue-prefix.json', JSON.stringify(prefix.metadata, null, 2));
   }));
-  on('queue-change', 'submit', () => run('stage', async guard => {
-    const action = nodes['queue-action'].value, fields = stageFields(action);
+  on('queue-change', 'submit', () => run(nodes['queue-action'].value === 'refresh' ? 'read' : 'stage', async guard => {
+    const action = nodes['queue-action'].value;
+    if (action === 'refresh') {
+      const selection = requireSelection();
+      await client.stageHeadRefresh(selection.number, selection.version, selection.head, number('policy-epoch', 1));
+      guard(); nodes.confirm.checked = false;
+      status('PR target refresh prepared. Review the recorded and live target commits and save the private receipt before sending.');
+      return;
+    }
+    const fields = stageFields(action);
     if (isQueueCandidate(action)) await client.stageCandidate(number('queue-number', 1), fields, candidateMethod(action));
     else await client.stage(number('queue-number', 1), action, fields);
     guard(); nodes.confirm.checked = false;

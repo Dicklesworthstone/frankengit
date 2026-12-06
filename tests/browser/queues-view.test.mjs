@@ -605,3 +605,117 @@ test('prefix preview rejects changed subjects, broken projected ancestry and cor
     assert.match(h.nodes.status.textContent, /changed|Broken|mismatched/);
   }
 });
+
+function refreshHarness(algorithm, { body = 'Original\r\nbody + % & \u0001', changeTree = () => {}, changePr = () => {}, publish = null } = {}) {
+  const f = queueFixture(algorithm, true);
+  const recording = f.fields.expected_target_tip, live = 'c'.repeat(recording.length);
+  const title = 'PR refresh & retain ☃';
+  const subject = { ...f.refs, object_format: algorithm, source_tip: f.fields.expected_source_tip, target_tip: recording };
+  const h = harness((call, app) => {
+    const url = new URL(call.url);
+    if (url.pathname.endsWith('/queues')) return json(f.page);
+    if (url.pathname.endsWith('/queues/7')) return json(f.show);
+    if (url.pathname.endsWith('/pulls/1')) {
+      assert.equal(url.searchParams.get('expected_head'), head);
+      const reply = prShow({ object_format: algorithm, pull_request: row(1, { version: 4, data: data({ ...subject, title, body }) }) });
+      changePr(reply);
+      return json(reply);
+    }
+    if (url.pathname.endsWith('/source/tree')) {
+      const fields = Object.fromEntries(new URLSearchParams(call.body));
+      assert.deepEqual(fields, { object_format: algorithm, ref_hex: subject.target_ref_hex, expected_head: head, limit: '1' });
+      assert.equal(call.headers['Idempotency-Key'], undefined);
+      const tree = { ...ids, object_format: algorithm, type: 'source_tree', snapshot_token: head, source_head: 'head-id', source_rcr: 'rcr',
+        ref: subject.target_ref, ref_hex: subject.target_ref_hex, source_commit: algorithm + ':' + live, root_tree: algorithm + ':' + recording,
+        object_id: algorithm + ':' + recording, path_hex: null, after_hex: null, limit: 1, entries: [], read_only: true, transaction_created: false, published: false };
+      changeTree(tree);
+      return json(tree);
+    }
+    if (url.pathname.endsWith('/refresh')) {
+      const pending = app.client.pending;
+      const reply = publication(pending, { proposed_action: { name: 'refresh', pull_request: 1, expected_pull_request_version: 4,
+        expected_policy_epoch: 1, source_ref: subject.source_ref, source_ref_hex: subject.source_ref_hex,
+        expected_source_tip: subject.source_tip, expected_recorded_target_tip: recording, expected_target_tip: live },
+        refs_changed: false, queue_changed: false, pull_request_changed: true });
+      return publish ? publish(reply, call) : json(reply);
+    }
+    throw new Error('Unexpected route ' + url.pathname);
+  });
+  const stage = async () => {
+    await h.connect(); await h.open(); await h.action('refresh');
+    h.nodes['policy-epoch'].value = '1'; h.nodes['queue-change'].fire('submit'); await settled();
+  };
+  return { ...h, stage, f, title, body, live, recording };
+}
+
+test('refresh stages the exact queue-head metadata and new target before explicit send, in both hash formats', async () => {
+  for (const algorithm of ['sha1', 'sha256']) {
+    const h = refreshHarness(algorithm);
+    await h.stage();
+    const staged = h.app.client.pending;
+    assert.ok(staged, h.nodes.status.textContent);
+    assert.equal(staged.action, 'refresh');
+    assert.equal(staged.fields.title, h.title); assert.equal(staged.fields.body, h.body);
+    assert.equal(staged.fields.expected_recorded_target_tip, h.recording);
+    assert.equal(staged.fields.expected_target_tip, h.live);
+    assert.equal(h.calls.some(c => c.headers['Idempotency-Key']), false);
+    await h.send(); assert.equal(h.app.client.pending, null, h.nodes.status.textContent);
+    const call = h.calls.at(-1), fields = Object.fromEntries(new URLSearchParams(await call.body.text()));
+    assert.ok(call.url.endsWith('/queues/7/refresh'));
+    assert.equal(call.headers['Idempotency-Key'], staged.key);
+    assert.deepEqual(fields, Object.fromEntries(Object.entries({ expected_incarnation: h.f.scope.incarnation, object_format: algorithm,
+      ...staged.fields }).map(([key, value]) => [key, String(value)])));
+    assert.match(h.nodes.status.textContent, /committed/);
+  }
+});
+
+test('interrupted refresh of a full control-byte PR body restores its original form without rereading either branch', async () => {
+  const h = refreshHarness('sha256', { body: '\u0001'.repeat(65536), publish: () => { throw new TypeError('lost reply'); } });
+  await h.stage();
+  const staged = h.app.client.pending;
+  assert.ok(staged, h.nodes.status.textContent);
+  const receipt = h.app.client.exportReceipt();
+  assert.ok(Buffer.byteLength(receipt) > 256 * 1024);
+  await h.send();
+  assert.equal(h.app.client.pending.state, 'unknown');
+  const fresh = refreshHarness('sha256');
+  await fresh.app.client.connect(token);
+  await fresh.app.client.restoreReceipt(receipt);
+  const terminal = await fresh.app.client.send();
+  assert.equal(terminal.outcome, 'committed');
+  assert.equal(terminal.refsChanged, false);
+  assert.deepEqual(fresh.calls.map(call => new URL(call.url).pathname.split('/').at(-1)), ['refresh']);
+  assert.equal(fresh.calls[0].headers['Idempotency-Key'], staged.key);
+  assert.equal(await fresh.calls[0].body.text(), staged.body);
+});
+
+test('refresh refuses an unchanged target, a moved snapshot, substituted branch and changed PR source before issuing a key', async () => {
+  for (const options of [
+    { changeTree: t => { t.source_commit = 'b'.repeat(40); } },
+    { changeTree: t => { t.snapshot_token = 'alg:1:' + 'd'.repeat(64); } },
+    { changeTree: t => { t.ref_hex = hex('refs/heads/other'); } },
+    { changePr: r => { r.pull_request.data.source_tip = 'e'.repeat(40); } },
+  ]) {
+    const h = refreshHarness('sha1', options); await h.stage();
+    assert.equal(h.app.client.pending, null);
+    assert.equal(h.calls.some(c => c.headers['Idempotency-Key']), false);
+    assert.match(h.nodes.status.textContent, /already records|snapshot|Snapshot|no longer matches/);
+  }
+});
+
+test('refresh accepts a canonical refusal and retains its key when a terminal reply claims extra effects', async () => {
+  const refused = refreshHarness('sha1', { publish(reply) {
+    return json({ ...reply, committed: false, outcome: 'refused', repository_commit_id: null, refusal_code: 'EvidenceStale',
+      refusal_record_id: 'refusal-record', pull_request_changed: false }, 409);
+  } });
+  await refused.stage(); await refused.send();
+  assert.equal(refused.app.client.pending, null);
+  assert.match(refused.nodes.status.textContent, /refused.*EvidenceStale/);
+  const mismatch = refreshHarness('sha256', { publish: reply => json({ ...reply, queue_changed: true }) });
+  await mismatch.stage();
+  const key = mismatch.app.client.pending.key;
+  await mismatch.send();
+  assert.equal(mismatch.app.client.pending.state, 'unknown');
+  assert.equal(mismatch.app.client.pending.key, key);
+  assert.match(mismatch.nodes.status.textContent, /Invalid queue refresh effects/);
+});

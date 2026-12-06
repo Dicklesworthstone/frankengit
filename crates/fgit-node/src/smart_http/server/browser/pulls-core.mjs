@@ -456,7 +456,7 @@ export function apiError(status) {
 function requirePublicationEnvelope(path, method, body, key, read) {
   const route = path.split('?', 1)[0];
   const publication = /^pulls\/[1-9][0-9]*\/(?:open|update|close|reopen|retarget|merge|fast-forward|reviews\/(?:approve|request-changes|withdraw))$/.test(route) ||
-    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|land|land-candidate|land-squash)$/.test(route) ||
+    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land|land-candidate|land-squash)$/.test(route) ||
     (method !== 'GET' && /^pulls\/[1-9][0-9]*\/(?:comments(?:\/append)?|labels(?:\/add)?)$/.test(route)) ||
     /^source\/(?:apply|initial\/apply|rebase\/apply|branches\/(?:create|update|delete|rename|transaction)|bundle\/(?:import|fetch)|tags\/(?:lightweight|annotated|delete))$/.test(route);
   const recovery = route === 'outcomes';
@@ -615,10 +615,11 @@ export class Transport {
       const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash)$/.test(path);
       const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix)?$/.test(path);
       const inspect = /^pulls\/[1-9][0-9]*\/inspect$/.test(path);
-      const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|land)$/.test(path);
+      const targetTree = path === 'source/tree';
+      const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land)$/.test(path);
       const outcome = path === 'outcomes';
       const multipart = /^multipart\/form-data; boundary=[A-Za-z0-9-_.]{1,70}$/.test(contentType);
-      if (headerNames.length || !(list || selected || publication || outcome || prepare || inspect) ||
+      if (headerNames.length || !(list || selected || publication || outcome || prepare || inspect || targetTree) ||
           binary !== prepare || ((candidate || inspect) ? !multipart : contentType !== 'application/x-www-form-urlencoded')) fail('Invalid queue-profile route.');
       if (list || selected) {
         if (method !== 'GET' || body !== undefined || key !== undefined || !read ||
@@ -632,6 +633,10 @@ export class Transport {
         }
         if (Number(url.searchParams.get('after') ?? 0) > 0 && !seen.has('expected_head')) fail('Queue continuation requires its original snapshot.');
         integer(maximum, 'queue response limit', 1, REPLY_LIMIT);
+      } else if (targetTree) {
+        if (method !== 'POST' || !read || key !== undefined || statuses.length !== 1 || statuses[0] !== 200 ||
+            typeof body !== 'string' || utf8.encode(body).length > FORM_LIMIT) fail('Queue target observations require a bounded read-only request.');
+        integer(maximum, 'target observation response limit', 1, REPLY_LIMIT);
       } else if (prepare || inspect) {
         const bodyLimit = prepare ? FORM_LIMIT : 16 * 1024 * 1024 + FORM_LIMIT + 4096;
         if (method !== 'POST' || !read || key !== undefined ||
@@ -640,7 +645,7 @@ export class Transport {
               (typeof Blob !== 'undefined' && body instanceof Blob && body.size <= bodyLimit))) fail('Queue candidate preparation and inspection are bounded read-only requests.');
         integer(maximum, 'queue candidate response limit', 1, prepare ? 18 * 1024 * 1024 + 16 * 1024 : REPLY_LIMIT);
       } else {
-        const bodyLimit = candidate ? 16 * 1024 * 1024 + FORM_LIMIT + 4096 : 64 * 1024;
+        const bodyLimit = candidate ? 16 * 1024 * 1024 + FORM_LIMIT + 4096 : path.endsWith('/refresh') ? FORM_LIMIT : 64 * 1024;
         if (method !== 'POST' || read || typeof key !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(key) ||
             statuses.length !== (outcome ? 1 : 2) || statuses[0] !== 200 || (publication && statuses[1] !== 409) ||
             (outcome ? body !== undefined : !((typeof body === 'string' && utf8.encode(body).length <= bodyLimit) ||
@@ -725,7 +730,7 @@ export class Transport {
       : this.#artifacts
       ? /^artifacts\/[0-9a-f]{64}(?:\/content)?$/.test(path)
       : this.#queues
-      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|land|prepare|prepare-prefix|land-candidate|land-squash))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/inspect)?(?:\?[^#]*)?|outcomes)$/.test(path)
+      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|land-candidate|land-squash))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/inspect)?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
       : this.#checkEvidence
       ? /^pulls\/[1-9][0-9]*\/checks\/evidence\?[^#]+$/.test(path)
       : this.#pullReadOnly

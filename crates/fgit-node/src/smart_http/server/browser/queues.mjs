@@ -1,10 +1,10 @@
 // Native browser queue consumer. Exact observations never become landing authority.
-import { Transport, copy, fail, hex, integer, keys, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
+import { Transport, copy, fail, form, hex, integer, keys, oid, pinned, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
 import { base64, fromBase64, recovery } from './pulls-actions.mjs';
 import { makeBoundary, PREPARATION_LIMIT } from './pulls-candidate.mjs';
 import { prefixReply, prefixRequest, queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
-import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
-  queuePublication, queueRequestKey, queueScope, queueShow } from './queues-protocol.mjs';
+import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, REFRESH_RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
+  queuePublication, queueRequestKey, queueReference, queueScope, queueShow } from './queues-protocol.mjs';
 export { RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT } from './queues-protocol.mjs';
 
 export class QueueClient {
@@ -204,21 +204,52 @@ export class QueueClient {
       return this.pending;
     } finally { this.#busy = false; }
   }
+  async stageHeadRefresh(number, version, head, policyEpoch) {
+    const scope = this.#selected(), observed = this.#observed.get(number), queue = observed?.row;
+    if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
+    if (!queue || observed.head !== head || queue.version !== version || queue.active_batch !== null || !queue.entries.length) {
+      fail('Select the exact nonempty idle queue before refreshing its head.');
+    }
+    queueInteger(policyEpoch, 'expected policy epoch', 1);
+    const first = queue.entries[0];
+    return this.#runPreparation(async check => {
+      const observation = await this.pull(first.pull_request, head); check();
+      const row = observation.reply.pull_request;
+      if (row?.state !== 'open' || row.data?.source_ref_hex !== first.source_ref_hex || row.data.target_ref_hex !== queue.target_ref_hex ||
+          oid(row.data.source_tip, scope.format) !== oid(first.head_tip, scope.format)) fail('The PR no longer matches the selected queue head.');
+      const query = form({ object_format: scope.format, ref_hex: queue.target_ref_hex, expected_head: head, limit: 1 });
+      const { value: tree } = await this.#transport.request('source/tree', { method: 'POST', body: query }); check();
+      pinned(tree, scope, head);
+      if (tree.source_head !== observation.reply.source_head || tree.type !== 'source_tree' || tree.read_only !== true || tree.published !== false ||
+          tree.transaction_created !== false || queueReference(tree, 'ref') !== queue.target_ref_hex || tree.path_hex !== null || tree.after_hex !== null ||
+          tree.limit !== 1 || !Array.isArray(tree.entries) || tree.entries.length > 1 ||
+          oid(tree.object_id, scope.format) !== oid(tree.root_tree, scope.format)) fail('Invalid target-branch snapshot.');
+      const request = queueMutationRequest(number, 'refresh', { expected_version: version, expected_policy_epoch: policyEpoch,
+        pull_request: row.number, expected_pull_request_version: row.version, source_ref_hex: first.source_ref_hex, target_ref_hex: queue.target_ref_hex,
+        expected_source_tip: row.data.source_tip, expected_recorded_target_tip: row.data.target_tip, expected_target_tip: tree.source_commit,
+        title: row.data.title, body: row.data.body }, scope);
+      return this.#retainCommand(request, scope, check);
+    });
+  }
   async stage(number, action, fields) {
     const scope = this.#selected();
     if (this.#pending || this.#busy) fail('Resolve or discard the retained queue request first.');
+    if (action === 'refresh') fail('Prepare refresh from the exact queue and PR snapshot.');
     const request = queueMutationRequest(number, action, fields, scope);
     this.#validateObserved(number, action, request.fields);
-    const nonce = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16)));
-    const fingerprint = this.#transport.fingerprint, epoch = this.#transport.epoch;
+    const epoch = this.#transport.epoch;
     this.#busy = true;
-    try {
-      const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, action, nonce, request, this.#transport.crypto);
-      this.#check(epoch);
-      this.#pending = { number, action, fields: request.fields, scope, fingerprint, nonce, key, body: request.body,
-        bytes: request.bytes, contentType: request.contentType, sent: false, exported: false, observedTx: null, observedPrincipal: null };
-      return this.pending;
-    } finally { this.#busy = false; }
+    try { return await this.#retainCommand(request, scope, () => this.#check(epoch)); }
+    finally { this.#busy = false; }
+  }
+  async #retainCommand(request, scope, check) {
+    const { number, action } = request;
+    const nonce = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16))), fingerprint = this.#transport.fingerprint;
+    const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, action, nonce, request, this.#transport.crypto);
+    check();
+    this.#pending = { number, action, fields: request.fields, scope, fingerprint, nonce, key, body: request.body,
+      bytes: request.bytes, contentType: request.contentType, sent: false, exported: false, observedTx: null, observedPrincipal: null };
+    return this.pending;
   }
   discardUnsent() {
     this.#ordinary();
@@ -233,7 +264,7 @@ export class QueueClient {
       request: { number: p.number, action: p.action, fields: p.fields, scope: p.scope, fingerprint: p.fingerprint,
         nonce: p.nonce, key: p.key, observedTx: p.observedTx, observedPrincipal: p.observedPrincipal,
         ...(candidate ? { command_form: p.body, bundle_base64: base64(p.bundle) } : {}) } });
-    if (utf8.encode(serialized).length > (candidate ? CANDIDATE_RECEIPT_LIMIT : RECEIPT_LIMIT)) fail('Queue recovery receipt exceeds the browser limit.');
+    if (utf8.encode(serialized).length > (candidate ? CANDIDATE_RECEIPT_LIMIT : p.action === 'refresh' ? REFRESH_RECEIPT_LIMIT : RECEIPT_LIMIT)) fail('Queue recovery receipt exceeds the browser limit.');
     p.exported = true;
     return serialized;
   }
@@ -242,7 +273,7 @@ export class QueueClient {
     text(serialized, CANDIDATE_RECEIPT_LIMIT, 'queue recovery receipt');
     const receipt = JSON.parse(serialized); keys(receipt, ['schema', 'origin', 'route', 'request']);
     const candidate = receipt.schema === 'frankengit-queue-candidate-retry-v1';
-    if (!candidate) text(serialized, RECEIPT_LIMIT, 'queue recovery receipt');
+    if (!candidate) text(serialized, receipt.request?.action === 'refresh' ? REFRESH_RECEIPT_LIMIT : RECEIPT_LIMIT, 'queue recovery receipt');
     const p = receipt.request; keys(p, ['number', 'action', 'fields', 'scope', 'fingerprint', 'nonce', 'key', 'observedTx', 'observedPrincipal',
       ...(candidate ? ['command_form', 'bundle_base64'] : [])]);
     if ((!candidate && receipt.schema !== 'frankengit-queue-retry-v1') || candidate !== isQueueCandidate(p.action) ||
