@@ -11,6 +11,21 @@ candidate snapshot, optional retained witness, and bounded file scanner. It
 checks **every supplied copy of the highest uniquely signed checkpoint** and
 reports later-copy corruption even when the first copy is healthy.
 
+## Scrub a replicated Git LFS pair
+
+For paired replica directories, supply `--expected-lfs-sha256 HEX` and
+`--expected-lfs-bytes N` from the independently retained companion receipt.
+The scrubber checks the named companion beside each source archive of the
+highest signed checkpoint. Exit 0 requires intact sources and companions.
+`--minimum-distinct-files` applies to the verified device/inode identities of
+each artifact separately. Hard-linked companions count once.
+
+The shared `--max-replica-bytes` budget covers all source and companion reads.
+For two locations containing a source of size N and companion of size L,
+allow at least 2 × (N + L). A complete degraded report identifies each
+missing or mismatched companion. Native restore still verifies that the
+companion contains the exact LFS payloads referenced by the signed Git data.
+
 ## Run a health check
 
 ```sh

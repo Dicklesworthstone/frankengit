@@ -2,7 +2,9 @@
 // No bucket/directory listing, filename/mtime ranking, or root publication.
 // Only byte-identical signed checkpoint statements may share replica failover.
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
+import { backupLfsReplicaName, backupLfsSha256 } from './repository-backup-lfs.mjs';
+import { backupDecimal } from './repository-backup-approval.mjs';
 import { BACKUP_LIMITS, backupError, backupPath, backupLifetime, exact, hashRepositoryBackup } from './repository-backup-io.mjs';
 import { MAX_BACKUP_APPROVALS, selectRepositoryBackupApprovals } from './repository-backup-checkpoints.mjs';
 
@@ -39,8 +41,15 @@ const REPLICA_UNAVAILABLE = new Set([
   'backup_file_size_or_type', 'backup_file_changed', 'backup_artifact_mismatch',
 ]);
 
-async function readCheckpointReplicas(highest, statement, live, payloadBudget, scrub = false) {
-  const expectedBytes = Number(statement.artifact.bytes), attempts = [];
+export function scrubLfsPin({ expectedLfsSha256, expectedLfsBytes }) {
+  if (expectedLfsSha256 === undefined && expectedLfsBytes === undefined) return undefined;
+  if (expectedLfsSha256 === undefined || expectedLfsBytes === undefined) fail('backup_lfs_pair_required');
+  return { sha256: backupLfsSha256(expectedLfsSha256),
+    bytes: backupDecimal(expectedLfsBytes, BigInt(BACKUP_LIMITS.maximumArchiveBytes)) };
+}
+
+async function readCheckpointReplicas(highest, statement, live, payloadBudget, scrub = false, lfs) {
+  const expected = lfs ?? statement.artifact, expectedBytes = Number(expected.bytes), attempts = [];
   let totalBytes = 0, totalReads = 0, maximumRead = 0, firstFailure, active = null;
   const explain = caught => {
     const error = caught instanceof Error ? caught : backupError('backup_scrub_observer_failed');
@@ -52,7 +61,8 @@ async function readCheckpointReplicas(highest, statement, live, payloadBudget, s
   };
   try {
     for (const [index, candidate] of highest.entries()) {
-      active = candidate.observation;
+      const input = lfs ? join(dirname(candidate.observation.input), backupLfsReplicaName(lfs.sha256)) : candidate.observation.input;
+      active = lfs ? Object.freeze({ ...candidate.observation, lfs_archive: input }) : candidate.observation;
       live.check(); candidate.verified.checkCurrent();
       // Reserve a full signed payload before opening the next replica. The
       // aggregate ceiling never widens the per-file size or absolute deadline.
@@ -61,12 +71,12 @@ async function readCheckpointReplicas(highest, statement, live, payloadBudget, s
         error.cause = firstFailure; throw error;
       }
       let bytesRead = 0, readCalls = 0, observerFailed = false;
-      const attempt = (code, identity) => Object.freeze({ input: candidate.observation.input,
+      const attempt = (code, identity) => Object.freeze({ input,
         approval: candidate.observation.approval, outcome: code === null ? 'authenticated' : 'unavailable',
         code, bytes_read: String(bytesRead), read_calls: readCalls,
         ...(scrub ? { file_identity: identity ?? null } : {}) });
       try {
-        const artifact = await hashRepositoryBackup(candidate.observation.input, {
+        const artifact = await hashRepositoryBackup(input, {
           ...live, maximumBytes: expectedBytes,
           async onProgress(event) {
             const read = event.bytes_read - bytesRead;
@@ -78,7 +88,7 @@ async function readCheckpointReplicas(highest, statement, live, payloadBudget, s
         });
         live.check();
         const authentication = candidate.verified.checkCurrent();
-        if (artifact.sha256 !== statement.artifact.sha256 || artifact.bytes !== statement.artifact.bytes) fail('backup_artifact_mismatch');
+        if (artifact.sha256 !== expected.sha256 || artifact.bytes !== expected.bytes) fail('backup_artifact_mismatch');
         attempts.push(attempt(null, artifact.file_identity));
         if (!scrub) return { winner: candidate, authentication, artifact,
           attempts: Object.freeze(attempts), totalBytes, totalReads };
@@ -134,11 +144,14 @@ export function scrubRepositoryBackups(candidates, trustKey, expected, options =
 
 async function evaluateRepositoryBackups(candidates, trustKey, expected, options, witness, scrub) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) fail('backup_invalid_options');
-  const { maximumReplicaBytes, ...lifetimeOptions } = options;
+  const { maximumReplicaBytes, expectedLfsSha256, expectedLfsBytes, ...lifetimeOptions } = options;
+  const lfs = scrubLfsPin({ expectedLfsSha256, expectedLfsBytes });
+  if (lfs && !scrub) fail('backup_invalid_options');
   const live = backupLifetime(lifetimeOptions), rows = repositoryBackupCandidates(candidates);
-  const payloadBudget = maximumReplicaBytes ?? live.maximumBytes;
+  const payloads = lfs ? 2 : 1;
+  const payloadBudget = maximumReplicaBytes ?? live.maximumBytes * payloads;
   if (!Number.isSafeInteger(payloadBudget) || payloadBudget < 1
-    || payloadBudget > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES) fail('backup_invalid_options');
+    || payloadBudget > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * payloads) fail('backup_invalid_options');
   const checkpointSelection = await selectRepositoryBackupApprovals(rows.map(row => row.approval), trustKey, expected, {
     ...lifetimeOptions, maximumBytes: live.maximumBytes, timeoutMs: live.remaining(),
   }, witness);
@@ -156,8 +169,21 @@ async function evaluateRepositoryBackups(candidates, trustKey, expected, options
   // First choose the signed checkpoint, then its available byte replica. Lower
   // artifacts are NEVER opened. Successful hashing is not native verification;
   // the consumer must reauthenticate the selected replica's own approval pin.
+  if (lfs && Number(lfs.bytes) > live.maximumBytes) fail('backup_selected_archive_limit');
   const replica = await readCheckpointReplicas(highest, statement, live, payloadBudget, scrub);
   if (scrub) {
+    let companion;
+    if (lfs) {
+      const companionLive = { ...live, onProgress: event => live.onProgress(Object.freeze({ ...event, artifact: 'lfs' })) };
+      try {
+        companion = await readCheckpointReplicas(highest, statement, companionLive, payloadBudget - replica.totalBytes, true, lfs);
+      } catch (error) {
+        error.lfs_replica_attempts = error.replica_attempts;
+        error.replica_attempts = replica.attempts;
+        error.replica_bytes_read = String(replica.totalBytes + Number(error.replica_bytes_read ?? 0));
+        throw error;
+      }
+    }
     live.check(); const authentication = winner.verified.checkCurrent();
     if (witness) witness.require(statement);
     const healthy = replica.attempts.filter(row => row.outcome === 'authenticated');
@@ -166,6 +192,11 @@ async function evaluateRepositoryBackups(candidates, trustKey, expected, options
       head_generation: statement.head_generation, authentication,
       candidates: Object.freeze(observations), replica_attempts: replica.attempts,
       candidate_set_sha256: hash(JSON.stringify({ policy, trusted_key_id: authentication.trusted_key_id, candidates: observations })),
+      ...(companion ? { lfs_companion: Object.freeze({ ...lfs, replica_attempts: companion.attempts,
+        distinct_authenticated_files: new Set(companion.attempts.filter(row => row.outcome === 'authenticated')
+          .map(row => JSON.stringify(row.file_identity))).size }),
+        all_pairs_authenticated: highest.every((_, i) => replica.attempts[i].outcome === 'authenticated'
+          && companion.attempts[i].outcome === 'authenticated') } : {}),
       scrub_complete: true, all_replicas_authenticated: healthy.length === highest.length,
       authenticated_candidates: healthy.length, distinct_authenticated_files: distinct.size,
       unavailable_candidates: highest.length - healthy.length,
@@ -174,8 +205,9 @@ async function evaluateRepositoryBackups(candidates, trustKey, expected, options
       ...(witness ? { recovery_witness: witness.snapshot(), highest_retained_generation_enforced: true } : {}),
       native_content_verified: false, newest_checkpoint_verified: false, candidate_set_completeness_verified: false,
       failure_domain_independence_verified: false, simultaneous_availability_verified: false,
-      streaming: Object.freeze({ total_payload_bytes_read: String(replica.totalBytes),
-        total_payload_read_calls: replica.totalReads, maximum_read_bytes: replica.maximumRead,
+      streaming: Object.freeze({ total_payload_bytes_read: String(replica.totalBytes + (companion?.totalBytes ?? 0)),
+        total_payload_read_calls: replica.totalReads + (companion?.totalReads ?? 0),
+        maximum_read_bytes: Math.max(replica.maximumRead, companion?.maximumRead ?? 0),
         replica_payload_byte_budget: String(payloadBudget) }) });
     return Object.freeze({ report, checkCurrent() { live.check(); winner.verified.checkCurrent();
       if (witness) witness.require(statement); } });

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, createHash } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, copyFile, unlink, link, symlink, rm, lstat, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, copyFile, unlink, link, symlink, rm, lstat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -217,4 +217,43 @@ test('broken output retains complete report and does not keep or reset a witness
 test('CLI help describes distinct files, degraded exits and native non-claims', async () => {
   const { stdout } = await promisify(execFile)(process.execPath, [CLI, '--help']);
   for (const text of ['Exit 2', 'NOT native', '--minimum-distinct-files', '--witness']) assert.ok(stdout.includes(text));
+});
+
+test('paired scrub checks the pinned LFS file at every current checkpoint location', async t => {
+  const f = await fixture(t), companion = Buffer.from('external large-file content');
+  const filename = 'lfs-sha256-' + hash(companion) + '.fglf';
+  const locations = ['one', 'two'].map(name => join(f.root, name));
+  for (const path of locations) await mkdir(path, { mode: 0o700 });
+  const a = await f.signed('one/source'), b = await f.replica('two/source', a), old = await f.signed('old', '6');
+  const [first, second] = locations.map(path => join(path, filename));
+  await writeFile(first, companion); await copyFile(first, second);
+  const total = 2 * (DATA.length + companion.length);
+  const flags = ['--expected-lfs-sha256', hash(companion), '--expected-lfs-bytes', String(companion.length),
+    '--minimum-distinct-files', '2', '--max-replica-bytes', String(total)];
+  const check = () => f.command([old, b, a], flags);
+  let result = await check();
+  assert.equal(result.code, 0, result.stderr);
+  let report = JSON.parse(result.stdout);
+  assert.equal(report.all_pairs_authenticated, true);
+  assert.equal(report.lfs_companion.distinct_authenticated_files, 2);
+  assert.equal(report.lower_checkpoint_candidates_not_scrubbed, 1);
+  assert.equal(report.streaming.total_payload_bytes_read, String(total));
+  await unlink(second); await link(first, second);
+  result = await check(); report = JSON.parse(result.stdout);
+  assert.equal(result.code, 2); assert.equal(report.lfs_companion.distinct_authenticated_files, 1);
+  assert.equal(report.distinct_authenticated_files, 2);
+  await unlink(second); await writeFile(second, Buffer.alloc(companion.length));
+  result = await check(); report = JSON.parse(result.stdout);
+  assert.equal(result.code, 2); assert.equal(report.all_replicas_authenticated, true);
+  assert.equal(report.all_pairs_authenticated, false);
+  assert.equal(report.lfs_companion.replica_attempts[1].code, 'backup_artifact_mismatch');
+  await unlink(second);
+  result = await check(); assert.equal(result.code, 2);
+  assert.equal(JSON.parse(result.stdout).lfs_companion.replica_attempts[1].code, 'ENOENT');
+  flags[flags.length - 1] = String(total - 1);
+  result = await check(); assert.equal(result.code, 1);
+  const error = JSON.parse(result.stderr);
+  assert.equal(error.code, 'backup_replica_read_budget');
+  assert.equal(error.replica_bytes_read, String(total - companion.length));
+  assert.equal(error.replica_attempts.length, 2); assert.equal(error.lfs_replica_attempts.length, 1);
 });
