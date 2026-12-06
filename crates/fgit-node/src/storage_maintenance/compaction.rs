@@ -328,7 +328,12 @@ impl OneNode {
                     "{}.microseg",
                     hex_encode(manifest_id.as_internal_object_id().digest().as_bytes())
                 );
-                atomic_write_synced(&comp_dir.join(seg_name), seg_bytes)?;
+                atomic_write_synced(
+                    &self.storage_root,
+                    &comp_dir.join(seg_name),
+                    seg_bytes,
+                    &mut || caller_live() && request.is_live(),
+                )?;
             }
             let meta_name = format!(
                 "{}.gen.json",
@@ -341,7 +346,12 @@ impl OneNode {
                 raw_object_bytes,
                 compacted_segment_bytes,
             );
-            atomic_write_synced(&comp_dir.join(meta_name), meta.as_bytes())?;
+            atomic_write_synced(
+                &self.storage_root,
+                &comp_dir.join(meta_name),
+                meta.as_bytes(),
+                &mut || caller_live() && request.is_live(),
+            )?;
         }
 
         Ok(NodeCompactionReport {

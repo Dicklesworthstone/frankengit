@@ -24,6 +24,10 @@ use fgit_types::{
 };
 use fgit_wire::visibility::RefVisibility;
 
+#[cfg(unix)]
+#[path = "storage_maintenance/raptorq_custody.rs"]
+mod raptorq_custody;
+
 const OWNER: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
 const TENANT: TenantId = TenantId::from_bytes([0x61; 16]);
 const REPO: RepositoryId = RepositoryId::from_bytes([0x62; 16]);

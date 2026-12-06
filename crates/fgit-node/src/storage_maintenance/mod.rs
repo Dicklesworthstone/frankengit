@@ -16,8 +16,6 @@ pub mod gc;
 mod local_io;
 pub mod raptorq_repair;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use asupersync::security::{AuthKey, SecurityContext};
@@ -218,53 +216,27 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn atomic_write_synced(
+    root: &Path,
     path: &Path,
     bytes: &[u8],
+    live: &mut impl FnMut() -> bool,
 ) -> Result<(), StorageMaintenanceRefusal> {
-    let parent = path
-        .parent()
-        .ok_or(StorageMaintenanceRefusal::InvalidQuery(
-            "missing parent dir",
-        ))?;
-    fs::create_dir_all(parent).map_err(|e| StorageMaintenanceRefusal::Io {
-        operation: "create_dir_all",
-        detail: e.to_string(),
-    })?;
-    let temp = parent.join(format!(
-        ".tmp-{}-{:016x}",
-        std::process::id(),
-        std::random::random::<u64>(..)
-    ));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "open_temp",
-                detail: e.to_string(),
-            })?;
-        file.write_all(bytes)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "write_temp",
-                detail: e.to_string(),
-            })?;
-        file.sync_all().map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "sync_temp",
-            detail: e.to_string(),
-        })?;
-    }
-    fs::rename(&temp, path).map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        StorageMaintenanceRefusal::Io {
-            operation: "rename_temp",
-            detail: e.to_string(),
+    let mut cancelled = false;
+    let result = local_io::atomic_write_synced(root, path, bytes, &mut || {
+        let running = live();
+        cancelled |= !running;
+        running
+    });
+    result.map_err(|error| {
+        if cancelled && error.kind() == std::io::ErrorKind::Interrupted {
+            StorageMaintenanceRefusal::Cancelled
+        } else {
+            StorageMaintenanceRefusal::Io {
+                operation: "publish_maintenance_body",
+                detail: error.to_string(),
+            }
         }
-    })?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn append_line_synced(

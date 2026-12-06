@@ -7,6 +7,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+mod publication;
+pub(super) use publication::atomic_write_synced;
+
 #[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags};
 #[cfg(unix)]

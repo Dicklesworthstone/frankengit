@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 
 use asupersync::Outcome;
@@ -25,7 +24,7 @@ use fgit_object_fabric::fabric::{
     StoreRefusal,
 };
 use fgit_object_fabric::{
-    CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
+    CryptoDigest, FabricError, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
 };
 use fgit_raptorq::{
     MicrosegmentRaptorProfile, ProtectedMicrosegment, RaptorRefusal, RepairPlacementAuthority,
@@ -52,7 +51,9 @@ use super::{
 };
 use crate::{NodeRequestContext, OneNode};
 
-const MAX_PROTECTED_FILES: usize = 4096;
+mod custody;
+
+use custody::ProtectedInventory;
 
 /// Parameters for `OneNode::protect_raptorq_microsegments_in`.
 #[derive(Clone, Debug, Default)]
@@ -255,15 +256,15 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
         after: Option<SegmentManifestId>,
         limit: u16,
     ) -> Result<AuthenticatedScrubBatch, ScrubRefusal> {
-        let filtered: Vec<AuthenticatedScrubTarget> = self
+        let start = self
             .targets
-            .iter()
-            .filter(|target| after.is_none_or(|cursor| target.identity() > cursor))
-            .cloned()
-            .collect();
-        let take = filtered.len().min(usize::from(limit));
-        let remaining = u32::try_from(filtered.len().saturating_sub(take)).unwrap_or(u32::MAX);
-        let basis = filtered
+            .partition_point(|target| after.is_some_and(|cursor| target.identity() <= cursor));
+        let end = start
+            .saturating_add(usize::from(limit))
+            .min(self.targets.len());
+        let remaining = u32::try_from(self.targets.len() - end).unwrap_or(u32::MAX);
+        let basis = self
+            .targets
             .first()
             .map(AuthenticatedScrubTarget::authority_basis)
             .ok_or(ScrubRefusal::ManifestIdentityUnavailable)?;
@@ -271,7 +272,7 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
             basis,
             self.schedule_sequence,
             remaining,
-            filtered[..take].to_vec(),
+            self.targets[start..end].to_vec(),
         )
     }
 
@@ -328,12 +329,27 @@ impl OneNode {
         request: &NodeRequestContext,
         options: RaptorProtectOptions,
     ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
+        self.protect_raptorq_microsegments_controlled_in(request, options, &mut || true)
+            .await
+    }
+
+    /// Protects eligible objects with liveness checks between bounded reads,
+    /// encodes, and durable bundle publications. Cancellation may leave an
+    /// already completed immutable prefix; a retry reconstructs the same bytes.
+    pub async fn protect_raptorq_microsegments_controlled_in<F: FnMut() -> bool>(
+        &self,
+        request: &NodeRequestContext,
+        options: RaptorProtectOptions,
+        caller_live: &mut F,
+    ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(StorageMaintenanceRefusal::Cell)?;
+        ensure_live(request, caller_live)?;
         let materialized = self
             .materialize_admission_in(request)
             .await
             .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        ensure_live(request, caller_live)?;
         let authority_head = materialized.basis().id();
         if let Some(expected) = options.expected_head
             && expected != authority_head
@@ -344,13 +360,7 @@ impl OneNode {
             });
         }
 
-        let closure_ids: Vec<GitOid> = materialized
-            .selected_closure()
-            .closure()
-            .objects()
-            .iter()
-            .copied()
-            .collect();
+        let closure_ids = materialized.selected_closure().closure().objects();
         let seg_limits = microsegment_limits(self);
         let security = raptorq_security_context(self);
         let rq_dir = self.maintenance_root().join("raptorq");
@@ -371,15 +381,18 @@ impl OneNode {
                              manifest_ids: &mut Vec<SegmentManifestId>,
                              microsegment_bytes: &mut u64,
                              raptorq_symbol_bytes: &mut u64,
-                             persisted_bundle_bytes: &mut u64|
+                             persisted_bundle_bytes: &mut u64,
+                             caller_live: &mut F|
          -> Result<(), StorageMaintenanceRefusal> {
             if batch.is_empty() {
                 return Ok(());
             }
+            ensure_live(request, caller_live)?;
             let segment = builder.build()?;
             let seg_bytes = segment.as_bytes();
             let reader = MicrosegmentReader::open(seg_bytes, &CryptoDigest, &seg_limits)?;
             let protected = protect_microsegment(seg_bytes, &seg_limits, &security)?;
+            ensure_live(request, caller_live)?;
             let locator = OpaqueHandle::new(&segment.segment_digest())
                 .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
             let failure_domain = OpaqueHandle::new(b"local-node-raptorq-v1")
@@ -397,13 +410,19 @@ impl OneNode {
                 vec![placement],
                 &ManifestLimits::default(),
             )?;
+            ensure_live(request, caller_live)?;
             let manifest_id = self.fabric.write_manifest(&manifest)?;
             let wire = wrap_protected_bundle(&protected)?;
             let file_name = format!(
                 "{}.rq",
                 hex_encode(manifest_id.as_internal_object_id().digest().as_bytes())
             );
-            atomic_write_synced(&rq_dir.join(file_name), &wire)?;
+            atomic_write_synced(
+                &self.storage_root,
+                &rq_dir.join(file_name),
+                &wire,
+                &mut || caller_live() && request.is_live(),
+            )?;
 
             *microsegment_bytes = microsegment_bytes.saturating_add(seg_bytes.len() as u64);
             let sym_bytes: u64 = protected
@@ -418,10 +437,38 @@ impl OneNode {
             Ok(())
         };
 
-        for oid in &closure_ids {
+        let maximum_segment_body = u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
+            .expect("microsegment profile fits u64");
+        for oid in closure_ids {
+            ensure_live(request, caller_live)?;
+            // Header metadata can exclude bodies which cannot fit the coding
+            // profile. It grants no integrity/protection credit. Every included
+            // body still takes the verified read below, under the smaller bound
+            // even if the file changes after this metadata read.
+            let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
+            ensure_live(request, caller_live)?;
+            if header.payload_length > maximum_segment_body {
+                // Preserve the existing identity-ordered segment boundaries:
+                // an oversized record ends the preceding non-empty segment.
+                if !current_batch.is_empty() {
+                    flush_segment(
+                        builder,
+                        &mut current_batch,
+                        &mut manifest_ids,
+                        &mut microsegment_bytes,
+                        &mut raptorq_symbol_bytes,
+                        &mut persisted_bundle_bytes,
+                        caller_live,
+                    )?;
+                    builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                }
+                objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                continue;
+            }
             let whole = self
                 .fabric
-                .read_whole_bounded(*oid, self.max_object_bytes)?;
+                .read_whole_bounded(*oid, self.max_object_bytes.min(maximum_segment_body))?;
+            ensure_live(request, caller_live)?;
             let record = SegmentRecordInput {
                 envelope: whole.object.envelope().clone(),
                 payload: whole.object.payload().to_vec(),
@@ -433,7 +480,11 @@ impl OneNode {
                     objects_protected = objects_protected.saturating_add(1);
                     current_batch.push(record);
                 }
-                Err(_) if !current_batch.is_empty() => {
+                Err(
+                    FabricError::SegmentTooLarge
+                    | FabricError::RecordTooLarge
+                    | FabricError::TooManyRecords,
+                ) if !current_batch.is_empty() => {
                     flush_segment(
                         builder,
                         &mut current_batch,
@@ -441,21 +492,27 @@ impl OneNode {
                         &mut microsegment_bytes,
                         &mut raptorq_symbol_bytes,
                         &mut persisted_bundle_bytes,
+                        caller_live,
                     )?;
                     builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
-                    if builder.push(record.clone()).is_ok() {
-                        raw_object_bytes =
-                            raw_object_bytes.saturating_add(record.payload.len() as u64);
-                        objects_protected = objects_protected.saturating_add(1);
-                        current_batch.push(record);
-                    } else {
-                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                    match builder.push(record.clone()) {
+                        Ok(()) => {
+                            raw_object_bytes =
+                                raw_object_bytes.saturating_add(record.payload.len() as u64);
+                            objects_protected = objects_protected.saturating_add(1);
+                            current_batch.push(record);
+                        }
+                        Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
+                            objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        }
+                        Err(refusal) => return Err(refusal.into()),
                     }
                 }
-                Err(_) => {
+                Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
                     // Single object exceeds the 8 KiB microsegment_v1 profile ceiling.
                     objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
                 }
+                Err(refusal) => return Err(refusal.into()),
             }
         }
         flush_segment(
@@ -465,7 +522,9 @@ impl OneNode {
             &mut microsegment_bytes,
             &mut raptorq_symbol_bytes,
             &mut persisted_bundle_bytes,
+            caller_live,
         )?;
+        ensure_live(request, caller_live)?;
         manifest_ids.sort();
 
         let triple_replica_bytes = raw_object_bytes.saturating_mul(3);
@@ -537,6 +596,9 @@ impl OneNode {
         if !caller_live() || !request.is_live() {
             return Err(StorageMaintenanceRefusal::Cancelled);
         }
+        if options.max_targets == 0 {
+            return Err(ScrubRefusal::ZeroTargetLimit.into());
+        }
         let materialized = self
             .materialize_admission_in(request)
             .await
@@ -556,25 +618,14 @@ impl OneNode {
             materialized.selected_closure().closure().objects().clone();
         let rq_dir = self.maintenance_root().join("raptorq");
         let mut targets = Vec::new();
-        if let Ok(entries) = fs::read_dir(&rq_dir) {
-            for entry in entries.flatten().take(MAX_PROTECTED_FILES) {
-                if !caller_live() || !request.is_live() {
-                    return Err(StorageMaintenanceRefusal::Cancelled);
-                }
-                let path = entry.path();
-                let Some(stem) = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|s| s.strip_suffix(".rq"))
-                else {
-                    continue;
-                };
-                let Ok(manifest_id) = parse_manifest_id_hex(stem) else {
-                    continue;
-                };
-                let Ok(manifest) = self.fabric.read_manifest(manifest_id) else {
-                    continue;
-                };
+        if let Some(inventory) = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut || {
+            caller_live() && request.is_live()
+        })? {
+            for (manifest_id, name) in inventory.entries() {
+                ensure_live(request, caller_live)?;
+                // A named bundle with a missing/corrupt manifest is incomplete
+                // custody, not evidence that there are no protected targets.
+                let manifest = self.fabric.read_manifest(*manifest_id)?;
                 // Only scrub/repair targets whose objects are retained by CURRENT authority!
                 if manifest
                     .entries()
@@ -583,10 +634,8 @@ impl OneNode {
                 {
                     continue;
                 }
-                let bytes = fs::read(&path).map_err(|e| StorageMaintenanceRefusal::Io {
-                    operation: "read_raptorq_bundle",
-                    detail: e.to_string(),
-                })?;
+                let bytes =
+                    inventory.read_bundle(name, &mut || caller_live() && request.is_live())?;
                 let protected = unwrap_protected_bundle(&bytes)?;
                 let mut symbols: Vec<ScopedSymbol> = protected.symbols().to_vec();
                 if options.drop_source_symbols_for_drill > 0 {
@@ -610,8 +659,9 @@ impl OneNode {
                 )?;
                 targets.push(target);
             }
+            inventory.verify_unchanged(&mut || caller_live() && request.is_live())?;
         }
-        targets.sort_by_key(AuthenticatedScrubTarget::identity);
+        ensure_live(request, caller_live)?;
         let targets_loaded = targets.len();
 
         if targets_loaded == 0 {
@@ -717,6 +767,16 @@ impl OneNode {
             health: replayed.metrics(),
         })
     }
+}
+
+fn ensure_live(
+    request: &NodeRequestContext,
+    caller_live: &mut impl FnMut() -> bool,
+) -> Result<(), StorageMaintenanceRefusal> {
+    if !caller_live() || !request.is_live() {
+        return Err(StorageMaintenanceRefusal::Cancelled);
+    }
+    Ok(())
 }
 
 fn wrap_protected_bundle(
