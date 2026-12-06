@@ -12,6 +12,7 @@ const REPORT_FIELDS = ['schema_version', 'profile', 'authoritative_check', 'work
 const STEP_FIELDS = ['index', 'name', 'script', 'outcome', 'exit_code', 'stdout_hex', 'stderr_hex', 'elapsed_millis', 'output_complete', 'workspace_retained'];
 const STEP_SHELL_FIELDS = ['index', 'name', 'script', 'shell', 'shell_flags', ...STEP_FIELDS.slice(3)];
 const STEP_POLICY_FIELDS = ['index', 'name', 'script', 'shell', 'shell_flags', 'continue_on_error', 'outcome_tolerated', ...STEP_FIELDS.slice(3)];
+const STEP_OUTPUT_FIELDS = [...STEP_POLICY_FIELDS, 'step_id', 'output_values'];
 const STEP_OUTCOMES = ['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit', 'containment_failure'];
 const JOB_CONCLUSIONS = { succeeded: 'success', failed: 'failure', refused: 'failure', output_limit: 'failure',
   skipped: 'action_required', cancelled: 'cancelled', timed_out: 'timed_out' };
@@ -26,6 +27,25 @@ function commitment(value) {
   if (typeof value !== 'string' || !/^alg:2:[0-9a-f]{64}$/.test(value)) fail('Invalid workflow report commitment.');
 }
 function boolean(value) { if (typeof value !== 'boolean') fail('Invalid workflow report flag.'); }
+function outputIdentifier(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(value)) fail('Invalid workflow output identifier.');
+}
+function outputValues(values) {
+  if (values === null) return 0;
+  if (!Array.isArray(values) || values.length > 64) fail('Invalid workflow output values.');
+  let previous = '', bytes = 0;
+  for (const row of values) {
+    exact(row, ['name', 'value_hex']); outputIdentifier(row.name);
+    if (row.name <= previous) fail('Workflow outputs must have unique ordered names.');
+    previous = row.name;
+    const value = unhex(row.value_hex, 8192);
+    try { new TextDecoder('utf-8', { fatal: true }).decode(value); } catch { fail('Workflow output value is not UTF-8.'); }
+    if (value.includes(0)) fail('Workflow output value contains NUL.');
+    bytes += row.name.length + value.length;
+    if (bytes > 65536) fail('Workflow output values exceed their map budget.');
+  }
+  return bytes;
+}
 function shellSelection(value) {
   const flags = value.shell_flags;
   if (!Array.isArray(flags)) return null;
@@ -44,7 +64,8 @@ function workflowReport(serialized, check) {
   let report;
   try { report = JSON.parse(serialized); } catch { fail('Invalid workflow report JSON.'); }
   exact(report, REPORT_FIELDS);
-  const stepFailurePolicy = report.schema_version === 3;
+  const outputValueProfile = report.schema_version === 4;
+  const stepFailurePolicy = report.schema_version === 3 || outputValueProfile;
   const perStepShells = report.schema_version === 2 || stepFailurePolicy;
   const supportedShell = perStepShells ? report.shell === null && report.shell_flags === null
     : report.schema_version === 1 && shellSelection(report) === 'legacy';
@@ -58,7 +79,7 @@ function workflowReport(serialized, check) {
   integer(report.stream_bytes, 'stream limit', 1, 2 * 1024 * 1024);
   integer(report.total_output_bytes, 'output limit', 2, 16 * 1024 * 1024); boolean(report.succeeded);
   if (!Array.isArray(report.jobs) || report.jobs.length !== 1) fail('Workflow evidence must describe exactly the selected job.');
-  const job = report.jobs[0]; exact(job, ['id', 'outcome', 'steps', 'failure']);
+  const job = report.jobs[0]; exact(job, ['id', 'outcome', 'steps', 'failure', ...(outputValueProfile ? ['output_values'] : [])]);
   if (job.id !== check.job || !Object.hasOwn(JOB_CONCLUSIONS, job.outcome) || !Array.isArray(job.steps) || job.steps.length > 512 ||
       report.succeeded !== (job.outcome === 'succeeded')) fail('Workflow report changed the selected job or its outcome.');
   // Older observations deliberately used action_required even for a successful
@@ -67,9 +88,10 @@ function workflowReport(serialized, check) {
   if (job.failure !== null) {
     exact(job.failure, ['detail', 'workspace_retained']); reportText(job.failure.detail, 4096); boolean(job.failure.workspace_retained);
   }
-  let previous = -1, output = 0, explicitShell = false, continueOnError = false;
+  let previous = -1, output = 0, explicitShell = false, continueOnError = false, hasOutputValues = false;
+  const stepIds = new Set();
   for (const step of job.steps) {
-    exact(step, stepFailurePolicy ? STEP_POLICY_FIELDS : perStepShells ? STEP_SHELL_FIELDS : STEP_FIELDS); integer(step.index, 'step index', 0, 511);
+    exact(step, outputValueProfile ? STEP_OUTPUT_FIELDS : stepFailurePolicy ? STEP_POLICY_FIELDS : perStepShells ? STEP_SHELL_FIELDS : STEP_FIELDS); integer(step.index, 'step index', 0, 511);
     if (perStepShells) {
       const selection = shellSelection(step);
       if (selection === null) fail('Unsupported workflow step shell profile.');
@@ -89,11 +111,32 @@ function workflowReport(serialized, check) {
       if (step.outcome_tolerated !== tolerated) fail('Tolerated step failure has inconsistent completion facts.');
     }
     for (const stream of ['stdout_hex', 'stderr_hex']) output += unhex(step[stream], Math.min(report.stream_bytes, CHECK_EVIDENCE_LIMIT)).length;
+    if (outputValueProfile) {
+      if ((step.step_id === null) !== (step.output_values === null)) fail('Named step output capture is missing or belongs to an unnamed step.');
+      if (step.step_id !== null) {
+        outputIdentifier(step.step_id);
+        if (stepIds.has(step.step_id)) fail('Duplicate workflow step output identity.');
+        stepIds.add(step.step_id); hasOutputValues = true;
+        exact(step.output_values, ['captured_bytes', 'values']);
+        integer(step.output_values.captured_bytes, 'captured output bytes', 0, 65536);
+        if (step.output_values.values === null) fail('Named step output values must be an explicit map.');
+        const bytes = outputValues(step.output_values.values);
+        if (bytes > step.output_values.captured_bytes || (step.outcome !== 'succeeded' && bytes !== 0)) fail('Step output values lack successful captured evidence.');
+        output += step.output_values.captured_bytes;
+      }
+    }
     if (output > report.total_output_bytes) fail('Workflow output exceeds its recorded budget.');
     if (step.outcome === 'succeeded' && (step.exit_code !== 0 || !step.output_complete || step.workspace_retained)) fail('Successful step has inconsistent completion facts.');
   }
   if (report.schema_version === 2 && !explicitShell) fail('Workflow report schema two requires an explicit step shell.');
-  if (stepFailurePolicy && !continueOnError) fail('Workflow report schema three requires a configured step failure policy.');
+  if (report.schema_version === 3 && !continueOnError) fail('Workflow report schema three requires a configured step failure policy.');
+  if (outputValueProfile) {
+    const bytes = outputValues(job.output_values);
+    hasOutputValues ||= job.output_values !== null;
+    if (!hasOutputValues || (job.outcome !== 'succeeded' && bytes !== 0)) fail('Job output values lack successful producer evidence.');
+    output += bytes;
+    if (output > report.total_output_bytes) fail('Workflow output exceeds its recorded budget.');
+  }
   if (job.outcome === 'succeeded' && (job.failure !== null || job.steps.some(step => step.outcome !== 'succeeded' && !step.outcome_tolerated))) fail('Successful job has inconsistent step facts.');
   return report;
 }
@@ -211,6 +254,24 @@ export function appendCheckEvidenceAccess(doc, parent, { observed, run, current,
     }
     const report = result.report, job = report.jobs[0];
     item(entry.output, 'p', `Trusted foreground job observation: ${job.outcome}. Retained output is publisher evidence, not independent execution verification.`);
+    let valuePreview = CHECK_LOG_PREVIEW_BYTES;
+    const renderValues = (parent, title, values, suffix) => {
+      if (!values?.length) return;
+      item(parent, 'h5', title);
+      for (const row of values) {
+        const size = row.value_hex.length / 2, preview = row.value_hex.slice(0, valuePreview * 2);
+        valuePreview -= preview.length / 2;
+        item(parent, 'p', `${row.name} · ${size} bytes`);
+        item(parent, 'pre', size ? (preview ? displayBytes(preview) : '(preview budget exhausted)') : '(empty value)');
+        if (preview.length < row.value_hex.length) item(parent, 'p', 'Output value preview clipped. Download preserves its complete retained bytes.');
+        entry.exports.push(button(parent, `Download ${suffix} output ${row.name}`, () => void run('export', async () => {
+          requireEntry(entry);
+          download(`${entry.filename}-${suffix.replaceAll(' ', '-')}-output-${row.name}.txt`, unhex(row.value_hex, 8192), 'application/octet-stream');
+          status('Downloaded the exact output value from this check evidence.');
+        })));
+      }
+    };
+    renderValues(entry.output, 'Exported job values', job.output_values, 'job');
     if (job.failure) item(entry.output, 'pre', `Job failure: ${job.failure.detail}\nWorkspace retained: ${job.failure.workspace_retained}`);
     if (!job.steps.length) item(entry.output, 'p', 'No step output is recorded for this job.');
     for (const step of job.steps) {
@@ -220,6 +281,10 @@ export function appendCheckEvidenceAccess(doc, parent, { observed, run, current,
         ? 'The workflow explicitly permits this ordinary command failure. The failed outcome and exit code remain recorded.'
         : 'The workflow enabled continue-on-error for this step. No failure was tolerated.');
       item(section, 'pre', `Exit: ${step.exit_code ?? '(not recorded)'} · elapsed: ${step.elapsed_millis} ms\nScript: ${step.script}\nWorkspace retained: ${step.workspace_retained}`);
+      if (step.step_id !== undefined && step.step_id !== null) {
+        item(section, 'p', `Output producer: ${step.step_id} · ${step.output_values.captured_bytes} captured bytes`);
+        renderValues(section, 'Named step values', step.output_values.values, `step ${step.index + 1}`);
+      }
       item(section, 'p', step.output_complete ? 'The observation marks this step output complete.'
         : 'INCOMPLETE OUTPUT: the observation did not capture all step output. A verified download preserves only the retained bytes.');
       for (const stream of ['stdout', 'stderr']) {

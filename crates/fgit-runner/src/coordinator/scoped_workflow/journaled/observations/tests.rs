@@ -76,6 +76,22 @@ fn produce_source(
     outcome: StepOutcome,
     workflow_source: &str,
 ) -> (CheckDeliveryBatch, TrustedWorkflowReceipt) {
+    let mut worker = Worker {
+        outcome,
+        begins: 0,
+        closes: 0,
+    };
+    let result = produce_with_worker(format, workflow_source, &mut worker);
+    assert!(worker.begins > 0);
+    assert_eq!(worker.begins, worker.closes);
+    result
+}
+
+pub(super) fn produce_with_worker(
+    format: bool,
+    workflow_source: &str,
+    worker: &mut impl WorkflowExecutor,
+) -> (CheckDeliveryBatch, TrustedWorkflowReceipt) {
     let mut c = WorkflowCoordinator::new(
         CoordinatorLimits::default(),
         ResourceCeilings::new(
@@ -113,21 +129,14 @@ fn produce_source(
             100,
         )
         .unwrap();
-    let mut worker = Worker {
-        outcome,
-        begins: 0,
-        closes: 0,
-    };
     let receipt = c
-        .execute_trusted_workflow(&mut prepared, &mut worker, 200, &|| true)
+        .execute_trusted_workflow(&mut prepared, worker, 200, &|| true)
         .unwrap()
         .clone();
-    assert!(worker.begins > 0);
-    assert_eq!(worker.begins, worker.closes);
     let batch = c.prepare_check_delivery(128, 1024 * 1024).unwrap().unwrap();
     (batch, receipt)
 }
-fn decode(bytes: &[u8]) -> Result<VerifiedLocalObservation, ObservationRefusal> {
+pub(super) fn decode(bytes: &[u8]) -> Result<VerifiedLocalObservation, ObservationRefusal> {
     decode_trusted_observation(
         bytes,
         Commitment::of_bytes(bytes),
@@ -162,7 +171,10 @@ pub(super) fn rebind_hash(
         .copy_from_slice(Commitment::of_bytes(bytes).digest().bytes().as_bytes());
     CheckDeliveryBatch::decode(&body).unwrap()
 }
-fn change_json(receipt: &TrustedWorkflowReceipt, change: impl FnOnce(String) -> String) -> Vec<u8> {
+pub(super) fn change_json(
+    receipt: &TrustedWorkflowReceipt,
+    change: impl FnOnce(String) -> String,
+) -> Vec<u8> {
     let mut frame = receipt.frame();
     let old = receipt.report().to_json();
     let start = frame.len() - old.len() - 8;

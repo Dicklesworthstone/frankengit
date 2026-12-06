@@ -1,6 +1,6 @@
 //! Literal process inputs, with explicit workflow/job/step inheritance.
 //! No host environment, secret lookup or executable interpolation participates.
-use super::{Node, Span, WorkflowRefusal, defaults::RunDefaults};
+use super::{NeedsOutputReference, Node, Span, WorkflowRefusal, defaults::RunDefaults};
 use std::collections::BTreeMap;
 
 pub const MAX_ENVIRONMENT_ENTRIES: usize = 64;
@@ -78,6 +78,7 @@ impl StepShell {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StepContext {
     environment: BTreeMap<String, String>,
+    needs_environment: BTreeMap<String, NeedsOutputReference>,
     working_directory: Option<String>,
     shell: Option<StepShell>,
 }
@@ -92,6 +93,8 @@ pub enum ContextRefusal {
     Bytes,
     WorkingDirectory,
     Shell,
+    OutputReference,
+    MissingOutput,
 }
 impl ContextRefusal {
     #[must_use]
@@ -113,6 +116,10 @@ impl ContextRefusal {
             Self::Shell => {
                 "one literal shell name, sh or bash, without a path, options or expressions"
             }
+            Self::OutputReference => {
+                "one whole-value needs.JOB.outputs.NAME reference from a declared direct dependency"
+            }
+            Self::MissingOutput => "an available output from a successful direct dependency",
         }
     }
 }
@@ -150,6 +157,7 @@ impl StepContext {
             .flatten();
         Ok(Self {
             environment: selected,
+            needs_environment: BTreeMap::new(),
             working_directory,
             shell: None,
         })
@@ -169,16 +177,72 @@ impl StepContext {
     pub const fn environment(&self) -> &BTreeMap<String, String> {
         &self.environment
     }
+    /// Bindings remain typed until the scheduler supplies successful predecessor outputs.
+    #[must_use]
+    pub const fn needs_environment(&self) -> &BTreeMap<String, NeedsOutputReference> {
+        &self.needs_environment
+    }
+
+    /// Materialize only the declared data bindings. Returned text is never parsed
+    /// as another expression or inserted into the executable script. The caller
+    /// must select only outputs from successful, settled direct dependencies.
+    pub fn resolve_outputs<'a>(
+        &self,
+        mut lookup: impl FnMut(&NeedsOutputReference) -> Option<&'a str>,
+    ) -> Result<Self, ContextRefusal> {
+        let mut result = self.clone();
+        let mut bytes = self
+            .environment
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum::<usize>();
+        if self
+            .environment
+            .len()
+            .saturating_add(self.needs_environment.len())
+            > MAX_ENVIRONMENT_ENTRIES
+        {
+            return Err(ContextRefusal::Entries);
+        }
+        for (name, reference) in &self.needs_environment {
+            let value = lookup(reference).ok_or(ContextRefusal::MissingOutput)?;
+            super::outputs::validate_output_value(value).map_err(|_| ContextRefusal::Value)?;
+            bytes = bytes
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .filter(|n| *n <= MAX_ENVIRONMENT_BYTES)
+                .ok_or(ContextRefusal::Bytes)?;
+            if result
+                .environment
+                .insert(name.clone(), value.to_owned())
+                .is_some()
+            {
+                return Err(ContextRefusal::DuplicateName);
+            }
+        }
+        result.needs_environment.clear();
+        Ok(result)
+    }
     #[must_use]
     pub fn working_directory(&self) -> Option<&str> {
         self.working_directory.as_deref()
     }
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.environment.is_empty() && self.working_directory.is_none() && self.shell.is_none()
+        self.environment.is_empty()
+            && self.needs_environment.is_empty()
+            && self.working_directory.is_none()
+            && self.shell.is_none()
     }
 }
 fn validate_entry(key: &str, value: &str) -> Result<(), ContextRefusal> {
+    validate_name(key)?;
+    if value.len() > MAX_ENVIRONMENT_VALUE_BYTES || value.contains('\0') || value.contains("${{") {
+        return Err(ContextRefusal::Value);
+    }
+    Ok(())
+}
+fn validate_name(key: &str) -> Result<(), ContextRefusal> {
     let mut chars = key.bytes();
     if key.len() > 64
         || !chars
@@ -199,9 +263,6 @@ fn validate_entry(key: &str, value: &str) -> Result<(), ContextRefusal> {
         )
     {
         return Err(ContextRefusal::ReservedName);
-    }
-    if value.len() > MAX_ENVIRONMENT_VALUE_BYTES || value.contains('\0') || value.contains("${{") {
-        return Err(ContextRefusal::Value);
     }
     Ok(())
 }
@@ -266,7 +327,13 @@ pub(super) fn lower_environment(
                     span: value.span(),
                 });
             };
-            validate_entry(name, text).map_err(|error| invalid(error, *span))?;
+            if text.contains("${{") && !matches!(scope, EnvironmentScope::Workflow) {
+                validate_name(name).map_err(|error| invalid(error, *span))?;
+                NeedsOutputReference::parse(text)
+                    .map_err(|_| invalid(ContextRefusal::OutputReference, value.span()))?;
+            } else {
+                validate_entry(name, text).map_err(|error| invalid(error, *span))?;
+            }
             bytes = bytes.saturating_add(name.len()).saturating_add(text.len());
             if bytes > MAX_ENVIRONMENT_BYTES {
                 return Err(WorkflowRefusal::LimitExceeded {
@@ -345,10 +412,12 @@ pub(super) fn inherit_environment(
 pub(super) fn lower(
     node: &Node,
     inherited: &Environment,
+    needs: &[String],
     defaults: RunDefaults<'_>,
     expanded_bytes: &mut usize,
 ) -> Result<StepContext, WorkflowRefusal> {
     let explicit = lower_environment(node, EnvironmentScope::Step)?;
+    validate_dependency_environment(&explicit, needs, node.span())?;
     let environment = inherit_environment(inherited, explicit, expanded_bytes, node.span())?;
     let working_directory = if let Some(cwd) = node.get("working-directory") {
         let Node::Scalar { value, .. } = cwd else {
@@ -376,11 +445,38 @@ pub(super) fn lower(
     } else {
         defaults.shell()
     };
+    let mut literals = BTreeMap::new();
+    let mut needs_environment = BTreeMap::new();
+    for (name, value) in environment {
+        if value.contains("${{") {
+            let reference = NeedsOutputReference::parse(&value)
+                .map_err(|_| invalid(ContextRefusal::OutputReference, node.span()))?;
+            needs_environment.insert(name, reference);
+        } else {
+            literals.insert(name, value);
+        }
+    }
     Ok(StepContext {
-        environment,
+        environment: literals,
+        needs_environment,
         working_directory,
         shell,
     })
+}
+
+pub(super) fn validate_dependency_environment(
+    environment: &Environment,
+    needs: &[String],
+    span: Span,
+) -> Result<(), WorkflowRefusal> {
+    for value in environment.values().filter(|value| value.contains("${{")) {
+        let reference = NeedsOutputReference::parse(value)
+            .map_err(|_| invalid(ContextRefusal::OutputReference, span))?;
+        if !needs.iter().any(|name| name == reference.job_id()) {
+            return Err(invalid(ContextRefusal::OutputReference, span));
+        }
+    }
+    Ok(())
 }
 const fn invalid(error: ContextRefusal, span: Span) -> WorkflowRefusal {
     WorkflowRefusal::Malformed {

@@ -93,6 +93,15 @@ literal-value validation and inheritance. Workflow-level values cannot reference
 a job's matrix, and partial interpolation such as `prefix-${{ matrix.name }}`
 refuses. See [native matrices](NATIVE_WORKFLOW_MATRICES.md).
 
+Job and step environment values also accept whole-value
+`${{ needs.JOB.outputs.NAME }}` references to declared outputs from direct,
+nonmatrix dependencies. The scheduler resolves these after the producer succeeds
+and completes cleanup, then applies the same entry and byte limits. The resulting
+text is literal data, even if it resembles another expression. Workflow-level
+environment declarations cannot use dependency outputs. See
+[native output values](NATIVE_WORKFLOW_OUTPUT_VALUES.md) for the producer syntax,
+missing-value behavior and durable evidence.
+
 Inherited copies also consume the existing 8 MiB conservative expanded-workflow
 allocation allowance, for both matrix and ordinary jobs. Source-node estimates,
 newly copied inherited names/values and entry overhead, and expanded dependencies

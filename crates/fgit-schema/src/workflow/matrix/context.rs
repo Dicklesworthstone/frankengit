@@ -25,6 +25,11 @@ pub(super) fn resolve(job: &mut Node, variables: &Variables) -> Result<(), Workf
 fn environment(node: &mut Node, variables: &Variables) -> Result<(), WorkflowRefusal> {
     if let Some(Node::Mapping { entries, .. }) = field(node, "env") {
         for (_, value, _) in entries {
+            if let Node::Scalar { value, .. } = value
+                && crate::workflow::NeedsOutputReference::parse(value).is_ok()
+            {
+                continue;
+            }
             scalar(value, variables)?;
         }
     }

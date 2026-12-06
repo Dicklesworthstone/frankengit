@@ -567,9 +567,12 @@ impl Drop for LogFixture {
 fn log_job() -> fgit_runner::workflow::JobReport {
     use fgit_runner::workflow::{JobOutcome, JobReport, StepOutcome, StepReport};
     JobReport {
+        output_values: None,
         id: "build".into(),
         outcome: JobOutcome::Failed,
         steps: vec![StepReport {
+            id: None,
+            outputs: None,
             index: 2,
             name: Some("binary diagnostic".into()),
             script: fgit_runner::Commitment::of_bytes(b"printf output; exit 7"),

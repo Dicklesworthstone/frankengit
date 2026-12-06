@@ -443,6 +443,14 @@ impl WorkflowCoordinator {
                 "a previous trusted workflow scope is unresolved".to_owned(),
             ));
         }
+        // Unsupported execution acquires no durable launch intent. Completed
+        // receipts above remain readable with an older executor, while a new
+        // attempt may retry here with an output-capable adapter before starting.
+        if prepared.plan.graph().has_output_values() && !executor.supports_output_values() {
+            return Err(CoordinatorRefusal::WorkflowRefusal(
+                crate::workflow::WorkflowError::UnsupportedOutputValues,
+            ));
+        }
         let launch_fenced = launch_custody.is_some();
         if let Some(adapter) = launch_custody.as_mut() {
             adapter
@@ -631,6 +639,21 @@ where
     }
     fn supports_step_shell(&self) -> bool {
         self.inner.supports_step_shell()
+    }
+    fn supports_output_values(&self) -> bool {
+        self.inner.supports_output_values()
+    }
+    fn execute_step_with_output_values(
+        &mut self,
+        index: usize,
+        script: &str,
+        context: &crate::workflow::StepContext,
+        limits: StepLimits,
+        capture: Option<crate::workflow::StepOutputCapture<'_>>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<crate::workflow::StepExecution, WorkerFailure> {
+        self.inner
+            .execute_step_with_output_values(index, script, context, limits, capture, live)
     }
     fn execute_step_with_context(
         &mut self,

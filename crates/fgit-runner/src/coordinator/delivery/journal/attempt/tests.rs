@@ -1,4 +1,6 @@
 //! Real file lifecycle tests and explicitly labelled executor fixtures.
+mod output_tests;
+
 use super::*;
 use crate::coordinator::PreparedTrustedWorkflow;
 use crate::coordinator::delivery::CheckDeliveryAcknowledgement;

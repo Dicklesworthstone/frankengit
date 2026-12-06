@@ -315,6 +315,17 @@ report formats; the new policy selects versioned graph and execution evidence.
 See [optional workflow steps](docs/NATIVE_WORKFLOW_CONTINUE_ON_ERROR.md) for
 conditions, exact recovery, checks and the unsupported job-level policy.
 
+### Native values between workflow jobs
+
+Named steps can write bounded `NAME=VALUE` records to their private `FGIT_OUTPUT`
+file. Jobs export selected values through `${{ steps.ID.outputs.NAME }}`, and
+direct dependents bind them into environment variables through
+`${{ needs.JOB.outputs.NAME }}`. Values remain literal data; a failed or missing
+producer cannot supply a dependency. Capture and exported values share the run's
+output budget, survive journal recovery, and appear in downloadable PR check
+evidence. See [workflow output values](docs/NATIVE_WORKFLOW_OUTPUT_VALUES.md) for
+an executable example, limits and the exact supported forms.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

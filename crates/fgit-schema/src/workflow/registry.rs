@@ -83,7 +83,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "job.env",
         status: ConstructStatus::Normalized,
-        reason: "validated literal job values override workflow defaults and lower into each effective step environment; whole-value matrix inputs are resolved before validation and inherited copies are bounded",
+        reason: "validated job values override workflow defaults; literal matrix inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation",
     },
     Construct {
         key: "job.environment",
@@ -102,8 +102,8 @@ pub static CONSTRUCTS: &[Construct] = &[
     },
     Construct {
         key: "job.outputs",
-        status: ConstructStatus::Unsupported,
-        reason: "output values come from expressions, and expressions are not evaluated by this lowering",
+        status: ConstructStatus::Normalized,
+        reason: "1..64 named exports bind whole-value steps.ID.outputs.NAME references to unique named steps; only successful contained observations supply bounded literal values and missing exports prevent success",
     },
     Construct {
         key: "job.permissions",
@@ -143,7 +143,12 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.env",
         status: ConstructStatus::Normalized,
-        reason: "validated step values override job and workflow defaults; effective literals are sorted and graph-bound; whole-value matrix inputs are supported, but secret imports, general expressions and reserved variables refuse",
+        reason: "validated step values override job and workflow defaults; literals and whole-value declared direct nonmatrix dependency outputs are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse",
+    },
+    Construct {
+        key: "step.id",
+        status: ConstructStatus::Normalized,
+        reason: "unique 1..64-byte ASCII identifiers name bounded native output producers within one job; identifiers grant no capability or success",
     },
     Construct {
         key: "step.if",

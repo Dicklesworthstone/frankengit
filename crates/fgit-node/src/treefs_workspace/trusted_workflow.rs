@@ -26,8 +26,9 @@ use fgit_runner::sparse_workspace::{
     HostRefusal, SharedInputCacheStats, SparseWorkspace, SparseWorkspacePlan,
 };
 use fgit_runner::workflow::{
-    StepLimits, StepObservation, WorkerFailure, WorkflowExecutor, WorkflowJob, WorkflowLimits,
-    WorkflowPlan, WorkflowReport, run_trusted_step_with_context,
+    StepExecution, StepLimits, StepObservation, StepOutputCapture, TrustedStepOutputFile,
+    WorkerFailure, WorkflowExecutor, WorkflowJob, WorkflowLimits, WorkflowPlan, WorkflowReport,
+    run_trusted_step_with_output_values,
 };
 use fgit_treefs::{
     BaseView, SparseEntryKind, SparseLimits, SparseManifest, TreeCapability, TreePath, WorkspaceId,
@@ -1126,6 +1127,9 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
     fn supports_step_shell(&self) -> bool {
         true
     }
+    fn supports_output_values(&self) -> bool {
+        true
+    }
     fn execute_step_with_context(
         &mut self,
         index: usize,
@@ -1134,6 +1138,26 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
         limits: StepLimits,
         live: &dyn Fn() -> bool,
     ) -> Result<StepObservation, WorkerFailure> {
+        self.execute_step_with_output_values(index, script, context, limits, None, live)
+            .map(|execution| execution.observation)
+    }
+    fn execute_step_with_output_values(
+        &mut self,
+        index: usize,
+        script: &str,
+        context: &fgit_runner::workflow::StepContext,
+        limits: StepLimits,
+        capture: Option<StepOutputCapture<'_>>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<StepExecution, WorkerFailure> {
+        if capture.as_ref().is_some_and(|capture| {
+            !fgit_schema::workflow::outputs::valid_output_identifier(capture.step_id)
+        }) {
+            return Err(WorkerFailure::new(
+                "invalid step output capture identity",
+                false,
+            ));
+        }
         let (workspace, _) = self
             .current
             .as_ref()
@@ -1150,18 +1174,28 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
                 .mode(0o600)
                 .open(&path)
                 .map_err(|e| WorkerFailure::new(format!("create capture: {e}"), false))?;
-            self.capture_paths.push(path);
-            Ok::<_, WorkerFailure>(file)
+            self.capture_paths.push(path.clone());
+            Ok::<_, WorkerFailure>((path, file))
         };
-        let stdout = open("stdout")?;
-        let stderr = open("stderr")?;
-        run_trusted_step_with_context(
+        let (_, stdout) = open("stdout")?;
+        let (_, stderr) = open("stderr")?;
+        let output = capture
+            .map(|capture| open("outputs").map(|(path, file)| (path, file, capture.max_bytes)))
+            .transpose()?;
+        run_trusted_step_with_output_values(
             &workspace.tool_directory(),
             script,
             context,
             limits,
             &stdout,
             &stderr,
+            output
+                .as_ref()
+                .map(|(path, file, max_bytes)| TrustedStepOutputFile {
+                    path,
+                    file,
+                    max_bytes: *max_bytes,
+                }),
             live,
         )
     }

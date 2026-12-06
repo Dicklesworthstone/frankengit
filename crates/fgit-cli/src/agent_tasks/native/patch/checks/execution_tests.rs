@@ -7,10 +7,13 @@ fn observed(outcome: StepOutcome, exit_code: Option<i32>) -> WorkflowReport {
         graph: Commitment::of_bytes(b"graph"),
         limits: WorkflowLimits::default(),
         jobs: vec![JobReport {
+            output_values: None,
             id: "check".into(),
             outcome: JobOutcome::Failed,
             failure: None,
             steps: vec![StepReport {
+                id: None,
+                outputs: None,
                 index: 0,
                 name: None,
                 script: Commitment::of_bytes(b"silent child"),
@@ -38,8 +41,14 @@ fn silent_reaped_timeouts_and_cancellations_never_claim_no_process_started() {
         assert_eq!(process_started(&report), None);
         assert_eq!(observed_process_value(&report), Value::Null);
     }
-    assert_eq!(process_started(&observed(StepOutcome::Succeeded, Some(0))), Some(true));
-    assert_eq!(process_started(&observed(StepOutcome::Failed, Some(7))), Some(true));
+    assert_eq!(
+        process_started(&observed(StepOutcome::Succeeded, Some(0))),
+        Some(true)
+    );
+    assert_eq!(
+        process_started(&observed(StepOutcome::Failed, Some(7))),
+        Some(true)
+    );
     let mut with_output = observed(StepOutcome::TimedOut, None);
     with_output.jobs[0].steps[0].observation.stdout = b"started".to_vec();
     assert_eq!(process_started(&with_output), Some(true));
@@ -59,7 +68,12 @@ fn only_verified_skipped_history_can_assert_no_attempted_process() {
 fn retained_root_parser_refuses_noncanonical_or_inexact_pins() {
     let value = "ab".repeat(32);
     assert_eq!(parse_root(&value).unwrap(), [0xab; 32]);
-    for invalid in [value.to_uppercase(), "0".repeat(63), "g".repeat(64), "00".repeat(33)] {
+    for invalid in [
+        value.to_uppercase(),
+        "0".repeat(63),
+        "g".repeat(64),
+        "00".repeat(33),
+    ] {
         assert!(parse_root(&invalid).is_err());
     }
 }

@@ -5,9 +5,66 @@ import { Transport } from '../../crates/fgit-node/src/smart_http/server/browser/
 import { CheckEvidenceClient, checkEvidenceReply, CHECK_EVIDENCE_LIMIT, CHECK_EVIDENCE_REPLY_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-check-evidence.mjs';
 import { options, json, webcrypto, deferred, data, row } from './pulls-fixtures.mjs';
 import { observation, checkLabel } from './pulls-checks-fixtures.mjs';
-import { evidenceFixture, evidenceToken, report, step, toleratedReport } from './pulls-checks-evidence-fixtures.mjs';
+import { evidenceFixture, evidenceToken, report, step, toleratedReport, outputReport } from './pulls-checks-evidence-fixtures.mjs';
 
 const validate = (fixture, reply = fixture.reply) => checkEvidenceReply(reply, 1, fixture.selected, fixture.check, webcrypto);
+
+test('schema four preserves exact named-step and exported literal values without changing the canonical conclusion', async () => {
+  for (const value of ['', 'π <script>literal</script> ${{ needs.fake.outputs.value }}', 'x'.repeat(8192)]) {
+    for (const conclusion of ['success', 'action_required']) {
+      const fixture = evidenceFixture({ report: outputReport(value), check: { conclusion } });
+      const before = structuredClone(fixture.reply), result = await validate(fixture);
+      assert.deepEqual(result.report, fixture.report); assert.deepEqual(Buffer.from(result.bytes), fixture.bytes);
+      assert.equal(result.check.conclusion, conclusion); assert.deepEqual(fixture.reply, before);
+    }
+  }
+});
+
+test('schema four rejects changed grammar, output identities, values and failed producer claims', async () => {
+  const mutations = [
+    r => { r.schema_version = 3; }, r => { r.schema_version = 5; },
+    r => { delete r.jobs[0].output_values; }, r => { delete r.jobs[0].steps[0].step_id; },
+    r => { delete r.jobs[0].steps[0].output_values; },
+    r => { r.jobs[0].steps[0].step_id = null; }, r => { r.jobs[0].steps[0].step_id = '1bad'; },
+    r => { r.jobs[0].steps[0].step_id = 'x'.repeat(65); },
+    r => { r.jobs[0].steps[0].output_values = null; },
+    r => { r.jobs[0].steps[0].output_values.values = null; },
+    r => { r.jobs[0].steps[0].output_values.captured_bytes = 65537; },
+    r => { r.jobs[0].steps[0].output_values.captured_bytes = 0; },
+    r => { r.jobs[0].steps[0].output_values.values[0].value_hex = 'ff'; },
+    r => { r.jobs[0].output_values[0].value_hex = '00'; },
+    r => { r.jobs[0].output_values[0].value_hex = '00'.repeat(8193); },
+    r => { r.jobs[0].output_values[0].name = 'invalid.name'; },
+    r => { r.jobs[0].output_values.push(structuredClone(r.jobs[0].output_values[0])); },
+    r => { r.jobs[0].steps.push({ ...structuredClone(r.jobs[0].steps[0]), index: 1 }); },
+    r => { r.jobs[0].steps[0].outcome = 'failed'; r.jobs[0].steps[0].exit_code = 1;
+      r.jobs[0].steps[0].continue_on_error = r.jobs[0].steps[0].outcome_tolerated = true; },
+    r => { r.succeeded = false; r.jobs[0].outcome = 'refused'; },
+    r => { r.jobs[0].output_values = null; r.jobs[0].steps[0].step_id = null; r.jobs[0].steps[0].output_values = null; },
+  ];
+  for (const mutate of mutations) {
+    const recorded = outputReport(); mutate(recorded);
+    await assert.rejects(validate(evidenceFixture({ report: recorded, check: { conclusion: 'action_required' } })), undefined, mutate.toString());
+  }
+});
+
+test('schema four counts capture and exported copies in one cumulative output allowance', async () => {
+  const recorded = outputReport('v1'), job = recorded.jobs[0], first = job.steps[0];
+  const cost = (first.stdout_hex.length + first.stderr_hex.length) / 2 + first.output_values.captured_bytes + 'release'.length + 2;
+  recorded.total_output_bytes = cost;
+  assert.equal((await validate(evidenceFixture({ report: recorded, check: { conclusion: 'success' } }))).report.total_output_bytes, cost);
+  recorded.total_output_bytes -= 1;
+  await assert.rejects(validate(evidenceFixture({ report: recorded, check: { conclusion: 'success' } })), /budget/);
+});
+
+test('schema four retains failed capture cost and empty skipped-job maps without inventing values', async () => {
+  const recorded = outputReport('unused'), job = recorded.jobs[0], first = job.steps[0];
+  recorded.succeeded = false; job.outcome = 'failed'; job.output_values = [];
+  first.outcome = 'failed'; first.exit_code = 1; first.output_values.values = [];
+  assert.equal((await validate(evidenceFixture({ report: recorded }))).report.jobs[0].steps[0].output_values.captured_bytes, 15);
+  job.outcome = 'skipped'; job.steps = [];
+  assert.deepEqual((await validate(evidenceFixture({ report: recorded, check: { conclusion: 'action_required' } }))).report.jobs[0].output_values, []);
+});
 const LEGACY_SHELL = { shell: '/bin/sh', shell_flags: ['-eu', '-c'] };
 const SH = { shell: '/bin/sh', shell_flags: ['-e', '-c'] };
 const BASH = { shell: '/bin/bash', shell_flags: ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c'] };

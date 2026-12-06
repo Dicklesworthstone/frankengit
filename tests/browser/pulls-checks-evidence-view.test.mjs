@@ -7,7 +7,7 @@ import { mountPulls } from '../../crates/fgit-node/src/smart_http/server/browser
 import { CHECK_LOG_PREVIEW_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-check-evidence.mjs';
 import { token, page, json, webcrypto, deferred } from './pulls-fixtures.mjs';
 import { checks, checkLabel } from './pulls-checks-fixtures.mjs';
-import { evidenceFixture, evidenceToken, report, step, toleratedReport } from './pulls-checks-evidence-fixtures.mjs';
+import { evidenceFixture, evidenceToken, report, step, toleratedReport, outputReport } from './pulls-checks-evidence-fixtures.mjs';
 
 const root = '../../crates/fgit-node/src/smart_http/server/browser/';
 const html = readFileSync(new URL(`${root}pulls.html`, import.meta.url), 'utf8');
@@ -95,6 +95,23 @@ test('tolerated failure stays visible beside a successful canonical check and ex
   click(h.nodes.selected, 'Download step 1 stderr'); await settled();
   assert.deepEqual(h.downloads[0].bytes, Buffer.from(fixture.report.jobs[0].steps[0].stderr_hex, 'hex'));
   assert.equal(h.nodes['merge-stage'].disabled, true);
+});
+
+test('named outputs render as literal evidence and scoped downloads preserve exact UTF-8 bytes', async () => {
+  const value = 'π <script>literal</script> ${{ not_code }}', fixture = evidenceFixture({ report: outputReport(value), check: { conclusion: 'success' } });
+  const h = harness(fixture); await h.open(); await h.load(); await h.connectEvidence(); await h.loadEvidence();
+  assert.match(h.nodes.selected.textContent, /Exported job values/);
+  assert.match(h.nodes.selected.textContent, /Named step values/);
+  assert.match(h.nodes.selected.textContent, /Output producer: emit/);
+  assert.match(h.nodes.selected.textContent, /<script>literal<\/script>/);
+  click(h.nodes.selected, 'Download job output release'); await settled();
+  const old = click(h.nodes.selected, 'Download step 1 output version'); await settled();
+  assert.equal(h.downloads.length, 2);
+  for (const download of h.downloads) assert.deepEqual(download.bytes, Buffer.from(value));
+  assert.equal(h.nodes['merge-stage'].disabled, true); assert.equal(h.app.client.pending, null);
+  click(h.nodes.selected, 'Disconnect evidence'); await settled();
+  old.fire('click'); await settled(); assert.equal(h.downloads.length, 2);
+  assert.doesNotMatch(h.nodes.selected.textContent, /Output producer: emit/);
 });
 
 test('preview clipping and incomplete capture stay distinct while stream download preserves retained bytes', async () => {

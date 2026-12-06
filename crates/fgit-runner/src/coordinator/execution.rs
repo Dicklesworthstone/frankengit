@@ -35,6 +35,17 @@ pub(super) fn lower_command(
             WorkflowError::UnsupportedRunner(job.runs_on.clone()),
         ));
     }
+    if !job.outputs.is_empty()
+        || job
+            .steps
+            .iter()
+            .any(|step| step.id.is_some() || !step.context.needs_environment().is_empty())
+    {
+        return Err(unsupported(
+            job,
+            "output values require the job-scoped workflow executor",
+        ));
+    }
     if job
         .matrix
         .as_ref()

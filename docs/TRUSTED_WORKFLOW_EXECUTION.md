@@ -145,6 +145,16 @@ named explicitly in trusted scripts. Captures are private, file-backed streams;
 the retained-output bounds are **not** enforced OS disk/CPU/memory/network quotas.
 A killed/reaped direct child is not proof that all descendants are gone.
 
+## Passing computed values between jobs
+
+Named steps receive a fresh private `FGIT_OUTPUT` file for bounded UTF-8
+`NAME=VALUE` records. A job explicitly exports selected step values, and a direct
+dependent job can bind those values into its environment. Only successful,
+settled producers supply data. Raw capture and exported copies share the existing
+run output allowance, and exact values survive retained reports and recovery.
+See [native workflow output values](NATIVE_WORKFLOW_OUTPUT_VALUES.md) for source
+syntax, failure behavior and the PR evidence view.
+
 ## Retaining selected output files
 
 Canonical run and event-matched dispatch can retain exact regular output files

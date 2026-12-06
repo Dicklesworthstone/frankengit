@@ -280,6 +280,30 @@ fn optional_failure_policy_is_refused_before_command_only_admission() {
 }
 
 #[test]
+fn output_values_are_refused_before_command_only_admission() {
+    let source = "name: output\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    outputs:\n      value: '${{ steps.emit.outputs.value }}'\n    steps:\n      - id: emit\n        run: true\n";
+    for text in [
+        source.to_owned(),
+        source.replace(
+            "    outputs:\n      value: '${{ steps.emit.outputs.value }}'\n",
+            "",
+        ),
+    ] {
+        let mut c = coordinator();
+        assert!(
+            matches!(enqueue(&mut c, compile(&text, &Limits::default()).unwrap()),
+            Err(CoordinatorRefusal::UnsupportedExecution { reason, .. })
+            if reason == "output values require the job-scoped workflow executor")
+        );
+        assert!(c.active_runs.is_empty());
+        assert!(c.idempotency_map.is_empty());
+        assert!(c.outbox_facts.is_empty());
+        assert_eq!(c.obligations, ObligationSummary::default());
+        assert!(enqueue(&mut c, graph("echo build")).is_ok());
+    }
+}
+
+#[test]
 fn invalid_inputs_do_not_start_jobs_issue_secrets_or_leak_slots() {
     let mut c = coordinator();
     let run = enqueue(&mut c, graph("echo building")).unwrap();
