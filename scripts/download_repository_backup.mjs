@@ -20,6 +20,7 @@ export const DOWNLOAD_USAGE = `Usage: node scripts/download_repository_backup.mj
   --witness DIRECTORY            Existing independently retained checkpoint witness
   --ca-file CERTIFICATE_PEM       Optional independently selected TLS CA certificate
   --checkpoint APPROVAL_SHA256 TRUSTED_KEY_ID   Constrain an exact original intent
+  --max-objects N --max-blob-bytes N   Native verification limits for paired transfers
   --max-archive-bytes N           Per-archive ceiling (default 1 GiB, max 1 TiB)
   --max-total-read-bytes N        Network and publication payload-read ceiling
   --timeout-secs N                One deadline across all phases (1..3600)
@@ -74,12 +75,14 @@ export function downloadArguments(args) {
       result.checkpoint = repositoryBackupReplicationCheckpoint({ approval_sha256: value(++at), trusted_key_id: value(++at) }); continue;
     }
     if (!Object.hasOwn(fields, flag) && !Object.hasOwn(policyFields, flag)
-      && !['--max-archive-bytes', '--max-total-read-bytes', '--timeout-secs', '--expected-lfs-sha256',
+      && !['--max-objects', '--max-blob-bytes', '--max-archive-bytes', '--max-total-read-bytes', '--timeout-secs', '--expected-lfs-sha256',
         '--expected-lfs-bytes', '--verification-instance', '--max-requests'].includes(flag)) fail('backup_download_unknown_option');
     const text = value(++at);
     if (flag === '--fg') result.fg = backupPath(text);
     else if (Object.hasOwn(fields, flag)) result[fields[flag]] = resolve(backupPath(text));
     else if (Object.hasOwn(policyFields, flag)) result.policy[policyFields[flag]] = text;
+    else if (flag === '--max-objects') result.maximumObjects = Number(backupDecimal(text, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') result.maximumBlobBytes = Number(backupDecimal(text, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--expected-lfs-sha256') result.expectedLfsSha256 = backupLfsSha256(text);
     else if (flag === '--expected-lfs-bytes') result.expectedLfsBytes = backupDecimal(text, BigInt(BACKUP_LIMITS.maximumArchiveBytes));
     else if (flag === '--verification-instance') result.verificationInstance = backupDecimal(text, 9223372036854775807n);
@@ -95,6 +98,7 @@ export function downloadArguments(args) {
     if (paired.some(name => result[name] === undefined)) fail('backup_lfs_pair_required');
     if (!isAbsolute(result.fg)) fail('backup_absolute_fg_required');
   } else {
+    if (result.maximumObjects !== undefined || result.maximumBlobBytes !== undefined) fail('backup_lfs_pair_required');
     if (result.maximumRequests !== undefined) fail('backup_download_inapplicable_request_limit');
     if (result.maximumTotalBytes > (MAX_DOWNLOAD_SOURCES + 3) * BACKUP_LIMITS.maximumArchiveBytes) fail('backup_invalid_decimal');
   }

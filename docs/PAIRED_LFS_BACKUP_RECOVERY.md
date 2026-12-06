@@ -13,6 +13,12 @@ an independently retained whole-file SHA-256 pin. An approval alone does not
 assert that an LFS companion exists, and this does not introduce a signed-pair
 format or change the existing source-only approval schema.
 
+For a large inventory, pass the same explicit `--max-objects` and
+`--max-blob-bytes` limits to signed export, paired replication or HTTPS
+upload/download, and restore. Native verification checks the signed source and
+the LFS inventory at each handoff. Each inventory defaults to 100,000 objects
+and can be raised to 1,000,000. Transfer byte budgets still apply independently.
+
 ## Recover damaged Git pointer storage before approval
 
 The native exporter can combine an independently pinned ancestor donor with

@@ -269,6 +269,8 @@ test('paired target identities are distinct and v1 job target grammar remains so
 });
 test('paired CLI grammar keeps all companion, trust and native requirements explicit', async t => {
   const f = await fixture(t), parsed = uploadArguments(f.args); assert.equal(parsed.expectedLfsSha256, sha(LFS));
+  const limits = uploadArguments([...f.args, '--max-objects', '100001', '--max-blob-bytes', '2147483648']);
+  assert.equal(limits.maximumObjects, 100001); assert.equal(limits.maximumBlobBytes, 2147483648);
   assert.equal(parsed.lfsArchive, f.options.lfsArchive); assert.equal(parsed.trustedLocal, true);
   for (const flag of ['--expected-lfs-sha256', '--lfs-archive', '--fg', '--verification-instance', '--trusted-local']) {
     const args = f.args.slice(), at = args.indexOf(flag); args.splice(at, flag === '--trusted-local' ? 1 : 2);

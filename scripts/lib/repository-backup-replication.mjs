@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { open, lstat, realpath, link, unlink } from 'node:fs/promises';
 import { join, resolve, isAbsolute, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl,
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, readBackupControl,
   publishBackupControl, exact } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { repositoryBackupCandidates, selectRepositoryBackup } from './repository-backup-selection.mjs';
@@ -31,10 +31,11 @@ export function repositoryBackupReplicationCheckpoint(value) {
 
 export function repositoryBackupReplicationOptions(value) {
   const keys = ['candidates', 'trustKey', 'policy', 'destination', 'maximumBytes',
-    'maximumTotalBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
+    'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
     'lfsArchive', 'expectedLfsSha256', 'fg', 'verificationInstance', 'trustedLocal'];
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replication_options');
+  checkBackupInventoryLimits(value);
   const checkpoint = repositoryBackupReplicationCheckpoint(value.checkpoint);
   const candidates = repositoryBackupCandidates(value.candidates), policy = backupPolicy(value.policy);
   const trustKey = resolve(backupPath(value.trustKey)), destination = resolve(backupPath(value.destination));
@@ -45,10 +46,11 @@ export function repositoryBackupReplicationOptions(value) {
     if (value.trustedLocal !== true) fail('backup_explicit_local_operation_required');
     const fg = backupPath(value.fg);
     if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
-    companion = { lfsArchive: resolve(backupPath(value.lfsArchive)),
+    companion = { maximumObjects: value.maximumObjects, maximumBlobBytes: value.maximumBlobBytes,
+      lfsArchive: resolve(backupPath(value.lfsArchive)),
       expectedLfsSha256: backupLfsSha256(value.expectedLfsSha256), fg,
       verificationInstance: backupDecimal(value.verificationInstance, 9223372036854775807n), trustedLocal: true };
-  } else if (['fg', 'verificationInstance', 'trustedLocal'].some(key => value[key] !== undefined)) {
+  } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(key => value[key] !== undefined)) {
     fail('backup_replication_inapplicable_native_option');
   }
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs,
@@ -314,6 +316,7 @@ export async function replicateRepositoryBackup(raw) {
       const preflight = await runApprovedRepositoryBackup({ operation: 'verify', fg: options.fg,
         input: selected.report.selected.input, approval: selected.report.selected.approval,
         trustKey: options.trustKey, policy: options.policy, verificationInstance: options.verificationInstance,
+        maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
         trustedLocal: true, lfsArchive: options.lfsArchive, expectedLfsSha256: options.expectedLfsSha256,
         checkpoint: selected.report.checkpoint, maximumBytes: live.maximumBytes,
         timeoutMs: live.remaining(), signal: live.signal,

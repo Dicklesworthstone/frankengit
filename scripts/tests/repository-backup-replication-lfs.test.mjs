@@ -248,6 +248,8 @@ test('paired CLI grammar and output retain companion recovery pins', async t => 
     '--replica-directory', o.destination, ...Object.entries(o.policy).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value]),
     '--lfs-archive', o.lfsArchive, '--expected-lfs-sha256', o.expectedLfsSha256,
     '--fg', o.fg, '--trusted-local', '--verification-instance', o.verificationInstance];
+  const limits = replicationArguments([...args, '--max-objects', '100001', '--max-blob-bytes', '2147483648']);
+  assert.equal(limits.maximumObjects, 100001); assert.equal(limits.maximumBlobBytes, 2147483648);
   assert.equal(replicationArguments(args).expectedLfsSha256, sha(LFS));
   assert.throws(() => replicationArguments([...args, '--lfs-archive', o.lfsArchive]), { code: 'backup_duplicate_option' });
   const output = { text: '', write(text, done) { this.text += text; done(); } };

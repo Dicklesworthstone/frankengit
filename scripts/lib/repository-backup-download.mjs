@@ -6,7 +6,7 @@ import { constants } from 'node:fs';
 import { open, lstat, realpath, unlink, mkdtemp, rmdir } from 'node:fs/promises';
 import { resolve, join, dirname, isAbsolute, sep } from 'node:path';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl } from './repository-backup-io.mjs';
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, readBackupControl } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
 import { backupLfsSha256 } from './repository-backup-lfs.mjs';
@@ -36,7 +36,7 @@ function networkFailure(error) {
 }
 export function repositoryBackupDownloadOptions(raw) {
   const allowed = ['sources', 'approval', 'trustKey', 'policy', 'destination', 'caFile', 'checkpoint',
-    'maximumBytes', 'maximumTotalBytes', 'timeoutMs', 'signal', 'now', 'onProgress',
+    'maximumBytes', 'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'now', 'onProgress',
     'lfsSources', 'expectedLfsSha256', 'expectedLfsBytes', 'fg', 'verificationInstance', 'trustedLocal', 'maximumRequests'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
     || Object.keys(raw).some(k => !allowed.includes(k))) fail('backup_invalid_download_options');
@@ -55,6 +55,7 @@ export function repositoryBackupDownloadOptions(raw) {
       seen.add(url.href); return Object.freeze({ url: url.href, source_sha256: hash(url.href) });
     });
   };
+  checkBackupInventoryLimits(raw);
   const sources = urls(raw.sources);
   const pairFields = ['lfsSources', 'expectedLfsSha256', 'expectedLfsBytes', 'fg', 'verificationInstance', 'trustedLocal'];
   const paired = pairFields.some(name => raw[name] !== undefined);
@@ -67,10 +68,12 @@ export function repositoryBackupDownloadOptions(raw) {
     const lfsSources = urls(raw.lfsSources);
     const maximumRequests = raw.maximumRequests ?? sources.length + lfsSources.length;
     if (!Number.isSafeInteger(maximumRequests) || maximumRequests < 1 || maximumRequests > MAX_PAIRED_DOWNLOAD_REQUESTS) fail('backup_download_request_limit');
-    companion = { lfsSources: Object.freeze(lfsSources), expectedLfsSha256: backupLfsSha256(raw.expectedLfsSha256),
+    companion = { maximumObjects: raw.maximumObjects, maximumBlobBytes: raw.maximumBlobBytes,
+      lfsSources: Object.freeze(lfsSources), expectedLfsSha256: backupLfsSha256(raw.expectedLfsSha256),
       expectedLfsBytes: backupDecimal(raw.expectedLfsBytes, BigInt(BACKUP_LIMITS.maximumArchiveBytes)),
       fg, verificationInstance: backupDecimal(raw.verificationInstance, 9223372036854775807n), trustedLocal: true, maximumRequests };
-  } else if (raw.maximumRequests !== undefined) fail('backup_download_inapplicable_request_limit');
+  } else if (raw.maximumObjects !== undefined || raw.maximumBlobBytes !== undefined) fail('backup_lfs_pair_required');
+  else if (raw.maximumRequests !== undefined) fail('backup_download_inapplicable_request_limit');
   const paths = Object.fromEntries(['approval', 'trustKey', 'destination'].map(k => [k, resolve(backupPath(raw[k]))]));
   if (raw.caFile !== undefined) paths.caFile = resolve(backupPath(raw.caFile));
   for (const path of Object.values(paths)) backupPath(path);
@@ -447,6 +450,7 @@ async function downloadRepositoryBackupPair(options, live) {
     completed = await replicateRepositoryBackup({ candidates: [{ input: source.path, approval: options.approval }],
       trustKey: options.trustKey, policy: options.policy, destination: canonical, checkpoint,
       lfsArchive: companion.path, expectedLfsSha256: lfs.sha256, fg: options.fg,
+      maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
       verificationInstance: options.verificationInstance, trustedLocal: true,
       maximumBytes: live.maximumBytes, maximumTotalBytes: Math.min(options.maximumTotalBytes - total, BACKUP_LIMITS.maximumArchiveBytes * 8),
       timeoutMs: live.remaining(), signal: live.signal, ...(options.now === undefined ? {} : { now: options.now }),

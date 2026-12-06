@@ -5,7 +5,7 @@ import { open, lstat, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, isAbsolute } from 'node:path';
 import { createHash, X509Certificate } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, exact, readBackupControl,
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, exact, readBackupControl,
   hashRepositoryBackup } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
@@ -47,18 +47,20 @@ export function repositoryBackupUploadTarget(raw, includeLfs = false) {
 }
 export function repositoryBackupUploadOptions(raw) {
   const allowed = ['input', 'approval', 'trustKey', 'policy', 'target', 'caFile', 'checkpoint',
-    'maximumBytes', 'maximumTotalBytes', 'timeoutMs', 'signal', 'now', 'onProgress',
+    'maximumBytes', 'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'now', 'onProgress',
     'lfsArchive', 'expectedLfsSha256', 'fg', 'verificationInstance', 'trustedLocal'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('backup_upload_options');
+  checkBackupInventoryLimits(raw);
   if ((raw.lfsArchive !== undefined) !== (raw.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
   let paired;
   if (raw.lfsArchive !== undefined) {
     if (raw.trustedLocal !== true) fail('backup_explicit_local_operation_required');
     const fg = backupPath(raw.fg);
     if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
-    paired = { lfsArchive: resolve(backupPath(raw.lfsArchive)), expectedLfsSha256: backupLfsSha256(raw.expectedLfsSha256),
+    paired = { maximumObjects: raw.maximumObjects, maximumBlobBytes: raw.maximumBlobBytes,
+      lfsArchive: resolve(backupPath(raw.lfsArchive)), expectedLfsSha256: backupLfsSha256(raw.expectedLfsSha256),
       fg, verificationInstance: backupDecimal(raw.verificationInstance, 9223372036854775807n), trustedLocal: true };
-  } else if (['fg', 'verificationInstance', 'trustedLocal'].some(k => raw[k] !== undefined)) fail('backup_lfs_pair_required');
+  } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(k => raw[k] !== undefined)) fail('backup_lfs_pair_required');
   const target = repositoryBackupUploadTarget(raw.target, Boolean(paired));
   const paths = Object.fromEntries(['input', 'approval', 'trustKey'].map(k => [k, resolve(backupPath(raw[k]))]));
   if (raw.caFile !== undefined) paths.caFile = resolve(backupPath(raw.caFile));
@@ -282,6 +284,7 @@ export async function uploadRepositoryBackup(raw) {
       const verified = await runApprovedRepositoryBackup({ operation: 'verify', fg: options.fg, input: options.input,
         approval: options.approval, trustKey: options.trustKey, policy: options.policy, checkpoint,
         lfsArchive: options.lfsArchive, expectedLfsSha256: options.expectedLfsSha256,
+        maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
         verificationInstance: options.verificationInstance, trustedLocal: true,
         maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal });
       native = verified.native; checkBackupLfsArtifact(lfsArtifact, native.lfs_companion);
