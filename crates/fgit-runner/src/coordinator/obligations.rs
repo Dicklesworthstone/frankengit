@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use fgit_crypto::sha256_digest;
+use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_resource::kinds::{
     DownstreamAck, EffectDispatched, MaterializerProfile, OutboxDispatch, OutboxEffectPermit,
     RunnerAbortReason, RunnerNotStarted, RunnerRequest, RunnerSlot, SecretAbortReason,
@@ -22,8 +22,8 @@ use fgit_resource::{
     RegionCloseOutcome, RegionId, ReservedObligation, ResourceVector,
 };
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, EvidenceRecordId, GenerationId,
-    GitOid, RepositoryCommitId,
+    CANONICAL_CODEC_VERSION, DigestBytes, EvidenceRecordId, GenerationId, GitOid,
+    RepositoryCommitId,
 };
 
 use super::delivery::CheckDeliveryRefusal;
@@ -61,7 +61,7 @@ fn derived_generation_id(tag: Commitment, seq: u64) -> GenerationId {
     bytes.extend_from_slice(&seq.to_be_bytes());
     let digest = sha256_digest(&bytes);
     GenerationId::from_digest(
-        DigestAlgorithmId::try_new(2).expect("SHA-256 algorithm code point is nonzero"),
+        DigestAlgorithm::Sha256.id(),
         CANONICAL_CODEC_VERSION,
         DigestBytes::try_new(&digest).expect("SHA-256 digest is 32 bytes"),
     )
@@ -74,7 +74,7 @@ fn derived_evidence_id(tag: Commitment, seq: u64) -> EvidenceRecordId {
     bytes.extend_from_slice(&seq.to_be_bytes());
     let digest = sha256_digest(&bytes);
     EvidenceRecordId::from_digest(
-        DigestAlgorithmId::try_new(2).expect("SHA-256 algorithm code point is nonzero"),
+        DigestAlgorithm::Sha256.id(),
         CANONICAL_CODEC_VERSION,
         DigestBytes::try_new(&digest).expect("SHA-256 digest is 32 bytes"),
     )
@@ -338,6 +338,11 @@ impl CoordinatorObligationLedger {
         });
         self.summary.workflow_scopes_closed += 1;
         Ok(())
+    }
+
+    pub(super) fn can_emit_check_publications(&self, count: usize) -> bool {
+        let needed = u64::try_from(count).unwrap_or(u64::MAX);
+        self.ledger().snapshot().available().get(Grade::EgressBytes) >= needed
     }
 
     pub(super) fn emit_check_publication(

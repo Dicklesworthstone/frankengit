@@ -183,7 +183,7 @@ impl Prepared {
             // closing the coordinator's region ledger.
             let _ = self.coordinator.close_region();
         } else {
-            self.coordinator.close_region().map_err(|e| {
+            let _quiescence = self.coordinator.close_region().map_err(|e| {
                 refused(format!(
                     "workflow coordinator region did not reach quiescence: {e}"
                 ))

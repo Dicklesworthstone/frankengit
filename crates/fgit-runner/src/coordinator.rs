@@ -653,6 +653,11 @@ impl WorkflowCoordinator {
             &trigger_ctx.trigger_name,
             sequence,
         );
+        if !self.ledger.can_emit_check_publications(graph.jobs.len()) {
+            return Err(CoordinatorRefusal::ObligationLeak(
+                "insufficient outbox permit capacity to enqueue workflow run".to_owned(),
+            ));
+        }
         let attempt_id = AttemptId::derive(run_id, 1);
         self.enqueue_concurrency_group(tenant, repository, run_id, &trigger_ctx);
         let concurrency_group = trigger_ctx
