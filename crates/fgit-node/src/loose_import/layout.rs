@@ -9,17 +9,41 @@ use std::path::Component;
 
 use super::object_dirs::ObjectDirectories;
 use super::source_io::{
-    BoundedInputClass, io_refusal, path_metadata, read_head_target, read_regular_bounded,
+    BoundedInputClass, io_refusal, path_metadata, read_regular_bounded, read_source_head,
     read_source_refs, read_worktree_refs, require_directory,
 };
 use super::{
     BTreeMap, GitHashAlgorithm, GitOid, ImportControl, LooseGitImportRefusal, Path, PathBuf,
     RefName, fs,
 };
-use fgit_admission::CanonicalRefState;
 
 const MAX_DIRECTORY_CONTROL_BYTES: u64 = 16 * 1024;
 const MAX_DIRECTORY_COMPONENTS: usize = 256;
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SourceHead {
+    Branch(RefName),
+    Detached(GitOid),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct SourceSnapshot {
+    pub(super) refs: BTreeMap<RefName, GitOid>,
+    pub(super) head: SourceHead,
+}
+
+impl SourceSnapshot {
+    pub(super) fn lookup(&self, name: &RefName) -> Option<GitOid> {
+        if name.as_bytes() == b"HEAD" {
+            match &self.head {
+                SourceHead::Branch(target) => self.refs.get(target).copied(),
+                SourceHead::Detached(oid) => Some(*oid),
+            }
+        } else {
+            self.refs.get(name).copied()
+        }
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct SourceLayout {
@@ -128,11 +152,16 @@ impl SourceLayout {
         &self.object_directories
     }
 
-    pub(super) fn read_head(
+    pub(super) fn read_snapshot(
         &self,
+        format: GitHashAlgorithm,
+        max_refs: usize,
         control: &ImportControl<'_>,
-    ) -> Result<RefName, LooseGitImportRefusal> {
-        read_head_target(self.git_directory(), control)
+    ) -> Result<SourceSnapshot, LooseGitImportRefusal> {
+        Ok(SourceSnapshot {
+            refs: self.read_refs(format, max_refs, control)?,
+            head: read_source_head(self.git_directory(), format, control)?,
+        })
     }
 
     pub(super) fn read_refs(
@@ -160,17 +189,14 @@ impl SourceLayout {
         &self,
         format: GitHashAlgorithm,
         max_refs: usize,
-        refs: &CanonicalRefState,
+        snapshot: &SourceSnapshot,
         control: &ImportControl<'_>,
     ) -> Result<(), LooseGitImportRefusal> {
         // Check the original controls before rediscovery could follow a newly
         // introduced alternate. The live handles also detect inode replacement.
         self.object_directories.revalidate(control)?;
         let observed = Self::resolve(&self.source, control)?;
-        if observed != *self
-            || Some(&observed.read_head(control)?) != refs.head_target()
-            || observed.read_refs(format, max_refs, control)? != *refs.refs()
-        {
+        if observed != *self || observed.read_snapshot(format, max_refs, control)? != *snapshot {
             return Err(LooseGitImportRefusal::SourceLayoutChanged(Box::new(
                 self.source.clone(),
             )));

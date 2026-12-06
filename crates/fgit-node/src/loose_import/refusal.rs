@@ -141,12 +141,12 @@ pub enum LooseGitImportRefusal {
     SymbolicRefCycle(Box<PathBuf>),
     /// A symbolic-ref chain exceeds the independent alias-hop envelope.
     SymbolicRefDepthExceeded { path: Box<PathBuf>, limit: usize },
-    /// The source repository did not carry the required `HEAD` symbolic-ref
+    /// The source repository did not carry the required `HEAD`
     /// file. Import must not manufacture a default branch target.
     HeadMissing(Box<PathBuf>),
-    /// The source `HEAD` was direct rather than symbolic.
+    /// Initial import requires a symbolic branch HEAD.
     HeadNotSymbolic(Box<PathBuf>),
-    /// The source `HEAD` symbolic-ref line was ambiguous or malformed.
+    /// The source `HEAD` line contained a malformed branch target or object ID.
     HeadContents(Box<PathBuf>),
     /// The source `HEAD` symbolic ref named a namespace other than
     /// `refs/heads/*`.
@@ -387,7 +387,7 @@ impl Display for LooseGitImportRefusal {
             ),
             Self::HeadMissing(path) => write!(
                 formatter,
-                "loose import requires symbolic HEAD at {}",
+                "loose import requires HEAD at {}",
                 path.display()
             ),
             Self::HeadNotSymbolic(path) => write!(
@@ -397,7 +397,7 @@ impl Display for LooseGitImportRefusal {
             ),
             Self::HeadContents(path) => write!(
                 formatter,
-                "source HEAD {} does not contain one symbolic-ref target",
+                "source HEAD {} must contain one branch target or a direct nonzero native object ID",
                 path.display()
             ),
             Self::HeadTargetNotBranch(path) => write!(

@@ -68,7 +68,15 @@ the full ref-name bytes. It shares the same destination uniqueness rules as
 bounded to 1,024 bytes and must satisfy the native Git ref-name rules. This flag
 changes name encoding only; `OLD` is still `absent` or a native object ID.
 
-All source names must be complete `refs/` names. Destinations are restricted to
+A source can be a complete `refs/` name or the selected worktree's `HEAD`.
+For example, `--map HEAD refs/remotes/build/checkout absent` selects the
+checked-out commit even when a CI checkout has a detached HEAD. For an
+attached HEAD, fetch resolves its branch from the same ref snapshot as the
+other mappings. An unborn HEAD refuses the entire request if selected.
+A separate named ref can still be fetched. Mapping HEAD to a tag also requires
+a commit at HEAD.
+
+Destinations are restricted to
 `refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact: wildcard,
 prune and delete forms are not supported. Destination HEAD and all
 unmapped destination refs remain unchanged.

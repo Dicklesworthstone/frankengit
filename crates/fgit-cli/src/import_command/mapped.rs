@@ -12,8 +12,8 @@ pub(super) fn push(
     }
     let source = name(&fields[0], hexadecimal)?;
     let destination = name(&fields[1], hexadecimal)?;
-    if !source.as_bytes().starts_with(b"refs/") {
-        return Err("fetch source must be a complete refs/ name".into());
+    if source.as_bytes() != b"HEAD" && !source.as_bytes().starts_with(b"refs/") {
+        return Err("fetch source must be HEAD or a complete refs/ name".into());
     }
     if ![b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
         .iter()
@@ -91,7 +91,12 @@ fn name(value: &str, hexadecimal: bool) -> Result<RefName, String> {
     if bytes.len() > 1024 {
         return Err("mapped ref exceeds 1024 bytes".into());
     }
-    RefName::try_new(&bytes).map_err(|_| "invalid complete reference name".into())
+    if bytes == b"HEAD" {
+        RefName::try_new_one_level(&bytes)
+    } else {
+        RefName::try_new(&bytes)
+    }
+    .map_err(|_| "invalid complete reference name".into())
 }
 
 #[cfg(test)]

@@ -290,11 +290,15 @@ impl OneNode {
         } else {
             max_refs
         };
-        let source_refs = layout.read_refs(self.object_format, source_ref_limit, control)?;
-        let head_target = layout.read_head(control)?;
+        let snapshot = layout.read_snapshot(self.object_format, source_ref_limit, control)?;
+        if mappings.is_none() && matches!(snapshot.head, layout::SourceHead::Detached(_)) {
+            return Err(LooseGitImportRefusal::HeadNotSymbolic(Box::new(
+                layout.git_directory().join("HEAD"),
+            )));
+        }
         let (refs, roots) = if let Some(mappings) = mappings {
             let selection = fetch::select_with_policy(
-                &source_refs,
+                |name| snapshot.lookup(name),
                 mappings,
                 self.object_format,
                 max_refs,
@@ -304,7 +308,8 @@ impl OneNode {
             let selection = control.after(selection, fetch_refusal)?;
             (selection.refs, selection.roots)
         } else {
-            let roots = source_refs
+            let roots = snapshot
+                .refs
                 .iter()
                 .map(|(name, id)| {
                     (
@@ -313,7 +318,7 @@ impl OneNode {
                     )
                 })
                 .collect();
-            (source_refs.clone(), roots)
+            (snapshot.refs.clone(), roots)
         };
         let mut spool = spool::Spool::create(self.storage_root(), maximum_bytes, control)?;
         let validated = graph::validate_typed_with_custody(
@@ -358,17 +363,16 @@ impl OneNode {
                 fetch::AncestryFailure::Source(error) => error,
             })?;
         }
-        let source_refs = CanonicalRefState::new_with_head_target(source_refs, head_target.clone())
-            .map_err(|_| {
-                LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
-                    layout.git_directory().to_path_buf(),
-                ))
-            })?;
-        let refs = CanonicalRefState::new_with_head_target(refs, head_target).map_err(|_| {
-            LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
-                layout.git_directory().to_path_buf(),
-            ))
-        })?;
+        let refs = match &snapshot.head {
+            layout::SourceHead::Branch(target) => {
+                CanonicalRefState::new_with_head_target(refs, target.clone()).map_err(|_| {
+                    LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
+                        layout.git_directory().join("HEAD"),
+                    ))
+                })?
+            }
+            layout::SourceHead::Detached(_) => CanonicalRefState::new(refs),
+        };
         let mut closure = BTreeSet::new();
         for identity in validated.objects.keys() {
             control.checkpoint()?;
@@ -393,7 +397,7 @@ impl OneNode {
         // Indirection is local input, never authority. Detect a changed
         // gitfile/commondir or selected worktree refs before installing any
         // objects; all subsequent bytes come from the verified private spool.
-        layout.revalidate(self.object_format, source_ref_limit, &source_refs, control)?;
+        layout.revalidate(self.object_format, source_ref_limit, &snapshot, control)?;
         // All required local edges and object bodies have now verified. The
         // standalone API places immutable names; durable import retains only
         // private synced batches until admission prepares its first commit.

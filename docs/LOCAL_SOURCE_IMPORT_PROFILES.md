@@ -50,8 +50,8 @@ fg import ./fgit-data \
 This imports the repository's shared refs and the selected worktree's
 private refs, not just the checked-out branch. Other worktrees' private
 refs do not become source refs. The same ref-count budget covers shared and
-private refs. The source `HEAD` must name a branch; detached HEAD retains its
-existing refusal. Import changes destination refs only, so choose the
+private refs. Initial import requires a symbolic branch HEAD. [Mapped fetch](LOCAL_GIT_FETCH.md)
+also accepts a detached source and can select the worktree's exact HEAD commit. Import changes destination refs only, so choose the
 destination's initial branch as described below.
 
 ### Symbolic refs become direct snapshot refs

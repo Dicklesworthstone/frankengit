@@ -22,6 +22,7 @@ const USAGE: &str = "usage: fg import <storage-root> <tenant-id-hex> <repository
   [--map-hex <source-ref-hex> <destination-ref-hex> <absent|exact-old-oid>] ...\n\
   [--force (mapped fetch only)]\n\
 Without mappings, import all source refs into absent same-name destinations.\n\
+A mapping source can also be HEAD, including a detached checkout.\n\
 With mappings, fetch only selected refs atomically: branches and remote-tracking\n\
 refs must fast-forward, and tags may only be created or reasserted. Exact old\n\
 identities are independently supplied, never inferred from current destinations.\n\

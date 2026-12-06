@@ -21,7 +21,7 @@ fn explicit_rewrite_policy_accepts_unrelated_branch_and_replaced_tag_only_when_r
             Err(Refusal::TagChanged)
         ));
         let selected = select_with_policy(
-            &source,
+            |name| source.get(name).copied(),
             &maps,
             format,
             2,
@@ -157,7 +157,7 @@ fn explicit_rewrite_policy_does_not_widen_namespaces_formats_or_duplicate_destin
         ),
     ] {
         assert!(matches!(
-            select_with_policy(&source, &maps, format, 8,
+            select_with_policy(|name| source.get(name).copied(), &maps, format, 8,
                 LocalGitFetchUpdatePolicy::AllowRewrites, &mut || true),
             Err(reason) if reason == expected
         ));

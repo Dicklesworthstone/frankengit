@@ -50,7 +50,7 @@ impl Refusal {
         match self {
             Self::MappingCount => "mapping count",
             Self::MappingBytes => "mapping bytes",
-            Self::SourceName => "source must be a complete refs/ name",
+            Self::SourceName => "source must be HEAD or a complete refs/ name",
             Self::DestinationNamespace => {
                 "destination must be a branch, remote-tracking ref or tag"
             }
@@ -104,7 +104,8 @@ pub(super) fn validate(
             .and_then(|n| n.checked_add(mapping.destination.as_bytes().len()))
             .filter(|n| *n <= MAX_MAPPING_BYTES)
             .ok_or(Refusal::MappingBytes)?;
-        if !mapping.source.as_bytes().starts_with(b"refs/") {
+        if mapping.source.as_bytes() != b"HEAD" && !mapping.source.as_bytes().starts_with(b"refs/")
+        {
             return Err(Refusal::SourceName);
         }
         if !is_branch(&mapping.destination)
@@ -139,7 +140,7 @@ pub(super) fn select(
     live: &mut impl FnMut() -> bool,
 ) -> Result<Selection, Refusal> {
     select_with_policy(
-        source,
+        |name| source.get(name).copied(),
         mappings,
         format,
         maximum,
@@ -149,7 +150,7 @@ pub(super) fn select(
 }
 
 pub(super) fn select_with_policy(
-    source: &BTreeMap<RefName, GitOid>,
+    lookup: impl Fn(&RefName) -> Option<GitOid>,
     mappings: &[BundleRefMapping],
     format: GitHashAlgorithm,
     maximum: usize,
@@ -161,7 +162,7 @@ pub(super) fn select_with_policy(
     let mut roots = Vec::with_capacity(mappings.len());
     for mapping in mappings {
         checkpoint(live)?;
-        let target = *source.get(&mapping.source).ok_or(Refusal::SourceMissing)?;
+        let target = lookup(&mapping.source).ok_or(Refusal::SourceMissing)?;
         if target.is_zero() || target.algorithm() != format {
             return Err(Refusal::Format);
         }
@@ -175,7 +176,7 @@ pub(super) fn select_with_policy(
         // remote-tracking destination rule. A tag cannot smuggle a blob into a
         // branch, nor can an invalid source branch become valid by mapping it
         // to a tag.
-        let kind = if is_branch(&mapping.destination) {
+        let kind = if is_branch(&mapping.destination) || mapping.source.as_bytes() == b"HEAD" {
             Some(ObjectType::Commit)
         } else {
             fgit_git_object::required_ref_target_kind(mapping.source.as_bytes())

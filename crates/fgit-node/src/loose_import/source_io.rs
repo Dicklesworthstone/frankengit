@@ -352,10 +352,11 @@ pub(super) fn read_worktree_refs(
     Ok(())
 }
 
-pub(super) fn read_head_target(
+pub(super) fn read_source_head(
     git_directory: &Path,
+    format: GitHashAlgorithm,
     control: &ImportControl<'_>,
-) -> Result<RefName, LooseGitImportRefusal> {
+) -> Result<super::layout::SourceHead, LooseGitImportRefusal> {
     control.checkpoint()?;
     let head = git_directory.join("HEAD");
     let metadata = match control.run(|| fs::symlink_metadata(&head))? {
@@ -384,7 +385,13 @@ pub(super) fn read_head_target(
         control,
     )?;
     let Some(rest) = bytes.strip_prefix(b"ref: ") else {
-        return Err(LooseGitImportRefusal::HeadNotSymbolic(Box::new(head)));
+        let oid = bytes
+            .strip_suffix(b"\n")
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .and_then(|text| GitOid::from_hex(format, text).ok())
+            .filter(|oid| !oid.is_zero())
+            .ok_or_else(|| LooseGitImportRefusal::HeadContents(Box::new(head)))?;
+        return Ok(super::layout::SourceHead::Detached(oid));
     };
     let Some(target) = rest.strip_suffix(b"\n") else {
         return Err(LooseGitImportRefusal::HeadContents(Box::new(head)));
@@ -399,7 +406,7 @@ pub(super) fn read_head_target(
     if !target.as_bytes().starts_with(b"refs/heads/") {
         return Err(LooseGitImportRefusal::HeadTargetNotBranch(Box::new(head)));
     }
-    Ok(target)
+    Ok(super::layout::SourceHead::Branch(target))
 }
 
 pub(super) fn read_packed_refs(

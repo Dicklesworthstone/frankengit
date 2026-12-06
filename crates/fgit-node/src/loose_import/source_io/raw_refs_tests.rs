@@ -1,6 +1,6 @@
 //! Raw ref bytes stay exact through bounded parsing and source revalidation.
 use super::{ImportControl, LooseGitImportRefusal, read_packed_refs};
-use super::super::{CanonicalRefState, layout::SourceLayout};
+use super::super::layout::SourceLayout;
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RefusalCode};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -152,11 +152,7 @@ fn source_revalidation_compares_ref_bytes_without_lossy_name_collisions() {
         let mut live = || true;
         let control = ImportControl::new(&mut live);
         let layout = SourceLayout::resolve(&checkout, &control).unwrap();
-        let selected = CanonicalRefState::new_with_head_target(
-            layout.read_refs(format, 1, &control).unwrap(),
-            layout.read_head(&control).unwrap(),
-        )
-        .unwrap();
+        let selected = layout.read_snapshot(format, 1, &control).unwrap();
         layout.revalidate(format, 1, &selected, &control).unwrap();
 
         // Representation changes preserve the exact selected namespace.
