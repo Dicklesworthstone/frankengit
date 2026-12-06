@@ -35,6 +35,10 @@ pub(in super::super) struct Fixture {
 
 impl Fixture {
     pub(in super::super) fn new(format: GitHashAlgorithm, payload: &[u8]) -> Self {
+        Self::export(format, payload, false)
+    }
+
+    fn export(format: GitHashAlgorithm, payload: &[u8], paired: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-native-attest-{}-{}",
             std::process::id(),
@@ -83,20 +87,27 @@ impl Fixture {
         ));
         node.shutdown().unwrap();
         let input = root.join("source.fg");
-        super::super::run(
-            &[
-                "export".into(),
-                source.to_str().unwrap().into(),
-                input.to_str().unwrap().into(),
-                TENANT.into(),
-                REPOSITORY.into(),
-                "--trusted-local".into(),
-                "--object-format".into(),
-                format.as_str().into(),
-            ],
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let mut args = vec![
+            "export".into(),
+            source.to_str().unwrap().into(),
+            input.to_str().unwrap().into(),
+            TENANT.into(),
+            REPOSITORY.into(),
+            "--trusted-local".into(),
+            "--object-format".into(),
+            format.as_str().into(),
+        ];
+        if paired {
+            let custody = root.join("custody");
+            fs::DirBuilder::new().mode(0o700).create(&custody).unwrap();
+            args.extend([
+                "--lfs-root".into(),
+                custody.to_str().unwrap().into(),
+                "--lfs-output".into(),
+                root.join("companion.fglf").to_str().unwrap().into(),
+            ]);
+        }
+        super::super::run(&args, &mut Vec::new()).unwrap();
         let bytes = fs::read(&input).unwrap();
         let decoded = super::super::archive::decode(&bytes, || Ok(())).unwrap();
         let identity = decoded.identity;
@@ -125,6 +136,7 @@ impl Fixture {
             output: self.root.join(format!("{name}.approval")),
             scratch: self.root.join(format!("{name}.scratch")),
             private_key: self.private_key.clone(),
+            lfs: None,
             expected: self.expected,
             instance: StoreInstanceId::from_raw(991),
             declarations: Declarations {
@@ -319,6 +331,51 @@ fn changing_verified_archive_after_preflight_cannot_get_a_signature() {
 }
 
 #[test]
+fn paired_attestation_refuses_changes_to_either_open_input_through_publication() {
+    let fixture = Fixture::export(GitHashAlgorithm::Sha256, b"paired publication fences", true);
+    let companion = fixture.root.join("companion.fglf");
+    let mut options = fixture.options("paired");
+    options.lfs = Some(super::super::LfsInput {
+        path: companion.clone(),
+        expected: hash(&fs::read(&companion).unwrap()),
+    });
+    for input in [&fixture.input, &companion] {
+        let original = fs::read(input).unwrap();
+        for change_at in [
+            Stage::PreflightComplete,
+            Stage::KeyRead,
+            Stage::ContentRechecked,
+            Stage::EnvelopeStaged,
+            Stage::BeforePublication,
+        ] {
+            let mut key_read = false;
+            let error = execute_with_checkpoints(&options, options.profile.start(), |stage| {
+                key_read |= stage == Stage::KeyRead;
+                if stage == change_at {
+                    let mut changed = original.clone();
+                    *changed.last_mut().unwrap() ^= 1;
+                    if stage == Stage::BeforePublication {
+                        let replacement = fixture.root.join("replacement");
+                        fs::write(&replacement, &original).unwrap();
+                        fs::rename(replacement, input).unwrap();
+                    } else {
+                        fs::write(input, changed).unwrap();
+                    }
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(error.contains("publication_state=not_created"), "{error}");
+            assert_eq!(key_read, change_at != Stage::PreflightComplete);
+            assert!(!options.output.exists());
+            assert!(!options.scratch.exists());
+            fixture.assert_no_stages();
+            fs::write(input, &original).unwrap();
+        }
+    }
+}
+
+#[test]
 fn private_keys_reject_permissions_links_symlinks_noncanonical_bytes_and_wrong_owner() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha1, b"private key profile");
     let deadline = Profile::default().start();
@@ -483,12 +540,17 @@ fn attest_parser_requires_all_independent_inputs_and_accepts_every_resource_limi
             "1000000",
             "--timeout-secs",
             "900",
+            "--lfs-archive",
+            "companion.fglf",
+            "--expected-lfs-sha256",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         ]
         .into_iter()
         .map(str::to_owned),
     );
     let parsed = parse(&full).unwrap();
-    assert_eq!(full.len(), 31);
+    assert_eq!(full.len(), 35);
+    assert_eq!(parsed.lfs.unwrap().expected, [0xbb; 32]);
     assert_eq!(parsed.profile.transfer.max_objects, 1_000_000);
     assert_eq!(parsed.profile.transfer.max_archive_bytes, 2 << 30);
     assert_eq!(parsed.profile.transfer.max_blob_bytes, 512 * 1024 * 1024);
@@ -500,6 +562,9 @@ fn attest_parser_requires_all_independent_inputs_and_accepts_every_resource_limi
     }
     for extra in [
         vec!["--private-key", "other"],
+        vec!["--lfs-archive", "companion"],
+        vec!["--expected-lfs-sha256", &base[8]],
+        vec!["--lfs-archive", "one", "--lfs-archive", "two"],
         vec!["--head-generation", "1"],
         vec!["--max-objects", "1000001"],
         vec!["--expires-at", "2030-02-29T00:00:00Z"],

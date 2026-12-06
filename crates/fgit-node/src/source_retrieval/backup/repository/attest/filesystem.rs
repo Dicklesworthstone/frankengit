@@ -40,6 +40,42 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
         && left.ctime_nsec() == right.ctime_nsec()
 }
 
+/// Keep both named inputs stable even while hashing the other archive. Their
+/// bytes are separately verified through the descriptors retained by preflight.
+pub(super) struct InputPair<'a>([(&'a Path, Metadata); 2]);
+
+impl<'a> InputPair<'a> {
+    pub(super) fn capture(source: &'a Path, companion: &'a Path) -> Result<Self, String> {
+        fn entry(path: &Path) -> Result<(&Path, Metadata), String> {
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                format!(
+                    "cannot inspect paired attestation input {}: {error}",
+                    path.display()
+                )
+            })?;
+            if !metadata.is_file() {
+                return Err("paired attestation inputs must be regular files".into());
+            }
+            Ok((path, metadata))
+        }
+        Ok(Self([entry(source)?, entry(companion)?]))
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        for (path, original) in &self.0 {
+            let current = fs::symlink_metadata(path)
+                .map_err(|error| format!("paired attestation input {}: {error}", path.display()))?;
+            if !same_file(original, &current) {
+                return Err(format!(
+                    "paired attestation input changed: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn destination_preflight(path: &Path) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err("attestation requires a named new approval file".into());

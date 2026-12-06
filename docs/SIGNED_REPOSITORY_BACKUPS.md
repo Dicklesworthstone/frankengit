@@ -54,6 +54,19 @@ fg backup attest backup.fgit backup.approval.json verify-scratch \
   --max-objects 250000 --timeout-secs 1800
 ```
 
+To check external Git LFS payloads before issuing the source approval, append
+`--lfs-archive /private/backup/source.fglf --expected-lfs-sha256 "$LFS_SHA256"`
+to the same command. Supply the companion digest independently. Native preflight
+checks its snapshot identity and every payload against the selected Git pointer
+inventory, including historical pointers. Attestation retains the original two
+file descriptors and rechecks both before key access, before signing and before
+publication under the same deadline. Both named inputs must stay in place and
+retain their file identities through publication. The receipt records the companion's SHA-256,
+byte count, object count and payload bytes under `lfs_companion`, alongside
+`lfs_payloads_verified: true` and `lfs_companion_signed: false`. DSSE v1 signs
+the source archive. Keep the independent LFS digest for later paired verification
+and restore.
+
 The verification instance is a positive signed-SQL integer distinct from the
 archive's original authority-store instance. The declared generation is exact,
 not a lower bound. Every namespace, incarnation, format and generation

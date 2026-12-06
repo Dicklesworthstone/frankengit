@@ -83,9 +83,13 @@ node scripts/attest_repository_backup.mjs verify-sign \
   --expected-lfs-sha256 "$INDEPENDENT_LFS_SHA256"
 ```
 
-Offline `sign` and signature-only `check` do not accept LFS options: they do not
-run the native pointer verifier. Native `fg backup attest` retains its existing
-source-only interface; the examples above deliberately use the operator adapter.
+Native `fg backup attest` can also approve an existing source after checking
+its companion. Pass the source checksum and declarations to the normal native
+attestation command and add `--lfs-archive /private/backup/source.lfs
+--expected-lfs-sha256 "$INDEPENDENT_LFS_SHA256"`. The receipt reports both
+verified inputs. The signed statement covers the source archive. See
+[native backup attestation](SIGNED_REPOSITORY_BACKUPS.md) for the full command.
+Offline `sign` and signature-only `check` operate on the source approval alone.
 
 ## Verify and restore an approved pair
 

@@ -192,6 +192,7 @@ impl Options {
         };
         let archive = verify_pinned_in(
             archive,
+            None,
             &self.scratch,
             self.instance,
             bounded_profile,

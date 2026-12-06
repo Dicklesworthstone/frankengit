@@ -77,6 +77,7 @@ fn native_preflight(
     approval.match_archive(archive.header(), archive.seal())?;
     let verified = verify_pinned_in(
         archive,
+        None,
         &options.scratch,
         options.instance,
         options.profile,
