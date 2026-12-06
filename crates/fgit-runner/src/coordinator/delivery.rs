@@ -479,16 +479,14 @@ impl WorkflowCoordinator {
         if current.body != batch.body {
             return Err(CheckDeliveryRefusal::StaleBatch);
         }
-        let settled = self
-            .obligations
-            .check_publications_settled
-            .checked_add(batch.facts.len())
-            .ok_or(CheckDeliveryRefusal::InvalidBatch)?;
-        if settled > self.obligations.check_publications_emitted {
-            return Err(CheckDeliveryRefusal::InvalidBatch);
-        }
+        let receipt_handle = fgit_resource::OpaqueHandle::new(
+            acknowledgement.receipt_root().digest().bytes().as_bytes(),
+        )
+        .map_err(|_| CheckDeliveryRefusal::InvalidBatch)?;
+        self.ledger
+            .settle_check_publications(batch.facts.len(), receipt_handle)?;
         self.outbox_facts.drain(..batch.facts.len());
-        self.obligations.check_publications_settled = settled;
+        self.sync_obligations();
         Ok(())
     }
 

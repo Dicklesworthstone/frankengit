@@ -251,15 +251,18 @@ fn missing_or_mismatched_evidence_never_relinquishes_completed_proposal() {
         .unwrap();
     let evidence = b"complete terminal evidence fixture";
     let id = Commitment::of_bytes(evidence);
-    c.outbox_facts.push(CheckRunFact {
-        run_id: run,
-        job_id: "a".into(),
-        status: CheckRunStatus::Completed,
-        conclusion: Some(CheckRunConclusion::Success),
-        receipt_commitment: Some(id),
-        timestamp_millis: 20,
-    });
-    c.obligations.check_publications_emitted += 1;
+    c.emit_check_fact(
+        CheckRunFact {
+            run_id: run,
+            job_id: "a".into(),
+            status: CheckRunStatus::Completed,
+            conclusion: Some(CheckRunConclusion::Success),
+            receipt_commitment: Some(id),
+            timestamp_millis: 20,
+        },
+        Commitment::of_bytes(b"head"),
+    )
+    .unwrap();
     let pin = j.pin();
     assert_eq!(
         c.deliver_check_facts(&mut j, 128, MAX_BATCH_BYTES, &|| true),
@@ -730,15 +733,18 @@ fn damaged_evidence_prevents_forwarding_an_undamaged_proposal() {
     let evidence = b"receipt body";
     let id = Commitment::of_bytes(evidence);
     j.store_evidence(id, evidence).unwrap();
-    c.outbox_facts.push(CheckRunFact {
-        run_id: run,
-        job_id: "a".into(),
-        status: CheckRunStatus::Completed,
-        conclusion: Some(CheckRunConclusion::Success),
-        receipt_commitment: Some(id),
-        timestamp_millis: 20,
-    });
-    c.obligations.check_publications_emitted += 1;
+    c.emit_check_fact(
+        CheckRunFact {
+            run_id: run,
+            job_id: "a".into(),
+            status: CheckRunStatus::Completed,
+            conclusion: Some(CheckRunConclusion::Success),
+            receipt_commitment: Some(id),
+            timestamp_millis: 20,
+        },
+        Commitment::of_bytes(b"head"),
+    )
+    .unwrap();
     c.deliver_check_facts(&mut j, 128, MAX_BATCH_BYTES, &|| true)
         .unwrap();
     let frame = j.evidence[&id];

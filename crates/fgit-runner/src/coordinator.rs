@@ -11,7 +11,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes, sha256_digest};
-use fgit_resource::kinds::NetworkPolicy;
+use fgit_resource::kinds::{NetworkPolicy, WorkspaceAbortReason};
+use fgit_resource::{ObligationLedger, OpaqueHandle, QuiescenceReceipt};
 use fgit_schema::workflow::{Condition, WorkflowGraph, WorkflowRefusal};
 use fgit_types::{GitOid, RepositoryId, TenantId};
 
@@ -481,6 +482,7 @@ pub struct WorkflowCoordinator {
     idempotency_map: BTreeMap<(TenantId, RepositoryId, IdempotencyKey), WorkflowRunId>,
     concurrency_groups: BTreeMap<(TenantId, RepositoryId, String), VecDeque<WorkflowRunId>>,
     outbox_facts: Vec<CheckRunFact>,
+    ledger: obligations::CoordinatorObligationLedger,
     obligations: ObligationSummary,
 }
 
@@ -512,12 +514,74 @@ impl WorkflowCoordinator {
             idempotency_map: BTreeMap::new(),
             concurrency_groups: BTreeMap::new(),
             outbox_facts: Vec::new(),
+            ledger: obligations::CoordinatorObligationLedger::new(),
             obligations: ObligationSummary::default(),
         })
     }
     #[must_use]
     pub const fn obligations(&self) -> &ObligationSummary {
         &self.obligations
+    }
+
+    /// Inspects the region-backed typed obligation ledger owning every runner
+    /// slot, workspace scope, outbox proposal, and secret lease.
+    #[must_use]
+    pub fn obligation_ledger(&self) -> &ObligationLedger {
+        self.ledger.ledger()
+    }
+
+    /// Explicitly closes this coordinator's obligation region, proving
+    /// quiescence or surfacing a typed containment failure naming any
+    /// unsettled or leaked obligations.
+    pub fn close_region(self) -> Result<QuiescenceReceipt, CoordinatorRefusal> {
+        self.ledger.close_region()
+    }
+
+    pub(super) fn sync_obligations(&mut self) {
+        self.obligations = self.ledger.summary().clone();
+    }
+
+    pub(super) fn has_open_workspace_scopes(&self) -> bool {
+        self.ledger.has_open_workspace_scopes()
+    }
+
+    pub(super) fn open_workspace_scope(
+        &mut self,
+        base_tree: GitOid,
+        tag: Commitment,
+    ) -> Result<(), CoordinatorRefusal> {
+        self.ledger.open_workspace_scope(base_tree, tag)?;
+        self.sync_obligations();
+        Ok(())
+    }
+
+    pub(super) fn commit_workspace_scope(
+        &mut self,
+        tag: Commitment,
+    ) -> Result<(), CoordinatorRefusal> {
+        self.ledger.commit_workspace_scope(tag)?;
+        self.sync_obligations();
+        Ok(())
+    }
+
+    pub(super) fn abort_workspace_scope(
+        &mut self,
+        reason: WorkspaceAbortReason,
+    ) -> Result<(), CoordinatorRefusal> {
+        self.ledger.abort_workspace_scope(reason)?;
+        self.sync_obligations();
+        Ok(())
+    }
+
+    pub(super) fn emit_check_fact(
+        &mut self,
+        fact: CheckRunFact,
+        authority_head: Commitment,
+    ) -> Result<(), CoordinatorRefusal> {
+        self.ledger.emit_check_publication(&fact, authority_head)?;
+        self.outbox_facts.push(fact);
+        self.sync_obligations();
+        Ok(())
     }
 
     pub fn enqueue_run(
@@ -600,15 +664,17 @@ impl WorkflowCoordinator {
         for job in &graph.jobs {
             job_statuses.insert(job.id.clone(), JobStatus::Queued);
             job_attempts.insert(job.id.clone(), 0);
-            self.outbox_facts.push(CheckRunFact {
-                run_id,
-                job_id: job.id.clone(),
-                status: CheckRunStatus::Queued,
-                conclusion: None,
-                receipt_commitment: None,
-                timestamp_millis: logical_now_millis,
-            });
-            self.obligations.check_publications_emitted += 1;
+            self.emit_check_fact(
+                CheckRunFact {
+                    run_id,
+                    job_id: job.id.clone(),
+                    status: CheckRunStatus::Queued,
+                    conclusion: None,
+                    receipt_commitment: None,
+                    timestamp_millis: logical_now_millis,
+                },
+                authority_head,
+            )?;
         }
         self.active_runs.insert(
             run_id,
@@ -659,7 +725,7 @@ impl WorkflowCoordinator {
         }
         // A retained/unwound trusted scope cannot silently release this
         // coordinator for further work, even after a terminal error is recorded.
-        if self.obligations.workflow_scopes_opened != self.obligations.workflow_scopes_closed {
+        if self.has_open_workspace_scopes() {
             return Ok(Vec::new());
         }
         let in_flight = self
@@ -732,35 +798,41 @@ impl WorkflowCoordinator {
     /// is preflighted in topological order, so one pass propagates an arbitrarily
     /// long skip chain without recursion, spinning, or starting a runner.
     fn settle_skipped_jobs(&mut self, run_id: WorkflowRunId, logical_now: u64) {
-        let Some(run) = self.active_runs.get_mut(&run_id) else {
-            return;
+        let mut skipped_facts = Vec::new();
+        let authority_head = {
+            let Some(run) = self.active_runs.get_mut(&run_id) else {
+                return;
+            };
+            if !matches!(run.status, RunStatus::Queued | RunStatus::Running) {
+                return;
+            }
+            for job in &run.graph.jobs {
+                if !matches!(run.job_statuses.get(&job.id), Some(JobStatus::Queued)) {
+                    continue;
+                }
+                let completed = completed_jobs(run);
+                if job
+                    .needs
+                    .iter()
+                    .all(|need| completed.contains_key(need.as_str()))
+                    && !job_condition(job.condition, &job.needs, &completed)
+                {
+                    run.job_statuses
+                        .insert(job.id.clone(), JobStatus::Terminal(JobOutcome::Skipped));
+                    skipped_facts.push(CheckRunFact {
+                        run_id,
+                        job_id: job.id.clone(),
+                        status: CheckRunStatus::Completed,
+                        conclusion: Some(CheckRunConclusion::Neutral),
+                        receipt_commitment: None,
+                        timestamp_millis: logical_now,
+                    });
+                }
+            }
+            run.authority_head
         };
-        if !matches!(run.status, RunStatus::Queued | RunStatus::Running) {
-            return;
-        }
-        for job in &run.graph.jobs {
-            if !matches!(run.job_statuses.get(&job.id), Some(JobStatus::Queued)) {
-                continue;
-            }
-            let completed = completed_jobs(run);
-            if job
-                .needs
-                .iter()
-                .all(|need| completed.contains_key(need.as_str()))
-                && !job_condition(job.condition, &job.needs, &completed)
-            {
-                run.job_statuses
-                    .insert(job.id.clone(), JobStatus::Terminal(JobOutcome::Skipped));
-                self.outbox_facts.push(CheckRunFact {
-                    run_id,
-                    job_id: job.id.clone(),
-                    status: CheckRunStatus::Completed,
-                    conclusion: Some(CheckRunConclusion::Neutral),
-                    receipt_commitment: None,
-                    timestamp_millis: logical_now,
-                });
-                self.obligations.check_publications_emitted += 1;
-            }
+        for fact in skipped_facts {
+            let _ = self.emit_check_fact(fact, authority_head);
         }
     }
 
@@ -792,20 +864,23 @@ impl WorkflowCoordinator {
         let receipt_commitment = receipt
             .as_ref()
             .map(|r| Commitment::of_bytes(r.evidence().frame()));
+        let authority_head = run.authority_head;
         run.job_statuses
             .insert(job_id.to_owned(), JobStatus::Terminal(outcome));
         if let Some(receipt) = receipt {
             run.job_receipts.insert(job_id.to_owned(), receipt);
         }
-        self.outbox_facts.push(CheckRunFact {
-            run_id,
-            job_id: job_id.to_owned(),
-            status: CheckRunStatus::Completed,
-            conclusion: Some(conclusion),
-            receipt_commitment,
-            timestamp_millis: logical_now,
-        });
-        self.obligations.check_publications_emitted += 1;
+        let _ = self.emit_check_fact(
+            CheckRunFact {
+                run_id,
+                job_id: job_id.to_owned(),
+                status: CheckRunStatus::Completed,
+                conclusion: Some(conclusion),
+                receipt_commitment,
+                timestamp_millis: logical_now,
+            },
+            authority_head,
+        );
         self.settle_skipped_jobs(run_id, logical_now);
         self.check_and_finalize_run(run_id);
     }
@@ -943,13 +1018,7 @@ impl WorkflowCoordinator {
         Ok(outcome)
     }
     pub fn verify_quiescence(&self) -> Result<(), CoordinatorRefusal> {
-        if !self.obligations.is_quiescent() {
-            return Err(CoordinatorRefusal::ObligationLeak(format!(
-                "Coordinator is not quiescent: {:?}",
-                self.obligations
-            )));
-        }
-        Ok(())
+        self.ledger.verify_quiescence()
     }
     /// Compatibility entry point for a single repository. A multi-repository
     /// coordinator has no unique authority head: use the scoped method instead.
@@ -1001,7 +1070,12 @@ impl WorkflowCoordinator {
     /// Services requiring restart-safe custody must use `deliver_check_facts`.
     pub fn drain_check_facts(&mut self) -> Vec<CheckRunFact> {
         let facts = std::mem::take(&mut self.outbox_facts);
-        self.obligations.check_publications_settled += facts.len();
+        if !facts.is_empty() {
+            let receipt = OpaqueHandle::new(b"legacy-in-memory-drain")
+                .expect("static drain receipt handle fits MAX_IDENTITY_LEN");
+            let _ = self.ledger.settle_check_publications(facts.len(), receipt);
+            self.sync_obligations();
+        }
         facts
     }
 }
@@ -1083,6 +1157,8 @@ fn job_condition(
 
 #[cfg(test)]
 mod scheduling_tests;
+
+mod obligations;
 
 mod scope;
 

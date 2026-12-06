@@ -13,7 +13,10 @@ use super::{
     SandboxProfile, SourceObject, WorkflowCoordinator, WorkflowError, WorkflowRunId,
 };
 use crate::workflow::TRUSTED_RUNNER_LABEL;
-use crate::{MAX_COMMAND_ARGUMENTS, MAX_RUNNER_TEXT_BYTES, ResourceDimension};
+use crate::{CacheNamespace, MAX_COMMAND_ARGUMENTS, MAX_RUNNER_TEXT_BYTES, ResourceDimension};
+use fgit_resource::kinds::{RunnerAbortReason, SecretAbortReason, SecretClass, SecretGrant};
+use fgit_resource::{ObligationClass, OpaqueHandle};
+use fgit_types::PrincipalId;
 
 const MAX_COMMAND_SOURCE_BYTES: usize = 64 * 1024;
 
@@ -337,8 +340,44 @@ impl WorkflowCoordinator {
         .map_err(CoordinatorRefusal::RunnerRefusal)?;
         let request = JobRequest::new(run.trigger_ctx.is_fork, Vec::new(), Vec::new(), 1)
             .map_err(CoordinatorRefusal::RunnerRefusal)?;
+        let authority_head = run.authority_head;
+        let cache_namespace = CacheNamespace::for_capsule(policy.trust_domain(), &capsule);
+        let runner_request = ceilings
+            .runner_request(
+                SandboxProfile::ProcessIsolated,
+                capsule.toolchain_commitment(),
+                NetworkPolicy::Denied,
+                cache_namespace,
+            )
+            .map_err(CoordinatorRefusal::RunnerRefusal)?;
+        let secret_count = request.secret_leases.len();
 
-        self.obligations.runner_slots_reserved += 1;
+        let reserved_slot = self.ledger.reserve_runner_slot(runner_request, ceilings)?;
+        let mut reserved_secrets = Vec::with_capacity(secret_count);
+        for lease in &request.secret_leases {
+            let delivery = OpaqueHandle::new(&lease.0.to_be_bytes())
+                .expect("8-byte secret lease id fits MAX_IDENTITY_LEN");
+            match self.ledger.reserve_secret_lease(SecretGrant {
+                class: SecretClass::RunnerJoin,
+                consumer: PrincipalId::from_bytes([0; 16]),
+                delivery,
+                allowed_effect: ObligationClass::RunnerSlot,
+                expires_micros: ceilings.wall_clock_millis.saturating_mul(1_000),
+            }) {
+                Ok(reserved) => reserved_secrets.push(reserved),
+                Err(error) => {
+                    for prior in reserved_secrets {
+                        self.ledger
+                            .abort_secret_lease(prior, SecretAbortReason::Cancelled);
+                    }
+                    self.ledger
+                        .abort_runner_slot(reserved_slot, RunnerAbortReason::Cancelled);
+                    self.sync_obligations();
+                    return Err(error);
+                }
+            }
+        }
+        self.sync_obligations();
         let admitted = match self.control_plane.admit(
             capsule,
             policy,
@@ -348,57 +387,87 @@ impl WorkflowCoordinator {
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
-                self.obligations.runner_slots_aborted += 1;
+                for secret in reserved_secrets {
+                    self.ledger
+                        .abort_secret_lease(secret, SecretAbortReason::AuthorizationWithdrawn);
+                }
+                self.ledger
+                    .abort_runner_slot(reserved_slot, RunnerAbortReason::NoCapacity);
+                self.sync_obligations();
                 self.record_terminal_job(run_id, job_id, JobOutcome::Refused, None, logical_now);
                 return Err(CoordinatorRefusal::RunnerRefusal(error));
             }
         };
-        let run = self
-            .active_runs
-            .get_mut(&run_id)
-            .expect("admitted run remains owned");
-        run.status = RunStatus::Running;
-        run.started_at.get_or_insert_with(Instant::now);
-        run.job_statuses
-            .insert(job_id.to_owned(), JobStatus::Running);
-        run.job_attempts.insert(job_id.to_owned(), attempt);
-        self.outbox_facts.push(CheckRunFact {
-            run_id,
-            job_id: job_id.to_owned(),
-            status: CheckRunStatus::InProgress,
-            conclusion: None,
-            receipt_commitment: None,
-            timestamp_millis: logical_now,
-        });
-        self.obligations.check_publications_emitted += 1;
+        {
+            let run = self
+                .active_runs
+                .get_mut(&run_id)
+                .expect("admitted run remains owned");
+            run.status = RunStatus::Running;
+            run.started_at.get_or_insert_with(Instant::now);
+            run.job_statuses
+                .insert(job_id.to_owned(), JobStatus::Running);
+            run.job_attempts.insert(job_id.to_owned(), attempt);
+        }
+        let _ = self.emit_check_fact(
+            CheckRunFact {
+                run_id,
+                job_id: job_id.to_owned(),
+                status: CheckRunStatus::InProgress,
+                conclusion: None,
+                receipt_commitment: None,
+                timestamp_millis: logical_now,
+            },
+            authority_head,
+        );
         let receipt = match self
             .control_plane
             .execute(admitted, substrate, &mut self.secret_broker)
         {
             Ok(receipt) => receipt,
             Err(error) => {
-                self.obligations.runner_slots_aborted += 1;
+                for secret in reserved_secrets {
+                    self.ledger
+                        .abort_secret_lease(secret, SecretAbortReason::Cancelled);
+                }
+                self.ledger
+                    .abort_runner_slot(reserved_slot, RunnerAbortReason::Cancelled);
+                self.sync_obligations();
                 self.record_terminal_job(run_id, job_id, JobOutcome::Refused, None, logical_now);
                 return Err(CoordinatorRefusal::RunnerRefusal(error));
             }
         };
-        self.obligations.runner_slots_committed += 1;
-        self.obligations.runner_slots_acknowledged += 1;
-        self.obligations.secret_leases_revoked += usize::from(receipt.revoked_secrets());
-        if receipt.verify_evidence().is_err() {
+        let evidence_ok = receipt.verify_evidence().is_ok();
+        let containment_ok = evidence_ok
+            && !matches!(
+                receipt.outcome(),
+                CheckOutcome::ContainmentFailure { .. }
+                    | CheckOutcome::SubstrateRefused {
+                        refusal: crate::SubstrateRefusal::ReapingUnverifiable
+                    }
+            );
+        self.ledger
+            .settle_runner_slot(reserved_slot, &receipt, containment_ok)?;
+        let mut revoked_remaining = usize::from(receipt.revoked_secrets());
+        for secret in reserved_secrets {
+            let committed = self.ledger.commit_secret_lease(secret, logical_now)?;
+            if revoked_remaining > 0 {
+                revoked_remaining -= 1;
+                self.ledger
+                    .acknowledge_secret_revocation(committed, logical_now);
+            } else {
+                self.ledger.retain_unrevoked_secret(committed);
+            }
+        }
+        self.sync_obligations();
+        if !evidence_ok {
             self.hold_for_containment(run_id);
             self.record_terminal_job(run_id, job_id, JobOutcome::Refused, None, logical_now);
             return Err(CoordinatorRefusal::ContainmentFailure(
                 "runner receipt evidence did not verify".to_owned(),
             ));
         }
-        if matches!(
-            receipt.outcome(),
-            CheckOutcome::ContainmentFailure { .. }
-                | CheckOutcome::SubstrateRefused {
-                    refusal: crate::SubstrateRefusal::ReapingUnverifiable
-                }
-        ) {
+        if !containment_ok {
             self.hold_for_containment(run_id);
         }
         let outcome = match receipt.outcome() {

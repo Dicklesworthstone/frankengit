@@ -5,6 +5,7 @@ if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ]]; then
     exit 2
 fi
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init workflow-signal-drain
 fge_kind e2e-binary
@@ -17,4 +18,4 @@ fge_run_timeout 300 SIGNAL-DRAIN-001 python3 "$E2E_ROOT/helpers/workflow_signal_
 fge_assert_exit SIGNAL-DRAIN-002 0 "$FGE_LAST_EXIT"
 fge_phase assert
 fge_artifact "$WORK/results.json" signal_drain
-fge_note SIGNAL-DRAIN-003 'SHA-1/SHA-256 run and dispatch: SIGTERM/SIGINT and repeated signals, live descendants, no-signal twins, no later jobs, exact journal recovery, no replay and unchanged repository authority.'
+fge_note SIGNAL-DRAIN-003 'SHA-1/SHA-256 run and dispatch: SIGTERM/SIGINT and repeated signals, live descendants including reparented double-forked grandchildren, no-signal twins, no later jobs, exact journal recovery, no replay and unchanged repository authority.'

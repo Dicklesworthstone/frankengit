@@ -170,12 +170,24 @@ impl Prepared {
         if recorded.frame() != receipt.frame().as_slice() {
             return Err(refused("durable workflow observation mismatch".to_owned()));
         }
+        let report = receipt.report().clone();
         if self.coordinator.pending_check_fact_count() != 0 {
             return Err(refused(
                 "workflow proposals have not all transferred custody".to_owned(),
             ));
         }
-        Ok(receipt.report().clone())
+        if report.requires_containment() {
+            // Preserve the containment report for the caller while explicitly
+            // closing the coordinator's region ledger.
+            let _ = self.coordinator.close_region();
+        } else {
+            self.coordinator.close_region().map_err(|e| {
+                refused(format!(
+                    "workflow coordinator region did not reach quiescence: {e}"
+                ))
+            })?;
+        }
+        Ok(report)
     }
 }
 

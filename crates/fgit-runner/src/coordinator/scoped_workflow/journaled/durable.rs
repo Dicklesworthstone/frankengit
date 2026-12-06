@@ -182,13 +182,7 @@ impl WorkflowCoordinator {
         if unresolved && !prepared.attempted {
             // A surviving Started record represents an accepted responsibility
             // whose old process ownership cannot be reconstructed from memory.
-            self.obligations.workflow_scopes_opened = self
-                .obligations
-                .workflow_scopes_opened
-                .checked_add(1)
-                .ok_or_else(|| {
-                    CoordinatorRefusal::ObligationLeak("recovered scope counter exhausted".into())
-                })?;
+            self.open_workspace_scope(prepared.binding.source, prepared.plan.graph_commitment())?;
         }
         prepared.attempted = true;
         self.hold_trusted_workflow(prepared.run_id());

@@ -14,6 +14,7 @@ use crate::workflow::{
     JobReport, StepLimits, WorkerFailure, WorkflowExecutor, WorkflowLimits, WorkflowPlan,
     WorkflowReport,
 };
+use fgit_resource::kinds::WorkspaceAbortReason;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -438,7 +439,7 @@ impl WorkflowCoordinator {
                 limit: self.limits.max_concurrent_jobs,
             });
         }
-        if self.obligations.workflow_scopes_opened != self.obligations.workflow_scopes_closed {
+        if self.has_open_workspace_scopes() {
             return Err(CoordinatorRefusal::ObligationLeak(
                 "a previous trusted workflow scope is unresolved".to_owned(),
             ));
@@ -576,25 +577,31 @@ where
         self.coordinator
             .require_eligible_job(self.binding.run, &job.id)
             .map_err(|error| WorkerFailure::new(error.to_string(), false))?;
-        let run = self
-            .coordinator
-            .active_runs
-            .get_mut(&self.binding.run)
-            .expect("admitted run");
-        let attempt = run.job_attempts[&job.id]
-            .checked_add(1)
-            .ok_or_else(|| WorkerFailure::new("job attempt limit", false))?;
-        run.job_attempts.insert(job.id.clone(), attempt);
-        run.job_statuses.insert(job.id.clone(), JobStatus::Running);
-        self.coordinator.outbox_facts.push(CheckRunFact {
-            run_id: self.binding.run,
-            job_id: job.id.clone(),
-            status: CheckRunStatus::InProgress,
-            conclusion: None,
-            receipt_commitment: None,
-            timestamp_millis: self.logical_now,
-        });
-        self.coordinator.obligations.check_publications_emitted += 1;
+        {
+            let run = self
+                .coordinator
+                .active_runs
+                .get_mut(&self.binding.run)
+                .expect("admitted run");
+            let attempt = run.job_attempts[&job.id]
+                .checked_add(1)
+                .ok_or_else(|| WorkerFailure::new("job attempt limit", false))?;
+            run.job_attempts.insert(job.id.clone(), attempt);
+            run.job_statuses.insert(job.id.clone(), JobStatus::Running);
+        }
+        self.coordinator
+            .emit_check_fact(
+                CheckRunFact {
+                    run_id: self.binding.run,
+                    job_id: job.id.clone(),
+                    status: CheckRunStatus::InProgress,
+                    conclusion: None,
+                    receipt_commitment: None,
+                    timestamp_millis: self.logical_now,
+                },
+                self.binding.head,
+            )
+            .map_err(|error| WorkerFailure::new(error.to_string(), false))?;
         if let Some(adapter) = self.launch_custody.as_mut()
             && let Err(error) = adapter.flush(self.coordinator, None)
         {
@@ -605,13 +612,17 @@ where
             self.coordinator.hold_trusted_workflow(self.binding.run);
             return Err(WorkerFailure::new(error.to_string(), false));
         }
-        self.coordinator.obligations.workflow_scopes_opened += 1;
+        self.coordinator
+            .open_workspace_scope(self.binding.source, self.graph)
+            .map_err(|error| WorkerFailure::new(error.to_string(), false))?;
         self.scope_open = true;
         let result = self.inner.begin_job(index, job, live);
         if let Err(failure) = &result {
             // A normal begin refusal owns its own cleanup by executor contract.
             if !failure.retain_workspace {
-                self.coordinator.obligations.workflow_scopes_closed += 1;
+                let _ = self
+                    .coordinator
+                    .abort_workspace_scope(WorkspaceAbortReason::MaterializationFailed);
                 self.scope_open = false;
             }
         }
@@ -667,7 +678,7 @@ where
         let result = self.inner.finish_job(retain);
         self.scope_open = false;
         if result.is_ok() && !retain {
-            self.coordinator.obligations.workflow_scopes_closed += 1;
+            let _ = self.coordinator.commit_workspace_scope(self.graph);
         }
         result
     }
@@ -681,40 +692,44 @@ where
         if report.requires_containment() {
             self.coordinator.hold_trusted_workflow(self.binding.run);
         }
-        let run = self
-            .coordinator
-            .active_runs
-            .get_mut(&self.binding.run)
-            .expect("admitted run");
-        if matches!(
-            run.job_statuses.get(&report.id),
-            Some(JobStatus::Terminal(_))
-        ) {
-            return;
-        }
         let envelope = WorkflowReport {
             source: self.source,
             graph: self.graph,
             limits: self.limits,
             jobs: Vec::new(),
         };
-        let root = job_commitment(
-            self.binding,
-            &envelope,
-            report,
-            run.job_attempts[&report.id],
-            self.logical_now,
-        );
-        run.job_statuses
-            .insert(report.id.clone(), JobStatus::Terminal(report.outcome));
-        run.job_outputs.insert(
-            report.id.clone(),
-            report
-                .steps
-                .iter()
-                .map(|step| step.observation.clone())
-                .collect(),
-        );
+        let (job_attempt, root) = {
+            let run = self
+                .coordinator
+                .active_runs
+                .get_mut(&self.binding.run)
+                .expect("admitted run");
+            if matches!(
+                run.job_statuses.get(&report.id),
+                Some(JobStatus::Terminal(_))
+            ) {
+                return;
+            }
+            let job_attempt = run.job_attempts[&report.id];
+            let root = job_commitment(
+                self.binding,
+                &envelope,
+                report,
+                job_attempt,
+                self.logical_now,
+            );
+            run.job_statuses
+                .insert(report.id.clone(), JobStatus::Terminal(report.outcome));
+            run.job_outputs.insert(
+                report.id.clone(),
+                report
+                    .steps
+                    .iter()
+                    .map(|step| step.observation.clone())
+                    .collect(),
+            );
+            (job_attempt, root)
+        };
         let conclusion = match report.outcome {
             JobOutcome::Succeeded | JobOutcome::Skipped => CheckRunConclusion::ActionRequired,
             JobOutcome::Failed | JobOutcome::Refused | JobOutcome::OutputLimit => {
@@ -723,15 +738,17 @@ where
             JobOutcome::Cancelled => CheckRunConclusion::Cancelled,
             JobOutcome::TimedOut => CheckRunConclusion::TimedOut,
         };
-        self.coordinator.outbox_facts.push(CheckRunFact {
-            run_id: self.binding.run,
-            job_id: report.id.clone(),
-            status: CheckRunStatus::Completed,
-            conclusion: Some(conclusion),
-            receipt_commitment: Some(root),
-            timestamp_millis: self.logical_now,
-        });
-        self.coordinator.obligations.check_publications_emitted += 1;
+        let _ = self.coordinator.emit_check_fact(
+            CheckRunFact {
+                run_id: self.binding.run,
+                job_id: report.id.clone(),
+                status: CheckRunStatus::Completed,
+                conclusion: Some(conclusion),
+                receipt_commitment: Some(root),
+                timestamp_millis: self.logical_now,
+            },
+            self.binding.head,
+        );
         // Persist this exact normalized observation before allowing the next
         // job to become eligible. A failed callback makes liveness sticky-false;
         // WorkflowPlan closes out later jobs without opening further scopes.
@@ -742,7 +759,7 @@ where
                     jobs: vec![report.clone()],
                     ..envelope
                 },
-                attempts: BTreeMap::from([(report.id.clone(), run.job_attempts[&report.id])]),
+                attempts: BTreeMap::from([(report.id.clone(), job_attempt)]),
                 logical_now: self.logical_now,
             };
             let launch_result = match self.launch_custody.as_mut() {

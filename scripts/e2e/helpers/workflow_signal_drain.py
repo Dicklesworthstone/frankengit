@@ -77,13 +77,27 @@ for fmt in ('sha1', 'sha256'):
     runs.mkdir(mode=0o700)
     ready, release, late = base / 'ready', base / 'release', base / 'late'
     worker, grandchild = base / 'worker', base / 'grandchild'
+    double_forked, intermediate = base / 'double_forked', base / 'intermediate'
     nested = f"while test ! -f {shlex.quote(str(release))}; do sleep 0.05; done"
+    # Double-fork: intermediate subshell spawns the detached grandchild, records
+    # both PIDs, and exits immediately so the grandchild is reparented away from
+    # intermediate/worker while remaining inside the step's process group.
+    double_fork_cmd = (
+        f"sh -c {shlex.quote(nested)} & "
+        f"printf '%s\\n' \"$!\" > {shlex.quote(str(double_forked))}; "
+        f"printf '%s\\n' \"$$\" > {shlex.quote(str(intermediate))}"
+    )
     script = '\n'.join([
         f"sh -c {shlex.quote(nested)} &",
         f"printf '%s\\n' \"$!\" > {shlex.quote(str(grandchild))}",
+        f"sh -c {shlex.quote(double_fork_cmd)} &",
+        'mid=$!',
+        'wait "$mid"',
         f"printf '%s\\n' \"$$\" > {shlex.quote(str(worker))}",
         f"printf ready > {shlex.quote(str(ready))}",
         'wait',
+        f"df_pid=$(cat {shlex.quote(str(double_forked))})",
+        'while kill -0 "$df_pid" 2>/dev/null; do sleep 0.01; done',
     ])
     primary = ('name: signal drain\non: push\njobs:\n  a:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: |\n'
                + ''.join('          ' + line + '\n' for line in (f'sh -c {shlex.quote(script)} &\nwait').splitlines())
@@ -119,7 +133,7 @@ jobs:
     pin = json.loads(before)['snapshot_token']
     for mode in ('run', 'dispatch'):
         for signum in (None, signal.SIGTERM, signal.SIGINT):
-            for path in (ready, release, late, worker, grandchild):
+            for path in (ready, release, late, worker, grandchild, double_forked, intermediate):
                 path.unlink(missing_ok=True)
             run_id = f'{len(cases) + 1:032x}'
             label = f'{fmt}-{mode}-{signum or "complete"}'
@@ -135,8 +149,16 @@ jobs:
                 pids = []
                 try:
                     wait_until(ready.exists, child)
-                    pids = [int(path.read_text()) for path in (worker, grandchild)]
-                    assert all(live(pid) for pid in pids), 'cancellation must interrupt genuinely live descendants'
+                    pids = [int(path.read_text()) for path in (worker, grandchild, double_forked)]
+                    mid_pid = int(intermediate.read_text())
+                    assert not live(mid_pid), 'intermediate parent must exit to prove double-fork reparenting'
+                    assert all(live(pid) for pid in pids), 'cancellation must interrupt genuinely live descendants including double-forked grandchild'
+                    df_stat = pathlib.Path(f'/proc/{pids[2]}/stat').read_bytes()
+                    df_ppid = int(df_stat[df_stat.rindex(b')') + 1:].split()[1])
+                    assert df_ppid not in (mid_pid, pids[0]), (
+                        'double-forked grandchild must be reparented away from intermediate and worker',
+                        df_ppid, mid_pid, pids[0],
+                    )
                     started = time.monotonic()
                     if signum:
                         child.send_signal(signum)
@@ -201,7 +223,8 @@ jobs:
             assert invoke(label + '-unchanged', refs) == before
             case = {'format': fmt, 'mode': mode, 'signal': int(signum) if signum else None,
                     'elapsed_seconds': round(elapsed, 3), 'exit': code, 'terminal_facts': len(facts),
-                    'workspaces_closed': run['workspaces_closed'], 'descendants_alive': False}
+                    'workspaces_closed': run['workspaces_closed'], 'descendants_alive': False,
+                    'double_forked_reparented_and_reaped': True}
             cases.append(case)
             print(json.dumps(case), flush=True)
 (root / 'results.json').write_text(json.dumps({'commands': commands, 'cases': cases}, indent=2) + '\n')
