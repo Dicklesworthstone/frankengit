@@ -26,6 +26,7 @@ function conflicts(report, command, head) {
   const selected = pinned(report, null, snapshot(head));
   if (selected.binding.format !== command.object_format || report.type !== 'pull_request_rebase_preparation' ||
       report.method !== 'rebase' || report.profile !== 'path-v1' || report.state !== 'conflicted' ||
+      report.merge_profile !== command.merge_profile ||
       report.read_only !== true || report.objects_staged !== false || report.transaction_created !== false ||
       report.published !== false || report.merge_authorized !== false || report.candidate_commit !== null ||
       report.bundle !== null || report.series_complete !== false || report.provisional_steps !== true ||
@@ -52,6 +53,7 @@ export async function rebaseResolutionUpload(report, command, head, previous, ch
   const algorithm = command.object_format;
   command = rebasePreparationCommand(subject(command), {
     upstream: command.upstream, committer: command.committer, timestamp: command.timestamp, empty: command.empty,
+    merge_profile: command.merge_profile,
   });
   const rows = conflicts(report, command, head), original = oid(report.stopped_commit, algorithm);
   if (!Array.isArray(previous) || previous.length >= REBASE_MAX_COMMITS ||
@@ -108,6 +110,7 @@ export function rebaseRecipeUpload(command, head, recipes, crypto, check = () =>
   check();
   command = rebasePreparationCommand(subject(command), {
     upstream: command.upstream, committer: command.committer, timestamp: command.timestamp, empty: command.empty,
+    merge_profile: command.merge_profile,
   });
   snapshot(head);
   const files = [], descriptors = [];

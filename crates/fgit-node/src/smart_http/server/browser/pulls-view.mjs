@@ -179,7 +179,7 @@ const IDS = ['connection', 'token', 'recovery-only', 'original-principal', 'conn
   'comments-load', 'comments-limit', 'conversation', 'comment-paging', 'comment-form', 'comment-version', 'comment-location', 'comment-general', 'comment-body', 'comment-stage',
   'selected', 'snapshot', 'reviews-load', 'reviews', 'review-paging', 'metadata', 'pr-number', 'metadata-action', 'expected-version',
   'object-format', 'source-ref', 'source-ref-encoding', 'target-ref', 'target-ref-encoding', 'source-tip', 'target-tip', 'title', 'body', 'metadata-stage', 'new-pr',
-  'prepare', 'candidate-method', 'candidate-profile', 'rebase-fields', 'rebase-upstream', 'rebase-empty', 'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'prepare-candidate', 'candidate', 'candidate-download',
+  'prepare', 'candidate-method', 'candidate-profile', 'rebase-fields', 'rebase-upstream', 'rebase-empty', 'rebase-merge-profile', 'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'prepare-candidate', 'candidate', 'candidate-download',
   'candidate-import', 'candidate-import-file', 'candidate-import-submit', 'inspection-download', 'resolution', 'resolution-paths', 'resolve-candidate', 'review', 'review-action', 'review-version', 'reason', 'review-stage',
   'merge', 'merge-heading', 'merge-method-guidance', 'merge-reviewer-fields', 'required-reviewers', 'merge-stage', 'pending', 'confirm', 'send', 'recover', 'discard', 'receipt-download', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
 
@@ -190,6 +190,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   nodes['candidate-method'].value ||= 'merge-commit';
   nodes['candidate-profile'].value ||= 'path-merge-v1';
   nodes['rebase-empty'].value ||= 'stop';
+  nodes['rebase-merge-profile'].value ||= 'path-merge-v1';
   function resetMetadataEncodings() {
     nodes['source-ref-encoding'].value = 'text'; nodes['target-ref-encoding'].value = 'text';
   }
@@ -265,7 +266,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     const preparingRebase = nodes['candidate-method'].value === 'rebase';
     nodes['rebase-fields'].hidden = !preparingRebase;
     nodes['rebase-upstream'].required = preparingRebase;
-    nodes['rebase-upstream'].disabled = nodes['rebase-empty'].disabled = !preparingRebase || busy;
+    nodes['rebase-upstream'].disabled = nodes['rebase-empty'].disabled = nodes['rebase-merge-profile'].disabled = !preparingRebase || busy;
     nodes['candidate-profile'].disabled = preparingRebase || busy;
     for (const id of ['author', 'message']) { nodes[id].required = !preparingRebase; nodes[id].disabled = preparingRebase || busy; }
     nodes['reviews-load'].disabled = !connected || busy || !selected;
@@ -339,6 +340,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'review-version', 'reason', 'required-reviewers', 'label-filter-values']) nodes[id].value = '';
     nodes['candidate-method'].value = 'merge-commit';
     nodes['candidate-profile'].value = 'path-merge-v1';
+    nodes['rebase-merge-profile'].value = 'path-merge-v1';
     nodes.confirm.checked = false;
   }
   function disconnect() {
@@ -775,7 +777,8 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     const rebasing = nodes['candidate-method'].value === 'rebase';
     const result = rebasing
       ? await client.prepareRebaseAndInspect(selected.row.number, fields, { upstream: nodes['rebase-upstream'].value,
-        committer: nodes.committer.value, timestamp: number('timestamp'), empty: nodes['rebase-empty'].value })
+        committer: nodes.committer.value, timestamp: number('timestamp'), empty: nodes['rebase-empty'].value,
+        ...(nodes['rebase-merge-profile'].value === 'path-merge-v1' ? {} : { merge_profile: nodes['rebase-merge-profile'].value }) })
       : await client.prepareAndInspect(selected.row.number, fields,
         { author: nodes.author.value, committer: nodes.committer.value, timestamp: number('timestamp'), message: nodes.message.value },
         nodes['candidate-method'].value, nodes['candidate-profile'].value); guard();
@@ -790,6 +793,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   on('candidate-method', 'change', invalidateCandidate);
   on('candidate-profile', 'change', invalidateCandidate);
   on('rebase-empty', 'change', invalidateCandidate);
+  on('rebase-merge-profile', 'change', invalidateCandidate);
   on('candidate-download', 'click', () => run('export', async () => { downloadText('frankengit-candidate.json', client.exportCandidate()); status('Candidate receipt exported without credentials. Its bytes must be inspected before another reviewer can act.'); }));
   on('inspection-download', 'click', () => run('export', async () => {
     const candidate = client.candidate; if (!candidate) fail('No inspected candidate.');

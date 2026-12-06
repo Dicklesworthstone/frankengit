@@ -53,7 +53,40 @@ test('rebase command requires explicit upstream and empty policy, and never acce
     { author: 'Other <other@example.invalid>' }, { message: 'replace authorship' }, { upstream: '0'.repeat(40) }]) {
     assert.throws(() => rebasePreparationCommand(value.selected, { ...metadata, upstream: value.fields.merge_base, ...changed }));
   }
+  for (const merge_profile of [null, '', 'builtin-attributes-v1', 'recursive-path-merge-v1', 'compact-path-merge-v1']) {
+    assert.throws(() => rebasePreparationCommand(value.selected, { ...metadata, upstream: value.fields.merge_base, merge_profile }), /file-matching profile/);
+  }
+  assert.equal(Object.hasOwn(value.command, 'merge_profile'), false);
 });
+
+for (const algorithm of ['sha1', 'sha256']) for (const merge_profile of ['path-merge-v1', 'exact-renames-v1']) {
+  test(`${algorithm}/${merge_profile}: an explicit profile binds preparation while inspection and publication bind candidate bytes`, async () => {
+    const value = sample(algorithm, merge_profile), { client, calls } = await connected(value);
+    const result = await client.prepareRebaseAndInspect(1, value.selected, { ...metadata, upstream: value.fields.merge_base, merge_profile });
+    assert.equal(result.metadata.merge_profile, merge_profile);
+    assert.equal(new URLSearchParams(calls[1].body).get('merge_profile'), merge_profile);
+    assert.equal((await calls[2].body.text()).includes('merge_profile'), false);
+    await client.stageMerge([reviewer]);
+    assert.equal(Object.hasOwn(client.pending.fields, 'merge_profile'), false);
+    client.disconnect();
+  });
+}
+
+for (const selected of [undefined, 'path-merge-v1', 'exact-renames-v1']) {
+  for (const echoed of [undefined, null, 'path-merge-v1', 'exact-renames-v1', 'builtin-attributes-v1']) {
+    if (selected === echoed) continue;
+    test(`rebase refuses profile substitution ${String(selected)} -> ${String(echoed)} before inspection`, async () => {
+      const value = sample('sha1', selected);
+      if (echoed === undefined) delete value.metadata.merge_profile;
+      else value.metadata.merge_profile = echoed;
+      const { client, calls } = await connected(value);
+      await assert.rejects(client.prepareRebaseAndInspect(1, value.selected, { ...metadata, upstream: value.fields.merge_base, merge_profile: selected }), /explicit inputs/);
+      assert.equal(client.candidate, null); assert.equal(client.conflict, null); assert.equal(client.pending, null);
+      assert.equal(calls.some(call => call.url.endsWith('/inspect-rebase')), false);
+      client.disconnect();
+    });
+  }
+}
 
 test('the client refuses missing, reordered, substituted or partly inspected series before enabling any action', async () => {
   const mutations = [

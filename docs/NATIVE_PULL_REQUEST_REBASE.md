@@ -186,6 +186,16 @@ clipping is explicit; the complete bounded inspection remains downloadable.
 Imported candidate receipts always undergo native reinspection, and an uncertain
 review or merge retains the original method, command, bundle and recovery key.
 
+For rebases, **File matching → Follow exact file renames** selects
+`exact-renames-v1`. The default **Match unchanged file paths** preserves the
+original request shape. The selected behavior travels with every retained
+original-commit resolution, including multipart replacement files. The browser
+requires the preparation response to echo an explicit selection exactly before
+inspecting a candidate or opening a conflict editor. Changing file matching
+clears the candidate and accumulated resolution recipes while preserving the
+selected PR and its pinned tips. Inspection, review and publication continue to
+bind the actual bundle and complete series; they do not take a merge selector.
+
 HTTP uses `prepare-rebase`, `resolve-rebase` and `inspect-rebase` under
 `/api/v1/pulls/{number}/`. All require Git-read and PR-read on the same token.
 The existing review and merge endpoints require their existing write grants and

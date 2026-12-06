@@ -14,7 +14,7 @@ function noEffects(reply) {
 }
 
 export function rebasePreparationCommand(fields, metadata) {
-  keys(fields, SUBJECT_FIELDS); keys(metadata, ['upstream', 'committer', 'timestamp', 'empty']);
+  keys(fields, SUBJECT_FIELDS); keys(metadata, ['upstream', 'committer', 'timestamp', 'empty', 'merge_profile']);
   const selected = subject(fields), upstream = oid(metadata.upstream, selected.object_format);
   const committer = text(metadata.committer, 1024, 'rebase committer', true);
   if (!/^[^<>\r\n]+ <[^<>\r\n]+>$/.test(committer)) fail('Committer must use Name <email> syntax.');
@@ -22,6 +22,10 @@ export function rebasePreparationCommand(fields, metadata) {
   if (upstream === selected.source_tip || selected.source_tip === selected.target_tip) fail('Rebase requires a nonempty source suffix and distinct tips.');
   const result = { ...selected, profile: 'path-v1', upstream, committer,
     timestamp: integer(metadata.timestamp, 'commit timestamp'), empty: metadata.empty };
+  if (metadata.merge_profile !== undefined) {
+    if (!['path-merge-v1', 'exact-renames-v1'].includes(metadata.merge_profile)) fail('Choose a supported rebase file-matching profile.');
+    result.merge_profile = metadata.merge_profile;
+  }
   form(result); return result;
 }
 
@@ -29,6 +33,7 @@ export async function rebasePreparationReply(response, number, command, scope, c
   const { metadata, bundle } = preparationEnvelope(response), selected = pinned(metadata, scope, expectedHead);
   noEffects(metadata);
   if (metadata.type !== 'pull_request_rebase_preparation' || metadata.profile !== 'path-v1' || metadata.method !== 'rebase' ||
+      metadata.merge_profile !== command.merge_profile ||
       metadata.committer !== command.committer || metadata.timestamp !== command.timestamp || metadata.empty_policy !== command.empty ||
       oid(metadata.merge_base, scope.format) !== command.upstream) fail('Rebase preparation changed its method or explicit inputs.');
   matchSubject(metadata.subject, command, number, scope.format, 'pull_request');
