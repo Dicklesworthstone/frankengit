@@ -165,9 +165,6 @@ impl Options {
         if self.reference == *target {
             return Err("merge candidate ref must differ from the watched queue target ref".into());
         }
-        if self.style != MergeCommitStyle::TwoParent {
-            return Err("merge-queue watch requires --merge-method merge-commit".into());
-        }
         Ok(())
     }
 

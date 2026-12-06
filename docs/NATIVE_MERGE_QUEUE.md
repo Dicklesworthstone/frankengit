@@ -459,8 +459,10 @@ HTTP preparation accepts `method=squash` and returns the exact
 `method: "squash"` and returns `frankengit_queue_land_squash`. Both use the
 existing independent queue-landing grant and the same native command. Retain
 the returned route/tool with the original guards and key for outcome recovery.
-Automatic queue watchers and multi-PR prefix preparation retain their existing
-merge-commit method; this explicit single-head path does not change their policy.
+Automatic queue watchers also accept explicit squash through preparation, CI,
+readiness, landing and original-outcome recovery; see the
+[queue workflow guide](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md). Their default remains
+merge-commit. Multi-PR prefix preparation retains its merge-commit method.
 
 ## Retry and recovery
 

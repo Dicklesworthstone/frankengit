@@ -610,7 +610,27 @@ mod tests {
     }
 
     #[test]
-    fn queue_service_refuses_missing_candidate_identity_squash_or_ambiguous_selection() {
+    fn queue_service_preserves_explicit_squash_without_granting_remote_writes() {
+        for (mut arguments, landing) in [(queue_arguments(), false), (landing_arguments(), true)] {
+            arguments.extend(["--workflow-merge-method".into(), "squash".into()]);
+            let options = parse_server(&arguments).unwrap();
+            assert!(!options.allow_receive);
+            assert!(!options.allow_queues);
+            assert!(!options.allow_queue_landings);
+            let service = options.workflow_service.unwrap();
+            assert_eq!(service.merge_queue(), Some(7));
+            assert_eq!(service.landing_principal().is_some(), landing);
+            assert_eq!(service.publisher().is_some(), landing);
+            assert_eq!(
+                service.merge_candidate().unwrap().style(),
+                fgit_forge::preparation::MergeCommitStyle::Squash
+            );
+            assert!(service.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn queue_service_refuses_missing_candidate_identity_or_ambiguous_selection() {
         for flag in [
             "--expected-incarnation",
             "--workflow-merge-candidate-ref",
@@ -631,7 +651,7 @@ mod tests {
         for extra in [
             vec!["--workflow-pull-request", "7"],
             vec!["--workflow-merge-queue", "7"],
-            vec!["--workflow-merge-method", "squash"],
+            vec!["--workflow-merge-method", "rebase"],
         ] {
             let mut arguments = queue_arguments();
             arguments.extend(extra.into_iter().map(str::to_owned));
@@ -1122,7 +1142,7 @@ mod tests {
             vec!["--workflow-landing-principal"],
             vec!["--workflow-pull-request", "7"],
             vec!["--workflow-pull-requests"],
-            vec!["--workflow-merge-method", "squash"],
+            vec!["--workflow-merge-method", "rebase"],
         ] {
             let mut arguments = landing_arguments();
             arguments.extend(extra.into_iter().map(str::to_owned));

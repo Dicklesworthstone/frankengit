@@ -6,7 +6,7 @@ use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_admission::merge::native::queue::{
     CandidateLandingReadiness, QueueCandidateLandingCommand, QueueSquashLandingCommand,
     admit_candidate_landing_async, admit_squash_landing_async, candidate_landing_proposal,
-    inspect_candidate_landing_async, squash_landing_proposal,
+    inspect_candidate_landing_async, inspect_squash_landing_async, squash_landing_proposal,
 };
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{OutcomeLookup, TerminalOutcome};
@@ -58,6 +58,37 @@ impl OneNode {
         session: &LoopbackReceiveSession,
         command: &QueueCandidateLandingCommand,
     ) -> Result<CandidateLandingReadiness, NodeWorkspaceRefusal> {
+        self.inspect_queue_candidate_in(
+            request,
+            session,
+            QueueCandidatePublication::TwoParent(command),
+        )
+        .await
+    }
+
+    /// Observe an explicitly selected squash through native landing preparation
+    /// without sealing its request key. Missing reviews or checks remain a
+    /// read-only observation; actual publication revalidates the same method.
+    pub async fn inspect_queue_head_squash_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &QueueSquashLandingCommand,
+    ) -> Result<CandidateLandingReadiness, NodeWorkspaceRefusal> {
+        self.inspect_queue_candidate_in(
+            request,
+            session,
+            QueueCandidatePublication::Squash(command),
+        )
+        .await
+    }
+
+    async fn inspect_queue_candidate_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: QueueCandidatePublication<'_>,
+    ) -> Result<CandidateLandingReadiness, NodeWorkspaceRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or_else(|| receive_error(NodeReceiveTransportRefusal::Unauthenticated))?;
@@ -86,14 +117,28 @@ impl OneNode {
             workspace_capability: None,
             workspace_clock_floor: 0,
         };
-        Box::pin(inspect_candidate_landing_async(
-            &self.authority,
-            request.authority(),
-            &context,
-            command,
-            &projection,
-        ))
-        .await
+        match command {
+            QueueCandidatePublication::TwoParent(command) => {
+                Box::pin(inspect_candidate_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    &projection,
+                ))
+                .await
+            }
+            QueueCandidatePublication::Squash(command) => {
+                Box::pin(inspect_squash_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    &projection,
+                ))
+                .await
+            }
+        }
         .map_err(map_admission)
     }
 

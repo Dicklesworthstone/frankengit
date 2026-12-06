@@ -38,7 +38,9 @@ pub use candidate::{
     admit_squash_landing_async, candidate_landing_proposal, squash_landing_proposal,
 };
 mod readiness;
-pub use readiness::{CandidateLandingReadiness, inspect_candidate_landing_async};
+pub use readiness::{
+    CandidateLandingReadiness, inspect_candidate_landing_async, inspect_squash_landing_async,
+};
 mod execution;
 pub(in crate::merge) use execution::{Landing, validate_publication_shape};
 

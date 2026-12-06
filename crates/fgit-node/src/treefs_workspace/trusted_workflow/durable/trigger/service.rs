@@ -201,7 +201,7 @@ impl WorkflowWatchConfig {
     }
 
     /// Follow the current head of one canonical queue bound to `reference`,
-    /// which is the fixed target branch in this mode. A two-parent candidate
+    /// which is the fixed target branch in this mode. An explicit candidate
     /// configuration is mandatory before this service can start. Queue changes
     /// do not change its permanent custody scope or grant target publication.
     pub fn with_merge_queue(mut self, number: u64) -> io::Result<Self> {
@@ -212,13 +212,6 @@ impl WorkflowWatchConfig {
         {
             return Err(invalid(
                 "workflow service requires a branch and positive queue number and excludes a PR selector",
-            ));
-        }
-        if self.merge_candidate.as_ref().is_some_and(|merge| {
-            merge.style() != fgit_forge::preparation::MergeCommitStyle::TwoParent
-        }) {
-            return Err(invalid(
-                "queue workflow service requires two-parent candidates",
             ));
         }
         self.merge_queue = Some(number);
@@ -963,21 +956,21 @@ fn publish(
     let Some(publisher) = config.publisher else {
         return Ok(false);
     };
-    let (result, dispatched_event_reported) = node.runtime().block_on(
-        node.publish_selected_workflow_checks_in(
-            request,
-            &config.reference,
-            &config.directory,
-            &config.run_parent,
-            publisher,
-            config.pull_request,
-            config.merge_queue,
-            config.merge_candidate.as_ref(),
-            config.check_source_policy(),
-            dispatched_event,
-            |_| Ok(()),
-        ),
-    );
+    let (result, dispatched_event_reported) =
+        node.runtime()
+            .block_on(node.publish_selected_workflow_checks_in(
+                request,
+                &config.reference,
+                &config.directory,
+                &config.run_parent,
+                publisher,
+                config.pull_request,
+                config.merge_queue,
+                config.merge_candidate.as_ref(),
+                config.check_source_policy(),
+                dispatched_event,
+                |_| Ok(()),
+            ));
     add(&mut receipt.checks_committed, result.committed)?;
     add(&mut receipt.checks_refused, result.refused)?;
     receipt.non_green |= result.refused != 0;

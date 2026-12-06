@@ -59,14 +59,48 @@ fn metadata() -> MergeMetadata {
     }
 }
 fn config() -> PullRequestMergeWatchConfig {
+    config_with_style(MergeCommitStyle::TwoParent)
+}
+fn config_with_style(style: MergeCommitStyle) -> PullRequestMergeWatchConfig {
     PullRequestMergeWatchConfig::try_new(
         ci_ref(),
         OWNER,
         metadata(),
         MergeProfile::PathMergeV1,
-        MergeCommitStyle::TwoParent,
+        style,
     )
     .unwrap()
+}
+fn formats_and_styles() -> impl Iterator<Item = (GitHashAlgorithm, MergeCommitStyle)> {
+    [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256]
+        .into_iter()
+        .flat_map(|format| {
+            [MergeCommitStyle::TwoParent, MergeCommitStyle::Squash]
+                .into_iter()
+                .map(move |style| (format, style))
+        })
+}
+fn assert_candidate_parents(
+    f: &Fixture,
+    candidate: GitOid,
+    target: GitOid,
+    source: GitOid,
+    style: MergeCommitStyle,
+) {
+    let object = f.node().read_git_object(candidate).unwrap();
+    let body = std::str::from_utf8(object.payload()).unwrap();
+    let parents: Vec<_> = body
+        .split_once("\n\n")
+        .unwrap()
+        .0
+        .lines()
+        .filter_map(|line| line.strip_prefix("parent "))
+        .collect();
+    let expected = match style {
+        MergeCommitStyle::TwoParent => vec![target.to_string(), source.to_string()],
+        MergeCommitStyle::Squash => vec![target.to_string()],
+    };
+    assert_eq!(parents, expected, "configured {style:?} candidate");
 }
 fn read_inputs() -> Vec<Vec<u8>> {
     vec![b"ci".to_vec(), b"left".to_vec(), b"right".to_vec()]

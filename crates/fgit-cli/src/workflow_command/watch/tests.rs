@@ -95,7 +95,23 @@ fn queue_watch_selects_target_and_current_head_without_implicit_check_publicatio
 }
 
 #[test]
-fn queue_watch_requires_exact_exclusive_selection_complete_identity_and_two_parents() {
+fn queue_watch_preserves_explicit_squash_for_execution_and_landing() {
+    for (mut input, landing) in [(queue_args(), false), (landing_args(), true)] {
+        input.extend(["--merge-method".into(), "squash".into()]);
+        let parsed = options(&input).unwrap();
+        assert_eq!(parsed.merge_queue, Some(7));
+        assert!(parsed.pull_request.is_none());
+        assert_eq!(parsed.landing_principal.is_some(), landing);
+        assert_eq!(parsed.publisher.is_some(), landing);
+        assert_eq!(
+            parsed.merge_candidate.unwrap().style,
+            fgit_forge::preparation::MergeCommitStyle::Squash,
+        );
+    }
+}
+
+#[test]
+fn queue_watch_requires_exact_exclusive_selection_and_complete_identity() {
     for flag in [
         "--expected-incarnation",
         "--merge-candidate-ref",
@@ -114,7 +130,7 @@ fn queue_watch_requires_exact_exclusive_selection_complete_identity_and_two_pare
     for extra in [
         vec!["--pull-request", "7"],
         vec!["--merge-queue", "7"],
-        vec!["--merge-method", "squash"],
+        vec!["--merge-method", "rebase"],
     ] {
         let mut input = queue_args();
         input.extend(extra.into_iter().map(str::to_owned));
@@ -919,7 +935,7 @@ fn queue_landing_refuses_incomplete_authority_before_opening_storage() {
         vec!["--landing-principal", "66666666666666666666666666666666"],
         vec!["--landing-principal"],
         vec!["--pull-request", "7"],
-        vec!["--merge-method", "squash"],
+        vec!["--merge-method", "rebase"],
     ] {
         let mut input = landing_args();
         input.extend(extra.into_iter().map(str::to_owned));

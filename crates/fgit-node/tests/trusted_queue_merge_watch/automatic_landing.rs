@@ -245,14 +245,15 @@ fn assert_atomic_landing(
 
 #[test]
 fn successful_candidate_waits_for_canonical_checks_then_lands_one_atomic_record() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in formats_and_styles() {
         let (mut f, second) = queued_fixture(format, false, false);
-        let merge = config();
+        let merge = config_with_style(style);
         let initial = poll(&f, &merge).unwrap();
         require_candidate_check(&f, &initial);
         let observed = poll(&f, &merge).unwrap();
         assert!(observed.contains("\"succeeded\":true"), "{observed}");
         let tested = candidate(format, &observed);
+        assert_candidate_parents(&f, tested, f.target, second, style);
         assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"xx");
         let before = position(&f);
         let before_queue = queue(&f);
@@ -303,9 +304,9 @@ fn successful_candidate_waits_for_canonical_checks_then_lands_one_atomic_record(
 
 #[test]
 fn lost_terminal_observer_recovers_original_outcome_without_bundle_or_current_queue_head() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in formats_and_styles() {
         let (mut f, second) = queued_fixture(format, false, false);
-        let merge = config();
+        let merge = config_with_style(style);
         let observed = poll(&f, &merge).unwrap();
         let tested = candidate(format, &observed);
         assert_eq!(publish_checks(&f, &merge), 1);
@@ -354,6 +355,18 @@ fn lost_terminal_observer_recovers_original_outcome_without_bundle_or_current_qu
         assert_eq!(changed.committed, 0);
         assert_eq!(position(&f), final_position);
 
+        let other_style = match style {
+            MergeCommitStyle::TwoParent => MergeCommitStyle::Squash,
+            MergeCommitStyle::Squash => MergeCommitStyle::TwoParent,
+        };
+        let changed = automatic(&f, &config_with_style(other_style), OWNER, |_| Ok(()));
+        assert!(
+            changed.error.is_some(),
+            "changed method must not adopt original custody"
+        );
+        assert_eq!(changed.committed, 0);
+        assert_eq!(position(&f), final_position);
+
         let mut recovered_decisions = Vec::new();
         let recovered = automatic(&f, &merge, OWNER, |row| {
             if row.contains("\"type\":\"workflow_queue_landing_decision\"") {
@@ -380,9 +393,9 @@ fn lost_terminal_observer_recovers_original_outcome_without_bundle_or_current_qu
 
 #[test]
 fn queue_reorder_after_ci_cannot_land_the_former_head() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in formats_and_styles() {
         let (f, second) = queued_fixture(format, false, false);
-        let merge = config();
+        let merge = config_with_style(style);
         let first = poll(&f, &merge).unwrap();
         let first_candidate = candidate(format, &first);
         assert_eq!(publish_checks(&f, &merge), 1);
@@ -424,9 +437,9 @@ fn queue_reorder_after_ci_cannot_land_the_former_head() {
 
 #[test]
 fn canonically_reported_failed_ci_never_becomes_a_landable_candidate_or_automatic_retry() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in formats_and_styles() {
         let (mut f, second) = queued_fixture(format, false, false);
-        let merge = config();
+        let merge = config_with_style(style);
         // The real shell step reaches its append and fails against a directory.
         // No check journal, outcome or source workflow is fabricated.
         fs::create_dir(f.root.join("executed")).unwrap();

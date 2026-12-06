@@ -389,7 +389,7 @@ impl OneNode {
             policy_epoch: pull.policy_epoch,
         };
         let artifact = if let Some(queue) = &selected.queue {
-            self.prepare_queue_head_bundle_with_profile_in(
+            self.prepare_queue_head_bundle_with_options_in(
                 request,
                 queue.number,
                 queue.version,
@@ -398,6 +398,7 @@ impl OneNode {
                 &config.metadata,
                 PreparationLimits::default(),
                 config.profile,
+                config.style,
             )
             .await
             .map(|artifact| (artifact.source_head, artifact.outcome, artifact.bundle))

@@ -135,8 +135,9 @@ from both PR branches. Explicit stable commit metadata makes it reproducible;
 conflicts never run scripts. Canonical checks name that candidate and CI ref.
 Use --workflow-merge-candidate-ref-hex for raw branch bytes instead of text.
 --workflow-merge-queue selects the current canonical queue head using --workflow-ref
-as its fixed target. It requires the complete merge-candidate group and two-parent
-merge-commit style. Queue custody and reporting span changes of head PR; unresolved
+as its fixed target. It requires the complete merge-candidate group and defaults to
+merge-commit; --workflow-merge-method squash selects explicit one-parent candidate
+construction and landing. Queue custody and reporting span changes of head PR; unresolved
 work blocks later execution. Target landing is disabled by default. The separate
 --workflow-land-queue-head --workflow-landing-principal <id> pair authorizes guarded
 landing of the exact tested candidate after successful check publication. It

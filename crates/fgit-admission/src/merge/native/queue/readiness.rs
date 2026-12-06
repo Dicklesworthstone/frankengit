@@ -9,7 +9,7 @@ use super::super::{
     NativeMergeProjection, PreparationFailure, prepare_merge_attempt_at, unavailable,
     validate_prepared,
 };
-use super::{Landing, QueueCandidateLandingCommand, candidate_landing_proposal};
+use super::{Landing, QueueCandidateLandingCommand, QueueSquashLandingCommand};
 use crate::{AdmissionContext, AdmissionError, ProjectionFailure};
 
 /// The complete landing preparation's observation at one authenticated head.
@@ -49,9 +49,41 @@ where
     S: AsyncAuthorityStore + ?Sized,
     P: NativeMergeProjection<S> + ?Sized,
 {
+    inspect_landing_async(store, cx, context, Landing::Candidate(command), projection).await
+}
+
+/// Inspect the exact explicit squash queue-head command using the same native
+/// validation as publication, without sealing or submitting the request. This
+/// has the same evidence, cancellation and historical-outcome semantics as
+/// [`inspect_candidate_landing_async`].
+pub async fn inspect_squash_landing_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &QueueSquashLandingCommand,
+    projection: &P,
+) -> Result<CandidateLandingReadiness, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+{
+    inspect_landing_async(store, cx, context, Landing::Squash(command), projection).await
+}
+
+async fn inspect_landing_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    selection: Landing<'_>,
+    projection: &P,
+) -> Result<CandidateLandingReadiness, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+{
     projection.merge_checkpoint(cx).map_err(unavailable)?;
-    let intent = command.intent()?;
-    let (events, attempt) = candidate_landing_proposal(context, command)?;
+    let intent = selection.intent()?;
+    let (events, attempt) = selection.proposal(context)?;
     let tx_id = attempt.derive().map_err(AdmissionError::from)?.0;
     let (basis, _, authenticated) = crate::read_basis_async(store, cx, &context.head_key).await?;
     let preparation = prepare_merge_attempt_at(
@@ -65,7 +97,7 @@ where
         &basis,
         &authenticated,
         projection,
-        Some(Landing::Candidate(command)),
+        Some(selection),
         Some(&events),
     )
     .await;

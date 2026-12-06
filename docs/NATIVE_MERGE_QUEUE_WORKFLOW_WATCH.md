@@ -1,7 +1,7 @@
 # CI, target refresh and optional landing for the native merge-queue head
 
 The native workflow watcher can follow a merge queue, prepare the current head's
-actual two-parent merge candidate, admit it on a fixed CI branch and execute that
+actual two-parent or explicit squash candidate, admit it on a fixed CI branch and execute that
 exact combined tree. Optional canonical check publication makes the results
 usable by existing exact-candidate branch protection. When the head changes, the
 same controller selects its next eligible PR and source branch.
@@ -35,8 +35,10 @@ fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
 The positional branch is the queue **target**, not a manually selected PR
 source. `--merge-queue` and `--pull-request` are mutually exclusive. Queue mode
 requires the complete merge-candidate option group and the repository's exact
-incarnation. It permits only `merge-commit` two-parent construction; `squash`
-does not select a queue landing profile. `path` and `exact-renames` select the
+incarnation. The default `--merge-method merge-commit` constructs two parents;
+`--merge-method squash` explicitly constructs one parent, the exact target tip.
+The selected method is retained through readiness, automatic landing and restart.
+`path` and `exact-renames` select the
 existing native preparation algorithms. All author, committer, timestamp and
 message inputs are explicit; ambient identity and current time are not inputs.
 
@@ -122,7 +124,7 @@ To enable automatic landing, add both options to the queue watcher above:
 --land-queue-head --landing-principal LANDING_PRINCIPAL
 ```
 
-This requires the queue selector, complete two-parent merge configuration,
+This requires the queue selector, complete explicit merge configuration,
 `--publish-checks`, check publisher and exact repository incarnation. The CI
 writer, check publisher and landing principal are configured independently.
 They may be the same operator identity where policy permits, but none is
@@ -145,6 +147,13 @@ policy, authentication, source/target refs, candidate objects and evidence.
 One canonical decision moves the target, merges the PR and completes the queue
 entry. Races can still produce an ordinary immutable terminal refusal.
 
+For `--merge-method squash`, readiness and publication use the native squash
+validator and the distinct `squash-head/v1` and `squash/v1` request identities.
+The target receives the exact one-parent commit that CI tested. Restart must
+retain the same method and metadata: a two-parent configuration cannot adopt a
+squash attempt, or vice versa. A previously decided original attempt recovers
+its original outcome even if its bundle has disappeared or the queue has moved.
+
 Each pass lands at most one newly eligible head. Waiting and stale observations
 appear separately from unresolved custody in JSON. The foreground and service
 summaries include `landings_committed`, `landings_refused`,
@@ -165,7 +174,7 @@ configured for automatic landing:
 The refresh principal is a fourth explicit operator role alongside the CI
 writer, check publisher and lander. The operator may deliberately choose the
 same identity for several roles; configuring one role never grants another.
-This profile requires the queue selector, complete two-parent candidate
+This profile requires the queue selector, complete explicit candidate
 configuration, check publication, automatic landing and exact incarnation.
 It remains disabled for ordinary push, tag, source-PR and PR collection watches.
 
@@ -203,8 +212,10 @@ or metadata can select a new intention while the original refusal stays final.
 ### Manual landing of the same tested candidate
 
 The retained event directory contains a ready `landing.bundle` addressed to the
-actual target branch. Use this artifact with `fg queue land-candidate` or the
-authenticated HTTP candidate endpoint to submit the exact tested commit. The
+actual target branch. Use `merge_candidate.method` to choose
+`fg queue land-candidate` for `merge-commit`, or `fg queue land-squash` for
+`squash`. The corresponding authenticated HTTP route is `/land-candidate` or
+`/land-squash`. Both submit the exact tested commit with this artifact. The
 event records `merge_candidate.landing_bundle` and
 `merge_candidate.landing_bundle_sha256`; `custody_directory_hex` names its
 private directory as exact path bytes. The
@@ -348,6 +359,10 @@ fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --workflow-merge-message 'Test the queue head' \
   --workflow-publish-checks --workflow-principal CHECK_PUBLISHER
 ```
+
+Add `--workflow-merge-method squash` to select explicit squash construction and
+landing in this service; the default remains `merge-commit`. This is operator
+configuration and grants no remote request additional authority.
 
 To enable the same optional landing path in that service, add:
 

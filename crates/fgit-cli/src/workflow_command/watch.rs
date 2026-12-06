@@ -85,7 +85,9 @@ views remain source-head views. The exact bundle is retained for review/publicat
 Retain the same merge configuration across restart; changed configuration refuses.
 With --merge-queue, the positional branch is the fixed queue TARGET. The current
 canonical head selects its PR and source branch. Queue mode requires the complete
-merge-candidate group and merge-commit style; --pull-request and squash are refused.
+merge-candidate group; --pull-request is mutually exclusive. The default method is
+merge-commit; --merge-method squash selects explicit one-parent construction and
+landing of that same tested candidate.
 It prepares and runs only the exact current head, retaining queue version, tips,
 PR version and policy epoch. Queue changes select new events; unresolved custody
 blocks the entire queue scope, even if its head changes or disappears. Original
