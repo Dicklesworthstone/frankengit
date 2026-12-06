@@ -1548,6 +1548,49 @@ fn gc_staging_lease_and_tombstone_hardening_reject_symlinks_and_preserve_live_ac
         node.runtime()
             .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
             .expect("permitted twin without symlink tombstones succeeds");
+
+        // 3. Derived compaction metadata reads are bounded and refuse symlinks:
+        //    an oversized (>1 MiB) superseded `.gen.json` and a symlinked
+        //    `active.gen.json` neither OOM nor read the external target.
+        let comp_dir = tombstones_dir.join("compaction");
+        fs::create_dir_all(&comp_dir).expect("create compaction dir");
+        let external_active = scratch.0.join("external-active.json");
+        fs::write(&external_active, r#"{"generation_id":"gen-external"}"#)
+            .expect("write external active pointer");
+        let active_link = comp_dir.join("active.gen.json");
+        std::os::unix::fs::symlink(&external_active, &active_link)
+            .expect("symlink active.gen.json");
+        let external_ref_gen = comp_dir.join("external-ref.gen.json");
+        fs::write(&external_ref_gen, r#"{"generation_id":"gen-external"}"#)
+            .expect("write gen matching external symlink target");
+        let oversized_gen = comp_dir.join("oversized.gen.json");
+        let oversized_payload = vec![b' '; (1024 * 1024) + 128];
+        fs::write(&oversized_gen, &oversized_payload).expect("write oversized gen.json");
+        let report = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("GC handles oversized and symlinked derived metadata safely");
+        assert!(
+            report.superseded_cache_entries >= 2,
+            "oversized and unpinned-through-symlink .gen.json files should be reclaimed cleanly"
+        );
+        assert!(!oversized_gen.exists());
+        assert!(
+            !external_ref_gen.exists(),
+            "symlinked active.gen.json must not be followed to pin generations"
+        );
+        assert_eq!(
+            fs::read(&external_active).expect("read external active"),
+            br#"{"generation_id":"gen-external"}"#
+        );
+        assert_eq!(fs::read(&external).expect("read sentinel"), b"do-not-touch");
+        let _ = fs::remove_file(&active_link);
     }
 
     node.shutdown().expect("shutdown");

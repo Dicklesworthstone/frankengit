@@ -22,7 +22,7 @@
 //!   in-flight staged files.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -56,6 +56,7 @@ use crate::{NodeRequestContext, OneNode};
 
 const MAX_GC_PHYSICAL_SCAN: usize = 65_536;
 const MAX_TOMBSTONE_STORE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DERIVED_METADATA_BYTES: u64 = 1024 * 1024;
 const MAX_LEASE_ACQUIRE_ATTEMPTS: usize = 8;
 const TOMBSTONE_STORE_HEADER: &str = "frankengit.gc_tombstone_store.v1";
 const TOMBSTONE_STORE_FILE: &str = "tombstones.v1";
@@ -138,16 +139,7 @@ impl StagingLease {
                     });
                 }
             }
-            let lock_file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(lease_file_path)
-                .map_err(|e| StorageMaintenanceRefusal::Io {
-                    operation: "open_staging_lease",
-                    detail: e.to_string(),
-                })?;
+            let lock_file = open_regular_lease_rw(lease_file_path)?;
             match lock_file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
@@ -936,32 +928,124 @@ const fn hex_nibble(byte: u8) -> Result<u8, StorageMaintenanceRefusal> {
     }
 }
 
+fn open_regular_lease_rw(path: &Path) -> Result<File, StorageMaintenanceRefusal> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+        match rustix::fs::open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => Ok(File::from(fd)),
+            Err(Errno::LOOP) => Err(StorageMaintenanceRefusal::InvalidQuery(
+                "staging lease path must be a regular file, not a link or special file",
+            )),
+            Err(err) => Err(StorageMaintenanceRefusal::Io {
+                operation: "open_staging_lease",
+                detail: err.to_string(),
+            }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| StorageMaintenanceRefusal::Io {
+                operation: "open_staging_lease",
+                detail: e.to_string(),
+            })
+    }
+}
+
+enum RegularOpenResult {
+    File(File),
+    NotFound,
+    NotRegular,
+    Io(String),
+}
+
+fn open_regular_file_readonly(path: &Path) -> RegularOpenResult {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+        let file = match rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return RegularOpenResult::NotFound,
+            Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO) => return RegularOpenResult::NotRegular,
+            Err(err) => return RegularOpenResult::Io(err.to_string()),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => RegularOpenResult::File(file),
+            Ok(_) => RegularOpenResult::NotRegular,
+            Err(err) => RegularOpenResult::Io(err.to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => return RegularOpenResult::NotRegular,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return RegularOpenResult::NotFound;
+            }
+            Err(err) => return RegularOpenResult::Io(err.to_string()),
+        }
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return RegularOpenResult::NotFound;
+            }
+            Err(err) => return RegularOpenResult::Io(err.to_string()),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => RegularOpenResult::File(file),
+            Ok(_) => RegularOpenResult::NotRegular,
+            Err(err) => RegularOpenResult::Io(err.to_string()),
+        }
+    }
+}
+
+fn read_bounded_regular_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let RegularOpenResult::File(file) = open_regular_file_readonly(path) else {
+        return None;
+    };
+    let mut raw = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
+
 fn load_tombstone_store(
     path: &Path,
     format: GitHashAlgorithm,
 ) -> Result<BTreeMap<GitOid, PersistedTombstone>, StorageMaintenanceRefusal> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => {
-            return Err(StorageMaintenanceRefusal::Io {
-                operation: "stat_tombstone_store",
-                detail: err.to_string(),
-            });
+    let file = match open_regular_file_readonly(path) {
+        RegularOpenResult::File(file) => file,
+        RegularOpenResult::NotFound => return Ok(BTreeMap::new()),
+        RegularOpenResult::NotRegular => {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "corrupt persisted GC tombstone store",
+            ));
         }
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_TOMBSTONE_STORE_BYTES {
-        return Err(StorageMaintenanceRefusal::InvalidQuery(
-            "corrupt persisted GC tombstone store",
-        ));
-    }
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => {
+        RegularOpenResult::Io(detail) => {
             return Err(StorageMaintenanceRefusal::Io {
                 operation: "read_tombstone_store",
-                detail: err.to_string(),
+                detail,
             });
         }
     };
@@ -1145,13 +1229,7 @@ fn is_other_process_alive(_pid: u32) -> bool {
 /// Refuses to open symlinks, FIFOs, sockets, or directories so a hostile entry
 /// cannot block or redirect GC.
 fn is_path_flock_held(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
+    let RegularOpenResult::File(file) = open_regular_file_readonly(path) else {
         return false;
     };
     match file.try_lock() {
@@ -1422,7 +1500,9 @@ fn sweep_superseded_derived_caches(
         let mut active_generation_id: Option<String> = None;
         let mut live_manifest_digests: BTreeSet<String> = BTreeSet::new();
         for pointer_name in ["active.gen.json", "active.json"] {
-            if let Ok(text) = fs::read_to_string(comp_dir.join(pointer_name)) {
+            if let Some(text) =
+                read_bounded_regular_utf8(&comp_dir.join(pointer_name), MAX_DERIVED_METADATA_BYTES)
+            {
                 if let Some(gen_id) = extract_json_string_field(&text, "generation_id") {
                     active_generation_id = Some(gen_id.to_owned());
                 }
@@ -1447,11 +1527,8 @@ fn sweep_superseded_derived_caches(
         }
         let mut has_legacy_kept_gen = false;
         for (_name, path) in gen_files {
-            let text = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
-                fs::read_to_string(&path).unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let text =
+                read_bounded_regular_utf8(&path, MAX_DERIVED_METADATA_BYTES).unwrap_or_default();
             let input_head_matches = extract_json_string_field(&text, "input_head")
                 .is_some_and(|head| head == current_head_display || head.contains(&head_hex));
             let active_gen_matches = active_generation_id.as_deref().is_some_and(|active| {
