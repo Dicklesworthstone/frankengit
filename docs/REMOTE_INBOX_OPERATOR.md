@@ -197,7 +197,11 @@ After writer rotation, pass the replacement token to `status --token-file`.
 An outcomes-read grant for the same principal and repository incarnation suffices.
 The client reconstructs the original key using the fingerprint in the receipt
 and checks the recipient on the reply. A lookup never sends the preference form.
-A retry still requires the original writer token.
+Retry accepts an optional `--outcome-token-file` for an independently granted
+reader. Pass the original writer in `--token-file`. The reader performs the
+original-key lookup. If the decision is terminal, the command returns it
+immediately. After a valid nonterminal observation, only the original writer
+can resend the exact saved request. A failed lookup stops the command.
 
 The local SHA-256 record digest detects accidental substitution when compared
 with a separately retained value. It is not a server signature, repository

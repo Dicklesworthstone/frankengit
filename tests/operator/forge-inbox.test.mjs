@@ -268,6 +268,36 @@ for (const kind of kinds) {
   });
 }
 
+for (const kind of kinds) {
+  test(`${kind}: retry with separate grants reads the original key before sending as its writer`, async t => {
+    const f = await fixture(t);
+    await assert.rejects(runInboxOperation({ ...f.options('subscribe', kind), onProgress: interrupted }));
+    const record = await originalBytes(f);
+    const key = JSON.parse(record).receipt.request.key;
+    const readerFile = join(f.root, 'outcome-reader');
+    await writeFile(readerFile, outcomeToken, { mode: 0o600 });
+    f.mode = 'separate-grants';
+    await assert.rejects(runInboxOperation(f.options('retry', kind)), e => e.status === 403);
+    const retry = [...flags(f, 'retry', kind), '--outcome-token-file', readerFile];
+    const savedPrincipal = f.principal; f.principal = 'ee'.repeat(16);
+    assert.equal((await command(retry).done).code, 2);
+    assert.equal(mutations(f).length, 0);
+    f.principal = savedPrincipal;
+    const begin = f.calls.length;
+    for (const submitted of [true, false]) {
+      const result = await command(retry).done;
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).mutation_submitted, submitted);
+    }
+    const calls = f.calls.slice(begin);
+    assert.deepEqual(calls.map(c => c.authorization), [outcomeToken, token, outcomeToken].map(t => `Bearer ${t}`));
+    assert.deepEqual(calls.map(c => c.key), [key, key, key]);
+    assert.deepEqual(calls.map(c => c.body), ['', JSON.parse(record).receipt.request.body, '']);
+    assert.deepEqual(await originalBytes(f), record);
+    assert.equal(mutations(f).length, 1);
+  });
+}
+
 test('record scope, credential and committed request bytes are checked before any recovery HTTP', async t => {
   const f = await fixture(t); await runInboxOperation(f.options());
   const bytes = await originalBytes(f), calls = f.calls.length;

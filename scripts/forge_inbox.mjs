@@ -30,7 +30,9 @@ For pull_request use activity_version: lifecycle changes, comments and reviews.
 Pull request HTTP operations require pulls-read and reviews-read; preference changes
 also require notifications-write.
 
-status|retry: connection options and ORIGINAL --record only.
+status|retry: connection options and ORIGINAL --record.
+retry optionally accepts --outcome-token-file PRIVATE_FILE for the original-key lookup.
+The original writer is still required in --token-file when retrying.
 status never writes. retry observes first, then may send the SAME request/key once.
 Keep each private, token-free record after success, refusal or interruption.
 No overwrite, automatic retry, fresh retry key or silent version refresh.
@@ -49,7 +51,7 @@ export function inboxArguments(args) {
   if (!Array.isArray(args) || args.length > 70 || args.some(value => typeof value !== 'string' || value.includes('\0') || value.length > 4096) ||
       args.reduce((sum, value) => sum + Buffer.byteLength(value), 0) > 32 * 1024) throw operatorError('inbox_operator_argument_limit');
   const map = new Map(), flags = new Set();
-  const values = ['--kind', '--url', '--tenant-id', '--repository-id', '--token-file', '--record', '--number',
+  const values = ['--kind', '--url', '--tenant-id', '--repository-id', '--token-file', '--outcome-token-file', '--record', '--number',
     '--expected-version', '--read-through', '--expected-principal', '--expected-incarnation', '--after', '--expected-head',
     '--limit', '--max-pages', '--max-output-bytes', '--timeout-ms'];
   for (let i = 1; i < args.length; i++) {
@@ -63,7 +65,7 @@ export function inboxArguments(args) {
   }
   const raw = { operation: args[0], kind: map.get('--kind'), href: map.get('--url'),
     tenant: map.get('--tenant-id'), repository: map.get('--repository-id'), tokenFile: map.get('--token-file') };
-  for (const [flag, field] of [['--record', 'record'], ['--expected-head', 'head'],
+  for (const [flag, field] of [['--record', 'record'], ['--outcome-token-file', 'outcomeTokenFile'], ['--expected-head', 'head'],
     ['--expected-principal', 'expectedPrincipal'], ['--expected-incarnation', 'expectedIncarnation']]) {
     if (map.has(flag)) raw[field] = map.get(flag);
   }
