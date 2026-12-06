@@ -22,6 +22,8 @@
 <label>Upstream commit to exclude (full native object ID) <input id="upstream" spellcheck="false" maxlength="64"></label>
 <p>The native engine verifies that upstream is on the source’s linear history. Merge commits and non-linear ranges are refused. No merge base, upstream, author, timestamp or empty-commit policy is inferred.</p>
 <label>Commits that become empty <select id="empty"><option value="stop">Stop for an explicit decision</option><option value="drop">Drop commits that become empty</option><option value="keep">Keep commits that become empty</option></select></label>
+<label>File matching <select id="merge-profile"><option value="">Match paths (default)</option><option value="exact-renames-v1">Follow exact file renames</option></select></label>
+<p>Exact rename matching follows unchanged file identities at each replayed commit so separate moves and edits can be preserved together. Ambiguous moves and overlapping destinations refuse. This choice stays with conflict resolutions and saved drafts.</p>
 <label>New committer: Name &lt;email&gt; <input id="committer" spellcheck="false" maxlength="1024"></label>
 <label>New committer timestamp (Unix seconds) <input id="timestamp" inputmode="numeric" spellcheck="false"></label>
 <label>Maximum linear commits (1–32) <input id="max-commits" type="number" min="1" max="32" value="32"></label>

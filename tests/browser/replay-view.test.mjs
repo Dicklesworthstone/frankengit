@@ -77,7 +77,7 @@ test('same-branch revert reads its snapshot once', async () => {
   const s = await setup({ selected: false, direction: 'revert' }); s.el('source').value = s.el('target').value;
   await s.el('select').fire(); assert.equal(s.f.calls.length, 1); await s.el('prepare').fire(); assert(s.client.candidate);
 });
-for (const id of ['message', 'mainline', 'direction', 'timestamp']) test(`editing ${id} invalidates replay but keeps the selected snapshot`, async () => {
+for (const id of ['message', 'mainline', 'direction', 'timestamp', 'merge-profile']) test(`editing ${id} invalidates replay but keeps the selected snapshot`, async () => {
   const s = await prepared(); await s.el(id).fire('input'); assert.equal(s.client.candidate, null);
   assert.equal(s.client.report, null); assert(s.client.selection); assert(s.el('stage').disabled); assert.equal(s.el('candidate').textContent, '');
 });
@@ -288,4 +288,20 @@ test('replay disconnect and page exit clear recovery identity and file controls 
   assert.equal(s.el('token').value, ''); assert.equal(s.el('original-principal').value, '');
   assert.equal(s.el('receipt-file').value, ''); assert.equal(s.el('candidate').textContent, '');
   assert.equal(s.el('save-receipt').disabled, false);
+});
+
+test('exact-rename control is sent, displayed and bound before candidate inspection', async () => {
+  const s = await setup();
+  s.el('merge-profile').value = 'exact-renames-v1';
+  s.f.config.prepare = (r, call) => { r.merge_profile = upload(call).fields.get('merge_profile'); };
+  await s.el('prepare').fire();
+  assert(s.client.candidate);
+  assert.equal(s.client.report.merge_profile, 'exact-renames-v1');
+  assert.match(s.el('report').textContent, /exact-renames-v1/);
+  const before = s.f.calls.filter(c => c.path === 'source/inspect').length;
+  s.f.config.prepare = r => { r.merge_profile = 'path-merge-v1'; };
+  await s.el('prepare').fire();
+  assert.equal(s.client.candidate, null); assert(s.el('stage').disabled);
+  assert.equal(s.f.calls.filter(c => c.path === 'source/inspect').length, before);
+  assert.match(s.el('status').textContent, /coordinates changed/);
 });

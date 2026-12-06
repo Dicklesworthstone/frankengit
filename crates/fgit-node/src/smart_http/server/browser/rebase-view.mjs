@@ -62,7 +62,7 @@ export async function collectResolutions(rows, retained, current) {
 export function mountRebase(doc, options = {}) {
   const client = options.client ?? new RebaseClient({ ...options, href: options.href ?? globalThis.location.href });
   const get = id => { const e = doc.getElementById(id); if (!e) fail(`Missing rebase control ${id}.`); return e; };
-  const ids = ['token','connect','disconnect','source','onto','format','select','selection','upstream','empty','committer','timestamp',
+  const ids = ['token','connect','disconnect','source','onto','format','select','selection','upstream','empty','merge-profile','committer','timestamp',
     'max-commits','prepare','cancel','report','conflicts','resolve','empty-stop','empty-policy','continue-empty','inspection',
     'stage','confirm-send','send','recover','discard','save-receipt','restore-file','restore','pending','status',
     'save-draft','include-choices','draft-file','load-draft','resume-draft',
@@ -89,7 +89,7 @@ export function mountRebase(doc, options = {}) {
     c['connection-status'].textContent=!client.connected?'Disconnected.':recoveryOnly
       ?`Recovery only. Expected original principal: ${client.recoveryPrincipal}. Each outcome reply must authenticate this principal. Sending, retrying and authoring are disabled.`
       :'Ordinary connection. Native grants still govern each operation.';
-    for(const id of ['source','onto','format','upstream','empty','committer','timestamp','max-commits','empty-policy','restore-file','draft-file'])c[id].disabled=busy||!client.connected||!!pending;
+    for(const id of ['source','onto','format','upstream','empty','merge-profile','committer','timestamp','max-commits','empty-policy','restore-file','draft-file'])c[id].disabled=busy||!client.connected||!!pending;
     c.token.disabled=busy;c.connect.disabled=busy;c.select.disabled=busy||!client.connected||!!pending;
     c.prepare.disabled=busy||!client.connected||!!pending||!s.selection||s.resumeRequired;
     c['save-draft'].disabled=busy||!client.connected||!!pending||!s.command;
@@ -106,7 +106,7 @@ export function mountRebase(doc, options = {}) {
     if(recoveryOnly)c['confirm-send'].checked=false;
     c.discard.disabled=busy||!pending||pending.sent||pending.exported||recoveryOnly;c['save-receipt'].disabled=busy||!pending;
     c.restore.disabled=busy||!client.connected||!!pending;
-    if(recoveryOnly)for(const id of ['source','onto','format','select','upstream','empty','committer','timestamp','max-commits',
+    if(recoveryOnly)for(const id of ['source','onto','format','select','upstream','empty','merge-profile','committer','timestamp','max-commits',
       'prepare','resolve','empty-policy','continue-empty','stage','draft-file','save-draft','include-choices','load-draft','resume-draft'])c[id].disabled=true;
     c.pending.textContent=pending?JSON.stringify(pending,null,2):'No outstanding history rewrite.';
     for(const row of rows)for(const control of [row.choice,row.mode,row.content,row.file,row.endings])control.disabled=busy||!!pending||!client.connected||recoveryOnly;
@@ -194,9 +194,10 @@ export function mountRebase(doc, options = {}) {
   for(const event of ['input','change'])c['recovery-principal'].addEventListener(event,()=>disconnect(false));
   c.select.addEventListener('click',()=>perform(async()=>{clearViews();await client.select(c.source.value,c.onto.value,c.format.value);paint();status('Both branches selected at one snapshot. Enter the exact upstream boundary and explicit committer.');}));
   for(const id of ['source','onto','format'])for(const event of ['input','change'])c[id].addEventListener(event,()=>{if(client.pending)return;revision++;client.clearSelection();clearViews();sync();status('Branch selection changed. Select both current tips explicitly.');});
-  for(const id of ['upstream','empty','committer','timestamp','max-commits'])for(const event of ['input','change'])c[id].addEventListener(event,()=>{if(client.pending)return;revision++;client.invalidate();paint();status('Rebase inputs changed; previous recipes and candidate discarded. Branch pins remain selected.');});
+  for(const id of ['upstream','empty','merge-profile','committer','timestamp','max-commits'])for(const event of ['input','change'])c[id].addEventListener(event,()=>{if(client.pending)return;revision++;client.invalidate();paint();status('Rebase inputs changed; previous recipes and candidate discarded. Branch pins remain selected.');});
   c.prepare.addEventListener('click',()=>perform(async()=>{clearViews();await client.prepare({upstream:c.upstream.value,empty:c.empty.value,committer:c.committer.value,
-    timestamp:decimal(c.timestamp.value,'committer timestamp'),max_commits:decimal(c['max-commits'].value,'commit limit',1)});paint();status(client.state.candidate?'Native complete-series inspection finished. Review the net change and every commit before preparing publication.':'Rebase stopped without a publishable candidate. Resolve the displayed original commit or choose an empty-commit policy.');}));
+    timestamp:decimal(c.timestamp.value,'committer timestamp'),max_commits:decimal(c['max-commits'].value,'commit limit',1),
+    ...(c['merge-profile'].value === '' ? {} : {merge_profile:c['merge-profile'].value})});paint();status(client.state.candidate?'Native complete-series inspection finished. Review the net change and every commit before preparing publication.':'Rebase stopped without a publishable candidate. Resolve the displayed original commit or choose an empty-commit policy.');}));
   c.resolve.addEventListener('click',()=>perform(async start=>{const state=client.state;
     const choices=await collectResolutions(rows,state,()=>start===revision&&client.connected);await client.resolve(choices);paint();status(client.state.candidate?'Resolved series inspected. Nothing published.':'Resolution retained; continue at the next stopped original commit. Nothing published.');}));
   c['continue-empty'].addEventListener('click',()=>perform(async()=>{await client.continueEmpty(c['empty-policy'].value);c.empty.value=client.state.command.empty;paint();status('Explicit empty-commit policy applied to the same pinned series. Review its new result.');}));
@@ -232,7 +233,8 @@ export function mountRebase(doc, options = {}) {
     const {command,selection}=client.state;
     c.source.value=selection.source.ref;c.onto.value=selection.onto.ref;c.format.value=selection.scope.format;
     for(const id of ['upstream','empty','committer','timestamp'])c[id].value=String(command[id]);
-    c['max-commits'].value=String(command.max_commits);paint();
+    c['max-commits'].value=String(command.max_commits);
+    c['merge-profile'].value=command.merge_profile === 'exact-renames-v1' ? 'exact-renames-v1' : '';paint();
     status('Draft loaded locally; no repository request made. Resume explicitly to revalidate. It is not an original-publication recovery receipt.');
   }));
   c['resume-draft'].addEventListener('click',()=>perform(async()=>{

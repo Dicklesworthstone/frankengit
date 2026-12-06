@@ -139,3 +139,26 @@ test('pending publication keeps its original receipt route separate from draft i
   assert.equal(s.saved.length, 0); assert.deepEqual(s.client.pending, original); await s.el('save-receipt').fire();
   assert.equal(JSON.parse(saved[0]).schema, 'frankengit-rebase-retry-v1'); assert.equal(JSON.parse(saved[0]).key, original.key); s.app.disconnect();
 });
+
+test('exact-rename control survives draft loading and resume, and changing it discards old recipes', async () => {
+  const s = await setup();
+  s.f.config.prepare = (r, decoded) => {
+    const profile = decoded.command.get('merge_profile');
+    if (profile !== null) r.merge_profile = profile;
+  };
+  s.el('merge-profile').value = 'exact-renames-v1';
+  await s.el('prepare').fire(); assert(s.client.candidate);
+  assert.equal(s.client.state.command.merge_profile, 'exact-renames-v1');
+  await s.el('save-draft').fire(); assert.equal(s.saved.length, 1);
+  s.el('merge-profile').value = '';
+  await s.el('merge-profile').fire('change');
+  assert.equal(s.client.candidate, null); assert.equal(s.client.state.command, null);
+  assert(s.client.selection); assert(s.el('stage').disabled);
+  await load(s, s.saved[0]);
+  assert.equal(s.el('merge-profile').value, 'exact-renames-v1');
+  await s.el('resume-draft').fire(); assert(s.client.candidate);
+  const call = s.f.calls.filter(c => c.endpoint === 'source/rebase/prepare').at(-1);
+  assert.equal(call.command.get('merge_profile'), 'exact-renames-v1');
+  assert(!s.f.calls.some(c => c.endpoint.endsWith('/apply')));
+  s.app.disconnect();
+});
