@@ -498,9 +498,88 @@ def run_case(campaign: Campaign, fmt: str) -> None:
         require(appended["snapshot_token"] != pin, "append did not advance authority")
         after_reads = server.get("issues", parameters={"expected_head": appended["snapshot_token"]})
         require(rows(after_reads) == rows(canonical) + rows(appended), "reads unexpectedly published")
+
+        # Multi-page cursor walk over a 23-event history pinned to one authority
+        # head, followed by an append and old-cursor resume across HTTP and MCP.
+        for version in range(3, 23):
+            campaign.issue(root, fmt, version, f"multipage-comment-{version}", f"Paged event {version}")
+        canonical_multi = campaign.canonical(root, fmt)
+        require(len(canonical_multi["events"]) == 23, "multi-page fixture did not reach 23 events")
+        paged_rows: list[tuple[str, str]] = []
+        page_lengths: list[int] = []
+        page_cursors: list[str] = []
+        cursor: str | None = None
+        multi_pin: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 5}
+            if cursor is not None:
+                params["after"] = cursor
+            if multi_pin is not None:
+                params["expected_head"] = multi_pin
+            page = server.get("issues", parameters=params)
+            if multi_pin is None:
+                multi_pin = page["snapshot_token"]
+            else:
+                require(page["snapshot_token"] == multi_pin, "multi-page snapshot drifted under pin")
+            page_lengths.append(len(page["events"]))
+            paged_rows.extend(rows(page))
+            if page["next_after"] is not None:
+                page_cursors.append(page["next_after"])
+            if not page["has_more"]:
+                require(page["next_after"] is None and page["resume_after"] is not None, "multi-page EOF incomplete")
+                break
+            cursor = page["next_after"]
+            require(cursor is not None, "multi-page continuation cursor missing")
+        require(page_lengths == [5, 5, 5, 5, 3], f"unexpected page lengths: {page_lengths}")
+        require(paged_rows == rows(canonical_multi), "multi-page HTTP walk diverged from canonical fg events")
+        require(len(set(c for c, _ in paged_rows)) == 23, "duplicate cursors in multi-page walk")
+        # Re-read middle page (events 10..15) warm over HTTP and MCP at exact pin.
+        mid_cursor = page_cursors[1]
+        warm_http = server.get("issues", parameters={"after": mid_cursor, "limit": 5, "expected_head": multi_pin})
+        warm_mcp = campaign.mcp(root, fmt, "--allow-issues", {"after": mid_cursor, "limit": 5, "expected_head": multi_pin})
+        require(warm_http == warm_mcp, "warm middle page diverged between HTTP and MCP")
+        require(rows(warm_http) == rows(canonical_multi)[10:15], "warm middle page frames mismatched canonical slice")
+        # Append event 24, then resume from old cursor (page 2 end) without pin:
+        # successor extension must preserve all 14 trailing events in exact order.
+        campaign.issue(root, fmt, 23, "multipage-comment-23", "Post-pagination successor event 23")
+        canonical_24 = campaign.canonical(root, fmt)
+        require(len(canonical_24["events"]) == 24, "successor append did not reach 24 events")
+        resumed_rows: list[tuple[str, str]] = []
+        resume_cursor: str | None = mid_cursor
+        resumed_pin: str | None = None
+        while resume_cursor is not None:
+            rparams: dict[str, Any] = {"after": resume_cursor, "limit": 5}
+            if resumed_pin is not None:
+                rparams["expected_head"] = resumed_pin
+            rpage = server.get("issues", parameters=rparams)
+            if resumed_pin is None:
+                resumed_pin = rpage["snapshot_token"]
+                require(resumed_pin != multi_pin, "successor append did not advance authority head")
+                require(rpage == campaign.mcp(root, fmt, "--allow-issues", {"after": mid_cursor, "limit": 5}),
+                        "old-cursor successor resume diverged between HTTP and MCP")
+            resumed_rows.extend(rows(rpage))
+            resume_cursor = rpage["next_after"] if rpage["has_more"] else None
+        require(resumed_rows == rows(canonical_24)[10:], "old-cursor successor resume dropped or reordered events")
+        # Scoped pulls-only walk over 24 issue events discloses zero frames while advancing cursors.
+        scoped_cursor: str | None = None
+        scoped_pages = 0
+        while True:
+            sparams: dict[str, Any] = {"limit": 10, "expected_head": resumed_pin}
+            if scoped_cursor is not None:
+                sparams["after"] = scoped_cursor
+            spage = server.get("pulls", parameters=sparams)
+            scoped_pages += 1
+            require(spage["events"] == [], "pulls-only token leaked issue events during multi-page walk")
+            require(spage["cursor_discloses_repository_activity"] is True, "missing cursor activity notice")
+            if not spage["has_more"]:
+                require(spage["resume_after"] == canonical_24["events"][-1]["cursor"], "pulls-only walk missed tail")
+                break
+            scoped_cursor = spage["next_after"]
+            require(scoped_cursor is not None and scoped_pages <= 5, "pulls-only multi-page cursor failed to progress")
     campaign.facts[fmt + "_restart_append_drain"] = True
     campaign.facts[fmt + "_bounded_wait"] = True
-    print(f"SCOPED_EVENTS format={fmt} canonical_parity_scopes_restart_append_wait_pin_drain=passed", flush=True)
+    campaign.facts[fmt + "_multipage_indexed_resume"] = True
+    print(f"SCOPED_EVENTS format={fmt} canonical_parity_scopes_restart_append_wait_pin_multipage_drain=passed", flush=True)
 
 
 def main() -> None:
@@ -517,7 +596,7 @@ def main() -> None:
     summary: dict[str, Any] = {"facts": campaign.facts, "complete": False,
         "binary_sha256": file_sha256(fg),
         "python": sys.version, "artifacts": str(campaign.work),
-        "non_claim": "No indexed O(limit) read, browser, TLS, hostile isolation or full forge event coverage."}
+        "non_claim": "Exercises 24-event native SHA-1/SHA-256 history with multi-page cursor walk, warm exact-head reuse, and successor resume (O(limit) cache hit/extension counts are unit-verified in fgit-node::treefs_workspace::events::tests::cache). No browser, TLS, hostile isolation, or live PR hidden-ref coverage."}
     def stop(_signum: int, _frame: Any) -> None:
         raise InterruptedError("campaign interrupted; draining owned children")
     signal.signal(signal.SIGTERM, stop)
