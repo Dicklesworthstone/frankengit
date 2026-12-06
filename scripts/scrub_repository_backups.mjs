@@ -5,7 +5,7 @@ import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_LIMITS, backupError, backupPath, backupLifetime } from './lib/repository-backup-io.mjs';
 import { backupDecimal, backupPolicy } from './lib/repository-backup-approval.mjs';
-import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, scrubRepositoryBackups, scrubLfsPin } from './lib/repository-backup-selection.mjs';
+import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, scrubRepositoryBackups, replicaLfsPin } from './lib/repository-backup-selection.mjs';
 import { backupLfsReplicaName } from './lib/repository-backup-lfs.mjs';
 import { withRepositoryBackupWitness } from './lib/repository-backup-witness.mjs';
 
@@ -66,7 +66,7 @@ export function scrubOptions(value) {
   backupPath(options.trustKey);
   if (!Number.isSafeInteger(options.minimumDistinctFiles) || options.minimumDistinctFiles < 1 || options.minimumDistinctFiles > 64) fail('backup_invalid_scrub_options');
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs, signal: value.signal, now: value.now, onProgress: value.onProgress });
-  const lfs = scrubLfsPin(options), payloads = lfs ? 2 : 1;
+  const lfs = replicaLfsPin(options), payloads = lfs ? 2 : 1;
   const budget = options.maximumReplicaBytes ?? live.maximumBytes * payloads;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * payloads) fail('backup_invalid_scrub_options');
   if (value.witness !== undefined) {

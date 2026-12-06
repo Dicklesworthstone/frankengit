@@ -53,6 +53,21 @@ Downstream consumers must reauthenticate and enforce its exact approval/key pins
 then use native archive/authority/graph validation. No saved report alone can
 authorize restore, publish routing, or replay external effects.
 
+## Recover Git and LFS when different copies survive
+
+Supply `--expected-lfs-sha256 HEX --expected-lfs-bytes N` from the
+independently retained companion receipt to `select`, `verify` or `restore`.
+Among locations for the selected signed checkpoint, the operator finds a
+verified Git archive and a verified `lfs-sha256-HEX.fglf` beside a candidate
+archive. They can come from different locations. This recovers a backup when
+one drive has lost the Git archive and another has lost its LFS companion.
+
+The result records the selected paths and all attempted reads. The default
+aggregate budget in paired mode is twice the per-archive ceiling. Set
+`--max-replica-bytes` higher to cover damaged copies read during failover.
+Native verification proves the relationship between Git and LFS before
+restore. A failed native operation is returned to the caller once.
+
 ## Executable coverage
 
 ```sh
