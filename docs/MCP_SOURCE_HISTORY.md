@@ -35,7 +35,39 @@ containing it, over the same graph and order. It is unsimplified (real merge
 parents, no rename inference) and reports `path_hex`; a never-present path is a
 complete empty page. It is served by the same node reader as `fg log --path`
 and HTTP `source/log?path_hex`, and the adapter accepts a filtered page that
-starts below the tip only when a path was requested.
+starts below the tip only when a path or message filter was requested.
+
+## Literal commit-message search
+
+```json
+{"reference":"refs/heads/main","message_contains":"fix parser","limit":5}
+```
+
+`message_contains` searches literal UTF-8 bytes in the commit message, with
+case-sensitive byte equality. `message_contains_hex` supplies the same literal
+as canonical lowercase hex for non-UTF-8, NUL or multiline bytes. Supply one
+encoding with 1–4,096 decoded bytes. This is not a regex or an author search:
+only bytes after the native header/message separator match, without encoding
+conversion or Unicode normalization. Separator-free Git-compatible imported
+commits have empty messages. Message, path and first-parent modes are mutually
+exclusive, and blame rejects both message fields.
+
+The native reader filters before pagination over the complete bounded DAG.
+The result retains `type: "source_history_page"`, original parent headers and
+the selected visible `source_commit`, and echoes canonical
+`message_contains_hex` with `message_selection: "byte-exact-contains-v1"` and
+`total_commits_scope: "matching-message"`. `total_commits`, `after` and
+`next_after` count matches. A first match below the tip and a complete empty
+result are valid; the adapter independently checks every returned body against
+the requested predicate and its native object hash. Continue with the same
+query and original `expected_head`; offsets remain canonical decimal strings.
+
+Every examined body, including nonmatches and skipped matches, consumes this
+interface's 128 KiB metadata ceiling. All complete-DAG commit/edge limits still
+apply. Lowering page size does not reduce that search work. Cancellation,
+missing/corrupt ancestry and exhausted bounds fail the whole request instead
+of returning partial matches or a false empty result. No index or model is
+required, and the query never grants access beyond the selected visible ref.
 
 ## Recent first-parent pages
 
@@ -83,7 +115,7 @@ forge-only publication, refuses the old cursor rather than silently refreshing
 it. A caller must explicitly start a new read. No historical object is made
 readable merely by putting its ID into a cursor.
 
-First-parent mode cannot combine with `after`, even `"0"`, or `path_hex`.
+First-parent mode cannot combine with `after`, even `"0"`, `path_hex` or a message filter.
 A cursor without `first_parent: true` refuses. The flag accepts only the JSON
 boolean `true`; explicit `false` refuses. Omitting it retains the
 complete-DAG/path-history behavior. Blame accepts neither first-parent field.
@@ -164,7 +196,8 @@ allows `max_blob_bytes` (1..1,048,576) and `max_diff_work` (1..1,000,000). The o
 native edge, tree, comparison, line and cache ceilings remain unchanged.
 Metadata returned in a call is bounded to 128 KiB before hex encoding and each
 commit body to 64 KiB. For first-parent history the 128 KiB budget also counts
-the skipped prefix, even though only the page's bodies are returned. Blame
+the skipped prefix, even though only the page's bodies are returned. Message
+search charges every body in the complete bounded DAG to the same ceiling. Blame
 content is bounded to 64 KiB per returned page; a
 long-line page exceeds this with a `blame_page_byte_limit` error, not truncation.
 The final encoded tool result has a separate 2 MiB ceiling. Reduce page size or

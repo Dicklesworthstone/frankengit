@@ -4898,7 +4898,7 @@
     },
     "frankengit_source_log": {
       "title": "frankengit_source_log",
-      "description": "Read a bounded commit DAG, exact-path changes, or an explicit recent first-parent page at one authorized repository snapshot.",
+      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page at one authorized repository snapshot.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -4924,14 +4924,14 @@
             },
             "after": {
               "type": "string",
-              "description": "Canonical decimal DAG/path offset; a nonzero offset requires expected_head. Invalid in first-parent mode.",
+              "description": "Canonical decimal DAG or matching-commit offset; a nonzero offset requires expected_head and the same query. Invalid in first-parent mode.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^(0|[1-9][0-9]*)$"
             },
             "first_parent": {
               "type": "boolean",
-              "description": "Explicit true selects the stored first-parent prefix; false refuses. Omit for DAG/path history. Incompatible with after or path_hex.",
+              "description": "Explicit true selects the stored first-parent prefix; false refuses. Omit for DAG/path/message history. Incompatible with after, path_hex or a message filter.",
               "x-classification": "selector_position"
             },
             "cursor": {
@@ -4942,7 +4942,20 @@
             },
             "path_hex": {
               "type": "string",
-              "description": "Optional exact path: only commits whose entry there differs from a parent. Invalid in first-parent mode.",
+              "description": "Optional exact path: only commits whose entry there differs from a parent. Incompatible with first-parent or message filtering.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "message_contains": {
+              "type": "string",
+              "description": "Optional literal UTF-8 message bytes, case-sensitive and not regex; 1..4096 bytes. Filter before pagination; every examined body consumes the metadata budget. Incompatible with message_contains_hex, path_hex and first_parent.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "message_contains_hex": {
+              "type": "string",
+              "description": "Optional raw message substring as canonical lowercase hex, 1..4096 decoded bytes. Incompatible with message_contains, path_hex and first_parent. Only bytes after the native header separator are searched.",
               "x-classification": "selector_position",
               "maxLength": 8192,
               "pattern": "^(?:[0-9a-f]{2})+$"

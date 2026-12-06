@@ -3,6 +3,7 @@
 use super::*;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentPage;
+use fgit_forge::history::message::message_contains;
 use fgit_forge::history::{BlameResult, HistoryCommit, HistoryPage};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,11 +88,24 @@ pub(super) fn log(
     report: &HistoryPage,
 ) -> Result<Object, ToolError> {
     oid(format, report.tip)?;
-    // A path filter may match nothing (a never-present path) and need not
+    // A path/message filter may match nothing and need not
     // start at the tip; the unfiltered DAG always contains and starts at it.
-    let filtered = query.log_path.is_some();
+    let filtered = query.log_path.is_some() || query.message.is_some();
+    if let Some(needle) = &query.message {
+        MessageLogOptions {
+            message_contains: needle.clone(),
+            log: LogOptions {
+                after: query.after,
+                limit: query.limit,
+                limits: query.limits,
+            },
+        }
+        .validate()
+        .map_err(|_| invalid())?;
+    }
     if query.path.is_some()
         || query.first_parent.is_some()
+        || (query.log_path.is_some() && query.message.is_some())
         || report.after != query.after
         || (report.total_commits == 0 && !filtered)
         || report.total_commits > query.limits.max_commits
@@ -120,6 +134,11 @@ pub(super) fn log(
         .map(|(n, row)| (row.id, n))
         .collect();
     for (index, commit) in report.commits.iter().enumerate() {
+        if let Some(needle) = &query.message {
+            if !message_contains(&commit.body, needle).map_err(|_| invalid())? {
+                return Err(invalid());
+            }
+        }
         if commit
             .parents
             .iter()
@@ -138,6 +157,11 @@ pub(super) fn log(
             .map_or(Value::Null, |path| text(hex(path))),
     );
     result.insert("after".into(), text(report.after.to_string()));
+    if let Some(needle) = &query.message {
+        result.insert("message_contains_hex".into(), text(hex(needle)));
+        result.insert("message_selection".into(), text("byte-exact-contains-v1"));
+        result.insert("total_commits_scope".into(), text("matching-message"));
+    }
     result.insert("limit".into(), text(query.limit.to_string()));
     result.insert(
         "total_commits".into(),
@@ -171,6 +195,7 @@ pub(super) fn first_parent(
         .ok_or_else(invalid)?;
     if query.path.is_some()
         || query.log_path.is_some()
+        || query.message.is_some()
         || query.after != options.log_options().after
         || report.after != query.after
         || report.visited_commits != end
@@ -277,7 +302,10 @@ pub(super) fn blame(
         .checked_add(query.limit)
         .ok_or_else(invalid)?
         .min(report.total_lines);
-    if query.path.as_ref() != Some(&report.path)
+    if query.message.is_some()
+        || query.log_path.is_some()
+        || query.first_parent.is_some()
+        || query.path.as_ref() != Some(&report.path)
         || report.total_lines > query.limits.max_lines
         || query.after > report.total_lines
         || report.first_line != query.after

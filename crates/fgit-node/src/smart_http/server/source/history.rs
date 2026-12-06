@@ -6,6 +6,8 @@ mod blame;
 mod first_parent;
 
 #[cfg(test)]
+mod message_tests;
+#[cfg(test)]
 mod path_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +15,9 @@ use std::io::Read;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentOptions;
+use fgit_forge::history::message::{
+    MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions, message_contains,
+};
 use fgit_forge::history::path::PathLogOptions;
 use fgit_forge::history::{HistoryCommit, HistoryError, HistoryLimits, HistoryPage, LogOptions};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
@@ -95,12 +100,13 @@ struct Command {
     selection: Selection,
     options: LogOptions,
     path: Option<Vec<u8>>,
+    message: Option<Vec<u8>>,
     first_parent: Option<FirstParentOptions>,
 }
 impl Command {
     fn parse(bytes: &[u8], format: GitHashAlgorithm) -> Result<Self, ApiError> {
         let mut fields = BTreeMap::new();
-        for (name, value) in parse_form(bytes, 16)? {
+        for (name, value) in parse_form(bytes, 18)? {
             if !matches!(
                 name.as_str(),
                 "ref"
@@ -114,6 +120,8 @@ impl Command {
                     | "max_edges"
                     | "max_metadata_bytes"
                     | "path_hex"
+                    | "message_contains"
+                    | "message_contains_hex"
                     | "max_tree_entries"
                     | "max_cached_bytes"
                     | "first_parent"
@@ -131,6 +139,7 @@ impl Command {
                 selection,
                 options: options.log_options(),
                 path: None,
+                message: None,
                 first_parent: Some(options),
             });
         }
@@ -138,6 +147,23 @@ impl Command {
             .remove("path_hex")
             .map(|text| path_hex(&text))
             .transpose()?;
+        let message = match (
+            fields.remove("message_contains"),
+            fields.remove("message_contains_hex"),
+        ) {
+            (None, None) => None,
+            (Some(text), None) if !text.is_empty() && text.len() <= MAX_MESSAGE_CONTAINS_BYTES => {
+                Some(text.into_bytes())
+            }
+            (Some(_), None) => return Err(ApiError::bad("invalid_message_contains")),
+            (None, Some(text)) => {
+                Some(path_hex(&text).map_err(|_| ApiError::bad("invalid_message_contains"))?)
+            }
+            (Some(_), Some(_)) => return Err(ApiError::bad("duplicate_message_contains_encoding")),
+        };
+        if path.is_some() && message.is_some() {
+            return Err(ApiError::bad("conflicting_history_modes"));
+        }
         if path.is_none()
             && (fields.contains_key("max_tree_entries") || fields.contains_key("max_cached_bytes"))
         {
@@ -169,10 +195,19 @@ impl Command {
             .validate()
             .map_err(|_| ApiError::bad("invalid_history_path"))?;
         }
+        if let Some(message_contains) = &message {
+            MessageLogOptions {
+                message_contains: message_contains.clone(),
+                log: options,
+            }
+            .validate()
+            .map_err(|_| ApiError::bad("invalid_message_contains"))?;
+        }
         Ok(Self {
             selection,
             options,
             path,
+            message,
             first_parent: None,
         })
     }
@@ -225,7 +260,12 @@ fn selection(
     if take(fields, "object_format")? != format.as_str() {
         return Err(ApiError::bad("object_format_mismatch"));
     }
-    let reference = super::super::ref_field::required_reference(fields, "ref", "ref_hex", "missing_history_field")?;
+    let reference = super::super::ref_field::required_reference(
+        fields,
+        "ref",
+        "ref_hex",
+        "missing_history_field",
+    )?;
     let expected_head = fields
         .remove("expected_head")
         .map(|text| parse_snapshot(&text))
@@ -317,6 +357,23 @@ pub(super) fn execute(
             node,
             &context,
             node.read_path_history_in(
+                &context,
+                &command.selection.reference,
+                &RefVisibility::new(),
+                command.selection.expected_head,
+                &options,
+            ),
+            &mut live,
+        )
+    } else if let Some(message_contains) = &command.message {
+        let options = MessageLogOptions {
+            message_contains: message_contains.clone(),
+            log: command.options,
+        };
+        drive_request_while(
+            node,
+            &context,
+            node.read_message_history_in(
                 &context,
                 &command.selection.reference,
                 &RefVisibility::new(),
@@ -595,6 +652,9 @@ fn render_log(
     let kind = if command.path.is_some() {
         validate_page_bounds(page, command.options, node.object_format)?;
         "source_path_log"
+    } else if command.message.is_some() {
+        validate_page_bounds(page, command.options, node.object_format)?;
+        "source_log"
     } else {
         validate_page(page, command.options, node.object_format)?;
         "source_log"
@@ -611,6 +671,15 @@ fn render_log(
     )?;
     if let Some(path) = &command.path {
         render_path_selection(&mut out, path, live)?;
+    }
+    if let Some(needle) = &command.message {
+        for row in &page.commits {
+            checkpoint(live)?;
+            if !message_contains(&row.body, needle).map_err(|_| ApiError::unavailable())? {
+                return Err(ApiError::unavailable());
+            }
+        }
+        render_message_selection(&mut out, needle, live)?;
     }
     out.append(&format!(
         concat!(
@@ -642,6 +711,19 @@ fn render_path_selection(
     out.hex(path, live)?;
     out.append(concat!(",\"path_selection\":\"changed-against-any-parent-v1\",",
         "\"total_commits_scope\":\"matching-path\",\"history_simplified\":false,\"renames_followed\":false"))
+}
+
+fn render_message_selection(
+    out: &mut Output,
+    needle: &[u8],
+    live: &mut impl FnMut() -> bool,
+) -> Result<(), ApiError> {
+    out.append(",\"message_contains_hex\":")?;
+    out.hex(needle, live)?;
+    out.append(concat!(
+        ",\"message_selection\":\"byte-exact-contains-v1\",",
+        "\"total_commits_scope\":\"matching-message\",\"history_simplified\":false"
+    ))
 }
 
 #[cfg(test)]

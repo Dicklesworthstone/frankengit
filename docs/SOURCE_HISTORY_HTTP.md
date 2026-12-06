@@ -1,7 +1,8 @@
 # Native source history over HTTP
 
 This is the bounded one-repository source gateway's history profile, composing
-`OneNode::read_commit_history_in`, `OneNode::read_first_parent_history_in` and
+`OneNode::read_commit_history_in`, `OneNode::read_message_history_in`,
+`OneNode::read_first_parent_history_in` and
 `OneNode::blame_source_in` with the existing
 authenticated listener. It is not a separate history database, an arbitrary-object
 API, or hosted IAM. The broader native API work remains FG-048b; these slices
@@ -49,6 +50,39 @@ order**. `total_commits` describes the entire successfully traversed graph.
 page; it does not claim that all history fits into that response. A valid offset
 exactly at the graph's end returns an empty complete page. Missing ancestors,
 corruption, limits or cancellation are errors, never a silently truncated page.
+
+### Literal commit-message search
+
+The same log route accepts `message_contains` (literal UTF-8 text) or
+`message_contains_hex` (canonical lowercase hex), mutually exclusive. The query
+must contain 1–4,096 decoded bytes. Matching is case-sensitive raw bytes in the
+message after the first native LF/LF separator. Author, committer, signature and
+encoding headers are excluded. A separator-free Git-compatible imported commit
+has an empty message. Regex, encoding conversion and Unicode normalization are
+not part of this operation.
+
+```text
+object_format=sha1&ref=refs%2Fheads%2Fmain&message_contains=fix+parser&limit=20
+object_format=sha1&ref=refs%2Fheads%2Fmain&message_contains_hex=6669780aff&limit=20
+```
+
+The response keeps `type: "source_log"` and the ordinary log coordinates and
+records, adding `message_contains_hex`, `message_selection:
+"byte-exact-contains-v1"`, `total_commits_scope: "matching-message"`, and
+`history_simplified: false`. Filtering precedes pagination. `total_commits`,
+`after` and `next_after` count matching commits; `source_commit` stays the actual
+selected tip. A first match below the tip and zero matching commits are valid.
+An offset at the end returns an empty page; an offset beyond it returns 400.
+Continue with the same query, ref, bounds and original `expected_head`.
+
+The complete graph still consumes the commit/edge bounds. Every examined body
+counts against `max_metadata_bytes` (default 4 MiB), even if it does not match or
+lies outside the returned page; each body is at most 64 KiB. A smaller `limit`
+does not make an over-budget search complete. Missing/corrupt ancestry,
+cancellation and exhausted bounds return errors, never partial success or a
+false no-match result. Message, path and first-parent profiles are mutually
+exclusive; message fields on blame or with a cursor also return 400. Existing
+source-read credentials, hidden-ref policy and response limits apply unchanged.
 
 ### Bounded recent first-parent history
 
@@ -106,7 +140,7 @@ constant-cost arbitrary-depth pagination or a guarantee that the next page can
 complete within the selected budgets.
 
 `first_parent` accepts only `true`. It cannot be combined with any `after`
-field, including `after=0`, a path filter, `max_tree_entries` or
+field, including `after=0`, a path/message filter, `max_tree_entries` or
 `max_cached_bytes`. `cursor` without this mode is refused. Unknown, duplicate,
 oversized or noncanonical fields and cursor/ref/format/pin conflicts return
 400. The ordinary log and exact-path profiles keep their existing behavior.

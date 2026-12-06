@@ -34,6 +34,38 @@ precondition, not an authentication credential or a self-contained cursor.
 Each invocation traverses the bounded DAG before slicing its page; pagination
 does not pretend to make an otherwise over-budget history complete.
 
+### Search commit messages
+
+```bash
+fg log "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" refs/heads/main \
+  --trusted-local --message-contains 'fix parser' --limit 20
+```
+
+`--message-contains` searches literal UTF-8 bytes in the commit message. Matching
+is case-sensitive and byte-exact, including multiline messages; it does not
+interpret regex, decode an `encoding` header, or search author, committer and
+signature headers. `--message-contains-hex` accepts the same query as canonical
+lowercase hex, including non-UTF-8 bytes and NUL. Supply exactly one encoding
+with 1–4,096 decoded bytes. A Git-compatible imported commit without a native
+header/message separator has an empty searchable message.
+
+The reader filters the complete bounded DAG **before** applying `--after` and
+`--limit`, so a matching ancestor is found even when newer commits do not match.
+The report uses `scope: "matching_message"`, echoes `message_contains_hex`, and
+sets `message_selection: "byte-exact-contains-v1"`. `total_commits` and numeric
+offsets count matches; `source_commit` remains the selected ref tip and parent
+headers are unchanged. No matches returns a complete empty page. Continue with
+the same query, bounds and the original `--expected-head` token.
+
+Every examined commit body counts against the 4 MiB metadata limit, including
+nonmatches, skipped matches and ancestors after the returned page. Per-commit
+bodies remain bounded to 64 KiB. `--max-metadata-bytes` may lower the log budget;
+reducing page size does not reduce this search traversal. Missing or corrupt
+ancestry, exhausted bounds and cancellation refuse the whole query. The matcher
+uses linear work and bounded scratch space; there is no required search index.
+Message search cannot combine with a path filter, `--first-parent`, its cursor,
+or blame. It is also available in the browser history view, HTTP and MCP.
+
 ### Recent first-parent history on larger repositories
 
 ```bash
@@ -75,7 +107,7 @@ bounded recent-history access, not constant-cost arbitrary-depth pagination.
 `--max-commits` and `--max-edges` can still select narrower bounds. Metadata byte
 accounting describes visited native bodies, not total physical I/O.
 
-`--first-parent` cannot be combined with a path filter or `--after`; use its
+`--first-parent` cannot be combined with a path/message filter or `--after`; use its
 returned cursor. Default log, path history and blame retain their existing
 profiles. Both native hash formats and raw reference bytes are supported.
 The same explicit profile is available through
