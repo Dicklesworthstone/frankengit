@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { runImportProcess } from './native-import-process.mjs';
 import { repositoryBackupReceipt } from './repository-backup-native.mjs';
 import { backupDecimal, repositoryBackupDeclarations, signRepositoryBackupFile } from './repository-backup-approval.mjs';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, hashRepositoryBackup,
+import { BACKUP_LIMITS, backupError, backupInventoryArguments, checkBackupInventoryLimits, backupLifetime, backupPath, hashRepositoryBackup,
   readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
 
 function fail(code) { throw backupError(code); }
@@ -41,15 +41,16 @@ async function separateSigningKey(companion, privateKey) {
  */
 export async function approveVerifiedRepositoryBackup(raw) {
   const keys = ['fg', 'input', 'output', 'privateKey', 'declarations', 'verificationInstance',
-    'trustedLocal', 'maximumBytes', 'timeoutMs', 'signal', 'checkpoint', 'lfsArchive', 'expectedLfsSha256', 'lfsCheckpoint'];
+    'trustedLocal', 'maximumBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'checkpoint', 'lfsArchive', 'expectedLfsSha256', 'lfsCheckpoint'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))
     || raw.trustedLocal !== true) fail('backup_explicit_local_operation_required');
   const options = { ...raw };
-  const checkpoint = raw.checkpoint === undefined ? undefined : backupExportCheckpoint(raw.checkpoint);
+  checkBackupInventoryLimits(options);
+  const checkpoint = raw.checkpoint === undefined ? undefined : backupExportCheckpoint(raw.checkpoint, options.maximumObjects);
   const includeLfs = options.lfsArchive !== undefined || options.expectedLfsSha256 !== undefined;
   if (includeLfs && (options.lfsArchive === undefined || options.expectedLfsSha256 === undefined)) fail('backup_lfs_pair_required');
   if (options.lfsCheckpoint !== undefined && !includeLfs) fail('backup_lfs_pair_required');
-  const lfsCheckpoint = options.lfsCheckpoint === undefined ? undefined : backupLfsCheckpoint(options.lfsCheckpoint);
+  const lfsCheckpoint = options.lfsCheckpoint === undefined ? undefined : backupLfsCheckpoint(options.lfsCheckpoint, options.maximumObjects);
   if (includeLfs) {
     options.lfsArchive = resolve(backupPath(options.lfsArchive));
     options.expectedLfsSha256 = backupLfsSha256(options.expectedLfsSha256);
@@ -102,9 +103,9 @@ export async function approveVerifiedRepositoryBackup(raw) {
       const path = join(scratch, 'native'); current();
       const args = ['backup', 'verify', options.input, path, '--trusted-local', '--expected-sha256', artifact.sha256,
         '--verification-instance', instance, '--max-archive-bytes', String(live.maximumBytes),
-        '--timeout-secs', String(Math.ceil(live.remaining() / 1000))];
+        '--timeout-secs', String(Math.ceil(live.remaining() / 1000)), ...backupInventoryArguments(options)];
       if (lfs) args.push('--lfs-archive', options.lfsArchive, '--expected-lfs-sha256', lfs.sha256);
-      native = repositoryBackupReceipt(await runImportProcess(options.fg, args, live), 'verify', statement, instance, false, undefined, lfsPin);
+      native = repositoryBackupReceipt(await runImportProcess(options.fg, args, live), 'verify', statement, instance, false, undefined, lfsPin, options.maximumObjects);
       checkExportVerification(checkpoint, artifact, native);
       // Do not believe a scratch_removed flag without checking the filesystem.
       // Never recursively remove unknown native files, even on a failed run.

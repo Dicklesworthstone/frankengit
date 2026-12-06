@@ -31,12 +31,12 @@ export function validateBackupLfsReceipt(value, maximumBytes, expected = {}, max
 // Snapshot operator checkpoints before the first await. Native JSON still has
 // integer counters; only the lossless operator/checkpoint representation uses
 // strings. Neither form may silently accept missing or additional fields.
-export function backupLfsCheckpoint(value) {
+export function backupLfsCheckpoint(value, maximumObjects = BACKUP_LIMITS.defaultObjects) {
   if (!exact(value, FIELDS) || Object.keys(COUNTS).some(key => typeof value[key] !== 'string'
     || !/^(0|[1-9][0-9]{0,19})$/.test(value[key]))) fail('backup_invalid_lfs_checkpoint');
   try {
     return validateBackupLfsReceipt({ ...value, ...Object.fromEntries(Object.keys(COUNTS).map(key => [key, BigInt(value[key])])) },
-      BACKUP_LIMITS.maximumArchiveBytes);
+      BACKUP_LIMITS.maximumArchiveBytes, {}, maximumObjects);
   } catch { fail('backup_invalid_lfs_checkpoint'); }
 }
 export function checkBackupLfsArtifact(expected, actual) {

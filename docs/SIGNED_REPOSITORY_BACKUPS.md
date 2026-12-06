@@ -126,6 +126,13 @@ preflight and resumable restore. See [paired LFS backup recovery](PAIRED_LFS_BAC
 for commands, exact trust boundaries, restart binding and partial publication.
 The DSSE v1 statement remains source-only.
 
+For a larger Git or LFS inventory, pass the selected limits to
+`scripts/attest_repository_backup.mjs export-sign`, for example
+`--max-objects 250000 --max-blob-bytes 67108864`. The export and independent
+pre-signing verification both use these limits. The same options work with
+`verify-sign` to approve retained archive files after an interrupted export.
+Use the corresponding limits when verifying or restoring the signed files.
+
 Export with the native `fg backup export` command. Independently review its
 namespace, incarnation, hash format and head-generation receipt. Then:
 

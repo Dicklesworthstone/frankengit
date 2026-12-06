@@ -6,7 +6,7 @@ import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, dirname, basename, join, sep } from 'node:path';
 import { runImportProcess, importJson } from './native-import-process.mjs';
-import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupPath, backupLifetime, exact, hashRepositoryBackup, readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
+import { BACKUP_LIMITS, backupInventoryArguments, checkBackupInventoryLimits, backupError, backupPath, backupLifetime, exact, hashRepositoryBackup, readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, authenticateRepositoryBackupFile } from './repository-backup-approval.mjs';
 import { stageNativeBackupApproval, assertNativeBackupApproval, nativeBackupApprovalBinding } from './repository-backup-native-approval.mjs';
 import { backupLfsSha256, validateBackupLfsReceipt } from './repository-backup-lfs.mjs';
@@ -150,9 +150,7 @@ function nativeArgs(operation, input, output, statement, instance, live, approva
   const args = ['backup', operation, input, output, '--trusted-local', '--expected-sha256', statement.artifact.sha256,
     operation === 'verify' ? '--verification-instance' : '--destination-instance', instance,
     '--max-archive-bytes', String(live.maximumBytes), '--timeout-secs', String(Math.ceil(live.remaining() / 1000))];
-  args.push(...approval.args);
-  if (options.maximumObjects !== undefined) args.push('--max-objects', String(options.maximumObjects));
-  if (options.maximumBlobBytes !== undefined) args.push('--max-blob-bytes', String(options.maximumBlobBytes));
+  args.push(...approval.args, ...backupInventoryArguments(options));
   if (lfs) args.push('--lfs-archive', options.lfsArchive, '--expected-lfs-sha256', lfs.sha256);
   if (operation === 'restore' && options.resume) args.push('--resume');
   return args;
