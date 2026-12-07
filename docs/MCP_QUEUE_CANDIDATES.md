@@ -206,6 +206,67 @@ fields. Complete preparation responses remain bounded to 2 MiB. Use the
 or binary HTTP candidate-landing surface to publish them; the MCP chunk limits
 remain fixed.
 
+
+## Land a complete rebase series
+
+`frankengit_queue_land_rebase` accepts an independently prepared complete
+linear rebase series for the exact queue-head PR. It requires
+`--allow-queue-landings`, the launch-bound principal and repository incarnation.
+Queue management, source writes and ordinary reviewed-merge grants do not
+grant this operation. The sponsored-agent-token profile remains unchanged.
+
+Prepare the original PR with `frankengit_source_candidate` operation
+`prepare_pull_rebase`, inspect every rewritten commit with
+`inspect_pull_rebase`, and obtain the required candidate reviews/checks using
+the existing [PR rebase workflow](MCP_PULL_CANDIDATES.md#prepare-a-complete-pr-rebase-series).
+Observe the exact idle queue head separately with queue-read authority.
+PR rebase preparation does not select or refresh a queue, so retain both the
+original PR subject and the queue observations.
+
+Construct the queue landing arguments from those exact observations:
+
+| Original observation | Rebase queue landing argument |
+| --- | --- |
+| Queue number and version | `number`, `expected_version` |
+| PR number and version | `pull_request`, `expected_pull_request_version` |
+| Selected policy epoch | `expected_policy_epoch` |
+| Original source and target branch bytes | `source_reference` / `source_reference_hex`, `target_reference` / `target_reference_hex` |
+| Original source and target commit OIDs | `expected_source`, `expected_target` |
+| Original rebase upstream | `merge_base` |
+| Complete rewritten series tip | `candidate_commit` |
+| Original complete native bundle | `bundle_hex_chunks` |
+| Launch-pinned repository identity and format | `expected_incarnation`, `object_format` |
+| Caller-owned durable attempt key | `idempotency_key` |
+
+Keep exactly one representation of each branch and preserve raw-byte hex
+alternatives unchanged. All versions, policy epochs and numbers are canonical
+decimal strings. The source/target/base/candidate OIDs must match the actual
+repository hash format. The original series bundle has the same three-chunk,
+8 KiB-per-chunk, 24 KiB total transport bound as the other candidate landing
+tools; larger series use the native CLI or authenticated binary HTTP endpoint.
+
+**The rebase landing method is selected by the tool name.** The PR review
+arguments retain `method: "rebase"`, but the queue landing argument object
+must omit `method`. It also omits inspection-only fields, the PR publication
+tool, caller-supplied approval/check assertions and any principal override.
+The existing `prepare_queue_merge` operation still constructs merge or squash
+candidates; use PR rebase preparation for this complete-series handoff.
+
+Native admission validates all rewritten commits and their single-parent
+ancestry onto the exact target, including protected paths touched only in
+intermediate commits. Required candidate checks bind the final rewritten tip.
+One successful decision moves only the target, merges the PR and advances the
+queue twice; it preserves the original source branch. A stale queue, PR,
+policy or source/target coordinate cannot be silently refreshed.
+
+Retain the rebase tool name, every original coordinate and the original key
+after uncertainty. Omit `bundle_hex_chunks` or supply `[]` to recover an
+already decided operation after restart or later queue/policy changes.
+Fresh operations still require valid bundle intake. Reusing the original key
+with the squash or merge-commit tool, or changing a semantic coordinate, cannot
+recover the rebase outcome. A committed receipt reports
+`action: "land-rebase"` and `proposed_action.method: "rebase"`.
+
 ## Continue after the target advances
 
 An earlier queue entry can land while the next PR still records the previous

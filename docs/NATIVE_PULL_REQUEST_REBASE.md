@@ -175,11 +175,14 @@ this witness with only a final-tree comparison.
   admission and CAS replanning. Stale input is not silently refreshed.
 - Queue-required branches continue to refuse direct PR publication. The
   trusted-local `fg queue land-rebase` command and separately authorized
-  `POST /api/v1/queues/{number}/land-rebase` HTTP endpoint can publish the same
-  inspected series for the exact queue head with its original queue, PR, ref and
-  policy guards. HTTP requires `queues-land`, the queue-landings deployment
-  switch and the target ref write ceiling. Preparation, inspection, review and rebase-candidate workflow checks
-  remain the same; see [queue-head rebase landing](NATIVE_MERGE_QUEUE.md#prepare-and-land-a-complete-rebased-series).
+  `POST /api/v1/queues/{number}/land-rebase` HTTP endpoint and operator-bound
+  `frankengit_queue_land_rebase` MCP tool can publish the same inspected series
+  for the exact queue head with its original queue, PR, ref and policy guards.
+  HTTP requires `queues-land`, the queue-landings deployment switch and the
+  target ref write ceiling. MCP requires its independent `--allow-queue-landings`
+  grant and keeps the 24 KiB inline bundle ceiling. Preparation, inspection,
+  review and rebase-candidate workflow checks remain the same; see
+  [queue-head rebase landing](NATIVE_MERGE_QUEUE.md#prepare-and-land-a-complete-rebased-series).
 
 The delivered clients include the trusted-local CLI/native APIs and the
 authenticated HTTP workflow. The PR browser offers **Rebase and merge** with an
@@ -249,6 +252,10 @@ at 24 KiB and applies its smaller aggregate reply and inspection limits. See
 [MCP inspection](MCP_PULL_INSPECTION.md), and
 [MCP writes](MCP_PULL_REQUEST_WRITES.md) for schemas and recovery behavior.
 Sponsored read-only agent credentials cannot invoke these operations.
+For a queue-required target, use the separate
+[`frankengit_queue_land_rebase` handoff](MCP_QUEUE_CANDIDATES.md#land-a-complete-rebase-series)
+with the exact observed queue head and its queue version. PR preparation does
+not implicitly select, reserve or refresh that queue.
 
 The dedicated rebase planner constructs the replay; publication validates the
 independently reviewed series, its content, topology and original ancestry.

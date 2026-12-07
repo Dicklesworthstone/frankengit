@@ -39,15 +39,17 @@ for writes; this is the existing explicit operator-asserted authentication
 profile, not a remote credential or an agent capability. Authenticated remote
 membership management, fast-forward landing, two-parent, squash and complete
 rebase candidate landing are available through the separately scoped
-[HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land either
-candidate method through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
+[HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land
+two-parent or squash candidates, and land independently prepared rebase series,
+through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
 Each candidate endpoint
 accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
 Queue-head rebase publication is available through the trusted-local CLI,
-native node API and authenticated HTTP. Its automatic watcher and MCP queue
-route remain separate work; the existing PR rebase preparation, inspection and
-review clients remain usable.
+native node API, authenticated HTTP and the independently granted
+`frankengit_queue_land_rebase` MCP tool. Its automatic watcher remains separate
+work. Use the existing PR rebase preparation, inspection and review clients;
+MCP callers retain the exact queue-head guards separately.
 
 Writes also require the repository's exact incarnation, an original client
 idempotency key, the queue number, its target branch and expected queue version.
@@ -565,6 +567,13 @@ review flow before landing. A known-terminal retry may omit or empty the bundle
 under the original command and key; current gateway credentials and target
 ceilings remain enforced before native recovery. See
 [complete rebased-series HTTP landing](NATIVE_HTTP_QUEUES.md#complete-rebased-series-landing).
+
+For operator-bound MCP clients, `frankengit_queue_land_rebase` uses the existing
+`--allow-queue-landings` grant and a complete inline bundle of at most 24 KiB.
+The [MCP rebase handoff](MCP_QUEUE_CANDIDATES.md#land-a-complete-rebase-series)
+maps the existing PR preparation and review artifact to the exact queue-head
+command. The tool fixes the method to rebase and preserves the original key and
+all guards when recovering a terminal outcome without another upload.
 
 ## Retry and recovery
 

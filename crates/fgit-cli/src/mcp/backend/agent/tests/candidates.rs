@@ -268,6 +268,7 @@ fn candidate_scope_is_independent_of_old_masks_reads_writes_and_publication() {
         "frankengit_pull_merge",
         "frankengit_queue_land_candidate",
         "frankengit_queue_land_squash",
+        "frankengit_queue_land_rebase",
     ] {
         assert!(!backend.tools().iter().any(|tool| tool.name == name));
         assert_eq!(

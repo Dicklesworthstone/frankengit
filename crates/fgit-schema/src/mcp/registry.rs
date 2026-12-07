@@ -140,6 +140,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     queues::ENQUEUE,
     queues::LAND,
     queues::LAND_CANDIDATE,
+    queues::LAND_REBASE,
     queues::LAND_SQUASH,
     queues::LIST,
     queues::REFRESH,

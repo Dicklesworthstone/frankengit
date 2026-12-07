@@ -120,6 +120,8 @@ pub(super) fn assert_queue(value: &Value, version: u64, order: &[u64]) {
 pub(super) struct Fixture {
     root: PathBuf,
     pub options: Options,
+    pub base: GitOid,
+    pub first_source: GitOid,
     pub source: GitOid,
     pub target: GitOid,
 }
@@ -133,7 +135,13 @@ impl Fixture {
     pub fn divergent(format: GitHashAlgorithm) -> Self {
         Self::with_divergence(format, true)
     }
+    pub fn rebase_series(format: GitHashAlgorithm) -> Self {
+        Self::with_shape(format, true, true)
+    }
     fn with_divergence(format: GitHashAlgorithm, divergent: bool) -> Self {
+        Self::with_shape(format, divergent, false)
+    }
+    fn with_shape(format: GitHashAlgorithm, divergent: bool, rebase_series: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-mcp-queues-{}-{}",
             std::process::id(),
@@ -252,6 +260,43 @@ impl Fixture {
             published.commands[0].terminal.outcome,
             DecisionOutcome::Committed { .. }
         ));
+        let base = target;
+        let first_source = source;
+        let source = if rebase_series {
+            let patch = b"diff --git a/feature b/feature\n--- a/feature\n+++ b/feature\n@@ -1 +1,2 @@\n candidate\n+second source commit\n";
+            let prepared = node
+                .runtime()
+                .block_on(node.prepare_trusted_patch_in(
+                    &request,
+                    &source_ref,
+                    source,
+                    [0x87; 16],
+                    patch,
+                    &metadata,
+                    Default::default(),
+                ))
+                .unwrap();
+            let next = prepared.candidate_commit;
+            let published = node
+                .runtime()
+                .block_on(node.apply_workspace_bundle_durable_in(
+                    &request,
+                    actor(),
+                    b"publish-second-source",
+                    &source_ref,
+                    source,
+                    next,
+                    prepared.bundle_bytes(),
+                ))
+                .unwrap();
+            assert!(matches!(
+                published.commands[0].terminal.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
+            next
+        } else {
+            source
+        };
         let target = if divergent {
             let patch = b"diff --git a/target b/target\nnew file mode 100644\n--- /dev/null\n+++ b/target\n@@ -0,0 +1 @@\n+target branch\n";
             let prepared = node
@@ -317,6 +362,8 @@ impl Fixture {
         Self {
             root,
             options,
+            base,
+            first_source,
             source,
             target,
         }
@@ -333,7 +380,10 @@ impl Fixture {
             ("idempotency_key", text(key)),
             ("target_reference", text("refs/heads/main")),
         ]);
-        if matches!(name, ENQUEUE | LAND | LAND_CANDIDATE) {
+        if matches!(
+            name,
+            ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE
+        ) {
             fields.extend([
                 ("pull_request".into(), text(pull.to_string())),
                 ("expected_pull_request_version".into(), text("1")),
@@ -341,7 +391,7 @@ impl Fixture {
                 ("expected_source".into(), text(self.source.to_string())),
                 ("expected_target".into(), text(self.target.to_string())),
             ]);
-            if matches!(name, LAND | LAND_CANDIDATE) {
+            if matches!(name, LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE) {
                 fields.insert("expected_policy_epoch".into(), text("1"));
             }
         } else if name == DEQUEUE {
