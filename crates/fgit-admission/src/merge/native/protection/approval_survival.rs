@@ -187,8 +187,25 @@ where
 ///    equals the reviewed clean PR delta entry-for-entry (exact path bytes,
 ///    file mode, old OID, and new OID).
 /// 5. For empty deltas, `prev_subject.source_tip == merge.source_tip`.
-/// 6. For `NativeMergeMethod::Rebase`, every intermediate commit in the linear
-///    series only modifies paths present in the net delta.
+/// 6. No unreviewed intermediate commits enter target history:
+///    - `Squash`: only `merge.merge_commit` enters target history.
+///    - `MergeCommit`: either `prev_subject.source_tip == merge.source_tip`
+///      (identical reviewed source history) or the linear per-commit tree-delta
+///      sequence `merge.base_tip..merge.source_tip` equals
+///      `prev_binding.merge_base..prev_subject.source_tip`.
+///    - `FastForwardOnly`: either `prev_subject.source_tip == merge.source_tip`
+///      or the linear per-commit tree-delta sequence
+///      `merge.target_tip_before..merge.merge_commit` equals
+///      `prev_binding.merge_base..prev_subject.source_tip`.
+///    - `Rebase`: the linear per-commit tree-delta sequence
+///      `merge.target_tip_before..merge.merge_commit` equals
+///      `prev_binding.merge_base..prev_subject.source_tip`.
+///
+/// Local survival-budget exhaustion (for example, a giant diff or a single
+/// stale candidate with deep ancestry) fails closed by withholding survival
+/// rather than aborting the merge, so exact current-candidate approvals in a
+/// quorum can still succeed. Cancellation and storage/read failures still
+/// propagate immediately.
 pub fn verify_surviving_approvals(
     source: &impl CanonicalObjectSource,
     selected_objects: &BTreeSet<GitOid>,
@@ -210,25 +227,29 @@ pub fn verify_surviving_approvals(
         });
     }
 
-    let mut walk = DeltaWalk::new(source, live, merge.merge_commit.algorithm(), limits);
-    let curr_before_tree = walk.commit_tree(merge.target_tip_before)?;
-    let curr_after_tree = walk.commit_tree(merge.merge_commit)?;
-    let curr_delta = walk.tree_delta(curr_before_tree, curr_after_tree)?;
-
-    if method == NativeMergeMethod::Rebase
-        && !walk.rebase_series_within_delta(merge, &curr_delta)?
-    {
-        // Intermediate rebase commits modified paths outside the net delta;
-        // do not let earlier approvals survive (exact-candidate approvals still apply).
-        return Ok(VerifiedApprovalDiffs {
-            merge: merge.clone(),
-            method,
-            surviving,
-        });
-    }
+    let format = merge.merge_commit.algorithm();
+    let curr_delta = {
+        let mut walk = DeltaWalk::new(source, live, format, limits);
+        let result = (|| {
+            let curr_before_tree = walk.commit_tree(merge.target_tip_before)?;
+            let curr_after_tree = walk.commit_tree(merge.merge_commit)?;
+            walk.tree_delta(curr_before_tree, curr_after_tree)
+        })();
+        match result {
+            Ok(delta) => delta,
+            Err(err) if is_non_fatal_survival_refusal(&err) => {
+                return Ok(VerifiedApprovalDiffs {
+                    merge: merge.clone(),
+                    method,
+                    surviving,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     for candidate in candidates {
-        checkpoint(walk.live)?;
+        checkpoint(live)?;
         let prev_subject = &candidate.subject;
         let prev_binding = candidate.candidate;
         if prev_subject.source_ref != merge.source_ref
@@ -239,32 +260,118 @@ pub fn verify_surviving_approvals(
         {
             continue;
         }
-        if !walk.is_ancestor(prev_subject.target_tip, merge.target_tip_before)? {
-            continue;
+        let mut walk = DeltaWalk::new(source, live, format, limits);
+        let matched = verify_single_candidate(
+            &mut walk,
+            merge,
+            method,
+            &curr_delta,
+            prev_subject,
+            prev_binding,
+        );
+        match matched {
+            Ok(true) => {
+                surviving.insert(candidate.reviewer, (prev_subject.clone(), prev_binding));
+            }
+            Ok(false) => {}
+            Err(err) if is_non_fatal_survival_refusal(&err) => {}
+            Err(err) => return Err(err),
         }
-        let prev_base_tree = walk.commit_tree(prev_binding.merge_base)?;
-        let prev_source_tree = walk.commit_tree(prev_subject.source_tip)?;
-        let prev_delta = walk.tree_delta(prev_base_tree, prev_source_tree)?;
-        if prev_delta != curr_delta {
-            continue;
-        }
-        if prev_delta.is_empty() && prev_subject.source_tip != merge.source_tip {
-            continue;
-        }
-        let prev_target_tree = walk.commit_tree(prev_subject.target_tip)?;
-        let prev_target_drift = walk.tree_delta(prev_base_tree, prev_target_tree)?;
-        if !deltas_disjoint(&prev_delta, &prev_target_drift) {
-            continue;
-        }
-        surviving.insert(candidate.reviewer, (prev_subject.clone(), prev_binding));
     }
 
-    checkpoint(walk.live)?;
+    checkpoint(live)?;
     Ok(VerifiedApprovalDiffs {
         merge: merge.clone(),
         method,
         surviving,
     })
+}
+
+fn is_non_fatal_survival_refusal(error: &ProjectionFailure) -> bool {
+    matches!(
+        error,
+        ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
+            | ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid)
+    )
+}
+
+fn verify_single_candidate<S: CanonicalObjectSource, L: FnMut() -> bool>(
+    walk: &mut DeltaWalk<'_, S, L>,
+    merge: &NativeMerge,
+    method: NativeMergeMethod,
+    curr_delta: &BTreeMap<Vec<u8>, EntryChange>,
+    prev_subject: &ReviewSubject,
+    prev_binding: CandidateBinding,
+) -> Result<bool, ProjectionFailure> {
+    if !walk.is_ancestor(prev_subject.target_tip, merge.target_tip_before)? {
+        return Ok(false);
+    }
+    let prev_base_tree = walk.commit_tree(prev_binding.merge_base)?;
+    let prev_source_tree = walk.commit_tree(prev_subject.source_tip)?;
+    let prev_delta = walk.tree_delta(prev_base_tree, prev_source_tree)?;
+    if prev_delta != *curr_delta {
+        return Ok(false);
+    }
+    if prev_delta.is_empty() && prev_subject.source_tip != merge.source_tip {
+        return Ok(false);
+    }
+    let prev_target_tree = walk.commit_tree(prev_subject.target_tip)?;
+    let prev_target_drift = walk.tree_delta(prev_base_tree, prev_target_tree)?;
+    if !deltas_disjoint(&prev_delta, &prev_target_drift) {
+        return Ok(false);
+    }
+    match method {
+        NativeMergeMethod::Squash => Ok(true),
+        NativeMergeMethod::MergeCommit => {
+            if prev_subject.source_tip == merge.source_tip {
+                Ok(true)
+            } else {
+                step_deltas_match(
+                    walk,
+                    prev_binding.merge_base,
+                    prev_subject.source_tip,
+                    merge.base_tip,
+                    merge.source_tip,
+                )
+            }
+        }
+        NativeMergeMethod::FastForwardOnly => {
+            if prev_subject.source_tip == merge.source_tip {
+                Ok(true)
+            } else {
+                step_deltas_match(
+                    walk,
+                    prev_binding.merge_base,
+                    prev_subject.source_tip,
+                    merge.target_tip_before,
+                    merge.merge_commit,
+                )
+            }
+        }
+        NativeMergeMethod::Rebase => step_deltas_match(
+            walk,
+            prev_binding.merge_base,
+            prev_subject.source_tip,
+            merge.target_tip_before,
+            merge.merge_commit,
+        ),
+    }
+}
+
+fn step_deltas_match<S: CanonicalObjectSource, L: FnMut() -> bool>(
+    walk: &mut DeltaWalk<'_, S, L>,
+    prev_base: GitOid,
+    prev_tip: GitOid,
+    curr_base: GitOid,
+    curr_tip: GitOid,
+) -> Result<bool, ProjectionFailure> {
+    let Some(prev_steps) = walk.linear_step_deltas(prev_base, prev_tip)? else {
+        return Ok(false);
+    };
+    let Some(curr_steps) = walk.linear_step_deltas(curr_base, curr_tip)? else {
+        return Ok(false);
+    };
+    Ok(!prev_steps.is_empty() && prev_steps == curr_steps)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -668,62 +775,40 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
         Ok(())
     }
 
-    fn rebase_series_within_delta(
+    fn linear_step_deltas(
         &mut self,
-        merge: &NativeMerge,
-        net_delta: &BTreeMap<Vec<u8>, EntryChange>,
-    ) -> Result<bool, ProjectionFailure> {
-        let mut cursor = merge.merge_commit;
+        base: GitOid,
+        tip: GitOid,
+    ) -> Result<Option<Vec<BTreeMap<Vec<u8>, EntryChange>>>, ProjectionFailure> {
+        let mut cursor = tip;
         let mut seen = BTreeSet::new();
         let mut commit_bytes = 0usize;
-        let mut child_tree: Option<GitOid> = None;
-        while cursor != merge.target_tip_before {
+        let mut trees_rev = Vec::new();
+        while cursor != base {
             checkpoint(self.live)?;
-            if seen.len() == MAX_REBASE_MERGE_COMMITS {
-                return Err(budget());
-            }
-            if !seen.insert(cursor) {
-                return Err(invalid());
+            if seen.len() == MAX_REBASE_MERGE_COMMITS || !seen.insert(cursor) {
+                return Ok(None);
             }
             let previous_bytes = self.bytes;
-            let ParsedObject::Commit(commit) =
-                self.read_object(cursor, ObjectType::Commit, AcceptanceProfile::StrictCreate)?
-            else {
-                return Err(invalid());
-            };
+            let (tree, parents) = self.commit_info(cursor)?;
             commit_bytes = commit_bytes
                 .checked_add(self.bytes.saturating_sub(previous_bytes))
-                .filter(|bytes| *bytes <= MAX_REBASE_MERGE_COMMIT_BYTES)
-                .ok_or_else(budget)?;
-            let tree_str = std::str::from_utf8(commit.tree_reference().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
-            let tree = GitOid::from_hex(self.format, &tree_str.to_ascii_lowercase())
-                .map_err(|_| invalid())?;
-            let mut parents = commit.parent_references();
-            let parent_bytes = parents.next().ok_or_else(invalid)?;
-            if parents.next().is_some() {
-                return Err(invalid());
+                .unwrap_or(usize::MAX);
+            if commit_bytes > MAX_REBASE_MERGE_COMMIT_BYTES || parents.len() != 1 {
+                return Ok(None);
             }
-            let parent_str = std::str::from_utf8(parent_bytes).map_err(|_| invalid())?;
-            let parent = GitOid::from_hex(self.format, &parent_str.to_ascii_lowercase())
-                .map_err(|_| invalid())?;
-            if let Some(child) = child_tree {
-                let step = self.tree_delta(tree, child)?;
-                if step.keys().any(|path| !net_delta.contains_key(path)) {
-                    return Ok(false);
-                }
-            }
-            child_tree = Some(tree);
-            cursor = parent;
+            trees_rev.push(tree);
+            cursor = parents[0];
         }
-        if let Some(first_tree) = child_tree {
-            let target_tree = self.commit_tree(merge.target_tip_before)?;
-            let step = self.tree_delta(target_tree, first_tree)?;
-            if step.keys().any(|path| !net_delta.contains_key(path)) {
-                return Ok(false);
-            }
+        let base_tree = self.commit_tree(base)?;
+        trees_rev.push(base_tree);
+        trees_rev.reverse();
+        let mut steps = Vec::with_capacity(trees_rev.len().saturating_sub(1));
+        for pair in trees_rev.windows(2) {
+            checkpoint(self.live)?;
+            steps.push(self.tree_delta(pair[0], pair[1])?);
         }
-        Ok(true)
+        Ok(Some(steps))
     }
 }
 
@@ -816,4 +901,209 @@ const fn native_failure(error: PackError) -> ProjectionFailure {
 
 const fn source_failure(error: PackWriteError) -> ProjectionFailure {
     ProjectionFailure::from_object_read(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgit_crypto::{GitObjectKind, git_object_id};
+    use fgit_forge::{AggregateVersion, PullRequestNumber};
+    use fgit_pack::CanonicalPackObject;
+    use fgit_types::{PolicyEpoch, RefName};
+
+    struct MapSource(BTreeMap<GitOid, CanonicalPackObject>);
+
+    impl MapSource {
+        fn insert(
+            &mut self,
+            kind: GitObjectKind,
+            object_type: ObjectType,
+            body: Vec<u8>,
+        ) -> GitOid {
+            let id = git_object_id(GitHashAlgorithm::Sha1, kind, &body);
+            self.0.insert(
+                id,
+                CanonicalPackObject::new(id, object_type, body, Vec::new(), 0, 0),
+            );
+            id
+        }
+    }
+
+    impl CanonicalObjectSource for MapSource {
+        fn load(&self, id: &GitOid) -> Result<CanonicalPackObject, PackWriteError> {
+            self.0
+                .get(id)
+                .cloned()
+                .ok_or(PackWriteError::MissingCanonicalObject(*id))
+        }
+    }
+
+    fn tree(entries: &[(&str, GitOid)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, id) in entries {
+            out.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            out.extend_from_slice(id.as_bytes());
+        }
+        out
+    }
+
+    fn commit(tree_id: GitOid, parents: &[GitOid], msg: &str) -> Vec<u8> {
+        let mut body = format!("tree {tree_id}\n");
+        for parent in parents {
+            body.push_str(&format!("parent {parent}\n"));
+        }
+        body.push_str(
+            "author Fixture <t@example.invalid> 1 +0000\ncommitter Fixture <t@example.invalid> 1 +0000\n\n",
+        );
+        body.push_str(msg);
+        body.into_bytes()
+    }
+
+    #[test]
+    fn budget_exhaustion_withholds_survival_and_cancellation_still_fails_closed() {
+        let mut source = MapSource(BTreeMap::new());
+        let a0 = source.insert(GitObjectKind::Blob, ObjectType::Blob, b"a0\n".to_vec());
+        let a1 = source.insert(GitObjectKind::Blob, ObjectType::Blob, b"a1\n".to_vec());
+        let b0 = source.insert(GitObjectKind::Blob, ObjectType::Blob, b"b0\n".to_vec());
+        let b1 = source.insert(GitObjectKind::Blob, ObjectType::Blob, b"b1\n".to_vec());
+        let t_base = source.insert(
+            GitObjectKind::Tree,
+            ObjectType::Tree,
+            tree(&[("a.txt", a0), ("b.txt", b0)]),
+        );
+        let t_main = source.insert(
+            GitObjectKind::Tree,
+            ObjectType::Tree,
+            tree(&[("a.txt", a1), ("b.txt", b0)]),
+        );
+        let t_pr = source.insert(
+            GitObjectKind::Tree,
+            ObjectType::Tree,
+            tree(&[("a.txt", a0), ("b.txt", b1)]),
+        );
+        let t_merged = source.insert(
+            GitObjectKind::Tree,
+            ObjectType::Tree,
+            tree(&[("a.txt", a1), ("b.txt", b1)]),
+        );
+        let m0 = source.insert(
+            GitObjectKind::Commit,
+            ObjectType::Commit,
+            commit(t_base, &[], "m0\n"),
+        );
+        let m1 = source.insert(
+            GitObjectKind::Commit,
+            ObjectType::Commit,
+            commit(t_main, &[m0], "m1\n"),
+        );
+        let pr = source.insert(
+            GitObjectKind::Commit,
+            ObjectType::Commit,
+            commit(t_pr, &[m0], "pr\n"),
+        );
+        let squash_old = source.insert(
+            GitObjectKind::Commit,
+            ObjectType::Commit,
+            commit(t_pr, &[m0], "squash old\n"),
+        );
+        let squash_new = source.insert(
+            GitObjectKind::Commit,
+            ObjectType::Commit,
+            commit(t_merged, &[m1], "squash new\n"),
+        );
+        let selected: BTreeSet<_> = source.0.keys().copied().collect();
+        let source_ref = RefName::try_new(b"refs/heads/topic").unwrap();
+        let target_ref = RefName::try_new(b"refs/heads/main").unwrap();
+        let reviewer = PrincipalId::from_bytes([7; 16]);
+        let prev_subject = ReviewSubject {
+            pull_request: PullRequestNumber::FIRST,
+            pull_request_version: AggregateVersion::FIRST,
+            source_ref: source_ref.clone(),
+            target_ref: target_ref.clone(),
+            source_tip: pr,
+            target_tip: m0,
+            policy_epoch: PolicyEpoch::FIRST,
+        };
+        let prev_binding = CandidateBinding {
+            merge_base: m0,
+            commit: squash_old,
+        };
+        let candidates = [ApprovalSurvivalCandidate {
+            reviewer,
+            subject: prev_subject.clone(),
+            candidate: prev_binding,
+        }];
+        let merge = NativeMerge {
+            source_ref,
+            source_tip: pr,
+            base_tip: m0,
+            target_ref,
+            target_tip_before: m1,
+            merge_commit: squash_new,
+        };
+
+        // Permitted twin: with full default limits, survival succeeds.
+        let full = verify_surviving_approvals(
+            &source,
+            &selected,
+            &merge,
+            NativeMergeMethod::Squash,
+            &candidates,
+            MergeObjectLimits::default(),
+            &mut || true,
+        )
+        .unwrap();
+        assert!(full.permits(reviewer, &prev_subject, prev_binding));
+
+        // Tiny budget exhausting curr_delta (max_objects = 1): withholds survival instead of erroring.
+        let tiny_curr = MergeObjectLimits {
+            max_objects: 1,
+            ..MergeObjectLimits::default()
+        };
+        let withheld_curr = verify_surviving_approvals(
+            &source,
+            &selected,
+            &merge,
+            NativeMergeMethod::Squash,
+            &candidates,
+            tiny_curr,
+            &mut || true,
+        )
+        .unwrap();
+        assert!(!withheld_curr.permits(reviewer, &prev_subject, prev_binding));
+
+        // Tiny budget passing curr_delta (4 objects) but exhausting candidate walk: withholds cleanly.
+        let tiny_cand = MergeObjectLimits {
+            max_objects: 4,
+            ..MergeObjectLimits::default()
+        };
+        let withheld_cand = verify_surviving_approvals(
+            &source,
+            &selected,
+            &merge,
+            NativeMergeMethod::Squash,
+            &candidates,
+            tiny_cand,
+            &mut || true,
+        )
+        .unwrap();
+        assert!(!withheld_cand.permits(reviewer, &prev_subject, prev_binding));
+
+        // Cancellation MUST still propagate immediately instead of being swallowed.
+        let cancelled = verify_surviving_approvals(
+            &source,
+            &selected,
+            &merge,
+            NativeMergeMethod::Squash,
+            &candidates,
+            MergeObjectLimits::default(),
+            &mut || false,
+        );
+        assert!(matches!(
+            cancelled,
+            Err(ProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress
+            ))
+        ));
+    }
 }

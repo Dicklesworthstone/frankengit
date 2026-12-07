@@ -22,6 +22,10 @@ use fgit_forge::event::review::{
 use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergePreparation, MergeProfile};
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
+use fgit_pack::{
+    CanonicalObjectSource, CanonicalPackObject, PackLimits, PackPlanner, PackWriteError,
+    PackWriteProfile, PackWriter,
+};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, HeadGeneration, PolicyEpoch, PrincipalId, RefName,
     RefusalCode, RepositoryId, TenantId,
@@ -1327,5 +1331,599 @@ fn unchanged_diff_approval_survival_admits_disjoint_moves_and_refuses_changed_di
             refused(&denied_b, RefusalCode::EvidenceStale);
             node.shutdown().unwrap();
         }
+    }
+}
+
+#[test]
+fn unchanged_diff_blocks_history_smuggling_on_fast_forward_and_merge_commit_while_admitting_clean_rebase()
+ {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("survival-history-smuggling");
+        let (mut node, _) = OneNode::init(config(&scratch.0, format)).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let src = init_bare_source(&scratch.0, format);
+        let a0 = loose(&src, format, GitObjectKind::Blob, b"a0\n");
+        let a1 = loose(&src, format, GitObjectKind::Blob, b"a1\n");
+        let b0 = loose(&src, format, GitObjectKind::Blob, b"b0\n");
+        let b1 = loose(&src, format, GitObjectKind::Blob, b"b1\n");
+        let secret = loose(&src, format, GitObjectKind::Blob, b"SMUGGLED_SECRET\n");
+
+        let t_base = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0), ("b.txt", b0)]),
+        );
+        let t_a = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a1), ("b.txt", b0)]),
+        );
+        let t_b_on_m0 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0), ("b.txt", b1)]),
+        );
+        let t_b_on_m1 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a1), ("b.txt", b1)]),
+        );
+        let t_smuggle_on_m1 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a1), ("b.txt", b0), ("secret.txt", secret)]),
+        );
+        let t_smuggle_on_m0 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0), ("b.txt", b0), ("secret.txt", secret)]),
+        );
+
+        let m0 = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_base, &[], "base\n"),
+        );
+        let m1 = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_a, &[m0], "main advances a.txt\n"),
+        );
+        let cb_orig = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_b_on_m0, &[m0], "clean 1-commit PR B\n"),
+        );
+        // Clean 1-commit rebase onto M1 (same step delta as M0 -> cb_orig).
+        let cb_clean_rebased = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_b_on_m1, &[m1], "clean rebased 1-commit PR B\n"),
+        );
+        // Adversarial 2-commit branch on M1: adds secret.txt in X, deletes it & sets b1 in Y.
+        // Net delta (M1 -> Y) equals { b.txt: b0 -> b1 }, identical to approved M0 -> cb_orig!
+        let smuggle_ff_x = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_smuggle_on_m1, &[m1], "smuggle secret\n"),
+        );
+        let smuggle_ff_y = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_b_on_m1, &[smuggle_ff_x], "hide secret and apply b1\n"),
+        );
+        // Adversarial 2-commit branch on M0 for a two-parent MergeCommit onto M1.
+        let smuggle_mc_x = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_smuggle_on_m0, &[m0], "smuggle secret on m0\n"),
+        );
+        let smuggle_mc_y = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t_b_on_m0, &[smuggle_mc_x], "hide secret on m0\n"),
+        );
+
+        for (branch, oid) in [
+            ("main", m0),
+            ("next-main", m1),
+            ("topic-b", cb_orig),
+            ("stage-clean", cb_clean_rebased),
+            ("stage-smuggle-ff", smuggle_ff_y),
+            ("stage-smuggle-mc", smuggle_mc_y),
+        ] {
+            fs::write(src.join("refs/heads").join(branch), format!("{oid}\n")).unwrap();
+        }
+        let req = node.request_context();
+        let imported = node
+            .runtime()
+            .block_on(node.import_loose_git_directory_durable_in(
+                &req,
+                &src,
+                actor(1),
+                b"import-smuggle",
+            ))
+            .unwrap();
+        for cmd in &imported.commands {
+            committed(&cmd.terminal);
+        }
+
+        let main = ref_name("refs/heads/main");
+        let topic_b = ref_name("refs/heads/topic-b");
+        let epoch = install_protection(
+            &node,
+            ExpectedVersion::NewStream,
+            PolicyEpoch::FIRST,
+            ProtectedBranch {
+                name: main.clone(),
+                reviewers: vec![actor(3)],
+                required_approvals: 1,
+                required_checks: Vec::new(),
+                required_candidate_checks: Vec::new(),
+                require_merge_queue: false,
+                path_reviews: Vec::new(),
+                allowed_merge_methods: AllowedMergeMethods::ALL,
+                approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+            },
+            b"protect-smuggle",
+        );
+
+        // Open PR #1 (topic-b -> main) at M0 and approve it with Reviewer 3.
+        let mut pr_b = open_pr(&node, 1, &topic_b, &main, cb_orig, m0, "PR B", b"open-b");
+        let cand_b_orig = prepare_candidate(
+            &node,
+            &main,
+            &topic_b,
+            MergeCommitStyle::TwoParent,
+            b"merge B on M0\n",
+        );
+        vote_candidate(
+            &node,
+            3,
+            1,
+            1,
+            ExpectedVersion::NewStream,
+            &cand_b_orig,
+            epoch,
+            ReviewDecision::Approve,
+            b"approve-b-orig",
+        );
+
+        // Advance main to M1 via an approved PR #2 (next-main -> main).
+        let next_main = ref_name("refs/heads/next-main");
+        open_pr(
+            &node,
+            2,
+            &next_main,
+            &main,
+            m1,
+            m0,
+            "Advance main",
+            b"open-m1",
+        );
+        let ff_m1 = NativeMergeIntent::fast_forward_only(
+            PullRequestNumber::try_new(2).unwrap(),
+            AggregateVersion::FIRST,
+            next_main.clone(),
+            m1,
+            main.clone(),
+            m0,
+        )
+        .unwrap();
+        let cand_m1 = PreparedCandidate {
+            merge: ff_m1.merge().unwrap().clone(),
+            bundle: Vec::new(),
+        };
+        let review_m1 = CandidateReviewCommand {
+            review: ReviewCommand {
+                expected_version: ExpectedVersion::NewStream,
+                subject: ReviewSubject {
+                    pull_request: PullRequestNumber::try_new(2).unwrap(),
+                    pull_request_version: AggregateVersion::FIRST,
+                    source_ref: next_main,
+                    target_ref: main.clone(),
+                    source_tip: m1,
+                    target_tip: m0,
+                    policy_epoch: epoch,
+                },
+                decision: ReviewDecision::Approve,
+                reason: "approve m1".into(),
+            },
+            candidate: CandidateBinding {
+                merge_base: cand_m1.merge.base_tip,
+                commit: cand_m1.merge.merge_commit,
+            },
+        };
+        struct SourceCommit(CanonicalPackObject);
+        impl CanonicalObjectSource for SourceCommit {
+            fn load(&self, id: &GitOid) -> Result<CanonicalPackObject, PackWriteError> {
+                if *id == self.0.id() {
+                    Ok(self.0.clone())
+                } else {
+                    Err(PackWriteError::MissingCanonicalObject(*id))
+                }
+            }
+        }
+        let m1_body = node.read_git_object(m1).unwrap().payload().to_vec();
+        let m1_source = SourceCommit(CanonicalPackObject::new(
+            m1,
+            fgit_git_object::ObjectType::Commit,
+            m1_body,
+            Vec::new(),
+            0,
+            0,
+        ));
+        let pack_limits = PackLimits::default();
+        let pack_plan = PackPlanner::new(
+            m1.algorithm(),
+            PackWriteProfile::COMPRESSED_NO_DELTA_V1,
+            pack_limits.clone(),
+        )
+        .plan_selected(&m1_source, &[m1], &mut || true)
+        .unwrap();
+        let (m1_pack, _) = PackWriter::new(pack_limits)
+            .write(&pack_plan, &mut || true)
+            .unwrap();
+        let mut m1_bundle = format!(
+            "# v3 git bundle\n@object-format={}\n-{} target\n{} refs/heads/main\n\n",
+            m1.algorithm().as_str(),
+            m0,
+            m1
+        )
+        .into_bytes();
+        m1_bundle.extend(m1_pack);
+        let (_, rev_m1_out) = node
+            .runtime()
+            .block_on(node.admit_candidate_review_durable_in(
+                &req,
+                &session(3, b"approve-m1"),
+                &review_m1,
+                Some(&m1_bundle),
+                Default::default(),
+            ))
+            .unwrap();
+        committed(&rev_m1_out);
+        let merged_m1 = node
+            .runtime()
+            .block_on(node.admit_native_merge_durable_in(
+                &req,
+                &session(2, b"ff-m1"),
+                &ff_m1,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        committed(&merged_m1);
+
+        let force_move_branch = |node: &OneNode,
+                                 req: &fgit_node::NodeRequestContext,
+                                 branch: &RefName,
+                                 old: GitOid,
+                                 new: GitOid,
+                                 label: &str| {
+            let del = node
+                .runtime()
+                .block_on(node.admit_branch_updates_durable_in(
+                    req,
+                    &session(1, format!("del-{label}").as_bytes()),
+                    &[RefCommand {
+                        name: branch.clone(),
+                        expected_old: ExpectedOld::Exactly(old),
+                        proposed_new: ProposedNew::Delete,
+                        force: false,
+                    }],
+                    Default::default(),
+                ))
+                .unwrap();
+            committed(&del.commands[0].terminal);
+            let add = node
+                .runtime()
+                .block_on(node.admit_branch_updates_durable_in(
+                    req,
+                    &session(1, format!("add-{label}").as_bytes()),
+                    &[RefCommand {
+                        name: branch.clone(),
+                        expected_old: ExpectedOld::Absent,
+                        proposed_new: ProposedNew::Update(new),
+                        force: false,
+                    }],
+                    Default::default(),
+                ))
+                .unwrap();
+            committed(&add.commands[0].terminal);
+        };
+
+        // Forbidden attack 1: force-push topic-b to smuggle_ff_y (M1 -> X -> Y) and try FastForwardOnly.
+        force_move_branch(&node, &req, &topic_b, cb_orig, smuggle_ff_y, "smuggle-ff");
+        pr_b.source_tip = smuggle_ff_y;
+        pr_b.target_tip = m1;
+        transition_pr(
+            &node,
+            1,
+            1,
+            PullRequestAction::Update,
+            &pr_b,
+            b"sync-smuggle-ff",
+        );
+        let attack_ff = NativeMergeIntent::fast_forward_only(
+            PullRequestNumber::FIRST,
+            AggregateVersion::try_new(2).unwrap(),
+            topic_b.clone(),
+            smuggle_ff_y,
+            main.clone(),
+            m1,
+        )
+        .unwrap();
+        let denied_ff = node
+            .runtime()
+            .block_on(node.admit_native_merge_durable_in(
+                &req,
+                &session(2, b"deny-smuggle-ff"),
+                &attack_ff,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        refused(&denied_ff, RefusalCode::EvidenceStale);
+
+        // Forbidden attack 2: force-push topic-b to smuggle_mc_y (M0 -> X -> Y) and try MergeCommit.
+        force_move_branch(
+            &node,
+            &req,
+            &topic_b,
+            smuggle_ff_y,
+            smuggle_mc_y,
+            "smuggle-mc",
+        );
+        pr_b.source_tip = smuggle_mc_y;
+        pr_b.target_tip = m1;
+        transition_pr(
+            &node,
+            1,
+            2,
+            PullRequestAction::Update,
+            &pr_b,
+            b"sync-smuggle-mc",
+        );
+        let cand_smuggle_mc = prepare_candidate(
+            &node,
+            &main,
+            &topic_b,
+            MergeCommitStyle::TwoParent,
+            b"merge smuggled branch\n",
+        );
+        let (_, denied_mc) = node
+            .runtime()
+            .block_on(node.apply_merge_bundle_with_method_durable_in(
+                &req,
+                actor(2),
+                b"deny-smuggle-mc",
+                PullRequestNumber::FIRST,
+                ExpectedVersion::Exactly(AggregateVersion::try_new(3).unwrap()),
+                &cand_smuggle_mc.merge,
+                &cand_smuggle_mc.bundle,
+                NativeMergeMethod::MergeCommit,
+            ))
+            .unwrap();
+        refused(&denied_mc, RefusalCode::EvidenceStale);
+
+        // Permitted twin: clean 1-commit rebase onto M1 (M1 -> cb_clean_rebased) succeeds via FastForwardOnly!
+        force_move_branch(
+            &node,
+            &req,
+            &topic_b,
+            smuggle_mc_y,
+            cb_clean_rebased,
+            "clean-rebase",
+        );
+        pr_b.source_tip = cb_clean_rebased;
+        pr_b.target_tip = m1;
+        transition_pr(
+            &node,
+            1,
+            3,
+            PullRequestAction::Update,
+            &pr_b,
+            b"sync-clean-rebase",
+        );
+        let clean_ff = NativeMergeIntent::fast_forward_only(
+            PullRequestNumber::FIRST,
+            AggregateVersion::try_new(4).unwrap(),
+            topic_b,
+            cb_clean_rebased,
+            main,
+            m1,
+        )
+        .unwrap();
+        let allowed_ff = node
+            .runtime()
+            .block_on(node.admit_native_merge_durable_in(
+                &req,
+                &session(2, b"allow-clean-ff"),
+                &clean_ff,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        committed(&allowed_ff);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn unchanged_diff_stale_reviewer_cannot_block_exact_candidate_quorum() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("survival-quorum-exact");
+        let (mut node, _) = OneNode::init(config(&scratch.0, format)).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let src = init_bare_source(&scratch.0, format);
+        let a0 = loose(&src, format, GitObjectKind::Blob, b"a0\n");
+        let b1 = loose(&src, format, GitObjectKind::Blob, b"b1\n");
+        let b2 = loose(&src, format, GitObjectKind::Blob, b"b2\n");
+        let t0 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0)]),
+        );
+        let t1 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0), ("b.txt", b1)]),
+        );
+        let t2 = loose(
+            &src,
+            format,
+            GitObjectKind::Tree,
+            &tree_entries(&[("a.txt", a0), ("b.txt", b2)]),
+        );
+        let m0 = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t0, &[], "base\n"),
+        );
+        let c1 = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t1, &[m0], "v1\n"),
+        );
+        let c2 = loose(
+            &src,
+            format,
+            GitObjectKind::Commit,
+            &commit(t2, &[c1], "v2\n"),
+        );
+        for (branch, oid) in [("main", m0), ("topic", c1), ("stage-c2", c2)] {
+            fs::write(src.join("refs/heads").join(branch), format!("{oid}\n")).unwrap();
+        }
+        let req = node.request_context();
+        let imported = node
+            .runtime()
+            .block_on(node.import_loose_git_directory_durable_in(
+                &req,
+                &src,
+                actor(1),
+                b"import-quorum",
+            ))
+            .unwrap();
+        for cmd in &imported.commands {
+            committed(&cmd.terminal);
+        }
+        let main = ref_name("refs/heads/main");
+        let topic = ref_name("refs/heads/topic");
+        // 1-of-2 reviewer quorum with UnchangedDiff enabled.
+        let epoch = install_protection(
+            &node,
+            ExpectedVersion::NewStream,
+            PolicyEpoch::FIRST,
+            ProtectedBranch {
+                name: main.clone(),
+                reviewers: vec![actor(3), actor(4)],
+                required_approvals: 1,
+                required_checks: Vec::new(),
+                required_candidate_checks: Vec::new(),
+                require_merge_queue: false,
+                path_reviews: Vec::new(),
+                allowed_merge_methods: AllowedMergeMethods::ALL,
+                approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+            },
+            b"protect-quorum",
+        );
+
+        let mut pr = open_pr(&node, 1, &topic, &main, c1, m0, "PR quorum", b"open-q");
+        let cand_v1 = prepare_candidate(&node, &main, &topic, MergeCommitStyle::Squash, b"v1\n");
+        // Reviewer 3 approves v1.
+        vote_candidate(
+            &node,
+            3,
+            1,
+            1,
+            ExpectedVersion::NewStream,
+            &cand_v1,
+            epoch,
+            ReviewDecision::Approve,
+            b"r3-v1",
+        );
+
+        // PR updates to c2 (diff changed), so Reviewer 3's v1 vote is stale.
+        let moved = node
+            .runtime()
+            .block_on(node.admit_branch_updates_durable_in(
+                &req,
+                &session(1, b"push-c2"),
+                &[RefCommand {
+                    name: topic.clone(),
+                    expected_old: ExpectedOld::Exactly(c1),
+                    proposed_new: ProposedNew::Update(c2),
+                    force: false,
+                }],
+                Default::default(),
+            ))
+            .unwrap();
+        committed(&moved.commands[0].terminal);
+        pr.source_tip = c2;
+        transition_pr(&node, 1, 1, PullRequestAction::Update, &pr, b"sync-c2");
+        let cand_v2 = prepare_candidate(&node, &main, &topic, MergeCommitStyle::Squash, b"v2\n");
+
+        // Before Reviewer 4 approves, merge is refused (Reviewer 3's v1 vote does not survive).
+        let (_, denied) = node
+            .runtime()
+            .block_on(node.apply_merge_bundle_with_method_durable_in(
+                &req,
+                actor(2),
+                b"deny-before-r4",
+                PullRequestNumber::FIRST,
+                ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+                &cand_v2.merge,
+                &cand_v2.bundle,
+                NativeMergeMethod::Squash,
+            ))
+            .unwrap();
+        refused(&denied, RefusalCode::ProtectedRefTransitionDenied);
+
+        // Reviewer 4 approves exact current candidate v2 -> 1-of-2 quorum MUST succeed!
+        vote_candidate(
+            &node,
+            4,
+            1,
+            2,
+            ExpectedVersion::NewStream,
+            &cand_v2,
+            epoch,
+            ReviewDecision::Approve,
+            b"r4-v2",
+        );
+        let (_, allowed) = node
+            .runtime()
+            .block_on(node.apply_merge_bundle_with_method_durable_in(
+                &req,
+                actor(2),
+                b"allow-after-r4",
+                PullRequestNumber::FIRST,
+                ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+                &cand_v2.merge,
+                &cand_v2.bundle,
+                NativeMergeMethod::Squash,
+            ))
+            .unwrap();
+        committed(&allowed);
+        node.shutdown().unwrap();
     }
 }
