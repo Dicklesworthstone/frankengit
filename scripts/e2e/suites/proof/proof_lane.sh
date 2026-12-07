@@ -300,6 +300,23 @@ else
     'the separate crash and lost-response theorem retains its original inputs'
   cp "$PRF_REPO/proofs/fg041/generated/Vectors.lean" "$prf_sb/proofs/fg041/generated/"
 
+  # Axis four (x2mv.4.67): attempting to append a new claims row that crosses
+  # the model-to-Rust boundary (CLAIM-002 backed only by CLAIM-003 bounded
+  # differential evidence) MUST be refused by fgit-registry-check claims.
+  printf 'CLM-099\tCLAIM-002\trust-implementation-refinement-boundary-crossing\tINV-001\tproofs/fg041/OrderedResidue.lean@sha256:%s\tCLAIM-003\tverified\tworking-tree-source-digests\tleanprover/lean4:v4.32.0\tverification-only\tbounded-diff-only\tnot-a-proof\ton-every-change\tdemoted-on-weak-evidence\n' \
+    "$prf_model_before" >>"$prf_sb/registries/claims.tsv"
+  prf_boundary_exit=0
+  prf_boundary_out=$(prf_check_sandbox) || prf_boundary_exit=$?
+  printf '%s\n' "$prf_boundary_out" >"$(fge_artifact_path fg041-registry-boundary-drill.log)"
+  fge_field registry_boundary_drill_exit "$prf_boundary_exit"
+  fge_assert_ne fg041-boundary-crossing-claim-refused 0 "$prf_boundary_exit" \
+    'a new claim row crossing the refinement boundary without proof evidence must be refused'
+  fge_assert_contains fg041-boundary-crossing-names-claim "$prf_boundary_out" 'CLM-099' \
+    'the refusal names the boundary-crossing claim row'
+  fge_assert_contains fg041-boundary-crossing-names-rank "$prf_boundary_out" 'is weaker than claim class' \
+    'the refusal explains that bounded differential evidence cannot back a proof-rank claim'
+  cp "$PRF_REPO/registries/claims.tsv" "$prf_sb/registries/"
+
   # Digest the exact file the drill mutates in its sandbox, not the directory
   # it lives in. TWO earlier versions of this assertion were scoped wider than
   # the property: the first named registries/claims.tsv and failed while the
@@ -355,6 +372,72 @@ else
     "$(cat "$FGE_ARTIFACT_DIR/fg041-missing-dpor-bridge.log")" \
     'specified proof bridge is not executable' \
     'a caller can distinguish a missing reference bridge from a Lean toolchain refusal'
+
+  # Generated coverage inventory freshness gate (x2mv.4.67).
+  prf_inv_log=$(fge_artifact_path fg041-inventory-check.log)
+  prf_inv_exit=0
+  "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
+    "$PRF_REPO/proofs/fg041/generated" >"$prf_inv_log" 2>&1 || prf_inv_exit=$?
+  fge_assert_eq fg041-coverage-inventory-current 0 "$prf_inv_exit" \
+    'generated COVERAGE_INVENTORY.md matches live corpus and authority-diff census'
+
+  prf_stale_inv=$(fge_tempdir fg041-stale-inventory)
+  cp "$PRF_REPO/proofs/fg041/generated/COVERAGE_INVENTORY.md" "$prf_stale_inv/"
+  printf '\n<!-- stale inventory copy -->\n' >>"$prf_stale_inv/COVERAGE_INVENTORY.md"
+  prf_stale_inv_log=$(fge_artifact_path fg041-stale-inventory.log)
+  prf_stale_inv_exit=0
+  "$FGIT_PROOF_BRIDGE_BIN" check-inventory "$PRF_REPO/crates/fgit-reference/tests/goldens" \
+    "$prf_stale_inv" >"$prf_stale_inv_log" 2>&1 || prf_stale_inv_exit=$?
+  fge_assert_eq fg041-stale-inventory-refused 1 "$prf_stale_inv_exit" \
+    'check-inventory must reject a stale inventory copy'
+  fge_assert_contains fg041-stale-inventory-reason "$(cat "$prf_stale_inv_log")" 'Stale' \
+    'stale inventory refusal identifies drift'
+
+  # Live Rust fgit-authority differential check through Lean 4 Refinement.lean
+  # plus planted-divergence failure controls (x2mv.4.67).
+  prf_auth_work=$(fge_tempdir fg041-authority-diff)
+  cp "$PRF_REPO/proofs/fg041/OrderedResidue.lean" "$PRF_REPO/proofs/fg041/Refinement.lean" \
+    "$prf_auth_work/"
+  prf_lean_tc=$(<"$PRF_REPO/proofs/fg041/lean-toolchain")
+  "$FGIT_PROOF_BRIDGE_BIN" authority-diff >"$prf_auth_work/Vectors.lean"
+  prf_auth_sorry=0
+  rg -n -w '(sorry|admit)' "$prf_auth_work/Vectors.lean" >/dev/null 2>&1 || prf_auth_sorry=$?
+  fge_assert_ne fg041-authority-diff-no-sorry 0 "$prf_auth_sorry" \
+    'live authority-diff vectors must contain no sorry/admit placeholders'
+  prf_auth_log=$(fge_artifact_path fg041-authority-diff.log)
+  prf_auth_exit=0
+  (
+    cd "$prf_auth_work"
+    LEAN_PATH=. elan run "$prf_lean_tc" lean -o OrderedResidue.olean OrderedResidue.lean
+    LEAN_PATH=. elan run "$prf_lean_tc" lean -o Vectors.olean Vectors.lean
+    LEAN_PATH=. elan run "$prf_lean_tc" lean Refinement.lean
+  ) >"$prf_auth_log" 2>&1 || prf_auth_exit=$?
+  fge_field authority_diff_lean_exit "$prf_auth_exit"
+  fge_assert_eq fg041-authority-diff-refinement 0 "$prf_auth_exit" \
+    'Lean kernel Refinement.lean accepts live Rust fgit-authority interrupted-publication and CAS-retry histories'
+
+  for prf_div in interrupted-advances-gen retry-flips-outcome; do
+    "$FGIT_PROOF_BRIDGE_BIN" authority-diff --planted-divergence "$prf_div" >"$prf_auth_work/Vectors.lean"
+    prf_div_vec_log=$(fge_artifact_path "fg041-authority-diff-planted-${prf_div}-vectors.log")
+    prf_div_vec_exit=0
+    (
+      cd "$prf_auth_work"
+      LEAN_PATH=. elan run "$prf_lean_tc" lean -o Vectors.olean Vectors.lean
+    ) >"$prf_div_vec_log" 2>&1 || prf_div_vec_exit=$?
+    fge_assert_eq "fg041-authority-diff-planted-${prf_div}-vectors-valid" 0 "$prf_div_vec_exit" \
+      "planted divergence ${prf_div} must compile as valid Lean vectors before Refinement.lean rejects it"
+    prf_div_log=$(fge_artifact_path "fg041-authority-diff-planted-${prf_div}.log")
+    prf_div_exit=0
+    (
+      cd "$prf_auth_work"
+      LEAN_PATH=. elan run "$prf_lean_tc" lean Refinement.lean
+    ) >"$prf_div_log" 2>&1 || prf_div_exit=$?
+    fge_assert_ne "fg041-authority-diff-planted-${prf_div}-refused" 0 "$prf_div_exit" \
+      "Lean kernel Refinement.lean must reject planted divergence ${prf_div}"
+    fge_assert_contains "fg041-authority-diff-planted-${prf_div}-reason" \
+      "$(cat "$prf_div_log")" 'decide' \
+      "planted divergence ${prf_div} must fail inside kernel decide"
+  done
 fi
 
 fge_phase teardown

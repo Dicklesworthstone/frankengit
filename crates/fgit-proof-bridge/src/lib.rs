@@ -42,12 +42,23 @@
 //! Whether any claim row may cite which theorem remains the claims registry's
 //! decision, not this crate's.
 
+pub mod authority_diff;
 pub mod emit;
 pub mod gate;
+pub mod inventory;
 pub mod project;
 
-pub use emit::render;
+pub use authority_diff::{
+    AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
+    record_fault_injected_interrupted_publication, record_memory_authority_diff_suite,
+    verify_against_ordered_residue,
+};
+pub use emit::{render, render_authority_diff};
 pub use gate::{ARTIFACT, BridgeRefusal, check, first_difference, write};
+pub use inventory::{
+    COVERAGE_CATALOG, CoverageDisposition, HistoryCoverageClass, INVENTORY_ARTIFACT,
+    OperationCensus, check_inventory, render_inventory, write_inventory,
+};
 pub use project::{
     AbstractOp, AbstractOutcome, ProjectedStep, ProjectedTrace, ProjectionRefusal, project,
 };

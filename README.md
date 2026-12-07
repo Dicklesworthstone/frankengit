@@ -1198,9 +1198,12 @@ The design concentrates trust into a deliberately small ordered residue: seals,
 terminal outcomes, batch admission, one head compare-and-swap, and root-last
 publication. Contained Lean theorems now cover named properties under explicit
 boundary assumptions, as recorded in the generated claim table below. They are
-not a proof of the production Rust implementation: the refinement bridge still
-has uncovered histories and no claim may cross that boundary without matching
-evidence. (Plan §40.8, backlog FG-041.)
+not a proof of the production Rust implementation: the machine-generated
+[refinement-bridge coverage inventory](proofs/fg041/generated/COVERAGE_INVENTORY.md)
+lists every covered, differentially closed (live Rust `fgit-authority` /
+`FsqliteAuthorityStore` interrupted-publication and CAS-loser-retry traces
+checked by Lean `Refinement.lean`), and remaining gap class, and no claim may
+cross that boundary without matching evidence. (Plan §40.8, backlog FG-041.)
 
 ---
 

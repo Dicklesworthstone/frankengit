@@ -28,8 +28,9 @@ fsqlite = { version = "=0.4.10", default-features = false, features = ["native",
 # this adds no admission surface.
 fsqlite-types = { version = "=0.4.10", default-features = false, features = ["native"] }
 
-# Test-only node runtime composition for the real-engine conformance bridge.
+# Test-only node runtime composition and Lean differential bridge.
 [dev-dependencies]
+fgit-proof-bridge.workspace = true
 fgit-runtime.workspace = true
 
 [lints]

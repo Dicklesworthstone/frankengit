@@ -332,3 +332,89 @@ fn stuttering_steps_are_kept_rather_than_dropped() {
          would silently renumber every later step"
     );
 }
+
+#[test]
+fn inventory_staleness_gate_refuses_missing_and_stale_and_is_deterministic() {
+    use fgit_proof_bridge::{
+        COVERAGE_CATALOG, CoverageDisposition, INVENTORY_ARTIFACT, check_inventory,
+        record_memory_authority_diff_suite, render_inventory, write_inventory,
+    };
+
+    let reference = project_corpus(&goldens()).expect("corpus projects");
+    let authority = record_memory_authority_diff_suite().expect("authority diff suite runs");
+    let once = render_inventory(&reference, &authority);
+    let twice = render_inventory(&reference, &authority);
+    assert_eq!(
+        first_difference(&once, &twice),
+        None,
+        "generated coverage inventory must be deterministic"
+    );
+    assert!(
+        COVERAGE_CATALOG
+            .iter()
+            .any(|row| row.disposition == CoverageDisposition::ClosedDifferentially),
+        "inventory must record at least one differentially closed production history class"
+    );
+    assert!(
+        once.contains("HIST-03") && once.contains("closed-differentially"),
+        "rendered inventory must expose the differentially closed authority history class"
+    );
+
+    let dir = scratch("inventory-gate");
+    match check_inventory(&dir, &once) {
+        Err(BridgeRefusal::ArtifactMissing { path }) => {
+            assert_eq!(path, dir.join(INVENTORY_ARTIFACT));
+        }
+        other => panic!("missing inventory must be refused, got {other:?}"),
+    }
+    assert!(
+        !dir.join(INVENTORY_ARTIFACT).exists(),
+        "check_inventory must never silently write a missing inventory"
+    );
+
+    write_inventory(&dir, &once).expect("writes inventory");
+    assert_eq!(check_inventory(&dir, &once), Ok(once.len()));
+
+    std::fs::write(dir.join(INVENTORY_ARTIFACT), format!("{once}drift")).expect("mutates");
+    match check_inventory(&dir, &once) {
+        Err(BridgeRefusal::Stale { offset, .. }) => assert_eq!(offset, once.len()),
+        other => panic!("stale inventory must be refused at exact offset, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences() {
+    use fgit_proof_bridge::{
+        AuthorityDiffRefusal, PlantedDivergence, plant_divergence,
+        record_memory_authority_diff_suite, render_authority_diff, verify_against_ordered_residue,
+    };
+
+    let traces = record_memory_authority_diff_suite().expect("authority differential suite");
+    assert_eq!(traces.len(), 4);
+    for trace in &traces {
+        verify_against_ordered_residue(trace).expect("authority trace must refine OrderedResidue");
+    }
+    let lean = render_authority_diff(&traces);
+    assert!(lean.contains("namespace FgitBridge"));
+    assert!(lean.contains("def trace_authority_interrupted_publication"));
+    assert!(lean.contains("def trace_authority_cas_loser_retry_disjoint"));
+    assert!(lean.contains("def trace_authority_cas_loser_retry_conflict_refusal"));
+    assert!(lean.contains("def trace_authority_fault_injected_interrupted_publication"));
+
+    for kind in [
+        PlantedDivergence::InterruptedAdvancesGeneration,
+        PlantedDivergence::RetryFlipsTerminalOutcome,
+    ] {
+        let planted = plant_divergence(&traces, kind);
+        let failures: Vec<_> = planted
+            .iter()
+            .filter_map(|trace| verify_against_ordered_residue(trace).err())
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            failures[0],
+            AuthorityDiffRefusal::LeanOracleMismatch { .. }
+        ));
+    }
+}

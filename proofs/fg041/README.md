@@ -37,7 +37,15 @@ bridge checks the exact expected-old mismatch, and the kernel checks that the re
 the decision sequence without advancing the repository sequence and that there are no ref or forge
 effects. The kernel also checks that each writer wins once in each scenario.
 These histories cover a bounded reference model. Production storage and native
-crash recovery have separate verification lanes.
+crash recovery have separate verification lanes. The machine-generated
+[refinement-bridge coverage inventory](generated/COVERAGE_INVENTORY.md)
+(`fgit-proof-bridge-gen inventory` / `check-inventory`) enumerates every
+covered, differentially closed, and remaining gap class with its Lean theorem,
+Rust path, and disposition. In addition, `fgit-proof-bridge-gen authority-diff`
+replays live Rust `fgit-authority` interrupted-publication and CAS-loser-retry
+histories through `Refinement.lean` (with planted-divergence controls via
+`--planted-divergence`), and `crates/fgit-authority-fsqlite/tests/lean_differential.rs`
+checks byte-identical parity on a real file-backed `FsqliteAuthorityStore`.
 
 The script refuses a missing or mismatched `leanprover/lean4:v4.32.0`
 toolchain, never asks `elan` to install one, rejects `sorry`/`admit` in the

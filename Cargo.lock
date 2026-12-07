@@ -688,6 +688,7 @@ dependencies = [
  "fgit-authority",
  "fgit-codec",
  "fgit-crypto",
+ "fgit-proof-bridge",
  "fgit-runtime",
  "fgit-statistics",
  "fgit-types",
@@ -990,6 +991,9 @@ dependencies = [
 name = "fgit-proof-bridge"
 version = "0.0.1"
 dependencies = [
+ "fgit-authority",
+ "fgit-codec",
+ "fgit-crypto",
  "fgit-lab",
  "fgit-reference",
  "fgit-types",
