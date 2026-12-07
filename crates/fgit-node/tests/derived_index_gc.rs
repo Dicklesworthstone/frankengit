@@ -19,6 +19,7 @@ use fgit_forge::source_browse::SourceBrowseError;
 use fgit_forge::source_search::SearchLimits;
 use fgit_forge::source_symbols::index as symbol_data;
 use fgit_forge::source_symbols::{SymbolMatchMode, SymbolQuery};
+use fgit_graph::lexical::scoped::LexicalScope;
 use fgit_graph::lexical::{
     IndexError, LexicalChannel, LexicalQuery, LexicalQueryLimits, LexicalReadLimits,
 };
@@ -578,10 +579,13 @@ fn concurrent_pinned_reads_survive_refreshes_and_gc_race() {
                         gc_deleted_ref.fetch_add(report.deleted_index_bodies, Ordering::Relaxed);
                     }
                     // Invariant 21 root revalidation legitimately refuses when
-                    // the repository authority head advances mid-GC pass.
+                    // the repository authority head advances mid-GC pass
+                    // (either before retention-root publication or during apply).
                     Err(StorageMaintenanceRefusal::Gc(GcRefusal::RootRevalidation(
                         StoreRefusal::RetentionRevalidationFailed,
                     ))) => {}
+                    Err(StorageMaintenanceRefusal::Fabric(err))
+                        if matches!(*err, StoreRefusal::RetentionRevalidationFailed) => {}
                     Err(err) => {
                         gc_errors
                             .lock()
@@ -741,5 +745,243 @@ fn corrupt_active_index_manifest_fails_closed_without_deleting_derived_bodies() 
         before,
         "fail-closed GC must delete zero derived index bodies"
     );
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
+fn pinned_superseded_scoped_lexical_generation_survives_gc_until_unpinned() {
+    let scratch = Scratch::new();
+    let config = scratch.config(GitHashAlgorithm::Sha1);
+    let (node, c0) = fixture(&scratch, GitHashAlgorithm::Sha1);
+    let storage_root = scratch.0.join("node");
+    let scope = LexicalScope::new(&[b"scoped".to_vec()]).expect("valid scope");
+
+    let c1 = add_file(
+        &node,
+        c0,
+        "scoped/one.rs",
+        "pub fn scoped_one_fn() { let _ = \"scopedonetoken\"; }",
+        60,
+    );
+    let (_, g1) = node
+        .runtime()
+        .block_on(node.build_scoped_source_index_local_in(
+            &node.request_context(),
+            &reference(),
+            &scope,
+            None,
+            Some(c1),
+            None,
+            SearchLimits::default(),
+        ))
+        .expect("build scoped g1");
+
+    let c2 = add_file(
+        &node,
+        c1,
+        "scoped/two.rs",
+        "pub fn scoped_two_fn() { let _ = \"scopedtwotoken\"; }",
+        61,
+    );
+    let (_, g2, _) = node
+        .runtime()
+        .block_on(node.refresh_scoped_source_index_local_in(
+            &node.request_context(),
+            &reference(),
+            &scope,
+            None,
+            Some(c2),
+            g1.generation_id,
+            SearchLimits::default(),
+            LexicalReadLimits::default(),
+        ))
+        .expect("refresh scoped g2");
+
+    // Pin superseded scoped generation g1 (whose GraphViewId has `lx-...` prefix).
+    let g1_pin = node.pin_index_generation(g1.generation_id).expect("pin g1");
+    let with_pin = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("gc while scoped g1 pinned");
+    assert_eq!(
+        with_pin.deleted_index_bodies, 0,
+        "pinned superseded scoped generation (lx- view) must not be reclaimed: {with_pin:?}"
+    );
+
+    let cold_cfg = config.clone().with_lexical_read_cache_bytes(0);
+    let cold = reopen(&cold_cfg);
+    let pinned_err = cold
+        .runtime()
+        .block_on(cold.search_scoped_source_index_local_in(
+            &cold.request_context(),
+            &reference(),
+            &scope,
+            None,
+            None,
+            Some(&g1),
+            None,
+            &lex_query(b"scopedonetoken"),
+            None,
+            LexicalQueryLimits::default(),
+            LexicalReadLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(pinned_err, NodeWorkspaceRefusal::SourceIndexStale),
+        "pinned scoped g1 manifest must survive on cold disk (Stale, not MissingPayload): {pinned_err:?}"
+    );
+    cold.shutdown().expect("shutdown cold handle");
+
+    // Drop the pin and sweep: g1's unshared payloads must now be reclaimed while g2 works.
+    drop(g1_pin);
+    let after_unpin = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("gc after unpinning scoped g1");
+    assert!(
+        after_unpin.deleted_index_bodies > 0,
+        "unpinned superseded scoped generation must be reclaimed"
+    );
+
+    let cold2 = reopen(&cold_cfg);
+    let gone_err = cold2
+        .runtime()
+        .block_on(cold2.search_scoped_source_index_local_in(
+            &cold2.request_context(),
+            &reference(),
+            &scope,
+            None,
+            None,
+            Some(&g1),
+            None,
+            &lex_query(b"scopedonetoken"),
+            None,
+            LexicalQueryLimits::default(),
+            LexicalReadLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            gone_err,
+            NodeWorkspaceRefusal::SourceIndex(ref e) if matches!(**e, IndexError::MissingPayload(_))
+        ),
+        "unpinned scoped g1 must fail with MissingPayload on cold read, got {gone_err:?}"
+    );
+    let live = cold2
+        .runtime()
+        .block_on(cold2.search_scoped_source_index_local_in(
+            &cold2.request_context(),
+            &reference(),
+            &scope,
+            None,
+            None,
+            Some(&g2),
+            None,
+            &lex_query(b"scopedtwotoken"),
+            None,
+            LexicalQueryLimits::default(),
+            LexicalReadLimits::default(),
+        ))
+        .expect("active scoped g2 survives GC");
+    assert_eq!(live.index.results.hits.len(), 1);
+    cold2.shutdown().expect("shutdown cold2");
+    assert!(count_derived_body_files(&storage_root) > 0);
+    node.shutdown().expect("shutdown");
+}
+
+#[test]
+fn abandoned_tmp_crash_residue_is_reclaimed_and_symlink_lock_fails_closed() {
+    let scratch = Scratch::new();
+    let (node, c0) = fixture(&scratch, GitHashAlgorithm::Sha1);
+    let storage_root = scratch.0.join("node");
+
+    let c1 = add_file(&node, c0, "src/tmp_case.rs", "pub fn tmp_case_fn() {}", 70);
+    let (_, g1) = node
+        .runtime()
+        .block_on(node.build_source_index_local_in(
+            &node.request_context(),
+            &reference(),
+            None,
+            Some(c1),
+            None,
+            SearchLimits::default(),
+        ))
+        .expect("build g1");
+
+    // Plant an abandoned `.tmp-*` crash-residue file inside a shard directory.
+    let shard = storage_root
+        .join("derived-index-store")
+        .join("bodies")
+        .join("00");
+    fs::create_dir_all(&shard).expect("create shard");
+    let residue = shard.join(".tmp-999999-1-deadbeef");
+    fs::write(&residue, b"partial-crashed-frame").expect("write crash residue");
+    assert!(residue.exists());
+
+    let before_fgitidx = count_derived_body_files(&storage_root);
+    let report = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("gc sweeps abandoned tmp residue");
+    assert!(
+        !residue.exists(),
+        "abandoned .tmp-* residue must be unlinked"
+    );
+    assert_eq!(report.deleted_index_bodies, 1);
+    assert_eq!(report.freed_index_bytes, 21);
+    assert_eq!(report.superseded_index_bodies, 1);
+    assert_eq!(report.reclaimable_index_bytes, 21);
+    assert_eq!(count_derived_body_files(&storage_root), before_fgitidx);
+    assert_eq!(
+        search_lex_exact(&node, Some(&g1), b"tmp_case_fn").expect("active g1 intact"),
+        1
+    );
+
+    // On Unix, replacing `.build.lock` with a symlink MUST fail closed via O_NOFOLLOW.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let lock_path = storage_root.join("derived-index-store").join(".build.lock");
+        let _ = fs::remove_file(&lock_path);
+        let decoy = scratch.0.join("decoy-target");
+        fs::write(&decoy, b"do-not-touch").expect("write decoy");
+        symlink(&decoy, &lock_path).expect("create symlink at build lock");
+
+        let err = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageMaintenanceRefusal::InvalidQuery(_)),
+            "symlink at .build.lock must fail closed with InvalidQuery, got: {err:?}"
+        );
+        assert_eq!(count_derived_body_files(&storage_root), before_fgitidx);
+        let _ = fs::remove_file(&lock_path);
+    }
+
     node.shutdown().expect("shutdown");
 }

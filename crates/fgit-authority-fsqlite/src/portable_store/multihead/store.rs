@@ -18,7 +18,51 @@ impl FsqliteAuthorityStore {
     /// Read every currently stored head slot in ONE SQL snapshot under the
     /// existing cancellable operation lease, using only the approved
     /// `portable.head_sizes` and `portable.heads` statements.
-    pub async fn list_heads_snapshot<Caps>(
+    ///
+    /// Absorbs the §3.4 admitted transient contention family (including
+    /// `BusySnapshot` when concurrent writers commit) via `OperationRetry`,
+    /// while propagating limits, allocation, cancellation, cleanup, and
+    /// non-retryable errors immediately without retrying.
+    pub async fn list_heads_snapshot(
+        &self,
+        cx: &Cx,
+        limits: MultiHeadLimits,
+    ) -> Result<Vec<ExportedHead>, PortableStoreError> {
+        limits.validate()?;
+        live(cx)?;
+        let mut retry =
+            super::super::super::OperationRetry::new(self.instance, cx, &self.contention_retry);
+        let result = loop {
+            retry.start_attempt();
+            match self.list_heads_snapshot_once(cx, limits).await {
+                Ok(heads) => break Ok(heads),
+                Err(PortableStoreError::Engine(engine_err)) => {
+                    match retry.after_failure(engine_err.clone()) {
+                        Ok(wait) => {
+                            if super::super::super::wait_for_retry(cx, wait).await.is_err() {
+                                break Err(PortableStoreError::Engine(EngineError::Engine(
+                                    crate::retry::TransientClass::Cancelled,
+                                )));
+                            }
+                        }
+                        Err(_) => break Err(PortableStoreError::Engine(engine_err)),
+                    }
+                }
+                Err(other) => break Err(other),
+            }
+        };
+        let summary: Result<(), fgit_authority::AuthorityFailure> = match &result {
+            Ok(_) => Ok(()),
+            Err(PortableStoreError::Engine(err)) => Err(err.clone().into_failure()),
+            Err(_) => Err(fgit_authority::AuthorityFailure::Refused(
+                fgit_authority::AuthorityRefusal::Unavailable,
+            )),
+        };
+        retry.complete(&summary);
+        result
+    }
+
+    async fn list_heads_snapshot_once<Caps>(
         &self,
         cx: &Cx<Caps>,
         limits: MultiHeadLimits,

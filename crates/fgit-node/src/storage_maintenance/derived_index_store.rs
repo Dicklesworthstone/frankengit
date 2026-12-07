@@ -80,35 +80,76 @@ fn build_lock_path(store_root: &Path) -> PathBuf {
     store_root.join(BUILD_LOCK_FILE)
 }
 
-fn open_regular_lock_file(path: &Path) -> Result<File, StorageMaintenanceRefusal> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(StorageMaintenanceRefusal::InvalidQuery(
-                "derived index lock path must be a regular file",
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(StorageMaintenanceRefusal::Io {
-                operation: "stat_derived_index_lock",
-                detail: err.to_string(),
-            });
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc_nofollow_flag());
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
     }
-    let file = opts
-        .open(path)
-        .map_err(|err| StorageMaintenanceRefusal::Io {
-            operation: "open_derived_index_lock",
-            detail: err.to_string(),
-        })?;
+    #[cfg(not(unix))]
+    {
+        a.file_type().is_file() && b.file_type().is_file() && a.len() == b.len()
+    }
+}
+
+fn open_regular_lock_file(path: &Path) -> Result<File, StorageMaintenanceRefusal> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            use rustix::io::Errno;
+            match rustix::fs::open(
+                path,
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(fd) => File::from(fd),
+                Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO) => {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "derived index lock path must be a regular file",
+                    ));
+                }
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "open_derived_index_lock",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "derived index lock path must be a regular file",
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "stat_derived_index_lock",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "open_derived_index_lock",
+                    detail: err.to_string(),
+                })?
+        }
+    };
     let meta = file
         .metadata()
         .map_err(|err| StorageMaintenanceRefusal::Io {
@@ -123,15 +164,56 @@ fn open_regular_lock_file(path: &Path) -> Result<File, StorageMaintenanceRefusal
     Ok(file)
 }
 
-#[cfg(unix)]
-const fn libc_nofollow_flag() -> i32 {
-    #[cfg(target_os = "linux")]
+enum ReadonlyOpen {
+    File(File),
+    NotFound,
+    NotRegular,
+    Io(String),
+}
+
+fn open_regular_readonly(path: &Path) -> ReadonlyOpen {
+    #[cfg(unix)]
     {
-        0x20000
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+        let file = match rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return ReadonlyOpen::NotFound,
+            Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO) => return ReadonlyOpen::NotRegular,
+            Err(err) => return ReadonlyOpen::Io(err.to_string()),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => ReadonlyOpen::File(file),
+            Ok(_) => ReadonlyOpen::NotRegular,
+            Err(err) => ReadonlyOpen::Io(err.to_string()),
+        }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
-        0
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => return ReadonlyOpen::NotRegular,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ReadonlyOpen::NotFound;
+            }
+            Err(err) => return ReadonlyOpen::Io(err.to_string()),
+        }
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ReadonlyOpen::NotFound;
+            }
+            Err(err) => return ReadonlyOpen::Io(err.to_string()),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => ReadonlyOpen::File(file),
+            Ok(_) => ReadonlyOpen::NotRegular,
+            Err(err) => ReadonlyOpen::Io(err.to_string()),
+        }
     }
 }
 
@@ -240,12 +322,34 @@ impl ActiveIndexPins {
             detail: err.to_string(),
         })?;
         let path = dir.join(generation_pin_filename(generation));
-        let file = open_regular_lock_file(&path)?;
-        file.lock_shared()
-            .map_err(|err| StorageMaintenanceRefusal::Io {
-                operation: "lock_shared_index_pin",
-                detail: err.to_string(),
-            })?;
+        let mut locked_file = None;
+        for _ in 0..8 {
+            let file = open_regular_lock_file(&path)?;
+            file.lock_shared()
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "lock_shared_index_pin",
+                    detail: err.to_string(),
+                })?;
+            // Confirm `path` still resolves to the exact inode we locked so a
+            // concurrent `sweep_stale_pin_files` cannot leave us holding a
+            // shared lock on an unlinked inode invisible to later GC scans.
+            let fd_meta = file
+                .metadata()
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "fstat_index_pin",
+                    detail: err.to_string(),
+                })?;
+            if let Ok(path_meta) = fs::symlink_metadata(&path)
+                && same_file_identity(&fd_meta, &path_meta)
+            {
+                locked_file = Some(file);
+                break;
+            }
+            drop(file);
+        }
+        let file = locked_file.ok_or(StorageMaintenanceRefusal::InvalidQuery(
+            "derived index pin file replaced continuously while locking",
+        ))?;
         let mut map = self
             .in_process
             .lock()
@@ -313,17 +417,28 @@ impl ActiveIndexPins {
         let Ok(entries) = fs::read_dir(&dir) else {
             return;
         };
+        let local_pinned: BTreeSet<GraphGenerationId> = self
+            .in_process
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(&g, &count)| (count > 0).then_some(g))
+                    .collect()
+            })
+            .unwrap_or_default();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(gen_id) = parse_generation_pin_filename(&name) else {
                 continue;
             };
-            if retained.contains(&gen_id) {
+            if retained.contains(&gen_id) || local_pinned.contains(&gen_id) {
                 continue;
             }
             let path = entry.path();
             if let Ok(file) = open_regular_lock_file(&path)
                 && file.try_lock().is_ok()
+                && let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), fs::symlink_metadata(&path))
+                && same_file_identity(&fd_meta, &path_meta)
             {
                 let _ = fs::remove_file(&path);
             }
@@ -356,8 +471,9 @@ impl IndexBuildFence {
         Ok(Self { _lock_file: file })
     }
 
-    pub(crate) fn acquire_gc_exclusive(
+    pub(crate) fn acquire_gc_exclusive_in(
         storage_root: &Path,
+        request: &NodeRequestContext,
     ) -> Result<Self, StorageMaintenanceRefusal> {
         let store_root = derived_index_store_root(storage_root);
         fs::create_dir_all(&store_root).map_err(|err| StorageMaintenanceRefusal::Io {
@@ -365,11 +481,23 @@ impl IndexBuildFence {
             detail: err.to_string(),
         })?;
         let file = open_regular_lock_file(&build_lock_path(&store_root))?;
-        file.lock().map_err(|err| StorageMaintenanceRefusal::Io {
-            operation: "lock_exclusive_index_build_fence",
-            detail: err.to_string(),
-        })?;
-        Ok(Self { _lock_file: file })
+        loop {
+            if request.authority().checkpoint().is_err() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _lock_file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "lock_exclusive_index_build_fence",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -426,14 +554,16 @@ impl<'a> DerivedIndexStore<'a> {
         expected_key: &[u8],
         max_body_bytes: usize,
     ) -> Result<Option<Vec<u8>>, AuthorityFailure> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable)),
+        let file = match open_regular_readonly(path) {
+            ReadonlyOpen::File(file) => file,
+            ReadonlyOpen::NotFound => return Ok(None),
+            ReadonlyOpen::NotRegular | ReadonlyOpen::Io(_) => {
+                return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
+            }
         };
-        if !meta.file_type().is_file() {
-            return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
-        }
+        let meta = file
+            .metadata()
+            .map_err(|_| AuthorityFailure::Refused(AuthorityRefusal::Unavailable))?;
         let max_frame = FRAME_MAGIC
             .len()
             .saturating_add(4)
@@ -441,18 +571,10 @@ impl<'a> DerivedIndexStore<'a> {
             .saturating_add(4)
             .saturating_add(max_body_bytes)
             .saturating_add(32);
-        if meta.len() as usize > max_frame {
+        if meta.len() > max_frame as u64 {
             return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
         }
         let mut raw = Vec::new();
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable)),
-        };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Err(AuthorityFailure::Refused(AuthorityRefusal::Unavailable));
-        }
         let cap = (max_frame as u64).saturating_add(1);
         file.take(cap)
             .read_to_end(&mut raw)
@@ -573,26 +695,13 @@ fn decode_frame(raw: &[u8], max_body_bytes: usize) -> Option<(&[u8], &[u8])> {
 }
 
 fn read_frame_key_only(path: &Path) -> Result<Option<Vec<u8>>, StorageMaintenanceRefusal> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(StorageMaintenanceRefusal::Io {
-                operation: "stat_derived_index_body",
-                detail: err.to_string(),
-            });
-        }
-    };
-    if !meta.file_type().is_file() {
-        return Ok(None);
-    }
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
+    let mut file = match open_regular_readonly(path) {
+        ReadonlyOpen::File(file) => file,
+        ReadonlyOpen::NotFound | ReadonlyOpen::NotRegular => return Ok(None),
+        ReadonlyOpen::Io(detail) => {
             return Err(StorageMaintenanceRefusal::Io {
                 operation: "open_derived_index_body",
-                detail: err.to_string(),
+                detail,
             });
         }
     };
@@ -1065,6 +1174,7 @@ impl OneNode {
                 Some(IndexFamily::Symbols)
             } else if view_bytes == b"source-lexical-index"
                 || view_bytes.starts_with(b"source-lexical")
+                || view_bytes.starts_with(b"lx-")
             {
                 Some(IndexFamily::Lexical)
             } else {
@@ -1230,8 +1340,8 @@ impl OneNode {
             }
         }
 
-        let superseded_index_bodies = candidates.len();
-        let reclaimable_index_bytes: u64 = candidates
+        let mut superseded_index_bodies = candidates.len();
+        let mut reclaimable_index_bytes: u64 = candidates
             .iter()
             .fold(0u64, |acc, (_, _, sz)| acc.saturating_add(*sz));
 
@@ -1244,10 +1354,11 @@ impl OneNode {
             });
         }
 
-        // Acquire exclusive build fence (blocks until any in-flight build stages
-        // & CASes its head, never blocks concurrent readers!), then REVALIDATE
-        // live heads + active pins before unlinking a single byte (Invariant 21).
-        let _fence = IndexBuildFence::acquire_gc_exclusive(&self.storage_root)?;
+        // Acquire exclusive build fence (polling so cancellation drains
+        // promptly; blocks until any in-flight build stages & CASes its head,
+        // never blocks concurrent readers!), then REVALIDATE live heads +
+        // active pins before unlinking a single byte (Invariant 21).
+        let _fence = IndexBuildFence::acquire_gc_exclusive_in(&self.storage_root, request)?;
         let (revalidated_retained, revalidated_gens) = self
             .collect_retained_derived_index_keys_in(request, extra_pins)
             .await?;
@@ -1272,6 +1383,44 @@ impl OneNode {
                         operation: "remove_superseded_index_body",
                         detail: err.to_string(),
                     });
+                }
+            }
+        }
+
+        // With the exclusive build fence held, no builder is staging payloads,
+        // so any leftover `.tmp-*` file inside `<store_root>/bodies/<shard>/`
+        // is guaranteed crash residue and can be reclaimed safely.
+        if let Ok(shards) = fs::read_dir(&dir) {
+            for shard in shards.flatten() {
+                let shard_path = shard.path();
+                if !fs::symlink_metadata(&shard_path).is_ok_and(|m| m.file_type().is_dir()) {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&shard_path) else {
+                    continue;
+                };
+                for entry in files.flatten() {
+                    if request.authority().checkpoint().is_err() {
+                        return Err(StorageMaintenanceRefusal::Cancelled);
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(".tmp-") {
+                        continue;
+                    }
+                    let tmp_path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&tmp_path) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let sz = meta.len();
+                    if fs::remove_file(&tmp_path).is_ok() {
+                        superseded_index_bodies = superseded_index_bodies.saturating_add(1);
+                        reclaimable_index_bytes = reclaimable_index_bytes.saturating_add(sz);
+                        deleted_index_bodies = deleted_index_bodies.saturating_add(1);
+                        freed_index_bytes = freed_index_bytes.saturating_add(sz);
+                    }
                 }
             }
         }
