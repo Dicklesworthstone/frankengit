@@ -206,7 +206,9 @@ pub(super) fn execute(
                 terminal: None,
             }))
         }
-        Operation::LandCandidate { boundary, .. } | Operation::LandSquash { boundary, .. } => {
+        Operation::LandCandidate { boundary, .. }
+        | Operation::LandSquash { boundary, .. }
+        | Operation::LandRebase { boundary, .. } => {
             let bytes = super::pulls::read_candidate_upload(reader, framing, limits)?;
             let (metadata, bundle) = super::pulls::candidate_upload(&bytes, boundary, &mut live)?;
             if !live() {
@@ -222,6 +224,13 @@ pub(super) fn execute(
                 }
                 Operation::LandSquash { .. } => {
                     candidate::Command::Squash(request.squash_landing_command(
+                        metadata,
+                        node.object_format,
+                        node.repository_incarnation_id(),
+                    )?)
+                }
+                Operation::LandRebase { .. } => {
+                    candidate::Command::Rebase(request.rebase_landing_command(
                         metadata,
                         node.object_format,
                         node.repository_incarnation_id(),
@@ -249,6 +258,18 @@ pub(super) fn execute(
                     node,
                     &context,
                     node.receive_queue_squash_bundle_in(
+                        &context,
+                        session,
+                        command,
+                        bundle.unwrap_or(&[]),
+                        Default::default(),
+                    ),
+                    &mut live,
+                ),
+                candidate::Command::Rebase(command) => drive_request_while(
+                    node,
+                    &context,
+                    node.receive_queue_rebase_bundle_in(
                         &context,
                         session,
                         command,

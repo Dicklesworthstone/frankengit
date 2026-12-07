@@ -37,16 +37,17 @@ authentication and protected-ref rules.
 Every command requires `--trusted-local`. The operator supplies the principal
 for writes; this is the existing explicit operator-asserted authentication
 profile, not a remote credential or an agent capability. Authenticated remote
-membership management, fast-forward landing, two-parent candidate landing and
-squash candidate landing are available through the separately scoped
+membership management, fast-forward landing, two-parent, squash and complete
+rebase candidate landing are available through the separately scoped
 [HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land either
 candidate method through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
 Each candidate endpoint
 accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
-Queue-head rebase publication is available through the trusted-local CLI and
-native node API. Its automatic watcher, HTTP and MCP queue routes remain separate
-work; the existing PR rebase inspection and review clients remain usable.
+Queue-head rebase publication is available through the trusted-local CLI,
+native node API and authenticated HTTP. Its automatic watcher and MCP queue
+route remain separate work; the existing PR rebase preparation, inspection and
+review clients remain usable.
 
 Writes also require the repository's exact incarnation, an original client
 idempotency key, the queue number, its target branch and expected queue version.
@@ -68,7 +69,7 @@ Ordinary receive, imports, branch changes, workspace/rebase publication and
 ordinary PR merges cannot supply queue authority. Only a validated canonical
 queue landing at the selected repository basis can satisfy the requirement.
 The `land`, `land-candidate`, explicit `land-squash` and `land-rebase` paths can
-qualify. The first three have authenticated HTTP counterparts. Any native queue targeting that exact branch can qualify, but only
+qualify, and each has an authenticated HTTP counterpart. Any native queue targeting that exact branch can qualify, but only
 its current head may land. Queue membership, a synthetic-looking event batch,
 a successful local workflow journal or a caller-supplied receipt is insufficient.
 
@@ -553,6 +554,17 @@ APIs, it requires candidate objects already available to the projection.
 Readiness does not recover an earlier outcome or grant future publication
 permission. The actual landing rechecks queue-head selection, all current
 protection and the complete series against each selected authority basis.
+
+Remote clients can submit the same complete series to
+`POST /api/v1/queues/{number}/land-rebase` with an independently granted
+`queues-land` credential, enabled queue landings and a target ref write ceiling.
+The closed multipart command uses the original queue/PR/ref/policy coordinates,
+`merge_base` and final `expected_commit`; the route fixes the method to rebase.
+Use the existing PR HTTP rebase preparation, inspection and `method=rebase`
+review flow before landing. A known-terminal retry may omit or empty the bundle
+under the original command and key; current gateway credentials and target
+ceilings remain enforced before native recovery. See
+[complete rebased-series HTTP landing](NATIVE_HTTP_QUEUES.md#complete-rebased-series-landing).
 
 ## Retry and recovery
 

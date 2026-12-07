@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fgit_admission::merge::native::queue::{
-    QueueCandidateLandingCommand, QueueSquashLandingCommand,
+    QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
 };
 use fgit_forge::event::NativeMerge;
 use fgit_forge::{AggregateVersion, PullRequestNumber};
@@ -17,6 +17,7 @@ use super::request::{Operation, Request, binding, branch, oid, pull_number, take
 pub(super) enum Command {
     TwoParent(QueueCandidateLandingCommand),
     Squash(QueueSquashLandingCommand),
+    Rebase(QueueRebaseLandingCommand),
 }
 
 impl Command {
@@ -24,6 +25,7 @@ impl Command {
         match self {
             Self::TwoParent(command) => &command.merge,
             Self::Squash(command) => &command.merge,
+            Self::Rebase(command) => &command.merge,
         }
     }
 }
@@ -68,6 +70,26 @@ impl Request<'_> {
         };
         let coordinates = coordinates(bytes, format, incarnation)?;
         Ok(QueueSquashLandingCommand {
+            number: *number,
+            expected_version: coordinates.expected_version,
+            expected_policy_epoch: coordinates.expected_policy_epoch,
+            pull_request: coordinates.pull_request,
+            expected_pull_request_version: coordinates.expected_pull_request_version,
+            merge: coordinates.merge,
+        })
+    }
+
+    pub(super) fn rebase_landing_command(
+        &self,
+        bytes: &[u8],
+        format: GitHashAlgorithm,
+        incarnation: RepositoryIncarnationId,
+    ) -> Result<QueueRebaseLandingCommand, ApiError> {
+        let Operation::LandRebase { number, .. } = &self.operation else {
+            return Err(ApiError::bad("not_a_rebase_landing"));
+        };
+        let coordinates = coordinates(bytes, format, incarnation)?;
+        Ok(QueueRebaseLandingCommand {
             number: *number,
             expected_version: coordinates.expected_version,
             expected_policy_epoch: coordinates.expected_policy_epoch,

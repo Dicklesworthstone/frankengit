@@ -1,8 +1,8 @@
 # Authenticated HTTP merge queues
 
 The smart HTTP server exposes durable queue reads, enqueue, dequeue, reorder,
-guarded queue-head target refresh and independently authorized fast-forward or
-prepared two-parent or squash queue-head landing through the native
+guarded queue-head target refresh and independently authorized fast-forward,
+prepared two-parent, squash or complete-series rebase queue-head landing through the native
 repository authority. Writes use the same canonical commands, exact predecessor
 checks and recoverable outcomes as `fg queue`. No separate queue database is
 introduced.
@@ -24,7 +24,7 @@ Add the required independent scopes to a credential row:
 |---|---|
 | `queues-read` | List/read queues; with `read,pulls-read`, prepare an exact queue-head candidate |
 | `queues-write` | Enqueue, dequeue and reorder; with `pulls-write`, refresh the exact queue head's recorded target |
-| `queues-land` | Land exactly the first queued PR by fast-forward or an uploaded two-parent or squash candidate, subject to its target ref ceiling and canonical protection |
+| `queues-land` | Land exactly the first queued PR by fast-forward or an uploaded two-parent, squash or complete rebase candidate, subject to its target ref ceiling and canonical protection |
 | `outcomes-read` | Recover a prior transaction through the separate outcome API |
 
 The credential scope order extends the existing grammar by appending
@@ -46,6 +46,8 @@ Credential files are revalidated using the existing request authentication path.
 Revoked tokens, corrupt tables and foreign-incarnation tables refuse. Credentials,
 route, grant and deployment ceiling are checked before accepting a request body
 or sending `100 Continue`.
+For candidate landings, the target reference ceiling is checked after decoding
+the closed command fields and before native bundle intake or outcome recovery.
 
 ## Routes
 
@@ -64,6 +66,7 @@ The paths below follow the configured repository route, for example
 | `POST` | `/api/v1/queues/{number}/land` | Atomically fast-forward the exact queue head and merge its PR |
 | `POST` | `/api/v1/queues/{number}/land-candidate` | Atomically publish an uploaded two-parent candidate for the exact queue head |
 | `POST` | `/api/v1/queues/{number}/land-squash` | Atomically publish an uploaded single-parent squash candidate for the exact queue head |
+| `POST` | `/api/v1/queues/{number}/land-rebase` | Atomically publish an uploaded complete linear rebase series for the exact queue head |
 
 Use `Authorization: Bearer <token>`. List/show reads accept no body or idempotency header.
 Every write requires the original client `Idempotency-Key` header. Management
@@ -342,6 +345,64 @@ original method, coordinates and key, including after later queue/policy
 changes. HTTP credentials and target-write ceilings are still checked before
 native recovery. Unknown work with missing or corrupt bytes cannot publish.
 
+## Complete rebased-series landing
+
+Use `POST /api/v1/queues/{number}/land-rebase` to retain the individual commits
+of the exact queue-head PR on the target's current history. It takes the same
+closed multipart command fields and bounds as `land-candidate`, including
+`merge_base` for the original replay upstream and `expected_commit` for the
+final rewritten commit. The method is fixed to `rebase`; the body cannot select
+a method, supply an actor, claim approval or assert that checks passed.
+
+Prepare and inspect the full series through the existing
+[PR rebase HTTP workflow](NATIVE_PULL_REQUEST_REBASE.md).
+Retain its exact PR version, source/target refs and tips, policy epoch, merge
+base and final candidate. Read the queue's exact version and head PR separately.
+If its recorded target is stale, complete an explicit queue-head refresh before
+preparing and reviewing the new series. Queue preparation does not implicitly
+choose rebase, and this endpoint does not construct or refresh a candidate.
+
+Put the complete original form in `queue-rebase.form`, with the same twelve
+required coordinates as candidate landing (using exactly one text or hexadecimal
+encoding for each ref), then submit the inspected bundle:
+
+```bash
+curl --fail-with-body "$BASE/api/v1/queues/1/land-rebase" \
+  -H "Authorization: Bearer $LAND_TOKEN" \
+  -H 'Idempotency-Key: land-pr-42-rebase-1' \
+  -F 'command=<queue-rebase.form;type=application/x-www-form-urlencoded' \
+  -F 'bundle=@queue-rebase.bundle;type=application/x-git-bundle'
+```
+
+The independent `queues-land` credential scope, `--allow-queue-landings`
+deployment switch and target-write ceiling are required. Queue membership
+permissions and ordinary PR merge grants do not authorize landing. Required
+reviews use the existing PR review endpoint with `method=rebase`; required
+candidate workflow checks must name this exact complete series.
+
+Native admission verifies the original source ancestry and every rewritten
+commit, including each single parent and complete object closure. The chain
+starts at the observed target tip and ends at `expected_commit`. Intermediate
+path changes remain visible to review-policy selection even if a later commit
+removes the path. Queue, PR, live ref and policy observations are rechecked at
+each publication basis. Only the target ref moves; the source keeps its original
+commits. The PR merge, queue formation and queue completion share one authority
+decision and one RCR. The PR advances once and the queue advances twice.
+
+The response records `proposed_action.name: "land-rebase"` and `method: "rebase"`
+with the original guards. Rebase retains a separate sealed method identity from
+merge-commit, squash and fast-forward. A two-commit rebased series cannot be
+submitted as a squash candidate, and changing a decided method or guard under
+the same principal/key refuses.
+
+After a terminal result, an identical retry can omit the bundle or send an empty
+bundle part, including after restart or later queue movement. A prior refusal
+remains refused after subsequent approval. Current HTTP credentials, deployment
+switches and target-write ceilings still apply before native recovery; use the
+independent outcome API when the write ceiling has been narrowed. A fresh
+request without valid complete bundle bytes cannot publish. A lost response
+or `outcome_unknown` does not establish rollback.
+
 ## Read consistency and bounds
 
 List queries accept `limit=1..100` (default `50`), `after`, and `expected_head`.
@@ -369,8 +430,8 @@ the transaction ID, decision sequence and refusal identity. A write receipt
 describes that original decision. Management reports `refs_changed: false`;
 landing reports `true` only for a committed decision and includes the immutable
 landing guards and the fixed `method` in `proposed_action`: `fast-forward-only`
-for `/land`, `merge-commit` for `/land-candidate`, or `squash` for
-`/land-squash`. It does
+for `/land`, `merge-commit` for `/land-candidate`, `squash` for
+`/land-squash`, or `rebase` for `/land-rebase`. It does
 not perform a latest-state read after publication. Use a separate read for
 today's queue state.
 
@@ -409,8 +470,10 @@ contracts apply.
 
 The adapter lives in `fgit-node/src/smart_http/server/queues`; it invokes
 `OneNode::admit_queue_durable_in` and the canonical snapshot APIs directly.
-Fast-forward landing invokes `OneNode::land_queue_head_durable_in`; candidate
-landing invokes `OneNode::land_queue_head_bundle_durable_in`. Target refresh
+Fast-forward landing invokes `OneNode::land_queue_head_durable_in`; two-parent
+landing invokes `OneNode::land_queue_head_bundle_durable_in`, squash invokes
+`OneNode::receive_queue_squash_bundle_in`, and complete-series rebase invokes
+`OneNode::receive_queue_rebase_bundle_in`. Target refresh
 invokes `OneNode::refresh_queue_head_durable_in`. These paths retain the
 credential's authenticated session and unchanged original key.
 `crates/fgit-node/tests/queue_http.rs` exercises real TCP requests, both object
@@ -428,6 +491,13 @@ two-parent candidates with queue-required protection, both hash formats,
 malformed/stale/scoped refusals, atomic native post-state, a lost reply and
 bundle-free original recovery after process restart. These test sources do not
 establish a runtime result unless executed at the named revision.
+
+`crates/fgit-node/tests/queue_landing_http/rebase.rs` uses actual two-commit
+rebased series in both hash domains. It covers required exact-series review,
+one-decision target/PR/queue publication, independent deployment and credential
+grants before body acceptance, live target ceiling changes, method substitution,
+stale queue guards, pre-seal missing bytes, lost responses and original
+committed/refused recovery without bundle bytes after restart.
 
 `crates/fgit-node/tests/queue_landing_http/refresh.rs` covers both hash formats,
 minimal dual-scope credentials with no ref-write permission, exact target-only

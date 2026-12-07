@@ -407,6 +407,15 @@ pub(super) fn candidate_landing(
             "land-squash",
             "squash",
         ),
+        super::candidate::Command::Rebase(command) => (
+            command.number,
+            command.expected_version,
+            command.expected_policy_epoch,
+            command.pull_request,
+            command.expected_pull_request_version,
+            "land-rebase",
+            "rebase",
+        ),
     };
     let (outcome, committed, record, refusal, code) = match terminal.outcome {
         DecisionOutcome::Committed {

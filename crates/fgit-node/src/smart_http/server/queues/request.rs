@@ -46,6 +46,10 @@ pub(super) enum Operation {
         number: QueueNumber,
         boundary: String,
     },
+    LandRebase {
+        number: QueueNumber,
+        boundary: String,
+    },
     Prepare {
         number: QueueNumber,
     },
@@ -121,12 +125,16 @@ impl<'a> Request<'a> {
                 {
                     return Err(ApiError::bad("invalid_mutation_envelope"));
                 }
-                if let Some((number_text, squash)) = suffix.strip_prefix('/').and_then(|text| {
+                if let Some((number_text, method)) = suffix.strip_prefix('/').and_then(|text| {
                     text.strip_suffix("/land-candidate")
-                        .map(|number| (number, false))
+                        .map(|number| (number, "merge-commit"))
                         .or_else(|| {
                             text.strip_suffix("/land-squash")
-                                .map(|number| (number, true))
+                                .map(|number| (number, "squash"))
+                        })
+                        .or_else(|| {
+                            text.strip_suffix("/land-rebase")
+                                .map(|number| (number, "rebase"))
                         })
                 }) {
                     let boundary = super::super::pulls::candidate_boundary(
@@ -139,16 +147,19 @@ impl<'a> Request<'a> {
                     }
                     return Ok(Self {
                         repository_route,
-                        operation: if squash {
-                            Operation::LandSquash {
+                        operation: match method {
+                            "squash" => Operation::LandSquash {
                                 number: number(number_text)?,
                                 boundary: boundary.to_owned(),
-                            }
-                        } else {
-                            Operation::LandCandidate {
+                            },
+                            "rebase" => Operation::LandRebase {
                                 number: number(number_text)?,
                                 boundary: boundary.to_owned(),
-                            }
+                            },
+                            _ => Operation::LandCandidate {
+                                number: number(number_text)?,
+                                boundary: boundary.to_owned(),
+                            },
                         },
                     });
                 }
@@ -250,6 +261,7 @@ impl<'a> Request<'a> {
                 | Operation::Land { .. }
                 | Operation::LandCandidate { .. }
                 | Operation::LandSquash { .. }
+                | Operation::LandRebase { .. }
                 | Operation::Refresh { .. }
         )
     }
@@ -272,7 +284,10 @@ impl<'a> Request<'a> {
     pub(super) const fn is_landing(&self) -> bool {
         matches!(
             self.operation,
-            Operation::Land { .. } | Operation::LandCandidate { .. } | Operation::LandSquash { .. }
+            Operation::Land { .. }
+                | Operation::LandCandidate { .. }
+                | Operation::LandSquash { .. }
+                | Operation::LandRebase { .. }
         )
     }
 

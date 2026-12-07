@@ -10,6 +10,9 @@ mod candidate;
 #[path = "queue_landing_http/refresh.rs"]
 mod refresh;
 
+#[path = "queue_landing_http/rebase.rs"]
+mod rebase;
+
 #[path = "queue_landing_http/squash.rs"]
 mod squash;
 

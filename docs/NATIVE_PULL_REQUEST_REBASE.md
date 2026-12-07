@@ -174,9 +174,11 @@ this witness with only a final-tree comparison.
 - Current PR, source, target, policy, checks and reviews are revalidated during
   admission and CAS replanning. Stale input is not silently refreshed.
 - Queue-required branches continue to refuse direct PR publication. The
-  trusted-local `fg queue land-rebase` command can publish the same inspected
-  series for the exact queue head with its original queue, PR, ref and policy
-  guards. Preparation, inspection, review and rebase-candidate workflow checks
+  trusted-local `fg queue land-rebase` command and separately authorized
+  `POST /api/v1/queues/{number}/land-rebase` HTTP endpoint can publish the same
+  inspected series for the exact queue head with its original queue, PR, ref and
+  policy guards. HTTP requires `queues-land`, the queue-landings deployment
+  switch and the target ref write ceiling. Preparation, inspection, review and rebase-candidate workflow checks
   remain the same; see [queue-head rebase landing](NATIVE_MERGE_QUEUE.md#prepare-and-land-a-complete-rebased-series).
 
 The delivered clients include the trusted-local CLI/native APIs and the
@@ -265,6 +267,7 @@ unchanged.
 Regressions live in `fgit-admission/tests/native_rebase_merge.rs`,
 `fgit-node/tests/native_rebase_merge.rs` (including its queue-head child tests),
 `fgit-node/tests/native_pull_rebase_http.rs`, the path-review verifier tests,
+`fgit-node/tests/queue_landing_http/rebase.rs`,
 CLI parser/receipt tests and `tests/browser/pulls-rebase.test.mjs`. They
 distinguish native validators, file-backed TCP integration and browser
 protocol/DOM peers; authored tests alone do not qualify an executed native gate.
