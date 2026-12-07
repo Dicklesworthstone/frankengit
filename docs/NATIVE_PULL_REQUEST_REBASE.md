@@ -173,8 +173,11 @@ this witness with only a final-tree comparison.
   dropped series refuses instead of claiming a merge with no target movement.
 - Current PR, source, target, policy, checks and reviews are revalidated during
   admission and CAS replanning. Stale input is not silently refreshed.
-- Queue-required branches continue to refuse this direct path. Native queue
-  candidate construction has no rebase profile in this slice.
+- Queue-required branches continue to refuse direct PR publication. The
+  trusted-local `fg queue land-rebase` command can publish the same inspected
+  series for the exact queue head with its original queue, PR, ref and policy
+  guards. Preparation, inspection, review and rebase-candidate workflow checks
+  remain the same; see [queue-head rebase landing](NATIVE_MERGE_QUEUE.md#prepare-and-land-a-complete-rebased-series).
 
 The delivered clients include the trusted-local CLI/native APIs and the
 authenticated HTTP workflow. The PR browser offers **Rebase and merge** with an
@@ -260,7 +263,7 @@ claim promotion. The original bead's remaining acceptance and ownership are
 unchanged.
 
 Regressions live in `fgit-admission/tests/native_rebase_merge.rs`,
-`fgit-node/tests/native_rebase_merge.rs`,
+`fgit-node/tests/native_rebase_merge.rs` (including its queue-head child tests),
 `fgit-node/tests/native_pull_rebase_http.rs`, the path-review verifier tests,
 CLI parser/receipt tests and `tests/browser/pulls-rebase.test.mjs`. They
 distinguish native validators, file-backed TCP integration and browser

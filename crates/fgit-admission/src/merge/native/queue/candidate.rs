@@ -1,4 +1,4 @@
-//! One explicitly reviewed two-parent or squash candidate at the exact canonical
+//! One explicitly reviewed two-parent, squash or rebase candidate at the canonical
 //! queue head. Candidate bytes remain the native merge projection's responsibility;
 //! neither a queue batch identifier nor this command asserts passing checks.
 
@@ -106,6 +106,44 @@ impl QueueSquashLandingCommand {
     }
 }
 
+/// An explicitly selected reviewed linear rebase for one exact queue head.
+/// The native object owner validates every rewritten commit and original source
+/// ancestry; the final candidate commits to the complete inspected series.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueueRebaseLandingCommand {
+    pub number: QueueNumber,
+    pub expected_version: AggregateVersion,
+    pub expected_policy_epoch: PolicyEpoch,
+    pub pull_request: PullRequestNumber,
+    pub expected_pull_request_version: AggregateVersion,
+    pub merge: NativeMerge,
+}
+
+impl QueueRebaseLandingCommand {
+    pub(super) fn intent(&self) -> Result<NativeMergeIntent, AdmissionError> {
+        validate_candidate_coordinates(&self.merge).map_err(unavailable)?;
+        NativeMergeIntent::rebase(
+            self.pull_request,
+            self.expected_pull_request_version,
+            self.merge.clone(),
+        )
+    }
+
+    pub(super) fn guards(&self) -> QueueLandingCommand {
+        QueueLandingCommand {
+            number: self.number,
+            expected_version: self.expected_version,
+            expected_policy_epoch: self.expected_policy_epoch,
+            pull_request: self.pull_request,
+            expected_pull_request_version: self.expected_pull_request_version,
+            source_ref: self.merge.source_ref.clone(),
+            head_tip: self.merge.source_tip,
+            target_ref: self.merge.target_ref.clone(),
+            expected_target_tip: self.merge.target_tip_before,
+        }
+    }
+}
+
 fn validate_candidate_coordinates(merge: &NativeMerge) -> Result<(), RefusalCode> {
     merge.validate().map_err(|_| RefusalCode::EvidenceInvalid)?;
     if merge.source_tip == merge.target_tip_before
@@ -136,6 +174,15 @@ pub fn squash_landing_proposal(
     candidate_proposal(context, Landing::Squash(command))
 }
 
+/// Bind the exact queue and native coordinates to complete-series rebase
+/// validation. Reusing a squash or two-parent key cannot select this method.
+pub fn rebase_landing_proposal(
+    context: &AdmissionContext,
+    command: &QueueRebaseLandingCommand,
+) -> Result<(ForgeEventBatch, SealAttempt), AdmissionError> {
+    candidate_proposal(context, Landing::Rebase(command))
+}
+
 fn candidate_proposal(
     context: &AdmissionContext,
     selection: Landing<'_>,
@@ -143,6 +190,7 @@ fn candidate_proposal(
     let (profile, method): (&[u8], &[u8]) = match selection {
         Landing::Candidate(_) => (b"two-parent-head/v1", b"merge-commit/v1"),
         Landing::Squash(_) => (b"squash-head/v1", b"squash/v1"),
+        Landing::Rebase(_) => (b"rebase-head/v1", b"rebase/v1"),
         Landing::FastForward(_) => return Err(unavailable(RefusalCode::EvidenceInvalid)),
     };
     let command = selection.guards();
@@ -307,6 +355,37 @@ where
     .await
 }
 
+/// Validate the complete rebased series, original source/base histories,
+/// current reviews and workflow checks before one target/PR/queue publication.
+pub async fn admit_rebase_landing_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &QueueRebaseLandingCommand,
+    limits: AdmissionLimits,
+    projection: &P,
+) -> Result<TerminalOutcome, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+{
+    limits.validate()?;
+    let intent = command.intent()?;
+    let (_, attempt) = rebase_landing_proposal(context, command)?;
+    admit_merge_attempt_async(
+        store,
+        cx,
+        context,
+        &intent,
+        &attempt,
+        None,
+        limits,
+        projection,
+        Some(Landing::Rebase(command)),
+    )
+    .await
+}
+
 /// Positive shape validation for the candidate profiles. Actual parent count,
 /// common-base ancestry and object bytes are independently validated by the
 /// selected native method; no event payload can stand in for that work.
@@ -414,6 +493,28 @@ pub(in crate::merge) fn prepare_squash_landing(
     prepare_candidate_selection(
         context,
         Landing::Squash(command),
+        events,
+        closure,
+        tx_id,
+        attempt,
+        basis,
+        resolved,
+    )
+}
+
+pub(in crate::merge) fn prepare_rebase_landing(
+    context: &AdmissionContext,
+    command: &QueueRebaseLandingCommand,
+    events: &ForgeEventBatch,
+    closure: &ValidatedClosure,
+    tx_id: TxId,
+    attempt: &SealAttempt,
+    basis: &PublicationBasis,
+    resolved: &NativeMergeBasis,
+) -> Result<PreparedNativeMerge, RefusalCode> {
+    prepare_candidate_selection(
+        context,
+        Landing::Rebase(command),
         events,
         closure,
         tx_id,

@@ -1,12 +1,14 @@
-//! Authenticated two-parent and squash queue-head publication. Candidate objects
+//! Authenticated two-parent, squash and rebase queue-head publication. Candidate objects
 //! remain privately quarantined until native admission prepares the complete
 //! target/PR/queue transition against one exact authority predecessor.
 
 use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_admission::merge::native::queue::{
-    CandidateLandingReadiness, QueueCandidateLandingCommand, QueueSquashLandingCommand,
-    admit_candidate_landing_async, admit_squash_landing_async, candidate_landing_proposal,
-    inspect_candidate_landing_async, inspect_squash_landing_async, squash_landing_proposal,
+    CandidateLandingReadiness, QueueCandidateLandingCommand, QueueRebaseLandingCommand,
+    QueueSquashLandingCommand, admit_candidate_landing_async, admit_rebase_landing_async,
+    admit_squash_landing_async, candidate_landing_proposal, inspect_candidate_landing_async,
+    inspect_rebase_landing_async, inspect_squash_landing_async, rebase_landing_proposal,
+    squash_landing_proposal,
 };
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{OutcomeLookup, TerminalOutcome};
@@ -28,6 +30,7 @@ use crate::{
 enum QueueCandidatePublication<'a> {
     TwoParent(&'a QueueCandidateLandingCommand),
     Squash(&'a QueueSquashLandingCommand),
+    Rebase(&'a QueueRebaseLandingCommand),
 }
 
 impl<'a> QueueCandidatePublication<'a> {
@@ -35,6 +38,7 @@ impl<'a> QueueCandidatePublication<'a> {
         match self {
             Self::TwoParent(command) => &command.merge,
             Self::Squash(command) => &command.merge,
+            Self::Rebase(command) => &command.merge,
         }
     }
 }
@@ -79,6 +83,23 @@ impl OneNode {
             request,
             session,
             QueueCandidatePublication::Squash(command),
+        )
+        .await
+    }
+
+    /// Observe an explicitly selected complete rebase series using the same
+    /// native queue, object, review and check validation as actual publication.
+    /// This read never seals a key or converts an observation into permission.
+    pub async fn inspect_queue_head_rebase_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &QueueRebaseLandingCommand,
+    ) -> Result<CandidateLandingReadiness, NodeWorkspaceRefusal> {
+        self.inspect_queue_candidate_in(
+            request,
+            session,
+            QueueCandidatePublication::Rebase(command),
         )
         .await
     }
@@ -130,6 +151,16 @@ impl OneNode {
             }
             QueueCandidatePublication::Squash(command) => {
                 Box::pin(inspect_squash_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    &projection,
+                ))
+                .await
+            }
+            QueueCandidatePublication::Rebase(command) => {
+                Box::pin(inspect_rebase_landing_async(
                     &self.authority,
                     request.authority(),
                     &context,
@@ -194,6 +225,32 @@ impl OneNode {
         .await
     }
 
+    /// Land the exact queue head with a fully inspected linear rebase bundle.
+    /// Every original and rewritten commit remains subject to native bounded
+    /// validation, current authentication, reviews and required workflow checks.
+    /// One authority decision moves only the target and publishes the existing
+    /// PR merge and queue completion events; the source branch is unchanged.
+    ///
+    /// Decided retries recover before quota or bundle intake. An identical
+    /// retry may omit the bundle bytes after its original terminal is durable.
+    pub async fn receive_queue_rebase_bundle_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &QueueRebaseLandingCommand,
+        input: &[u8],
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeWorkspaceRefusal> {
+        self.receive_queue_candidate_bundle_in(
+            request,
+            session,
+            QueueCandidatePublication::Rebase(command),
+            input,
+            limits,
+        )
+        .await
+    }
+
     async fn receive_queue_candidate_bundle_in(
         &self,
         request: &NodeRequestContext,
@@ -221,6 +278,9 @@ impl OneNode {
             }
             QueueCandidatePublication::Squash(command) => {
                 squash_landing_proposal(&context, command)
+            }
+            QueueCandidatePublication::Rebase(command) => {
+                rebase_landing_proposal(&context, command)
             }
         }
         .map_err(map_admission)?;
@@ -295,6 +355,17 @@ impl OneNode {
             }
             QueueCandidatePublication::Squash(command) => {
                 Box::pin(admit_squash_landing_async(
+                    &self.authority,
+                    request.authority(),
+                    &context,
+                    command,
+                    limits,
+                    &projection,
+                ))
+                .await
+            }
+            QueueCandidatePublication::Rebase(command) => {
+                Box::pin(admit_rebase_landing_async(
                     &self.authority,
                     request.authority(),
                     &context,

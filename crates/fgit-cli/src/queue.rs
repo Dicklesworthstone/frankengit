@@ -66,6 +66,15 @@ usage: fg queue <land-candidate|land-squash> <storage-root> <tenant-id> <reposit
   --merge-base <oid> --expected-commit <reviewed-oid> --bundle <candidate-file>
   [--object-format sha1|sha256]
 
+usage: fg queue land-rebase <storage-root> <tenant-id> <repository-id> <queue-number>
+  --trusted-local --principal <id> --expected-incarnation <id> --idempotency-key <key>
+  --expected-version <positive-version> --expected-policy-epoch <positive-epoch>
+  --pull-request <number> --expected-pull-version <positive-version>
+  --source-ref <refs/heads/source> --target-ref <refs/heads/target>
+  --expected-source-tip <oid> --expected-target-tip <oid>
+  --merge-base <oid> --expected-commit <reviewed-rebased-tip>
+  [--bundle <candidate-file>] [--object-format sha1|sha256]
+
 Queue numbers and target branches remain bound after their first enqueue.
 Enqueue checks the current open PR, exact PR version and both compared branch tips.
 Higher priorities enter first; equal priorities enter FIFO. Reorder preserves its explicit order.
@@ -87,6 +96,10 @@ not publish repository state. Land-candidate validates a two-parent commit; land
 validates a single-parent candidate whose parent is the exact target tip. Both require exact
 candidate evidence before atomically moving the target, merging the PR and completing the
 queue head. The command fixes the sealed method; there is no method fallback.
+Land-rebase validates the complete linear series prepared by fg pr prepare-rebase. Each
+rewritten commit and its exact candidate evidence are checked before the same atomic queue
+publication. The original source branch is unchanged. Its first attempt requires --bundle;
+an identical decided retry may omit --bundle to recover without the old file.
 This is a trusted local operator interface. It does not authenticate a remote user.
 Exit 0: committed/read/prepared; 3: canonical refusal; 4: queue absent;
 5: preparation conflicts; 2: input/infrastructure/output error.";
@@ -111,6 +124,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     | "prepare"
                     | "land-candidate"
                     | "land-squash"
+                    | "land-rebase"
             ))
     {
         write_read(out, USAGE)?;
@@ -141,6 +155,10 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         Operation::LandCandidate { bundle, .. } | Operation::LandSquash { bundle, .. } => Some(
             crate::publication_support::read_bundle(bundle, candidate::MAX_BUNDLE_BYTES)?,
         ),
+        Operation::LandRebase { bundle, .. } => bundle
+            .as_ref()
+            .map(|path| crate::publication_support::read_bundle(path, candidate::MAX_BUNDLE_BYTES))
+            .transpose()?,
         _ => None,
     };
     let mut configuration =
@@ -259,6 +277,27 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     Err(service) => format!("{error}; service intake also refused: {service}"),
                 })
         }
+        Operation::LandRebase {
+            principal,
+            key,
+            command,
+            ..
+        } => {
+            let session = LoopbackReceiveSession::authenticated(*principal, key.clone());
+            node.runtime()
+                .block_on(node.receive_queue_rebase_bundle_in(
+                    &request,
+                    &session,
+                    command,
+                    bundle.as_deref().unwrap_or_default(),
+                    Default::default(),
+                ))
+                .map(|(tx, outcome)| Completed::Mutation(tx, outcome))
+                .map_err(|error| match service {
+                    Ok(()) => error.to_string(),
+                    Err(service) => format!("{error}; service intake also refused: {service}"),
+                })
+        }
         Operation::Prepare(preparation) => service.and_then(|()| {
             node.runtime()
                 .block_on(node.prepare_queue_head_bundle_with_options_in(
@@ -363,6 +402,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                     | Operation::Land { .. }
                     | Operation::LandCandidate { .. }
                     | Operation::LandSquash { .. }
+                    | Operation::LandRebase { .. }
             ) {
                 Err(format!(
                     "no terminal queue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover with fg outcome using the same principal and key, or retry the identical command, incarnation, versions, tips and PR metadata. Do not replace the key or refresh the expected versions"

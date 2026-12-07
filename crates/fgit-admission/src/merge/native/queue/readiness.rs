@@ -9,7 +9,9 @@ use super::super::{
     NativeMergeProjection, PreparationFailure, prepare_merge_attempt_at, unavailable,
     validate_prepared,
 };
-use super::{Landing, QueueCandidateLandingCommand, QueueSquashLandingCommand};
+use super::{
+    Landing, QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
+};
 use crate::{AdmissionContext, AdmissionError, ProjectionFailure};
 
 /// The complete landing preparation's observation at one authenticated head.
@@ -68,6 +70,23 @@ where
     P: NativeMergeProjection<S> + ?Sized,
 {
     inspect_landing_async(store, cx, context, Landing::Squash(command), projection).await
+}
+
+/// Inspect complete-series rebase landing with the same queue and native
+/// validation as publication, without reserving the original request key.
+/// Candidate observations cannot substitute for a later admission recheck.
+pub async fn inspect_rebase_landing_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &QueueRebaseLandingCommand,
+    projection: &P,
+) -> Result<CandidateLandingReadiness, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+{
+    inspect_landing_async(store, cx, context, Landing::Rebase(command), projection).await
 }
 
 async fn inspect_landing_async<S, P>(
