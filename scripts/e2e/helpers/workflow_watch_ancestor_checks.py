@@ -39,7 +39,7 @@ class Campaign:
         return [json.loads(line) for line in self.invoke(label, arguments, code).splitlines()]
 
 
-def fixture(path, algorithm, effects):
+def fixture(path, algorithm, effects, event="push"):
     (path / "refs/heads").mkdir(parents=True)
     (path / "HEAD").write_text(f"ref: {TARGET}\n")
     (path / "config").write_text(
@@ -54,7 +54,7 @@ def fixture(path, algorithm, effects):
         destination.write_bytes(zlib.compress(f"{kind} {len(body)}\0".encode() + body))
         return oid
 
-    workflow = ("name: ordered-ancestor\non: push\njobs:\n  build:\n"
+    workflow = (f"name: ordered-ancestor\non: {event}\njobs:\n  build:\n"
                 "    runs-on: fgit-trusted-local\n    steps:\n"
                 f"      - run: cat ci/input.txt >> {shlex.quote(str(effects))}\n").encode()
     script = store("blob", workflow)
@@ -72,12 +72,13 @@ def fixture(path, algorithm, effects):
     return base, tips
 
 
-def run(campaign, algorithm):
+def run(campaign, algorithm, pull_request=False):
     home = campaign.root / algorithm
     home.mkdir()
     node, source, runs, effects = (home / name for name in ("node", "source", "runs", "effects"))
     runs.mkdir(mode=0o700)
-    base, (anchor, first, second) = fixture(source, algorithm, effects)
+    base, (anchor, first, second) = fixture(
+        source, algorithm, effects, "pull_request" if pull_request else "push")
     scope = [node, TENANT, REPOSITORY]
     campaign.invoke("init", ["init", *scope, algorithm])
     campaign.invoke("import", ["import", *scope, PRINCIPAL, "ancestor-watch-fixture", source])
@@ -88,6 +89,17 @@ def run(campaign, algorithm):
              "--input", "ci", "--run-parent", runs, "--object-format", algorithm,
              "--ordered-branch-updates", "--publish-checks", "--principal-id", PRINCIPAL,
              "--expected-incarnation", header[3], "--allow-ancestor-checks"]
+
+    def transition(action, previous, source_tip, label):
+        campaign.invoke(label, ["pr", action, *scope, "7", "--trusted-local", "--principal",
+            PRINCIPAL, "--idempotency-key", label, "--expected-version", str(previous),
+            "--source-ref", SOURCE, "--target-ref", TARGET, "--expected-source", source_tip,
+            "--expected-target", base, "--title", "Current source checks",
+            "--body", "Old checks remain historical", "--object-format", algorithm])
+
+    if pull_request:
+        transition("open", 0, anchor, "initial-pr")
+        watch.extend(["--pull-request", "7"])
     initial = campaign.rows("publish-anchor", watch)
     assert initial[-1]["dispatched"] == initial[-1]["committed_check_decisions"] == 1
     assert effects.read_text() == "anchor\n"
@@ -97,11 +109,9 @@ def run(campaign, algorithm):
             "--principal", PRINCIPAL, "--idempotency-key", f"offline-{index}", "--ref", SOURCE,
             "--expected-tip", old, "--target", new, "--object-format", algorithm])
         assert receipt["command_committed"]
-    campaign.invoke("current-pr", ["pr", "open", *scope, "7", "--trusted-local", "--principal",
-        PRINCIPAL, "--idempotency-key", "current-pr", "--expected-version", "0", "--source-ref",
-        SOURCE, "--target-ref", TARGET, "--expected-source", second, "--expected-target", base,
-        "--title", "Current source checks", "--body", "Old checks remain historical",
-        "--object-format", algorithm])
+    # Refresh PR metadata after both source changes. In PR mode the cursor must
+    # still remember the settled source batch across that version change.
+    transition("update" if pull_request else "open", 1 if pull_request else 0, second, "current-pr")
     position = ["pr", "list", *scope, "--trusted-local", "--object-format", algorithm]
     before = campaign.invoke("before-mode-change", position)
     default = [value for value in watch if value != "--allow-ancestor-checks"]
@@ -120,6 +130,11 @@ def run(campaign, algorithm):
     assert summary["check_source_policy"] == "reachable_branch_ancestor"
     polls = [row["poll"] for row in caught if row["type"] == "workflow_watch_poll"]
     assert [poll["event"]["commit"] for poll in polls] == [first, second]
+    if pull_request:
+        assert all(poll["event"]["pull_request"]["number"] == "7"
+                   and poll["event"]["pull_request"]["version"] == "2"
+                   and poll["event"]["pull_request"]["recorded_source_commit"] == second
+                   for poll in polls)
     manifests = [row for row in caught if row["type"] == "workflow_check_set"]
     assert len(manifests) == 2
     assert all(row["source_policy"] == "reachable_branch_ancestor" for row in manifests)
@@ -157,17 +172,21 @@ def run(campaign, algorithm):
     assert repeated[-1]["dispatched"] == repeated[-1]["committed_check_decisions"] == 0
     assert campaign.invoke("after-repeat", position) == before
     assert effects.read_text() == "anchor\nfirst\nsecond\n"
-    return {"format": algorithm, "case": "ordered-ancestor-checks", "first": first, "second": second,
+    return {"format": algorithm,
+            "case": "ordered-pr-ancestor-checks" if pull_request else "ordered-ancestor-checks",
+            "first": first, "second": second,
             "historical_check": checks[0]["check_id"], "current_check": checks[1]["check_id"],
             "mode_change_refused_before_execution": True, "original_decision_recovered": True,
             "reexecution_count": 0, "current_pr_excludes_ancestor_check": True}
 
 
 if __name__ == "__main__":
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "pull-request"):
+        raise SystemExit("usage: workflow_watch_ancestor_checks.py FG OUTPUT [pull-request]")
     campaign = Campaign(sys.argv[1], Path(sys.argv[2]))
     results = []
     for algorithm in ("sha1", "sha256"):
-        result = run(campaign, algorithm)
+        result = run(campaign, algorithm, pull_request=len(sys.argv) == 4)
         results.append(result)
         print(json.dumps(result), flush=True)
     (campaign.root / "results.json").write_text(json.dumps(results, indent=2) + "\n")

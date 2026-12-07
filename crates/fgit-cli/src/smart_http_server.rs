@@ -112,8 +112,9 @@ by default. Use --workflow-ref-hex for exact branch or tag bytes instead of
 --expected-incarnation. Workflow file/log capture requires --artifact-root. Readiness
 follows exclusive workflow custody; execution begins after readiness is flushed.
 --workflow-ordered-branch-updates replays reachable branch changes after settlement.
-It requires a plain branch. An explicit check publisher still uses the current-tip
-guard, and refusals for superseded results count as non-green.
+It accepts a plain branch or one explicit --workflow-pull-request source head.
+Collections, merge candidates and queues remain excluded. An explicit check publisher
+still uses the current-tip guard, and refusals for superseded results count as non-green.
 Add --workflow-allow-ancestor-checks with ordered updates and an explicit publisher
 to publish historical results while their executed commit remains a verified
 ancestor of that same visible branch. Older results cannot satisfy a newer

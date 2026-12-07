@@ -128,6 +128,34 @@ impl OneNode {
         publisher: PrincipalId,
         observe: impl FnMut(&str) -> Result<(), String>,
     ) -> TrustedRefCheckPublication {
+        self.publish_trusted_pull_request_workflow_checks_with_source_policy_in(
+            request,
+            reference,
+            number,
+            directory,
+            parent,
+            publisher,
+            WorkflowCheckSourcePolicy::CurrentTip,
+            observe,
+        )
+        .await
+    }
+
+    /// Report original PR-head executions under an explicitly bound source
+    /// policy. Ancestor publication retains ordered source custody and proves
+    /// the exact original commit from the same currently visible branch at
+    /// ordinary admission. It never supplies check credit for a newer PR tip.
+    pub async fn publish_trusted_pull_request_workflow_checks_with_source_policy_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        number: u64,
+        directory: &[u8],
+        parent: &Path,
+        publisher: PrincipalId,
+        source_policy: WorkflowCheckSourcePolicy,
+        observe: impl FnMut(&str) -> Result<(), String>,
+    ) -> TrustedRefCheckPublication {
         self.publish_selected_workflow_checks_in(
             request,
             reference,
@@ -137,7 +165,7 @@ impl OneNode {
             Some(number),
             None,
             None,
-            WorkflowCheckSourcePolicy::CurrentTip,
+            source_policy,
             None,
             observe,
         )

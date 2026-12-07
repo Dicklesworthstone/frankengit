@@ -147,8 +147,9 @@ between polls, the native workflow limits, and the configured command deadline.
 
 ### Ordered branch execution after a restart
 
-Add `--ordered-branch-updates` to a trusted local branch watch. Keep its run
-parent and the same branch and workflow directory across restarts. The first
+Add `--ordered-branch-updates` to a trusted local branch watch or to one
+explicit `--pull-request NUMBER` source-head watch. Keep its run parent, branch,
+workflow directory and PR selection across restarts. The first
 poll starts at the latest change. Later polls authenticate history to the
 nearest settled change and execute one pending commit per poll, oldest first.
 The existing scope and decision batch still identify each execution. A failed
@@ -179,12 +180,45 @@ retains its original execution. To report those older executions while their
 commits remain reachable from the same visible branch, also select
 `--allow-ancestor-checks`. This option requires `--ordered-branch-updates`,
 `--publish-checks`, `--principal-id` and `--expected-incarnation`; it is available
-only for a plain branch watch. Select the source policy when first configuring
+for a plain branch or one explicit PR source-head watch. Select the source policy when first configuring
 the scope's check publisher and retain it on restart. An established publisher
 cannot switch policies by adding or removing the flag. See
 [historical check publication](NATIVE_WATCH_CHECK_PUBLICATION.md#historical-checks-for-ordered-branch-replay)
 for the bounded ancestry proof, exact-commit check identity and retry contract.
-PR, queue and tag selection use their own profiles.
+PR collections, merge candidates, queues and tags cannot select ordered replay.
+
+#### Ordered PR source changes
+
+```sh
+fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/topic \
+  --trusted-local --pull-request 7 --workflow ci --input ci \
+  --run-parent /private/pr-runs --ordered-branch-updates \
+  --polls 100 --interval-ms 1000
+```
+
+The PR must currently be open, retain the selected source branch, and have a
+visible current target. Each replay executes the original source commit's
+workflow and inputs against that current PR selection. The target branch and
+metadata come from the same authenticated head used for source selection;
+this does not replay historical PR lifecycle events or construct merge
+candidates. Closing or hiding the PR suppresses new execution while preserving
+original execution and publication custody.
+
+The cursor binds each original settled source batch and native commit, so a
+PR metadata refresh or target movement cannot skip pending source changes.
+After catching up, a metadata or target change retains the ordinary behavior
+of checking the current source once under its new PR event identity. Enabling
+ordered replay in an existing latest-only scope begins after its most recent
+settled source change; it does not infer executions for earlier skipped work.
+Original event metadata and check-source handoffs must remain intact. Missing,
+altered or out-of-scope records refuse replay instead of creating a new
+baseline. One poll bounds this metadata to 8 MiB across the existing retained
+event limit.
+
+Use the explicit publisher options above with `--allow-ancestor-checks` to
+publish checks for reachable historical sources. Each check still names its
+original executed commit; it cannot satisfy a newer PR source tip's required
+checks. Existing current-tip publishers cannot change policy on restart.
 
 ### Continuous service
 

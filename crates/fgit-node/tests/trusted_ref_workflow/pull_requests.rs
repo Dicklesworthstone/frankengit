@@ -89,6 +89,8 @@ macro_rules! pr_report {
     }};
 }
 
+mod ordered;
+
 #[test]
 fn open_pr_and_current_source_target_changes_run_once_without_metadata_refresh() {
     for fmt in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

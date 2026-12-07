@@ -600,6 +600,29 @@ fn check_reporting_requires_explicit_opt_in_publisher_and_incarnation_together()
 }
 
 #[test]
+fn ordered_pull_request_watch_accepts_one_source_head_without_implicit_publication() {
+    let mut arguments = args();
+    arguments.extend([
+        "--ordered-branch-updates".into(),
+        "--pull-request".into(),
+        "7".into(),
+    ]);
+    let selected = options(&arguments).unwrap();
+    assert_eq!(selected.pull_request, Some(7));
+    assert!(selected.ordered_branch_updates);
+    assert!(selected.publisher.is_none());
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::CurrentTip
+    );
+    let mut tag = arguments.clone();
+    tag[4] = "refs/tags/release".into();
+    assert!(options(&tag).is_err());
+    arguments.push("--ordered-branch-updates".into());
+    assert!(options(&arguments).is_err());
+}
+
+#[test]
 fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_policy() {
     assert_eq!(
         options(&args()).unwrap().check_source_policy,
@@ -625,6 +648,15 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
         WorkflowCheckSourcePolicy::ReachableBranchAncestor
     );
     assert!(selected.ordered_branch_updates && selected.publisher.is_some());
+    let mut pull_request = complete.clone();
+    pull_request.extend(["--pull-request".into(), "7".into()]);
+    let selected = options(&pull_request).unwrap();
+    assert_eq!(selected.pull_request, Some(7));
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor
+    );
+    assert!(selected.ordered_branch_updates && selected.publisher.is_some());
     for (flag, count) in [
         ("--ordered-branch-updates", 1),
         ("--publish-checks", 1),
@@ -642,7 +674,6 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
     for suffix in [
         vec!["--allow-ancestor-checks".to_owned()],
         vec!["false".to_owned()],
-        vec!["--pull-request".to_owned(), "7".to_owned()],
         vec!["--merge-queue".to_owned(), "7".to_owned()],
     ] {
         assert!(options(&[complete.clone(), suffix].concat()).is_err());
@@ -659,7 +690,7 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
         "--allow-ancestor-checks".into(),
     ]);
     assert!(options(&candidate).is_err());
-    let mut raw = complete;
+    let mut raw = pull_request;
     raw[4] = "726566732f68656164732f746f7069632dff".into();
     raw.push("--ref-hex".into());
     let selected = options(&raw).unwrap();

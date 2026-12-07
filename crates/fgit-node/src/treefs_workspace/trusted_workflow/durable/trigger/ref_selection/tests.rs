@@ -56,7 +56,7 @@ fn ordered_selection_replays_first_unsettled_batch_and_refuses_missing_anchor() 
                 child,
                 bound,
                 &|| false,
-                Some(&move |batch| Some(batch) == anchor),
+                Some(&move |batch, _| Some(batch) == anchor),
             ))
         };
         let bound = fgit_authority::MAX_REPLAY_BATCHES;

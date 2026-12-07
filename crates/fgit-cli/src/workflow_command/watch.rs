@@ -45,8 +45,10 @@ Canonical import, receive and merge ref changes qualify. Intermediate tips misse
 between polls are coalesced. Unrelated forge updates do not create a new event.
 --ordered-branch-updates instead resumes from the latest settled branch event
 and executes one retained, currently reachable branch transition in order per
-poll. It runs locally and retains results in the run parent. This option requires
-a plain branch. With --publish-checks the normal current-tip guard applies.
+poll. It runs locally and retains results in the run parent. This option accepts
+a plain branch or --pull-request source-head watch. A PR must still be open and
+match the selected source branch; collections, merge candidates and queues are
+not ordered by this option. With --publish-checks the normal current-tip guard applies.
 Superseded results receive a canonical refusal, which counts as non-green.
 Add --allow-ancestor-checks with --ordered-branch-updates and --publish-checks
 to publish a settled result while its original executed commit remains a verified
@@ -297,10 +299,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         return Err("watch requires an explicit branch or tag ref".into());
     }
     let merge_candidate = crate::workflow_merge_watch::parse(&merge_fields)?;
-    if ordered_branch_updates
-        && (!branch || pull_request.is_some() || merge_queue.is_some() || merge_candidate.is_some())
-    {
-        return Err("--ordered-branch-updates requires a plain branch watch".into());
+    if ordered_branch_updates && (!branch || merge_queue.is_some() || merge_candidate.is_some()) {
+        return Err(
+            "--ordered-branch-updates requires a branch or a single PR source head and excludes merge candidates and queues"
+                .into(),
+        );
     }
     if tag
         && (publish
@@ -653,6 +656,19 @@ fn poll_once(
                     )
                     .await
                 }
+                (Some(number), None) if options.ordered_branch_updates => {
+                    node.poll_ordered_trusted_pull_request_workflows_in(
+                        request,
+                        &opt.reference,
+                        number,
+                        &opt.workflow,
+                        &opt.parent,
+                        &opt.inputs,
+                        Default::default(),
+                        config,
+                    )
+                    .await
+                }
                 (Some(number), None) => {
                     node.poll_trusted_pull_request_workflows_in(
                         request,
@@ -980,13 +996,14 @@ fn publish_pending(
                 .await
             }
             (Some(number), None) => {
-                node.publish_trusted_pull_request_workflow_checks_in(
+                node.publish_trusted_pull_request_workflow_checks_with_source_policy_in(
                     request,
                     &options.reference,
                     number,
                     &options.workflow,
                     &options.parent,
                     publisher,
+                    source_policy,
                     observe,
                 )
                 .await

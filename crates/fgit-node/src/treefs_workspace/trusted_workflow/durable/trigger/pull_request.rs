@@ -5,8 +5,11 @@ use super::{
     cancellation, commitment, hex, invalid, invalid_owned, reporting,
 };
 use fgit_forge::event::{ForgeEventPayload, pull_request::PullRequestAction};
-use fgit_types::PolicyEpoch;
+use fgit_types::{PolicyEpoch, RepositoryDecisionBatchId};
 use fgit_wire::visibility::RefVisibility;
+
+mod ordered;
+pub(super) use ordered::SettledSources;
 
 #[derive(Debug)]
 pub(super) struct PullSelection {
@@ -28,17 +31,14 @@ impl PullSelection {
     }
 
     pub(super) fn event_id(&self, scope: &[u8; 32], source: &Selected) -> [u8; 32] {
-        let batch = source.batch.as_internal_object_id();
-        commitment(&[
-            b"frankengit/pull-request-workflow-event/v1",
+        source_event_id(
             scope,
-            &self.number.to_be_bytes(),
-            &self.version.to_be_bytes(),
-            &batch.algorithm().code_point().to_be_bytes(),
-            batch.digest().as_bytes(),
-            self.target.as_bytes(),
-            self.target_commit.as_bytes(),
-        ])
+            self.number,
+            self.version,
+            source.batch,
+            &self.target,
+            self.target_commit,
+        )
     }
     pub(super) fn to_json(&self, synthetic_merge: bool) -> String {
         format!(
@@ -57,6 +57,27 @@ impl PullSelection {
             synthetic_merge,
         )
     }
+}
+
+fn source_event_id(
+    scope: &[u8; 32],
+    number: u64,
+    version: u64,
+    batch: RepositoryDecisionBatchId,
+    target: &RefName,
+    target_commit: GitOid,
+) -> [u8; 32] {
+    let batch = batch.as_internal_object_id();
+    commitment(&[
+        b"frankengit/pull-request-workflow-event/v1",
+        scope,
+        &number.to_be_bytes(),
+        &version.to_be_bytes(),
+        &batch.algorithm().code_point().to_be_bytes(),
+        batch.digest().as_bytes(),
+        target.as_bytes(),
+        target_commit.as_bytes(),
+    ])
 }
 
 pub(super) fn scope(
@@ -119,6 +140,53 @@ impl OneNode {
         reference: &RefName,
         number: u64,
     ) -> Result<Selection, TrustedWorkflowFailure> {
+        self.select_pull_request_workflow_event_with_history(request, reference, number, None)
+            .await
+    }
+
+    /// Execute pending source-branch transitions for one currently open native
+    /// PR, oldest first after the latest verified original settlement. The
+    /// first poll starts at the latest source tip. Every older source must
+    /// remain reachable from that same current visible branch.
+    ///
+    /// PR metadata and the visible target are selected at the current pinned
+    /// head; this is not historical PR lifecycle or merge-candidate replay.
+    /// Metadata changes cannot discard a pending source transition. Original
+    /// event identities, process custody, and check publication stay intact.
+    pub async fn poll_ordered_trusted_pull_request_workflows_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        number: u64,
+        directory: &[u8],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        limits: WorkflowLimits,
+        artifacts: Option<&TrustedWorkflowArtifactConfig>,
+    ) -> Result<TrustedRefWorkflowPoll, TrustedWorkflowFailure> {
+        self.poll_selected_workflows_in(
+            request,
+            reference,
+            directory,
+            parent,
+            read_prefixes,
+            limits,
+            artifacts,
+            Some(number),
+            None,
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub(super) async fn select_pull_request_workflow_event_with_history(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        number: u64,
+        settled: Option<&(dyn Fn(RepositoryDecisionBatchId, GitOid) -> bool + Sync)>,
+    ) -> Result<Selection, TrustedWorkflowFailure> {
         let after = number
             .checked_sub(1)
             .ok_or_else(|| invalid("pull-request number must be positive"))?;
@@ -170,7 +238,7 @@ impl OneNode {
             return Ok(Selection::Absent);
         };
         let selected = self
-            .select_ref_workflow_event(request, reference, None)
+            .select_ref_workflow_event(request, reference, settled)
             .await?;
         let Selection::Ready(mut selected) = selected else {
             return Ok(selected);

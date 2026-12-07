@@ -54,7 +54,7 @@ pub(super) fn dispatch(
     let profile = text(event, "profile")?;
     let (trigger, candidate) = match profile {
         "latest-canonical-ref-update-v1" => ("push", false),
-        "ordered-canonical-branch-update-v1" => {
+        "ordered-canonical-branch-update-v1" | "ordered-canonical-pull-request-head-v1" => {
             let tip = GitOid::from_hex(node.object_format(), text(event, "observed_ref_tip")?)
                 .map_err(|_| invalid("invalid observed branch tip"))?;
             if !reference.as_bytes().starts_with(b"refs/heads/")
@@ -63,7 +63,14 @@ pub(super) fn dispatch(
             {
                 return Err(invalid("invalid ordered branch settlement"));
             }
-            ("push", false)
+            (
+                if profile == "ordered-canonical-pull-request-head-v1" {
+                    "pull_request"
+                } else {
+                    "push"
+                },
+                false,
+            )
         }
         "latest-canonical-tag-update-v1" => {
             if !reference.as_bytes().starts_with(b"refs/tags/") {
@@ -137,7 +144,10 @@ pub(super) fn dispatch(
     } else if plan.contains_key("source_tag_tip") {
         return Err(invalid("non-tag watch dispatch contains a tag tip"));
     }
-    if profile == "ordered-canonical-branch-update-v1" {
+    if matches!(
+        profile,
+        "ordered-canonical-branch-update-v1" | "ordered-canonical-pull-request-head-v1"
+    ) {
         equal_text(plan, "source_head", text(event, "observed_head")?)?;
     }
     if plan.contains_key("candidate")
@@ -163,7 +173,10 @@ pub(super) fn dispatch(
         (true, Some(refusal))
             if matches!(
                 profile,
-                "latest-canonical-ref-update-v1" | "ordered-canonical-branch-update-v1"
+                "latest-canonical-ref-update-v1"
+                    | "ordered-canonical-branch-update-v1"
+                    | "latest-canonical-pull-request-head-v1"
+                    | "ordered-canonical-pull-request-head-v1"
             ) && reference.as_bytes().starts_with(b"refs/heads/")
                 && definitions.is_empty() =>
         {
