@@ -306,6 +306,20 @@ function protectionRefPolicy(value) {
   if (!value.frame_hex.length) fail('Empty repository ref policy frame.');
   return { snapshot_id: id, profile: value.profile, mode: value.mode, frame_hex: value.frame_hex };
 }
+const MERGE_METHODS = ['merge', 'squash', 'rebase', 'fast_forward'];
+function protectionMergeMethods(value) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MERGE_METHODS.length) fail('Allowed merge methods must be a nonempty subset of merge, squash, rebase, fast_forward.');
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || !MERGE_METHODS.includes(item) || seen.has(item)) fail('Invalid or duplicate allowed merge method.');
+    seen.add(item);
+  }
+  return MERGE_METHODS.filter(method => seen.has(method));
+}
+function protectionApprovalSurvival(value) {
+  if (value !== 'exact_candidate' && value !== 'unchanged_diff') fail('Approval survival must be exact_candidate or unchanged_diff.');
+  return value;
+}
 export function protectionPolicy(value) {
   protectionFields(value, ['administrators', 'branches', ...(Object.hasOwn(value, 'ref_policy') ? ['ref_policy'] : [])]);
   if (!Array.isArray(value.branches) || value.branches.length > 64) fail('Select at most 64 protected branches.');
@@ -314,14 +328,20 @@ export function protectionPolicy(value) {
       ...(Object.hasOwn(row, 'required_candidate_checks') ? ['required_candidate_checks'] : []),
       ...(Object.hasOwn(row, 'path_reviews') ? ['path_reviews'] : []),
       ...(Object.hasOwn(row, 'required_approvals') ? ['required_approvals'] : []),
-      ...(Object.hasOwn(row, 'require_merge_queue') ? ['require_merge_queue'] : [])]);
+      ...(Object.hasOwn(row, 'require_merge_queue') ? ['require_merge_queue'] : []),
+      ...(Object.hasOwn(row, 'allowed_merge_methods') ? ['allowed_merge_methods'] : []),
+      ...(Object.hasOwn(row, 'approval_survival') ? ['approval_survival'] : [])]);
     const requireQueue = Object.hasOwn(row, 'require_merge_queue') ? row.require_merge_queue : false;
     if (typeof requireQueue !== 'boolean') fail('Merge queue requirement must be a boolean.');
     const checks = protectionChecks(Object.hasOwn(row, 'required_checks') ? row.required_checks : []);
     const candidateChecks = protectionChecks(Object.hasOwn(row, 'required_candidate_checks') ? row.required_candidate_checks : [], true);
     const pathReviews = protectionPathReviews(Object.hasOwn(row, 'path_reviews') ? row.path_reviews : []);
+    const mergeMethods = Object.hasOwn(row, 'allowed_merge_methods') ? protectionMergeMethods(row.allowed_merge_methods) : MERGE_METHODS;
+    const survival = Object.hasOwn(row, 'approval_survival') ? protectionApprovalSurvival(row.approval_survival) : 'exact_candidate';
+    const restrictedMethods = mergeMethods.length < MERGE_METHODS.length;
     if (checks.length + candidateChecks.length > 32) fail('Select at most 32 ordinary and candidate workflow checks combined.');
-    const reviewers = protectionPeople(row.required_reviewers, checks.length > 0 || candidateChecks.length > 0 || pathReviews.length > 0 || requireQueue);
+    const reviewers = protectionPeople(row.required_reviewers, checks.length > 0 || candidateChecks.length > 0 || pathReviews.length > 0 || requireQueue || restrictedMethods);
+    if (survival === 'unchanged_diff' && reviewers.length === 0 && pathReviews.length === 0) fail('Unchanged-diff approval survival requires branch or path reviewers.');
     const approvals = Object.hasOwn(row, 'required_approvals') ? row.required_approvals : reviewers.length;
     if (!Number.isSafeInteger(approvals) || Object.is(approvals, -0) || approvals < (reviewers.length ? 1 : 0) ||
         approvals > reviewers.length) fail('Required approvals must be 1 through the number of eligible reviewers, or 0 for a check-only or queue-only branch.');
@@ -332,7 +352,9 @@ export function protectionPolicy(value) {
       ...(candidateChecks.length ? { required_candidate_checks: candidateChecks } : {}),
       ...(pathReviews.length ? { path_reviews: pathReviews } : {}),
       ...(approvals !== reviewers.length ? { required_approvals: approvals } : {}),
-      ...(requireQueue ? { require_merge_queue: true } : {}) };
+      ...(requireQueue ? { require_merge_queue: true } : {}),
+      ...(restrictedMethods ? { allowed_merge_methods: mergeMethods } : {}),
+      ...(survival !== 'exact_candidate' ? { approval_survival: survival } : {}) };
   }).sort((a, b) => a.reference_hex < b.reference_hex ? -1 : a.reference_hex > b.reference_hex ? 1 : 0);
   if (new Set(branches.map(row => row.reference_hex)).size !== branches.length) fail('Duplicate protected branch.');
   const paths = branches.flatMap(branch => branch.path_reviews ?? []);
@@ -384,13 +406,21 @@ export function protectionChanges(before, after) {
       (Object.hasOwn(old.get(name) ?? {}, 'required_approvals') || Object.hasOwn(next.get(name) ?? {}, 'required_approvals'));
     const oldQueue = old.get(name)?.require_merge_queue ?? false, nextQueue = next.get(name)?.require_merge_queue ?? false;
     const queueChanged = oldQueue !== nextQueue;
-    if (added.length || removed.length || checksAdded.length || checksRemoved.length || candidateChecksAdded.length || candidateChecksRemoved.length || pathsAdded.length || pathsRemoved.length || quorumChanged || queueChanged) branches.push({ reference_hex: name,
+    const oldMethods = old.get(name)?.allowed_merge_methods ?? MERGE_METHODS;
+    const nextMethods = next.get(name)?.allowed_merge_methods ?? MERGE_METHODS;
+    const methodsChanged = JSON.stringify(oldMethods) !== JSON.stringify(nextMethods);
+    const oldSurvival = old.get(name)?.approval_survival ?? 'exact_candidate';
+    const nextSurvival = next.get(name)?.approval_survival ?? 'exact_candidate';
+    const survivalChanged = oldSurvival !== nextSurvival;
+    if (added.length || removed.length || checksAdded.length || checksRemoved.length || candidateChecksAdded.length || candidateChecksRemoved.length || pathsAdded.length || pathsRemoved.length || quorumChanged || queueChanged || methodsChanged || survivalChanged) branches.push({ reference_hex: name,
       change: !old.has(name) ? 'added' : !next.has(name) ? 'removed' : 'updated', added, removed,
       ...(checksAdded.length || checksRemoved.length ? { checks_added: checksAdded, checks_removed: checksRemoved } : {}),
       ...(candidateChecksAdded.length || candidateChecksRemoved.length ? { candidate_checks_added: candidateChecksAdded, candidate_checks_removed: candidateChecksRemoved } : {}),
       ...(pathsAdded.length || pathsRemoved.length ? { path_reviews_added: pathsAdded, path_reviews_removed: pathsRemoved } : {}),
       ...(quorumChanged ? { required_approvals_before: oldApprovals, required_approvals_after: nextApprovals } : {}),
-      ...(queueChanged ? { require_merge_queue_before: oldQueue, require_merge_queue_after: nextQueue } : {}) });
+      ...(queueChanged ? { require_merge_queue_before: oldQueue, require_merge_queue_after: nextQueue } : {}),
+      ...(methodsChanged ? { allowed_merge_methods_before: oldMethods, allowed_merge_methods_after: nextMethods } : {}),
+      ...(survivalChanged ? { approval_survival_before: oldSurvival, approval_survival_after: nextSurvival } : {}) });
   }
   return { administrators_added: difference(after.administrators, before.administrators),
     administrators_removed: difference(before.administrators, after.administrators), branches,
@@ -413,6 +443,14 @@ function protectionBody(source, replacement, clear) {
     required_approvals: replacement.branches.filter(row => Object.hasOwn(row, 'required_approvals'))
       .map(row => `${row.reference_hex}:${row.required_approvals}`),
     require_merge_queue: replacement.branches.filter(row => row.require_merge_queue === true).map(row => row.reference_hex),
+    ...(replacement.branches.some(row => Object.hasOwn(row, 'allowed_merge_methods')) ? {
+      allowed_merge_methods: replacement.branches.filter(row => Object.hasOwn(row, 'allowed_merge_methods'))
+        .map(row => `${row.reference_hex}:${row.allowed_merge_methods.join(',')}`)
+    } : {}),
+    ...(replacement.branches.some(row => Object.hasOwn(row, 'approval_survival')) ? {
+      approval_survival: replacement.branches.filter(row => Object.hasOwn(row, 'approval_survival'))
+        .map(row => `${row.reference_hex}:${row.approval_survival}`)
+    } : {}),
     ...(replacement.ref_policy ? { ref_policy_frame_hex: replacement.ref_policy.frame_hex } : {}),
     ...(clear ? { clear: 'true' } : {}) });
 }

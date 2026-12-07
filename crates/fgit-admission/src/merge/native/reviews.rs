@@ -405,7 +405,7 @@ where
     })
 }
 
-async fn review_frontier<S: AsyncAuthorityStore + ?Sized>(
+pub(crate) async fn review_frontier<S: AsyncAuthorityStore + ?Sized>(
     store: &S,
     cx: &S::Context,
     positions: &CanonicalForgePositionState,

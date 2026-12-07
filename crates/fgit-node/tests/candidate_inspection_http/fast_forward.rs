@@ -73,6 +73,8 @@ fn source_candidate(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, Candi
                 required_checks: Vec::new(),
                 name: data.target_ref.clone(),
                 reviewers: vec![REVIEWER],
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

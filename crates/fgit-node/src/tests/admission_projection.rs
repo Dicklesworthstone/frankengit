@@ -481,6 +481,8 @@ fn named_deadline_expired_operations_surface_cancellation_not_integrity_refusals
                     required_checks: Vec::new(),
                     name: RefName::try_new(b"refs/heads/main").unwrap(),
                     reviewers: vec![PrincipalId::from_bytes([0x43; 16])],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

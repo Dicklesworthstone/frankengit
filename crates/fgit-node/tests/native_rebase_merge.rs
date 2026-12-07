@@ -1073,6 +1073,8 @@ fn protect(node: &OneNode, queue_only: bool) -> PolicyEpoch {
                 } else {
                     vec![actor(3)]
                 },
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };
@@ -1316,6 +1318,8 @@ fn transient_intermediate_path_requires_review_even_when_absent_from_final_tree(
                         reviewers: vec![actor(3)],
                         required_approvals: 1,
                     }],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

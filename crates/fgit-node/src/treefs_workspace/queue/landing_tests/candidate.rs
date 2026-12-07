@@ -606,6 +606,8 @@ fn candidate_landing_requires_an_approval_for_the_actual_prepared_merge() {
                 required_approvals: 1,
                 reviewers: vec![reviewer],
                 required_checks: Vec::new(),
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
             "candidate-review-policy",
         );

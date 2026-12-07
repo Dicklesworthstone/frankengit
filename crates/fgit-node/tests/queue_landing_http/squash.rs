@@ -451,6 +451,8 @@ fn required_check(f: &mut QueueFixture, enabled: bool) {
                     Vec::new()
                 },
                 require_merge_queue: true,
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

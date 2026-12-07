@@ -218,6 +218,8 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
                             required_checks: Vec::new(),
                             name: subject.target_ref.clone(),
                             reviewers: vec![actor(3)],
+                            allowed_merge_methods: Default::default(),
+                            approval_survival: Default::default(),
                         }],
                     },
                 },

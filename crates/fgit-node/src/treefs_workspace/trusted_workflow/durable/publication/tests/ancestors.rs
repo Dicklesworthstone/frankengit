@@ -511,6 +511,8 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
                         graph_root: record.graph_root,
                         job: record.job.clone(),
                     }],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

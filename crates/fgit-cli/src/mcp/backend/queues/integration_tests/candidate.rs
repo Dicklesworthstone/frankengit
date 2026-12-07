@@ -28,6 +28,8 @@ fn protect(backend: &NodeTools, version: u64, epoch: u64, approvals: bool) {
                 },
                 required_approvals: u16::from(approvals),
                 required_checks: Vec::new(),
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

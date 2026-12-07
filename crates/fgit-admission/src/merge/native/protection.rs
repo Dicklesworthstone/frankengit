@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod agent_branch;
 mod agent_source;
+pub mod approval_survival;
 mod candidate_checks;
 pub use agent_branch::direct_branch_creation_decision_evidence_at;
 pub use agent_source::direct_source_decision_evidence_at;
@@ -343,7 +344,9 @@ where
         }
         for (name, effect) in &effects.refs {
             if let Some(rule) = policy.branch(name) {
-                if !rule.required_candidate_checks.is_empty() {
+                if !rule.required_candidate_checks.is_empty()
+                    || !rule.allowed_merge_methods.is_all()
+                {
                     return Err(ProjectionFailure::Refuse(
                         RefusalCode::ProtectedRefTransitionDenied,
                     ));
@@ -1015,7 +1018,7 @@ where
     C: Fn() -> bool + Sync,
 {
     enforce_merge_selected_at(
-        store, cx, basis, refs, intent, submitter, None, None, None, cancelled,
+        store, cx, basis, refs, intent, submitter, None, None, None, None, cancelled,
     )
     .await
 }
@@ -1044,6 +1047,7 @@ where
         intent,
         submitter,
         Some(authentication),
+        None,
         None,
         None,
         cancelled,
@@ -1078,6 +1082,7 @@ where
         submitter,
         authentication,
         Some(landing),
+        None,
         None,
         cancelled,
     )
@@ -1137,9 +1142,57 @@ where
         authentication,
         landing,
         Some(paths),
+        None,
         cancelled,
     )
     .await
+}
+
+/// Enforce all native merge gates with optional verified path-review and
+/// unchanged-diff approval-survival witnesses constructed by the object owner.
+pub async fn enforce_merge_with_witnesses_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    refs: &BTreeMap<RefName, GitOid>,
+    intent: &NativeMergeIntent,
+    submitter: PrincipalId,
+    authentication: Option<AdmissionAuthentication>,
+    landing: Option<&super::queue::ValidatedQueueLanding>,
+    paths: Option<&path_reviews::VerifiedMergePaths>,
+    surviving_approvals: Option<&approval_survival::VerifiedApprovalDiffs>,
+    cancelled: &C,
+) -> Result<(), ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    enforce_merge_selected_at(
+        store,
+        cx,
+        basis,
+        refs,
+        intent,
+        submitter,
+        authentication,
+        landing,
+        paths,
+        surviving_approvals,
+        cancelled,
+    )
+    .await
+}
+
+fn allows_merge_method(
+    methods: fgit_forge::event::protection::AllowedMergeMethods,
+    method: super::NativeMergeMethod,
+) -> bool {
+    match method {
+        super::NativeMergeMethod::MergeCommit => methods.allows_merge_commit(),
+        super::NativeMergeMethod::Squash => methods.allows_squash(),
+        super::NativeMergeMethod::Rebase => methods.allows_rebase(),
+        super::NativeMergeMethod::FastForwardOnly => methods.allows_fast_forward_only(),
+    }
 }
 
 async fn enforce_merge_selected_at<S, C>(
@@ -1152,6 +1205,7 @@ async fn enforce_merge_selected_at<S, C>(
     authentication: Option<AdmissionAuthentication>,
     landing: Option<&super::queue::ValidatedQueueLanding>,
     paths: Option<&path_reviews::VerifiedMergePaths>,
+    surviving_approvals: Option<&approval_survival::VerifiedApprovalDiffs>,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
 where
@@ -1194,6 +1248,11 @@ where
         .protection()
         .and_then(|p| p.branch(&merge.target_ref))
     {
+        if !allows_merge_method(rule.allowed_merge_methods, intent.method()) {
+            return Err(ProjectionFailure::Refuse(
+                RefusalCode::ProtectedRefTransitionDenied,
+            ));
+        }
         path_reviews::verify_at(
             store,
             cx,
@@ -1203,11 +1262,13 @@ where
             selected.policy_epoch,
             &rule.path_reviews,
             paths,
+            rule.approval_survival,
+            surviving_approvals,
             cancelled,
         )
         .await?;
         if !rule.reviewers.is_empty() {
-            super::pull_request::reviews::gate::verify_quorum_at(
+            super::pull_request::reviews::gate::verify_quorum_with_survival_at(
                 store,
                 cx,
                 basis,
@@ -1216,6 +1277,8 @@ where
                 selected.policy_epoch,
                 &rule.reviewers,
                 rule.required_approvals,
+                rule.approval_survival,
+                surviving_approvals,
                 cancelled,
             )
             .await?;

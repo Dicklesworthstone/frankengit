@@ -106,6 +106,8 @@ fn mixed_candidate_ordinary_quorum_queue_and_raw_ref_rules_keep_every_restrictio
         required_candidate_checks: Vec::new(),
         path_reviews: Vec::new(),
         require_merge_queue: false,
+        allowed_merge_methods: Default::default(),
+        approval_survival: Default::default(),
     });
     settings.branches.push(ProtectedBranch {
         name: RefName::try_new(b"refs/heads/\xffcandidate").unwrap(),
@@ -115,6 +117,8 @@ fn mixed_candidate_ordinary_quorum_queue_and_raw_ref_rules_keep_every_restrictio
         required_candidate_checks: vec![selector(9)],
         path_reviews: Vec::new(),
         require_merge_queue: false,
+        allowed_merge_methods: Default::default(),
+        approval_survival: Default::default(),
     });
     let expected = event(settings);
     let bytes = encode_body(&expected).unwrap();

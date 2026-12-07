@@ -64,6 +64,8 @@ fn install(node: &OneNode) -> u64 {
                 required_candidate_checks: Vec::new(),
                 name: RefName::try_new(b"refs/heads/main").unwrap(),
                 reviewers: vec![FOREIGN],
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };
@@ -489,4 +491,83 @@ fn browser_credentials_cross_site_requests_and_chunked_forms_keep_existing_bound
         true,
     )); // 5
     assert_eq!(server.finish().accepted_sessions(), 5);
+}
+
+#[test]
+fn merge_methods_and_approval_survival_round_trip_over_http_and_survive_restart() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let node = init(&root, format, true);
+        let epoch = install(&node);
+        let credentials = root.0.join("credentials");
+        replace(
+            &credentials,
+            &(header(&node) + &row('a', OWNER, "protection-read,protection-write")),
+        );
+        let reference: String = b"refs/heads/main"
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let server = Server::start(node, &credentials, 4, false, false);
+        // Default bootstrap policy omits optional allowed_merge_methods / approval_survival.
+        let initial = get(&server.client, PATH, 'a');
+        status(&initial, 200);
+        assert!(!initial.body.contains("allowed_merge_methods"));
+        assert!(!initial.body.contains("approval_survival"));
+
+        // Invalid: unchanged_diff without reviewers refuses (400).
+        let bad = format!(
+            "expected_version=1&expected_epoch={epoch}&administrator={OWNER}&allowed_merge_methods={reference}:squash&approval_survival={reference}:unchanged_diff"
+        );
+        status(
+            &post_policy(&server.client, 'a', Some("bad-survival"), &bad),
+            400,
+        );
+
+        // Valid: restrict to squash + fast_forward and enable unchanged_diff with reviewer.
+        let body = format!(
+            "expected_version=1&expected_epoch={epoch}&administrator={OWNER}&required_reviewer={reference}:{FOREIGN}&allowed_merge_methods={reference}:squash,fast_forward&approval_survival={reference}:unchanged_diff"
+        );
+        let installed = post_policy(&server.client, 'a', Some("http-merge-policy"), &body);
+        assert_committed(&installed);
+        let shown = get(&server.client, PATH, 'a');
+        status(&shown, 200);
+        assert!(
+            shown
+                .body
+                .contains("\"allowed_merge_methods\":[\"squash\",\"fast_forward\"]")
+        );
+        assert!(
+            shown
+                .body
+                .contains("\"approval_survival\":\"unchanged_diff\"")
+        );
+        assert_eq!(server.finish().accepted_sessions(), 4);
+
+        // Restart node and confirm persisted policy still serves identical fields.
+        let reopened =
+            OneNode::open_existing(root.config(format).with_http_protection_admin()).unwrap();
+        let mut reopened = reopened;
+        let head = reopened
+            .runtime()
+            .block_on(reopened.authenticate_authority_head())
+            .unwrap();
+        reopened
+            .bring_into_service(head.receipt().generation())
+            .unwrap();
+        let server2 = Server::start(reopened, &credentials, 1, false, false);
+        let after_restart = get(&server2.client, PATH, 'a');
+        status(&after_restart, 200);
+        assert!(
+            after_restart
+                .body
+                .contains("\"allowed_merge_methods\":[\"squash\",\"fast_forward\"]")
+        );
+        assert!(
+            after_restart
+                .body
+                .contains("\"approval_survival\":\"unchanged_diff\"")
+        );
+        assert_eq!(server2.finish().accepted_sessions(), 1);
+    }
 }

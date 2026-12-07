@@ -94,6 +94,8 @@ fn fixture(format: GitHashAlgorithm, before: u64, policy: bool) -> PreparedNativ
                     required_checks: Vec::new(),
                     name: name("refs/heads/main"),
                     reviewers: vec![PrincipalId::from_bytes([9; 16])],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

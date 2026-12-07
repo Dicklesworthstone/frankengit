@@ -62,6 +62,8 @@ impl Fixture {
                         required_candidate_checks: Vec::new(),
                         name: RefName::try_new(b"refs/heads/protected-\xff").unwrap(),
                         reviewers: vec![REVIEWER],
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
                     }],
                 },
             };

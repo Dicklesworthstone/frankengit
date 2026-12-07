@@ -408,6 +408,8 @@ fn canonical_queue_head_executes_actual_candidate_reports_checks_and_lands_atomi
                         graph_root: graph,
                         job: "check".into(),
                     }],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

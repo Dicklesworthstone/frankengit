@@ -767,6 +767,8 @@ fn protect_with_queue_requirement(node: &OneNode, require_merge_queue: bool) -> 
                 } else {
                     vec![actor(3)]
                 },
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

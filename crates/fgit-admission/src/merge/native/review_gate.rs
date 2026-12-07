@@ -14,6 +14,7 @@ use fgit_authority::{
     TerminalOutcome,
 };
 use fgit_chronicle::PublicationBasis;
+use fgit_forge::event::protection::ApprovalSurvivalRule;
 use fgit_forge::event::review::{
     CandidateBinding, NativeReviewEvent, ReviewDecision, ReviewSubject,
 };
@@ -332,6 +333,8 @@ where
         submitter,
         required,
         required.reviewers.len() as u16,
+        ApprovalSurvivalRule::ExactCandidate,
+        None,
         cancelled,
     )
     .await
@@ -339,6 +342,7 @@ where
 
 /// Enforce the threshold selected by the current canonical branch policy.
 /// Caller-selected ReviewRequirements keep their historical unanimous seal.
+#[cfg(test)]
 pub(crate) async fn verify_quorum_at<S, C>(
     store: &S,
     cx: &S::Context,
@@ -348,6 +352,44 @@ pub(crate) async fn verify_quorum_at<S, C>(
     policy_epoch: PolicyEpoch,
     reviewers: &[PrincipalId],
     required_approvals: u16,
+    cancelled: &C,
+) -> Result<(), ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    verify_quorum_with_survival_at(
+        store,
+        cx,
+        basis,
+        intent,
+        submitter,
+        policy_epoch,
+        reviewers,
+        required_approvals,
+        ApprovalSurvivalRule::ExactCandidate,
+        None,
+        cancelled,
+    )
+    .await
+}
+
+/// Enforce the threshold and approval-survival rule selected by the current
+/// canonical branch policy. Under `ExactCandidate`, `surviving_approvals` is
+/// ignored and only exact current-candidate approvals satisfy the gate.
+pub(crate) async fn verify_quorum_with_survival_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    intent: &NativeMergeIntent,
+    submitter: PrincipalId,
+    policy_epoch: PolicyEpoch,
+    reviewers: &[PrincipalId],
+    required_approvals: u16,
+    approval_survival: ApprovalSurvivalRule,
+    surviving_approvals: Option<
+        &super::super::super::protection::approval_survival::VerifiedApprovalDiffs,
+    >,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
 where
@@ -367,6 +409,8 @@ where
         submitter,
         &required,
         required_approvals,
+        approval_survival,
+        surviving_approvals,
         cancelled,
     )
     .await
@@ -380,6 +424,10 @@ async fn verify_required_at<S, C>(
     submitter: PrincipalId,
     required: &ReviewRequirements,
     required_approvals: u16,
+    approval_survival: ApprovalSurvivalRule,
+    surviving_approvals: Option<
+        &super::super::super::protection::approval_survival::VerifiedApprovalDiffs,
+    >,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
 where
@@ -398,6 +446,15 @@ where
         return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
     };
     let merge = intent.merge().map_err(infrastructure)?;
+    if let Some(witness) = surviving_approvals
+        && (witness.merge() != merge || witness.method() != intent.method())
+    {
+        return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale));
+    }
+    let surviving_witness = match approval_survival {
+        ApprovalSurvivalRule::ExactCandidate => None,
+        ApprovalSurvivalRule::UnchangedDiff => surviving_approvals,
+    };
     let subject = ReviewSubject {
         pull_request: number,
         pull_request_version: version,
@@ -514,10 +571,16 @@ where
             return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
         };
         if unanimous {
-            verify_vote(&review, *reviewer, &subject, candidate)
+            verify_vote_with_survival(&review, *reviewer, &subject, candidate, surviving_witness)
                 .map_err(ProjectionFailure::Refuse)?;
-        } else if quorum_vote(&review, *reviewer, &subject, candidate)
-            .map_err(ProjectionFailure::Unavailable)?
+        } else if quorum_vote_with_survival(
+            &review,
+            *reviewer,
+            &subject,
+            candidate,
+            surviving_witness,
+        )
+        .map_err(ProjectionFailure::Unavailable)?
         {
             approvals += 1;
         }
@@ -532,11 +595,33 @@ where
     Ok(())
 }
 
-fn quorum_vote(
+fn matches_surviving_approval(
+    review: &NativeReviewEvent,
+    reviewer: PrincipalId,
+    subject: &ReviewSubject,
+    surviving: Option<&super::super::super::protection::approval_survival::VerifiedApprovalDiffs>,
+) -> bool {
+    let Some(witness) = surviving else {
+        return false;
+    };
+    let Some(prev_candidate) = review.candidate else {
+        return false;
+    };
+    review.decision == ReviewDecision::Approve
+        && review.subject.pull_request == subject.pull_request
+        && review.subject.source_ref == subject.source_ref
+        && review.subject.target_ref == subject.target_ref
+        && review.subject.policy_epoch == subject.policy_epoch
+        && review.subject.pull_request_version < subject.pull_request_version
+        && witness.permits(reviewer, &review.subject, prev_candidate)
+}
+
+fn quorum_vote_with_survival(
     review: &NativeReviewEvent,
     reviewer: PrincipalId,
     subject: &ReviewSubject,
     candidate: CandidateBinding,
+    surviving: Option<&super::super::super::protection::approval_survival::VerifiedApprovalDiffs>,
 ) -> Result<bool, RefusalCode> {
     review
         .validate()
@@ -544,30 +629,46 @@ fn quorum_vote(
     if review.reviewer != reviewer {
         return Err(RefusalCode::EvidenceInvalid);
     }
-    Ok(&review.subject == subject
+    Ok((&review.subject == subject
         && review.candidate == Some(candidate)
         && review.decision == ReviewDecision::Approve)
+        || matches_surviving_approval(review, reviewer, subject, surviving))
 }
 
+fn verify_vote_with_survival(
+    review: &NativeReviewEvent,
+    reviewer: PrincipalId,
+    subject: &ReviewSubject,
+    candidate: CandidateBinding,
+    surviving: Option<&super::super::super::protection::approval_survival::VerifiedApprovalDiffs>,
+) -> Result<(), RefusalCode> {
+    review
+        .validate()
+        .map_err(|_| RefusalCode::EvidenceInvalid)?;
+    if review.reviewer != reviewer {
+        return Err(RefusalCode::EvidenceStale);
+    }
+    if &review.subject == subject && review.candidate == Some(candidate) {
+        return if review.decision == ReviewDecision::Approve {
+            Ok(())
+        } else {
+            Err(RefusalCode::ProtectedRefTransitionDenied)
+        };
+    }
+    if matches_surviving_approval(review, reviewer, subject, surviving) {
+        return Ok(());
+    }
+    Err(RefusalCode::EvidenceStale)
+}
+
+#[cfg(test)]
 fn verify_vote(
     review: &NativeReviewEvent,
     reviewer: PrincipalId,
     subject: &ReviewSubject,
     candidate: CandidateBinding,
 ) -> Result<(), RefusalCode> {
-    review
-        .validate()
-        .map_err(|_| RefusalCode::EvidenceInvalid)?;
-    if review.reviewer != reviewer
-        || &review.subject != subject
-        || review.candidate != Some(candidate)
-    {
-        return Err(RefusalCode::EvidenceStale);
-    }
-    if review.decision != ReviewDecision::Approve {
-        return Err(RefusalCode::ProtectedRefTransitionDenied);
-    }
-    Ok(())
+    verify_vote_with_survival(review, reviewer, subject, candidate, None)
 }
 
 #[cfg(test)]

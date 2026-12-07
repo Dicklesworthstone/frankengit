@@ -108,6 +108,8 @@ fn protect(node: &OneNode) -> PolicyEpoch {
                 required_checks: Vec::new(),
                 name: main_ref(),
                 reviewers: vec![actor(3)],
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

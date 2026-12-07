@@ -94,6 +94,8 @@ pub(super) fn protect(node: &OneNode, data: &PullRequestData, principal: Princip
                 required_checks: Vec::new(),
                 required_candidate_checks: Vec::new(),
                 require_merge_queue: true,
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

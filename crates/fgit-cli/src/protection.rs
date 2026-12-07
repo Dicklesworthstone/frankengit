@@ -2,11 +2,12 @@
 use crate::publication_support::{describe, quote, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_forge::event::protection::{
-    MAX_BRANCH_PATH_REVIEWS, MAX_BRANCH_REQUIRED_CHECKS, MAX_BRANCH_REVIEWERS,
-    MAX_PATH_REVIEW_PATH_BYTES, MAX_POLICY_ADMINISTRATORS, MAX_PROTECTED_BRANCHES,
-    MAX_REF_POLICY_FRAME_BYTES, MAX_REF_POLICY_SOURCE_BYTES, PathReviewRule, PathReviewScope,
-    ProtectedBranch, ProtectionCommand, RequiredCandidateWorkflowCheck, RequiredWorkflowCheck,
-    ReviewProtection, compile_ref_policy, decode_ref_policy,
+    AllowedMergeMethods, ApprovalSurvivalRule, MAX_BRANCH_PATH_REVIEWS, MAX_BRANCH_REQUIRED_CHECKS,
+    MAX_BRANCH_REVIEWERS, MAX_PATH_REVIEW_PATH_BYTES, MAX_POLICY_ADMINISTRATORS,
+    MAX_PROTECTED_BRANCHES, MAX_REF_POLICY_FRAME_BYTES, MAX_REF_POLICY_SOURCE_BYTES,
+    PathReviewRule, PathReviewScope, ProtectedBranch, ProtectionCommand,
+    RequiredCandidateWorkflowCheck, RequiredWorkflowCheck, ReviewProtection, compile_ref_policy,
+    decode_ref_policy,
 };
 use fgit_forge::{AggregateVersion, ExpectedVersion};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
@@ -28,6 +29,8 @@ usage: fg protection set <storage-root> <tenant-id> <repository-id> --trusted-lo
   [--require-approvals <refs/heads/branch>:<count> ...]\n\
   [--require-path-review <target-ref>:<exact|subtree>:<path-hex>:<count>:<id>[,<id>...] ...]\n\
   [--require-merge-queue <refs/heads/branch> ...]\n\
+  [--allow-merge-method <refs/heads/branch>:<merge|squash|rebase|fast-forward>[,...] ...]\n\
+  [--approval-survival <refs/heads/branch>:<exact-candidate|unchanged-diff> ...]\n\
   [--require-check <target-ref>:<source-ref>:<publisher-id>:<graph-sha256>:<job> ...]\n\
   [--require-candidate-check <target-ref>:<publisher-id>:<graph-sha256>:<job> ...]\n\
   [--policy-source <UTF-8-policy-file> | --policy-frame <canonical-policy-frame>]\n\
@@ -42,6 +45,8 @@ Listed reviewers are eligible approvers; the default requires all.\n\
 Paths use lowercase hex of native Git bytes; subtree includes its root and slash-separated descendants. Every matching rule applies.\n\
 A path-only, check-only or queue-only branch has zero global required approvals. Opener and submitter cannot contribute votes.\n\
 --require-merge-queue requires an authenticated canonical queue landing targeting that branch.\n\
+--allow-merge-method restricts admitted native PR merge strategies (omitted permits merge, squash, rebase, and fast-forward).\n\
+--approval-survival selects exact-candidate (default) or unchanged-diff approval survival across forward target moves.\n\
 Direct ref writes and ordinary PR merges cannot satisfy this requirement; existing reviews and checks still apply.\n\
 Every check requires the latest trusted publisher result for the exact NEW commit.\n\
 --require-check also requires its source ref to remain at that commit.\n\
@@ -106,6 +111,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         ),
     >::new();
     let mut quorums = BTreeMap::<RefName, u16>::new();
+    let mut merge_methods = BTreeMap::<RefName, AllowedMergeMethods>::new();
+    let mut approval_survivals = BTreeMap::<RefName, ApprovalSurvivalRule>::new();
     let mut i = 4;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -137,6 +144,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         | "--require-approvals"
                         | "--require-path-review"
                         | "--require-merge-queue"
+                        | "--allow-merge-method"
+                        | "--approval-survival"
                         | "--require-check"
                         | "--require-candidate-check"
                         | "--policy-source"
@@ -222,6 +231,42 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err("duplicate branch merge queue requirement".into());
                 }
                 *required = true;
+            }
+            "--allow-merge-method" => {
+                let (name, raw_methods) = value
+                    .rsplit_once(':')
+                    .ok_or("allowed merge methods must be full-branch:method[,method...]")?;
+                let name = RefName::try_new(name.as_bytes())
+                    .map_err(|_| "invalid merge-method branch reference")?;
+                if !name.as_bytes().starts_with(b"refs/heads/") {
+                    return Err("only full branch names may be protected".into());
+                }
+                let methods = parse_allowed_merge_methods(raw_methods)?;
+                if merge_methods.insert(name.clone(), methods).is_some() {
+                    return Err("duplicate branch allowed merge methods".into());
+                }
+                if !branches.contains_key(&name) && branches.len() == MAX_PROTECTED_BRANCHES {
+                    return Err("too many protected branches".into());
+                }
+                branches.entry(name).or_default();
+            }
+            "--approval-survival" => {
+                let (name, raw_rule) = value.rsplit_once(':').ok_or(
+                    "approval survival must be full-branch:exact-candidate|unchanged-diff",
+                )?;
+                let name = RefName::try_new(name.as_bytes())
+                    .map_err(|_| "invalid approval-survival branch reference")?;
+                if !name.as_bytes().starts_with(b"refs/heads/") {
+                    return Err("only full branch names may be protected".into());
+                }
+                let rule = ApprovalSurvivalRule::parse_token(raw_rule)
+                    .ok_or("approval survival must be exact-candidate or unchanged-diff")?;
+                if approval_survivals.insert(name, rule).is_some() {
+                    return Err("duplicate branch approval survival rule".into());
+                }
+                if approval_survivals.len() > MAX_PROTECTED_BRANCHES {
+                    return Err("too many branch approval survival rules".into());
+                }
             }
             "--require-check" => {
                 let parts: Vec<_> = value.splitn(5, ':').collect();
@@ -341,12 +386,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
         };
         if clear == (!branches.is_empty() || ref_policy.is_some()) {
             return Err(
-                "supply review/path/check/queue/DSL requirements OR explicit --clear, never both/neither"
+                "supply review/path/check/queue/merge-method/DSL requirements OR explicit --clear, never both/neither"
                     .into(),
             );
         }
         if quorums.keys().any(|name| !branches.contains_key(name)) {
             return Err("approval count requires a protection rule for the same branch".into());
+        }
+        if approval_survivals
+            .keys()
+            .any(|name| !branches.contains_key(name))
+        {
+            return Err("approval survival requires a protection rule for the same branch".into());
         }
         admins.sort();
         let branches = branches
@@ -375,6 +426,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                             .unwrap_or(reviewers.len() as u16),
                         required_checks,
                         required_candidate_checks,
+                        allowed_merge_methods: merge_methods
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(AllowedMergeMethods::ALL),
+                        approval_survival: approval_survivals
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(ApprovalSurvivalRule::ExactCandidate),
                         name,
                         reviewers,
                     }
@@ -489,6 +548,21 @@ fn path_review(value: &str) -> Result<(RefName, PathReviewRule), String> {
     rule.validate().map_err(|_| "invalid path review rule")?;
     Ok((name, rule))
 }
+fn parse_allowed_merge_methods(raw: &str) -> Result<AllowedMergeMethods, String> {
+    if raw.is_empty() {
+        return Err("allowed merge methods must not be empty".into());
+    }
+    let mut bits = 0_u8;
+    for token in raw.split(',') {
+        let bit = AllowedMergeMethods::parse_token(token)
+            .ok_or_else(|| format!("unknown merge method {token:?}"))?;
+        if (bits & bit) != 0 {
+            return Err(format!("duplicate merge method {token:?}"));
+        }
+        bits |= bit;
+    }
+    AllowedMergeMethods::try_from_bits(bits).map_err(|_| "invalid allowed merge methods".into())
+}
 fn bytes_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -529,8 +603,31 @@ fn policy_json(policy: &ReviewProtection) -> Result<String, String> {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
+                let extra_methods = if branch.allowed_merge_methods.is_all() {
+                    String::new()
+                } else {
+                    format!(
+                        ",\"allowed_merge_methods\":[{}]",
+                        branch
+                            .allowed_merge_methods
+                            .tokens()
+                            .into_iter()
+                            .map(quote)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                };
+                let extra_survival =
+                    if branch.approval_survival == ApprovalSurvivalRule::ExactCandidate {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"approval_survival\":{}",
+                            quote(branch.approval_survival.token())
+                        )
+                    };
                 format!(
-                    "{{\"ref\":{},\"ref_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]}}",
+                    "{{\"ref\":{},\"ref_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}}}",
                     name,
                     quote(&hex),
                     ids(&branch.reviewers),

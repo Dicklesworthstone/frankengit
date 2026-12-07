@@ -125,6 +125,8 @@ fn require_candidate_check(f: &Fixture, observed: &str) {
                             graph_root: hex32(json_string(observed, "graph_sha256")),
                             job: "check".into(),
                         }],
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
                     }],
                 },
             },

@@ -125,6 +125,8 @@ fn public_native_policy_attachment_cannot_grant_queue_privilege_from_batch_shape
                     required_candidate_checks: Vec::new(),
                     path_reviews: Vec::new(),
                     require_merge_queue: true,
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
                 ref_policy: Some(
                     fgit_forge::event::protection::compile_ref_policy(

@@ -328,6 +328,8 @@ impl Fixture {
                     required_candidate_checks: Vec::new(),
                     require_merge_queue: queue,
                     path_reviews: rules,
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

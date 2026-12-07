@@ -971,6 +971,8 @@ export function mountProtection(doc, { href = doc.defaultView.location.href, fet
     const addCheck = item(doc, group, 'button', 'Add required workflow check'); addCheck.type = 'button';
     const candidateChecks = structuredClone(data.required_candidate_checks ?? []);
     const pathReviews = structuredClone(data.path_reviews ?? []);
+    const allowedMergeMethods = data.allowed_merge_methods ? structuredClone(data.allowed_merge_methods) : null;
+    const approvalSurvival = data.approval_survival ?? null;
     if (pathReviews.length) {
       item(doc, group, 'h4', 'Required path reviews');
       item(doc, group, 'p', 'These additional path quorums are retained while editing this branch. Use the protection administration page, CLI or API to change them. Removing this branch removes its path requirements; inspect the complete replacement preview.');
@@ -981,7 +983,13 @@ export function mountProtection(doc, { href = doc.defaultView.location.href, fet
       item(doc, group, 'p', 'These exact requirements are retained while editing this branch. Use the protection CLI or API to change the selectors. Removing this branch rule removes its candidate requirements; inspect the complete replacement preview.');
       item(doc, group, 'pre', displayText(JSON.stringify(candidateChecks, null, 2)));
     }
-    const row = { reference, reviewers, approvals, requireQueue, remove, checks: [], candidateChecks, pathReviews, addCheck }; rows.push(row);
+    if (allowedMergeMethods) {
+      item(doc, group, 'p', `Allowed merge methods: ${allowedMergeMethods.join(', ')}. Retained while editing this branch; use the protection CLI or API to change them.`);
+    }
+    if (approvalSurvival) {
+      item(doc, group, 'p', `Approval survival rule: ${approvalSurvival}. Retained while editing this branch; use the protection CLI or API to change it.`);
+    }
+    const row = { reference, reviewers, approvals, requireQueue, remove, checks: [], candidateChecks, pathReviews, allowedMergeMethods, approvalSurvival, addCheck }; rows.push(row);
     let checkNumber = 0;
     function appendCheck(selected = { source_ref_hex: '', publisher: '', graph_root: '', job: '' }) {
       if (row.checks.length + row.candidateChecks.length >= 32) fail('At most 32 ordinary and candidate workflow checks combined can be required per branch.');
@@ -1048,7 +1056,9 @@ export function mountProtection(doc, { href = doc.defaultView.location.href, fet
         ...(row.candidateChecks.length ? { required_candidate_checks: structuredClone(row.candidateChecks) } : {}),
         ...(row.pathReviews.length ? { path_reviews: structuredClone(row.pathReviews) } : {}),
         ...(row.approvals.value !== '' ? { required_approvals: approvalCount(row.approvals.value) } : {}),
-        ...(row.requireQueue.checked ? { require_merge_queue: true } : {}) })),
+        ...(row.requireQueue.checked ? { require_merge_queue: true } : {}),
+        ...(row.allowedMergeMethods ? { allowed_merge_methods: structuredClone(row.allowedMergeMethods) } : {}),
+        ...(row.approvalSurvival && (people(row.reviewers).length > 0 || row.pathReviews.length > 0) ? { approval_survival: row.approvalSurvival } : {}) })),
       ...(!clear.checked && client.observed?.policy?.ref_policy ? { ref_policy: client.observed.policy.ref_policy } : {}) }), clear: clear.checked };
   }
   function requireDraftAccess() {

@@ -499,6 +499,8 @@ fn stale_canonical_subject_or_ci_lease_cannot_execute_or_replace_a_candidate() {
                                 required_candidate_checks: Vec::new(),
                                 require_merge_queue: true,
                                 required_checks: Vec::new(),
+                                allowed_merge_methods: Default::default(),
+                                approval_survival: Default::default(),
                             }],
                         },
                     };

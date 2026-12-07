@@ -340,6 +340,8 @@ pub(super) fn change_policy(node: &OneNode) {
                 required_checks: Vec::new(),
                 required_candidate_checks: Vec::new(),
                 require_merge_queue: true,
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

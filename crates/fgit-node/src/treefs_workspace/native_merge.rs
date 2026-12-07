@@ -1027,10 +1027,19 @@ impl NodeNativeMergeProjection<'_> {
             &|| self.merge_checkpoint(cx).is_err(),
         )
         .await?;
+        let survival_candidates =
+            fgit_admission::merge::native::protection::approval_survival::collect_candidates_at(
+                authority,
+                cx,
+                basis,
+                intent,
+                &|| self.merge_checkpoint(cx).is_err(),
+            )
+            .await?;
         // Finish all synchronous object reads before awaiting policy:
         // neither the reader nor its thread-local budget cell may cross
         // an asynchronous authority operation.
-        let (closure, paths) = {
+        let (closure, paths, surviving_approvals) = {
             let exhaustion = Cell::new(None);
             let object_limits = MergeObjectLimits {
                 max_object_bytes: self
@@ -1190,10 +1199,30 @@ impl NodeNativeMergeProjection<'_> {
             } else {
                 None
             };
-            (closure, paths)
+            let surviving_approvals = if !survival_candidates.is_empty() {
+                let verified =
+                    fgit_admission::merge::native::protection::approval_survival::verify_surviving_approvals(
+                        &source,
+                        objects,
+                        merge,
+                        intent.method(),
+                        &survival_candidates,
+                        object_limits,
+                        &mut live,
+                    );
+                if exhaustion.get().is_some() {
+                    return Err(ProjectionFailure::Unavailable(
+                        RefusalCode::ResourceBudgetExceeded,
+                    ));
+                }
+                Some(verified?)
+            } else {
+                None
+            };
+            (closure, paths, surviving_approvals)
         };
-        if let Some(paths) = paths.as_ref() {
-            fgit_admission::merge::native::protection::enforce_merge_with_paths_at(
+        if paths.is_some() || surviving_approvals.is_some() {
+            fgit_admission::merge::native::protection::enforce_merge_with_witnesses_at(
                 authority,
                 cx,
                 basis,
@@ -1202,7 +1231,8 @@ impl NodeNativeMergeProjection<'_> {
                 self.inner.context.principal_id,
                 self.inner.authentication,
                 landing,
-                paths,
+                paths.as_ref(),
+                surviving_approvals.as_ref(),
                 &|| self.merge_checkpoint(cx).is_err(),
             )
             .await?;

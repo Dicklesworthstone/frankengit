@@ -195,6 +195,8 @@ fn mixed_queue_quorum_check_and_raw_ref_rules_keep_every_restriction() {
         required_candidate_checks: Vec::new(),
         path_reviews: Vec::new(),
         require_merge_queue: false,
+        allowed_merge_methods: Default::default(),
+        approval_survival: Default::default(),
     });
     settings.branches.push(ProtectedBranch {
         name: RefName::try_new(b"refs/heads/\xffqueue").unwrap(),
@@ -204,6 +206,8 @@ fn mixed_queue_quorum_check_and_raw_ref_rules_keep_every_restriction() {
         required_candidate_checks: Vec::new(),
         path_reviews: Vec::new(),
         require_merge_queue: true,
+        allowed_merge_methods: Default::default(),
+        approval_survival: Default::default(),
     });
     let expected = event(settings);
     assert_eq!(expected.payload.kind(), 19);

@@ -338,6 +338,8 @@ fn mandatory_review_or_queue_protection_rejects_whole_transaction_not_just_prote
                             vec![PrincipalId::from_bytes([9; 16])]
                         },
                         required_checks: vec![],
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
                     }],
                 },
             };

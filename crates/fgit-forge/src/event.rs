@@ -61,6 +61,7 @@ const KIND_PATH_REVIEW_PROTECTION_CHANGED: u32 = 26;
 const KIND_NATIVE_PULL_REQUEST_LABELS_CHANGED: u32 = 27;
 const KIND_REPOSITORY_PRINCIPAL_KIND_REF_POLICY_CHANGED: u32 = 28;
 const KIND_NATIVE_PULL_REQUEST_LABELS_ADDED: u32 = 29;
+const KIND_MERGE_POLICY_PROTECTION_CHANGED: u32 = 30;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -232,6 +233,8 @@ impl ForgeEventPayload {
                         }
                         _ => KIND_REPOSITORY_REF_POLICY_CHANGED,
                     }
+                } else if change.protection.has_merge_policy() {
+                    KIND_MERGE_POLICY_PROTECTION_CHANGED
                 } else if change.protection.has_path_reviews() {
                     KIND_PATH_REVIEW_PROTECTION_CHANGED
                 } else if change.protection.has_required_candidate_checks() {
@@ -688,6 +691,9 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         ),
         KIND_PATH_REVIEW_PROTECTION_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
             protection::NativeProtectionEvent::read_with_path_reviews(input)?,
+        ),
+        KIND_MERGE_POLICY_PROTECTION_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
+            protection::NativeProtectionEvent::read_with_merge_policy(input)?,
         ),
         KIND_REPOSITORY_REF_POLICY_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
             protection::NativeProtectionEvent::read_with_policy(input)?,

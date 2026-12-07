@@ -203,6 +203,8 @@ impl Case {
                         graph_root: check.check.graph_root,
                         job: check.check.job.clone(),
                     }],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

@@ -4,7 +4,7 @@ mod write;
 
 use std::collections::BTreeMap;
 
-use fgit_forge::event::protection::ReviewProtection;
+use fgit_forge::event::protection::{ApprovalSurvivalRule, ReviewProtection};
 use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 
 use super::super::json::{self, Object, Value, object, text};
@@ -244,15 +244,15 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                     .branches
                     .iter()
                     .map(|branch| {
-                        object([
-                            ("reference_hex", text(hex(branch.name.as_bytes()))),
+                        let mut entry = Object::from([
+                            ("reference_hex".into(), text(hex(branch.name.as_bytes()))),
                             (
-                                "reference_utf8",
+                                "reference_utf8".into(),
                                 std::str::from_utf8(branch.name.as_bytes())
                                     .map_or(Value::Null, text),
                             ),
                             (
-                                "required_reviewers",
+                                "required_reviewers".into(),
                                 Value::Array(
                                     branch
                                         .reviewers
@@ -262,15 +262,15 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                                 ),
                             ),
                             (
-                                "required_approvals",
+                                "required_approvals".into(),
                                 json::number(u64::from(branch.required_approvals)),
                             ),
                             (
-                                "require_merge_queue",
+                                "require_merge_queue".into(),
                                 Value::Bool(branch.require_merge_queue),
                             ),
                             (
-                                "path_reviews",
+                                "path_reviews".into(),
                                 Value::Array(branch.path_reviews.iter().map(|rule| object([
                                     ("path_hex", text(hex(&rule.path))),
                                     ("scope", text(match rule.scope {
@@ -282,7 +282,7 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                                 ])).collect()),
                             ),
                             (
-                                "required_checks",
+                                "required_checks".into(),
                                 Value::Array(
                                     branch
                                         .required_checks
@@ -302,7 +302,7 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                                 ),
                             ),
                             (
-                                "required_candidate_checks",
+                                "required_candidate_checks".into(),
                                 Value::Array(
                                     branch
                                         .required_candidate_checks
@@ -317,7 +317,27 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                                         .collect(),
                                 ),
                             ),
-                        ])
+                        ]);
+                        if !branch.allowed_merge_methods.is_all() {
+                            entry.insert(
+                                "allowed_merge_methods".into(),
+                                Value::Array(
+                                    branch
+                                        .allowed_merge_methods
+                                        .tokens()
+                                        .into_iter()
+                                        .map(text)
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        if branch.approval_survival != ApprovalSurvivalRule::ExactCandidate {
+                            entry.insert(
+                                "approval_survival".into(),
+                                text(branch.approval_survival.token()),
+                            );
+                        }
+                        Value::Object(entry)
                     })
                     .collect(),
             ),

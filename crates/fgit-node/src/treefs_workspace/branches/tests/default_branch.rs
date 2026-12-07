@@ -752,6 +752,8 @@ fn current_administrator_can_select_a_protected_target_without_changing_protecti
                     required_candidate_checks: vec![],
                     path_reviews: vec![],
                     require_merge_queue: true,
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

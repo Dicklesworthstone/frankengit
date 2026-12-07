@@ -331,6 +331,8 @@ fn source_publication_reloads_inflight_revocation_and_preserves_normal_protectio
                     required_candidate_checks: Vec::new(),
                     require_merge_queue: false,
                     path_reviews: Vec::new(),
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
                 ref_policy: None,
             },

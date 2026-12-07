@@ -72,6 +72,8 @@ export function editorPolicy(administrators, rules, observedBranches = [], obser
     const checks = checkRows === undefined ? previous?.required_checks ?? [] : checksByBranch.get(fields[0]) ?? [];
     const candidateChecks = structuredClone(previous?.required_candidate_checks ?? []);
     const pathReviews = pathRows === undefined ? structuredClone(previous?.path_reviews ?? []) : pathsByBranch.get(fields[0]) ?? [];
+    const allowedMergeMethods = previous?.allowed_merge_methods ? structuredClone(previous.allowed_merge_methods) : null;
+    const approvalSurvival = previous?.approval_survival ?? null;
     const selected = fields[2];
     if (selected !== undefined && selected !== 'all' && !/^(0|[1-9][0-9]?)$/.test(selected)) throw new Error('Approval count must be a whole number or “all”.');
     const approvals = selected === 'all' ? reviewers.length : selected !== undefined ? Number(selected)
@@ -79,12 +81,14 @@ export function editorPolicy(administrators, rules, observedBranches = [], obser
     if (!Number.isSafeInteger(approvals) || approvals < (reviewers.length ? 1 : 0) || approvals > reviewers.length) {
       throw new Error('Approval count must be 1 through the reviewer count, or 0 for a check-only or queue-only branch.');
     }
-    if (!reviewers.length && !checks.length && !candidateChecks.length && !pathReviews.length && !requireQueue) throw new Error('A protected branch needs reviewers, path rules, configured checks or a required merge queue.');
+    if (!reviewers.length && !checks.length && !candidateChecks.length && !pathReviews.length && !requireQueue && !allowedMergeMethods) throw new Error('A protected branch needs reviewers, path rules, configured checks or a required merge queue, or merge method restrictions.');
     return { reference_hex: fields[0], required_reviewers: reviewers, ...(checks.length ? { required_checks: checks } : {}),
       ...(candidateChecks.length ? { required_candidate_checks: candidateChecks } : {}),
       ...(pathReviews.length ? { path_reviews: pathReviews } : {}),
       ...(approvals !== reviewers.length ? { required_approvals: approvals } : {}),
-      ...(requireQueue ? { require_merge_queue: true } : {}) };
+      ...(requireQueue ? { require_merge_queue: true } : {}),
+      ...(allowedMergeMethods ? { allowed_merge_methods: allowedMergeMethods } : {}),
+      ...(approvalSurvival && (reviewers.length > 0 || pathReviews.length > 0) ? { approval_survival: approvalSurvival } : {}) };
   }), ...(observedRefPolicy ? { ref_policy: structuredClone(observedRefPolicy) } : {}) };
   const targets = new Set(replacement.branches.map(branch => branch.reference_hex));
   if ([...checksByBranch.keys()].some(target => !targets.has(target))) {
@@ -204,6 +208,10 @@ export function mountProtection(doc, { client, events = doc.defaultView } = {}) 
       for (const rule of branch.path_reviews ?? []) section.append(node('p',
         `Path review: ${rule.scope} ${rule.path_hex}; ${rule.required_approvals} of ${rule.required_reviewers.join(', ')}. Required in addition to branch-wide approvals when the actual candidate changes this path.`));
       if (branch.require_merge_queue) section.append(node('p', 'Merge queue required. Only an authenticated canonical queue landing targeting this branch may update it; reviews and checks still apply.'));
+      if (branch.allowed_merge_methods?.length) section.append(node('p',
+        `Allowed merge methods: ${branch.allowed_merge_methods.join(', ')}. Retained when editing this branch; use the protection CLI or API to change merge strategy restrictions.`));
+      if (branch.approval_survival) section.append(node('p',
+        `Approval survival rule: ${branch.approval_survival}. Retained when editing this branch; use the protection CLI or API to change approval survival.`));
       for (const check of branch.required_checks ?? []) section.append(node('p',
         `Required check: ${check.job}; publisher ${check.publisher}; workflow ${check.graph_root}; source ${referenceLabel(check.source_ref_hex)}. The latest result must succeed for the exact proposed commit.`));
       for (const check of branch.required_candidate_checks ?? []) section.append(node('p',

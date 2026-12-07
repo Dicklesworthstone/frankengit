@@ -403,6 +403,8 @@ fn current_review_protection_blocks_root_creation_without_weakening_other_branch
                     required_checks: Vec::new(),
                     name: reference("refs/heads/main"),
                     reviewers: vec![actor(3)],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

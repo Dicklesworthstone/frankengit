@@ -108,6 +108,8 @@ pub fn initialized(
                     required_approvals: 1,
                     reviewers: vec![REVIEWER],
                     required_checks: Vec::new(),
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

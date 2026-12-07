@@ -15,6 +15,8 @@ pub(super) fn policy() -> ReviewProtection {
             name: RefName::try_new(b"refs/heads/main").unwrap(),
             reviewers: vec![actor(3), actor(4)],
             required_approvals: 2,
+            allowed_merge_methods: Default::default(),
+            approval_survival: Default::default(),
         }],
     }
 }
@@ -169,6 +171,8 @@ fn policy_order_duplicates_namespace_and_capacity_are_checked_before_use() {
             name: RefName::try_new(format!("refs/heads/b{i:02}").as_bytes()).unwrap(),
             reviewers: vec![actor(2)],
             required_approvals: 1,
+            allowed_merge_methods: Default::default(),
+            approval_survival: Default::default(),
         })
         .collect();
     p.validate().unwrap();
@@ -180,6 +184,8 @@ fn policy_order_duplicates_namespace_and_capacity_are_checked_before_use() {
         name: RefName::try_new(b"refs/heads/zz").unwrap(),
         reviewers: vec![actor(2)],
         required_approvals: 1,
+        allowed_merge_methods: Default::default(),
+        approval_survival: Default::default(),
     });
     assert!(p.validate().is_err());
     p = policy();

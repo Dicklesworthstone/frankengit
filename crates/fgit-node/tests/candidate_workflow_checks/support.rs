@@ -387,6 +387,8 @@ impl Case {
                     reviewers: if reviews { vec![REVIEWER] } else { Vec::new() },
                     required_checks: ordinary_checks,
                     required_candidate_checks: candidate_checks,
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

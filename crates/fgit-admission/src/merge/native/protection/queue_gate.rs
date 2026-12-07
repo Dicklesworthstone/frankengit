@@ -129,6 +129,8 @@ mod tests {
                         required_candidate_checks: Vec::new(),
                         path_reviews: Vec::new(),
                         require_merge_queue: true,
+                        allowed_merge_methods: Default::default(),
+                        approval_survival: Default::default(),
                     }],
                     ref_policy: None,
                 };

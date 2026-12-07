@@ -180,6 +180,158 @@ impl PathReviewRule {
     }
 }
 
+/// Closed bitmask of merge methods admitted by a protected branch.
+///
+/// Historical policies without merge-method restrictions decode to
+/// [`AllowedMergeMethods::ALL`], preserving every existing wire encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AllowedMergeMethods(u8);
+
+impl AllowedMergeMethods {
+    /// Two-parent merge commit.
+    pub const MERGE_COMMIT: u8 = 1 << 0;
+    /// Single-parent squash commit.
+    pub const SQUASH: u8 = 1 << 1;
+    /// Rebased linear commit series.
+    pub const REBASE: u8 = 1 << 2;
+    /// Existing-object fast-forward-only advance.
+    pub const FAST_FORWARD_ONLY: u8 = 1 << 3;
+    /// Every native merge method permitted (historical default).
+    pub const ALL: Self =
+        Self(Self::MERGE_COMMIT | Self::SQUASH | Self::REBASE | Self::FAST_FORWARD_ONLY);
+
+    pub const fn try_from_bits(bits: u8) -> Result<Self, CodecRefusal> {
+        if bits == 0 || (bits & !Self::ALL.0) != 0 {
+            return Err(invalid_native("review_protection.allowed_merge_methods"));
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn validate(self) -> Result<(), CodecRefusal> {
+        if self.0 == 0 || (self.0 & !Self::ALL.0) != 0 {
+            return Err(invalid_native("review_protection.allowed_merge_methods"));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    #[must_use]
+    pub const fn allows_merge_commit(self) -> bool {
+        (self.0 & Self::MERGE_COMMIT) != 0
+    }
+
+    #[must_use]
+    pub const fn allows_squash(self) -> bool {
+        (self.0 & Self::SQUASH) != 0
+    }
+
+    #[must_use]
+    pub const fn allows_rebase(self) -> bool {
+        (self.0 & Self::REBASE) != 0
+    }
+
+    #[must_use]
+    pub const fn allows_fast_forward_only(self) -> bool {
+        (self.0 & Self::FAST_FORWARD_ONLY) != 0
+    }
+
+    /// Canonical lowercase spellings in fixed wire-bit order.
+    #[must_use]
+    pub fn tokens(self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(4);
+        if self.allows_merge_commit() {
+            out.push("merge");
+        }
+        if self.allows_squash() {
+            out.push("squash");
+        }
+        if self.allows_rebase() {
+            out.push("rebase");
+        }
+        if self.allows_fast_forward_only() {
+            out.push("fast_forward");
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<u8> {
+        match token {
+            "merge" | "merge-commit" | "merge_commit" => Some(Self::MERGE_COMMIT),
+            "squash" => Some(Self::SQUASH),
+            "rebase" => Some(Self::REBASE),
+            "fast_forward" | "fast-forward" | "fast-forward-only" => Some(Self::FAST_FORWARD_ONLY),
+            _ => None,
+        }
+    }
+}
+
+impl Default for AllowedMergeMethods {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Rule governing whether an existing canonical approval survives a target
+/// branch advance on the same pull request and policy epoch.
+///
+/// Historical policies default to [`ApprovalSurvivalRule::ExactCandidate`],
+/// requiring exact `(pull_request_version, target_tip, candidate)` equality.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ApprovalSurvivalRule {
+    /// Approvals bind the exact PR version, target tip, and candidate commit.
+    #[default]
+    ExactCandidate,
+    /// Approvals on an earlier version of the same PR, branch pair, and policy
+    /// epoch survive forward target moves when the verified target-to-candidate
+    /// tree delta equals the reviewed clean PR diff.
+    UnchangedDiff,
+}
+
+impl ApprovalSurvivalRule {
+    #[must_use]
+    pub const fn code_point(self) -> u8 {
+        match self {
+            Self::ExactCandidate => 0,
+            Self::UnchangedDiff => 1,
+        }
+    }
+
+    pub const fn from_code_point(value: u8) -> Result<Self, CodecRefusal> {
+        match value {
+            0 => Ok(Self::ExactCandidate),
+            1 => Ok(Self::UnchangedDiff),
+            _ => Err(invalid_native("review_protection.approval_survival")),
+        }
+    }
+
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::ExactCandidate => "exact_candidate",
+            Self::UnchangedDiff => "unchanged_diff",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "exact_candidate" | "exact-candidate" => Some(Self::ExactCandidate),
+            "unchanged_diff" | "unchanged-diff" => Some(Self::UnchangedDiff),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtectedBranch {
     pub name: RefName,
@@ -202,6 +354,12 @@ pub struct ProtectedBranch {
     /// Strictly sorted by (raw path bytes, scope), without duplicate selectors.
     /// Historical policy encodings decode to an empty vector.
     pub path_reviews: Vec<PathReviewRule>,
+    /// Merge methods admitted by this protected branch. Historical policy
+    /// encodings decode to [`AllowedMergeMethods::ALL`].
+    pub allowed_merge_methods: AllowedMergeMethods,
+    /// Approval survival policy across forward target moves. Historical policy
+    /// encodings decode to [`ApprovalSurvivalRule::ExactCandidate`].
+    pub approval_survival: ApprovalSurvivalRule,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewProtection {
@@ -246,11 +404,19 @@ impl ReviewProtection {
             {
                 return Err(invalid_native("review_protection.required_approvals"));
             }
+            branch.allowed_merge_methods.validate()?;
+            if branch.approval_survival == ApprovalSurvivalRule::UnchangedDiff
+                && branch.reviewers.is_empty()
+                && branch.path_reviews.is_empty()
+            {
+                return Err(invalid_native("review_protection.approval_survival"));
+            }
             if (branch.reviewers.is_empty()
                 && branch.required_checks.is_empty()
                 && branch.required_candidate_checks.is_empty()
                 && branch.path_reviews.is_empty()
-                && !branch.require_merge_queue)
+                && !branch.require_merge_queue
+                && branch.allowed_merge_methods.is_all())
                 || branch
                     .required_checks
                     .len()
@@ -306,6 +472,16 @@ impl ReviewProtection {
         self.branches
             .iter()
             .any(|branch| !branch.required_candidate_checks.is_empty())
+    }
+    /// Merge-strategy or approval-survival rules require kind 30. Policies
+    /// using the default (all methods allowed, exact-candidate approvals) keep
+    /// every historical canonical byte and identity.
+    #[must_use]
+    pub fn has_merge_policy(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            !branch.allowed_merge_methods.is_all()
+                || branch.approval_survival != ApprovalSurvivalRule::ExactCandidate
+        })
     }
     /// Path-scoped quorums require the explicit path-review wire kind. An old
     /// reader must refuse that required kind instead of discarding its rules.
@@ -363,13 +539,16 @@ impl NativeProtectionEvent {
     }
     pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         self.validate()?;
-        let with_paths = self.protection.has_path_reviews();
+        let with_merge_policy = self.protection.has_merge_policy();
+        let with_paths = with_merge_policy || self.protection.has_path_reviews();
         let with_candidates = with_paths || self.protection.has_required_candidate_checks();
         let with_queue = with_candidates || self.protection.has_required_merge_queue();
         // Kinds 16 through 18 wrap an explicitly named protection encoding.
         // No queue restriction means exactly the historical base and bytes.
         if self.protection.ref_policy.is_some() {
-            out.write_scalar(if with_paths {
+            out.write_scalar(if with_merge_policy {
+                30_u32
+            } else if with_paths {
                 26_u32
             } else if with_candidates {
                 21_u32
@@ -441,6 +620,10 @@ impl NativeProtectionEvent {
                     out.write_scalar(rule.required_approvals);
                 }
             }
+            if with_merge_policy {
+                out.write_scalar(branch.allowed_merge_methods.bits());
+                out.write_scalar(branch.approval_survival.code_point());
+            }
         }
         if let Some(snapshot) = &self.protection.ref_policy {
             out.write_bytes("review_protection.ref_policy", &snapshot.encode()?)?;
@@ -480,17 +663,26 @@ impl NativeProtectionEvent {
         input: &mut Decoder<'_>,
         profile: fgit_policy::reference_profile::ReferencePolicyProfile,
     ) -> Result<Self, CodecRefusal> {
-        let (checks, quorum, queue, candidates, paths) =
+        let (checks, quorum, queue, candidates, paths, merge_policy) =
             match input.read_scalar::<u32>("review_protection.base_kind")? {
-                9 => (false, false, false, false, false),
-                13 => (true, false, false, false, false),
-                14 => (true, true, false, false, false),
-                19 => (true, true, true, false, false),
-                21 => (true, true, true, true, false),
-                26 => (true, true, true, true, true),
+                9 => (false, false, false, false, false, false),
+                13 => (true, false, false, false, false, false),
+                14 => (true, true, false, false, false, false),
+                19 => (true, true, true, false, false, false),
+                21 => (true, true, true, true, false, false),
+                26 => (true, true, true, true, true, false),
+                30 => (true, true, true, true, true, true),
                 _ => return Err(invalid_native("review_protection.base_kind")),
             };
-        let mut value = Self::read_profile(input, checks, quorum, queue, candidates, paths)?;
+        let mut value = Self::read_profile(
+            input,
+            checks,
+            quorum,
+            queue,
+            candidates,
+            paths,
+            merge_policy,
+        )?;
         let frame = input.read_bytes("review_protection.ref_policy")?;
         let snapshot = decode_ref_policy_with_limits(frame, input.limits())?;
         if fgit_policy::reference_profile::classify(&snapshot).ok() != Some(profile) {
@@ -506,15 +698,26 @@ impl NativeProtectionEvent {
         with_quorum: bool,
         with_queue: bool,
     ) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, with_checks, with_quorum, with_queue, false, false)
+        Self::read_profile(
+            input,
+            with_checks,
+            with_quorum,
+            with_queue,
+            false,
+            false,
+            false,
+        )
     }
     pub(super) fn read_with_candidate_checks(
         input: &mut Decoder<'_>,
     ) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, true, true, true, true, false)
+        Self::read_profile(input, true, true, true, true, false, false)
     }
     pub(super) fn read_with_path_reviews(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, true, true, true, true, true)
+        Self::read_profile(input, true, true, true, true, true, false)
+    }
+    pub(super) fn read_with_merge_policy(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        Self::read_profile(input, true, true, true, true, true, true)
     }
     fn read_profile(
         input: &mut Decoder<'_>,
@@ -523,6 +726,7 @@ impl NativeProtectionEvent {
         with_queue: bool,
         with_candidates: bool,
         with_paths: bool,
+        with_merge_policy: bool,
     ) -> Result<Self, CodecRefusal> {
         fn count(
             input: &mut Decoder<'_>,
@@ -658,6 +862,19 @@ impl NativeProtectionEvent {
                     path_reviews.push(rule);
                 }
             }
+            let (allowed_merge_methods, approval_survival) = if with_merge_policy {
+                let bits = input.read_scalar::<u8>("review_protection.allowed_merge_methods")?;
+                let methods = AllowedMergeMethods::try_from_bits(bits)?;
+                let survival = ApprovalSurvivalRule::from_code_point(
+                    input.read_scalar::<u8>("review_protection.approval_survival")?,
+                )?;
+                (methods, survival)
+            } else {
+                (
+                    AllowedMergeMethods::ALL,
+                    ApprovalSurvivalRule::ExactCandidate,
+                )
+            };
             branches.push(ProtectedBranch {
                 name,
                 reviewers,
@@ -666,6 +883,8 @@ impl NativeProtectionEvent {
                 required_candidate_checks,
                 require_merge_queue,
                 path_reviews,
+                allowed_merge_methods,
+                approval_survival,
             });
         }
         let value = Self {
@@ -678,9 +897,16 @@ impl NativeProtectionEvent {
             },
         };
         value.validate()?;
-        // Queue kind 19 always carries quorum/check fields and at least one
-        // true queue flag. Historical kinds retain their smallest encoding.
-        let canonical_kind = if with_paths {
+        // Kind 30 carries merge-method/approval-survival rules; historical
+        // kinds retain their smallest canonical encoding.
+        let canonical_kind = if with_merge_policy {
+            with_paths
+                && with_candidates
+                && with_queue
+                && with_quorum
+                && with_checks
+                && value.protection.has_merge_policy()
+        } else if with_paths {
             with_candidates
                 && with_queue
                 && with_quorum
@@ -802,3 +1028,6 @@ mod candidate_check_tests;
 
 #[cfg(test)]
 mod path_review_tests;
+
+#[cfg(test)]
+mod merge_policy_tests;

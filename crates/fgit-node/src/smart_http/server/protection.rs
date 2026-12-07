@@ -9,11 +9,11 @@ use std::io::Read;
 use fgit_admission::merge::native::protection::ProtectionState;
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_forge::event::protection::{
-    MAX_BRANCH_PATH_REVIEWS, MAX_BRANCH_REQUIRED_CHECKS, MAX_BRANCH_REVIEWERS,
-    MAX_PATH_REVIEW_PATH_BYTES, MAX_POLICY_ADMINISTRATORS, MAX_POLICY_PATH_REVIEWS,
-    MAX_PROTECTED_BRANCHES, MAX_REF_POLICY_FRAME_BYTES, PathReviewRule, PathReviewScope,
-    ProtectedBranch, ProtectionCommand, RequiredCandidateWorkflowCheck, RequiredWorkflowCheck,
-    ReviewProtection, compile_ref_policy, decode_ref_policy,
+    AllowedMergeMethods, ApprovalSurvivalRule, MAX_BRANCH_PATH_REVIEWS, MAX_BRANCH_REQUIRED_CHECKS,
+    MAX_BRANCH_REVIEWERS, MAX_PATH_REVIEW_PATH_BYTES, MAX_POLICY_ADMINISTRATORS,
+    MAX_POLICY_PATH_REVIEWS, MAX_PROTECTED_BRANCHES, MAX_REF_POLICY_FRAME_BYTES, PathReviewRule,
+    PathReviewScope, ProtectedBranch, ProtectionCommand, RequiredCandidateWorkflowCheck,
+    RequiredWorkflowCheck, ReviewProtection, compile_ref_policy, decode_ref_policy,
 };
 use fgit_forge::{AggregateId, AggregateVersion, ExpectedVersion, ForgeEventPayload};
 use fgit_types::{
@@ -38,7 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_COMMAND_FIELDS: usize = 5
     + MAX_POLICY_ADMINISTRATORS
     + MAX_POLICY_PATH_REVIEWS
-    + MAX_PROTECTED_BRANCHES * (MAX_BRANCH_REVIEWERS + MAX_BRANCH_REQUIRED_CHECKS + 2);
+    + MAX_PROTECTED_BRANCHES * (MAX_BRANCH_REVIEWERS + MAX_BRANCH_REQUIRED_CHECKS + 4);
 
 /// Recognize the API family before a malformed suffix can fall through to Git.
 pub(super) fn is_route(target: &str) -> bool {
@@ -277,6 +277,8 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
     let mut ref_policy = None;
     let mut administrators = BTreeSet::new();
     let mut quorums = BTreeMap::<RefName, u16>::new();
+    let mut merge_methods = BTreeMap::<RefName, AllowedMergeMethods>::new();
+    let mut approval_survivals = BTreeMap::<RefName, ApprovalSurvivalRule>::new();
     let mut branches = BTreeMap::<
         RefName,
         (
@@ -424,6 +426,34 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
                     return Err(ApiError::too_large());
                 }
             }
+            "allowed_merge_methods" => {
+                let (name, raw_methods) = value
+                    .split_once(':')
+                    .ok_or_else(|| ApiError::bad("invalid_allowed_merge_methods"))?;
+                let name = reference(name)?;
+                let methods = parse_allowed_merge_methods(raw_methods)?;
+                if merge_methods.insert(name.clone(), methods).is_some() {
+                    return Err(ApiError::bad("duplicate_allowed_merge_methods"));
+                }
+                branches.entry(name).or_default();
+                if branches.len() > MAX_PROTECTED_BRANCHES {
+                    return Err(ApiError::too_large());
+                }
+            }
+            "approval_survival" => {
+                let (name, raw_rule) = value
+                    .split_once(':')
+                    .ok_or_else(|| ApiError::bad("invalid_approval_survival"))?;
+                let name = reference(name)?;
+                let rule = ApprovalSurvivalRule::parse_token(raw_rule)
+                    .ok_or_else(|| ApiError::bad("invalid_approval_survival"))?;
+                if approval_survivals.insert(name, rule).is_some() {
+                    return Err(ApiError::bad("duplicate_approval_survival"));
+                }
+                if approval_survivals.len() > MAX_PROTECTED_BRANCHES {
+                    return Err(ApiError::too_large());
+                }
+            }
             "ref_policy_source" => {
                 let snapshot =
                     compile_ref_policy(&value).map_err(|_| ApiError::bad("invalid_ref_policy"))?;
@@ -467,6 +497,12 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
     if quorums.keys().any(|name| !branches.contains_key(name)) {
         return Err(ApiError::bad("approval_count_without_branch"));
     }
+    if approval_survivals
+        .keys()
+        .any(|name| !branches.contains_key(name))
+    {
+        return Err(ApiError::bad("approval_survival_without_branch"));
+    }
     let protection = ReviewProtection {
         ref_policy,
         administrators: administrators.into_iter().collect(),
@@ -493,6 +529,14 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
                             .unwrap_or(reviewers.len() as u16),
                         required_checks: required_checks.into_iter().collect(),
                         required_candidate_checks: required_candidate_checks.into_iter().collect(),
+                        allowed_merge_methods: merge_methods
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(AllowedMergeMethods::ALL),
+                        approval_survival: approval_survivals
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(ApprovalSurvivalRule::ExactCandidate),
                         name,
                         reviewers: reviewers.into_iter().collect(),
                     }
@@ -508,6 +552,23 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
         expected_epoch,
         protection,
     })
+}
+
+fn parse_allowed_merge_methods(raw: &str) -> Result<AllowedMergeMethods, ApiError> {
+    if raw.is_empty() {
+        return Err(ApiError::bad("invalid_allowed_merge_methods"));
+    }
+    let mut bits = 0_u8;
+    for token in raw.split(',') {
+        let bit = AllowedMergeMethods::parse_token(token)
+            .ok_or_else(|| ApiError::bad("invalid_allowed_merge_methods"))?;
+        if (bits & bit) != 0 {
+            return Err(ApiError::bad("duplicate_allowed_merge_method"));
+        }
+        bits |= bit;
+    }
+    AllowedMergeMethods::try_from_bits(bits)
+        .map_err(|_| ApiError::bad("invalid_allowed_merge_methods"))
 }
 
 fn principal(text: &str) -> Result<PrincipalId, ApiError> {
@@ -641,8 +702,30 @@ fn policy_json(protection: &ReviewProtection) -> Result<String, ApiError> {
             .branches
             .iter()
             .map(|branch| {
+                let extra_methods = if branch.allowed_merge_methods.is_all() {
+                    String::new()
+                } else {
+                    format!(
+                        ",\"allowed_merge_methods\":[{}]",
+                        branch
+                            .allowed_merge_methods
+                            .tokens()
+                            .into_iter()
+                            .map(quote)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                };
+                let extra_survival = if branch.approval_survival == ApprovalSurvivalRule::ExactCandidate {
+                    String::new()
+                } else {
+                    format!(
+                        ",\"approval_survival\":{}",
+                        quote(branch.approval_survival.token())
+                    )
+                };
                 format!(
-                "{{\"reference_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]}}",
+                "{{\"reference_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}}}",
                 quote(&hex(branch.name.as_bytes())),
                 branch
                     .reviewers

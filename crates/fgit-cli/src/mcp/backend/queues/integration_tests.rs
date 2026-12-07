@@ -292,6 +292,8 @@ fn queue_landing_cannot_bypass_required_review_and_original_refusal_stays_final(
                 reviewers: vec![fgit_types::PrincipalId::from_bytes([0x44; 16])],
                 required_approvals: 1,
                 required_checks: Vec::new(),
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

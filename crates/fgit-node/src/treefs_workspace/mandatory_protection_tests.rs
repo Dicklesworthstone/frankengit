@@ -32,6 +32,8 @@ fn protection_policy(names: &[&[u8]], administrators: &[u8], reviewers: &[u8]) -
                 required_checks: Vec::new(),
                 name: RefName::try_new(name).unwrap(),
                 reviewers: reviewers.iter().copied().map(actor).collect(),
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             })
             .collect(),
     };

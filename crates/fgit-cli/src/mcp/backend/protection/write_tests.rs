@@ -541,3 +541,104 @@ fn mcp_approval_quorum_refuses_ineligible_counts_and_ambiguous_json_types() {
     fields(&mut args).insert("required_approvals".into(), json::number(1));
     assert!(write::parse(&args).is_err());
 }
+
+#[test]
+fn mcp_merge_methods_and_approval_survival_enforce_canonical_order_and_round_trip() {
+    use fgit_forge::event::protection::{AllowedMergeMethods, ApprovalSurvivalRule};
+
+    let args = arguments();
+    let default_cmd = write::parse(&args).unwrap();
+    assert_eq!(
+        default_cmd.protection.branches[0].allowed_merge_methods,
+        AllowedMergeMethods::ALL
+    );
+    assert_eq!(
+        default_cmd.protection.branches[0].approval_survival,
+        ApprovalSurvivalRule::ExactCandidate
+    );
+    let rendered_default = policy_value(&default_cmd.protection).unwrap();
+    let Value::Array(default_branches) = &rendered_default.object().unwrap()["branches"] else {
+        panic!("branches")
+    };
+    assert!(
+        !default_branches[0]
+            .object()
+            .unwrap()
+            .contains_key("allowed_merge_methods")
+    );
+    assert!(
+        !default_branches[0]
+            .object()
+            .unwrap()
+            .contains_key("approval_survival")
+    );
+
+    // Out-of-order, duplicate, empty, or unknown merge methods refuse.
+    for bad in [
+        Value::Array(Vec::new()),
+        Value::Array(vec![text("squash"), text("merge")]),
+        Value::Array(vec![text("squash"), text("squash")]),
+        Value::Array(vec![text("fast-forward")]),
+        text("squash"),
+    ] {
+        let mut args = arguments();
+        fields(&mut args).insert("allowed_merge_methods".into(), bad);
+        assert!(write::parse(&args).is_err());
+    }
+    for bad in [text("unchanged-diff"), text("unknown"), Value::Bool(true)] {
+        let mut args = arguments();
+        fields(&mut args).insert("approval_survival".into(), bad);
+        assert_eq!(
+            write::parse(&args).unwrap_err().code,
+            "invalid_approval_survival"
+        );
+    }
+
+    // Valid non-default merge methods + unchanged_diff survival parse and render cleanly.
+    let mut args = arguments();
+    fields(&mut args).insert(
+        "allowed_merge_methods".into(),
+        Value::Array(vec![text("squash"), text("fast_forward")]),
+    );
+    fields(&mut args).insert("approval_survival".into(), text("unchanged_diff"));
+    let parsed = write::parse(&args).unwrap();
+    assert_eq!(
+        parsed.protection.branches[0].allowed_merge_methods,
+        AllowedMergeMethods::try_from_bits(
+            AllowedMergeMethods::SQUASH | AllowedMergeMethods::FAST_FORWARD_ONLY
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        parsed.protection.branches[0].approval_survival,
+        ApprovalSurvivalRule::UnchangedDiff
+    );
+    let rendered = policy_value(&parsed.protection).unwrap();
+    let Value::Array(branches) = &rendered.object().unwrap()["branches"] else {
+        panic!("branches")
+    };
+    let first = branches[0].object().unwrap();
+    assert_eq!(
+        first.get("allowed_merge_methods"),
+        Some(&Value::Array(vec![text("squash"), text("fast_forward")]))
+    );
+    assert_eq!(
+        first.get("approval_survival"),
+        Some(&text("unchanged_diff"))
+    );
+
+    // Strategy-only branch without reviewers is allowed; adding unchanged_diff without reviewers refuses.
+    let mut strategy_only = arguments();
+    fields(&mut strategy_only).insert("required_reviewers".into(), Value::Array(Vec::new()));
+    fields(&mut strategy_only).insert("required_approvals".into(), json::number(0));
+    fields(&mut strategy_only).insert(
+        "allowed_merge_methods".into(),
+        Value::Array(vec![text("squash")]),
+    );
+    assert!(write::parse(&strategy_only).is_ok());
+    fields(&mut strategy_only).insert("approval_survival".into(), text("unchanged_diff"));
+    assert_eq!(
+        write::parse(&strategy_only).unwrap_err().code,
+        "invalid_review_protection"
+    );
+}

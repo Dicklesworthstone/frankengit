@@ -4,7 +4,10 @@
 
 use fgit_authority::AsyncAuthorityStore;
 use fgit_chronicle::PublicationBasis;
-use fgit_forge::event::{NativeMerge, protection::PathReviewRule};
+use fgit_forge::event::{
+    NativeMerge,
+    protection::{ApprovalSurvivalRule, PathReviewRule},
+};
 use fgit_types::{PolicyEpoch, PrincipalId, RefusalCode};
 
 use super::super::{NativeMergeIntent, NativeMergeMethod};
@@ -112,6 +115,8 @@ pub(super) async fn verify_at<S, C>(
     epoch: PolicyEpoch,
     rules: &[PathReviewRule],
     paths: Option<&VerifiedMergePaths>,
+    approval_survival: ApprovalSurvivalRule,
+    surviving_approvals: Option<&super::approval_survival::VerifiedApprovalDiffs>,
     cancelled: &C,
 ) -> Result<(), ProjectionFailure>
 where
@@ -124,8 +129,9 @@ where
     }
     for rule in matching_rules(merge, rules, paths, cancelled)? {
         // Independent votes retain the exact current PR, base, candidate and
-        // policy epoch binding. A matching rule never waives any other rule.
-        super::super::pull_request::reviews::gate::verify_quorum_at(
+        // policy epoch binding (or verified unchanged-diff survival when enabled).
+        // A matching rule never waives any other rule.
+        super::super::pull_request::reviews::gate::verify_quorum_with_survival_at(
             store,
             cx,
             basis,
@@ -134,6 +140,8 @@ where
             epoch,
             &rule.reviewers,
             rule.required_approvals,
+            approval_survival,
+            surviving_approvals,
             cancelled,
         )
         .await?;

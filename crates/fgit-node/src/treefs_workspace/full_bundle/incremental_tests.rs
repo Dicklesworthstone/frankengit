@@ -489,6 +489,8 @@ fn incremental_atomic_update_cannot_bypass_repository_required_review_protection
                     required_checks: Vec::new(),
                     name: reference("refs/heads/main"),
                     reviewers: vec![PrincipalId::from_bytes([9; 16])],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

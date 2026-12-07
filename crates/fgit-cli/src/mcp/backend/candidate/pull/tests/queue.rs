@@ -27,6 +27,8 @@ fn protect(f: &mut Fixture) {
                 required_checks: Vec::new(),
                 name: f.subject.target_ref.clone(),
                 reviewers: vec![actor(2)],
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

@@ -175,6 +175,8 @@ fn history_with_conflicts(
                         reviewers: vec![REVIEWER],
                         required_approvals: 1,
                     }],
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 }],
             },
         };

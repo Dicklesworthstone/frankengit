@@ -26,6 +26,8 @@ fn install(fixture: &mut Fixture, reviewers: &[u8], required_approvals: u16, key
                 reviewers: reviewers.iter().copied().map(actor).collect(),
                 required_approvals,
                 required_checks: Vec::new(),
+                allowed_merge_methods: Default::default(),
+                approval_survival: Default::default(),
             }],
         },
     };

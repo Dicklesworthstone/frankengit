@@ -91,6 +91,8 @@ fn install_with_queue_requirement(
                     reviewers: Vec::new(),
                     required_checks: vec![required.clone()],
                     required_candidate_checks: Vec::new(),
+                    allowed_merge_methods: Default::default(),
+                    approval_survival: Default::default(),
                 })
                 .collect(),
         },

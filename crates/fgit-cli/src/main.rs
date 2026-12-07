@@ -943,6 +943,45 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                         );
                     }
                 }
+                fgit_cli::AtReport::Comments {
+                    position,
+                    pull_request,
+                    page,
+                } => {
+                    if let Some(page) = page {
+                        println!(
+                            "comments for #{pull_request} at {position} (head {}, discussion version {}, {} comments):",
+                            page.source_head,
+                            page.discussion_version.map_or(0, |v| v.get()),
+                            page.comments.len()
+                        );
+                        for comment in page.comments {
+                            let anchor = match (&comment.anchor, comment.anchor_status) {
+                                (Some(anchor), Some(status)) => format!(
+                                    " [anchor {}:{}:line_start={}+{} blob={} status={}]",
+                                    anchor.side.as_str(),
+                                    String::from_utf8_lossy(&anchor.path),
+                                    anchor.line_start,
+                                    anchor.line_count,
+                                    anchor.blob,
+                                    status.as_str()
+                                ),
+                                _ => String::new(),
+                            };
+                            println!(
+                                "  #{} actor={}{}: {}",
+                                comment.version.get(),
+                                comment.actor,
+                                anchor,
+                                comment.body
+                            );
+                        }
+                    } else {
+                        println!(
+                            "comments for #{pull_request} at {position}: no visible native pull request"
+                        );
+                    }
+                }
                 fgit_cli::AtReport::Diff {
                     older,
                     newer,

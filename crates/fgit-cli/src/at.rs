@@ -14,7 +14,7 @@ use fgit_forge::snapshot::{
     ForgeSnapshot, ForgeSnapshotDiff, HistoricalBatch, PositionTarget, SnapshotDisclosurePolicy,
     SnapshotLimits, SnapshotRefusal, project_snapshot_from_history,
 };
-use fgit_node::{NodeRequestContext, OneNode, PullRequestChecksPage};
+use fgit_node::{NodeRequestContext, OneNode, PullRequestChecksPage, PullRequestCommentsPage};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 
 use crate::{AtReport, CliOutcome, CliRefusal, encode_derived_id};
@@ -288,6 +288,130 @@ async fn checks(
     }
 }
 
+async fn comments(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    head: RepositoryAuthorityHeadId,
+    number: PullRequestNumber,
+    allowed_refs: Option<&BTreeMap<Vec<u8>, GitOid>>,
+) -> Result<Option<PullRequestCommentsPage>, CliRefusal> {
+    if let Some(refs) = allowed_refs {
+        live(request)?;
+        let pr_page = node
+            .read_pull_requests_in(
+                request,
+                &Default::default(),
+                number.get() - 1,
+                1,
+                Some(head),
+            )
+            .await
+            .map_err(|error| inconsistent(error.to_string()))?;
+        if pr_page.source_head != head {
+            return Err(inconsistent("native PR page changed its selected head"));
+        }
+        let Some(row) = pr_page
+            .pull_requests
+            .into_iter()
+            .find(|row| row.number == number)
+        else {
+            return Ok(None);
+        };
+        let (source, target) = match &row.event.payload {
+            ForgeEventPayload::PullRequestChangedNative(change) => {
+                (&change.data.source_ref, &change.data.target_ref)
+            }
+            ForgeEventPayload::MergeCommittedNative(merge) => {
+                (&merge.source_ref, &merge.target_ref)
+            }
+            _ => return Err(inconsistent("native PR reader returned a legacy event")),
+        };
+        if !refs.contains_key(source.as_bytes()) || !refs.contains_key(target.as_bytes()) {
+            return Ok(None);
+        }
+    }
+    let mut after = 0_u64;
+    let mut answer: Option<PullRequestCommentsPage> = None;
+    let mut count = 0;
+    let mut bytes = 0;
+    loop {
+        live(request)?;
+        let page = node
+            .read_pull_request_comments_in(
+                request,
+                &Default::default(),
+                number,
+                after,
+                PAGE_ROWS,
+                Some(head),
+            )
+            .await
+            .map_err(|error| inconsistent(error.to_string()))?;
+        let Some(mut page) = page else {
+            return if answer.is_none() {
+                Ok(None)
+            } else {
+                Err(inconsistent(
+                    "native PR disappeared within a pinned comments walk",
+                ))
+            };
+        };
+        if page.source_head != head || page.number != number {
+            return Err(inconsistent(
+                "native comments page changed its selected head or PR",
+            ));
+        }
+        page.validate_window(after, PAGE_ROWS)
+            .map_err(|error| inconsistent(format!("invalid native comments page: {error:?}")))?;
+        if let Some(refs) = allowed_refs
+            && page.comments.iter().any(|comment| {
+                comment.anchor.as_ref().is_some_and(|anchor| {
+                    !refs.contains_key(anchor.source_ref.as_bytes())
+                        || !refs.contains_key(anchor.target_ref.as_bytes())
+                })
+            })
+        {
+            return Ok(None);
+        }
+        charge(&mut count, page.comments.len(), MAX_ROWS)?;
+        for comment in &page.comments {
+            live(request)?;
+            let anchor_bytes = comment.anchor.as_ref().map_or(0, |anchor| {
+                anchor.path.len() + std::mem::size_of_val(anchor)
+            });
+            charge(
+                &mut bytes,
+                comment.body.len() + anchor_bytes + std::mem::size_of_val(comment),
+                MAX_ROW_BYTES,
+            )?;
+        }
+        let next = page.next_after;
+        if let Some(current) = &mut answer {
+            if current.source_head != page.source_head
+                || current.number != page.number
+                || current.discussion_version != page.discussion_version
+            {
+                return Err(inconsistent(
+                    "native comments pages changed their selected PR or discussion version",
+                ));
+            }
+            current.comments.append(&mut page.comments);
+            current.next_after = next;
+        } else {
+            answer = Some(page);
+        }
+        let Some(next) = next else {
+            return Ok(answer);
+        };
+        if next <= after || count == MAX_ROWS {
+            return Err(inconsistent(
+                "native comments continuation is invalid or exceeds the complete answer bound",
+            ));
+        }
+        after = next;
+    }
+}
+
 fn all_prs(snapshot: &ForgeSnapshot, native: &NativePrs) -> BTreeSet<PullRequestNumber> {
     snapshot
         .pull_requests
@@ -454,6 +578,14 @@ pub(super) async fn read_in(
                 position: target.to_string(),
                 pull_request: number.get(),
                 page: checks(node, request, snapshot.effective_head_id, number, allowed).await?,
+            }
+        }
+        Some("comments") => {
+            let number = check_pr.ok_or(CliRefusal::Usage)?;
+            AtReport::Comments {
+                position: target.to_string(),
+                pull_request: number.get(),
+                page: comments(node, request, snapshot.effective_head_id, number, allowed).await?,
             }
         }
         Some("diff") => {

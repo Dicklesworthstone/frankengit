@@ -3,11 +3,12 @@
 use fgit_forge::{
     AggregateVersion, ExpectedVersion,
     event::protection::{
-        MAX_BRANCH_PATH_REVIEWS, MAX_BRANCH_REQUIRED_CHECKS, MAX_BRANCH_REVIEWERS,
-        MAX_PATH_REVIEW_PATH_BYTES, MAX_POLICY_ADMINISTRATORS, MAX_PROTECTED_BRANCHES,
-        MAX_REF_POLICY_FRAME_BYTES, MAX_REF_POLICY_SOURCE_BYTES, PathReviewRule, PathReviewScope,
-        ProtectedBranch, ProtectionCommand, RequiredCandidateWorkflowCheck, RequiredWorkflowCheck,
-        ReviewProtection, compile_ref_policy, decode_ref_policy,
+        AllowedMergeMethods, ApprovalSurvivalRule, MAX_BRANCH_PATH_REVIEWS,
+        MAX_BRANCH_REQUIRED_CHECKS, MAX_BRANCH_REVIEWERS, MAX_PATH_REVIEW_PATH_BYTES,
+        MAX_POLICY_ADMINISTRATORS, MAX_PROTECTED_BRANCHES, MAX_REF_POLICY_FRAME_BYTES,
+        MAX_REF_POLICY_SOURCE_BYTES, PathReviewRule, PathReviewScope, ProtectedBranch,
+        ProtectionCommand, RequiredCandidateWorkflowCheck, RequiredWorkflowCheck, ReviewProtection,
+        compile_ref_policy, decode_ref_policy,
     },
 };
 use fgit_types::{DecisionOutcome, PolicyEpoch, PrincipalId, RefName};
@@ -93,6 +94,48 @@ pub(super) fn tool() -> Tool {
             ("type", text("boolean")),
             ("default", Value::Bool(false)),
             ("description", text("Require an authenticated canonical queue landing targeting this branch. Any validated queue for that target qualifies; direct ref writes and ordinary PR merges do not. Reviews and checks remain required. Omitted means false, including historical policies.")),
+        ]),
+    );
+    branch.insert(
+        "allowed_merge_methods".into(),
+        object([
+            ("type", text("array")),
+            ("minItems", json::number(1)),
+            ("maxItems", json::number(4)),
+            ("uniqueItems", Value::Bool(true)),
+            (
+                "items",
+                object([
+                    ("type", text("string")),
+                    (
+                        "enum",
+                        Value::Array(vec![
+                            text("merge"),
+                            text("squash"),
+                            text("rebase"),
+                            text("fast_forward"),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "description",
+                text("Admitted native PR merge strategies in canonical bit order (merge, squash, rebase, fast_forward). Omitted permits all four methods."),
+            ),
+        ]),
+    );
+    branch.insert(
+        "approval_survival".into(),
+        object([
+            ("type", text("string")),
+            (
+                "enum",
+                Value::Array(vec![text("exact_candidate"), text("unchanged_diff")]),
+            ),
+            (
+                "description",
+                text("Approval survival policy across forward target moves. Omitted means exact_candidate; unchanged_diff requires branch or path reviewers."),
+            ),
         ]),
     );
     branch.insert("path_reviews".into(), object([
@@ -301,6 +344,8 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
                 "required_approvals",
                 "require_merge_queue",
                 "path_reviews",
+                "allowed_merge_methods",
+                "approval_survival",
             ],
         )?;
         let raw = unhex(mutations::required(fields, "reference_hex")?, MAX_REF_BYTES)?;
@@ -348,6 +393,41 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
             None => false,
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(ToolError::invalid("invalid_merge_queue_requirement")),
+        };
+        let allowed_merge_methods = match fields.get("allowed_merge_methods") {
+            None => AllowedMergeMethods::ALL,
+            Some(_) => {
+                let raw = array(fields, "allowed_merge_methods", 4)?;
+                if raw.is_empty() {
+                    return Err(ToolError::invalid("invalid_allowed_merge_methods"));
+                }
+                let mut bits = 0_u8;
+                let mut previous = 0_u8;
+                for value in raw {
+                    let bit = match value.text() {
+                        Some("merge") => AllowedMergeMethods::MERGE_COMMIT,
+                        Some("squash") => AllowedMergeMethods::SQUASH,
+                        Some("rebase") => AllowedMergeMethods::REBASE,
+                        Some("fast_forward") => AllowedMergeMethods::FAST_FORWARD_ONLY,
+                        _ => return Err(ToolError::invalid("invalid_allowed_merge_methods")),
+                    };
+                    if bit <= previous {
+                        return Err(ToolError::invalid("allowed_merge_methods_not_canonical"));
+                    }
+                    previous = bit;
+                    bits |= bit;
+                }
+                AllowedMergeMethods::try_from_bits(bits)
+                    .map_err(|_| ToolError::invalid("invalid_allowed_merge_methods"))?
+            }
+        };
+        let approval_survival = match fields.get("approval_survival") {
+            None => ApprovalSurvivalRule::ExactCandidate,
+            Some(value) => match value.text() {
+                Some("exact_candidate") => ApprovalSurvivalRule::ExactCandidate,
+                Some("unchanged_diff") => ApprovalSurvivalRule::UnchangedDiff,
+                _ => return Err(ToolError::invalid("invalid_approval_survival")),
+            },
         };
         let raw_candidate_checks = match fields.get("required_candidate_checks") {
             None => &[][..],
@@ -438,7 +518,8 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
             !required_checks.is_empty()
                 || !required_candidate_checks.is_empty()
                 || !path_reviews.is_empty()
-                || require_merge_queue,
+                || require_merge_queue
+                || !allowed_merge_methods.is_all(),
         )?;
         let required_approvals = match fields.get("required_approvals") {
             Some(value) => u16::try_from(
@@ -455,6 +536,8 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
             required_approvals,
             required_checks,
             required_candidate_checks,
+            allowed_merge_methods,
+            approval_survival,
             name,
             reviewers,
         });
