@@ -446,11 +446,31 @@ impl WorkflowCoordinator {
                         refusal: crate::SubstrateRefusal::ReapingUnverifiable
                     }
             );
-        self.ledger
-            .settle_runner_slot(reserved_slot, &receipt, containment_ok)?;
+        if let Err(error) = self
+            .ledger
+            .settle_runner_slot(reserved_slot, &receipt, containment_ok)
+        {
+            for secret in reserved_secrets {
+                self.ledger
+                    .abort_secret_lease(secret, SecretAbortReason::Cancelled);
+            }
+            self.sync_obligations();
+            return Err(error);
+        }
         let mut revoked_remaining = usize::from(receipt.revoked_secrets());
-        for secret in reserved_secrets {
-            let committed = self.ledger.commit_secret_lease(secret, logical_now)?;
+        let mut secret_iter = reserved_secrets.into_iter();
+        while let Some(secret) = secret_iter.next() {
+            let committed = match self.ledger.commit_secret_lease(secret, logical_now) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    for remaining in secret_iter {
+                        self.ledger
+                            .abort_secret_lease(remaining, SecretAbortReason::Cancelled);
+                    }
+                    self.sync_obligations();
+                    return Err(error);
+                }
+            };
             if revoked_remaining > 0 {
                 revoked_remaining -= 1;
                 self.ledger

@@ -619,10 +619,12 @@ where
         let result = self.inner.begin_job(index, job, live);
         if let Err(failure) = &result {
             // A normal begin refusal owns its own cleanup by executor contract.
-            if !failure.retain_workspace {
-                let _ = self
+            if !failure.retain_workspace
+                && self
                     .coordinator
-                    .abort_workspace_scope(WorkspaceAbortReason::MaterializationFailed);
+                    .abort_workspace_scope(WorkspaceAbortReason::MaterializationFailed)
+                    .is_ok()
+            {
                 self.scope_open = false;
             }
         }
@@ -678,7 +680,9 @@ where
         let result = self.inner.finish_job(retain);
         self.scope_open = false;
         if result.is_ok() && !retain {
-            let _ = self.coordinator.commit_workspace_scope(self.graph);
+            self.coordinator
+                .commit_workspace_scope(self.graph)
+                .map_err(|error| WorkerFailure::new(error.to_string(), true))?;
         }
         result
     }

@@ -1534,6 +1534,20 @@ fn gc_staging_lease_and_tombstone_hardening_reject_symlinks_and_preserve_live_ac
             StagingLease::acquire(&staging_dir, ".tmp-linked").expect("regular lease succeeds");
         drop(valid_lease);
 
+        // Directory at `.lease.<entry>` fails closed with InvalidQuery too.
+        let dir_lease = staging_dir.join(".lease..tmp-dir-entry");
+        fs::create_dir(&dir_lease).expect("create dir at lease path");
+        let dir_err = StagingLease::acquire(&staging_dir, ".tmp-dir-entry")
+            .expect_err("directory at lease path must be refused");
+        assert!(matches!(
+            dir_err,
+            StorageMaintenanceRefusal::InvalidQuery(_)
+        ));
+        fs::remove_dir(&dir_lease).expect("remove dir lease");
+        let valid_dir_twin = StagingLease::acquire(&staging_dir, ".tmp-dir-entry")
+            .expect("permitted twin acquires after removing directory");
+        drop(valid_dir_twin);
+
         let tombstones_dir = node.maintenance_root();
         fs::create_dir_all(&tombstones_dir).expect("create maintenance dir");
         let tombstones_link = tombstones_dir.join("tombstones.v1");

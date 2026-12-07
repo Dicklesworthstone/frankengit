@@ -84,7 +84,7 @@ fn derived_evidence_id(tag: Commitment, seq: u64) -> EvidenceRecordId {
 #[derive(Debug)]
 pub(super) struct CoordinatorObligationLedger {
     ledger: Option<ObligationLedger>,
-    open_workspace_scopes: Vec<ReservedObligation<WorkspaceLease>>,
+    open_workspace_scopes: Vec<(u64, ReservedObligation<WorkspaceLease>)>,
     pending_outbox: VecDeque<CommittedObligation<OutboxEffectPermit>>,
     unsettled_runner_slots: Vec<CommittedObligation<RunnerSlot>>,
     unsettled_secret_leases: Vec<CommittedObligation<SecretLease>>,
@@ -289,7 +289,7 @@ impl CoordinatorObligationLedger {
                 CoordinatorRefusal::ObligationLeak(format!("workspace lease reserve: {err}"))
             })?;
         self.next_overlay_seq = seq;
-        self.open_workspace_scopes.push(reserved);
+        self.open_workspace_scopes.push((seq, reserved));
         self.summary.workflow_scopes_opened += 1;
         Ok(())
     }
@@ -298,12 +298,11 @@ impl CoordinatorObligationLedger {
         &mut self,
         evidence_tag: Commitment,
     ) -> Result<(), CoordinatorRefusal> {
-        let reserved = self.open_workspace_scopes.pop().ok_or_else(|| {
+        let (seq, reserved) = self.open_workspace_scopes.pop().ok_or_else(|| {
             CoordinatorRefusal::ObligationLeak(
                 "attempted to commit workspace scope without an open reservation".to_owned(),
             )
         })?;
-        let seq = self.next_overlay_seq;
         let receipt = WorkspacePublished {
             snapshot: derived_generation_id(evidence_tag, seq),
             evidence: derived_evidence_id(evidence_tag, seq),
@@ -315,7 +314,8 @@ impl CoordinatorObligationLedger {
             }
             Err(refused) => {
                 let err = refused.error();
-                self.open_workspace_scopes.push(refused.into_obligation());
+                self.open_workspace_scopes
+                    .push((seq, refused.into_obligation()));
                 Err(CoordinatorRefusal::ObligationLeak(format!(
                     "workspace lease commit refused: {err}"
                 )))
@@ -327,7 +327,7 @@ impl CoordinatorObligationLedger {
         &mut self,
         reason: WorkspaceAbortReason,
     ) -> Result<(), CoordinatorRefusal> {
-        let reserved = self.open_workspace_scopes.pop().ok_or_else(|| {
+        let (_seq, reserved) = self.open_workspace_scopes.pop().ok_or_else(|| {
             CoordinatorRefusal::ObligationLeak(
                 "attempted to abort workspace scope without an open reservation".to_owned(),
             )

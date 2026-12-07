@@ -929,38 +929,58 @@ const fn hex_nibble(byte: u8) -> Result<u8, StorageMaintenanceRefusal> {
 }
 
 fn open_regular_lease_rw(path: &Path) -> Result<File, StorageMaintenanceRefusal> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        use rustix::io::Errno;
-        match rustix::fs::open(
-            path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(fd) => Ok(File::from(fd)),
-            Err(Errno::LOOP) => Err(StorageMaintenanceRefusal::InvalidQuery(
-                "staging lease path must be a regular file, not a link or special file",
-            )),
-            Err(err) => Err(StorageMaintenanceRefusal::Io {
-                operation: "open_staging_lease",
-                detail: err.to_string(),
-            }),
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            use rustix::io::Errno;
+            match rustix::fs::open(
+                path,
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(fd) => File::from(fd),
+                Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO) => {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "staging lease path must be a regular file, not a link or special file",
+                    ));
+                }
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "open_staging_lease",
+                        detail: err.to_string(),
+                    });
+                }
+            }
         }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| StorageMaintenanceRefusal::Io {
+                    operation: "open_staging_lease",
+                    detail: e.to_string(),
+                })?
+        }
+    };
+    let meta = file.metadata().map_err(|e| StorageMaintenanceRefusal::Io {
+        operation: "stat_staging_lease",
+        detail: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "staging lease path must be a regular file, not a link or special file",
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "open_staging_lease",
-                detail: e.to_string(),
-            })
-    }
+    Ok(file)
 }
 
 enum RegularOpenResult {
