@@ -42,11 +42,12 @@ impl OneNode {
                 "ranked search has no document-ID continuation",
             )));
         }
-        let (current_source, selection) = self
+        let (current_source, selection, _pin) = self
             .select_current_lexical_index_in(request, &query)
             .await?;
+        let derived_store = self.derived_index_store();
         let store = LexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             current_source.namespace,
             query.reference.clone(),
         )

@@ -22,8 +22,8 @@ use super::{
     BTreeMap, Digest, Entry, GitHashAlgorithm, GitOid, IndexedDocument, LexicalError, LexicalHit,
     LexicalNamespace, LexicalQuery, LexicalQueryLimits, LexicalReport, LexicalSegment,
     LexicalTokenProfile, MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_POSTINGS, MAX_RESULT_BYTES,
-    MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, QueryBudget, SourceDocument, Term,
-    bounded_add, check, path_valid,
+    MAX_SEGMENT_BUILD_ATTEMPTS, MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES,
+    MAX_TERMS, Postings, QueryBudget, SourceDocument, Term, bounded_add, check, path_valid,
 };
 use crate::{
     BuilderProfileId, GenerationActivation, GenerationAuthority, GenerationAuthorityError,
@@ -40,8 +40,8 @@ use fgit_types::{
 use manifest::{Manifest, Payload, SegmentRef};
 use std::sync::Arc;
 
-pub const MAX_SEGMENTS: usize = 128;
-pub const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_SEGMENTS: usize = 256;
+pub const MAX_INDEX_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_INDEX_DOCUMENTS: usize = 20_000;
 const VIEW: &[u8] = b"source-lexical";
 
@@ -502,7 +502,9 @@ impl<'a, S> LexicalIndexStore<'a, S> {
     }
 }
 
-fn key_prefix(namespace: LexicalNamespace, kind: &str) -> Vec<u8> {
+/// Repository-scoped key prefix shared by all lexical heads and payloads.
+#[must_use]
+pub fn namespace_key_prefix(namespace: LexicalNamespace) -> Vec<u8> {
     let mut out = b"fgit-lexical/v1/".to_vec();
     out.extend_from_slice(namespace.tenant.as_bytes());
     out.extend_from_slice(namespace.repository.as_bytes());
@@ -511,6 +513,45 @@ fn key_prefix(namespace: LexicalNamespace, kind: &str) -> Vec<u8> {
         GitHashAlgorithm::Sha1 => 1,
         GitHashAlgorithm::Sha256 => 2,
     });
+    out
+}
+
+/// Content-addressed key for a lexical generation's manifest payload.
+pub fn manifest_key(
+    namespace: LexicalNamespace,
+    manifest_root: Digest,
+) -> Result<ImmutableKey, IndexError> {
+    payload_key(namespace, "manifest", manifest_root)
+}
+
+/// Decode and verify a persisted lexical manifest for `body` and return every
+/// immutable payload key retained by that generation (metadata catalogs plus
+/// all referenced segment payloads). Used by authenticated derived-index GC.
+pub fn manifest_payload_keys(
+    namespace: LexicalNamespace,
+    body: &GraphGenerationBody,
+    manifest_raw: &[u8],
+    live: &mut impl FnMut() -> bool,
+) -> Result<Vec<ImmutableKey>, IndexError> {
+    let manifest = Manifest::decode(manifest_raw, *body.index_manifest_root(), namespace, live)?;
+    let mut keys = Vec::with_capacity(4 + manifest.segments.len());
+    keys.push(payload_key(namespace, "documents", *body.vertices_root())?);
+    keys.push(payload_key(namespace, "postings", *body.edges_root())?);
+    keys.push(payload_key(
+        namespace,
+        "manifest",
+        *body.index_manifest_root(),
+    )?);
+    keys.push(payload_key(namespace, "evidence", *body.evidence_root())?);
+    for segment in &manifest.segments {
+        check(live)?;
+        keys.push(payload_key(namespace, "segment", segment.root)?);
+    }
+    Ok(keys)
+}
+
+fn key_prefix(namespace: LexicalNamespace, kind: &str) -> Vec<u8> {
+    let mut out = namespace_key_prefix(namespace);
     out.extend_from_slice(kind.as_bytes());
     out.push(b'/');
     out

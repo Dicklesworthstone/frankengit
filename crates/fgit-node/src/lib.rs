@@ -9250,6 +9250,7 @@ pub struct OneNode {
     runtime: NodeRuntime,
     workspaces: treefs_workspace::NodeWorkspaceSessions,
     atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
+    index_pins: Arc<storage_maintenance::ActiveIndexPins>,
 }
 
 impl OneNode {
@@ -9699,12 +9700,14 @@ impl OneNode {
             ))
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
+        let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),
             runtime,
             workspaces: treefs_workspace::NodeWorkspaceSessions::default(),
             atp_transfer_cache: atp_transfer::NodeAtpTransferCache::default(),
+            index_pins,
             authority,
             admission_materializer: DurableAdmissionMaterializer::with_closure_cache(
                 admission_cache_scope,

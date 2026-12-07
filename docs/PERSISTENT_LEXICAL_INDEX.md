@@ -116,7 +116,7 @@ check the matching generation, profile and catalogs before returning results.
 it does not establish coverage of an omitted file. Every page retains the same
 authenticated omission inventory, including queries with no matching documents.
 The combined indexed-plus-omitted corpus remains bounded to 20,000 files and
-64 MiB. Omission metadata and returned hits share the 2 MiB result allowance.
+256 MiB. Omission metadata and returned hits share the 2 MiB result allowance.
 Preparation and manifest decoding reject an omission inventory that cannot
 fit that allowance on its own, so it cannot publish an unqueryable generation.
 Source corruption, missing objects, host limits, exhausted aggregate budgets
@@ -163,14 +163,19 @@ Every async operation receives the invocation's store context. The library has
 no blocking adapter, ambient runtime, listing, retry loop, filesystem checkout,
 or Git subprocess. Missing/substituted payloads, malformed catalogs, cross-scope
 reuse and cancellation refuse the whole read; an authenticated empty index is
-distinct from an uninitialized index. Immutable retention remains a separate
-owner obligation. Holding a selection does not prevent GC or grant access.
+distinct from an uninitialized index. On `OneNode`, heavy derived payloads live
+under `<storage_root>/derived-index-store/bodies/` (with seamless read fallback
+to legacy `authority.sqlite` rows), active readers pin their selected generation
+in-process and via cross-process `flock` pin files, and `fg gc` / `OneNode::run_gc_in`
+reclaims unpinned superseded index payloads after revalidating live heads and
+active pins under the build fence. Holding an unpinned external selection token
+alone does not prevent GC or grant access.
 
 ## Bounds and deployment boundary
 
 A segment has at most 2048 documents, 32768 dictionary entries, 65536 postings
-and 1 MiB of encoded data. A complete generation has at most 128 segments,
-20000 documents, 64 MiB of source data and 32 MiB of encoded payloads. A file is
+and 1 MiB of encoded data. A complete generation has at most 256 segments,
+20000 documents, 256 MiB of source data and 128 MiB of encoded payloads. A file is
 at most 8 MiB for indexing, a path 4096 bytes and a word 128 bytes. Only the
 explicit omission constructors permit per-file-size exclusions, with their
 verified bytes still charged to the aggregate budget. Other limits are hard

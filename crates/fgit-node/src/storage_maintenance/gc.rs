@@ -255,6 +255,9 @@ pub struct NodeGcOptions {
     /// Optional minimum age before an unleased staging entry may be swept.
     /// Lease ownership and live-PID fencing ALWAYS apply even when zero.
     pub staging_min_age: Duration,
+    /// Optional explicit derived index generations to retain alongside live
+    /// index heads and active reader pins.
+    pub pinned_index_generations: BTreeSet<fgit_graph::GraphGenerationId>,
 }
 
 impl Default for NodeGcOptions {
@@ -267,6 +270,7 @@ impl Default for NodeGcOptions {
             extra_candidates: Vec::new(),
             injected_accelerator_disagreement: None,
             staging_min_age: Duration::ZERO,
+            pinned_index_generations: BTreeSet::new(),
         }
     }
 }
@@ -294,6 +298,10 @@ pub struct NodeGcReport {
     pub superseded_cache_entries: usize,
     pub reclaimable_cache_bytes: u64,
     pub freed_cache_bytes: u64,
+    pub superseded_index_bodies: usize,
+    pub deleted_index_bodies: usize,
+    pub reclaimable_index_bytes: u64,
+    pub freed_index_bytes: u64,
     pub total_reclaimable_bytes: u64,
     pub total_freed_bytes: u64,
     pub gc_pages: Vec<GcReport>,
@@ -837,12 +845,24 @@ impl OneNode {
                 options.apply,
             )?;
 
+        // Sweep superseded derived lexical and symbol index generation bodies
+        // using authenticated live index heads + active reader pins as roots.
+        let index_gc = self
+            .sweep_superseded_derived_indexes_in(
+                request,
+                &options.pinned_index_generations,
+                options.apply,
+            )
+            .await?;
+
         let total_reclaimable_bytes = reclaimable_object_bytes
             .saturating_add(reclaimable_staging_bytes)
-            .saturating_add(reclaimable_cache_bytes);
+            .saturating_add(reclaimable_cache_bytes)
+            .saturating_add(index_gc.reclaimable_index_bytes);
         let total_freed_bytes = freed_object_bytes
             .saturating_add(freed_staging_bytes)
-            .saturating_add(freed_cache_bytes);
+            .saturating_add(freed_cache_bytes)
+            .saturating_add(index_gc.freed_index_bytes);
 
         Ok(NodeGcReport {
             authority_head,
@@ -864,6 +884,10 @@ impl OneNode {
             superseded_cache_entries,
             reclaimable_cache_bytes,
             freed_cache_bytes,
+            superseded_index_bodies: index_gc.superseded_index_bodies,
+            deleted_index_bodies: index_gc.deleted_index_bodies,
+            reclaimable_index_bytes: index_gc.reclaimable_index_bytes,
+            freed_index_bytes: index_gc.freed_index_bytes,
             total_reclaimable_bytes,
             total_freed_bytes,
             gc_pages,

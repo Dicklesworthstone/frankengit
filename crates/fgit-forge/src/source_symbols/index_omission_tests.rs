@@ -135,7 +135,7 @@ fn omissions_require_disjoint_ordered_native_sources_and_closed_diagnostics() {
     candidates.push(exhausted);
     let mut exhausted = manifest.clone();
     exhausted.omissions[0] = Omission {
-        source_bytes: 64 * 1024 * 1024,
+        source_bytes: super::MAX_SOURCE_BYTES,
         reason: OmissionReason::FileBytes,
         byte_offset: None,
         limit: Some(engine::MAX_FILE_BYTES),

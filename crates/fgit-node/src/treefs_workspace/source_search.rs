@@ -29,7 +29,7 @@ use fgit_types::{
 use fgit_wire::visibility::RefVisibility;
 use std::cell::Cell;
 
-const READ_BYTES: usize = 128 * 1024 * 1024;
+const READ_BYTES: usize = 320 * 1024 * 1024;
 const READ_OBJECTS: usize = 100_000;
 // Keep the default metadata ceiling independent of a caller's narrower blob
 // limit. Commits and directory trees are not source files; host limits and the

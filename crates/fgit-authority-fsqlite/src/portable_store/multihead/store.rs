@@ -15,6 +15,73 @@ enum ImportMode {
 }
 
 impl FsqliteAuthorityStore {
+    /// Read every currently stored head slot in ONE SQL snapshot under the
+    /// existing cancellable operation lease, using only the approved
+    /// `portable.head_sizes` and `portable.heads` statements.
+    pub async fn list_heads_snapshot<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        limits: MultiHeadLimits,
+    ) -> Result<Vec<ExportedHead>, PortableStoreError>
+    where
+        Caps: cap::SubsetOf<cap::All>,
+        cap::None: cap::SubsetOf<Caps>,
+    {
+        limits.validate()?;
+        live(cx)?;
+        let mut lease = self.operation(cx).await?;
+        self.begin(cx, &mut lease).await?;
+        let result: Result<Vec<ExportedHead>, PortableStoreError> = async {
+            let max_heads = limits.max_heads.min(self.limits.head_slots);
+            let rows = self.query(cx, "portable.head_sizes", &[]).await?;
+            let row = rows.first().ok_or(EngineError::RowMissing {
+                statement: "portable.head_sizes",
+            })?;
+            if read_unsigned(row, 0).map_err(EngineError::from)? > max_heads as u64 {
+                return Err(PortableStoreError::Limit("portable.head_sizes"));
+            }
+            let mut total = 0;
+            add_bytes(
+                &mut total,
+                read_unsigned(row, 1).map_err(EngineError::from)?,
+                limits.portable.max_field_bytes,
+            )?;
+            if read_unsigned(row, 2).map_err(EngineError::from)? > self.limits.body_bytes as u64 {
+                return Err(PortableStoreError::Limit("authority body bytes"));
+            }
+            live(cx)?;
+            let rows = self.query(cx, "portable.heads", &[]).await?;
+            live(cx)?;
+            let mut heads = Vec::new();
+            heads
+                .try_reserve_exact(rows.len())
+                .map_err(|_| PortableStoreError::Allocation)?;
+            for row in rows {
+                live(cx)?;
+                heads.push(ExportedHead {
+                    key: read_blob(&row, 0).map_err(EngineError::from)?.to_vec(),
+                    token: read_blob(&row, 1).map_err(EngineError::from)?.to_vec(),
+                    generation: read_unsigned(&row, 2).map_err(EngineError::from)?,
+                    body: read_blob(&row, 3).map_err(EngineError::from)?.to_vec(),
+                });
+            }
+            Ok(heads)
+        }
+        .await;
+        match result {
+            Ok(heads) => {
+                self.connection
+                    .rollback_transaction(cx)
+                    .await
+                    .map_err(|error| EngineError::from(&error))?;
+                lease.finalized();
+                live(cx)?;
+                Ok(heads)
+            }
+            Err(cause) => Err(self.rollback_portable(cx, &mut lease, cause).await),
+        }
+    }
+
     /// Read all bodies, all heads and the full issuance ledger in ONE SQL
     /// snapshot under the existing cancellable operation lease. The ordinary
     /// single-head API remains unchanged and still refuses multiple heads.

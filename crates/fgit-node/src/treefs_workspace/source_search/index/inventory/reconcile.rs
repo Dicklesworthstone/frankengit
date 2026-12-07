@@ -8,7 +8,9 @@ use crate::{
 };
 use fgit_forge::source_browse::SourceBrowseError;
 use fgit_forge::source_search::SearchLimits;
-use fgit_graph::lexical::{IndexError, LexicalIndexStore, LexicalReadLimits, LexicalSource};
+use fgit_graph::lexical::{
+    IndexError, LexicalError, LexicalIndexStore, LexicalReadLimits, LexicalSource,
+};
 use fgit_graph::{GenerationActivation, GraphGenerationId};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
 use fgit_types::{RefName, RepositoryAuthorityHeadId};
@@ -126,8 +128,16 @@ impl OneNode {
             }
         };
         let forge_position = selected.basis().body().forge_position_root;
+        let _pin = if let Some(head_key) = self.lexical_head_key_for(reference) {
+            self.pin_active_index_head_in(request, &head_key)
+                .await
+                .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?
+        } else {
+            None
+        };
+        let derived_store = self.derived_index_store();
         let store =
-            LexicalIndexStore::new(&self.authority, self.lexical_namespace(), reference.clone())
+            LexicalIndexStore::new(&derived_store, self.lexical_namespace(), reference.clone())
                 .map_err(index_error)?
                 .with_read_cache(
                     std::sync::Arc::clone(&self.service_config.lexical_read_cache),

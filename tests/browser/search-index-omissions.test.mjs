@@ -85,7 +85,7 @@ test('lexical v2 rejects missing, forged, overlapping or unbounded omission inve
     r => { r.omissions[0].path_hex = hex('a'.repeat(4097)); }, r => { r.omissions[0].path_hex = r.hits[0].path_hex; },
     r => { r.omissions.push(structuredClone(r.omissions[0])); r.omitted_files++; r.omitted_source_bytes *= 2; },
     r => { r.omissions.push(omission('sha1', Buffer.from('a.bin'))); r.omitted_files++; r.omitted_source_bytes *= 2; },
-    r => { r.indexed_documents = 20_000; }, r => { r.indexed_source_bytes = 64 * 1024 * 1024; },
+    r => { r.indexed_documents = 20_000; }, r => { r.indexed_source_bytes = 256 * 1024 * 1024; },
   ];
   for (const edit of edits) {
     const bad = structuredClone(base); edit(bad); assert.throws(() => validate(f, bad, q), edit.toString());
@@ -100,7 +100,7 @@ test('indexed file inventory and retained-result ceilings include omissions with
   const f = fixture(), q = indexQuery(input()), entry = omission();
   const corpus = partialReply(reply(f, q), [entry]);
   corpus.indexed_documents = 19_999;
-  corpus.indexed_source_bytes = 64 * 1024 * 1024 - entry.source_bytes;
+  corpus.indexed_source_bytes = 256 * 1024 * 1024 - entry.source_bytes;
   assert.doesNotThrow(() => validate(f, corpus, q));
   for (const field of ['indexed_documents', 'indexed_source_bytes']) {
     const bad = structuredClone(corpus); bad[field]++; assert.throws(() => validate(f, bad, q));

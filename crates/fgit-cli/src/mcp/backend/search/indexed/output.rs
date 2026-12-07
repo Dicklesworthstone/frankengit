@@ -307,7 +307,12 @@ pub(super) fn decode(
         _ => return Err(invalid()),
     };
     let indexed = counter(fields, "indexed_documents", false, 20_000)?;
-    counter(fields, "indexed_source_bytes", false, 64 * 1024 * 1024)?;
+    counter(
+        fields,
+        "indexed_source_bytes",
+        false,
+        fgit_node::source_retrieval::current_index::MAX_SOURCE_BYTES as u64,
+    )?;
     counter(fields, "non_regular_entries", false, 50_000)?;
     counter(fields, "segments_read", false, u64::MAX)?;
     counter(fields, "payload_bytes_read", false, query.max_payload_bytes)?;

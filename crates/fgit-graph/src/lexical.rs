@@ -22,8 +22,9 @@ pub use stored::scoped;
 pub use stored::{
     DEFAULT_LEXICAL_CACHE_BYTES, IndexError, IndexedLexicalReport, LexicalIndexStore,
     LexicalOmission, LexicalOmissionReason, LexicalReadCache, LexicalReadLimits,
-    LexicalRefreshStats, LexicalReuse, LexicalSelection, LexicalSource, PreparedLexicalIndex,
-    RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore, RefreshDocument,
+    LexicalRefreshStats, LexicalReuse, LexicalSelection, LexicalSource, MAX_INDEX_BYTES,
+    MAX_SEGMENTS, PreparedLexicalIndex, RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport,
+    RankedLexicalScore, RefreshDocument, manifest_key, manifest_payload_keys, namespace_key_prefix,
 };
 pub use tokenizer::{
     LexicalTokenProfile, MAX_NORMALIZED_TERM_BYTES, MAX_UNICODE_SOURCE_TERM_BYTES,
@@ -49,7 +50,9 @@ pub const MAX_DOCUMENTS: usize = 2048;
 pub const MAX_POSTINGS: usize = 65_536;
 pub const MAX_TERMS: usize = 32_768;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SEGMENT_BUILD_ATTEMPTS: usize = 1024;
+pub const MAX_SEGMENT_BUILD_WORK: usize = 1024 * 1024 * 1024;
 pub const MAX_TERM_BYTES: usize = 128;
 pub const MAX_QUERY_TERMS: usize = 32;
 pub const MAX_RESULTS: usize = 4096;

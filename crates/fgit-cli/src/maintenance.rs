@@ -165,7 +165,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"persisted_tombstones\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"protected_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"persisted_tombstones\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"protected_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"superseded_index_bodies\":{},\"deleted_index_bodies\":{},\"reclaimable_index_bytes\":{},\"freed_index_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
@@ -184,6 +184,10 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
         report.freed_staging_bytes,
         report.superseded_cache_entries,
         report.freed_cache_bytes,
+        report.superseded_index_bodies,
+        report.deleted_index_bodies,
+        report.reclaimable_index_bytes,
+        report.freed_index_bytes,
         report.total_reclaimable_bytes,
         report.total_freed_bytes,
         close.is_none(),

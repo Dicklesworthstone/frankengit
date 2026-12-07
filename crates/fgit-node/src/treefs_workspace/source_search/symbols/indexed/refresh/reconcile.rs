@@ -89,17 +89,22 @@ impl OneNode {
             }
         };
         let forge = selected.basis().body().forge_position_root;
-        let generation =
-            GenerationAuthority::new(&self.authority, self.symbol_head_key(reference)?)
-                .read_active_async(
-                    request.authority(),
-                    view()?,
-                    minimum,
-                    read_limits,
-                    &mut || workspace_request_live(request),
-                )
-                .await
-                .map_err(Failure::Generation)?;
+        let head_key = self.symbol_head_key(reference)?;
+        let _pin = self
+            .pin_active_index_head_in(request, &head_key)
+            .await
+            .map_err(|_| Failure::Index(data::Error::Invalid("index generation pin")))?;
+        let derived_store = self.derived_index_store();
+        let generation = GenerationAuthority::new(&derived_store, head_key)
+            .read_active_async(
+                request.authority(),
+                view()?,
+                minimum,
+                read_limits,
+                &mut || workspace_request_live(request),
+            )
+            .await
+            .map_err(Failure::Generation)?;
         live(request)?;
         let predecessor = if let Some(generation) = generation {
             let body = generation.body();

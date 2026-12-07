@@ -32,7 +32,8 @@ pub use omissions::{OMISSION_DIRECTORY_PROFILE, OMISSION_INDEX_PROFILE, Omission
 
 pub const INDEX_PROFILE: &str = "rust-declaration-tables-v1";
 pub const MAX_PAYLOAD: usize = 1024 * 1024;
-pub const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Debug)]
 pub enum Error {
     Source(SearchError),
@@ -271,7 +272,7 @@ impl Manifest {
             add(
                 &mut bytes,
                 doc.source_bytes,
-                64 * 1024 * 1024,
+                MAX_SOURCE_BYTES,
                 "source bytes",
             )?;
             add(
@@ -303,7 +304,7 @@ impl Manifest {
             add(
                 &mut bytes,
                 omission.source_bytes,
-                64 * 1024 * 1024,
+                MAX_SOURCE_BYTES,
                 "source bytes",
             )?;
             previous = Some(&omission.path);
@@ -858,7 +859,7 @@ impl Report {
     /// from match pagination. Returns total omitted source bytes.
     pub fn validate_coverage(&self) -> Result<usize, Error> {
         if self.coverage_complete != self.omissions.is_empty()
-            || self.indexed_source_bytes > 64 * 1024 * 1024
+            || self.indexed_source_bytes > MAX_SOURCE_BYTES
             || self.indexed_declarations > MAX_INDEX_DECLARATIONS
             || self
                 .indexed_files
@@ -882,7 +883,7 @@ impl Report {
             add(
                 &mut bytes,
                 omission.source_bytes,
-                64 * 1024 * 1024,
+                MAX_SOURCE_BYTES,
                 "source bytes",
             )?;
             previous = Some(&omission.path);

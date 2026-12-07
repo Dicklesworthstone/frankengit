@@ -106,8 +106,12 @@ impl OneNode {
             }
             (head, commit)
         };
+        let _pred_pin = self
+            .pin_index_generation(predecessor)
+            .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?;
+        let derived_store = self.derived_index_store();
         let store = ScopedLexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             self.lexical_namespace(),
             reference.clone(),
             scope.clone(),
@@ -222,6 +226,9 @@ impl OneNode {
             .map_err(index_error)?;
         live(request)?;
         before_publish(candidate)?; // Checked original identity, before all successor puts.
+        let _build_fence = self
+            .acquire_index_build_fence()
+            .map_err(|_| index_error(LexicalError::Invalid("index build fence")))?;
         let activation = store
             .publish_async(
                 request.authority(),

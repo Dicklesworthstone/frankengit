@@ -14,7 +14,7 @@ const MAX_RESULT_BYTES: usize = 1024 * 1024;
 const MAX_PAGE: u64 = 100;
 const MAX_WORK: u64 = 16 * 1024 * 1024;
 const DEFAULT_PAYLOAD: u64 = 8 * 1024 * 1024;
-const MAX_PAYLOAD: u64 = 32 * 1024 * 1024;
+const MAX_PAYLOAD: u64 = fgit_node::source_retrieval::current_index::MAX_INDEX_BYTES as u64;
 
 pub(super) fn tool() -> Tool {
     Tool {

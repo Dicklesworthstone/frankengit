@@ -12,6 +12,7 @@
 //! `RepositoryAuthorityHead` immediately before touching fabric placements.
 
 pub mod compaction;
+pub mod derived_index_store;
 pub mod gc;
 pub mod raptorq_repair;
 
@@ -33,6 +34,9 @@ use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 use crate::{AdmissionMaterializationRefusal, NodeRefusal, OneNode};
 
 pub use compaction::{NodeCompactionOptions, NodeCompactionReport};
+pub use derived_index_store::{
+    ActiveIndexPins, DerivedIndexStore, IndexGenerationPin, is_derived_index_payload_key,
+};
 pub use gc::{NodeGcOptions, NodeGcReport, StagingLease};
 pub use raptorq_repair::{
     NodeRepairOptions, NodeRepairReport, RaptorProtectOptions, RaptorProtectReport,

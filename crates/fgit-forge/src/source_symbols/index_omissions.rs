@@ -82,7 +82,7 @@ impl Omission {
             || self.blob.is_zero()
             || self.blob.algorithm() != format
             || self.source_bytes == 0
-            || self.source_bytes > 64 * 1024 * 1024
+            || self.source_bytes > super::MAX_SOURCE_BYTES
         {
             return Err(Error::Invalid("omission source"));
         }

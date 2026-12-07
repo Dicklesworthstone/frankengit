@@ -183,8 +183,9 @@ impl OneNode {
             &mut request_live,
         )
         .map_err(index_error)?;
+        let derived_store = self.derived_index_store();
         let store = ScopedLexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             source.namespace,
             reference.clone(),
             scope.clone(),
@@ -199,6 +200,9 @@ impl OneNode {
             .map_err(index_error)?;
         live(request)?;
         before_publish(candidate)?; // No index staging has occurred in this invocation.
+        let _build_fence = self
+            .acquire_index_build_fence()
+            .map_err(|_| index_error(LexicalError::Invalid("index build fence")))?;
         let activation = store
             .publish_async(
                 request.authority(),
@@ -282,8 +286,21 @@ impl OneNode {
                 return Err(NodeWorkspaceRefusal::RefUnavailable);
             }
         };
+        let _pin = if let Some(exact) = generation {
+            Some(
+                self.pin_index_generation(exact.generation_id)
+                    .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?,
+            )
+        } else if let Some(head_key) = self.scoped_lexical_head_key_for(reference, scope) {
+            self.pin_active_index_head_in(request, &head_key)
+                .await
+                .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?
+        } else {
+            None
+        };
+        let derived_store = self.derived_index_store();
         let store = ScopedLexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             self.lexical_namespace(),
             reference.clone(),
             scope.clone(),
@@ -352,8 +369,9 @@ impl OneNode {
         {
             return Err(NodeWorkspaceRefusal::RefUnavailable);
         }
+        let derived_store = self.derived_index_store();
         let store = ScopedLexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             self.lexical_namespace(),
             reference.clone(),
             scope.clone(),

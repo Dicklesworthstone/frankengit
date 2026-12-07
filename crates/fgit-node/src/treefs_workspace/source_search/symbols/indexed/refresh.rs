@@ -83,9 +83,13 @@ impl OneNode {
 
         let mut stats = data::RefreshStats::default();
         let cancelled = || !workspace_request_live(request);
+        let _pred_pin = self
+            .pin_index_generation(predecessor)
+            .map_err(|_| Failure::Index(data::Error::Invalid("index generation pin")))?;
+        let derived_store = self.derived_index_store();
         let mut verifier = {
             let generation =
-                GenerationAuthority::new(&self.authority, self.symbol_head_key(reference)?)
+                GenerationAuthority::new(&derived_store, self.symbol_head_key(reference)?)
                     .read_active_async(
                         request.authority(),
                         view()?,

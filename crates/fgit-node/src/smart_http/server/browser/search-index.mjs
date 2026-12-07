@@ -4,6 +4,8 @@ import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf
 import { coordinates, fields, FILE_LIMIT, pathHex, same } from './search-data.mjs';
 import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter } from './search-current.mjs';
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
+export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
+export const SYMBOL_INDEX_PAYLOAD = 64 * 1024 * 1024;
 // Persistent corpus limits are independent of a single declaration table and
 // of the unchanged query work/output budgets (source_symbols::index in Rust).
 const SYMBOL_INDEX_DECLARATIONS = 131_072, SYMBOL_TABLE_DECLARATIONS = 20_000;
@@ -95,7 +97,7 @@ export function indexReply(reply, selected, q, scope = null, pin = null, previou
   atLeast(selectedIndex, index); atLeast(selectedIndex, minimum);
   if (previous && (index.token !== previous.index.token || index.number !== previous.index.number)) fail('Indexed continuation switched generations.');
   const stats = { documents: integer(reply.indexed_documents, 'indexed documents', 0, 20_000),
-    sourceBytes: integer(reply.indexed_source_bytes, 'indexed source bytes', 0, 64 * 1024 * 1024),
+    sourceBytes: integer(reply.indexed_source_bytes, 'indexed source bytes', 0, INDEX_SOURCE_BYTES),
     nonRegular: integer(reply.non_regular_entries, 'excluded entries', 0, 50_000),
     segments: integer(reply.segments_read, 'read segments', 0, 20_000),
     payloadBytes: integer(reply.payload_bytes_read, 'index payload bytes', 0, q.maxPayloadBytes),
@@ -157,14 +159,14 @@ function lexicalOmissions(reply, format, partial, stats, matchedPaths, retained)
     keys(raw, ['path_hex', 'blob', 'source_bytes', 'reason', 'limit']);
     pathHex(raw.path_hex);
     const path = unhex(raw.path_hex, 4096), blob = oid(raw.blob, format);
-    const sourceBytes = integer(raw.source_bytes, 'omitted source bytes', 1, 64 * 1024 * 1024);
+    const sourceBytes = integer(raw.source_bytes, 'omitted source bytes', 1, INDEX_SOURCE_BYTES);
     const limit = integer(raw.limit, 'omitted file limit', 1, FILE_LIMIT);
     if (path.filter(byte => byte === 47).length >= 64 || raw.path_hex <= previous ||
         matchedPaths.has(raw.path_hex) || /^0+$/.test(blob) || raw.reason !== 'file_bytes' || sourceBytes <= limit) {
       fail('Invalid omitted indexed path, identity or file-size diagnostic.');
     }
     bytes += sourceBytes; retained += path.length + 96;
-    if (bytes + stats.sourceBytes > 64 * 1024 * 1024 || retained > 2 * 1024 * 1024) fail('Indexed omission metadata exceeds its corpus or result budget.');
+    if (bytes + stats.sourceBytes > INDEX_SOURCE_BYTES || retained > 2 * 1024 * 1024) fail('Indexed omission metadata exceeds its corpus or result budget.');
     previous = raw.path_hex;
     return { pathHex: raw.path_hex, blob, sourceBytes, reason: raw.reason, offset: null, limit };
   });
@@ -255,11 +257,11 @@ function exactSymbolReply(reply, selected, q, scope = null, pin = null, minimum 
   atLeast(index, minimum);
   const stats = { files: integer(reply.indexed_files, 'indexed Rust files', 0, 20_000),
     declarations: integer(reply.indexed_declarations, 'indexed declarations', 0, SYMBOL_INDEX_DECLARATIONS),
-    sourceBytes: integer(reply.indexed_source_bytes, 'indexed Rust bytes', 0, 64 * 1024 * 1024),
+    sourceBytes: integer(reply.indexed_source_bytes, 'indexed Rust bytes', 0, INDEX_SOURCE_BYTES),
     unsupported: integer(reply.unsupported_language_files, 'unsupported language files', 0, 20_000),
     nonRegular: integer(reply.non_regular_entries, 'non-regular entries', 0, 50_000),
     tables: integer(reply.tables_read, 'declaration tables read', 0, 20_000),
-    payloadBytes: integer(reply.payload_bytes_read, 'declaration payload bytes', 0, INDEX_PAYLOAD),
+    payloadBytes: integer(reply.payload_bytes_read, 'declaration payload bytes', 0, SYMBOL_INDEX_PAYLOAD),
     work: integer(reply.work_units, 'declaration work', 0, q.maxWork) };
   if (stats.files + stats.unsupported > 20_000 || stats.tables > stats.files || stats.declarations < reply.matches.length ||
       stats.declarations > stats.files * SYMBOL_TABLE_DECLARATIONS ||
@@ -322,7 +324,7 @@ function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
     keys(raw, ['path_hex', 'blob', 'source_bytes', 'reason', 'byte_offset', 'limit']);
     pathHex(raw.path_hex);
     const path = unhex(raw.path_hex, 4096), blob = oid(raw.blob, format);
-    const sourceBytes = integer(raw.source_bytes, 'omitted source bytes', 1, 64 * 1024 * 1024);
+    const sourceBytes = integer(raw.source_bytes, 'omitted source bytes', 1, INDEX_SOURCE_BYTES);
     if (!raw.path_hex.endsWith('2e7273') || path.filter(byte => byte === 47).length >= 64 ||
         raw.path_hex <= previous || matchedBlobs.has(raw.path_hex) || !omissionReasons.has(raw.reason) || /^0+$/.test(blob)) {
       fail('Invalid omitted Rust path, identity or reason.');
@@ -339,7 +341,7 @@ function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
       if (raw.limit !== null || sourceBytes > FILE_LIMIT) fail('Invalid scanner omission.');
     }
     bytes += sourceBytes; retained += path.length + 96;
-    if (bytes + stats.sourceBytes > 64 * 1024 * 1024 || retained > 2 * 1024 * 1024) fail('Omission metadata exceeds its corpus budget.');
+    if (bytes + stats.sourceBytes > INDEX_SOURCE_BYTES || retained > 2 * 1024 * 1024) fail('Omission metadata exceeds its corpus budget.');
     previous = raw.path_hex;
     return { pathHex: raw.path_hex, blob, sourceBytes, reason: raw.reason, offset, limit };
   });

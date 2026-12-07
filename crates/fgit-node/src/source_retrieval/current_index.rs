@@ -19,8 +19,9 @@ use fgit_graph::lexical::{
 // Re-export the owned graph types used by this public node boundary.
 pub use fgit_graph::lexical::{
     IndexedLexicalReport, LexicalChannel, LexicalOmission, LexicalOmissionReason, LexicalQuery,
-    LexicalQueryLimits, LexicalReadLimits, LexicalSource, LexicalTokenProfile, OMISSION_PROFILE,
-    RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport, RankedLexicalScore,
+    LexicalQueryLimits, LexicalReadLimits, LexicalSource, LexicalTokenProfile, MAX_INDEX_BYTES,
+    MAX_SOURCE_BYTES, OMISSION_PROFILE, RANKED_PROFILE, RARITY_SCALE, RankedLexicalReport,
+    RankedLexicalScore,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RefName, RepositoryAuthorityHeadId};
@@ -151,11 +152,12 @@ impl OneNode {
         request: &NodeRequestContext,
         query: RevalidatedIndexRequest<'_>,
     ) -> Result<RevalidatedIndexReport, NodeWorkspaceRefusal> {
-        let (current_source, selected_index) = self
+        let (current_source, selected_index, _pin) = self
             .select_current_lexical_index_in(request, &query)
             .await?;
+        let derived_store = self.derived_index_store();
         let store = LexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             current_source.namespace,
             query.reference.clone(),
         )
@@ -190,7 +192,14 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         query: &RevalidatedIndexRequest<'_>,
-    ) -> Result<(LexicalSource, LexicalSelection), NodeWorkspaceRefusal> {
+    ) -> Result<
+        (
+            LexicalSource,
+            LexicalSelection,
+            Option<crate::storage_maintenance::IndexGenerationPin>,
+        ),
+        NodeWorkspaceRefusal,
+    > {
         live(request)?;
         query.query_limits.validate().map_err(index_error)?;
         if query.after.is_some()
@@ -293,8 +302,21 @@ impl OneNode {
             tree: browse.root_tree,
         };
         drop(browse);
+        let _initial_pin = if let Some(exact) = query.generation {
+            Some(
+                self.pin_index_generation(exact.generation_id)
+                    .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?,
+            )
+        } else if let Some(head_key) = self.lexical_head_key_for(query.reference) {
+            self.pin_active_index_head_in(request, &head_key)
+                .await
+                .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?
+        } else {
+            None
+        };
+        let derived_store = self.derived_index_store();
         let store = LexicalIndexStore::new(
-            &self.authority,
+            &derived_store,
             current_source.namespace,
             query.reference.clone(),
         )
@@ -314,9 +336,16 @@ impl OneNode {
             )
             .await
             .map_err(index_error)?;
+        // Pin the exact selected generation BEFORE `derived_store` drops so
+        // callers executing `search_async` / `search_ranked_async` retain a
+        // continuous GC pin even if the head advanced between `_initial_pin`
+        // and `select_async`.
+        let selected_pin = self
+            .pin_index_generation(selected_index.activation().generation_id)
+            .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?;
         same_native_source(selected_index.source(), &current_source)?;
         live(request)?;
-        Ok((current_source, selected_index))
+        Ok((current_source, selected_index, Some(selected_pin)))
     }
 }
 

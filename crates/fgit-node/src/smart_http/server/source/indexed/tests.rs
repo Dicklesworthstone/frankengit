@@ -223,7 +223,7 @@ fn indexed_renderers_refuse_inconsistent_or_understated_coverage_before_output()
                     GitOid::from_hex(GitHashAlgorithm::Sha256, &"a".repeat(64)).unwrap();
             }
             8 => report.indexed_documents = 20_000,
-            9 => report.indexed_source_bytes = 64 * 1024 * 1024,
+            9 => report.indexed_source_bytes = fgit_graph::lexical::MAX_SOURCE_BYTES,
             10 => report.omissions.push(report.omissions[0].clone()),
             11 => report.omissions[0].path = b"../private".to_vec(),
             12 => report.indexed_documents = 0,
@@ -314,7 +314,7 @@ fn terms_are_conjoined_normalized_and_not_interpreted_as_patterns_or_authority()
         "&build=true",
         "&limit=0",
         "&max_work=0",
-        "&max_payload_bytes=33554433",
+        "&max_payload_bytes=134217729",
         "&path_prefix_hex=2e2e2f78",
         "&path_prefix_hex=2e676974",
     ] {

@@ -91,7 +91,7 @@ No declaration from a failed file survives, including declarations recognized
 before its failure. Its consumed scanner work and source-fetch bytes remain
 charged. Shared work/declaration exhaustion is fatal; it cannot be relabeled as
 a local omission. The full current inventory still fits 20,000 regular files,
-64 MiB of Rust source including omissions, the existing native fetch/allocation
+256 MiB of Rust source including omissions, the existing native fetch/allocation
 ceiling, and existing manifest/index byte limits. A blob that cannot be read
 within those independent limits still refuses the whole operation. Omission
 handling does not increase those inventory/storage bounds, and no metadata
@@ -180,7 +180,7 @@ history. Current-index maintenance no-ops do not migrate layouts or advance a
 generation merely to add the optimization. There is no automatic downgrade or
 rewrite of an acknowledged checkpoint when returning to an older binary.
 
-A directory must fit the existing 1 MiB per-payload and 32 MiB total-index
+A directory must fit the existing 1 MiB per-payload and 64 MiB total-index
 ceilings, as well as the host authority body limit. If only this additional
 payload would exceed those bounds, preparation explicitly selects schema 1.0
 (complete coverage) or 2.0 (authenticated omissions) and preserves its recorded
@@ -248,9 +248,13 @@ curl --fail-with-body --silent --show-error \
 ```
 
 Current source and hidden-ref policy precede index data. Namespace, ref, source
-head/RCR/forge/commit and payload commitments must agree. Forge-only writes still
-make old indexes stale. Uninitialized, stale and unresolved checkpoints retain
-HTTP 409 codes `symbol_index_uninitialized`, `symbol_index_stale` and
+head/RCR/forge/commit and payload commitments must agree. Default HTTP queries
+(`source_mode=revalidated`) revalidate the unchanged native commit/tree across
+forge-only metadata writes while preserving distinct current and indexed source
+provenance; explicit `source_mode=exact` retains strict source-head pinning
+where forge-only writes return HTTP 409 `symbol_index_stale`. Uninitialized,
+stale and unresolved checkpoints retain HTTP 409 codes
+`symbol_index_uninitialized`, `symbol_index_stale` and
 `index_checkpoint_unavailable`. Corruption is not a successful empty answer.
 
 Schemas 1.1 and 2.1 use the verified global directory to select only tables matching
@@ -337,10 +341,14 @@ consume the same aggregate allowance. Failed-file declarations are discarded;
 their consumed work is never refunded. Global exhaustion still refuses the build.
 
 Each file retains its 20,000-declaration limit and each encoded table its 1 MiB
-limit. The profile also retains 128-byte names, 20,000 regular files, 64 MiB Rust
-source, 8 MiB per file and 32 MiB complete encoded data. The 131,072-declaration
+limit. The profile also retains 128-byte names, 20,000 regular files, 256 MiB Rust
+source, 8 MiB per file and 64 MiB complete encoded data. The 131,072-declaration
 ceiling is subject to all those independent bounds. Manifest and response
 validation enforce both the repository ceiling and the per-file implied count.
+On `OneNode`, symbol manifests, directories, and per-file tables live under
+`<storage_root>/derived-index-store/bodies/` (with seamless legacy fallback to
+`authority.sqlite`) and are reclaimed when superseded and unpinned by `fg gc` /
+`OneNode::run_gc_in`.
 The 1 MiB name directory may still be too large for a corpus with many distinct
 names; the existing complete scalar-table layout remains the size-only fallback.
 Interactive query work, payload and response limits are unchanged, so admitting

@@ -11,7 +11,8 @@ use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalError, LexicalIndexStore, LexicalNamespace,
     LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment, LexicalSource,
-    LexicalTokenProfile, MAX_DOCUMENTS, PreparedLexicalIndex, SourceDocument,
+    LexicalTokenProfile, MAX_DOCUMENTS, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_ATTEMPTS,
+    MAX_SEGMENT_BUILD_WORK, MAX_SEGMENTS, PreparedLexicalIndex, SourceDocument,
 };
 use fgit_graph::{
     GenerationActivation, GenerationReadLimits, GenerationRecovery, GraphGenerationId,
@@ -53,7 +54,7 @@ fn segments(
                 return Err(LexicalError::Cancelled.into());
             }
             attempts += 1;
-            if attempts > 256 {
+            if attempts > MAX_SEGMENT_BUILD_ATTEMPTS {
                 return Err(LexicalError::Limit("segment build attempts").into());
             }
             let bytes: usize = inputs
@@ -62,7 +63,7 @@ fn segments(
                 .sum();
             rescanned = rescanned
                 .checked_add(bytes)
-                .filter(|n| *n <= 256 * 1024 * 1024)
+                .filter(|n| *n <= MAX_SEGMENT_BUILD_WORK)
                 .ok_or(LexicalError::Limit("segment build byte work"))?;
             let built = LexicalSegment::build_with_profile(
                 token_profile,
@@ -77,12 +78,12 @@ fn segments(
             );
             match built {
                 Ok(segment) => {
-                    if output.len() == 128 {
+                    if output.len() == MAX_SEGMENTS {
                         return Err(LexicalError::Limit("index segments").into());
                     }
                     encoded_bytes = encoded_bytes
                         .checked_add(segment.encode(request_live)?.len())
-                        .filter(|n| *n <= 32 * 1024 * 1024)
+                        .filter(|n| *n <= MAX_INDEX_BYTES)
                         .ok_or(LexicalError::Limit("index bytes"))?;
                     output.push(segment);
                 }
@@ -275,7 +276,8 @@ impl OneNode {
             &mut request_live,
         )
         .map_err(index_error)?;
-        let store = LexicalIndexStore::new(&self.authority, source.namespace, reference.clone())
+        let derived_store = self.derived_index_store();
+        let store = LexicalIndexStore::new(&derived_store, source.namespace, reference.clone())
             .map_err(index_error)?
             .with_read_cache(
                 std::sync::Arc::clone(&self.service_config.lexical_read_cache),
@@ -286,6 +288,9 @@ impl OneNode {
             .map_err(index_error)?;
         live(request)?;
         before_publish(candidate)?; // No index staging has occurred in this invocation.
+        let _build_fence = self
+            .acquire_index_build_fence()
+            .map_err(|_| index_error(LexicalError::Invalid("index build fence")))?;
         let activation = store
             .publish_async(
                 request.authority(),
@@ -368,8 +373,21 @@ impl OneNode {
                 return Err(NodeWorkspaceRefusal::RefUnavailable);
             }
         };
+        let _pin = if let Some(exact) = generation {
+            Some(
+                self.pin_index_generation(exact.generation_id)
+                    .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?,
+            )
+        } else if let Some(head_key) = self.lexical_head_key_for(reference) {
+            self.pin_active_index_head_in(request, &head_key)
+                .await
+                .map_err(|_| index_error(LexicalError::Invalid("index generation pin")))?
+        } else {
+            None
+        };
+        let derived_store = self.derived_index_store();
         let store =
-            LexicalIndexStore::new(&self.authority, self.lexical_namespace(), reference.clone())
+            LexicalIndexStore::new(&derived_store, self.lexical_namespace(), reference.clone())
                 .map_err(index_error)?
                 .with_read_cache(
                     std::sync::Arc::clone(&self.service_config.lexical_read_cache),
@@ -433,8 +451,9 @@ impl OneNode {
         {
             return Err(NodeWorkspaceRefusal::RefUnavailable);
         }
+        let derived_store = self.derived_index_store();
         let store =
-            LexicalIndexStore::new(&self.authority, self.lexical_namespace(), reference.clone())
+            LexicalIndexStore::new(&derived_store, self.lexical_namespace(), reference.clone())
                 .map_err(index_error)?
                 .with_read_cache(
                     std::sync::Arc::clone(&self.service_config.lexical_read_cache),

@@ -58,7 +58,7 @@ test('omission version, profile, shape, order, scope, diagnostics and native ide
     r => { r.omissions[0].limit = 1; }, r => { r.omissions[0].ignored = true; },
     r => { r.omissions.push(structuredClone(r.omissions[0])); r.omitted_files++; r.omitted_source_bytes *= 2; },
     r => { const a = omission('sha1', Buffer.from('a.rs')); r.omissions.push(a); r.omitted_files++; r.omitted_source_bytes += a.source_bytes; },
-    r => { r.indexed_files = 20_000; }, r => { r.indexed_source_bytes = 64 * 1024 * 1024; },
+    r => { r.indexed_files = 20_000; }, r => { r.indexed_source_bytes = 256 * 1024 * 1024; },
   ];
   for (const edit of edits) {
     const bad = { ...base, reply: structuredClone(base.reply) }; edit(bad.reply);
@@ -72,7 +72,7 @@ test('file and table size omissions use independent closed diagnostics and bound
     Object.assign(entry, { reason, source_bytes: size, byte_offset: null, limit }); partialReply(f.reply, [entry]);
     const parsed = validate(f); assert.equal(parsed.omissions[0].limit, limit); assert.equal(parsed.omissions[0].offset, null);
     for (const edit of [r => { r.omissions[0].limit = 0; }, r => { r.omissions[0].byte_offset = 0; },
-      r => { r.omissions[0].source_bytes = 67108864; r.omitted_source_bytes = 67108864; }]) {
+      r => { r.omissions[0].source_bytes = 268435456; r.omitted_source_bytes = 268435456; }]) {
       const bad = { ...f, reply: structuredClone(f.reply) }; edit(bad.reply); assert.throws(() => validate(bad));
     }
   }

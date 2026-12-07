@@ -513,7 +513,7 @@ fn rows_labeled(
         || report.results.work_units > command.limits.max_work
         || hits.len() > report.indexed_documents
         || report.indexed_documents > 20_000
-        || report.indexed_source_bytes > 64 * 1024 * 1024
+        || report.indexed_source_bytes > fgit_graph::lexical::MAX_SOURCE_BYTES
         || report.non_regular_entries > 50_000
         || report.segments_read > command.reads.max_segments
         || report.payload_bytes_read > command.reads.max_payload_bytes

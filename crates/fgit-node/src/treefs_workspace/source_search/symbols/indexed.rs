@@ -222,6 +222,10 @@ impl OneNode {
         let head_key = self.symbol_head_key(reference)?;
         live(request)?;
         barrier(candidate).map_err(Failure::Source)?;
+        let _build_fence = self
+            .acquire_index_build_fence()
+            .map_err(|_| Failure::Index(data::Error::Invalid("index build fence")))?;
+        let derived_store = self.derived_index_store();
         let result: Result<GenerationActivation, Failure> = async {
             for payload in tables
                 .iter()
@@ -230,7 +234,7 @@ impl OneNode {
             {
                 live(request)?;
                 match AsyncAuthorityStore::put_if_absent(
-                    &self.authority,
+                    &derived_store,
                     request.authority(),
                     &self.symbol_payload_key(payload.root)?,
                     &payload.bytes,
@@ -243,7 +247,7 @@ impl OneNode {
                 }
             }
             live(request)?;
-            GenerationAuthority::new(&self.authority, head_key)
+            GenerationAuthority::new(&derived_store, head_key)
                 .stage_and_activate_async(request.authority(), &body)
                 .await
                 .map_err(Failure::Generation)
@@ -334,18 +338,23 @@ impl OneNode {
             None
         };
         let mut is_live = || workspace_request_live(request);
-        let generation =
-            GenerationAuthority::new(&self.authority, self.symbol_head_key(reference)?)
-                .read_active_async(
-                    request.authority(),
-                    view()?,
-                    minimum,
-                    GenerationReadLimits::default(),
-                    &mut is_live,
-                )
-                .await
-                .map_err(Failure::Generation)?
-                .ok_or(Failure::Uninitialized)?;
+        let head_key = self.symbol_head_key(reference)?;
+        let _pin = self
+            .pin_active_index_head_in(request, &head_key)
+            .await
+            .map_err(|_| Failure::Index(data::Error::Invalid("index generation pin")))?;
+        let derived_store = self.derived_index_store();
+        let generation = GenerationAuthority::new(&derived_store, head_key)
+            .read_active_async(
+                request.authority(),
+                view()?,
+                minimum,
+                GenerationReadLimits::default(),
+                &mut is_live,
+            )
+            .await
+            .map_err(Failure::Generation)?
+            .ok_or(Failure::Uninitialized)?;
         let body = generation.body();
         let root = symbol_manifest_root(body)?;
         let mut bytes = 0;
@@ -464,8 +473,9 @@ impl OneNode {
         if *bytes >= maximum {
             return Err(Failure::Index(data::Error::Limit("index read bytes")));
         }
+        let derived_store = self.derived_index_store();
         let raw = AsyncAuthorityStore::read_immutable(
-            &self.authority,
+            &derived_store,
             request.authority(),
             &self.symbol_payload_key(root)?,
         )
@@ -506,7 +516,8 @@ impl OneNode {
         {
             return Err(Failure::Source(NodeWorkspaceRefusal::RefUnavailable));
         }
-        GenerationAuthority::new(&self.authority, self.symbol_head_key(reference)?)
+        let derived_store = self.derived_index_store();
+        GenerationAuthority::new(&derived_store, self.symbol_head_key(reference)?)
             .recover_activation_async(
                 request.authority(),
                 view()?,

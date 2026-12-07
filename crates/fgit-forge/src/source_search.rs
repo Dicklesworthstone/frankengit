@@ -102,6 +102,9 @@ const fn fold(byte: u8, case: SearchCase) -> u8 {
 }
 
 /// Per-operation ceilings. They may be narrowed, not increased beyond v1.
+/// Maximum aggregate source bytes scanned or indexed in one bounded operation.
+pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
 /// Object sources separately enforce their per-read allocation ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SearchLimits {
@@ -120,7 +123,7 @@ impl Default for SearchLimits {
             max_files: 20_000,
             max_depth: 64,
             max_file_bytes: 8 * 1024 * 1024,
-            max_total_bytes: 64 * 1024 * 1024,
+            max_total_bytes: MAX_TOTAL_BYTES,
         }
     }
 }

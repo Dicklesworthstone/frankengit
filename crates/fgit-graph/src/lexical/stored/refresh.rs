@@ -8,9 +8,10 @@ use super::{
     ImmutableRead, IndexError, IndexedDocument, LexicalError, LexicalIndexStore, LexicalOmission,
     LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, LexicalTokenProfile,
     MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS,
-    MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex,
-    SegmentRef, SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions,
-    path_valid, payload, payload_key,
+    MAX_SEGMENT_BUILD_ATTEMPTS, MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SEGMENTS,
+    MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex, SegmentRef, SourceDocument,
+    StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid, payload,
+    payload_key,
 };
 
 /// A complete new inventory row. `None` explicitly requests the exact prior
@@ -249,7 +250,7 @@ impl LexicalReuse {
                 Some(bytes) => bytes.len() + row.path.len() + 64,
                 None => self.reused(row)?.copy_bytes,
             };
-            bounded_add(work, cost, 256 * 1024 * 1024, "refresh build work")?;
+            bounded_add(work, cost, MAX_SEGMENT_BUILD_WORK, "refresh build work")?;
             let single = self.singleton(row, (first + offset + 1) as u64, live)?;
             let document = single
                 .documents
@@ -394,7 +395,7 @@ impl LexicalReuse {
             while let Some((first, input)) = pending.pop() {
                 check(live)?;
                 attempts += 1;
-                if attempts > 256 {
+                if attempts > MAX_SEGMENT_BUILD_ATTEMPTS {
                     return Err(IndexError::Lexical(LexicalError::Limit(
                         "segment build attempts",
                     )));

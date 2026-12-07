@@ -74,7 +74,7 @@ test('rows enforce native domain, kind, name, scope, excerpt, raw notation and c
 test('ordering, conflicting same-path blobs and impossible corpus counts are rejected atomically', () => {
   const f = fixture();
   for (const [field, value] of Object.entries({ indexed_files: 0, indexed_declarations: 0, tables_read: 0, tables_read_extra: 4,
-    payload_bytes_read: 33554433, work_units: 16777217, indexed_source_bytes: 1, returned_matches: 0, unsupported_language_files: 20000 })) {
+    payload_bytes_read: 67108865, work_units: 16777217, indexed_source_bytes: 1, returned_matches: 0, unsupported_language_files: 20000 })) {
     const bad = { ...f, reply: structuredClone(f.reply) }; bad.reply[field === 'tables_read_extra' ? 'tables_read' : field] = value; assert.throws(() => validated(bad), field);
   }
   const bad = { ...f, reply: structuredClone(f.reply) }; bad.reply.indexed_declarations = 2; bad.reply.returned_matches = 2;

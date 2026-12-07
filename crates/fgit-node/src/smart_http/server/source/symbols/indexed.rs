@@ -211,7 +211,7 @@ fn render_labeled(
         || report.matches.len() > command.limits.max_matches
         || report.indexed_files + report.unsupported_language_files > 20_000
         || report.indexed_declarations > data::MAX_INDEX_DECLARATIONS
-        || report.indexed_source_bytes > 64 * 1024 * 1024
+        || report.indexed_source_bytes > data::MAX_SOURCE_BYTES
         || report.tables_read > report.indexed_files
         || report.payload_bytes_read > data::MAX_INDEX_BYTES
         || report.work_units > query.maximum_work()
