@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Safe, bounded parsing and reconstruction primitives for Git pack v2 and
-//! idx v2 files. This crate deliberately does not implement DEFLATE or Git
+//! idx v1/v2 files. This crate deliberately does not implement DEFLATE or Git
 //! hashing: callers supply those dependency-owned operations at the
 //! quarantine boundary.
 
@@ -54,8 +54,8 @@ pub use fgit_deflate::{
 };
 pub use fgit_types::native::{GitHashAlgorithm as ObjectFormat, GitOid as ObjectId};
 pub use idx::{
-    IdxChecksumVerifier, IdxEntry, IdxV2, validate_idx_checksum, validate_idx_entry_crc,
-    validate_idx_pack_count,
+    IdxChecksumVerifier, IdxEntry, IdxV2, SourcePackIndex, SourcePackIndexEntry,
+    validate_idx_checksum, validate_idx_entry_crc, validate_idx_pack_count,
 };
 pub use idx_write::{StreamPackIndexEntry, build_pack_index_v2, build_streamed_pack_index_v2};
 pub use midx::{

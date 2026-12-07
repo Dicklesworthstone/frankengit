@@ -184,7 +184,10 @@ byte ceiling to both, and smaller or cancelled caller contexts are still honored
 
 Packed sources use private disk custody too, and each pack is **streamed**
 (frankengit-855v): it is never read whole into memory. One pass inflates each
-member in turn and binds it to its idx row, by offset and CRC. A base member
+member in turn and binds it to its idx row, by offset and, for version 2 indexes, CRC. Import also accepts the
+unversioned index written by Git with `pack.indexVersion=1`. Its rows carry
+32-bit offsets and native IDs. The importer verifies its checksum, fanout,
+ID order, exact pack-member offsets, pack trailer and every reconstructed ID. A base member
 is verified against its idx identity and spooled at once. A delta whose base is
 already reconstructed is resolved at once, from the spooled and re-identified
 base. Any other delta program, such as a REF_DELTA written before its base,

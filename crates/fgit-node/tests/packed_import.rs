@@ -1161,3 +1161,6 @@ fn assert_source_refusal(
 mod incremental_midx;
 #[path = "packed_import/worktrees.rs"]
 mod worktrees;
+
+#[path = "packed_import/legacy_index.rs"]
+mod legacy_index;

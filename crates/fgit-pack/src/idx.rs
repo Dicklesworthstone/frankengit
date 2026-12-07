@@ -3,6 +3,9 @@ use crate::{
     object_id_from_bytes, validate_object_count,
 };
 
+mod source;
+pub use source::{SourcePackIndex, SourcePackIndexEntry};
+
 const IDX_SIGNATURE: [u8; 4] = [0xff, b't', b'O', b'c'];
 const IDX_V2: u32 = 2;
 const FANOUT_BYTES: usize = 256 * 4;
@@ -78,7 +81,11 @@ pub fn validate_idx_entry_crc(
 /// Binds an idx v2 record count to the pack header it indexes. A mismatched
 /// index remains quarantine data and cannot provide object locations.
 pub fn validate_idx_pack_count(index: &IdxV2, header: PackHeader) -> Result<(), PackError> {
-    let actual = u32::try_from(index.entries.len()).map_err(|_| PackError::EntryCountLimit {
+    validate_index_len(index.entries.len(), header)
+}
+
+fn validate_index_len(len: usize, header: PackHeader) -> Result<(), PackError> {
+    let actual = u32::try_from(len).map_err(|_| PackError::EntryCountLimit {
         actual: u32::MAX,
         limit: header.object_count,
     })?;
@@ -153,7 +160,7 @@ impl IdxV2 {
         if version != IDX_V2 {
             return Err(PackError::UnsupportedIndexVersion(version));
         }
-        let (fanout, count) = parse_fanout(input, limits, deadline)?;
+        let (fanout, count) = parse_fanout(&input[8..], limits, deadline)?;
         let count_usize = usize::try_from(count).map_err(|_| PackError::IntegerOverflow {
             context: "idx object count",
         })?;
@@ -525,13 +532,8 @@ fn parse_fanout(
     let mut previous = 0_u32;
     for (index, value) in values.iter_mut().enumerate() {
         checkpoint(deadline)?;
-        let position = 8_usize
-            .checked_add(index.checked_mul(4).ok_or(PackError::IntegerOverflow {
-                context: "idx fanout position",
-            })?)
-            .ok_or(PackError::IntegerOverflow {
-                context: "idx fanout position",
-            })?;
+        // Exactly 256 fanout words, indexed relative to the caller's table.
+        let position = index * 4;
         let parsed = read_u32(input, position, "idx fanout")?;
         if parsed < previous {
             return Err(PackError::InvalidIndexFanout);

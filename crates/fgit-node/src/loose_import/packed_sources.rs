@@ -4,16 +4,16 @@
 #[cfg(test)]
 use super::graph;
 use super::{
-    AcceptanceProfile, BTreeMap, BoundedInputClass, GitHashAlgorithm, GitOid, IdxV2, ImportControl,
+    AcceptanceProfile, BTreeMap, BoundedInputClass, GitHashAlgorithm, GitOid, ImportControl,
     LooseGitImportRefusal, MAX_IMPORT_INDEX_FILE_BYTES, MAX_IMPORT_OBJECTS, MAX_IMPORT_PACKS,
     MAX_IMPORT_TOTAL_INDEX_BYTES, NativeChecksumVerifier, OsStr, OsString, PackError, PackLimits,
     ParseLimits, ParsedDeltaBase, Path, PathBuf, ResolutionBudget, StreamPackEntry,
     StreamPackError, apply_delta_to_charged_base_with_budget, fs, import_pack_limits, io_refusal,
     is_ignored_pack_accelerator, object_type_from_base_entry, open_regular_bounded,
     pack_input_limit, pack_refusal, parse_limits, parse_pack_header, path_metadata, profile,
-    read_regular_bounded, read_streamed_pack, spool, validate_idx_pack_count,
-    verify_native_object_structure,
+    read_regular_bounded, read_streamed_pack, spool, verify_native_object_structure,
 };
+use fgit_pack::{SourcePackIndex, SourcePackIndexEntry};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ struct PackPairPaths {
 pub(super) struct PackedObjectSource {
     index_path: PathBuf,
     pack_path: PathBuf,
-    index: IdxV2,
+    index: SourcePackIndex,
     pub(super) verified_objects: Option<VerifiedPack>,
 }
 
@@ -229,7 +229,7 @@ impl PackedObjectSources {
                     observed: *total_index_bytes,
                 });
             }
-            let index = IdxV2::parse_verified(
+            let index = SourcePackIndex::parse_verified(
                 &index_bytes,
                 object_format,
                 &self.limits,
@@ -286,7 +286,7 @@ impl PackedObjectSources {
         let Some(source_index) = self
             .sources
             .iter()
-            .position(|source| source.index.lookup(&identity).is_some())
+            .position(|source| source.index.contains(&identity))
         else {
             return Ok(None);
         };
@@ -302,7 +302,7 @@ impl PackedObjectSources {
         control.checkpoint()?;
         let Some(source_index) = self.sources.iter().position(|source| {
             source.pack_path.parent().and_then(Path::parent) == Some(directory)
-                && source.index.lookup(&identity).is_some()
+                && source.index.contains(&identity)
         }) else {
             return Ok(None);
         };
@@ -339,7 +339,7 @@ impl PackedObjectSources {
     /// (frankengit-855v). Decoder resident memory is one inflated member, or
     /// one delta base, program and result. Independently bounded optional raw
     /// custody may tee the same input for later received-pack reuse. Every
-    /// member is bound to its idx row (offset, CRC and, once reconstructed,
+    /// member is bound to its idx row (offset, v2 CRC and, once reconstructed,
     /// native identity) and charged to the operation before custody, and a
     /// pack installs nothing unless all of it verifies.
     fn load(
@@ -361,7 +361,7 @@ impl PackedObjectSources {
             })?;
         let pack_path = source.pack_path.clone();
         let index_path = source.index_path.clone();
-        let format = source.index.format();
+        let format = source.index.pack_checksum().algorithm();
         let input_limit = pack_input_limit(self.maximum_bytes);
         let (mut file, pack_length) = open_regular_bounded(
             &pack_path,
@@ -386,7 +386,9 @@ impl PackedObjectSources {
             .map_err(|error| io_refusal("read pack header", pack_path.clone(), error))?;
         let header = parse_pack_header(&fixed, &self.limits)
             .map_err(|error| pack_refusal(pack_path.clone(), error))?;
-        validate_idx_pack_count(&source.index, header)
+        source
+            .index
+            .validate_pack_count(header)
             .map_err(|error| pack_refusal(index_path.clone(), error))?;
         control
             .run(|| file.seek(SeekFrom::Start(0)))?
@@ -395,14 +397,14 @@ impl PackedObjectSources {
         let mut rows = BTreeMap::new();
         for entry in source.index.entries() {
             control.checkpoint()?;
-            if rows.insert(entry.pack_offset, entry.clone()).is_some() {
+            if rows.insert(entry.pack_offset, entry).is_some() {
                 return Err(pack_refusal(
                     index_path,
                     PackError::DuplicateObjectOffset(entry.pack_offset),
                 ));
             }
         }
-        let pack_checksum = *source.index.pack_checksum();
+        let pack_checksum = source.index.pack_checksum();
         let remaining = self
             .maximum_bytes
             .checked_sub(self.loaded_resolved_bytes)
@@ -524,7 +526,7 @@ struct StreamedPack<'a> {
     format: GitHashAlgorithm,
     pack_path: &'a Path,
     index_path: &'a Path,
-    rows: &'a BTreeMap<u64, fgit_pack::IdxEntry>,
+    rows: &'a BTreeMap<u64, SourcePackIndexEntry>,
     declared: u32,
     limits: &'a PackLimits,
     parse_limits: &'a ParseLimits,
@@ -570,11 +572,13 @@ impl StreamedPack<'_> {
                 },
             ));
         };
-        if row.crc32 != streamed.crc32 {
+        if let Some(expected) = row.crc32
+            && expected != streamed.crc32
+        {
             return Err(pack_refusal(
                 self.index_path.to_path_buf(),
                 PackError::IndexEntryCrcMismatch {
-                    expected: row.crc32,
+                    expected,
                     actual: streamed.crc32,
                 },
             ));
