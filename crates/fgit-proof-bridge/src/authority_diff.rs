@@ -778,13 +778,37 @@ fn record_cas_loser_retry_disjoint<S: AuthorityStore + ?Sized>(
             detail: format!("duplicate tx0 expected AlreadyDecided, got {dup:?}"),
         });
     };
-    let observed = decided
-        .first()
-        .map(|(_, terminal)| AbstractOutcome::from(terminal.outcome))
-        .ok_or_else(|| AuthorityDiffRefusal::UnexpectedObservation {
+    let expected_commit = DecisionOutcome::Committed {
+        repository_commit_id: commit_id(0x21),
+    };
+    let observed = match decided.as_slice() {
+        [(decided_tx, terminal)]
+            if *decided_tx == tx0
+                && terminal.decision_sequence.get() == 1
+                && terminal.outcome == expected_commit =>
+        {
+            AbstractOutcome::from(terminal.outcome)
+        }
+        other => {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: SCENARIO,
+                detail: format!(
+                    "AlreadyDecided did not preserve exact tx0 sequence/commit: {other:?}"
+                ),
+            });
+        }
+    };
+    if resolve_outcome(store, &slot, tenant(), repository_id, tx0)?
+        != OutcomeLookup::Decided(fgit_authority::TerminalOutcome {
+            decision_sequence: DecisionSequence::FIRST,
+            outcome: expected_commit,
+        })
+    {
+        return Err(AuthorityDiffRefusal::UnexpectedObservation {
             scenario: SCENARIO,
-            detail: "AlreadyDecided returned empty decision list".to_owned(),
-        })?;
+            detail: "resolve_outcome disagreed with AlreadyDecided for tx0".to_owned(),
+        });
+    }
     let (_, body_after_dup) = read_observed_head(store, &slot, SCENARIO)?;
     steps.push(step_from_head(
         5,
@@ -1199,7 +1223,7 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 let Some(next) = rebase(*next_gen) else {
                     return Err(mismatch("publish generation below genesis".to_owned()));
                 };
-                if pred != generation || next != generation + 1 {
+                if pred != generation || generation.checked_add(1) != Some(next) {
                     return Err(mismatch(format!(
                         "invalid successor ({pred} -> {next}) from model generation {generation}"
                     )));
@@ -1262,13 +1286,17 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
             }
         };
 
-        decision_sequence += added_decisions;
-        repository_sequence += added_commits;
+        decision_sequence = decision_sequence
+            .checked_add(added_decisions)
+            .ok_or_else(|| mismatch("decision_sequence overflow".to_owned()))?;
+        repository_sequence = repository_sequence
+            .checked_add(added_commits)
+            .ok_or_else(|| mismatch("repository_sequence overflow".to_owned()))?;
         if rebase(step.generation_after) != Some(generation) {
             return Err(mismatch(format!(
-                "recorded generation_after {} diverged from model generation {}",
+                "recorded generation_after {} diverged from model generation {:?}",
                 step.generation_after,
-                genesis + generation
+                genesis.checked_add(generation)
             )));
         }
         if step.decision_sequence_after != decision_sequence {
@@ -1282,6 +1310,123 @@ pub fn verify_against_ordered_residue(trace: &ProjectedTrace) -> Result<(), Auth
                 "recorded repository_sequence_after {} diverged from model {}",
                 step.repository_sequence_after, repository_sequence
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that every repository head and terminal decision written by
+/// [`record_authority_histories`] remains intact after closing and reopening a
+/// persistent [`AuthorityStore`] (such as a file-backed `FsqliteAuthorityStore`).
+///
+/// # Errors
+///
+/// Returns [`AuthorityDiffRefusal`] if any reopened head position or resolved
+/// terminal outcome disagrees with the recorded histories.
+pub fn verify_persisted_authority_histories<S>(store: &S) -> Result<(), AuthorityDiffRefusal>
+where
+    S: AuthorityStore + ?Sized,
+{
+    const SCENARIO: &str = "verify_persisted_authority_histories";
+    let expected_slots = [
+        ("interrupted-pub", 0x61_u8, 2_u64, 1_u64, 1_u64),
+        ("cas-loser-disjoint", 0x62_u8, 3_u64, 2_u64, 2_u64),
+        ("cas-loser-conflict", 0x63_u8, 3_u64, 2_u64, 1_u64),
+    ];
+    for (label, repo_tag, exp_gen, exp_dec, exp_repo) in expected_slots {
+        let slot = head_slot(label);
+        let (_, body) = read_observed_head(store, &slot, SCENARIO)?;
+        if head_positions(&body) != (exp_gen, exp_dec, exp_repo) {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: SCENARIO,
+                detail: format!(
+                    "reopened slot {label} had positions {:?}, expected ({exp_gen}, {exp_dec}, {exp_repo})",
+                    head_positions(&body)
+                ),
+            });
+        }
+        if body.repository_id != repo(repo_tag) {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: SCENARIO,
+                detail: format!("reopened slot {label} repository_id mismatch"),
+            });
+        }
+    }
+
+    // Re-derive the exact deterministic TxIds and verify resolve_outcome across reopen.
+    let checks: &[(&str, u8, &[u8], &str, u8, u64, DecisionOutcome)] = &[
+        (
+            "interrupted-pub",
+            0x61,
+            b"diff-interrupted-0",
+            "refs/heads/main",
+            0xA1,
+            1,
+            DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x11),
+            },
+        ),
+        (
+            "cas-loser-disjoint",
+            0x62,
+            b"diff-disjoint-0",
+            "refs/heads/main",
+            0xB1,
+            1,
+            DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x21),
+            },
+        ),
+        (
+            "cas-loser-disjoint",
+            0x62,
+            b"diff-disjoint-1",
+            "refs/heads/topic",
+            0xB2,
+            2,
+            DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x23),
+            },
+        ),
+        (
+            "cas-loser-conflict",
+            0x63,
+            b"diff-conflict-0",
+            "refs/heads/main",
+            0xC1,
+            1,
+            DecisionOutcome::Committed {
+                repository_commit_id: commit_id(0x31),
+            },
+        ),
+        (
+            "cas-loser-conflict",
+            0x63,
+            b"diff-conflict-1",
+            "refs/heads/main",
+            0xC2,
+            2,
+            DecisionOutcome::Refused {
+                code: RefusalCode::ExpectedOldRefMismatch,
+                refusal_record_id: refusal_id(0x33),
+            },
+        ),
+    ];
+    for &(label, repo_tag, key, ref_name, oid_byte, seq, expected_outcome) in checks {
+        let repository_id = repo(repo_tag);
+        let (tx_id, _) = seal_attempt(repository_id, key, ref_name, oid_byte).derive()?;
+        let observed = resolve_outcome(store, &head_slot(label), tenant(), repository_id, tx_id)?;
+        let expected = OutcomeLookup::Decided(fgit_authority::TerminalOutcome {
+            decision_sequence: DecisionSequence::try_new(seq).expect("positive"),
+            outcome: expected_outcome,
+        });
+        if observed != expected {
+            return Err(AuthorityDiffRefusal::UnexpectedObservation {
+                scenario: SCENARIO,
+                detail: format!(
+                    "reopened slot {label} resolved {observed:?}, expected {expected:?}"
+                ),
+            });
         }
     }
     Ok(())

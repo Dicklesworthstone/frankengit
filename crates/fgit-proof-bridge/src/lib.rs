@@ -51,7 +51,7 @@ pub mod project;
 pub use authority_diff::{
     AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
     record_fault_injected_interrupted_publication, record_memory_authority_diff_suite,
-    verify_against_ordered_residue,
+    verify_against_ordered_residue, verify_persisted_authority_histories,
 };
 pub use emit::{render, render_authority_diff};
 pub use gate::{ARTIFACT, BridgeRefusal, check, first_difference, write};

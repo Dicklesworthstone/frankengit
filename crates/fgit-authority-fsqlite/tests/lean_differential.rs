@@ -22,7 +22,7 @@ use fgit_authority::{
 use fgit_authority_fsqlite::{EngineError, FsqliteAuthorityStore};
 use fgit_proof_bridge::{
     AuthorityDiffRefusal, PlantedDivergence, plant_divergence, record_authority_histories,
-    render_authority_diff, verify_against_ordered_residue,
+    render_authority_diff, verify_against_ordered_residue, verify_persisted_authority_histories,
 };
 use fgit_runtime::boot::{NodeRuntime, RuntimeProfile};
 use fgit_runtime::meter::BudgetClass;
@@ -203,6 +203,16 @@ fn fsqlite_authority_interrupted_publication_and_cas_retry_match_lean_model_and_
     persistent
         .close()
         .expect("FsqliteAuthorityStore closes cleanly");
+
+    // Reopen the exact same on-disk SQLite file and verify all published heads
+    // and terminal decisions survive persistence reopen intact.
+    let reopened =
+        BlockingFsqliteAuthority::open(&node, scratch.as_str(), StoreInstanceId::from_raw(41));
+    verify_persisted_authority_histories(&reopened)
+        .expect("reopened file-backed FsqliteAuthorityStore must preserve all published histories");
+    reopened
+        .close()
+        .expect("reopened FsqliteAuthorityStore closes cleanly");
 
     let memory = MemoryAuthorityStore::new(StoreInstanceId::from_raw(41));
     let memory_traces = record_authority_histories(&memory)

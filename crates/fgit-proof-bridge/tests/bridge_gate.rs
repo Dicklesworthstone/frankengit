@@ -417,4 +417,27 @@ fn authority_differential_vectors_render_cleanly_and_reject_planted_divergences(
             AuthorityDiffRefusal::LeanOracleMismatch { .. }
         ));
     }
+
+    // Overflow guard: generation == u64::MAX must fail closed as LeanOracleMismatch, never panic.
+    let overflow_trace = fgit_proof_bridge::ProjectedTrace {
+        name: "overflow_guard".to_owned(),
+        genesis_generation: 0,
+        transactions: Vec::new(),
+        steps: vec![fgit_proof_bridge::ProjectedStep {
+            concrete_index: 0,
+            operations: vec![AbstractOp::Publish {
+                predecessor: 0,
+                generation: u64::MAX,
+                ref_effects: Vec::new(),
+                forge_effects: Vec::new(),
+            }],
+            generation_after: u64::MAX,
+            decision_sequence_after: 0,
+            repository_sequence_after: 0,
+        }],
+    };
+    assert!(matches!(
+        verify_against_ordered_residue(&overflow_trace),
+        Err(AuthorityDiffRefusal::LeanOracleMismatch { .. })
+    ));
 }
