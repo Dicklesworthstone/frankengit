@@ -832,6 +832,12 @@ fn current_canonical_hide_policy_closes_old_object_snapshots_after_cold_reopen()
             .unwrap();
         assert_ne!(hidden_head, original_id);
         let assert_closed = |node: &OneNode| {
+            let snapshot = node
+                .runtime()
+                .block_on(node.materialize_admission_in(&node.request_context()))
+                .expect("the populated cumulative closure still replays after hiding a ref");
+            assert!(snapshot.snapshot().hidden_refs.hides(reference().as_bytes()));
+            drop(snapshot);
             let unknown = git_object_id(format, GitObjectKind::Blob, b"never admitted");
             for oid in source.objects.iter().copied().chain([unknown]) {
                 assert!(matches!(
