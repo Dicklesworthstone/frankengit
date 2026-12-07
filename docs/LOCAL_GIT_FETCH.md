@@ -77,9 +77,25 @@ A separate named ref can still be fetched. Mapping HEAD to a tag also requires
 a commit at HEAD.
 
 Destinations are restricted to
-`refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact: wildcard,
-prune and delete forms are not supported. Destination HEAD and all
-unmapped destination refs remain unchanged.
+`refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact. Destination HEAD and unmapped refs retain their values.
+
+### Prune a deleted upstream branch
+
+When an upstream branch disappears, pass `--prune` with the same explicit
+mapping and the independently observed tracking tip:
+
+```sh
+fg import "$storage" "$tenant" "$repository" "$principal" fetch-prune-topic "$source" \
+  --map refs/heads/topic refs/remotes/origin/topic "$old_topic_tip" --prune --json
+```
+
+Pruning applies only to absent `refs/heads/` sources mapped to
+`refs/remotes/` with an exact old ID. The importer rechecks the source
+inventory after verifying the selected objects. A present source follows the
+ordinary fast-forward rules. Include additional mappings to publish their
+updates and the deletion in one transaction. A stale destination tip refuses
+the whole transaction. Initial import and mapped fetch without `--prune`
+retain all tracking refs. Use separate requests for pruning and forced rewrites.
 
 ## Ancestry and publication
 

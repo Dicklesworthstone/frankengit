@@ -103,3 +103,22 @@ fn force_is_an_explicit_mapped_policy_and_never_supplies_an_old_tip() {
     missing_old.pop();
     assert!(parse(&arguments(&missing_old)).is_err());
 }
+
+#[test]
+fn prune_requires_mappings_and_uses_the_fast_forward_update_policy() {
+    let args = arguments(&[
+        "--map".into(),
+        "refs/heads/topic".into(),
+        "refs/remotes/origin/topic".into(),
+        "a".repeat(40),
+        "--prune".into(),
+    ]);
+    let options = parse(&args).unwrap();
+    assert!(options.prune);
+    assert!(!options.force);
+    for extra in ["--prune", "--force"] {
+        let mut invalid = args.clone();
+        invalid.push(extra.into());
+        assert!(parse(&invalid).is_err());
+    }
+}

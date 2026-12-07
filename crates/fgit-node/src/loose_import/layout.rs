@@ -140,6 +140,19 @@ impl SourceLayout {
         })
     }
 
+    /// A files-only inventory cannot establish absence for a reftable
+    /// repository, even when its loose refs directory is empty.
+    pub(super) fn check_prune_storage(
+        &self,
+        control: &ImportControl<'_>,
+    ) -> Result<(), LooseGitImportRefusal> {
+        let reftable = self.common_directory.join("reftable");
+        if path_metadata(&reftable, "inspect source ref storage", control)?.is_some() {
+            return Err(invalid(&reftable, "cannot prune from reftable ref storage"));
+        }
+        Ok(())
+    }
+
     pub(super) fn git_directory(&self) -> &Path {
         &self.git_directory
     }

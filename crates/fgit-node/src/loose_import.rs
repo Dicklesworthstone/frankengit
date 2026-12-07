@@ -110,6 +110,7 @@ pub fn preflight_import_metadata(
 /// still only a candidate: publishing it requires the sealed import path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedLooseGitImport {
+    pruned: BTreeSet<RefName>,
     refs: CanonicalRefState,
     closure: PermittedObjectClosure,
     object_count: usize,
@@ -296,7 +297,7 @@ impl OneNode {
                 layout.git_directory().join("HEAD"),
             )));
         }
-        let (refs, roots) = if let Some(mappings) = mappings {
+        let (refs, roots, pruned) = if let Some(mappings) = mappings {
             let selection = fetch::select_with_policy(
                 |name| snapshot.lookup(name),
                 mappings,
@@ -306,7 +307,7 @@ impl OneNode {
                 &mut || control.is_live(),
             );
             let selection = control.after(selection, fetch_refusal)?;
-            (selection.refs, selection.roots)
+            (selection.refs, selection.roots, selection.pruned)
         } else {
             let roots = snapshot
                 .refs
@@ -318,8 +319,11 @@ impl OneNode {
                     )
                 })
                 .collect();
-            (snapshot.refs.clone(), roots)
+            (snapshot.refs.clone(), roots, BTreeSet::new())
         };
+        if !pruned.is_empty() {
+            layout.check_prune_storage(control)?;
+        }
         let mut spool = spool::Spool::create(self.storage_root(), maximum_bytes, control)?;
         let validated = graph::validate_typed_with_custody(
             roots,
@@ -343,7 +347,9 @@ impl OneNode {
         // must finish before either deferred or standalone placement begins.
         if let Some(mappings) = mappings {
             let proof = fetch::require_updates(
-                mappings,
+                mappings
+                    .iter()
+                    .filter(|mapping| !pruned.contains(&mapping.destination)),
                 &refs,
                 &parse_limits(self.object_format, self.max_object_bytes),
                 fetch::MAX_ANCESTRY_WORK,
@@ -398,6 +404,9 @@ impl OneNode {
         // gitfile/commondir or selected worktree refs before installing any
         // objects; all subsequent bytes come from the verified private spool.
         layout.revalidate(self.object_format, source_ref_limit, &snapshot, control)?;
+        if !pruned.is_empty() {
+            layout.check_prune_storage(control)?;
+        }
         // All required local edges and object bodies have now verified. The
         // standalone API places immutable names; durable import retains only
         // private synced batches until admission prepares its first commit.
@@ -450,6 +459,7 @@ impl OneNode {
             }
         }
         Ok(StagedLooseGitImport {
+            pruned,
             refs,
             object_count: closure.len(),
             closure: PermittedObjectClosure::new(closure),

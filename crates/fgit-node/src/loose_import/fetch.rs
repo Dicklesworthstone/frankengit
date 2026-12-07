@@ -24,6 +24,9 @@ pub enum LocalGitFetchUpdatePolicy {
     /// Permit deliberately requested rewrites of the exact mapped destinations.
     /// Every mapping still carries its independently observed expected old tip.
     AllowRewrites,
+    /// Fast-forward present sources. Remove an explicitly mapped tracking ref
+    /// only for an absent source branch and an exact destination old ID.
+    PruneMissingTrackingRefs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +38,7 @@ pub(super) enum Refusal {
     DuplicateDestination,
     Format,
     SourceMissing,
+    InvalidPrune,
     TargetKind,
     TagChanged,
     NonFastForward,
@@ -56,6 +60,9 @@ impl Refusal {
             }
             Self::DuplicateDestination => "duplicate destination",
             Self::Format => "native object format or zero identity",
+            Self::InvalidPrune => {
+                "pruning requires an absent refs/heads/ source, a refs/remotes/ destination and an exact old object ID"
+            }
             Self::SourceMissing => "source reference is absent",
             Self::TargetKind => "branch or remote-tracking target is not a commit",
             Self::TagChanged => "existing tag cannot be changed",
@@ -73,9 +80,10 @@ impl Refusal {
             Self::MappingCount | Self::MappingBytes | Self::WorkLimit => {
                 RefusalCode::ResourceBudgetExceeded
             }
-            Self::SourceName | Self::DestinationNamespace | Self::DuplicateDestination => {
-                RefusalCode::RefNameInvalid
-            }
+            Self::SourceName
+            | Self::DestinationNamespace
+            | Self::DuplicateDestination
+            | Self::InvalidPrune => RefusalCode::RefNameInvalid,
             Self::TagChanged | Self::NonFastForward => RefusalCode::NonFastForwardRefused,
             Self::Cancelled => RefusalCode::CancellationInProgress,
             Self::ObjectStructure => RefusalCode::ObjectHeaderInvalid,
@@ -127,6 +135,7 @@ pub(super) fn validate(
 }
 
 pub(super) struct Selection {
+    pub(super) pruned: BTreeSet<RefName>,
     pub(super) refs: BTreeMap<RefName, GitOid>,
     pub(super) roots: Vec<(GitOid, Option<ObjectType>)>,
 }
@@ -160,15 +169,28 @@ pub(super) fn select_with_policy(
     validate(mappings, format, maximum, live)?;
     let mut refs = BTreeMap::new();
     let mut roots = Vec::with_capacity(mappings.len());
+    let mut pruned = BTreeSet::new();
     for mapping in mappings {
         checkpoint(live)?;
-        let target = lookup(&mapping.source).ok_or(Refusal::SourceMissing)?;
+        let Some(target) = lookup(&mapping.source) else {
+            if policy != LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs {
+                return Err(Refusal::SourceMissing);
+            }
+            if !mapping.source.as_bytes().starts_with(b"refs/heads/")
+                || !mapping.destination.as_bytes().starts_with(b"refs/remotes/")
+                || mapping.expected_old.is_none()
+            {
+                return Err(Refusal::InvalidPrune);
+            }
+            pruned.insert(mapping.destination.clone());
+            continue;
+        };
         if target.is_zero() || target.algorithm() != format {
             return Err(Refusal::Format);
         }
         if mapping.destination.as_bytes().starts_with(b"refs/tags/")
             && mapping.expected_old.is_some_and(|old| old != target)
-            && policy == LocalGitFetchUpdatePolicy::FastForwardOnly
+            && policy != LocalGitFetchUpdatePolicy::AllowRewrites
         {
             return Err(Refusal::TagChanged);
         }
@@ -185,7 +207,11 @@ pub(super) fn select_with_policy(
         refs.insert(mapping.destination.clone(), target);
     }
     checkpoint(live)?;
-    Ok(Selection { refs, roots })
+    Ok(Selection {
+        refs,
+        roots,
+        pruned,
+    })
 }
 
 #[derive(Debug)]
@@ -229,8 +255,8 @@ pub(super) fn require_fast_forwards<E>(
 /// rewrite only removes the local ancestry/tag-preservation restriction. The
 /// target still has to be a native commit for branch/tracking destinations,
 /// and ordinary admission still checks the original destination lease.
-pub(super) fn require_updates<E>(
-    mappings: &[BundleRefMapping],
+pub(super) fn require_updates<'m, E>(
+    mappings: impl IntoIterator<Item = &'m BundleRefMapping>,
     selected: &BTreeMap<RefName, GitOid>,
     parse_limits: &ParseLimits,
     maximum_work: usize,
@@ -250,7 +276,7 @@ pub(super) fn require_updates<E>(
                 return Err(Refusal::DestinationNamespace.into());
             }
             if mapping.expected_old.is_some_and(|old| old != target)
-                && policy == LocalGitFetchUpdatePolicy::FastForwardOnly
+                && policy != LocalGitFetchUpdatePolicy::AllowRewrites
             {
                 return Err(Refusal::TagChanged.into());
             }

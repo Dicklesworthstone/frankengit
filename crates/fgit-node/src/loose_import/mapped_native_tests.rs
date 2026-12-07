@@ -10,6 +10,7 @@ use fgit_types::{
     DecisionOutcome, DigestAlgorithmId, DigestBytes, HeadGeneration, PrincipalId, RefusalCode,
     RepositoryId, TenantId, TxId,
 };
+mod prune;
 mod rewrites;
 mod support;
 use support::*;

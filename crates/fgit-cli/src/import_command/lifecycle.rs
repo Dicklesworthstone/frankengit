@@ -77,40 +77,23 @@ pub(super) fn execute(
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
         let admission = if !options.mappings.is_empty() {
-            if options.force {
-                node.runtime()
-                    .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
-                        request,
-                        &options.source,
-                        options.principal,
-                        &options.key,
-                        &options.mappings,
-                        LocalGitFetchUpdatePolicy::AllowRewrites,
-                        options.maximum_bytes,
-                    ))
+            let policy = if options.prune {
+                LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs
+            } else if options.force {
+                LocalGitFetchUpdatePolicy::AllowRewrites
             } else {
-                match options.maximum_bytes {
-                    None => node
-                        .runtime()
-                        .block_on(node.fetch_loose_git_directory_durable_in(
-                            request,
-                            &options.source,
-                            options.principal,
-                            &options.key,
-                            &options.mappings,
-                        )),
-                    Some(maximum) => node.runtime().block_on(
-                        node.fetch_loose_git_directory_with_byte_limit_durable_in(
-                            request,
-                            &options.source,
-                            options.principal,
-                            &options.key,
-                            &options.mappings,
-                            maximum,
-                        ),
-                    ),
-                }
-            }
+                LocalGitFetchUpdatePolicy::FastForwardOnly
+            };
+            node.runtime()
+                .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
+                    request,
+                    &options.source,
+                    options.principal,
+                    &options.key,
+                    &options.mappings,
+                    policy,
+                    options.maximum_bytes,
+                ))
         } else {
             match options.maximum_bytes {
                 None => node
