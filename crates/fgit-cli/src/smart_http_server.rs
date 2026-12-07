@@ -112,9 +112,10 @@ by default. Use --workflow-ref-hex for exact branch or tag bytes instead of
 --expected-incarnation. Workflow file/log capture requires --artifact-root. Readiness
 follows exclusive workflow custody; execution begins after readiness is flushed.
 --workflow-ordered-branch-updates replays reachable branch changes after settlement.
-It accepts a plain branch or one explicit --workflow-pull-request source head.
-Collections, merge candidates and queues remain excluded. An explicit check publisher
-still uses the current-tip guard, and refusals for superseded results count as non-green.
+It accepts a plain branch, one explicit --workflow-pull-request source head, or
+source heads discovered by --workflow-pull-requests. Merge candidates and queues
+remain excluded. An explicit check publisher still uses the current-tip guard,
+and refusals for superseded results count as non-green.
 Add --workflow-allow-ancestor-checks with ordered updates and an explicit publisher
 to publish historical results while their executed commit remains a verified
 ancestor of that same visible branch. Older results cannot satisfy a newer
@@ -161,6 +162,9 @@ removed on restart. These operator flags never grant an HTTP request permission.
 --workflow-ref and executes their source heads, one member per poll in rotating
 order. It requires --expected-incarnation and trusts scripts from every current
 and future eligible PR. It cannot be combined with a fixed PR or merge queue.
+Add --workflow-ordered-branch-updates to replay each member's missed reachable
+source changes in order. The collection retains ordered mode even before its
+first PR is discovered; preserve that mode and check source policy on restart.
 To test actual merge/squash trees, supply --workflow-merge-candidate-ref-prefix
 (or --workflow-merge-candidate-ref-prefix-hex for raw bytes) and the complete
 merge writer/metadata group. The prefix is an operator-exclusive branch namespace

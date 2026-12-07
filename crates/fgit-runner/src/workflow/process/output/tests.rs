@@ -233,6 +233,78 @@ fn unresolved_dependency_context_refuses_both_process_entrypoints_before_spawn()
 }
 
 #[test]
+fn earlier_step_capture_is_literal_immutable_input_and_unresolved_context_never_spawns() {
+    let graph = fgit_schema::workflow::compile(
+        "name: local-process-boundary\non: workflow_dispatch\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n      - id: emit\n        run: produce\n      - run: consume\n        env:\n          VALUE: '${{ steps.emit.outputs.version }}'\n          EMPTY: '${{ steps.emit.outputs.empty }}'\n",
+        &Default::default(),
+    ).unwrap();
+    let context = &graph.jobs[0].steps[1].context;
+    assert!(!context.step_environment().is_empty());
+    let f = Fixture::new();
+    let limits = StepLimits {
+        timeout: Duration::from_secs(2),
+        stream_bytes: 8192,
+    };
+    assert!(
+        run_trusted_step_with_output_values(
+            &f.root,
+            "touch never-spawned",
+            context,
+            limits,
+            &f.stdout,
+            &f.stderr,
+            Some(f.capture(MAX_OUTPUT_BYTES)),
+            &|| true,
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::super::run_trusted_step_with_context(
+            &f.root,
+            "touch never-spawned",
+            context,
+            limits,
+            &f.stdout,
+            &f.stderr,
+            &|| true,
+        )
+        .is_err()
+    );
+    assert!(!f.root.join("never-spawned").exists());
+    let producer = f.run(
+        "printf '%s\\n' 'version=$(touch injected) ${{ steps.unknown.outputs.value }}' 'empty=' > \"$FGIT_OUTPUT\"",
+        MAX_OUTPUT_BYTES,
+        &|| true,
+    ).unwrap();
+    assert_eq!(producer.observation.outcome, StepOutcome::Succeeded);
+    let values = producer.outputs.unwrap().values;
+    fs::write(&f.values_path, b"version=mutated\nempty=not-empty\n").unwrap();
+    let resolved = context
+        .resolve_step_outputs(|reference| {
+            assert_eq!(reference.step_id(), "emit");
+            values.get(reference.output_name())
+        })
+        .unwrap();
+    let consumer = super::super::super::run_trusted_step_with_context(
+        &f.root,
+        "test -z \"$EMPTY\" && test -z \"${FGIT_OUTPUT+x}\" && printf '%s' \"$VALUE\"",
+        &resolved,
+        limits,
+        &f.stdout,
+        &f.stderr,
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(consumer.outcome, StepOutcome::Succeeded);
+    assert_eq!(
+        consumer.stdout,
+        b"$(touch injected) ${{ steps.unknown.outputs.value }}"
+    );
+    assert!(!f.root.join("injected").exists());
+    assert!(!consumer.retain_workspace);
+}
+
+#[test]
 fn failed_steps_charge_raw_bytes_but_never_supply_values_and_invalid_records_refuse() {
     let f = Fixture::new();
     let result = f

@@ -92,12 +92,60 @@ and member work remain bounded by finite attempts; a selected member cannot rene
 an active execution deadline. The polling interval defaults to 1000 milliseconds
 and accepts 10–60000. The attempt ceiling defaults to 300 seconds and accepts
 1–3600. The controller serializes member work and uses the listener's shared
-stop/drain ownership. Intermediate source tips may coalesce between polls; this
-is not an all-events delivery queue.
+stop/drain ownership. In the default latest-only mode, intermediate source tips
+may coalesce between polls. Ordered source delivery is an explicit option below;
+neither mode replays historical PR lifecycle transitions.
 
 Collection mode is mutually exclusive with `--workflow-pull-request` and
 `--workflow-merge-queue`. A source-head check cannot substitute for an
 exact-candidate check required by protection.
+
+## Replay missed source changes for every discovered PR
+
+Add `--workflow-ordered-branch-updates` to the source-head collection command.
+Each retained PR then executes pending source-branch changes in authenticated
+batch order, one original commit whenever that member receives its next turn.
+The controller keeps its existing rotating member order; it does not impose a
+single execution order across different PRs.
+
+A newly discovered PR starts at its latest source change. After its first
+settlement, two changes made while the controller is stopped run from their
+two original trees after restart. Current PR metadata or target movement
+cannot discard pending source batches. Each execution still requires that PR
+to be open, the original source ref to match, and source and target to be
+visible at the same authenticated head. An older commit must remain reachable
+from the current source branch. Missing history, exhausted bounds or an
+unreachable pending commit refuse execution before reserving that event.
+
+To publish checks for those reachable historical commits, also configure
+`--workflow-allow-ancestor-checks` together with the existing explicit publisher
+and incarnation options. Each check names the original executed commit and
+cannot satisfy a newer PR tip. The default current-tip policy continues to
+refuse a superseded check while retaining its settled execution. Ordered
+collections cannot select merge or squash candidates, queues or tags.
+
+The collection binds ordered delivery and its check source policy before
+readiness, including when no PRs have been discovered. Keep both choices on
+restart: removing the ordered flag or changing the source policy refuses
+before child execution or HTTP readiness. Closed and hidden members retain
+their original execution and check-publication responsibility.
+
+An existing latest-only collection can enable ordered delivery while keeping
+its current-tip policy, publisher, source refs and all original member custody.
+It resumes each member after that member's most recent verified settlement.
+It does not invent executions for source changes skipped before that anchor.
+An existing current-tip collection cannot switch to ancestor publication by
+adding the flag, even if its inventory is empty. Choose historical publication
+when first configuring a new collection.
+
+Latest-only inventories retain their original format and bytes. The opt-in
+upgrade atomically replaces the complete membership record with an ordered
+record that also binds the source policy, under the same exclusive owner.
+No child is admitted before that replacement is durable. An interruption
+before replacement leaves the prior complete inventory; after replacement,
+a latest-only restart refuses. Retain the whole original collection and member
+custody with backups. An older binary that cannot read the ordered inventory
+must refuse it rather than reopen it as an empty collection.
 
 ## Execute every discovered PR's combined tree
 

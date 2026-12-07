@@ -20,7 +20,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 mod inventory;
-use inventory::{Entry, Inventory};
+use inventory::{Delivery, Entry, Inventory};
 const MAX_DISCOVERY_PAGES: usize = 10;
 const PAGE_SIZE: u16 = 100;
 
@@ -73,6 +73,13 @@ impl Controller {
                 config
                     .pull_requests
                     .ok_or_else(|| custody("missing collection member bound"))?,
+                if !config.ordered_branch_updates {
+                    Delivery::Latest
+                } else if config.ancestor_checks {
+                    Delivery::OrderedAncestor
+                } else {
+                    Delivery::OrderedCurrentTip
+                },
                 &live,
             )?;
             controller = Some(Self {
@@ -171,12 +178,16 @@ impl Controller {
                     require_original_custody(node, &child)?;
                 }
                 let owned = Custody::open_in(node, &child, control, request)?;
+                let source_policy = child.check_source_policy();
                 self.members.insert(
                     entry.number,
                     Member {
                         config: child,
                         custody: owned,
-                        receipt: WorkflowWatchReceipt::default(),
+                        receipt: WorkflowWatchReceipt {
+                            source_policy,
+                            ..Default::default()
+                        },
                     },
                 );
             } else {
@@ -260,7 +271,10 @@ impl Controller {
     }
 
     fn aggregate(&self, receipt: &mut WorkflowWatchReceipt) -> Result<(), WorkflowWatchError> {
-        let mut total = WorkflowWatchReceipt::default();
+        let mut total = WorkflowWatchReceipt {
+            source_policy: receipt.source_policy,
+            ..Default::default()
+        };
         for member in self.members.values() {
             let row = &member.receipt;
             for (sum, value) in [

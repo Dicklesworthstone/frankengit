@@ -185,7 +185,9 @@ the scope's check publisher and retain it on restart. An established publisher
 cannot switch policies by adding or removing the flag. See
 [historical check publication](NATIVE_WATCH_CHECK_PUBLICATION.md#historical-checks-for-ordered-branch-replay)
 for the bounded ancestry proof, exact-commit check identity and retry contract.
-PR collections, merge candidates, queues and tags cannot select ordered replay.
+Automatic PR collections support the same source replay through the
+[HTTP-owned collection controller](NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md#replay-missed-source-changes-for-every-discovered-pr).
+Merge candidates, queues and tags cannot select ordered replay.
 
 #### Ordered PR source changes
 

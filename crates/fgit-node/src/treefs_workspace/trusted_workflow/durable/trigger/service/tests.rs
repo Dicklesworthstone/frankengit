@@ -354,13 +354,6 @@ fn ancestor_checks_require_explicit_ordered_branch_publication() {
             .with_ancestor_checks(),
         branch
             .clone()
-            .with_pull_requests(16)
-            .unwrap()
-            .with_ordered_branch_updates()
-            .with_publisher(publisher)
-            .with_ancestor_checks(),
-        branch
-            .clone()
             .with_merge_queue(3)
             .unwrap()
             .with_merge_candidate(candidate())
@@ -375,6 +368,13 @@ fn ancestor_checks_require_explicit_ordered_branch_publication() {
         );
     }
     for selection in [
+        branch
+            .clone()
+            .with_pull_requests(16)
+            .unwrap()
+            .with_ordered_branch_updates()
+            .with_publisher(publisher)
+            .with_ancestor_checks(),
         branch
             .clone()
             .with_pull_request(7)
@@ -405,11 +405,33 @@ fn ancestor_checks_require_explicit_ordered_branch_publication() {
 fn ordered_pr_source_head_accepts_both_builder_orders_and_excludes_candidate_execution() {
     let branch = config(b"refs/heads/topic").unwrap();
     for selection in [
-        branch.clone().with_ordered_branch_updates().with_pull_request(7).unwrap(),
-        branch.clone().with_pull_request(7).unwrap().with_ordered_branch_updates(),
+        branch
+            .clone()
+            .with_ordered_branch_updates()
+            .with_pull_request(7)
+            .unwrap(),
+        branch
+            .clone()
+            .with_pull_request(7)
+            .unwrap()
+            .with_ordered_branch_updates(),
     ] {
         assert!(selection.validate().is_ok());
-        assert!(selection.clone().with_merge_candidate(candidate()).unwrap().validate().is_err());
+        assert!(
+            selection
+                .clone()
+                .with_merge_candidate(candidate())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
-    assert!(branch.with_pull_requests(16).unwrap().with_ordered_branch_updates().validate().is_err());
+    assert!(
+        branch
+            .with_pull_requests(16)
+            .unwrap()
+            .with_ordered_branch_updates()
+            .validate()
+            .is_ok()
+    );
 }

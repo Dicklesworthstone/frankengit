@@ -103,10 +103,14 @@ Already-owned check publication still recovers its original identity after PR
 closure or metadata changes.
 
 The option requires ordered branch updates and the complete explicit publisher
-and incarnation configuration. Tags, PR collections and
+and incarnation configuration. Tags and
 merge-queue/candidate modes cannot select it. The HTTP-owned controller exposes
 the same policy as
 [`--workflow-allow-ancestor-checks`](NATIVE_HTTP_WORKFLOW_SERVICE.md#checks-prs-and-retained-logs).
+Automatic source-head PR collections can select that policy on first
+configuration. Their collection inventory binds it even before discovering a
+member; a current-tip collection cannot upgrade its publisher policy on restart.
+See [ordered collection delivery](NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md#replay-missed-source-changes-for-every-discovered-pr).
 
 Each fresh check submission verifies that the exact executed commit remains
 reachable from the current visible reporting branch. The bounded native proof

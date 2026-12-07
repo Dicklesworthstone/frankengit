@@ -70,8 +70,9 @@ operator's explicit workflow service configuration.
 
 ### Replay missed branch updates
 
-Add `--workflow-ordered-branch-updates` to a plain branch controller or an
-explicit `--workflow-pull-request NUMBER` source-head controller, and retain
+Add `--workflow-ordered-branch-updates` to a plain branch controller, an
+explicit `--workflow-pull-request NUMBER` source-head controller, or an automatic
+`--workflow-pull-requests` source-head collection, and retain
 its private run parent across restarts. The first poll starts at the latest
 change. Subsequent polls use settled event identities to replay the earliest
 pending net branch change, one per poll. An older commit must still be
@@ -87,8 +88,12 @@ For an explicit PR, `--workflow-ref` remains its source branch. The PR must
 currently be open with visible source and target branches. Original settled
 source batches remain the replay cursor across PR metadata refreshes and
 target movement. Each pending original source tree executes with the current
-PR metadata and target pinned at one head. PR collections, merge candidates,
-queues and tags cannot use this mode.
+PR metadata and target pinned at one head. In collection mode, `--workflow-ref`
+remains the target branch and each discovered source has its own replay position.
+The collection binds ordered mode and source policy before readiness, even when
+empty; existing latest-only collections may upgrade while retaining current-tip
+publication. See [collection restart and upgrades](NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md#replay-missed-source-changes-for-every-discovered-pr).
+Merge candidates, queues and tags cannot use this mode.
 
 The same trusted-local acknowledgement, authority checks, custody recovery,
 request limits and HTTP capability flags apply.
@@ -108,12 +113,12 @@ the ordinary `TargetRefMoved` decision and counts as non-green. The controller
 continues through settled events and can publish the exact current tip. A
 graceful stop exits 1 if the service observed a refusal.
 
-For a plain branch or explicit PR source-head controller, add
+For a plain branch, explicit PR source-head controller or source-head collection, add
 `--workflow-allow-ancestor-checks` together
 with `--workflow-ordered-branch-updates`, `--workflow-publish-checks`,
 `--workflow-principal PUBLISHER` and `--expected-incarnation INCARNATION` to
 publish an older execution when its commit remains a verified ancestor of that
-same visible source branch. Tags, PR collections and merge-queue/candidate
+same visible source branch. Tags and merge-queue/candidate
 profiles cannot select this option. The existing native proof bounds still
 apply; a force push that removes an undecided check's source from the branch
 refuses that publication. A check remains tied to the exact executed commit

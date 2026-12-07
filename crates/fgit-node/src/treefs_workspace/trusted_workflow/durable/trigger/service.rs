@@ -126,7 +126,8 @@ impl WorkflowWatchConfig {
     }
 
     /// Use settled branch events to resume ordered execution on a plain
-    /// branch or one explicit PR source head. Check publication remains
+    /// branch, one explicit PR source head, or an automatic PR collection.
+    /// Check publication remains
     /// current-tip unless the operator also
     /// selects [`Self::with_ancestor_checks`].
     #[must_use]
@@ -139,7 +140,7 @@ impl WorkflowWatchConfig {
     /// branch advances. Each check must prove the executed commit is still an
     /// ancestor at admission. The first publisher binds this source policy to
     /// the custody scope permanently; existing exact-tip scopes cannot switch.
-    /// [`Self::validate`] requires ordered branch/PR-head mode and a publisher.
+    /// [`Self::validate`] requires ordered branch/PR source mode and a publisher.
     #[must_use]
     pub const fn with_ancestor_checks(mut self) -> Self {
         self.ancestor_checks = true;
@@ -276,12 +277,11 @@ impl WorkflowWatchConfig {
         }
         if self.ordered_branch_updates
             && (!self.reference.as_bytes().starts_with(b"refs/heads/")
-                || self.pull_requests.is_some()
                 || self.merge_queue.is_some()
                 || self.merge_candidate.is_some())
         {
             return Err(invalid(
-                "ordered workflow service requires a branch or a single PR source head",
+                "ordered workflow service requires branch or PR source-head execution",
             ));
         }
         if self.pull_requests.is_some()

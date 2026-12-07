@@ -10,6 +10,8 @@ use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::Instant;
 
+mod ordered;
+
 fn target() -> RefName {
     RefName::try_new(b"refs/heads/base").unwrap()
 }

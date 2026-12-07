@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_service_accepts_branch_or_single_pr_and_refuses_other_profiles() {
+    fn ordered_service_accepts_branch_and_pr_sources_and_refuses_other_profiles() {
         let mut arguments = server_arguments();
         arguments.push("--workflow-ordered-branch-updates".into());
         let options = parse_server(&arguments).unwrap();
@@ -432,14 +432,23 @@ mod tests {
             "--expected-incarnation".into(),
             "88".repeat(16),
         ]);
+        let selected = parse_server(&collection).unwrap();
+        assert!(!selected.allow_receive);
+        assert!(!selected.allow_pulls);
+        let config = selected.workflow_service.unwrap();
+        assert_eq!(config.pull_requests(), Some(64));
+        assert!(config.publisher().is_none());
+        assert!(!config.allows_ancestor_checks());
         let mut queue = queue_arguments();
         queue.push("--workflow-ordered-branch-updates".into());
-        for refused in [tag, collection, queue] {
+        for refused in [tag, queue] {
             let Err(error) = parse_server(&refused) else {
                 panic!("ordered polling accepted an incompatible profile");
             };
             assert!(
-                error.contains("ordered workflow service requires a branch or a single PR source head"),
+                error.contains(
+                    "ordered workflow service requires branch or PR source-head execution"
+                ),
                 "{error}"
             );
         }
@@ -479,8 +488,20 @@ mod tests {
         );
         let mut pull_request = complete.clone();
         pull_request.extend(["--workflow-pull-request".into(), "7".into()]);
-        let config = parse_server(&pull_request).unwrap().workflow_service.unwrap();
+        let config = parse_server(&pull_request)
+            .unwrap()
+            .workflow_service
+            .unwrap();
         assert_eq!(config.pull_request(), Some(7));
+        assert!(config.allows_ancestor_checks());
+        assert_eq!(
+            config.publisher(),
+            Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
+        );
+        let mut collection = complete.clone();
+        collection.push("--workflow-pull-requests".into());
+        let config = parse_server(&collection).unwrap().workflow_service.unwrap();
+        assert_eq!(config.pull_requests(), Some(64));
         assert!(config.allows_ancestor_checks());
         assert_eq!(
             config.publisher(),
@@ -503,7 +524,6 @@ mod tests {
         for suffix in [
             vec!["--workflow-allow-ancestor-checks".to_owned()],
             vec!["false".to_owned()],
-            vec!["--workflow-pull-requests".to_owned()],
             vec!["--workflow-merge-queue".to_owned(), "7".to_owned()],
         ] {
             assert!(parse_server(&[complete.clone(), suffix].concat()).is_err());
