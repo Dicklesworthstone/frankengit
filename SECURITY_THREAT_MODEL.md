@@ -628,6 +628,17 @@ This read path grants no durable agent credential, effect or publication right.
 - cancellation/reaping/containment campaign;
 - artifact/provenance/signature policy before canonical check/publication.
 
+Native workflow output bindings consume only successful, complete and settled
+observations. A step-level `steps.ID.outputs.NAME` environment reference must
+name an earlier step in the same job; self, forward and unrelated references
+refuse during compilation. Matrix instances cannot consume sibling captures.
+Missing or failed producer values refuse before consumer execution, including
+an otherwise eligible `always()` step. Resolved values share the existing
+environment byte and name limits and enter only as literal environment data,
+never script interpolation or recursively evaluated expressions. Captures are
+immutable observations: later changes to an old output file cannot replace the
+value used by a consumer or retained in check evidence.
+
 The Unix [durable build-output store](docs/DURABLE_BUILD_OUTPUT_STORE.md)
 reconstructs exact capsules and original receipt evidence, then replays reuse
 operations within a caller-selected tenant/repository/store scope. It retains

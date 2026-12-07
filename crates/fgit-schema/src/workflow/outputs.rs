@@ -104,7 +104,7 @@ impl OutputValues {
     }
 }
 
-/// One declared export of a named step's observed output.
+/// One named step's observed output, selected by a job export or a later step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StepOutputReference {
     step: String,
@@ -224,6 +224,16 @@ pub(super) fn lower_exports(
 pub(super) fn validate_job(job: &Job) -> Result<(), WorkflowRefusal> {
     let mut ids = BTreeSet::new();
     for step in &job.steps {
+        // Resolve only previous source-order names. Adding this step's ID
+        // afterwards makes self/forward references fail before any run starts.
+        for reference in step.context.step_environment().values() {
+            if !ids.contains(reference.step_id()) {
+                return Err(invalid(
+                    "step outputs referring to an earlier named step in this job",
+                    step.span,
+                ));
+            }
+        }
         if let Some(id) = &step.id {
             if !valid_output_identifier(id) || !ids.insert(id.as_str()) {
                 return Err(invalid(

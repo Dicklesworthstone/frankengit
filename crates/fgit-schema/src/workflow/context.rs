@@ -1,6 +1,8 @@
 //! Literal process inputs, with explicit workflow/job/step inheritance.
 //! No host environment, secret lookup or executable interpolation participates.
-use super::{NeedsOutputReference, Node, Span, WorkflowRefusal, defaults::RunDefaults};
+use super::{
+    NeedsOutputReference, Node, Span, StepOutputReference, WorkflowRefusal, defaults::RunDefaults,
+};
 use std::collections::BTreeMap;
 
 pub const MAX_ENVIRONMENT_ENTRIES: usize = 64;
@@ -79,6 +81,7 @@ impl StepShell {
 pub struct StepContext {
     environment: BTreeMap<String, String>,
     needs_environment: BTreeMap<String, NeedsOutputReference>,
+    step_environment: BTreeMap<String, StepOutputReference>,
     working_directory: Option<String>,
     shell: Option<StepShell>,
 }
@@ -95,6 +98,8 @@ pub enum ContextRefusal {
     Shell,
     OutputReference,
     MissingOutput,
+    StepOutputReference,
+    MissingStepOutput,
 }
 impl ContextRefusal {
     #[must_use]
@@ -120,6 +125,12 @@ impl ContextRefusal {
                 "one whole-value needs.JOB.outputs.NAME reference from a declared direct dependency"
             }
             Self::MissingOutput => "an available output from a successful direct dependency",
+            Self::StepOutputReference => {
+                "one whole-value steps.ID.outputs.NAME reference from an earlier named step in this job"
+            }
+            Self::MissingStepOutput => {
+                "an available output from a successful earlier step in this job"
+            }
         }
     }
 }
@@ -158,6 +169,7 @@ impl StepContext {
         Ok(Self {
             environment: selected,
             needs_environment: BTreeMap::new(),
+            step_environment: BTreeMap::new(),
             working_directory,
             shell: None,
         })
@@ -183,14 +195,54 @@ impl StepContext {
         &self.needs_environment
     }
 
+    /// Bindings to earlier steps in this same job instance. They remain typed
+    /// until the scheduler selects successful, settled output observations.
+    #[must_use]
+    pub const fn step_environment(&self) -> &BTreeMap<String, StepOutputReference> {
+        &self.step_environment
+    }
+
     /// Materialize only the declared data bindings. Returned text is never parsed
     /// as another expression or inserted into the executable script. The caller
     /// must select only outputs from successful, settled direct dependencies.
     pub fn resolve_outputs<'a>(
         &self,
-        mut lookup: impl FnMut(&NeedsOutputReference) -> Option<&'a str>,
+        lookup: impl FnMut(&NeedsOutputReference) -> Option<&'a str>,
     ) -> Result<Self, ContextRefusal> {
         let mut result = self.clone();
+        result.environment = self.resolve_environment(
+            &self.needs_environment,
+            lookup,
+            ContextRefusal::MissingOutput,
+        )?;
+        result.needs_environment.clear();
+        Ok(result)
+    }
+
+    /// Materialize same-job bindings without evaluating captured text. The
+    /// caller must provide only successful, complete and settled observations
+    /// from earlier steps of this exact job instance, including within matrices.
+    /// Unresolved dependency bindings remain typed for [`Self::resolve_outputs`].
+    pub fn resolve_step_outputs<'a>(
+        &self,
+        lookup: impl FnMut(&StepOutputReference) -> Option<&'a str>,
+    ) -> Result<Self, ContextRefusal> {
+        let mut result = self.clone();
+        result.environment = self.resolve_environment(
+            &self.step_environment,
+            lookup,
+            ContextRefusal::MissingStepOutput,
+        )?;
+        result.step_environment.clear();
+        Ok(result)
+    }
+
+    fn resolve_environment<'a, Reference>(
+        &self,
+        bindings: &BTreeMap<String, Reference>,
+        mut lookup: impl FnMut(&Reference) -> Option<&'a str>,
+        missing: ContextRefusal,
+    ) -> Result<BTreeMap<String, String>, ContextRefusal> {
         let mut bytes = self
             .environment
             .iter()
@@ -200,28 +252,25 @@ impl StepContext {
             .environment
             .len()
             .saturating_add(self.needs_environment.len())
+            .saturating_add(self.step_environment.len())
             > MAX_ENVIRONMENT_ENTRIES
         {
             return Err(ContextRefusal::Entries);
         }
-        for (name, reference) in &self.needs_environment {
-            let value = lookup(reference).ok_or(ContextRefusal::MissingOutput)?;
+        let mut environment = self.environment.clone();
+        for (name, reference) in bindings {
+            let value = lookup(reference).ok_or(missing)?;
             super::outputs::validate_output_value(value).map_err(|_| ContextRefusal::Value)?;
             bytes = bytes
                 .checked_add(name.len())
                 .and_then(|n| n.checked_add(value.len()))
                 .filter(|n| *n <= MAX_ENVIRONMENT_BYTES)
                 .ok_or(ContextRefusal::Bytes)?;
-            if result
-                .environment
-                .insert(name.clone(), value.to_owned())
-                .is_some()
-            {
+            if environment.insert(name.clone(), value.to_owned()).is_some() {
                 return Err(ContextRefusal::DuplicateName);
             }
         }
-        result.needs_environment.clear();
-        Ok(result)
+        Ok(environment)
     }
     #[must_use]
     pub fn working_directory(&self) -> Option<&str> {
@@ -231,6 +280,7 @@ impl StepContext {
     pub fn is_default(&self) -> bool {
         self.environment.is_empty()
             && self.needs_environment.is_empty()
+            && self.step_environment.is_empty()
             && self.working_directory.is_none()
             && self.shell.is_none()
     }
@@ -329,8 +379,15 @@ pub(super) fn lower_environment(
             };
             if text.contains("${{") && !matches!(scope, EnvironmentScope::Workflow) {
                 validate_name(name).map_err(|error| invalid(error, *span))?;
-                NeedsOutputReference::parse(text)
-                    .map_err(|_| invalid(ContextRefusal::OutputReference, value.span()))?;
+                if NeedsOutputReference::parse(text).is_err() {
+                    if matches!(scope, EnvironmentScope::Step) {
+                        StepOutputReference::parse(text).map_err(|_| {
+                            invalid(ContextRefusal::StepOutputReference, value.span())
+                        })?;
+                    } else {
+                        return Err(invalid(ContextRefusal::OutputReference, value.span()));
+                    }
+                }
             } else {
                 validate_entry(name, text).map_err(|error| invalid(error, *span))?;
             }
@@ -447,11 +504,16 @@ pub(super) fn lower(
     };
     let mut literals = BTreeMap::new();
     let mut needs_environment = BTreeMap::new();
+    let mut step_environment = BTreeMap::new();
     for (name, value) in environment {
         if value.contains("${{") {
-            let reference = NeedsOutputReference::parse(&value)
-                .map_err(|_| invalid(ContextRefusal::OutputReference, node.span()))?;
-            needs_environment.insert(name, reference);
+            if let Ok(reference) = NeedsOutputReference::parse(&value) {
+                needs_environment.insert(name, reference);
+            } else {
+                let reference = StepOutputReference::parse(&value)
+                    .map_err(|_| invalid(ContextRefusal::StepOutputReference, node.span()))?;
+                step_environment.insert(name, reference);
+            }
         } else {
             literals.insert(name, value);
         }
@@ -459,6 +521,7 @@ pub(super) fn lower(
     Ok(StepContext {
         environment: literals,
         needs_environment,
+        step_environment,
         working_directory,
         shell,
     })
@@ -470,6 +533,12 @@ pub(super) fn validate_dependency_environment(
     span: Span,
 ) -> Result<(), WorkflowRefusal> {
     for value in environment.values().filter(|value| value.contains("${{")) {
+        // Step-scope parsing admits this separate binding class. Its temporal
+        // and job-local identity is validated by outputs::validate_job before
+        // the compiler returns any executable graph.
+        if StepOutputReference::parse(value).is_ok() {
+            continue;
+        }
         let reference = NeedsOutputReference::parse(value)
             .map_err(|_| invalid(ContextRefusal::OutputReference, span))?;
         if !needs.iter().any(|name| name == reference.job_id()) {

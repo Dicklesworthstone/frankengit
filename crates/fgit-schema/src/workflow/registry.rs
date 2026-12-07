@@ -143,7 +143,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.env",
         status: ConstructStatus::Normalized,
-        reason: "validated step values override job and workflow defaults; literals and whole-value declared direct nonmatrix dependency outputs are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse",
+        reason: "validated step values override job and workflow defaults; literals and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse",
     },
     Construct {
         key: "step.id",

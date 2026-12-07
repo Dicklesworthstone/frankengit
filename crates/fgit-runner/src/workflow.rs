@@ -342,9 +342,16 @@ impl WorkflowPlan {
                                         .get(reference.job_id())?
                                         .get(reference.output_name())
                                 })
-                            };
-                            let observed = context.map_err(|_| WorkerFailure::new(
-                                "required dependency output is missing or exceeds the step environment bounds", false,
+                            }
+                            .and_then(|context| {
+                                output_values::resolve_step_environment(context, &result)
+                            });
+                            let observed = context.map_err(|error| WorkerFailure::new(
+                                if error == workflow::ContextRefusal::MissingStepOutput {
+                                    "required earlier step output has no successful observed producer value"
+                                } else {
+                                    "required dependency output is missing or exceeds the step environment bounds"
+                                }, false,
                             )).and_then(|context| {
                                 if output_values {
                                     executor.execute_step_with_output_values(

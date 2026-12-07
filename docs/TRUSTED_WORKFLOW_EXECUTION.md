@@ -145,15 +145,23 @@ named explicitly in trusted scripts. Captures are private, file-backed streams;
 the retained-output bounds are **not** enforced OS disk/CPU/memory/network quotas.
 A killed/reaped direct child is not proof that all descendants are gone.
 
-## Passing computed values between jobs
+## Passing computed values between steps and jobs
 
 Named steps receive a fresh private `FGIT_OUTPUT` file for bounded UTF-8
-`NAME=VALUE` records. A job explicitly exports selected step values, and a direct
-dependent job can bind those values into its environment. Only successful,
-settled producers supply data. Raw capture and exported copies share the existing
-run output allowance, and exact values survive retained reports and recovery.
-See [native workflow output values](NATIVE_WORKFLOW_OUTPUT_VALUES.md) for source
-syntax, failure behavior and the PR evidence view.
+`NAME=VALUE` records. A later step can bind an earlier step's captured value
+with a whole-value `${{ steps.ID.outputs.NAME }}` reference in its `env`
+mapping. Each matrix instance uses only its own prior observations. Self,
+forward and unrelated step references refuse before execution. A job can also
+explicitly export selected step values for a direct dependent job.
+
+Only successful, complete and settled producers supply data. Missing values and
+failed producers refuse before the consumer command starts, even for an
+otherwise eligible `if: always()` step. Resolved values are bounded literal
+environment data; they are never evaluated as expressions or inserted into a
+script. Raw capture and exported copies share the existing run output allowance,
+and exact values survive retained reports and recovery. See
+[native workflow output values](NATIVE_WORKFLOW_OUTPUT_VALUES.md) for source
+syntax, limits, failure behavior and the PR evidence view.
 
 ## Retaining selected output files
 

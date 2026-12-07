@@ -58,6 +58,9 @@ pub const CONTINUE_ON_ERROR_CANONICAL_VERSION: &str = "fgit-workflow/v10";
 /// Named step outputs and direct-dependency environment bindings.
 /// Graphs without these inputs retain every existing canonical byte.
 pub const OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v11";
+/// Earlier same-job step outputs used as literal environment inputs.
+/// Output-only v11 graphs retain their existing canonical bytes.
+pub const STEP_OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v12";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -207,7 +210,9 @@ impl WorkflowGraph {
             .jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
-        let version = if self.has_output_values() {
+        let version = if self.has_step_output_bindings() {
+            STEP_OUTPUT_CANONICAL_VERSION
+        } else if self.has_output_values() {
             OUTPUT_CANONICAL_VERSION
         } else if self.has_continue_on_error() {
             CONTINUE_ON_ERROR_CANONICAL_VERSION
@@ -346,6 +351,15 @@ impl WorkflowGraph {
                         escape(reference.output_name()),
                     ));
                 }
+                for (key, reference) in step.context.step_environment() {
+                    lines.push(format!(
+                        "step-env-step-output\t{}\t{index}\t{}\t{}\t{}",
+                        escape(&job.id),
+                        escape(key),
+                        escape(reference.step_id()),
+                        escape(reference.output_name()),
+                    ));
+                }
                 if let Some(directory) = step.context.working_directory() {
                     lines.push(format!(
                         "step-cwd\t{}\t{index}\t{}",
@@ -421,10 +435,21 @@ impl WorkflowGraph {
     pub fn has_output_values(&self) -> bool {
         self.jobs.iter().any(|job| {
             !job.outputs.is_empty()
-                || job
-                    .steps
-                    .iter()
-                    .any(|step| step.id.is_some() || !step.context.needs_environment().is_empty())
+                || job.steps.iter().any(|step| {
+                    step.id.is_some()
+                        || !step.context.needs_environment().is_empty()
+                        || !step.context.step_environment().is_empty()
+                })
+        })
+    }
+
+    /// Whether execution resolves outputs from earlier steps of the same job.
+    #[must_use]
+    pub fn has_step_output_bindings(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            job.steps
+                .iter()
+                .any(|step| !step.context.step_environment().is_empty())
         })
     }
 

@@ -1,10 +1,11 @@
 # Native workflow output values
 
-Trusted native workflows can pass bounded literal values between jobs. A named
-step writes records to its fresh `FGIT_OUTPUT` file, its job explicitly exports
-selected values, and a direct dependent job binds those exports into its step
-environment. The native workflow compiler, executor, retained reports and check
-recovery share this contract.
+Trusted native workflows can pass bounded literal values between steps and
+jobs. A named step writes records to its fresh `FGIT_OUTPUT` file. Later steps
+in that job can bind the captured values into their environments. A job can also
+explicitly export selected values for a direct dependent job. The native
+workflow compiler, executor, retained reports and check recovery share this
+contract.
 
 ```yaml
 name: package and consume
@@ -20,6 +21,9 @@ jobs:
         run: |
           printf 'version=1.2.3\n' >> "$FGIT_OUTPUT"
           printf 'channel=preview\n' >> "$FGIT_OUTPUT"
+      - env:
+          PACKAGE_VERSION: ${{ steps.manifest.outputs.version }}
+        run: printf 'built %s\n' "$PACKAGE_VERSION"
   consume:
     runs-on: fgit-trusted-local
     needs: package
@@ -42,26 +46,42 @@ A step's `id` is distinct from its display `name`. IDs are unique within a job.
 An output name or step ID has at most 64 ASCII bytes, starts with a letter or
 underscore, and continues with letters, digits, underscores or hyphens.
 
+A step can use a whole-value `${{ steps.ID.outputs.NAME }}` reference in
+its `env` mapping. The named producer must precede that consumer in the same
+job. Self references, forward references and names from another job refuse
+during compilation, before any script starts. This binding is allowed only in
+step `env`; workflow and job environment declarations cannot refer to steps,
+even if a later declaration would override them. A local consumer does not need
+a job `outputs` declaration.
+
 Job `outputs` maps explicit export names to whole-value
 `${{ steps.ID.outputs.NAME }}` references. The named step must belong to that
-job. A consumer uses whole-value `${{ needs.JOB.outputs.NAME }}` references in
-job or step `env` values. The producer must be an explicitly named direct
-dependency, and the referenced output must be declared by that producer.
-Unknown steps, unknown exports, unrelated jobs and dependency cycles refuse
-during compilation.
+job. A consumer in another job uses whole-value
+`${{ needs.JOB.outputs.NAME }}` references in job or step `env` values.
+The producer must be an explicitly named direct dependency, and the referenced
+output must be declared by that producer. Unknown steps, unknown exports,
+unrelated jobs and dependency cycles refuse during compilation.
 
-Literal environment defaults retain their existing precedence. Dynamic values
-are selected by the scheduler only after the producer has completed and settled.
-The process adapter refuses an unresolved dependency context rather than
-silently dropping its variables. Resolved values enter the process environment
-API; they are never substituted into a script or evaluated as another expression.
-For example, a value containing `$(touch file)` stays those literal characters
-when passed as `"$VALUE"`.
+Environment precedence remains step, then job, then workflow defaults. Dynamic
+values are selected by the scheduler immediately before the consuming step,
+only after the relevant producer has completed and settled. Literal values,
+dependency outputs and local step outputs share the effective environment's
+limits of 64 names, 8,192 bytes per value and 64 KiB of name/value bytes. A
+missing value or an exceeded limit refuses before the consumer command starts.
 
-The closed subset supports job exports and direct-dependency environment
-bindings. General expressions, partial interpolation, script interpolation and
-multiline output-file commands remain unsupported. A referenced producer must
-be a nonmatrix job; an output name never chooses an arbitrary matrix instance.
+The process adapter refuses any unresolved output binding. Resolved values
+enter the process environment API; they are never substituted into a script or
+evaluated as another expression. For example, a value containing
+`$(touch file)` stays those literal characters when passed as `"$VALUE"`.
+A captured empty string remains a present environment value.
+
+The closed subset supports earlier-step environment bindings, job exports and
+direct-dependency environment bindings. General expressions, partial
+interpolation, script interpolation and multiline output-file commands remain
+unsupported. Earlier-step references work within each expanded matrix job:
+each instance reads only its own prior observations. A `needs` output producer
+must be a nonmatrix job; an output name never chooses an arbitrary matrix
+instance.
 
 ## Writing a named step's output file
 
@@ -95,11 +115,14 @@ configuration.
 
 ## Successful producers and failed consumers
 
-An exported value must come from a successfully observed, complete and settled
-named step. A missing output fails the exporting job. Failed, cancelled,
-timed-out, output-limited or containment-failed steps supply no values. An
-ordinary nonzero exit tolerated by `continue-on-error` still cannot export that
-failed step's data. Raw capture bytes remain charged even when the step fails.
+A local binding or exported value must come from a successfully observed named
+step with exit code zero, complete output and settled process custody. A
+missing local value refuses before the consuming command starts; a missing
+export fails the exporting job. Skipped, failed, cancelled, timed-out,
+output-limited or containment-failed steps supply no values. An ordinary
+nonzero exit tolerated by `continue-on-error` still cannot supply that failed
+step's data. A consumer's `if: always()` does not bypass these requirements.
+Raw capture bytes remain charged even when the step fails.
 
 A job's exports become available only when the whole job succeeds and its
 cleanup completes. A consumer with an unavailable dependency value refuses
@@ -116,11 +139,16 @@ This remains the existing explicitly trusted host-user execution profile.
 
 ## Reports, restart and publication
 
-Workflows using output dataflow select the versioned native graph and report
-grammar. Execution report schema 4 includes each step ID, raw captured byte
-count, exact output values and the job's exported map. Values use UTF-8 bytes
-encoded as hex in reports. Workflows without output declarations retain their
-previous graph and report bytes.
+Workflows using earlier-step environment bindings select
+`fgit-workflow/v12`, with graph-bound `step-env-step-output` records.
+Workflows using only the earlier named-capture, job-export and dependency-output
+features retain their version 11 canonical bytes. Other existing graph versions
+retain their bytes as well.
+
+Execution report schema 4 remains unchanged: it includes each step ID, raw
+captured byte count, exact output values and the job's exported map. Values use
+UTF-8 bytes encoded as hex in reports. Workflows without output declarations
+retain their previous report bytes.
 
 Completed output observations survive the existing private execution journal and
 fresh-process recovery. Recovery verifies the saved report and evidence; it

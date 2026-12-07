@@ -6,6 +6,9 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+#[path = "step_environment_tests.rs"]
+mod step_environment;
+
 const SOURCE: &str = "name: outputs\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    outputs:\n      version: '${{ steps.emit.outputs.version }}'\n    steps:\n      - id: emit\n        run: emit\n  package:\n    needs: build\n    runs-on: fgit-trusted-local\n    env:\n      VERSION: '${{ needs.build.outputs.version }}'\n    steps:\n      - run: consume\n";
 
 fn observed() -> StepObservation {

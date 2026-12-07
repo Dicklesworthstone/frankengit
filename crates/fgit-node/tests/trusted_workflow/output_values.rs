@@ -227,6 +227,139 @@ fn native_job_outputs_flow_as_literal_values_and_reopen_without_recapturing_file
 }
 
 #[test]
+fn earlier_step_values_flow_through_native_execution_and_reopened_check_evidence() {
+    const SOURCE: &str = r#"name: native-step-output-values
+on: push
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    env:
+      VALUE: literal-default
+    outputs:
+      result: ${{ steps.observe.outputs.result }}
+    steps:
+      - id: emit
+        run: |
+          printf '%s\n' 'value=package-v2' 'empty=' 'literal=$(touch compromised)' > "$FGIT_OUTPUT"
+          printf '%s' "$FGIT_OUTPUT" > old-channel
+      - env:
+          VALUE: ${{ steps.emit.outputs.value }}
+          EMPTY: ${{ steps.emit.outputs.empty }}
+          LITERAL: ${{ steps.emit.outputs.literal }}
+        run: |
+          test -z "${FGIT_OUTPUT+x}"
+          test "$VALUE" = package-v2
+          test "${EMPTY+x}" = x
+          test "$EMPTY" = ''
+          test "$LITERAL" = '$(touch compromised)'
+          test ! -e compromised
+          printf 'value=tampered\n' > "$(cat old-channel)"
+          printf '%s' "$VALUE"
+      - id: observe
+        env:
+          VALUE: ${{ steps.emit.outputs.value }}
+        run: |
+          test "$VALUE" = package-v2
+          printf 'result=%s-complete\n' "$VALUE" > "$FGIT_OUTPUT"
+  consume:
+    runs-on: fgit-trusted-local
+    needs: build
+    env:
+      RESULT: ${{ needs.build.outputs.result }}
+    steps:
+      - run: printf '%s' "$RESULT"
+"#;
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut fixture = Fixture::new(format, SOURCE);
+        let before = generation(fixture.node());
+        let run = execute(&fixture, 0xa4, WorkflowLimits::default());
+        assert!(run.succeeded(), "{}", run.to_json());
+        assert!(run.workspaces_closed);
+        assert!(!run.request_interrupted);
+        assert_eq!(generation(fixture.node()), before);
+        let build = run
+            .execution
+            .jobs
+            .iter()
+            .find(|job| job.id == "build")
+            .unwrap();
+        assert_eq!(build.steps[1].observation.stdout, b"package-v2");
+        assert!(build.steps[1].outputs.is_none());
+        assert_eq!(
+            build.steps[0].outputs.as_ref().unwrap().values.get("value"),
+            Some("package-v2")
+        );
+        assert_eq!(
+            build.output_values.as_ref().unwrap().get("result"),
+            Some("package-v2-complete")
+        );
+        let consumer = run
+            .execution
+            .jobs
+            .iter()
+            .find(|job| job.id == "consume")
+            .unwrap();
+        assert_eq!(consumer.steps[0].observation.stdout, b"package-v2-complete");
+        let saved = fs::read(run.run_directory.join("report.json")).unwrap();
+        assert!(fs::read_dir(&run.run_directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-outputs")
+        }));
+
+        fixture.reopen();
+        let mut journal = run.open_check_journal(None, &|| true).unwrap();
+        let pin = journal.pin();
+        let page = journal
+            .read_history(Some(pin), None, 128, 1024 * 1024, &|| true)
+            .unwrap();
+        assert!(page.next_after().is_none());
+        let mut completed = 0;
+        for entry in page.entries() {
+            let batch = entry.batch();
+            for (index, fact) in batch.facts().iter().enumerate() {
+                if fact.status != CheckRunStatus::Completed {
+                    continue;
+                }
+                completed += 1;
+                let observation = journal
+                    .read_trusted_job(pin, batch.id(), index, MAX_OBSERVATION_BYTES, &|| true)
+                    .unwrap();
+                let original = run
+                    .execution
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == fact.job_id)
+                    .unwrap();
+                assert_eq!(observation.report().jobs, vec![original.clone()]);
+                assert!(!observation.requires_containment());
+                let evidence = journal
+                    .read_evidence(fact.receipt_commitment.unwrap())
+                    .unwrap();
+                OneNode::workflow_check_record_from_batch(
+                    reference(),
+                    batch,
+                    index,
+                    &evidence,
+                    &|| true,
+                )
+                .unwrap()
+                .validate()
+                .unwrap();
+            }
+        }
+        assert_eq!(completed, 2);
+        assert_eq!(
+            fs::read(run.run_directory.join("report.json")).unwrap(),
+            saved
+        );
+        assert_eq!(generation(fixture.node()), before);
+    }
+}
+
+#[test]
 fn failed_steps_cannot_export_values_or_start_a_consumer_command() {
     const SOURCE: &str = r#"name: failed-output-values
 on: push

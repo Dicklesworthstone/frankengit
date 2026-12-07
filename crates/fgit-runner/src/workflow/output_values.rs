@@ -1,6 +1,6 @@
 //! Native output dataflow. Values never become expressions or commands.
 use super::{JobReport, StepObservation, StepOutcome, StepReport, WorkerFailure, hex, quote};
-use fgit_schema::workflow::{Job, OutputValues};
+use fgit_schema::workflow::{ContextRefusal, Job, OutputValues, StepContext, StepOutputReference};
 
 #[derive(Clone, Copy, Debug)]
 pub struct StepOutputCapture<'a> {
@@ -48,27 +48,47 @@ pub(super) fn normalize_capture(
 pub(super) fn export_job(job: &Job, report: &JobReport) -> Result<OutputValues, WorkerFailure> {
     let mut values = Vec::with_capacity(job.outputs.len());
     for (name, reference) in &job.outputs {
-        let value = report
-            .steps
-            .iter()
-            .find(|step| step.id.as_deref() == Some(reference.step_id()))
-            .filter(|step| {
-                step.observation.outcome == StepOutcome::Succeeded
-                    && step.observation.output_complete
-                    && !step.observation.retain_workspace
-            })
-            .and_then(|step| step.outputs.as_ref())
-            .and_then(|output| output.values.get(reference.output_name()))
-            .ok_or_else(|| {
-                WorkerFailure::new(
-                    "declared job output has no successful observed producer value",
-                    false,
-                )
-            })?;
+        let value = observed_step_value(report, reference).ok_or_else(|| {
+            WorkerFailure::new(
+                "declared job output has no successful observed producer value",
+                false,
+            )
+        })?;
         values.push((name.clone(), value.to_owned()));
     }
     OutputValues::new(values)
         .map_err(|_| WorkerFailure::new("exported job outputs exceed their native bounds", false))
+}
+
+/// Only this job's already settled observations can satisfy a local binding.
+/// Captures are never reread: later commands cannot replace an earlier value
+/// by mutating its old output file, and matrix siblings cannot share a context.
+pub(super) fn resolve_step_environment(
+    context: StepContext,
+    report: &JobReport,
+) -> Result<StepContext, ContextRefusal> {
+    if context.step_environment().is_empty() {
+        return Ok(context);
+    }
+    context.resolve_step_outputs(|reference| observed_step_value(report, reference))
+}
+
+fn observed_step_value<'a>(
+    report: &'a JobReport,
+    reference: &StepOutputReference,
+) -> Option<&'a str> {
+    report
+        .steps
+        .iter()
+        .find(|step| step.id.as_deref() == Some(reference.step_id()))
+        .filter(|step| {
+            step.observation.outcome == StepOutcome::Succeeded
+                && step.observation.exit_code == Some(0)
+                && step.observation.output_complete
+                && !step.observation.retain_workspace
+        })
+        .and_then(|step| step.outputs.as_ref())
+        .and_then(|output| output.values.get(reference.output_name()))
 }
 
 pub(super) fn values_json(values: &OutputValues) -> String {

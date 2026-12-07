@@ -56,7 +56,7 @@ pub fn run_trusted_step_with_output_values(
     live: &dyn Fn() -> bool,
 ) -> Result<StepExecution, WorkerFailure> {
     let fail = |detail: &str| WorkerFailure::new(detail, false);
-    if !context.needs_environment().is_empty() {
+    if !context.needs_environment().is_empty() || !context.step_environment().is_empty() {
         return Err(fail(
             "step output references must be resolved before process execution",
         ));
