@@ -332,6 +332,12 @@ where
         now,
     )
     .map_err(ProjectionFailure::Refuse)?;
+    if let (ForgeEventPayload::PullRequestChangedNative(pr), Some(scope)) =
+        (&event.payload, &state.source_scope)
+        && !scope.permits_ref(&pr.data.source_ref)
+    {
+        return Err(denied().into());
+    }
     Ok(())
 }
 
