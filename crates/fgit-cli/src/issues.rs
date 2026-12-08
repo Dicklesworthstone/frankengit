@@ -181,7 +181,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 );
                 match &options.operation {
                     Operation::AnchoredComment(mutation) => {
-                        service.clone().map_err(ExecutionError::PreSubmission)?;
+                        service.map_err(ExecutionError::PreSubmission)?;
                         let anchor = node
                             .runtime()
                             .block_on(node.compute_issue_comment_anchor_in(

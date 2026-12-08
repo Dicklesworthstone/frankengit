@@ -141,6 +141,24 @@ fn parse_args(args: &[String]) -> Result<(String, ProjectionMode), String> {
     Ok((path, mode))
 }
 
+fn open_regular_readonly(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|error| format!("input open: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|error| format!("input open: {error}"))
+    }
+}
+
 fn read_regular_file(path: &Path) -> Result<String, String> {
     let before = fs::symlink_metadata(path).map_err(|error| format!("input metadata: {error}"))?;
     if !before.is_file() || before.len() > MAX_INPUT_BYTES as u64 {
@@ -149,12 +167,19 @@ fn read_regular_file(path: &Path) -> Result<String, String> {
                 .to_owned(),
         );
     }
-    let file = File::open(path).map_err(|error| format!("input open: {error}"))?;
+    let file = open_regular_readonly(path)?;
     let opened = file
         .metadata()
         .map_err(|error| format!("input metadata: {error}"))?;
     if !opened.is_file() || opened.len() > MAX_INPUT_BYTES as u64 {
         return Err("input file changed to a non-regular or oversized file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() {
+            return Err("input file identity changed while opening".to_owned());
+        }
     }
     let mut bytes = Vec::new();
     let reserve_len = usize::try_from(opened.len())
@@ -593,5 +618,18 @@ mod tests {
             nul_err.contains("NUL"),
             "expected NUL refusal, got: {nul_err}"
         );
+
+        #[cfg(unix)]
+        {
+            let link = path.with_file_name("v1.link.ndjson");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let link_err =
+                run_to(&[link.to_string_lossy().into_owned()], &mut Vec::new()).unwrap_err();
+            assert!(
+                link_err.contains("symlink"),
+                "expected symlink refusal, got: {link_err}"
+            );
+        }
     }
 }

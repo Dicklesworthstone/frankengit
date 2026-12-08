@@ -337,12 +337,6 @@ impl Grant {
     }
     /// Self-owned preferences require disclosure plus their own write scope.
     /// Neither issue editing nor Git publication implies this grant.
-    pub const fn permits_notifications(&self, mutation: bool) -> bool {
-        self.permits_notifications_for(
-            fgit_forge::event::notification::NotificationTargetKind::Issue,
-            mutation,
-        )
-    }
     pub const fn permits_notifications_for(
         &self,
         kind: fgit_forge::event::notification::NotificationTargetKind,

@@ -231,7 +231,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
             };
             let mut probe = command.clone();
             if body_file.is_some() {
-                probe.body = "file-body-probe".to_owned();
+                "file-body-probe".clone_into(&mut probe.body);
             }
             probe.validate().map_err(|_| "invalid issue comment body")?;
             Operation::AppendComment(Mutation {
@@ -386,7 +386,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                 // the command's body and are validated before any node is opened.
                 let mut probe = command.clone();
                 if body_file.is_some() {
-                    *body_slot(&mut probe)? = "file-body-probe".to_owned();
+                    "file-body-probe".clone_into(body_slot(&mut probe)?);
                 }
                 probe.proposed_event(principal).map_err(|_| {
                     "invalid issue title, body, labels, cross-reference, or action/version combination"

@@ -204,6 +204,7 @@ impl AuthenticatedApprovalObservation {
         self.statement.generation
     }
 
+    #[cfg(test)]
     pub(in super::super) fn artifact_seal(&self) -> Seal {
         Seal {
             digest: self.statement.digest,

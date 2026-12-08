@@ -10,6 +10,7 @@ use fgit_forge::event::protection::{MAX_REF_POLICY_FRAME_BYTES, decode_ref_polic
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, Digest, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -290,6 +291,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 
+fn open_policy_frame_readonly(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|error| format!("cannot open --verify-policy-frame: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|error| format!("cannot open --verify-policy-frame: {error}"))
+    }
+}
+
 fn read_policy_frame_file(path: &Path) -> Result<Vec<u8>, String> {
     let before = fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
@@ -298,8 +317,7 @@ fn read_policy_frame_file(path: &Path) -> Result<Vec<u8>, String> {
             "--verify-policy-frame must be a regular file of at most {MAX_REF_POLICY_FRAME_BYTES} bytes"
         ));
     }
-    let file =
-        File::open(path).map_err(|error| format!("cannot open --verify-policy-frame: {error}"))?;
+    let file = open_policy_frame_readonly(path)?;
     let opened = file
         .metadata()
         .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
@@ -423,16 +441,20 @@ fn append_principal_provenance(
     // its decision and exit status even if optional evidence could not load.
     if receipt.ends_with('}') {
         receipt.pop();
-        receipt.push_str(&format!(
+        let _ = write!(
+            receipt,
             ",\"principal_provenance\":{provenance},\"provenance_error\":{error}}}"
-        ));
+        );
     }
 }
+
+type PolicyEvidenceVerifier<'a> =
+    &'a dyn Fn(&PolicyDecisionRecord) -> Result<(), fgit_types::RefusalCode>;
 
 fn append_policy_provenance(
     receipt: &mut String,
     policy: Result<Option<(Digest, &PolicyDecisionRecord)>, ()>,
-    verifier: Option<&dyn Fn(&PolicyDecisionRecord) -> Result<(), fgit_types::RefusalCode>>,
+    verifier: Option<PolicyEvidenceVerifier<'_>>,
 ) -> bool {
     let (view, policy_error, replay_error, mismatch) = match policy {
         Err(()) => (
@@ -514,9 +536,10 @@ fn append_policy_provenance(
     };
     if receipt.ends_with('}') {
         receipt.pop();
-        receipt.push_str(&format!(
+        let _ = write!(
+            receipt,
             ",\"policy_provenance\":{view},\"policy_provenance_error\":{policy_error},\"policy_replay_error\":{replay_error}}}"
-        ));
+        );
     }
     mismatch
 }

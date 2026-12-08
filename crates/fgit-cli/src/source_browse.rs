@@ -4,7 +4,7 @@ mod options;
 use super::merge_apply::preparation::{publish_new_bundle, require_absent};
 use super::publication_support::quote;
 use fgit_forge::source_browse::{
-    SourceBrowseAction, SourceBrowseContent, SourceBrowseQuery, SourceBrowseReport, SourceEntryKind,
+    SourceBrowseAction, SourceBrowseContent, SourceBrowseQuery, SourceBrowseReport,
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{HeadGeneration, RepositoryAuthorityHeadId};
@@ -358,6 +358,7 @@ mod tests;
 #[cfg(test)]
 mod export_tests {
     use super::*;
+    use fgit_forge::source_browse::SourceEntryKind;
     use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
     use fgit_types::{CANONICAL_CODEC_VERSION, GitHashAlgorithm, GitOid, RepositoryCommitId};
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fgit_agent::beads::{
@@ -280,7 +280,7 @@ fn prepare_claim(
     options: &Options,
     lease_secs: u64,
     approval_root: Digest,
-    request_file: &PathBuf,
+    request_file: &Path,
 ) -> Result<(String, u8), String> {
     clock.check(request)?;
     let destination = files::Destination::prepare(request_file, &options.beads_root)?;
@@ -431,7 +431,7 @@ fn claim(
     request: &NodeRequestContext,
     clock: &Clock,
     options: &Options,
-    request_file: &PathBuf,
+    request_file: &Path,
     expected_request: [u8; 32],
     expected_run: [u8; 32],
 ) -> Result<(String, u8), String> {
@@ -511,7 +511,7 @@ fn reconcile(
     request: &NodeRequestContext,
     clock: &Clock,
     options: &Options,
-    request_file: &PathBuf,
+    request_file: &Path,
     expected_request: [u8; 32],
     expected_run: [u8; 32],
 ) -> Result<(String, u8), String> {
@@ -552,8 +552,8 @@ fn load_and_restore(
     request: &NodeRequestContext,
     clock: &Clock,
     options: &Options,
-    validated_beads_root: &std::path::Path,
-    request_file: &PathBuf,
+    validated_beads_root: &Path,
+    request_file: &Path,
     expected_request: [u8; 32],
     expected_run: [u8; 32],
 ) -> Result<(StoredBeadsRequest, IntentRun, BeadsClaimRequest, String), String> {
@@ -740,9 +740,7 @@ fn render_outcome(
                 ("observed_status", text(observed.status())),
                 (
                     "observed_assignee",
-                    observed
-                        .assignee()
-                        .map_or(Value::Null, |assignee| text(assignee)),
+                    observed.assignee().map_or(Value::Null, text),
                 ),
                 ("observed_updated_at", text(observed.updated_at())),
             ]),
@@ -986,7 +984,7 @@ fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32], String> {
         return Err(format!("{flag} must be 64 lowercase hex characters"));
     }
     let mut out = [0u8; 32];
-    for (idx, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = nibble(chunk[0]).ok_or_else(|| format!("{flag} contains non-hex character"))?;
         let lo = nibble(chunk[1]).ok_or_else(|| format!("{flag} contains non-hex character"))?;
         out[idx] = (hi << 4) | lo;
