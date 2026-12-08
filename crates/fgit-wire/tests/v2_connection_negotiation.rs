@@ -6,10 +6,11 @@
 //! do not claim a stock-client socket run or a full ancestry readiness oracle.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use fgit_wire::{
-    AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, PackOptions, PackRequest, Packet,
-    Transition, UploadPackRepository, V2UploadPack, WireError, WireEvent, WireLimits,
+    AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, ObjectType, PackOptions, PackRequest,
+    Packet, Transition, UploadPackRepository, V2UploadPack, WireError, WireEvent, WireLimits,
     encode_packets,
 };
 
@@ -26,6 +27,8 @@ struct Repository {
     format: GitObjectFormat,
     refs: Vec<AdvertisedRef>,
     common: Vec<AnyGitOid>,
+    history: BTreeMap<AnyGitOid, Vec<(AnyGitOid, ObjectType)>>,
+    expire_on_history: Cell<bool>,
     live: Cell<bool>,
     shallow_reads: Cell<usize>,
 }
@@ -42,6 +45,8 @@ impl Repository {
                 })
                 .collect(),
             common: (1..=3).map(|value| oid(format, value)).collect(),
+            history: BTreeMap::new(),
+            expire_on_history: Cell::new(false),
             live: Cell::new(true),
             shallow_reads: Cell::new(0),
         }
@@ -71,6 +76,13 @@ impl UploadPackRepository for Repository {
 
     fn is_common(&self, id: AnyGitOid) -> bool {
         self.common.contains(&id)
+    }
+
+    fn negotiation_history_edges(&self, oid: AnyGitOid) -> Option<&[(AnyGitOid, ObjectType)]> {
+        if self.expire_on_history.replace(false) {
+            self.live.set(false);
+        }
+        self.history.get(&oid).map(Vec::as_slice)
     }
 
     fn negotiation_checkpoint(&self) -> Result<(), WireError> {
@@ -456,4 +468,81 @@ fn completed_ordinary_rounds_preserve_connection_and_http_eof_boundaries() {
         assert_round(&http, true);
         assert!(http.push_packet(&data(b"command=fetch\n"), &repo).is_err());
     }
+}
+
+#[test]
+fn every_want_must_reach_a_common_have_through_eligible_history_edges() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        for http in [false, true] {
+            let id = |value| oid(format, value);
+            let mut repo = Repository::new(format);
+            // The wanted tag peels to a merge. Only its second parent reaches
+            // the client's commit. The other want initially has no common path.
+            repo.history.insert(id(1), vec![(id(4), ObjectType::Tag)]);
+            repo.history.insert(id(4), vec![(id(5), ObjectType::Commit)]);
+            repo.history.insert(
+                id(5),
+                vec![(id(6), ObjectType::Commit), (id(2), ObjectType::Commit)],
+            );
+            let args = [repo.want(1), repo.want(3), repo.have(2)];
+            for kind in [ObjectType::Blob, ObjectType::Tree] {
+                repo.history.insert(id(3), vec![(id(2), kind)]);
+                assert_eq!(
+                    submit(&mut machine(&repo, http), &repo, &args).output,
+                    acknowledgments(&[id(2)])
+                );
+            }
+            repo.history.insert(id(3), vec![(id(2), ObjectType::Commit)]);
+            let response = submit(&mut machine(&repo, http), &repo, &args);
+            assert_eq!(selected(&response).wants, [id(1), id(3)]);
+            assert_eq!(selected(&response).haves, [id(2)]);
+            assert!(response.output.contains(&data(b"ready\n")));
+            // A claimed ancestor outside the permitted common set cannot prove
+            // readiness, even alongside another acknowledged but unrelated have.
+            repo.common.retain(|have| *have != id(2));
+            let args = [repo.want(1), repo.have(2), repo.have(3)];
+            assert_eq!(
+                submit(&mut machine(&repo, http), &repo, &args).output,
+                acknowledgments(&[id(3)])
+            );
+        }
+    }
+}
+
+#[test]
+fn exhausting_the_ancestry_probe_keeps_negotiation_open_for_done() {
+    let format = GitObjectFormat::Sha1;
+    let mut repo = Repository::new(format);
+    let id = |value| oid(format, value);
+    let mut parents: Vec<_> = (10..8210).map(|n| (id(n), ObjectType::Commit)).collect();
+    parents.push((id(2), ObjectType::Commit));
+    repo.history.insert(id(1), parents);
+    let mut upload = machine(&repo, false);
+    let response = submit(&mut upload, &repo, &[repo.want(1), repo.have(2)]);
+    assert_eq!(response.output, acknowledgments(&[id(2)]));
+    assert!(response.events.is_empty());
+    let done = submit(&mut upload, &repo, &[repo.want(1), repo.have(2), data(b"done\n")]);
+    assert_eq!(selected(&done).haves, [id(2)]);
+}
+
+#[test]
+fn deadline_during_ancestry_proof_refuses_before_any_ack_and_allows_exact_retry() {
+    let format = GitObjectFormat::Sha256;
+    let mut repo = Repository::new(format);
+    repo.history
+        .insert(oid(format, 1), vec![(oid(format, 2), ObjectType::Commit)]);
+    let mut upload = machine(&repo, true);
+    let mut packets = request(&repo, &[repo.want(1), repo.have(2)]);
+    assert_eq!(packets.pop(), Some(Packet::Flush));
+    for packet in packets {
+        upload.push_packet(&packet, &repo).unwrap();
+    }
+    repo.expire_on_history.set(true);
+    assert_eq!(
+        upload.push_packet(&Packet::Flush, &repo),
+        Err(WireError::PackSourceRefused)
+    );
+    repo.live.set(true);
+    let reply = upload.push_packet(&Packet::Flush, &repo).unwrap();
+    assert_eq!(selected(&reply).haves, [oid(format, 2)]);
 }

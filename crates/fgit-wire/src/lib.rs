@@ -46,6 +46,7 @@ use request_ids::RequestObjectIds;
 pub mod closure;
 mod cutoff_ref;
 mod filter_syntax;
+mod negotiation;
 mod object_info;
 /// Bounded SANS-I/O receive-pack parsing and structural pack quarantine.
 pub mod receive;
@@ -1335,6 +1336,13 @@ pub trait UploadPackRepository {
     fn contains_want(&self, oid: AnyGitOid) -> bool;
     /// Whether a client `have` is already common with the advertised closure.
     fn is_common(&self, oid: AnyGitOid) -> bool;
+    /// Verified outgoing edges for a commit or annotated tag in this same
+    /// authorized snapshot. The negotiator follows commit parents and peeled
+    /// tags only. Return `None` for trees, blobs, inaccessible objects, or a
+    /// view without ancestry proof. Such a view can still prove exact haves.
+    fn negotiation_history_edges(&self, _oid: AnyGitOid) -> Option<&[(AnyGitOid, ObjectType)]> {
+        None
+    }
     /// Check the live request before ref discovery or negotiation work and disclosure.
     /// Called while validating and selecting refs, for absent/hidden haves,
     /// and for empty rounds too. Static repository views need no deadline;
@@ -2397,21 +2405,15 @@ impl LegacyUploadPack {
     ) -> Result<Transition, WireError> {
         // A flush ends a have batch, not a connection or an implicit request
         // for a pack. Only a proven negotiated no-done can finish early.
-        // Readiness is conservative: exact wanted tips must be in the client's
-        // common have set. A mere unrelated common object never proves ready.
-        // The request-local membership index avoids rescanning or sorting the
-        // ordered have list; it cannot replace the repository's common check.
+        // Every want must independently reach an acknowledged common object.
         let ready = self.ack_mode == AckMode::MultiAckDetailed
             && self.last_common.is_some()
             && self.shallows.is_empty()
             && self.deepen.is_none()
             && self.deepen_since.is_none()
             && self.deepen_not.is_empty()
-            && self
-                .wants
-                .as_slice()
-                .iter()
-                .all(|oid| self.haves.contains(oid) && repository.is_common(*oid));
+            && negotiation::ready(repository, self.wants.as_slice(), &self.haves)?;
+        repository.negotiation_checkpoint()?;
         let mut transition = Transition::empty();
         if ready && let Some(oid) = self.last_common {
             transition
@@ -3213,20 +3215,15 @@ impl V2UploadPack {
                     &self.limits,
                 )?;
             }
-            // Transport framing does not prove a common base. Without an
-            // ancestry oracle, only exact wanted common tips prove a sufficient
-            // cut on either carrier; explicit `done` can always finish negotiation.
+            // Prove readiness from the same repository view that authorized the
+            // ACKs. An unrelated common have cannot select a pack.
             let ready = !self.wait_for_done
                 && any_common
                 && self.shallows.is_empty()
                 && self.deepen.is_none()
                 && self.deepen_since.is_none()
                 && self.deepen_not.is_empty()
-                && self
-                    .wants
-                    .as_slice()
-                    .iter()
-                    .all(|oid| self.haves.contains(oid) && repository.is_common(*oid));
+                && negotiation::ready(repository, self.wants.as_slice(), &self.haves)?;
             if !ready {
                 add_output_packet(&mut output, Packet::Flush, 4, &mut used_bytes, &self.limits)?;
                 validate_response_packet_sizes(&output, &self.limits)?;

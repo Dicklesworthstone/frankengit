@@ -513,6 +513,10 @@ impl UploadPackRepository for AdmissionUploadPackRepository {
         self.contains_want(oid)
     }
 
+    fn negotiation_history_edges(&self, oid: AnyGitOid) -> Option<&[(AnyGitOid, ObjectType)]> {
+        self.shallow_proof.as_ref()?.history_edges(oid)
+    }
+
     fn negotiation_checkpoint(&self) -> Result<(), WireError> {
         if self
             .ref_in_want_deadline

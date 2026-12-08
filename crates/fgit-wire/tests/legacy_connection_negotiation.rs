@@ -6,10 +6,11 @@
 //! SANS-I/O transcripts are not a claim that a stock client or socket ran.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use fgit_wire::{
-    AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, LegacyUploadPack, PackOptions,
-    PackRequest, Packet, StatelessRpcUploadPack, Transition, UploadPackRepository,
+    AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, LegacyUploadPack, ObjectType,
+    PackOptions, PackRequest, Packet, StatelessRpcUploadPack, Transition, UploadPackRepository,
     UploadPackVersion, WireError, WireEvent, WireLimits, encode_packets,
 };
 
@@ -26,6 +27,7 @@ struct Repository {
     format: GitObjectFormat,
     refs: Vec<AdvertisedRef>,
     common: Vec<AnyGitOid>,
+    history: BTreeMap<AnyGitOid, Vec<(AnyGitOid, ObjectType)>>,
     live: Cell<bool>,
     common_reads: Cell<usize>,
 }
@@ -39,6 +41,7 @@ impl Repository {
                     .unwrap(),
             ],
             common: (1..=3).map(|value| oid(format, value)).collect(),
+            history: BTreeMap::new(),
             live: Cell::new(true),
             common_reads: Cell::new(0),
         }
@@ -65,6 +68,10 @@ impl UploadPackRepository for Repository {
     fn is_common(&self, id: AnyGitOid) -> bool {
         self.common_reads.set(self.common_reads.get() + 1);
         self.common.contains(&id)
+    }
+
+    fn negotiation_history_edges(&self, oid: AnyGitOid) -> Option<&[(AnyGitOid, ObjectType)]> {
+        self.history.get(&oid).map(Vec::as_slice)
     }
 
     fn negotiation_checkpoint(&self) -> Result<(), WireError> {
@@ -699,6 +706,36 @@ fn malformed_controls_and_packets_after_done_keep_their_refusals() {
                 assert!(request.push_packet(&packet, &repo).is_err());
                 assert!(request.is_complete());
             }
+        }
+    }
+}
+
+#[test]
+fn detailed_ack_can_finish_at_an_authorized_common_ancestor() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        for version in [UploadPackVersion::V0, UploadPackVersion::V1] {
+            let mut repo = Repository::new(format);
+            let id = |value| oid(format, value);
+            repo.history.insert(id(1), vec![(id(4), ObjectType::Commit)]);
+            repo.history.insert(id(4), vec![(id(2), ObjectType::Commit)]);
+            let mut upload = machine(&repo, version, WireLimits::default());
+            start(&mut upload, &repo, "multi_ack_detailed no-done");
+            upload.push_packet(&repo.have(3), &repo).unwrap();
+            assert_eq!(
+                upload.push_packet(&Packet::Flush, &repo).unwrap().output,
+                [data(b"NAK\n")]
+            );
+            upload.push_packet(&repo.have(2), &repo).unwrap();
+            let boundary = upload.push_packet(&Packet::Flush, &repo).unwrap();
+            assert_eq!(selected_pack(&boundary).haves, [id(3), id(2)]);
+            assert_eq!(
+                boundary.output,
+                [
+                    data(format!("ACK {} ready\n", id(2))),
+                    data(b"NAK\n"),
+                    data(format!("ACK {}\n", id(2))),
+                ]
+            );
         }
     }
 }
