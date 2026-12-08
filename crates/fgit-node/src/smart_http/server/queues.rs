@@ -23,6 +23,7 @@ use crate::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession,
     NodeWorkspaceRefusal, OneNode,
 };
+pub(super) use preparation::take_rebase_guards;
 use request::Operation;
 pub(super) use request::Request;
 
@@ -109,13 +110,14 @@ pub(super) fn execute(
     let authenticated = session
         .authenticated_session()
         .ok_or_else(|| ApiError::new(Status::Unauthorized, "unauthorized"))?;
-    if let Operation::Prepare { number } = &request.operation {
+    if let Operation::Prepare { number } | Operation::PrepareRebase { number } = &request.operation
+    {
         // The candidate encoder owns its binary response envelope. Queue
         // metadata's smaller JSON cap does not narrow the downloadable bundle.
         return preparation::execute(
             node,
             *number,
-            session,
+            matches!(request.operation, Operation::PrepareRebase { .. }),
             framing,
             reader,
             limits,
@@ -377,8 +379,9 @@ pub(super) fn execute(
                 terminal: Some((tx, terminal)),
             }))
         }
-        Operation::Prepare { .. } | Operation::PreparePrefix { .. } | Operation::Refresh { .. } => {
-            Err(ApiError::unavailable())
-        }
+        Operation::Prepare { .. }
+        | Operation::PrepareRebase { .. }
+        | Operation::PreparePrefix { .. }
+        | Operation::Refresh { .. } => Err(ApiError::unavailable()),
     }
 }

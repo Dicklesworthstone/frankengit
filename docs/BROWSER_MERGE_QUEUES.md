@@ -76,8 +76,9 @@ must have exactly the target parent; a merge commit must have the ordered target
 and source parents. A different method or parent shape cannot substitute for the
 selected candidate. When inspection advances to a later repository snapshot,
 the browser reads the queue at that exact snapshot and checks the original
-queue version, target branch and first entry again. Rebase preparation uses
-the PR endpoint and performs the same check when its snapshot advances.
+queue version, target branch and first entry again. Rebase preparation sends the
+queue version and repository incarnation to the queue endpoint, which selects
+the head PR and replays its commits at one snapshot.
 Unrelated repository writes can proceed. A changed queue requires a fresh
 selection before the candidate can be exported or staged. The page displays every returned changed
 path and hunk using literal text. Binary changes retain exact object identities

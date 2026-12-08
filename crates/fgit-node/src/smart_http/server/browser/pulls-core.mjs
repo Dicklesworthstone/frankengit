@@ -613,7 +613,7 @@ export class Transport {
       const list = /^queues(?:\?[^#]*)?$/.test(path);
       const selected = /^(?:queues|pulls)\/[1-9][0-9]*(?:\?[^#]*)?$/.test(path);
       const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash|land-rebase)$/.test(path);
-      const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix)?$/.test(path) || /^pulls\/[1-9][0-9]*\/prepare-rebase$/.test(path);
+      const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix|-rebase)?$/.test(path) || /^pulls\/[1-9][0-9]*\/prepare-rebase$/.test(path);
       const inspect = /^pulls\/[1-9][0-9]*\/inspect(?:-rebase)?$/.test(path);
       const targetTree = path === 'source/tree';
       const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land)$/.test(path);
@@ -734,7 +734,7 @@ export class Transport {
       : this.#artifacts
       ? /^artifacts\/[0-9a-f]{64}(?:\/content)?$/.test(path)
       : this.#queues
-      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|land-candidate|land-squash|land-rebase))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/(?:inspect|prepare-rebase|inspect-rebase))?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
+      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|prepare-rebase|land-candidate|land-squash|land-rebase))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/(?:inspect|prepare-rebase|inspect-rebase))?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
       : this.#checkEvidence
       ? /^pulls\/[1-9][0-9]*\/checks\/evidence\?[^#]+$/.test(path)
       : this.#pullReadOnly

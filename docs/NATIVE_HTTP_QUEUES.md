@@ -63,6 +63,7 @@ The paths below follow the configured repository route, for example
 | `POST` | `/api/v1/queues/{number}/reorder` | Set the complete nonempty execution order |
 | `POST` | `/api/v1/queues/{number}/refresh` | Update only the current head PR's recorded target, preserving queue state |
 | `POST` | `/api/v1/queues/{number}/prepare` | Read-only preparation of the exact queue-head/PR candidate at one authority head |
+| `POST` | `/api/v1/queues/{number}/prepare-rebase` | Prepare a complete linear replay or inspect its first stop for the exact idle queue head |
 | `POST` | `/api/v1/queues/{number}/land` | Atomically fast-forward the exact queue head and merge its PR |
 | `POST` | `/api/v1/queues/{number}/land-candidate` | Atomically publish an uploaded two-parent candidate for the exact queue head |
 | `POST` | `/api/v1/queues/{number}/land-squash` | Atomically publish an uploaded single-parent squash candidate for the exact queue head |
@@ -354,13 +355,22 @@ closed multipart command fields and bounds as `land-candidate`, including
 final rewritten commit. The method is fixed to `rebase`; the body cannot select
 a method, supply an actor, claim approval or assert that checks passed.
 
-Prepare and inspect the full series through the existing
-[PR rebase HTTP workflow](NATIVE_PULL_REQUEST_REBASE.md).
-Retain its exact PR version, source/target refs and tips, policy epoch, merge
-base and final candidate. Read the queue's exact version and head PR separately.
-If its recorded target is stale, complete an explicit queue-head refresh before
-preparing and reviewing the new series. Queue preparation does not implicitly
-choose rebase, and this endpoint does not construct or refresh a candidate.
+Prepare the series with a form-encoded `POST /api/v1/queues/{number}/prepare-rebase`.
+Use the same PR rebase fields for the exact refs, tips, PR version, policy epoch,
+upstream, committer, timestamp and empty policy as the
+[PR rebase HTTP workflow](NATIVE_PULL_REQUEST_REBASE.md). Add `pull_request`,
+`expected_queue_version` and `expected_incarnation`. Use the three preparation
+read grants on one credential and omit the idempotency key. The server requires
+the named PR to be first in the idle queue and verifies the PR and queue
+coordinates at the same authority head. A moved subject returns HTTP 409.
+Refresh a stale recorded target explicitly before preparing it again.
+
+The response metadata uses `type: "queue_rebase_preparation"` and a `queue`
+object containing `number` and `expected_version`. A clean response includes
+the complete binary bundle and final candidate commit in the ordinary rebase
+multipart format. A stopped response carries the original stopped commit and
+provisional steps as JSON. Inspect a clean artifact through the PR
+`inspect-rebase` endpoint and retain its original coordinates for landing.
 
 Put the complete original form in `queue-rebase.form`, with the same twelve
 required coordinates as candidate landing (using exactly one text or hexadecimal
@@ -421,11 +431,10 @@ ceiling described above.
    or `keep`). Choose direct path matching or exact rename detection. Rebase
    preserves original authors and messages; it does not use the merge/squash
    author or message controls.
-3. Choose **Prepare and inspect complete candidate**. The browser calls the
-   existing PR `prepare-rebase` and `inspect-rebase` endpoints as bounded reads,
-   without a publication key. PR preparation verifies the exact PR subject;
-   the browser independently retains the observed queue head and version. It
-   does not label the PR response as a native queue-preparation receipt.
+3. Choose **Prepare and inspect complete candidate**. Queue-scoped
+   `prepare-rebase` returns the original queue and PR observations with the
+   candidate bytes. The PR `inspect-rebase` endpoint verifies the full
+   series against those observations. Both requests use bounded reads.
 4. Inspect every rewritten commit's hash, native author/message bytes, single
    parent, tree, and intermediate changes. The original source-to-final
    comparison is shown separately, so a temporary protected-path change cannot

@@ -56,8 +56,10 @@ export function queuePreparationRequest(number, fields, metadata, scope) {
     keys(metadata, ['method', 'upstream', 'committer', 'timestamp', 'empty', 'merge_profile']);
     const { method: _, ...parameters } = metadata;
     const command = rebasePreparationCommand(subject(normalized, scope.format), parameters);
-    return { number, fields: normalized, profile: command.profile, method, action, command, body: form(command),
-      path: `pulls/${normalized.pull_request}/prepare-rebase` };
+    const body = form({ ...command, pull_request: normalized.pull_request,
+      expected_queue_version: normalized.expected_version, expected_incarnation: scope.incarnation });
+    return { number, fields: normalized, profile: command.profile, method, action, command, body,
+      path: `queues/${number}/prepare-rebase` };
   }
   const command = { ...queueCommand('land', normalized, scope), ...commitParameters(metadata) };
   const body = form(command);
@@ -79,13 +81,12 @@ export function queueLandingForm(commandForm, fields, scope, action = 'land-cand
 }
 export async function queuePreparationReply(response, request, scope, crypto) {
   if (request.method === 'rebase') {
-    const result = await rebasePreparationReply(response, request.fields.pull_request, request.command, scope, crypto);
+    const queue = { number: request.number, expected_version: request.fields.expected_version };
+    const result = await rebasePreparationReply(response, request.fields.pull_request, request.command, scope, crypto, null, queue);
     const selected = pinned(result.metadata, scope), artifact = result.artifact;
     if (artifact) {
       const fields = normalizeQueueFields(request.action, { ...request.fields,
         merge_base: artifact.fields.merge_base, expected_commit: artifact.fields.candidate_commit }, scope.format);
-      // PR preparation verifies the exact PR subject, not queue membership. Keep
-      // the original queue guards independently; native landing decides both.
       Object.assign(artifact, { queue: request.number, queueFields: fields,
         commandForm: form(queueCommand(request.action, fields, scope)) });
     }

@@ -50,7 +50,7 @@ export function candidatePublication(pending, committed = true) {
 
 export function queueRebaseFixture(algorithm = 'sha1', raw = false, mergeProfile = undefined) {
   const f = queueFixture(algorithm, raw), r = rebaseSample(algorithm, mergeProfile), subject = f.metadata.subject;
-  const metadata = { ...r.metadata, subject }, inspection = { ...r.inspection, subject };
+  const metadata = { ...r.metadata, type: 'queue_rebase_preparation', queue: { number: f.queue.number, expected_version: f.queue.version }, subject }, inspection = { ...r.inspection, subject };
   const landingFields = { ...f.fields, merge_base: r.fields.merge_base, expected_commit: r.fields.candidate_commit };
   const command = new URLSearchParams(f.commandForm); command.set('expected_commit', r.fields.candidate_commit);
   const mixed = (meta = metadata, bundle = r.bundle) => f.mixed(meta, bundle);

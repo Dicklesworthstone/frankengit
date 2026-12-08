@@ -53,6 +53,9 @@ pub(super) enum Operation {
     Prepare {
         number: QueueNumber,
     },
+    PrepareRebase {
+        number: QueueNumber,
+    },
     PreparePrefix {
         number: QueueNumber,
     },
@@ -171,36 +174,27 @@ impl<'a> Request<'a> {
                 }) {
                     return Err(ApiError::media());
                 }
-                if let Some(number_text) = suffix
+                if let Some((
+                    number_text,
+                    action @ ("prepare" | "prepare-rebase" | "prepare-prefix"),
+                )) = suffix
                     .strip_prefix('/')
-                    .and_then(|text| text.strip_suffix("/prepare-prefix"))
+                    .and_then(|text| text.split_once('/'))
                 {
                     if matches!(head.body, BodyFraming::ContentLength(size)
                         if size > super::preparation::MAX_COMMAND_BYTES as u64)
                     {
                         return Err(ApiError::too_large());
                     }
+                    let number = number(number_text)?;
+                    let operation = match action {
+                        "prepare-rebase" => Operation::PrepareRebase { number },
+                        "prepare-prefix" => Operation::PreparePrefix { number },
+                        _ => Operation::Prepare { number },
+                    };
                     return Ok(Self {
                         repository_route,
-                        operation: Operation::PreparePrefix {
-                            number: number(number_text)?,
-                        },
-                    });
-                }
-                if let Some(number_text) = suffix
-                    .strip_prefix('/')
-                    .and_then(|text| text.strip_suffix("/prepare"))
-                {
-                    if matches!(head.body, BodyFraming::ContentLength(size)
-                        if size > super::preparation::MAX_COMMAND_BYTES as u64)
-                    {
-                        return Err(ApiError::too_large());
-                    }
-                    return Ok(Self {
-                        repository_route,
-                        operation: Operation::Prepare {
-                            number: number(number_text)?,
-                        },
+                        operation,
                     });
                 }
                 if let Some(number_text) = suffix
@@ -273,7 +267,9 @@ impl<'a> Request<'a> {
     pub(super) const fn is_preparation(&self) -> bool {
         matches!(
             self.operation,
-            Operation::Prepare { .. } | Operation::PreparePrefix { .. }
+            Operation::Prepare { .. }
+                | Operation::PrepareRebase { .. }
+                | Operation::PreparePrefix { .. }
         )
     }
 
@@ -489,6 +485,17 @@ pub(super) fn binding(
     format: GitHashAlgorithm,
     incarnation: RepositoryIncarnationId,
 ) -> Result<(), ApiError> {
+    incarnation_binding(fields, incarnation)?;
+    if take(fields, "object_format")? != format.as_str() {
+        return Err(ApiError::bad("object_format_mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) fn incarnation_binding(
+    fields: &mut BTreeMap<String, String>,
+    incarnation: RepositoryIncarnationId,
+) -> Result<(), ApiError> {
     let pinned = take(fields, "expected_incarnation")?;
     let pinned_id = RepositoryIncarnationId::from_hex(&pinned)
         .map_err(|_| ApiError::bad("invalid_repository_incarnation"))?;
@@ -500,9 +507,6 @@ pub(super) fn binding(
             Status::Conflict,
             "repository_incarnation_mismatch",
         ));
-    }
-    if take(fields, "object_format")? != format.as_str() {
-        return Err(ApiError::bad("object_format_mismatch"));
     }
     Ok(())
 }

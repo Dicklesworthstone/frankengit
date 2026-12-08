@@ -41,11 +41,13 @@ test('queue rebase prepares and inspects every rewritten commit before an explic
     assert.equal(result.candidate.queue_snapshot, h.f.page.snapshot_token);
     assert.equal(h.client.pending, null); assert.deepEqual(h.client.exportCandidateBundle(), h.f.bundle);
     const [prepare, inspect] = h.calls.slice(1), command = new URLSearchParams(prepare.body);
-    assert.match(prepare.path, /pulls\/1\/prepare-rebase$/); assert.match(inspect.path, /pulls\/1\/inspect-rebase$/);
+    assert.match(prepare.path, /queues\/7\/prepare-rebase$/); assert.match(inspect.path, /pulls\/1\/inspect-rebase$/);
     assert.equal(command.get('upstream'), h.f.commitMetadata.upstream);
     assert.equal(command.get('source_ref_hex'), h.f.refs.source_ref_hex);
     assert.equal(command.get('pull_request_version'), '4'); assert.equal(command.get('policy_epoch'), '1');
     assert.equal(command.get('committer'), h.f.commitMetadata.committer); assert.equal(command.get('empty'), 'stop');
+    assert.equal(command.get('pull_request'), '1'); assert.equal(command.get('expected_queue_version'), '3');
+    assert.equal(command.get('expected_incarnation'), h.f.scope.incarnation);
     assert.equal(command.has('expected_version'), false); assert.equal(command.has('author'), false); assert.equal(command.has('message'), false);
     for (const call of [prepare, inspect]) {
       assert.equal(call.headers['Idempotency-Key'], undefined); assert.equal(call.credentials, 'omit'); assert.equal(call.redirect, 'error');
@@ -85,6 +87,12 @@ test('substituted PR observations and incomplete or generic inspections never be
     const h = harness(f, c => c.path.endsWith('/inspect-rebase') ? json(report) : null); await h.connect();
     await assert.rejects(h.prepare()); assert.equal(h.client.candidateReady, false); await assert.rejects(h.stage());
     assert.equal(h.calls.length, 3);
+  }
+  for (const mutate of [m => { m.queue.number++; }, m => { m.queue.expected_version++; },
+    m => { delete m.queue; }, m => { m.type = 'pull_request_rebase_preparation'; }]) {
+    const f = queueRebaseFixture(); mutate(f.metadata);
+    const h = harness(f); await h.connect(); await assert.rejects(h.prepare());
+    assert.equal(h.calls.length, 2); assert.equal(h.client.candidateReady, false);
   }
   const h = harness(queueRebaseFixture(), c => c.path.endsWith('/inspect-rebase') ? json(queueFixture().inspection) : null);
   await h.connect(); await assert.rejects(h.prepare(), /complete series/); assert.equal(h.client.pending, null);
@@ -193,8 +201,8 @@ test('queue rebase transport grants only read-only prepare/inspect and explicit 
   await transport.connect(token);
   const preparation = { method: 'POST', body: 'a=b', binary: true, statuses: [200, 409] };
   const inspection = { method: 'POST', body: new Blob(['a']), contentType: 'multipart/form-data; boundary=test' };
-  for (const [path, options] of [['pulls/1/prepare-rebase', { ...preparation, key: 'hidden-write' }],
-    ['pulls/1/prepare-rebase', { ...preparation, read: false }], ['pulls/1/prepare-rebase?force=1', preparation],
+  for (const [path, options] of [['queues/7/prepare-rebase', { ...preparation, key: 'hidden-write' }],
+    ['queues/7/prepare-rebase', { ...preparation, read: false }], ['queues/7/prepare-rebase?force=1', preparation],
     ['pulls/1/inspect-rebase', { ...inspection, binary: true }], ['pulls/1/resolve-rebase', preparation],
     ['pulls/1/merge', { ...inspection, key: 'other', read: false }], ['pulls/1/reviews/approve', { ...inspection, key: 'other', read: false }],
     ['source/rebase/apply', { ...inspection, key: 'other', read: false }], ['queues/7/land-rebase', inspection],
@@ -211,25 +219,26 @@ test('queue membership follows the preparation and inspection snapshots even whe
   for (const change of ['unrelated', 'dequeued during preparation', 'dequeued during inspection']) {
     const f = queueRebaseFixture(), checks = [];
     const h = harness(f, call => {
-      if (call.path.endsWith('/prepare-rebase')) return f.prepared({ ...f.metadata, snapshot_token: atPreparation });
+      if (call.path.endsWith('/prepare-rebase')) return change === 'dequeued during preparation'
+        ? json({ type: 'merge_queue_error', code: 'preparation_subject_moved' }, 409)
+        : f.prepared({ ...f.metadata, snapshot_token: atPreparation });
       if (call.path.endsWith('/inspect-rebase')) return json({ ...f.inspection, snapshot_token: atInspection });
       if (!call.path.endsWith('/queues/7')) return null;
       const pin = call.query.get('expected_head');
-      assert.ok([atPreparation, atInspection].includes(pin)); checks.push(pin);
-      const moved = (change === 'dequeued during preparation' && pin === atPreparation) ||
-        (change === 'dequeued during inspection' && pin === atInspection);
+      assert.equal(pin, atInspection); checks.push(pin);
+      const moved = change === 'dequeued during inspection';
       const queue = moved ? { ...f.queue, entries: [], order: [], version: f.queue.version + 1 } : f.queue;
       return json({ ...f.show, snapshot_token: pin, version: queue.version, queue });
     });
     await h.connect();
     if (change === 'unrelated') {
       const result = await h.prepare();
-      assert.deepEqual(checks, [atPreparation, atInspection]);
+      assert.deepEqual(checks, [atInspection]);
       assert.equal(result.candidate.queue_snapshot, atInspection);
       assert.equal((await h.stage()).action, 'land-rebase');
     } else {
-      await assert.rejects(h.prepare(), /exact queue version/);
-      assert.deepEqual(checks, change.endsWith('preparation') ? [atPreparation] : [atPreparation, atInspection]);
+      await assert.rejects(h.prepare(), change.endsWith('preparation') ? /Queue head changed/ : /exact queue version/);
+      assert.deepEqual(checks, change.endsWith('preparation') ? [] : [atInspection]);
       assert.equal(h.client.candidateReady, false);
       assert.equal(h.client.pending, null);
       assert.throws(() => h.client.exportReviewCandidate());

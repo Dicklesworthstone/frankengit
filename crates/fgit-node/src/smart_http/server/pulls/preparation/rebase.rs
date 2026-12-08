@@ -19,7 +19,7 @@ use fgit_forge::preparation::rebase::{
 };
 use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::{MergeSourceError, PreparationLimits};
-use fgit_forge::{AggregateVersion, PullRequestNumber};
+use fgit_forge::{AggregateVersion, PullRequestNumber, QueueNumber};
 use fgit_types::{GitHashAlgorithm, GitOid, PolicyEpoch, RepositoryAuthorityHeadId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,16 +77,25 @@ impl Command {
         bytes: &[u8],
         format: GitHashAlgorithm,
     ) -> Result<Self, ApiError> {
+        Self::from_fields(number, Self::fields(bytes, false)?, format)
+    }
+
+    fn fields(bytes: &[u8], queue: bool) -> Result<BTreeMap<String, String>, ApiError> {
         let mut fields = BTreeMap::new();
-        for (name, value) in parse_form(bytes, 15)? {
-            if !preparation_field(&name) {
+        for (name, value) in parse_form(bytes, if queue { 18 } else { 15 })? {
+            let queue_guard = queue
+                && matches!(
+                    name.as_str(),
+                    "pull_request" | "expected_queue_version" | "expected_incarnation"
+                );
+            if !preparation_field(&name) && !queue_guard {
                 return Err(ApiError::bad("unknown_rebase_preparation_field"));
             }
             if fields.insert(name, value).is_some() {
                 return Err(ApiError::bad("duplicate_field"));
             }
         }
-        Self::from_fields(number, fields, format)
+        Ok(fields)
     }
 
     fn from_fields(
@@ -225,9 +234,61 @@ pub(super) fn execute(
         node,
         &command,
         prepared,
+        None,
         recipes
             .as_deref()
             .map(|recipes| (recipes, receipts.as_slice())),
+        maximum,
+        live,
+    )
+}
+
+pub(in crate::smart_http::server) fn execute_queue(
+    node: &OneNode,
+    number: QueueNumber,
+    bytes: Vec<u8>,
+    context: &NodeRequestContext,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<super::Reply, ApiError> {
+    let mut fields = Command::fields(&bytes, true)?;
+    drop(bytes);
+    let (pull_request, version) = super::super::super::queues::take_rebase_guards(
+        &mut fields,
+        node.repository_incarnation_id(),
+    )?;
+    let command = Command::from_fields(pull_request, fields, node.object_format)?;
+    let prepared = drive_request_while(
+        node,
+        context,
+        node.prepare_queue_head_rebase_bundle_with_profile_in(
+            context,
+            number,
+            version,
+            &command.subject,
+            &Default::default(),
+            command.upstream,
+            &command.committer,
+            PreparationLimits::default(),
+            command.empty,
+            command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+        ),
+        live,
+    )
+    .map_err(|error| failure(&error))?;
+    if prepared.number != number || prepared.expected_version != version {
+        return Err(ApiError::unavailable());
+    }
+    build(
+        node,
+        &command,
+        PreparedPullRequestRebaseBundle {
+            source_head: prepared.source_head,
+            subject: prepared.subject,
+            preparation: prepared.preparation,
+        },
+        Some((number, version)),
+        None,
         maximum,
         live,
     )
@@ -312,6 +373,7 @@ fn build(
     node: &OneNode,
     command: &Command,
     prepared: PreparedPullRequestRebaseBundle,
+    queue: Option<(QueueNumber, AggregateVersion)>,
     resolutions: Option<(&[RebaseCommitResolution], &[RebaseResolvedStep])>,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
@@ -358,13 +420,18 @@ fn build(
     };
     let mut body = format!(
         concat!(
-            "{{\"type\":\"pull_request_rebase_preparation\",\"schema_version\":1,\"profile\":\"path-v1\",\"method\":\"rebase\",",
+            "{{\"type\":\"{}\",\"schema_version\":1,\"profile\":\"path-v1\",\"method\":\"rebase\",",
             "\"tenant_id\":{},\"repository_id\":{},\"repository_incarnation\":{},\"object_format\":{},\"source_head\":{},\"snapshot_token\":{},",
             "\"subject\":{{\"pull_request\":{},\"pull_request_version\":{},\"policy_epoch\":{},{},{},\"source_tip\":{},\"target_tip\":{}}},",
             "\"merge_base\":{},\"committer\":{},\"timestamp\":{},\"empty_policy\":{},",
             "\"read_only\":true,\"objects_staged\":false,\"transaction_created\":false,\"published\":false,\"merge_authorized\":false,",
             "\"original_authors_preserved\":true,\"original_messages_preserved\":true,\"original_signatures_copied\":false,\"author_identity_verified\":false,"
         ),
+        if queue.is_some() {
+            "queue_rebase_preparation"
+        } else {
+            "pull_request_rebase_preparation"
+        },
         quote(&node.tenant_id.to_string()),
         quote(&node.repository_id.to_string()),
         quote(&node.repository_incarnation_id().to_string()),
@@ -383,6 +450,16 @@ fn build(
         command.committer.timestamp,
         quote(empty)
     );
+    if let Some((number, version)) = queue {
+        append(
+            &mut body,
+            &format!(
+                "\"queue\":{{\"number\":{},\"expected_version\":{}}},",
+                number.get(),
+                version.get()
+            ),
+        )?;
+    }
     if let Some(profile) = command.merge_profile {
         append(
             &mut body,

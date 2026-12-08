@@ -309,3 +309,129 @@ fn queue_rebase_keeps_method_and_stale_queue_refusals_immutable_after_restart() 
         landed(f.node(), &original, &candidate, &rewritten, tree);
     }
 }
+
+#[test]
+fn queue_preparation_serves_the_complete_replay_only_for_its_original_head() {
+    const PATH: &str = "/api/v1/queues/1/prepare-rebase";
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut f = QueueFixture::new_rebase(format, false, true, false);
+        let before = generation(f.node());
+        let original = refs(f.node());
+        let (candidate, _) = prepare(&f);
+        let body = format!(
+            concat!(
+                "expected_incarnation={}&expected_queue_version=2&pull_request=1",
+                "&object_format={}&profile=path-v1&pull_request_version=1&policy_epoch={}",
+                "&source_ref_hex={}&target_ref_hex={}&source_tip={}&target_tip={}&upstream={}",
+                "&committer=Queue+rebaser+%3Cqueue%40example.invalid%3E&timestamp=17&empty=stop"
+            ),
+            f.node().repository_incarnation_id(),
+            format.as_str(),
+            f.epoch.get(),
+            hex(f.data.source_ref.as_bytes()),
+            hex(f.data.target_ref.as_bytes()),
+            f.data.source_tip,
+            f.data.target_tip,
+            f.native.base,
+        );
+        let server = f.start(10, true);
+        for token in ['d', 'e', 'f'] {
+            let refused = binary_exchange(
+                &server.client,
+                &request(
+                    &server.client,
+                    "POST",
+                    PATH,
+                    token,
+                    "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 4096\r\nExpect: 100-continue\r\n",
+                    &[],
+                ),
+                false,
+            );
+            assert_eq!(refused.status, 403);
+            assert!(!refused.head.contains("100 Continue"));
+        }
+        let send = |body: &str| {
+            binary_exchange(
+                &server.client,
+                &request(
+                    &server.client,
+                    "POST",
+                    PATH,
+                    'a',
+                    &format!(
+                        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+                        body.len()
+                    ),
+                    body.as_bytes(),
+                ),
+                true,
+            )
+        };
+        for (invalid, status) in [
+            (replace_field(&body, "pull_request", "2"), 409),
+            (replace_field(&body, "expected_queue_version", "1"), 409),
+            (
+                replace_field(&body, "expected_incarnation", &"ab".repeat(16)),
+                409,
+            ),
+            (body.replace("&expected_queue_version=2", ""), 400),
+            (format!("{body}&expected_queue_version=2"), 400),
+            (format!("{body}&method=squash"), 400),
+        ] {
+            let refused = send(&invalid);
+            assert_eq!(refused.status, status, "{invalid}: {:?}", refused);
+            assert!(!refused.head.contains("multipart/mixed"));
+        }
+        let reply = send(&body);
+        assert_eq!(
+            reply.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let boundary = reply
+            .head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Type: multipart/mixed; boundary="))
+            .unwrap()
+            .trim();
+        let body = reply
+            .body
+            .strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes())
+            .unwrap();
+        let prefix = body.strip_suffix(candidate.bundle.as_slice()).unwrap();
+        assert!(
+            prefix.ends_with(b"\r\n\r\n"),
+            "complete native bundle is the binary part"
+        );
+        let start = prefix
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let delimiter = format!("\r\n--{boundary}\r\n");
+        let end = prefix[start..]
+            .windows(delimiter.len())
+            .position(|part| part == delimiter.as_bytes())
+            .unwrap()
+            + start;
+        let metadata = document(&prefix[start..end]);
+        assert_eq!(text_field(&metadata, "type"), "queue_rebase_preparation");
+        assert_eq!(text_field(&metadata, "state"), "clean");
+        assert_eq!(
+            text_field(&metadata, "candidate_commit"),
+            candidate.binding.commit.to_string()
+        );
+        let queue = field(&metadata, "queue");
+        assert_eq!(field(queue, "number"), &fgit_schema::json::number(1));
+        assert_eq!(
+            field(queue, "expected_version"),
+            &fgit_schema::json::number(2)
+        );
+        assert_eq!(server.finish().accepted_sessions(), 10);
+        f.reopen();
+        assert_eq!(generation(f.node()), before);
+        unchanged(f.node(), &original, &candidate);
+    }
+}

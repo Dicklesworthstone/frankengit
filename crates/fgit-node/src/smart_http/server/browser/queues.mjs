@@ -116,7 +116,6 @@ export class QueueClient {
     if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
     const request = queuePreparationRequest(number, fields, metadata, scope);
     this.#validateObserved(number, request.action, request.fields);
-    const queueHead = this.#observed.get(number).head;
     return this.#runPreparation(async check => {
       let artifact;
       try {
@@ -125,13 +124,6 @@ export class QueueClient {
         check();
         const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
         artifact = result.artifact; check();
-        // Merge and squash preparation select the queue and PR together. The
-        // PR rebase endpoint selects only the PR, so pair it with a queue read
-        // if unrelated repository activity moved the snapshot since selection.
-        if (request.method === 'rebase') {
-          await this.#confirmQueueAt(number, request.action, request.fields, queueHead, result.head, check);
-          check();
-        }
         if (artifact) await this.#inspectCandidate(artifact, result.metadata, result.head, check);
         return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
       } finally {

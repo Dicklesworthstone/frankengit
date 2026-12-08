@@ -29,10 +29,18 @@ export function rebasePreparationCommand(fields, metadata) {
   form(result); return result;
 }
 
-export async function rebasePreparationReply(response, number, command, scope, crypto, expectedHead = null) {
-  const { metadata, bundle } = preparationEnvelope(response), selected = pinned(metadata, scope, expectedHead);
+export async function rebasePreparationReply(response, number, command, scope, crypto, expectedHead = null, queue = null) {
+  const { metadata, bundle } = preparationEnvelope(response);
+  if (queue && response.status === 409 && metadata.type === 'merge_queue_error' && metadata.code === 'preparation_subject_moved') {
+    fail('Queue head changed. Reload the queue before preparing a rebase.');
+  }
+  const selected = pinned(metadata, scope, expectedHead);
   noEffects(metadata);
-  if (metadata.type !== 'pull_request_rebase_preparation' || metadata.profile !== 'path-v1' || metadata.method !== 'rebase' ||
+  if (queue) {
+    keys(metadata.queue, ['number', 'expected_version']);
+    if (metadata.queue.number !== queue.number || metadata.queue.expected_version !== queue.expected_version) fail('Rebase preparation changed the queue number or version.');
+  }
+  if (metadata.type !== (queue ? 'queue_rebase_preparation' : 'pull_request_rebase_preparation') || metadata.profile !== 'path-v1' || metadata.method !== 'rebase' ||
       metadata.merge_profile !== command.merge_profile ||
       metadata.committer !== command.committer || metadata.timestamp !== command.timestamp || metadata.empty_policy !== command.empty ||
       oid(metadata.merge_base, scope.format) !== command.upstream) fail('Rebase preparation changed its method or explicit inputs.');

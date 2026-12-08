@@ -22,6 +22,7 @@ use fgit_types::RefusalCode;
 use fgit_wire::smart_http::{BodyFraming, HttpLimits, Service, head::Envelope};
 use fgit_wire::visibility::RefVisibility;
 pub(in crate::smart_http::server) use output::{Reply, append_recursive_base, build_queue};
+pub(in crate::smart_http::server) use rebase::execute_queue as prepare_queue_rebase;
 pub(super) use request::Request;
 use std::io::Read;
 
