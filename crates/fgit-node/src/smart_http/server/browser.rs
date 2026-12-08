@@ -31,6 +31,7 @@ const HTML: &str = include_str!("browser/index.html");
 const SCRIPT: &str = include_str!("browser/browser.mjs");
 const SOURCE_REFERENCE: &str = include_str!("browser/source-reference.mjs");
 const SOURCE_ARCHIVE: &str = include_str!("browser/source-archive.mjs");
+const SOURCE_LFS: &str = include_str!("browser/source-lfs.mjs");
 const STYLE: &str = include_str!("browser/browser.css");
 const ISSUES_HTML: &str = include_str!("browser/issues.html");
 const ISSUES_CLIENT: &str = include_str!("browser/issues.mjs");
@@ -67,6 +68,11 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str, Asse
         b"/ui/source-archive.mjs" => Some((
             "text/javascript; charset=utf-8",
             SOURCE_ARCHIVE,
+            AssetScope::Source,
+        )),
+        b"/ui/source-lfs.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            SOURCE_LFS,
             AssetScope::Source,
         )),
         b"/ui/browser.css" => Some(("text/css; charset=utf-8", STYLE, AssetScope::Shared)),
@@ -233,6 +239,7 @@ mod tests {
             "/ui/",
             "/ui/browser.mjs",
             "/ui/source-archive.mjs",
+            "/ui/source-lfs.mjs",
             "/ui/source-reference.mjs",
             "/ui/browser.css",
             "/ui/issues/",
@@ -261,7 +268,13 @@ mod tests {
         assert!(!SCRIPT.contains("innerHTML"));
         assert!(!SCRIPT.contains("localStorage"));
         assert!(!SCRIPT.contains("sessionStorage"));
-        for script in [ISSUES_CLIENT, ISSUES_VIEW, SOURCE_ARCHIVE, SOURCE_REFERENCE] {
+        for script in [
+            ISSUES_CLIENT,
+            ISSUES_VIEW,
+            SOURCE_ARCHIVE,
+            SOURCE_REFERENCE,
+            SOURCE_LFS,
+        ] {
             assert!(!script.contains("innerHTML"));
             assert!(!script.contains("localStorage"));
             assert!(!script.contains("sessionStorage"));
@@ -344,6 +357,7 @@ mod tests {
                     ("/ui/", source),
                     ("/ui/browser.mjs", source),
                     ("/ui/source-archive.mjs", source),
+                    ("/ui/source-lfs.mjs", source),
                     ("/ui/source-reference.mjs", source),
                     ("/ui/issues/", issues),
                     ("/ui/issues.mjs", issues),

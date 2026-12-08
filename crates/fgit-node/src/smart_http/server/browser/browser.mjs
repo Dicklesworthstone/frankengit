@@ -1,6 +1,7 @@
 // No framework, remote dependencies, HTML interpolation, or persistent credentials.
 import { sourceReference, referenceField, referenceHex } from './source-reference.mjs';
 import { collectSourceArchive, cancelSourceBody } from './source-archive.mjs';
+import { parseLfsPointer, downloadLfsPayload, MAX_LFS_DOWNLOAD_BYTES } from './source-lfs.mjs';
 
 export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -477,8 +478,10 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
   let controller = null;
   let generation = 0;
   let downloadUrl = null, verifiedDownload = null, archiveDownload = null, archiveUrlTimer = null;
+  let lfsTokenInput = null;
   const cancelControl = byId('cancel-read');
   const clearDownload = () => {
+    if (lfsTokenInput) { lfsTokenInput.value = ''; lfsTokenInput = null; }
     if (archiveUrlTimer !== null) { clearTimeout(archiveUrlTimer); archiveUrlTimer = null; }
     if (downloadUrl !== null) { urlApi.revokeObjectURL(downloadUrl); downloadUrl = null; }
     verifiedDownload = null; archiveDownload = null;
@@ -572,6 +575,68 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
     if (cancelControl) cancelControl.disabled = true;
     clear(); status('Read canceled. No partial export or verified download was retained.');
   }
+  function saveVerified(bytes, filename, label) {
+    verifiedDownload = bytes;
+    return button(label, () => {
+      if (!token || !verifiedDownload) return;
+      try {
+        if (downloadUrl === null) downloadUrl = urlApi.createObjectURL(new Blob([verifiedDownload], { type: 'application/octet-stream' }));
+        const anchor = node('a'); anchor.href = downloadUrl; anchor.download = filename;
+        anchor.rel = 'noopener'; byId('content').append(anchor);
+        try { anchor.click(); } finally { anchor.remove(); }
+      } catch { clearDownload(); status('Cannot create a download for the verified file.'); }
+    });
+  }
+  // Called only after the complete native Git blob has been hashed. The payload
+  // has its own content address and read grant; the source token stays on its API.
+  function offerLfs(file) {
+    if (file.kind !== 'file' && file.kind !== 'executable') return;
+    const pointer = parseLfsPointer(file.bytes);
+    if (!pointer) return;
+    const content = byId('content');
+    content.append(node('h3', 'Git LFS file'), node('p', `Payload: ${pointer.size} bytes · SHA-256 ${pointer.oid}`));
+    if (BigInt(pointer.size) > BigInt(MAX_LFS_DOWNLOAD_BYTES)) {
+      content.append(node('p', 'Use a Git LFS client to download this file. Browser payload downloads support up to 64 MiB.'));
+      return;
+    }
+    const view = generation;
+    const form = node('form'), label = node('label', 'LFS read token'), input = node('input');
+    input.type = 'password'; input.autocomplete = 'off'; input.spellcheck = false; input.maxLength = 64; input.required = true;
+    label.append(input);
+    const submit = node('button', 'Fetch and verify LFS payload'); submit.type = 'submit';
+    form.append(label, submit); content.append(form); lfsTokenInput = input;
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (view !== generation || lfsTokenInput !== input) return;
+      const lfsToken = input.value; input.value = '';
+      if (!/^[0-9a-f]{64}$/.test(lfsToken)) { status('Enter a 64-character lowercase hexadecimal LFS read token.'); return; }
+      void runRead(async (_selected, pinned, binding, signal, checkpoint) => {
+        status(`Downloading and verifying ${pointer.size} LFS payload bytes…`);
+        let bytes;
+        try {
+          bytes = await downloadLfsPayload({ href: pageUrl.href, pointer, token: lfsToken,
+            signal, checkpoint, cryptoImpl, fetchImpl: fetcher });
+        } catch (error) {
+          checkpoint();
+          // Restore the verified pointer so a reader can correct an LFS credential.
+          // A refusal at this endpoint says nothing about the separate source grant.
+          breadcrumbs(parentPath(file.path));
+          content.append(node('h2', displayBytes(file.path)));
+          offerLfs(file);
+          return { snapshot: pinned, binding, message: error.message };
+        }
+        checkpoint();
+        breadcrumbs(parentPath(file.path));
+        content.append(node('h2', displayBytes(file.path)), node('p', `Verified LFS payload: ${bytes.length} bytes · SHA-256 ${pointer.oid}`),
+          node('p', `Git pointer blob: ${file.id}`), saveVerified(bytes, `lfs-${pointer.oid}.bin`, 'Save verified LFS payload'));
+        return { snapshot: pinned, binding, message: 'LFS payload verified and ready to save.' };
+      });
+    });
+  }
+  function parentPath(path) {
+    const bytes = unhex(path, 4096), slash = bytes.lastIndexOf(47);
+    return slash < 0 ? '' : hex(bytes.subarray(0, slash));
+  }
   function exportFile(page, verifyPath = false, verifyCommit = false) {
     const version = generation;
     void runRead(async (selected, pinned, binding, signal, checkpoint) => {
@@ -592,16 +657,7 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
           return request('blob', fields, signal);
         }, { cryptoImpl, checkpoint });
       checkpoint();
-      const view = generation;
-      const download = button('Download verified file bytes', () => {
-        if (generation !== view || verifiedDownload !== verified || !token) return;
-        try {
-          if (downloadUrl === null) downloadUrl = urlApi.createObjectURL(new Blob([verified.bytes], { type: 'application/octet-stream' }));
-          const anchor = node('a'); anchor.href = downloadUrl;
-          anchor.download = verified.kind === 'symlink' ? 'symlink-target.bin' : 'source.bin';
-          anchor.rel = 'noopener'; byId('content').append(anchor); anchor.click(); anchor.remove();
-        } catch { clearDownload(); status('Cannot create a download for the verified file.'); }
-      });
+      const download = saveVerified(verified.bytes, verified.kind === 'symlink' ? 'symlink-target.bin' : 'source.bin', 'Download verified file bytes');
       const preview = blobPreview(verified.bytes.subarray(0, PAGE_BYTES), 0);
       byId('content').append(node('h2', displayBytes(verified.path)),
         node('p', `Complete native blob verified (${selected.format}): ${verified.id}`),
@@ -611,7 +667,7 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
       if (proof) byId('content').append(node('p', `Path inclusion verified against native root tree ${proof.rootTree}: ${proof.directories} directories, ${proof.pages} pages, ${proof.entries} entries, ${proof.bytes} encoded tree bytes. ${commitProof ? 'The root-to-commit association was verified; authority remains a server claim.' : 'The root-to-commit association and authority remain server claims.'}`));
       if (commitProof) byId('content').append(node('p', `Commit-to-file chain verified from ${commitProof.commit} (${commitProof.commitBytes} original commit bytes). ${selected.expectedCommit !== undefined ? 'This matches your caller-supplied commit pin. Authority signatures, branch freshness and author identity are not independently verified.' : 'The commit was selected by the server; this is not independent authentication of a branch tip.'}`));
       if (verified.kind === 'symlink') byId('content').append(node('p', 'Only symbolic-link target bytes are downloaded; no link is followed or created.'));
-      verifiedDownload = verified;
+      offerLfs(verified);
       return { snapshot: pinned, binding, message: 'Complete file verified. Download is ready; no repository state was changed.' };
     });
   }
@@ -719,14 +775,14 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
       const complete = offset === 0 && page.next === null;
       if (complete) await verifyBlob(page.bytes, selected.format, page.id, cryptoImpl, checkpoint);
       checkpoint();
-      const parts = unhex(path, 4096); const slash = parts.lastIndexOf(47);
-      breadcrumbs(slash < 0 ? '' : hex(parts.slice(0, slash)));
+      breadcrumbs(parentPath(path));
       const preview = blobPreview(page.bytes, offset);
       byId('content').append(node('h2', displayBytes(path)), node('p', `${preview.label} · bytes ${offset}–${offset + page.bytes.length} of ${page.total}`),
         node('p', complete ? `Complete native blob verified (${selected.format}): ${page.id}`
           : `Unverified byte-range preview. Native blob identity requires the complete file: ${page.id}`));
       if (page.kind === 'symlink') byId('content').append(node('p', 'Symbolic link target bytes only. The server did not follow the link.'));
       byId('content').append(node('pre', preview.text));
+      if (complete) offerLfs(page);
       const version = generation;
       if (page.total <= MAX_FILE_BYTES) byId('content').append(button('Verify complete file for download', () => {
         if (version === generation) exportFile(page);
