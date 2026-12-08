@@ -73,10 +73,11 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    [--workflow-merge-candidate-ref <separate-ci-branch> |
     --workflow-merge-candidate-ref-prefix <collection-ci-namespace>]
    [--workflow-merge-principal <id>
-    --workflow-merge-author <name-and-email> --workflow-merge-committer <name-and-email>
-    --workflow-merge-timestamp <positive-unix-seconds> --workflow-merge-message <text>
+    --workflow-merge-committer <name-and-email> --workflow-merge-timestamp <positive-unix-seconds>
     [--workflow-merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1]
-    [--workflow-merge-method merge-commit|squash]]]
+    [--workflow-merge-method merge-commit|squash|rebase]
+    Merge/squash: --workflow-merge-author <name-and-email> --workflow-merge-message <text>
+    Rebase: --workflow-merge-upstream <native-oid> --workflow-merge-empty stop|drop|keep]]
 
 Continuous mode has no lifetime request cap or idle retirement. It requires an
 initially absent stop file in an existing operator-owned directory. Create that
@@ -132,14 +133,22 @@ success. Artifact downloads still require the independent artifact-read grant.
 The exact-ref merge-candidate group requires --workflow-pull-request or
 --workflow-merge-queue, plus --expected-incarnation.
 It authorizes ordinary exact-old create/rewrite of the selected CI branch, then
-executes the actual merge or squash candidate there. The CI branch must differ
+executes the actual prepared candidate there. The CI branch must differ
 from both PR branches. Explicit stable commit metadata makes it reproducible;
 conflicts never run scripts. Canonical checks name that candidate and CI ref.
 Use --workflow-merge-candidate-ref-hex for raw branch bytes instead of text.
 --workflow-merge-queue selects the current canonical queue head using --workflow-ref
 as its fixed target. It requires the complete merge-candidate group and defaults to
 merge-commit; --workflow-merge-method squash selects explicit one-parent candidate
-construction and landing. Queue custody and reporting span changes of head PR; unresolved
+construction and landing. --workflow-merge-method rebase selects complete-series
+replay with --workflow-merge-upstream and --workflow-merge-empty stop|drop|keep.
+It keeps explicit --workflow-merge-committer and --workflow-merge-timestamp, but
+rejects --workflow-merge-author/--workflow-merge-message to preserve source metadata.
+Rebase permits only path/exact-renames profiles and the exact queue selection;
+fixed-PR and collection rebase watches are refused. The upstream hash format must
+match --workflow-format. Original replay parameters and complete series evidence
+remain bound through readiness, landing and restart.
+Queue custody and reporting span changes of head PR; unresolved
 work blocks later execution. Target landing is disabled by default. The separate
 --workflow-land-queue-head --workflow-landing-principal <id> pair authorizes guarded
 landing of the exact tested candidate after successful check publication. It

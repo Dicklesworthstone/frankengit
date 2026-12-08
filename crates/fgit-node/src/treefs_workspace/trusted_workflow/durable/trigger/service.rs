@@ -3,7 +3,9 @@
 //! the existing native watcher. No remote request can configure this service.
 
 use super::super::super::validate_inputs;
-pub use super::pull_request_merge::PullRequestMergeWatchConfig;
+pub use super::pull_request_merge::{
+    PullRequestMergeWatchConfig, PullRequestRebaseWatchPreparation,
+};
 pub use super::queue_landing::TrustedQueueLanding;
 pub use super::queue_refresh::{QueueRefreshMode, TrustedQueueRefresh};
 use super::{
@@ -270,6 +272,16 @@ impl WorkflowWatchConfig {
     /// acquiring custody or admitting execution. Call after composing operator
     /// options; this final check also guards infallible publisher selection.
     pub fn validate(&self) -> io::Result<()> {
+        if self
+            .merge_candidate
+            .as_ref()
+            .and_then(PullRequestMergeWatchConfig::rebase)
+            .is_some_and(|rebase| rebase.upstream.algorithm() != self.format)
+        {
+            return Err(invalid(
+                "rebase upstream uses a different repository object format",
+            ));
+        }
         if self.ancestor_checks && (!self.ordered_branch_updates || self.publisher.is_none()) {
             return Err(invalid(
                 "ancestor check publication requires ordered branch updates and a check publisher",
@@ -1217,6 +1229,9 @@ impl Custody {
             config.merge_candidate.as_ref(),
         )
         .map_err(custody)?;
+        if let Some(merge) = &config.merge_candidate {
+            merge.validate_for_node(node).map_err(custody)?;
+        }
         check_directory(&config.run_parent).map_err(custody)?;
         let parent_metadata = fs::symlink_metadata(&config.run_parent)
             .map_err(|error| WorkflowWatchError::Custody(error.to_string()))?;

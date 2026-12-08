@@ -258,6 +258,7 @@ impl OneNode {
         let work: Result<(), TrustedWorkflowFailure> = async {
             if pull_number == Some(0) { return Err(invalid("pull-request number must be positive")); }
             merge_queue::validate_selection(reference, pull_number, queue_number, merge_config)?;
+            if let Some(config) = merge_config { config.validate_for_node(self)?; }
             if !reference.as_bytes().starts_with(b"refs/heads/") || reference.as_bytes().len() > 4096
                 || directory.is_empty() || directory.len() > 4096 || !parent.is_absolute()
                 || fgit_treefs::TreePath::parse_default(directory).is_err() {

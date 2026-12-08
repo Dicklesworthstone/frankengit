@@ -14,6 +14,9 @@ use fgit_wire::visibility::RefVisibility;
 use crate::treefs_workspace::workspace_request_live;
 use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 
+mod rebase;
+pub use rebase::PreparedQueueHeadRebaseBundle;
+
 /// An exact queue-head artifact for inspection and execution. Neither these
 /// bytes nor a successful local workflow authorize publication. The candidate
 /// is unpublished and its objects remain owned by `bundle` and `outcome`.
@@ -104,6 +107,45 @@ impl OneNode {
         limits
             .validate()
             .map_err(NodeWorkspaceRefusal::MergePreparation)?;
+        let source_head = self
+            .validate_queue_head_preparation_in(
+                request,
+                number,
+                expected_version,
+                subject,
+                visibility,
+            )
+            .await?;
+        // The existing PR preparation owns canonical open-PR/version/policy
+        // checks, exact live branch tips, all object reads and native packing.
+        let prepared = Box::pin(self.prepare_pull_request_bundle_with_options_in(
+            request, subject, visibility, metadata, limits, profile, style,
+        ))
+        .await?;
+        if prepared.source_head != source_head {
+            return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
+        }
+        if !workspace_request_live(request) {
+            return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        Ok(PreparedQueueHeadBundle {
+            number,
+            expected_version,
+            source_head: prepared.source_head,
+            subject: prepared.subject,
+            outcome: prepared.outcome,
+            bundle: prepared.bundle,
+        })
+    }
+
+    async fn validate_queue_head_preparation_in(
+        &self,
+        request: &NodeRequestContext,
+        number: QueueNumber,
+        expected_version: AggregateVersion,
+        subject: &ReviewSubject,
+        visibility: &RefVisibility,
+    ) -> Result<RepositoryAuthorityHeadId, NodeWorkspaceRefusal> {
         subject.validate().map_err(|_| {
             NodeWorkspaceRefusal::InvalidWorkspaceCandidate("invalid queue preparation subject")
         })?;
@@ -151,25 +193,9 @@ impl OneNode {
         {
             return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
         }
-        // The existing PR preparation owns canonical open-PR/version/policy
-        // checks, exact live branch tips, all object reads and native packing.
-        let prepared = Box::pin(self.prepare_pull_request_bundle_with_options_in(
-            request, subject, visibility, metadata, limits, profile, style,
-        ))
-        .await?;
-        if prepared.source_head != selected.basis().id() {
-            return Err(NodeWorkspaceRefusal::StaleWorkspaceBase);
-        }
         if !workspace_request_live(request) {
             return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
         }
-        Ok(PreparedQueueHeadBundle {
-            number,
-            expected_version,
-            source_head: prepared.source_head,
-            subject: prepared.subject,
-            outcome: prepared.outcome,
-            bundle: prepared.bundle,
-        })
+        Ok(selected.basis().id())
     }
 }

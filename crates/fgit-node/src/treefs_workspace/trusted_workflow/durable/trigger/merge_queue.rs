@@ -92,6 +92,11 @@ pub(super) fn validate_selection(
     queue_number: Option<u64>,
     merge: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
 ) -> Result<(), TrustedWorkflowFailure> {
+    if queue_number.is_none() && merge.is_some_and(|config| config.rebase().is_some()) {
+        return Err(invalid(
+            "automatic rebase requires an exact queue-head selector",
+        ));
+    }
     if let Some(number) = queue_number {
         if number == 0 || pull_number.is_some() {
             return Err(invalid(

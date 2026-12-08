@@ -324,6 +324,11 @@ pub(super) fn validate_candidate_namespace(
     template: &PullRequestMergeWatchConfig,
     reference: &RefName,
 ) -> io::Result<()> {
+    if template.rebase().is_some() {
+        return Err(super::invalid(
+            "automatic rebase requires an exact queue-head selector",
+        ));
+    }
     let stem = template.reference().as_bytes();
     let other = reference.as_bytes();
     let nested = |parent: &[u8], child: &[u8]| {
@@ -347,13 +352,7 @@ fn member_candidate(
     let mut bytes = template.reference().as_bytes().to_vec();
     bytes.extend_from_slice(format!("/pr-{number}").as_bytes());
     let reference = RefName::try_new(&bytes).map_err(|error| super::invalid(error.to_string()))?;
-    PullRequestMergeWatchConfig::try_new(
-        reference,
-        template.principal(),
-        template.metadata().clone(),
-        template.profile(),
-        template.style(),
-    )
+    template.with_reference(reference)
 }
 fn scope(node: &OneNode, config: &WorkflowWatchConfig) -> [u8; 32] {
     commitment(&[

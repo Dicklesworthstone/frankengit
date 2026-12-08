@@ -242,9 +242,12 @@ fn collection_merge_candidates_require_their_own_explicit_namespace_authority() 
         let template = config.merge_candidate().unwrap();
         assert_eq!(template.reference().as_bytes(), b"refs/heads/ci/collection");
         assert_eq!(template.principal(), PrincipalId::from_bytes([0x33; 16]));
-        assert_eq!(template.metadata().message, b"Check discovered PRs");
         assert_eq!(
-            template.style(),
+            template.metadata().unwrap().message,
+            b"Check discovered PRs"
+        );
+        assert_eq!(
+            template.style().unwrap(),
             if method == "squash" {
                 fgit_forge::preparation::MergeCommitStyle::Squash
             } else {

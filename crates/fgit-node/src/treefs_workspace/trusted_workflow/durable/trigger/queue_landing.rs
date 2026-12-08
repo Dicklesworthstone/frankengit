@@ -6,12 +6,13 @@ use super::{
     check_directory, commitment, fs, hex, invalid, invalid_owned, io, lower_hash, merge_queue,
     prestart, pull_request_merge, reporting, write_new,
 };
+use fgit_admission::merge::native::NativeMergeMethod;
 use fgit_admission::merge::native::queue::{
-    CandidateLandingReadiness, QueueCandidateLandingCommand, QueueSquashLandingCommand,
+    CandidateLandingReadiness, QueueCandidateLandingCommand, QueueRebaseLandingCommand,
+    QueueSquashLandingCommand,
 };
 use fgit_authority::{OutcomeLookup, TerminalOutcome};
 use fgit_forge::event::NativeMerge;
-use fgit_forge::preparation::MergeCommitStyle;
 use fgit_types::{DecisionOutcome, PrincipalId, RefusalCode, TxId};
 use std::collections::BTreeSet;
 
@@ -26,6 +27,7 @@ const MAX_SCOPE_ATTEMPTS: usize = 1024;
 enum Command {
     TwoParent(QueueCandidateLandingCommand),
     Squash(QueueSquashLandingCommand),
+    Rebase(QueueRebaseLandingCommand),
 }
 
 impl Command {
@@ -33,6 +35,7 @@ impl Command {
         match self {
             Self::TwoParent(command) => &command.merge,
             Self::Squash(command) => &command.merge,
+            Self::Rebase(command) => &command.merge,
         }
     }
 
@@ -49,6 +52,10 @@ impl Command {
             }
             Self::Squash(command) => {
                 node.inspect_queue_head_squash_in(request, session, command)
+                    .await
+            }
+            Self::Rebase(command) => {
+                node.inspect_queue_head_rebase_in(request, session, command)
                     .await
             }
         }
@@ -74,6 +81,16 @@ impl Command {
             }
             Self::Squash(command) => {
                 node.receive_queue_squash_bundle_in(
+                    request,
+                    session,
+                    command,
+                    bundle,
+                    Default::default(),
+                )
+                .await
+            }
+            Self::Rebase(command) => {
+                node.receive_queue_rebase_bundle_in(
                     request,
                     session,
                     command,
@@ -152,6 +169,7 @@ impl OneNode {
         let mut result = TrustedQueueLanding::default();
         let work: Result<(), TrustedWorkflowFailure> = async {
             merge_queue::validate_selection(target, None, Some(number), Some(merge))?;
+            merge.validate_for_node(self)?;
             if !target.as_bytes().starts_with(b"refs/heads/")
                 || target.as_bytes().len() > 4096
                 || directory.is_empty() || directory.len() > 4096
@@ -200,7 +218,7 @@ impl OneNode {
                     self, target, directory, &path, &scope, key, merge,
                     &|| request.checkpoint_is_live(),
                 )?;
-                let command = command(&original, merge.style())?;
+                let command = command(&original, merge.method())?;
                 for (name, bytes) in records {
                     if stopped(request, &mut result) { return Ok(()); }
                     let attempt = Attempt::decode(self, lander, &command, identity,
@@ -316,7 +334,7 @@ impl OneNode {
                 result.waiting += 1;
                 return Ok(());
             }
-            let command = command(&original, merge.style())?;
+            let command = command(&original, merge.method())?;
             let attempt = Attempt::new(self, lander, &command, identity, event_id, selected.head)?;
             let readiness = command.inspect(self, request, &attempt.session())
                 .await.map_err(TrustedWorkflowFailure::Source)?;
@@ -524,7 +542,7 @@ pub(super) async fn settled_for_refresh_in(
             prestart::read_landing(node, target, directory, &path, scope, key, merge, &|| {
                 request.checkpoint_is_live()
             })?;
-        let command = command(&original, merge.style())?;
+        let command = command(&original, merge.method())?;
         for (name, bytes) in records {
             if !request.checkpoint_is_live() {
                 return Err(invalid("queue refresh landing verification stopped"));
@@ -566,7 +584,7 @@ pub(super) async fn settled_for_refresh_in(
 
 fn command(
     original: &prestart::Pending,
-    style: MergeCommitStyle,
+    method: NativeMergeMethod,
 ) -> Result<Command, TrustedWorkflowFailure> {
     let prepared = &original.prepared;
     let queue = prepared
@@ -582,8 +600,8 @@ fn command(
         base_tip: prepared.base,
         merge_commit: prepared.commit,
     };
-    Ok(match style {
-        MergeCommitStyle::TwoParent => Command::TwoParent(QueueCandidateLandingCommand {
+    Ok(match method {
+        NativeMergeMethod::MergeCommit => Command::TwoParent(QueueCandidateLandingCommand {
             number: queue.number,
             expected_version: queue.version,
             expected_policy_epoch: subject.policy_epoch,
@@ -591,7 +609,7 @@ fn command(
             expected_pull_request_version: subject.pull_request_version,
             merge,
         }),
-        MergeCommitStyle::Squash => Command::Squash(QueueSquashLandingCommand {
+        NativeMergeMethod::Squash => Command::Squash(QueueSquashLandingCommand {
             number: queue.number,
             expected_version: queue.version,
             expected_policy_epoch: subject.policy_epoch,
@@ -599,6 +617,17 @@ fn command(
             expected_pull_request_version: subject.pull_request_version,
             merge,
         }),
+        NativeMergeMethod::Rebase => Command::Rebase(QueueRebaseLandingCommand {
+            number: queue.number,
+            expected_version: queue.version,
+            expected_policy_epoch: subject.policy_epoch,
+            pull_request: subject.pull_request,
+            expected_pull_request_version: subject.pull_request_version,
+            merge,
+        }),
+        NativeMergeMethod::FastForwardOnly => {
+            return Err(invalid("unsupported automatic queue landing method"));
+        }
     })
 }
 

@@ -213,6 +213,9 @@ impl OneNode {
             return Err(invalid("pull-request and queue numbers must be positive"));
         }
         merge_queue::validate_selection(reference, pull_number, queue_number, merge_config)?;
+        if let Some(config) = merge_config {
+            config.validate_for_node(self)?;
+        }
         if merge_config.is_some_and(|config| {
             (pull_number.is_none() && queue_number.is_none()) || config.reference() == reference
         }) {

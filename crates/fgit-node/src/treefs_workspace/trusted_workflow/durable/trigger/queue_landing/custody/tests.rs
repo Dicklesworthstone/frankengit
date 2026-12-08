@@ -5,7 +5,7 @@
 use super::*;
 use crate::NodeConfig;
 use fgit_admission::merge::native::queue::{
-    QueueCandidateLandingCommand, QueueSquashLandingCommand,
+    QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
 };
 use fgit_authority::{OutcomeLookup, read_seal_async};
 use fgit_forge::event::NativeMerge;
@@ -196,7 +196,7 @@ fn attempt_round_trip_rederives_original_identity_and_rejects_tampering() {
 }
 
 #[test]
-fn squash_custody_retains_its_native_method_and_cannot_reinterpret_a_merge_attempt() {
+fn each_landing_method_retains_its_native_seal_and_cannot_reinterpret_another_attempt() {
     let (_scratch, node, lander, command) = fixture();
     let Command::TwoParent(two_parent) = &command else {
         unreachable!()
@@ -209,16 +209,29 @@ fn squash_custody_retains_its_native_method_and_cannot_reinterpret_a_merge_attem
         expected_pull_request_version: two_parent.expected_pull_request_version,
         merge: two_parent.merge.clone(),
     });
+    let rebase = Command::Rebase(QueueRebaseLandingCommand {
+        number: two_parent.number,
+        expected_version: two_parent.expected_version,
+        expected_policy_epoch: two_parent.expected_policy_epoch,
+        pull_request: two_parent.pull_request,
+        expected_pull_request_version: two_parent.expected_pull_request_version,
+        merge: two_parent.merge.clone(),
+    });
     // Deliberately hold the configuration identity constant as a format vector:
-    // the native request itself must still distinguish both landing methods.
+    // the native request itself must still distinguish all landing methods.
     let identity = [0xc1; 32];
     let event = [0xc2; 32];
     let merge_attempt =
         Attempt::from_basis(&node, lander, &command, identity, event, [0xc3; 32]).unwrap();
     let squash_attempt =
         Attempt::from_basis(&node, lander, &squash, identity, event, [0xc3; 32]).unwrap();
+    let rebase_attempt =
+        Attempt::from_basis(&node, lander, &rebase, identity, event, [0xc3; 32]).unwrap();
     assert_eq!(merge_attempt.key, squash_attempt.key);
     assert_ne!(merge_attempt.tx_id, squash_attempt.tx_id);
+    assert_eq!(merge_attempt.key, rebase_attempt.key);
+    assert_ne!(merge_attempt.tx_id, rebase_attempt.tx_id);
+    assert_ne!(squash_attempt.tx_id, rebase_attempt.tx_id);
     assert_eq!(
         Attempt::decode(
             &node,
@@ -233,7 +246,14 @@ fn squash_custody_retains_its_native_method_and_cannot_reinterpret_a_merge_attem
         .tx_id,
         squash_attempt.tx_id,
     );
-    for (other, recorded) in [(&command, &squash_attempt), (&squash, &merge_attempt)] {
+    for (other, recorded) in [
+        (&command, &squash_attempt),
+        (&squash, &merge_attempt),
+        (&command, &rebase_attempt),
+        (&squash, &rebase_attempt),
+        (&rebase, &merge_attempt),
+        (&rebase, &squash_attempt),
+    ] {
         assert!(
             Attempt::decode(
                 &node,
@@ -249,6 +269,7 @@ fn squash_custody_retains_its_native_method_and_cannot_reinterpret_a_merge_attem
     }
     assert_no_submission(&node, &merge_attempt);
     assert_no_submission(&node, &squash_attempt);
+    assert_no_submission(&node, &rebase_attempt);
     node.shutdown().unwrap();
 }
 

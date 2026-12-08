@@ -1,4 +1,5 @@
 use super::*;
+mod rebase;
 fn args() -> Vec<String> {
     [
         "watch",
@@ -66,7 +67,7 @@ fn queue_watch_selects_target_and_current_head_without_implicit_check_publicatio
     assert!(parsed.publisher.is_none());
     assert_eq!(parsed.execution.reference.as_bytes(), b"refs/heads/main");
     assert_eq!(
-        parsed.merge_candidate.unwrap().style,
+        parsed.merge_candidate.unwrap().style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
     input.extend([
@@ -88,7 +89,7 @@ fn queue_watch_selects_target_and_current_head_without_implicit_check_publicatio
         parsed.merge_candidate.as_ref().unwrap().principal
     );
     assert_eq!(
-        parsed.merge_candidate.unwrap().profile,
+        parsed.merge_candidate.unwrap().profile(),
         fgit_forge::preparation::MergeProfile::ExactRenamesV1
     );
     assert_eq!(parsed.attempt_timeout, Duration::from_secs(120));
@@ -104,7 +105,7 @@ fn queue_watch_preserves_explicit_squash_for_execution_and_landing() {
         assert_eq!(parsed.landing_principal.is_some(), landing);
         assert_eq!(parsed.publisher.is_some(), landing);
         assert_eq!(
-            parsed.merge_candidate.unwrap().style,
+            parsed.merge_candidate.unwrap().style().unwrap(),
             fgit_forge::preparation::MergeCommitStyle::Squash,
         );
     }
@@ -184,7 +185,7 @@ fn queue_watch_keeps_raw_target_bytes_and_flag_looking_values_exact() {
     assert_eq!(parsed.execution.reference.as_bytes(), b"refs/heads/\xff");
     assert_eq!(parsed.merge_queue, Some(7));
     assert_eq!(
-        parsed.merge_candidate.unwrap().metadata.message,
+        parsed.merge_candidate.unwrap().metadata().unwrap().message,
         b"--merge-queue"
     );
     let mut input = args();
@@ -200,9 +201,12 @@ fn merge_watch_is_explicit_and_does_not_implicitly_publish_checks() {
     assert!(options.publisher.is_none());
     let merge = options.merge_candidate.unwrap();
     assert_eq!(merge.reference.as_bytes(), b"refs/heads/ci/pr-7");
-    assert_eq!(merge.metadata.message, b"Test the combined tree\n");
     assert_eq!(
-        merge.style,
+        merge.metadata().unwrap().message,
+        b"Test the combined tree\n"
+    );
+    assert_eq!(
+        merge.style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
 
@@ -222,7 +226,7 @@ fn merge_watch_is_explicit_and_does_not_implicitly_publish_checks() {
         fgit_types::PrincipalId::from_bytes([0x55; 16])
     );
     assert_eq!(
-        options.merge_candidate.unwrap().style,
+        options.merge_candidate.unwrap().style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::Squash
     );
     assert!(self::options(&args()).unwrap().merge_candidate.is_none());
@@ -264,9 +268,9 @@ fn merge_option_values_cannot_inject_another_option() {
     input[index + 1] = "--merge-method".into();
     let options = options(&input).unwrap();
     let merge = options.merge_candidate.unwrap();
-    assert_eq!(merge.metadata.message, b"--merge-method");
+    assert_eq!(merge.metadata().unwrap().message, b"--merge-method");
     assert_eq!(
-        merge.style,
+        merge.style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
 }
@@ -1005,7 +1009,7 @@ fn landing_flags_inside_workflow_values_never_grant_target_authority() {
         let parsed = options(&input).unwrap();
         assert!(parsed.landing_principal.is_none());
         assert_eq!(
-            parsed.merge_candidate.unwrap().metadata.message,
+            parsed.merge_candidate.unwrap().metadata().unwrap().message,
             literal.as_bytes()
         );
     }

@@ -18,6 +18,10 @@ respective parent shapes and publish the same atomic queue/PR/ref transition.
 `fg queue land-rebase` publishes an independently prepared and reviewed complete
 linear rebase series through that same queue-head protocol. It uses the existing
 PR rebase preparation, inspection, review and candidate workflow commands.
+The native `prepare_queue_head_rebase_bundle_in` and
+`prepare_queue_head_rebase_bundle_with_profile_in` APIs additionally bind
+preparation to the exact idle queue version and first PR at one authenticated
+authority head.
 All landing profiles handle one exact queue head. A [queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md)
 can select the current head, prepare its real candidate, execute it on a fixed
 CI branch and publish exact checks. With single-head automatic landing explicitly
@@ -47,9 +51,18 @@ accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
 Queue-head rebase publication is available through the trusted-local CLI,
 native node API, authenticated HTTP and the independently granted
-`frankengit_queue_land_rebase` MCP tool. Its automatic watcher remains separate
-work. Use the existing PR rebase preparation, inspection and review clients;
-MCP callers retain the exact queue-head guards separately.
+`frankengit_queue_land_rebase` MCP tool. The trusted queue workflow watcher can
+also prepare, execute, report checks and automatically land a complete rebase
+series using explicit `--merge-method rebase`, `--merge-upstream`,
+`--merge-committer`, `--merge-timestamp` and `--merge-empty` configuration.
+Its fixed upstream is reused across queue heads and must remain an ancestor of
+the selected source and target; conflicts, unsupported merge topology and an
+entirely dropped series stop before CI publication. It inspects every rewritten
+commit before CI intake and retains the original native bundle, commit parents
+and metadata digests through recovery. See the
+[queue watcher configuration](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) for explicit
+CI/check/landing/refresh principals and the supported path/exact-rename profiles.
+Standalone MCP callers retain the exact queue-head guards separately.
 
 Writes also require the repository's exact incarnation, an original client
 idempotency key, the queue number, its target branch and expected queue version.

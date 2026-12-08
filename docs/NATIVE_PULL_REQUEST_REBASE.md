@@ -15,6 +15,19 @@ each original author header, message and encoding, and uses the explicitly
 supplied committer and timestamp. Original signatures are not copied to
 rewritten bytes.
 
+For an exact idle queue head, the native
+`OneNode::prepare_queue_head_rebase_bundle_in` API binds this preparation to the
+queue number/version, first entry and the same authenticated PR/ref/policy
+observation. Its `with_profile` variant supports path or exact-rename replay.
+The [trusted queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) can
+prepare and inspect the complete series, publish it on a fixed CI branch,
+execute its canonical workflow files, report checks and land the original tested
+candidate through native queue admission. Replay uses an explicit fixed upstream,
+committer, timestamp and empty-commit policy. The watcher retains every actual
+rewritten parent/tree/body digest with its original bundle and revalidates them
+before first execution after recovery. Automatic rebase selection is currently
+limited to queue heads; fixed-PR and PR-collection watchers reject that mode.
+
 The artifact names the **target** branch and has the target tip as its sole
 bundle prerequisite. Preparing and inspecting it stage no objects, acquire no
 publication seal and move neither branch. Landing advances only the target,

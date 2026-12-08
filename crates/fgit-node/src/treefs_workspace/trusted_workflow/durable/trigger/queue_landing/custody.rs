@@ -8,7 +8,9 @@ use super::{
 };
 use crate::LoopbackReceiveSession;
 use fgit_admission::AdmissionContext;
-use fgit_admission::merge::native::queue::{candidate_landing_proposal, squash_landing_proposal};
+use fgit_admission::merge::native::queue::{
+    candidate_landing_proposal, rebase_landing_proposal, squash_landing_proposal,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_types::{DecisionOutcome, RepositoryAuthorityHeadId, TxId};
@@ -80,6 +82,7 @@ impl Attempt {
         let (_, seal) = match command {
             Command::TwoParent(command) => candidate_landing_proposal(&context, command),
             Command::Squash(command) => squash_landing_proposal(&context, command),
+            Command::Rebase(command) => rebase_landing_proposal(&context, command),
         }
         .map_err(|error| invalid_owned(error.to_string()))?;
         let tx_id = seal

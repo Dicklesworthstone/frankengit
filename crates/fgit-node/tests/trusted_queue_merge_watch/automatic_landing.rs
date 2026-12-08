@@ -9,6 +9,8 @@ use fgit_node::workflow_watch::{
 use fgit_types::{PrincipalId, RepositoryAuthorityHeadId};
 use std::time::Duration;
 
+mod rebase;
+
 fn automatic(
     f: &Fixture,
     merge: &PullRequestMergeWatchConfig,

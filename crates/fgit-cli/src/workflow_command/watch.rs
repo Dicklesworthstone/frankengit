@@ -14,9 +14,11 @@ const USAGE: &str =
   --run-parent <absolute-private-directory> [--object-format sha1|sha256]
   [--pull-request <positive-native-pr-number> | --merge-queue <positive-queue-number>]
   [--merge-candidate-ref <separate-ci-branch> --merge-principal <id>
-   --merge-author <name-and-email> --merge-committer <name-and-email>
-   --merge-timestamp <positive-unix-seconds> --merge-message <text>
-   [--merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1] [--merge-method merge-commit|squash]]
+   --merge-committer <name-and-email> --merge-timestamp <positive-unix-seconds>
+   [--merge-method merge-commit|squash|rebase]
+   [--merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1]
+   Merge/squash: --merge-author <name-and-email> --merge-message <text>
+   Rebase: --merge-upstream <native-oid> --merge-empty stop|drop|keep]
   [--expected-incarnation <id>] [--polls <1..10000>] [--interval-ms <10..60000>]
   [--ordered-branch-updates [--allow-ancestor-checks]]
   [--land-queue-head --landing-principal <id>]
@@ -90,6 +92,15 @@ canonical head selects its PR and source branch. Queue mode requires the complet
 merge-candidate group; --pull-request is mutually exclusive. The default method is
 merge-commit; --merge-method squash selects explicit one-parent construction and
 landing of that same tested candidate.
+--merge-method rebase prepares the complete linear source suffix above the explicit
+--merge-upstream onto the exact target. It requires --merge-empty stop|drop|keep,
+--merge-committer and --merge-timestamp; --merge-author and --merge-message are
+rejected because original authors and messages are preserved. Rebase supports
+--merge-profile path or exact-renames and is available only with --merge-queue.
+The upstream uses the repository's native hash format and remains fixed in custody;
+changing it or the replay policy cannot adopt an earlier attempt. Conflicts,
+unsupported topology and stopped empty commits do not run scripts. Complete series
+inspection precedes CI publication; automatic landing uses native rebase admission.
 It prepares and runs only the exact current head, retaining queue version, tips,
 PR version and policy epoch. Queue changes select new events; unresolved custody
 blocks the entire queue scope, even if its head changes or disappears. Original
@@ -328,6 +339,7 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         return Err("--merge-queue requires the complete merge-candidate option group".into());
     }
     if let Some(merge) = &merge_candidate {
+        merge.validate_format(execution.format)?;
         if merge_queue.is_some() {
             merge
                 .validate_queue_selection(&execution.reference, execution.incarnation.is_some())?;

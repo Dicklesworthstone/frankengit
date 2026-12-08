@@ -50,7 +50,9 @@ pub use pull_request::{
     PullRequestCommentView, PullRequestCommentsPage, PullRequestCommentsReadRefusal,
 };
 pub use pull_request::{PullRequestSearchPage, PullRequestSearchRefusal};
-pub use queue::{PreparedQueueHeadBundle, QueueRead, QueueReadRefusal};
+pub use queue::{
+    PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle, QueueRead, QueueReadRefusal,
+};
 mod session_state;
 mod sessions;
 mod source_browse;

@@ -117,8 +117,8 @@ pub use treefs_workspace::{
     PreparedPullRequestRebaseBundle, PreparedRebaseBundle, RebasePreparationRefusal,
 };
 pub use treefs_workspace::{
-    PreparedQueueHeadBundle, PreparedQueuePrefixBundle, QueuePrefixEntry, QueueRead,
-    QueueReadRefusal,
+    PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle,
+    QueuePrefixEntry, QueueRead, QueueReadRefusal,
 };
 pub use treefs_workspace::{
     PullRequestCheckEvidence, PullRequestChecksPage, PullRequestChecksReadRefusal,

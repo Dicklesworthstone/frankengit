@@ -190,7 +190,11 @@ pub(super) fn parse(
         );
     }
     if let Some(merge) = merge {
+        merge.validate_format(format)?;
         if config.pull_requests().is_some() {
+            if merge.is_rebase() {
+                return Err("rebase candidate watching requires --workflow-merge-queue".into());
+            }
             required("--expected-incarnation")?;
             if !collection_reference {
                 return Err(
@@ -285,6 +289,7 @@ mod tests {
 
     mod artifacts;
     mod collection;
+    mod rebase;
     mod refresh;
 
     fn flags() -> BTreeMap<&'static str, &'static str> {
@@ -616,7 +621,7 @@ mod tests {
         assert!(service.publisher().is_none());
         assert_eq!(service.reference().as_bytes(), b"refs/heads/main");
         assert_eq!(
-            service.merge_candidate().unwrap().style(),
+            service.merge_candidate().unwrap().style().unwrap(),
             fgit_forge::preparation::MergeCommitStyle::TwoParent
         );
 
@@ -657,7 +662,7 @@ mod tests {
             assert_eq!(service.landing_principal().is_some(), landing);
             assert_eq!(service.publisher().is_some(), landing);
             assert_eq!(
-                service.merge_candidate().unwrap().style(),
+                service.merge_candidate().unwrap().style().unwrap(),
                 fgit_forge::preparation::MergeCommitStyle::Squash
             );
             assert!(service.validate().is_ok());
@@ -731,7 +736,12 @@ mod tests {
             b"refs/heads/ci/\xff"
         );
         assert_eq!(
-            service.merge_candidate().unwrap().metadata().message,
+            service
+                .merge_candidate()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             b"--workflow-merge-queue"
         );
     }
@@ -748,8 +758,8 @@ mod tests {
         assert!(service.publisher().is_none());
         let merge = service.merge_candidate().unwrap();
         assert_eq!(merge.reference().as_bytes(), b"refs/heads/ci/pr-7");
-        assert_eq!(merge.metadata().timestamp, 1_700_000_000);
-        assert_eq!(merge.metadata().message, b"Check the merged tree");
+        assert_eq!(merge.metadata().unwrap().timestamp, 1_700_000_000);
+        assert_eq!(merge.metadata().unwrap().message, b"Check the merged tree");
 
         let mut literal = merge_arguments();
         let at = literal
@@ -759,7 +769,12 @@ mod tests {
         literal[at + 1] = "--merge-method".into();
         let service = parse_server(&literal).unwrap().workflow_service.unwrap();
         assert_eq!(
-            service.merge_candidate().unwrap().metadata().message,
+            service
+                .merge_candidate()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             b"--merge-method"
         );
 
@@ -777,7 +792,7 @@ mod tests {
             service.merge_candidate().unwrap().principal()
         );
         assert_eq!(
-            service.merge_candidate().unwrap().style(),
+            service.merge_candidate().unwrap().style().unwrap(),
             fgit_forge::preparation::MergeCommitStyle::Squash
         );
     }
@@ -1220,7 +1235,12 @@ mod tests {
             let service = parse_server(&arguments).unwrap().workflow_service.unwrap();
             assert!(service.landing_principal().is_none());
             assert_eq!(
-                service.merge_candidate().unwrap().metadata().message,
+                service
+                    .merge_candidate()
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .message,
                 literal.as_bytes()
             );
         }

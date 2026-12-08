@@ -4,16 +4,34 @@
 
 use std::collections::BTreeMap;
 
+use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter};
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergeProfile};
-use fgit_types::{PrincipalId, RefName};
+use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RefName};
+
+#[cfg(test)]
+mod rebase_tests;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Options {
     pub(crate) reference: RefName,
     pub(crate) principal: PrincipalId,
-    pub(crate) metadata: MergeMetadata,
-    pub(crate) profile: MergeProfile,
-    pub(crate) style: MergeCommitStyle,
+    preparation: Preparation,
+}
+
+#[derive(Clone, Debug)]
+enum Preparation {
+    Merge {
+        metadata: MergeMetadata,
+        profile: MergeProfile,
+        style: MergeCommitStyle,
+    },
+    Rebase {
+        upstream: GitOid,
+        committer: RebaseCommitter,
+        profile: ReplayProfile,
+        empty_policy: EmptyCommitPolicy,
+    },
 }
 
 pub(crate) fn is_option(name: &str) -> bool {
@@ -28,6 +46,8 @@ pub(crate) fn is_option(name: &str) -> bool {
             | "--merge-message"
             | "--merge-profile"
             | "--merge-method"
+            | "--merge-upstream"
+            | "--merge-empty"
     )
 }
 
@@ -46,6 +66,8 @@ pub(crate) fn server_option(name: &str) -> Option<&'static str> {
         "--workflow-merge-message" => "--merge-message",
         "--workflow-merge-profile" => "--merge-profile",
         "--workflow-merge-method" => "--merge-method",
+        "--workflow-merge-upstream" => "--merge-upstream",
+        "--workflow-merge-empty" => "--merge-empty",
         _ => return None,
     })
 }
@@ -92,44 +114,92 @@ pub(crate) fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, St
     {
         return Err("--merge-timestamp requires a canonical positive Unix timestamp".into());
     }
-    let metadata = MergeMetadata {
-        author: required("--merge-author")?.to_owned(),
-        committer: required("--merge-committer")?.to_owned(),
-        timestamp: timestamp
-            .parse()
-            .map_err(|_| "--merge-timestamp is out of range")?,
-        message: required("--merge-message")?.as_bytes().to_vec(),
-    };
-    metadata
-        .validate()
-        .map_err(|_| "invalid explicit merge author, committer, timestamp or message")?;
-    let profile = match fields.get("--merge-profile").copied().unwrap_or("path") {
-        "path" => MergeProfile::PathMergeV1,
-        "exact-renames" => MergeProfile::ExactRenamesV1,
-        "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
-        "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
-        "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
-        _ => {
-            return Err(
+    let timestamp = timestamp
+        .parse()
+        .map_err(|_| "--merge-timestamp is out of range")?;
+    let preparation = if fields.get("--merge-method") == Some(&"rebase") {
+        if fields.contains_key("--merge-author") || fields.contains_key("--merge-message") {
+            return Err("rebase preserves original authors and messages; omit --merge-author and --merge-message".into());
+        }
+        let committer = RebaseCommitter {
+            identity: required("--merge-committer")?.to_owned(),
+            timestamp,
+        };
+        committer
+            .validate()
+            .map_err(|_| "invalid explicit rebase committer or timestamp")?;
+        let encoded = required("--merge-upstream")?;
+        let format = match encoded.len() {
+            40 => GitHashAlgorithm::Sha1,
+            64 => GitHashAlgorithm::Sha256,
+            _ => return Err("--merge-upstream requires a full native object ID".into()),
+        };
+        let upstream = GitOid::from_hex(format, encoded)
+            .map_err(|_| "--merge-upstream requires a full native object ID")?;
+        if upstream.is_zero() || upstream.to_string() != encoded {
+            return Err("--merge-upstream requires a nonzero lowercase native object ID".into());
+        }
+        let profile = match fields.get("--merge-profile").copied().unwrap_or("path") {
+            "path" => ReplayProfile::PathMergeV1,
+            "exact-renames" => ReplayProfile::ExactRenamesV1,
+            _ => return Err("rebase --merge-profile must be path or exact-renames".into()),
+        };
+        let empty_policy = match required("--merge-empty")? {
+            "stop" => EmptyCommitPolicy::Stop,
+            "drop" => EmptyCommitPolicy::Drop,
+            "keep" => EmptyCommitPolicy::Keep,
+            _ => return Err("--merge-empty must be stop, drop or keep".into()),
+        };
+        Preparation::Rebase {
+            upstream,
+            committer,
+            profile,
+            empty_policy,
+        }
+    } else {
+        if fields.contains_key("--merge-upstream") || fields.contains_key("--merge-empty") {
+            return Err("--merge-upstream and --merge-empty require --merge-method rebase".into());
+        }
+        let metadata = MergeMetadata {
+            author: required("--merge-author")?.to_owned(),
+            committer: required("--merge-committer")?.to_owned(),
+            timestamp,
+            message: required("--merge-message")?.as_bytes().to_vec(),
+        };
+        metadata
+            .validate()
+            .map_err(|_| "invalid explicit merge author, committer, timestamp or message")?;
+        let profile = match fields.get("--merge-profile").copied().unwrap_or("path") {
+            "path" => MergeProfile::PathMergeV1,
+            "exact-renames" => MergeProfile::ExactRenamesV1,
+            "builtin-attributes-v1" => MergeProfile::BuiltinAttributesV1,
+            "recursive-path-merge-v1" => MergeProfile::RecursivePathMergeV1,
+            "compact-path-merge-v1" => MergeProfile::CompactPathMergeV1,
+            _ => {
+                return Err(
                 "--merge-profile must be path, exact-renames, builtin-attributes-v1, recursive-path-merge-v1 or compact-path-merge-v1".into(),
             );
+            }
+        };
+        let style = match fields
+            .get("--merge-method")
+            .copied()
+            .unwrap_or("merge-commit")
+        {
+            "merge-commit" => MergeCommitStyle::TwoParent,
+            "squash" => MergeCommitStyle::Squash,
+            _ => return Err("--merge-method must be merge-commit, squash or rebase".into()),
+        };
+        Preparation::Merge {
+            metadata,
+            profile,
+            style,
         }
-    };
-    let style = match fields
-        .get("--merge-method")
-        .copied()
-        .unwrap_or("merge-commit")
-    {
-        "merge-commit" => MergeCommitStyle::TwoParent,
-        "squash" => MergeCommitStyle::Squash,
-        _ => return Err("--merge-method must be merge-commit or squash".into()),
     };
     Ok(Some(Options {
         reference,
         principal,
-        metadata,
-        profile,
-        style,
+        preparation,
     }))
 }
 
@@ -154,6 +224,52 @@ fn decode_ref(value: &str) -> Result<Vec<u8>, String> {
 }
 
 impl Options {
+    pub(crate) const fn is_rebase(&self) -> bool {
+        matches!(self.preparation, Preparation::Rebase { .. })
+    }
+
+    pub(crate) fn validate_format(&self, format: GitHashAlgorithm) -> Result<(), String> {
+        if let Preparation::Rebase { upstream, .. } = &self.preparation
+            && upstream.algorithm() != format
+        {
+            return Err(
+                "rebase upstream must use the watched repository's native hash format".into(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn metadata(&self) -> Option<&MergeMetadata> {
+        match &self.preparation {
+            Preparation::Merge { metadata, .. } => Some(metadata),
+            Preparation::Rebase { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn style(&self) -> Option<MergeCommitStyle> {
+        match &self.preparation {
+            Preparation::Merge { style, .. } => Some(*style),
+            Preparation::Rebase { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn profile(&self) -> MergeProfile {
+        match &self.preparation {
+            Preparation::Merge { profile, .. } => *profile,
+            Preparation::Rebase {
+                profile: ReplayProfile::PathMergeV1,
+                ..
+            } => MergeProfile::PathMergeV1,
+            Preparation::Rebase {
+                profile: ReplayProfile::ExactRenamesV1,
+                ..
+            } => MergeProfile::ExactRenamesV1,
+        }
+    }
+
     pub(crate) fn validate_queue_selection(
         &self,
         target: &RefName,
@@ -174,6 +290,11 @@ impl Options {
         pull_request: Option<u64>,
         incarnation_pinned: bool,
     ) -> Result<(), String> {
+        if self.is_rebase() {
+            return Err(
+                "rebase candidate watching requires an exact --merge-queue selection".into(),
+            );
+        }
         if pull_request.is_none() {
             return Err("merge-candidate watch requires a native --pull-request selection".into());
         }
@@ -190,13 +311,32 @@ impl Options {
     pub(crate) fn node_config(
         &self,
     ) -> Result<fgit_node::workflow_watch::PullRequestMergeWatchConfig, String> {
-        fgit_node::workflow_watch::PullRequestMergeWatchConfig::try_new(
-            self.reference.clone(),
-            self.principal,
-            self.metadata.clone(),
-            self.profile,
-            self.style,
-        )
+        match &self.preparation {
+            Preparation::Merge {
+                metadata,
+                profile,
+                style,
+            } => fgit_node::workflow_watch::PullRequestMergeWatchConfig::try_new(
+                self.reference.clone(),
+                self.principal,
+                metadata.clone(),
+                *profile,
+                *style,
+            ),
+            Preparation::Rebase {
+                upstream,
+                committer,
+                profile,
+                empty_policy,
+            } => fgit_node::workflow_watch::PullRequestMergeWatchConfig::try_new_rebase(
+                self.reference.clone(),
+                self.principal,
+                *upstream,
+                committer.clone(),
+                *profile,
+                *empty_policy,
+            ),
+        }
         .map_err(|error| error.to_string())
     }
 }
@@ -219,19 +359,27 @@ mod tests {
     #[test]
     fn identity_is_explicit_and_preserves_exact_message_and_method() {
         let parsed = parse(&fields()).unwrap().unwrap();
-        assert_eq!(parsed.metadata.message, b"Test the exact candidate\n");
-        assert_eq!(parsed.metadata.timestamp, 1_700_000_000);
-        assert_eq!(parsed.profile, MergeProfile::PathMergeV1);
-        assert_eq!(parsed.style, MergeCommitStyle::TwoParent);
+        assert_eq!(
+            parsed.metadata().unwrap().message,
+            b"Test the exact candidate\n"
+        );
+        assert_eq!(parsed.metadata().unwrap().timestamp, 1_700_000_000);
+        assert_eq!(parsed.profile(), MergeProfile::PathMergeV1);
+        assert_eq!(parsed.style().unwrap(), MergeCommitStyle::TwoParent);
         let mut selected = fields();
         selected.insert("--merge-profile", "exact-renames");
         selected.insert("--merge-method", "squash");
         let parsed = parse(&selected).unwrap().unwrap();
-        assert_eq!(parsed.profile, MergeProfile::ExactRenamesV1);
-        assert_eq!(parsed.style, MergeCommitStyle::Squash);
+        assert_eq!(parsed.profile(), MergeProfile::ExactRenamesV1);
+        assert_eq!(parsed.style().unwrap(), MergeCommitStyle::Squash);
         selected.insert("--merge-message", "--merge-method");
         assert_eq!(
-            parse(&selected).unwrap().unwrap().metadata.message,
+            parse(&selected)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             b"--merge-method"
         );
     }
@@ -242,13 +390,13 @@ mod tests {
         let mut selected = fields();
         selected.insert("--merge-profile", "builtin-attributes-v1");
         let parsed = parse(&selected).unwrap().unwrap();
-        assert_eq!(parsed.profile, MergeProfile::BuiltinAttributesV1);
+        assert_eq!(parsed.profile(), MergeProfile::BuiltinAttributesV1);
         assert_eq!(parsed.reference, baseline.reference);
         assert_eq!(parsed.principal, baseline.principal);
-        assert_eq!(parsed.metadata, baseline.metadata);
-        assert_eq!(parsed.style, baseline.style);
+        assert_eq!(parsed.metadata().unwrap(), baseline.metadata().unwrap());
+        assert_eq!(parsed.style().unwrap(), baseline.style().unwrap());
         #[cfg(target_os = "linux")]
-        assert_eq!(parsed.node_config().unwrap().profile(), parsed.profile);
+        assert_eq!(parsed.node_config().unwrap().profile(), parsed.profile());
     }
 
     #[test]
@@ -264,13 +412,13 @@ mod tests {
             let mut selected = fields();
             selected.insert("--merge-profile", name);
             let parsed = parse(&selected).unwrap().unwrap();
-            assert_eq!(parsed.profile, profile);
+            assert_eq!(parsed.profile(), profile);
             assert_eq!(parsed.reference, baseline.reference);
             assert_eq!(parsed.principal, baseline.principal);
-            assert_eq!(parsed.metadata, baseline.metadata);
-            assert_eq!(parsed.style, baseline.style);
+            assert_eq!(parsed.metadata().unwrap(), baseline.metadata().unwrap());
+            assert_eq!(parsed.style().unwrap(), baseline.style().unwrap());
             #[cfg(target_os = "linux")]
-            assert_eq!(parsed.node_config().unwrap().profile(), parsed.profile);
+            assert_eq!(parsed.node_config().unwrap().profile(), parsed.profile());
         }
     }
 
