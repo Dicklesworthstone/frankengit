@@ -646,6 +646,30 @@ impl LocalFilesystemFabric {
         bounded_read::read(path, self.max_stored_object_bytes)
     }
 
+    /// Reads and authenticates a manifest under a caller's narrower byte and
+    /// collection bounds. The byte limit is enforced before buffering the
+    /// file; it cannot expand the fabric's own stored-object limit.
+    pub fn read_manifest_bounded(
+        &self,
+        identity: SegmentManifestId,
+        maximum_bytes: u64,
+        limits: &crate::fabric::ManifestLimits,
+    ) -> Result<SegmentManifest, StoreRefusal> {
+        let bytes = bounded_read::read(
+            &self.manifest_path(identity),
+            maximum_bytes.min(self.max_stored_object_bytes),
+        )?;
+        let fabric_limits = self.envelope_limits_to_manifest_limits();
+        let limits = crate::fabric::ManifestLimits {
+            max_namespace_bytes: limits
+                .max_namespace_bytes
+                .min(fabric_limits.max_namespace_bytes),
+            max_entries: limits.max_entries.min(fabric_limits.max_entries),
+            max_placements: limits.max_placements.min(fabric_limits.max_placements),
+        };
+        SegmentManifest::decode_verified(&bytes, identity, &limits)
+    }
+
     fn fresh_stage(&self) -> Result<StageFile, StoreRefusal> {
         let directory = self.staging_dir();
         self.create_directory(&directory)?;
@@ -2279,14 +2303,74 @@ mod tests {
                 .expect("manifest identity must verify"),
             manifest
         );
+        let encoded_length = manifest.encode().unwrap().len() as u64;
+        let tight = crate::fabric::ManifestLimits {
+            max_namespace_bytes: manifest.namespace().len(),
+            max_entries: 1,
+            max_placements: 0,
+        };
+        assert_eq!(
+            fabric
+                .read_manifest_bounded(identity, encoded_length, &tight)
+                .unwrap(),
+            manifest
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(identity, encoded_length - 1, &tight),
+            Err(StoreRefusal::StoredObjectTooLarge {
+                offered: encoded_length,
+                maximum: encoded_length - 1,
+            })
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(
+                identity,
+                encoded_length,
+                &crate::fabric::ManifestLimits {
+                    max_entries: 0,
+                    ..tight.clone()
+                }
+            ),
+            Err(StoreRefusal::TooManyEntries)
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(
+                identity,
+                encoded_length,
+                &crate::fabric::ManifestLimits {
+                    max_namespace_bytes: 0,
+                    ..tight.clone()
+                }
+            ),
+            Err(StoreRefusal::NamespaceTooLarge)
+        );
         let path = fabric.manifest_path(identity);
         let mut corrupt = fs::read(&path).expect("stored manifest must be readable in test");
         corrupt[0] ^= 1;
-        fs::write(path, corrupt).expect("test corruption write must succeed");
+        fs::write(&path, corrupt).expect("test corruption write must succeed");
         assert!(matches!(
             fabric.read_manifest(identity),
             Err(StoreRefusal::InvalidMagic | StoreRefusal::ManifestIdentityMismatch)
         ));
+        assert!(matches!(
+            fabric.read_manifest_bounded(identity, encoded_length, &tight),
+            Err(StoreRefusal::InvalidMagic | StoreRefusal::ManifestIdentityMismatch)
+        ));
+        // A caller cannot widen the fabric's configured 4 KiB ceiling. The
+        // sparse file is rejected by metadata before its body is allocated.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(4097)
+            .unwrap();
+        assert_eq!(
+            fabric.read_manifest_bounded(identity, u64::MAX, &tight),
+            Err(StoreRefusal::StoredObjectTooLarge {
+                offered: 4097,
+                maximum: 4096
+            })
+        );
     }
 
     #[test]

@@ -848,13 +848,19 @@ fn raptorq_protect_detects_planted_corruption_repairs_with_erased_symbols_and_re
                 }),
                 &mut || true,
             ))
-            .expect("stale repair returns report with refused repair");
+            .expect_err("a moved head cannot produce a complete current repair report");
+        assert!(matches!(
+            stale_repair,
+            StorageMaintenanceRefusal::StaleAuthorityBasis { expected, current }
+                if expected == protected.authority_head && current != expected
+        ));
         assert!(
-            stale_repair.health.repairs_refused >= 1,
-            "stale-authority repair must be refused when head moved before revalidate"
+            fs::read_to_string(node.maintenance_root().join("health.log"))
+                .unwrap()
+                .contains("AuthorityHeadMoved")
         );
-        assert_eq!(stale_repair.objects_repaired, 0);
         assert!(node.read_git_object(b1).is_err());
+        assert!(node.read_git_object(b2).is_err());
 
         // Also passing old head as --expected-head refuses with StaleAuthorityBasis!
         let stale_pin = node

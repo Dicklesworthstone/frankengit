@@ -39,6 +39,14 @@ As of November 24, a stock Git push can feed an existing pull request, and a pro
 
 Pinned stock Git 2.54.0 also mirrored this project’s 5.35 GB history over raw Git, smart HTTP and SSH at `f5960537`. With the expanded-object limit set to 8,192 MiB, all three transports returned the original pack and all 45,661 object IDs. Each mirror passed strict `fsck`. Raw Git took 80 seconds, smart HTTP 116 seconds and SSH 79 seconds on the Linux test host. The default size limit and a short session deadline each produced an actionable error with both quiet and ordinary clients. [Measured clone costs and flags](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md)
 
+Local RaptorQ repair validates inventories of up to 65,536 entries and then
+loads repair symbols in pages bounded by both target count and decoded bytes.
+It rechecks bundle custody and the selected authority head before returning a
+completed report, including healthy-only walks. `fg repair run` reports inventory
+and peak page allocation counters alongside unresolved repairs. The
+[native repair guide](docs/NATIVE_RAPTORQ_REPAIR.md) explains the bounds,
+cancellation, retry, and the existing 8 KiB protected-source profile.
+
 For source search, `fg search --progressive` and the authenticated HTTP endpoint stream authorized lexical, path and symbol matches first, followed by ranked excerpts from the same snapshot. Clients retain the initial matches when refinement exhausts its budget. See [progressive source context](docs/SOURCE_CONTEXT.md#progressive-ranked-context) for the command, endpoint and response format.
 
 Standalone object proofs are available through authenticated HTTP and MCP for

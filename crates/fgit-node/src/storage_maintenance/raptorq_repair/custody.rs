@@ -21,9 +21,15 @@ use super::StorageMaintenanceRefusal;
 #[cfg(unix)]
 use super::parse_manifest_id_hex;
 
-/// Count unknown names too, so unrelated files cannot cause an unbounded scan.
+/// Complete inventory work bound, including unknown names. Symbol bodies are
+/// loaded independently in bounded pages; this is not a target-payload budget.
 #[cfg(unix)]
-pub(super) const MAX_CUSTODY_ENTRIES: usize = 4096;
+pub(super) const MAX_CUSTODY_ENTRIES: usize = 65_536;
+
+/// Logical metadata allocation bound: allocated entry slots plus filename
+/// capacities. Directory/kernel state and allocator overhead are not RSS claims.
+#[cfg(unix)]
+pub(super) const MAX_CUSTODY_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum FGRQMS01 frame accepted by its decoder plus the custody checksum:
 /// fixed header, 256-byte namespace, 72 bounded symbols and a 32-byte digest.
@@ -40,6 +46,40 @@ pub(super) const MAX_PROTECTED_BUNDLE_BYTES: usize = 8
         * (1 + 4 + 1 + 32 + 2 + MicrosegmentRaptorProfile::SYMBOL_BYTES as usize)
     + 32;
 
+/// Compact descriptor metadata captured only after a complete bounded read.
+/// It detects custody changes; the caller still verifies bytes cryptographically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BundleStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    mode: u32,
+    links: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+}
+
+#[cfg(unix)]
+impl BundleStamp {
+    fn of(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            mode: metadata.mode(),
+            links: metadata.nlink(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ProtectedInventory {
     #[cfg(unix)]
@@ -51,6 +91,8 @@ pub(super) struct ProtectedInventory {
     #[cfg(unix)]
     path: PathBuf,
     entries: Vec<(SegmentManifestId, String)>,
+    scanned_entries: usize,
+    metadata_bytes: usize,
 }
 
 impl ProtectedInventory {
@@ -60,6 +102,23 @@ impl ProtectedInventory {
         path: &Path,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Option<Self>, StorageMaintenanceRefusal> {
+        Self::open_bounded(
+            storage_root,
+            path,
+            MAX_CUSTODY_ENTRIES,
+            MAX_CUSTODY_METADATA_BYTES,
+            live,
+        )
+    }
+
+    #[cfg(unix)]
+    fn open_bounded(
+        storage_root: &Path,
+        path: &Path,
+        maximum_entries: usize,
+        maximum_metadata_bytes: usize,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Self>, StorageMaintenanceRefusal> {
         let Some(directory) = open_directory(storage_root, path, "open_raptorq_custody", live)?
         else {
             return Ok(None);
@@ -67,11 +126,12 @@ impl ProtectedInventory {
         let baseline = directory
             .metadata()
             .map_err(|error| io_refusal("inspect_raptorq_custody", error))?;
-        let mut names = Vec::new();
-        let entries = rustix::fs::Dir::read_from(&directory)
+        let mut entries = Vec::new();
+        let mut name_bytes = 0_usize;
+        let directory_entries = rustix::fs::Dir::read_from(&directory)
             .map_err(|error| io_refusal("inventory_raptorq_bundles", error.into()))?;
         let mut scanned = 0_usize;
-        for entry in entries {
+        for entry in directory_entries {
             check_live(live)?;
             let entry =
                 entry.map_err(|error| io_refusal("inventory_raptorq_bundles", error.into()))?;
@@ -79,11 +139,14 @@ impl ProtectedInventory {
             if matches!(name, b"." | b"..") {
                 continue;
             }
-            if scanned == MAX_CUSTODY_ENTRIES {
+            if scanned == maximum_entries {
                 return Err(io_refusal(
                     "inventory_raptorq_bundles",
-                    invalid(
-                        "repair custody exceeds the 4096-entry inventory limit; no repair was attempted",
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "repair custody exceeds the {maximum_entries}-entry inventory limit; no repair was attempted"
+                        ),
                     ),
                 ));
             }
@@ -95,24 +158,31 @@ impl ProtectedInventory {
                         invalid("invalid repair bundle name"),
                     )
                 })?;
-                names.push(name.to_owned());
+                // Parse before allocating: an owned name is exactly 64 ASCII
+                // hexadecimal digits plus `.rq`. Unknown names consume scan
+                // work, but never grow retained metadata.
+                let stem = name.strip_suffix(".rq").ok_or_else(|| {
+                    io_refusal(
+                        "inventory_raptorq_bundles",
+                        invalid("invalid repair bundle suffix"),
+                    )
+                })?;
+                let identity = parse_manifest_id_hex(stem)?;
+                push_inventory_entry(
+                    &mut entries,
+                    &mut name_bytes,
+                    identity,
+                    name,
+                    maximum_entries,
+                    maximum_metadata_bytes,
+                )?;
             }
         }
         // Enumeration order cannot select the first target or page boundary.
-        // Detect malformed names and aliases before any repair is attempted.
-        names.sort();
-        let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            check_live(live)?;
-            let stem = name.strip_suffix(".rq").ok_or_else(|| {
-                io_refusal(
-                    "inventory_raptorq_bundles",
-                    invalid("invalid repair bundle suffix"),
-                )
-            })?;
-            entries.push((parse_manifest_id_hex(stem)?, name));
-        }
-        entries.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        // In-place sorting needs no second inventory-sized allocation. Detect
+        // aliases across the complete inventory before any repair is attempted.
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        check_live(live)?;
         if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(fgit_repair::ScrubRefusal::DuplicateTarget.into());
         }
@@ -121,7 +191,9 @@ impl ProtectedInventory {
             baseline,
             storage_root: storage_root.to_owned(),
             path: path.to_owned(),
+            metadata_bytes: inventory_metadata_bytes(entries.capacity(), name_bytes)?,
             entries,
+            scanned_entries: scanned,
         };
         inventory.verify_unchanged(live)?;
         Ok(Some(inventory))
@@ -140,16 +212,24 @@ impl ProtectedInventory {
         &self.entries
     }
 
-    #[cfg(unix)]
+    pub(super) const fn scanned_entries(&self) -> usize {
+        self.scanned_entries
+    }
+
+    pub(super) const fn metadata_bytes(&self) -> usize {
+        self.metadata_bytes
+    }
+
     pub(super) fn read_bundle(
         &self,
         name: &str,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Vec<u8>, StorageMaintenanceRefusal> {
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-        use std::os::unix::fs::MetadataExt;
+        self.read_bundle_stamped(name, live).map(|(bytes, _)| bytes)
+    }
 
-        check_live(live)?;
+    #[cfg(unix)]
+    fn require_selected_name(&self, name: &str) -> Result<(), StorageMaintenanceRefusal> {
         let stem = name.strip_suffix(".rq").ok_or_else(|| {
             io_refusal(
                 "read_raptorq_bundle",
@@ -166,6 +246,20 @@ impl ProtectedInventory {
                 invalid("repair bundle is outside the selected inventory"),
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn read_bundle_stamped(
+        &self,
+        name: &str,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(Vec<u8>, BundleStamp), StorageMaintenanceRefusal> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+
+        check_live(live)?;
+        self.require_selected_name(name)?;
         let mut file = File::from(
             rustix::fs::openat(
                 &self.directory,
@@ -231,15 +325,72 @@ impl ProtectedInventory {
                 invalid("repair bundle changed during its bounded read"),
             ));
         }
-        Ok(bytes)
+        check_live(live)?;
+        Ok((bytes, BundleStamp::of(&after)))
     }
 
     #[cfg(not(unix))]
-    pub(super) fn read_bundle(
+    pub(super) fn read_bundle_stamped(
         &self,
         _name: &str,
         _live: &mut impl FnMut() -> bool,
-    ) -> Result<Vec<u8>, StorageMaintenanceRefusal> {
+    ) -> Result<(Vec<u8>, BundleStamp), StorageMaintenanceRefusal> {
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn verify_bundle_unchanged(
+        &self,
+        name: &str,
+        expected: &BundleStamp,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+
+        check_live(live)?;
+        self.require_selected_name(name)?;
+        let file = File::from(
+            rustix::fs::openat(
+                &self.directory,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|error| io_refusal("inspect_raptorq_bundle", error.into()))?,
+        );
+        let before = file
+            .metadata()
+            .map_err(|error| io_refusal("inspect_raptorq_bundle", error))?;
+        check_live(live)?;
+        let named = rustix::fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| io_refusal("inspect_raptorq_bundle", error.into()))?;
+        let after = file
+            .metadata()
+            .map_err(|error| io_refusal("inspect_raptorq_bundle", error))?;
+        if !after.is_file()
+            || after.nlink() != 1
+            || BundleStamp::of(&before) != *expected
+            || !same_metadata(&before, &after)
+            || !super::super::local_io::same_file_identity(&named, &after)
+            || named.st_nlink != 1
+            || FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
+        {
+            return Err(io_refusal(
+                "inspect_raptorq_bundle",
+                invalid("repair bundle changed after preflight; retry the complete walk"),
+            ));
+        }
+        check_live(live)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn verify_bundle_unchanged(
+        &self,
+        _name: &str,
+        _expected: &BundleStamp,
+        _live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
         Err(unsupported())
     }
 
@@ -288,6 +439,76 @@ impl ProtectedInventory {
     ) -> Result<(), StorageMaintenanceRefusal> {
         Err(unsupported())
     }
+}
+
+#[cfg(unix)]
+fn inventory_metadata_bytes(
+    capacity: usize,
+    name_bytes: usize,
+) -> Result<usize, StorageMaintenanceRefusal> {
+    capacity
+        .checked_mul(std::mem::size_of::<(SegmentManifestId, String)>())
+        .and_then(|entry_bytes| entry_bytes.checked_add(name_bytes))
+        .ok_or_else(metadata_limit)
+}
+
+#[cfg(unix)]
+fn push_inventory_entry(
+    entries: &mut Vec<(SegmentManifestId, String)>,
+    name_bytes: &mut usize,
+    identity: SegmentManifestId,
+    name: &str,
+    maximum_entries: usize,
+    maximum_metadata_bytes: usize,
+) -> Result<(), StorageMaintenanceRefusal> {
+    let required_entries = entries.len().checked_add(1).ok_or_else(metadata_limit)?;
+    let next_name_bytes = name_bytes
+        .checked_add(name.len())
+        .ok_or_else(metadata_limit)?;
+    let available_entry_bytes = maximum_metadata_bytes
+        .checked_sub(next_name_bytes)
+        .ok_or_else(metadata_limit)?;
+    let maximum_capacity = maximum_entries
+        .min(available_entry_bytes / std::mem::size_of::<(SegmentManifestId, String)>());
+    if required_entries > maximum_capacity || entries.capacity() > maximum_capacity {
+        return Err(metadata_limit());
+    }
+    if required_entries > entries.capacity() {
+        // Reserve geometrically, but charge capacity rather than length and
+        // clamp before allocation. Vec::push must never select an unbudgeted
+        // doubling on its own.
+        let capacity = entries
+            .capacity()
+            .max(1)
+            .saturating_mul(2)
+            .max(required_entries)
+            .min(maximum_capacity);
+        entries
+            .try_reserve_exact(capacity - entries.len())
+            .map_err(|error| io_refusal("allocate_raptorq_inventory", io::Error::other(error)))?;
+    }
+    let mut owned_name = String::new();
+    owned_name
+        .try_reserve_exact(name.len())
+        .map_err(|error| io_refusal("allocate_raptorq_inventory", io::Error::other(error)))?;
+    owned_name.push_str(name);
+    let next_name_bytes = name_bytes
+        .checked_add(owned_name.capacity())
+        .ok_or_else(metadata_limit)?;
+    if inventory_metadata_bytes(entries.capacity(), next_name_bytes)? > maximum_metadata_bytes {
+        return Err(metadata_limit());
+    }
+    entries.push((identity, owned_name));
+    *name_bytes = next_name_bytes;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn metadata_limit() -> StorageMaintenanceRefusal {
+    io_refusal(
+        "inventory_raptorq_bundles",
+        invalid("repair custody exceeds its metadata byte budget; no repair was attempted"),
+    )
 }
 
 #[cfg(unix)]

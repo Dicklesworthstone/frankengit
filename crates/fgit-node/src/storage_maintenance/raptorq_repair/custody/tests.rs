@@ -109,20 +109,134 @@ fn full_inventory_boundary_preserves_permitted_twin_and_never_returns_a_prefix()
     let scratch = Scratch::new();
     fs::create_dir_all(scratch.custody()).unwrap();
     fs::write(scratch.custody().join(name(1)), b"selected").unwrap();
-    for ordinal in 1..MAX_CUSTODY_ENTRIES {
+    let maximum_entries = 16;
+    for ordinal in 1..maximum_entries {
         fs::write(scratch.custody().join(format!("unknown-{ordinal}")), []).unwrap();
     }
-    assert_eq!(scratch.inventory().entries().len(), 1);
+    let inventory = || {
+        ProtectedInventory::open_bounded(
+            &scratch.0,
+            &scratch.custody(),
+            maximum_entries,
+            MAX_CUSTODY_METADATA_BYTES,
+            &mut || true,
+        )
+    };
+    let complete = inventory().unwrap().unwrap();
+    assert_eq!(complete.entries().len(), 1);
+    assert_eq!(complete.scanned_entries(), maximum_entries);
     fs::write(scratch.custody().join("one-entry-too-many"), []).unwrap();
     assert!(matches!(
-        ProtectedInventory::open(&scratch.0, &scratch.custody(), &mut || true),
+        inventory(),
         Err(StorageMaintenanceRefusal::Io {
             operation: "inventory_raptorq_bundles",
             ..
         })
     ));
     fs::remove_file(scratch.custody().join("one-entry-too-many")).unwrap();
-    assert_eq!(scratch.inventory().entries().len(), 1);
+    assert_eq!(inventory().unwrap().unwrap().entries().len(), 1);
+}
+
+#[test]
+fn more_than_4096_real_bundles_have_a_complete_ordered_bounded_inventory() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.custody()).unwrap();
+    let count = 4097;
+    for ordinal in (1..=count).rev() {
+        fs::write(scratch.custody().join(name(ordinal)), ordinal.to_le_bytes()).unwrap();
+    }
+    fs::write(scratch.custody().join("unowned"), []).unwrap();
+    let inventory = scratch.inventory();
+    assert_eq!(inventory.entries().len(), count);
+    assert_eq!(inventory.scanned_entries(), count + 1);
+    assert!(inventory.scanned_entries() < MAX_CUSTODY_ENTRIES);
+    assert!(inventory.metadata_bytes() <= MAX_CUSTODY_METADATA_BYTES);
+    assert_eq!(
+        inventory.metadata_bytes(),
+        inventory.entries.capacity() * std::mem::size_of::<(SegmentManifestId, String)>()
+            + inventory
+                .entries
+                .iter()
+                .map(|entry| entry.1.capacity())
+                .sum::<usize>()
+    );
+    assert!(
+        inventory
+            .entries()
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0)
+    );
+    assert_eq!(inventory.entries()[0].1, name(1));
+    assert_eq!(inventory.entries()[count - 1].1, name(count));
+    assert_eq!(
+        inventory.read_bundle(&name(1), &mut || true).unwrap(),
+        1_usize.to_le_bytes()
+    );
+    assert_eq!(
+        inventory.read_bundle(&name(count), &mut || true).unwrap(),
+        count.to_le_bytes()
+    );
+    inventory.verify_unchanged(&mut || true).unwrap();
+
+    // A malformed late name must invalidate the complete walk, rather than be
+    // hidden by the old 4096 boundary or a page size.
+    fs::write(scratch.custody().join("invalid-late.rq"), []).unwrap();
+    assert!(matches!(
+        ProtectedInventory::open(&scratch.0, &scratch.custody(), &mut || true),
+        Err(StorageMaintenanceRefusal::InvalidQuery(_))
+    ));
+    fs::remove_file(scratch.custody().join("invalid-late.rq")).unwrap();
+    fs::write(scratch.custody().join(format!("{:064X}.rq", 0xab)), []).unwrap();
+    assert!(matches!(
+        ProtectedInventory::open(&scratch.0, &scratch.custody(), &mut || true),
+        Err(StorageMaintenanceRefusal::Scrub(
+            fgit_repair::ScrubRefusal::DuplicateTarget
+        ))
+    ));
+}
+
+#[test]
+fn metadata_budget_counts_allocated_capacity_and_refuses_before_returning_a_prefix() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.custody()).unwrap();
+    fs::write(scratch.custody().join(name(1)), []).unwrap();
+    let exact = std::mem::size_of::<(SegmentManifestId, String)>() + name(1).len();
+    let inventory =
+        ProtectedInventory::open_bounded(&scratch.0, &scratch.custody(), 1, exact, &mut || true)
+            .unwrap()
+            .unwrap();
+    assert_eq!(inventory.metadata_bytes(), exact);
+    assert!(matches!(
+        ProtectedInventory::open_bounded(&scratch.0, &scratch.custody(), 1, exact - 1, &mut || {
+            true
+        },),
+        Err(StorageMaintenanceRefusal::Io {
+            operation: "inventory_raptorq_bundles",
+            ..
+        })
+    ));
+    for ordinal in [2, 3] {
+        fs::write(scratch.custody().join(name(ordinal)), []).unwrap();
+    }
+    let inventory = scratch.inventory();
+    assert!(inventory.entries.capacity() > inventory.entries().len());
+    assert_eq!(
+        inventory.metadata_bytes(),
+        inventory.entries.capacity() * std::mem::size_of::<(SegmentManifestId, String)>()
+            + inventory
+                .entries
+                .iter()
+                .map(|entry| entry.1.capacity())
+                .sum::<usize>()
+    );
+    assert!(matches!(
+        ProtectedInventory::open_bounded(&scratch.0, &scratch.custody(), 3, exact, &mut || true,),
+        Err(StorageMaintenanceRefusal::Io {
+            operation: "inventory_raptorq_bundles",
+            ..
+        })
+    ));
+    assert_eq!(scratch.inventory().entries().len(), 3);
 }
 
 #[test]
@@ -224,6 +338,115 @@ fn changed_files_and_directories_refuse_even_when_replacement_bytes_match() {
             .unwrap(),
         b"original"
     );
+}
+
+#[test]
+fn a_preflight_stamp_detects_later_in_place_changes_without_a_directory_change() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.custody()).unwrap();
+    let path = scratch.custody().join(name(1));
+    fs::write(&path, b"original").unwrap();
+    let inventory = scratch.inventory();
+    let (bytes, stamp) = inventory
+        .read_bundle_stamped(&name(1), &mut || true)
+        .unwrap();
+    assert_eq!(bytes, b"original");
+    inventory
+        .verify_bundle_unchanged(&name(1), &stamp, &mut || true)
+        .unwrap();
+    assert_eq!(
+        inventory
+            .read_bundle_stamped(&name(1), &mut || true)
+            .unwrap()
+            .1,
+        stamp
+    );
+
+    // The directory remains the same. Change bytes in the existing inode and
+    // give mtime a deterministic distinct value, without relying on clock ticks.
+    fs::write(&path, b"replaced").unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+    inventory.verify_unchanged(&mut || true).unwrap();
+    assert!(matches!(
+        inventory.verify_bundle_unchanged(&name(1), &stamp, &mut || true),
+        Err(StorageMaintenanceRefusal::Io {
+            operation: "inspect_raptorq_bundle",
+            ..
+        })
+    ));
+    let (bytes, fresh) = inventory
+        .read_bundle_stamped(&name(1), &mut || true)
+        .unwrap();
+    assert_eq!(bytes, b"replaced");
+    assert_ne!(fresh, stamp);
+    inventory
+        .verify_bundle_unchanged(&name(1), &fresh, &mut || true)
+        .unwrap();
+}
+
+#[test]
+fn stamp_verification_rejects_wrong_membership_replacement_and_mid_check_mutation() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.custody()).unwrap();
+    let path = scratch.custody().join(name(1));
+    fs::write(&path, b"original").unwrap();
+    fs::write(scratch.custody().join(name(2)), b"original").unwrap();
+    let inventory = scratch.inventory();
+    let (_, stamp) = inventory
+        .read_bundle_stamped(&name(1), &mut || true)
+        .unwrap();
+    assert!(
+        inventory
+            .verify_bundle_unchanged(&name(2), &stamp, &mut || true)
+            .is_err()
+    );
+    assert!(
+        inventory
+            .verify_bundle_unchanged(&name(3), &stamp, &mut || true)
+            .is_err()
+    );
+    let mut calls = 0;
+    assert!(
+        inventory
+            .verify_bundle_unchanged(&name(1), &stamp, &mut || {
+                calls += 1;
+                if calls == 2 {
+                    fs::write(&path, b"longer replacement").unwrap();
+                }
+                true
+            })
+            .is_err()
+    );
+
+    let (_, fresh) = inventory
+        .read_bundle_stamped(&name(1), &mut || true)
+        .unwrap();
+    fs::rename(&path, scratch.0.join("old-bundle")).unwrap();
+    fs::write(&path, b"longer replacement").unwrap();
+    assert!(
+        inventory
+            .verify_bundle_unchanged(&name(1), &fresh, &mut || true)
+            .is_err()
+    );
+    let fresh_inventory = scratch.inventory();
+    let (_, fresh_stamp) = fresh_inventory
+        .read_bundle_stamped(&name(1), &mut || true)
+        .unwrap();
+    fresh_inventory
+        .verify_bundle_unchanged(&name(1), &fresh_stamp, &mut || true)
+        .unwrap();
+    assert!(matches!(
+        fresh_inventory.verify_bundle_unchanged(&name(1), &fresh_stamp, &mut || false),
+        Err(StorageMaintenanceRefusal::Cancelled)
+    ));
 }
 
 #[test]

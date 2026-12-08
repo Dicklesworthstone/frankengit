@@ -40,6 +40,9 @@ usage: fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
 `run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
 default). Pass --apply to restore damaged/missing objects only after verifying
 original commitments and revalidating the current RepositoryAuthorityHead.
+Repair validates the complete inventory (at most 65536 entries), then loads
+at most 512 targets and 8 MiB of decoded target storage per page. --max-targets
+is an additional upper bound. A moved head or changed custody refuses success.
 Exit 0: clean/repaired; 3: suspect targets remain or dry-run repairable; 2: error.";
 
 const COMPACT_USAGE: &str =
@@ -319,16 +322,23 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"inventory_entries\":{},\"inventory_metadata_bytes\":{},\"peak_loaded_targets\":{},\"peak_loaded_bundle_bytes\":{},\"peak_loaded_target_bytes\":{},\"scrub_pages\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"repairs_deferred\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
         report.apply,
         report.targets_loaded,
+        report.inventory_entries,
+        report.inventory_metadata_bytes,
+        report.peak_loaded_targets,
+        report.peak_loaded_bundle_bytes,
+        report.peak_loaded_target_bytes,
+        report.scrub_pages.len(),
         report.health.checked_targets,
         report.health.suspect_targets,
         report.health.repairs_published,
         report.health.repairs_refused,
+        report.health.repairs_deferred,
         report.objects_repaired,
         report.dry_run_repairable_targets,
         close.is_none(),
