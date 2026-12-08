@@ -92,8 +92,7 @@ export class QueueClient {
     if (checked.reply.found !== (response.status === 200)) fail('PR presence and HTTP status disagree.');
     this.#scope = checked.binding; return checked;
   }
-  #validateObserved(number, action, fields) {
-    const observed = this.#observed.get(number)?.row;
+  #validateObserved(number, action, fields, observed = this.#observed.get(number)?.row) {
     const exact = observed && observed.version === fields.expected_version && observed.target_ref_hex === fields.target_ref_hex;
     if ((action === 'reorder' || isQueueCandidate(action)) && !exact) fail('Read the exact queue version before reordering or preparing its candidate.');
     if (!exact) return;
@@ -105,6 +104,12 @@ export class QueueClient {
       if (!first || first.pull_request !== fields.pull_request || first.source_ref_hex !== fields.source_ref_hex ||
           first.head_tip.replace(/^sha(?:1|256):/, '') !== fields.expected_source_tip) fail('Landing must retain the selected queue head and its exact source.');
     }
+  }
+  async #confirmQueueAt(number, action, fields, observedHead, head, check) {
+    if (head === observedHead) return;
+    const refreshed = await this.show(number, head);
+    check();
+    this.#validateObserved(number, action, fields, refreshed.reply.queue);
   }
   async prepareCandidate(number, fields, metadata) {
     const scope = this.#selected();
@@ -120,7 +125,14 @@ export class QueueClient {
         check();
         const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
         artifact = result.artifact; check();
-        if (artifact) await this.#inspectCandidate(artifact, result.metadata, queueHead, check);
+        // Merge and squash preparation select the queue and PR together. The
+        // PR rebase endpoint selects only the PR, so pair it with a queue read
+        // if unrelated repository activity moved the snapshot since selection.
+        if (request.method === 'rebase') {
+          await this.#confirmQueueAt(number, request.action, request.fields, queueHead, result.head, check);
+          check();
+        }
+        if (artifact) await this.#inspectCandidate(artifact, result.metadata, result.head, check);
         return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
       } finally {
         if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
@@ -132,7 +144,9 @@ export class QueueClient {
     const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
     check();
     const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
-    artifact.metadata = copy(metadata); artifact.inspection = copy(inspected.reply); artifact.queueHead = queueHead;
+    await this.#confirmQueueAt(artifact.queue, queueCandidateAction(artifact.method), artifact.queueFields, queueHead, inspected.head, check);
+    check();
+    artifact.metadata = copy(metadata); artifact.inspection = copy(inspected.reply); artifact.queueHead = inspected.head;
     this.#artifact = artifact;
     return inspected;
   }

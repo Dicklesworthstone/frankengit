@@ -99,7 +99,7 @@
             <p>The source suffix is replayed in order onto the exact target. Original authors and messages are retained; the committer and timestamp above apply to rewritten commits. Every rewritten commit and intermediate change is inspected.</p>
           </fieldset>
           <button id="candidate-prepare" type="button">Prepare and inspect complete candidate</button>
-          <p class="hint">Preparation requires independent repository read, PR-read and queue-read grants. The browser retains the selected queue version and head alongside the exact PR refs, tips and policy epoch. Rebase preparation verifies the PR subject; queue membership is checked again at landing. Preparation creates no transaction and grants no landing permission. Conflicts and empty stops expose no publishable candidate.</p>
+          <p class="hint">Preparation requires independent repository read, PR-read and queue-read grants. The browser retains the selected queue version and head alongside the exact PR refs, tips and policy epoch. If rebase preparation or candidate inspection observes a later snapshot, the browser checks queue membership at that snapshot. Landing rechecks the original guards. Preparation creates no transaction and grants no landing permission. Conflicts and empty stops expose no publishable candidate.</p>
         </fieldset>
         <button id="prepare" type="submit">Prepare exact request — do not send</button>
       </form>

@@ -74,9 +74,12 @@ commit-body hash, the selected method's parent shape, direct target-to-candidate
 comparison, every changed path, and every text-hunk span. A squash candidate
 must have exactly the target parent; a merge commit must have the ordered target
 and source parents. A different method or parent shape cannot substitute for the
-selected candidate. A later inspection
-snapshot is allowed when that exact subject remains unchanged; it never
-refreshes the original queue guards. The page displays every returned changed
+selected candidate. When inspection advances to a later repository snapshot,
+the browser reads the queue at that exact snapshot and checks the original
+queue version, target branch and first entry again. Rebase preparation uses
+the PR endpoint and performs the same check when its snapshot advances.
+Unrelated repository writes can proceed. A changed queue requires a fresh
+selection before the candidate can be exported or staged. The page displays every returned changed
 path and hunk using literal text. Binary changes retain exact object identities
 and sizes; the native report excludes their object bodies.
 

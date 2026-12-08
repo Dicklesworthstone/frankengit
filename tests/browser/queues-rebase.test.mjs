@@ -15,7 +15,7 @@ const href = 'https://forge.example/team/repo.git/ui/queues/';
 function harness(f = queueRebaseFixture(), respond = () => null) {
   const calls = []; let client;
   const fetchImpl = async (url, options) => {
-    const call = { path: new URL(url).pathname, ...options }; calls.push(call);
+    const call = { path: new URL(url).pathname, query: new URL(url).searchParams, ...options }; calls.push(call);
     const response = await respond(call, client); if (response != null) return response;
     if (call.path.endsWith('/queues')) return json(f.page);
     if (call.path.endsWith('/prepare-rebase')) return f.prepared();
@@ -204,4 +204,36 @@ test('queue rebase transport grants only read-only prepare/inspect and explicit 
   await transport.request('queues/7/land-rebase', { ...inspection, key: 'original-rebase-key', read: false, statuses: [200, 409] });
   assert.equal(calls.length, 2); assert.equal(calls[0].options.headers['Idempotency-Key'], undefined);
   assert.equal(calls[1].options.headers['Idempotency-Key'], 'original-rebase-key');
+});
+
+test('queue membership follows the preparation and inspection snapshots even when the PR is unchanged', async () => {
+  const atPreparation = `alg:1:${'e'.repeat(64)}`, atInspection = `alg:1:${'d'.repeat(64)}`;
+  for (const change of ['unrelated', 'dequeued during preparation', 'dequeued during inspection']) {
+    const f = queueRebaseFixture(), checks = [];
+    const h = harness(f, call => {
+      if (call.path.endsWith('/prepare-rebase')) return f.prepared({ ...f.metadata, snapshot_token: atPreparation });
+      if (call.path.endsWith('/inspect-rebase')) return json({ ...f.inspection, snapshot_token: atInspection });
+      if (!call.path.endsWith('/queues/7')) return null;
+      const pin = call.query.get('expected_head');
+      assert.ok([atPreparation, atInspection].includes(pin)); checks.push(pin);
+      const moved = (change === 'dequeued during preparation' && pin === atPreparation) ||
+        (change === 'dequeued during inspection' && pin === atInspection);
+      const queue = moved ? { ...f.queue, entries: [], order: [], version: f.queue.version + 1 } : f.queue;
+      return json({ ...f.show, snapshot_token: pin, version: queue.version, queue });
+    });
+    await h.connect();
+    if (change === 'unrelated') {
+      const result = await h.prepare();
+      assert.deepEqual(checks, [atPreparation, atInspection]);
+      assert.equal(result.candidate.queue_snapshot, atInspection);
+      assert.equal((await h.stage()).action, 'land-rebase');
+    } else {
+      await assert.rejects(h.prepare(), /exact queue version/);
+      assert.deepEqual(checks, change.endsWith('preparation') ? [atPreparation] : [atPreparation, atInspection]);
+      assert.equal(h.client.candidateReady, false);
+      assert.equal(h.client.pending, null);
+      assert.throws(() => h.client.exportReviewCandidate());
+    }
+    assert.ok(h.calls.every(call => !call.path.endsWith('/land-rebase')));
+  }
 });
