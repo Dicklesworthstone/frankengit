@@ -33,10 +33,16 @@ impl Row {
             if snapshot.assignment() != expected {
                 return Err(NativeTaskRefusal::Binding);
             }
-        } else if snapshot.phase() == TaskPhase::Open
-            && snapshot.assignment() != TaskProjectionAssignment::Unassigned
-        {
-            return Err(NativeTaskRefusal::Binding);
+        } else {
+            let valid = match snapshot.assignment() {
+                TaskProjectionAssignment::Unassigned => snapshot.phase() != TaskPhase::InProgress,
+                TaskProjectionAssignment::Assigned { .. } => {
+                    matches!(snapshot.phase(), TaskPhase::InProgress | TaskPhase::Rework)
+                }
+            };
+            if !valid {
+                return Err(NativeTaskRefusal::Binding);
+            }
         }
         Ok(Self {
             generation: *snapshot.generation(),

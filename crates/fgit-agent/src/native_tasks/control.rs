@@ -304,8 +304,14 @@ impl NativeTaskStore<'_> {
         let control = self.checked_control(request, run)?;
         self.verify_prefix(request.claimed_position)?;
         let claimed = Row::from_snapshot(control.application.snapshot())?;
-        let index = usize::try_from(request.claimed_position.entries - 1)
-            .map_err(|_| NativeTaskRefusal::Limit)?;
+        let index = usize::try_from(
+            request
+                .claimed_position
+                .entries
+                .checked_sub(1)
+                .ok_or(NativeTaskRefusal::Binding)?,
+        )
+        .map_err(|_| NativeTaskRefusal::Limit)?;
         let original = self.entries.get(index).ok_or(NativeTaskRefusal::Anchor)?;
         if original.kind != EntryKind::Standard
             || original.envelope != request.envelope

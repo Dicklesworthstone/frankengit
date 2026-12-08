@@ -330,21 +330,31 @@ fn perform(
                             expected_run,
                         ))
                         .map_err(|error| error.to_string())?;
-                    current_source(node, request, clock, &restored)?;
                     let restored_authority = restored
                         .authority_read_receipt()
                         .ok_or("restored receiver run lacks authority receipt")?
                         .clone();
+                    if authority.authority_head_id() != restored_authority.authority_head_id()
+                        || authority.authority_head_generation()
+                            != restored_authority.authority_head_generation()
+                        || authority.backend_version_token()
+                            != restored_authority.backend_version_token()
+                    {
+                        return Err(
+                            "repository source head advanced; original scope cannot authorize new work"
+                                .into(),
+                        );
+                    }
+                    let prep_now = clock.now();
                     let requested_expiry = LogicalTime::new(
-                        clock
-                            .now()
-                            .value()
-                            .checked_add(lifetime_secs * 1_000_000_000)
+                        lifetime_secs
+                            .checked_mul(1_000_000_000)
+                            .and_then(|nanos| prep_now.value().checked_add(nanos))
                             .ok_or("run lease expiry overflow")?,
                     );
                     let expiry =
                         LogicalTime::new(requested_expiry.value().min(restored.expiry().value()));
-                    if expiry <= clock.now() {
+                    if expiry <= prep_now {
                         return Err("receiver run has already expired".into());
                     }
                     (restored, restored_authority, expiry)

@@ -288,3 +288,64 @@ fn cross_head_transfer_persists_in_journal_requires_receiver_plan_and_recovers_h
         Err(NativeTaskRefusal::NotObserved)
     ));
 }
+
+#[test]
+fn row_from_snapshot_matches_decode_invariants_for_unleased_states() {
+    use super::super::codec::{Input, Row};
+    use crate::{AuthorityBoundTaskProjectionSnapshot, TaskPhase};
+
+    let f = Fixture::new();
+    let run = f.run(404);
+    let task = crate::WorkTaskId::from_bytes([0x55; 32]);
+    let assigned = TaskProjectionAssignment::assigned(run.run_id(), run.commitment().unwrap());
+
+    // Invalid (InProgress, Unassigned, no lease) must refuse before encoding.
+    let bad_in_progress = AuthorityBoundTaskProjectionSnapshot::observed(
+        &f.authority,
+        task,
+        [0x11; 32],
+        TaskPhase::InProgress,
+        TaskProjectionAssignment::Unassigned,
+        LogicalTime::new(20),
+    )
+    .unwrap();
+    assert_eq!(
+        Row::from_snapshot(&bad_in_progress),
+        Err(NativeTaskRefusal::Binding)
+    );
+
+    // Invalid (VerificationPending, Assigned, no lease) must refuse before encoding.
+    let bad_verification_pending = AuthorityBoundTaskProjectionSnapshot::observed(
+        &f.authority,
+        task,
+        [0x22; 32],
+        TaskPhase::VerificationPending,
+        assigned,
+        LogicalTime::new(20),
+    )
+    .unwrap();
+    assert_eq!(
+        Row::from_snapshot(&bad_verification_pending),
+        Err(NativeTaskRefusal::Binding)
+    );
+
+    // Permitted (InProgress, Assigned, no lease) round-trips cleanly through Row codec.
+    let valid_transferred = AuthorityBoundTaskProjectionSnapshot::observed(
+        &f.authority,
+        task,
+        [0x33; 32],
+        TaskPhase::InProgress,
+        assigned,
+        LogicalTime::new(20),
+    )
+    .unwrap();
+    let row = Row::from_snapshot(&valid_transferred).unwrap();
+    let mut encoded = Vec::new();
+    row.encode(&mut encoded).unwrap();
+    let mut input = Input(&encoded);
+    let decoded = Row::decode(&mut input).unwrap();
+    input.finish().unwrap();
+    assert_eq!(decoded, row);
+    assert_eq!(decoded.assignment, assigned);
+    assert!(decoded.lease.is_none());
+}

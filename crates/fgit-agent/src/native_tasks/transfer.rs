@@ -82,8 +82,14 @@ impl NativeTaskStore<'_> {
 
         let source_control = control::build(source_request, source_run)?;
         let claimed_row = Row::from_snapshot(source_control.application.snapshot())?;
-        let claimed_index = usize::try_from(source_request.claimed_position.entries - 1)
-            .map_err(|_| NativeTaskRefusal::Limit)?;
+        let claimed_index = usize::try_from(
+            source_request
+                .claimed_position
+                .entries
+                .checked_sub(1)
+                .ok_or(NativeTaskRefusal::Binding)?,
+        )
+        .map_err(|_| NativeTaskRefusal::Limit)?;
         let recorded_claim = self
             .entries
             .get(claimed_index)

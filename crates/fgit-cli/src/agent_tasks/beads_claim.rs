@@ -317,9 +317,9 @@ fn prepare_claim(
         .map_err(|error| error.to_string())?;
 
     let expires_at = LogicalTime::new(
-        claimed_at
-            .value()
-            .checked_add(lease_secs.saturating_mul(1_000_000_000))
+        lease_secs
+            .checked_mul(1_000_000_000)
+            .and_then(|nanos| claimed_at.value().checked_add(nanos))
             .ok_or("Beads lease expiry overflow")?,
     );
     let scope = ClassSet::from_classes(&[
@@ -435,15 +435,6 @@ fn claim(
     expected_request: [u8; 32],
     expected_run: [u8; 32],
 ) -> Result<(String, u8), String> {
-    let (stored, run, prepared, canonical_root) = load_and_restore(
-        node,
-        request,
-        clock,
-        options,
-        request_file,
-        expected_request,
-        expected_run,
-    )?;
     let live = || request.is_live();
     let now = || clock.now();
     let mut transport = process::BeadsProcess::open(
@@ -454,6 +445,16 @@ fn claim(
         &now,
     )
     .map_err(|error| format!("Beads process profile refused: {error:?}"))?;
+    let (stored, run, prepared, canonical_root) = load_and_restore(
+        node,
+        request,
+        clock,
+        options,
+        transport.root(),
+        request_file,
+        expected_request,
+        expected_run,
+    )?;
 
     // Check whether the repository authority head is still current. If it
     // advanced, allow idempotent flush-and-confirm ONLY when the Beads DB
@@ -514,15 +515,6 @@ fn reconcile(
     expected_request: [u8; 32],
     expected_run: [u8; 32],
 ) -> Result<(String, u8), String> {
-    let (stored, run, prepared, canonical_root) = load_and_restore(
-        node,
-        request,
-        clock,
-        options,
-        request_file,
-        expected_request,
-        expected_run,
-    )?;
     let live = || request.is_live();
     let now = || clock.now();
     let mut transport = process::BeadsProcess::open(
@@ -533,6 +525,16 @@ fn reconcile(
         &now,
     )
     .map_err(|error| format!("Beads process profile refused: {error:?}"))?;
+    let (stored, run, prepared, canonical_root) = load_and_restore(
+        node,
+        request,
+        clock,
+        options,
+        transport.root(),
+        request_file,
+        expected_request,
+        expected_run,
+    )?;
     let outcome = reconcile_prepared_beads_claim(&mut transport, prepared);
     render_outcome(
         "reconcile",
@@ -550,6 +552,7 @@ fn load_and_restore(
     request: &NodeRequestContext,
     clock: &Clock,
     options: &Options,
+    validated_beads_root: &std::path::Path,
     request_file: &PathBuf,
     expected_request: [u8; 32],
     expected_run: [u8; 32],
@@ -560,10 +563,7 @@ fn load_and_restore(
         return Err("Beads request file differs from --expected-request".into());
     }
     let stored = StoredBeadsRequest::decode(&bytes)?;
-    let canonical_root = options
-        .beads_root
-        .canonicalize()
-        .map_err(|error| format!("cannot canonicalize --beads-root: {error}"))?
+    let canonical_root = validated_beads_root
         .to_str()
         .ok_or("Beads root is not UTF-8")?
         .to_owned();

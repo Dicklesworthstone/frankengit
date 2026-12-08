@@ -1196,6 +1196,40 @@ def run_format(fg: str, br: str, work: Path, fmt: str) -> dict:
         ],
         expect=2,
     )
+    # Conflict twin: re-attempting transfer from the superseded source claim
+    # returns exit 3 (conflict), reports receiver_run_file=null, and writes NO file!
+    conflict_run_file = h.req_dir / "xfer-conflict.run"
+    conflict_xfer = json.loads(
+        h.run_fg(
+            "xfer-conflict-after-claim",
+            [
+                *h.native_base("transfer", n_dir_xfer),
+                "--request-file",
+                str(xfer_src_req),
+                "--expected-request",
+                xfer_src_prep["request"]["request_id"],
+                "--expected-run",
+                xfer_src_prep["request"]["expected_run"],
+                "--allow-operations",
+                "treefs_workspace",
+                "--budget-bytes",
+                "4096",
+                "--budget-cpu-micros",
+                "5000",
+                "--lease-secs",
+                "60",
+                "--receiver-run-file",
+                str(conflict_run_file),
+            ],
+            expect=3,
+        ).stdout
+    )
+    require(
+        conflict_xfer["status"] == "conflict"
+        and conflict_xfer["receiver_run_file"] is None
+        and not conflict_run_file.exists(),
+        "conflicting transfer must exit 3, report receiver_run_file=null, and leave no stray file",
+    )
 
     # =========================================================================
     # AC4: Task writes cannot publish repository authority + real tracker

@@ -113,9 +113,9 @@ pub(super) fn transfer(
     );
 
     let requested_expiry = LogicalTime::new(
-        transferred_at
-            .value()
-            .checked_add(lifetime_secs.saturating_mul(1_000_000_000))
+        lifetime_secs
+            .checked_mul(1_000_000_000)
+            .and_then(|nanos| transferred_at.value().checked_add(nanos))
             .ok_or("receiver run expiry overflow")?,
     );
     // Attenuation: clamp expiry to both the source run and source claim lease
@@ -183,10 +183,7 @@ pub(super) fn transfer(
         )
         .map_err(|error| error.to_string())?;
     report.put("receiver_run", output::run(&receiver_run)?);
-    report.put(
-        "receiver_run_file",
-        text(destination.path().to_string_lossy()),
-    );
+    report.put("receiver_run_file", Value::Null);
     report.put("status", text("transfer_pending"));
 
     // Only persist the receiver run checkpoint when the locked task row still
@@ -194,10 +191,17 @@ pub(super) fn transfer(
     // creation so commit_cross_head_transfer returns a clean Conflict (exit 3)
     // without leaving a stray checkpoint file on disk.
     let current_view = store.view().map_err(|error| error.to_string())?;
-    let will_apply = *current_view.snapshot.generation() == envelope.previous_generation();
+    let will_apply = *current_view.snapshot.generation() == envelope.previous_generation()
+        && current_view.snapshot.lease().is_some();
+    let mut wrote_receiver_file = false;
     if will_apply {
         clock.check(request)?;
         destination.write(&checkpoint_bytes)?;
+        wrote_receiver_file = true;
+        report.put(
+            "receiver_run_file",
+            text(destination.path().to_string_lossy()),
+        );
     }
 
     let outcome = store
@@ -210,6 +214,14 @@ pub(super) fn transfer(
 
     match &outcome.persistence {
         CrossHeadTaskTransferPersistenceOutcome::Persisted(persisted) => {
+            if !wrote_receiver_file {
+                clock.check(request)?;
+                destination.write(&checkpoint_bytes)?;
+                report.put(
+                    "receiver_run_file",
+                    text(destination.path().to_string_lossy()),
+                );
+            }
             let receipt = persisted.receipt();
             report.put(
                 "transfer",
