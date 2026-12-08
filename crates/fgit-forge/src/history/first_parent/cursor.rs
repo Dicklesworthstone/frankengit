@@ -83,11 +83,11 @@ impl FirstParentCursor {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn unhex(value: &str, maximum: usize) -> Result<Vec<u8>, HistoryError> {
+pub(super) fn unhex(value: &str, maximum: usize) -> Result<Vec<u8>, HistoryError> {
     if value.is_empty()
         || value.len() > maximum.saturating_mul(2)
         || !value.len().is_multiple_of(2)

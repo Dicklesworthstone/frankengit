@@ -2,6 +2,8 @@
 //! complete, snapshot-bound results are rendered only after explicit shutdown.
 #[path = "source_history_first_parent.rs"]
 mod first_parent;
+#[path = "source_history_first_parent_message.rs"]
+mod first_parent_message;
 #[path = "source_history_first_parent_path.rs"]
 mod first_parent_path;
 #[cfg(test)]
@@ -9,6 +11,9 @@ mod first_parent_path;
 mod message_tests;
 
 use super::publication_support::quote;
+use fgit_forge::history::first_parent::message::{
+    FirstParentMessageOptions, FirstParentMessagePage,
+};
 use fgit_forge::history::first_parent::path::{FirstParentPathOptions, FirstParentPathPage};
 use fgit_forge::history::first_parent::{FirstParentOptions, FirstParentPage};
 use fgit_forge::history::message::{
@@ -34,7 +39,8 @@ usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   [--limit <1..100>] [--after <offset> --expected-head <snapshot-token>]
 usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   --first-parent [--limit <1..100>] [--cursor <first-parent-cursor>]
-  [--path <raw-path> | --path-hex <hex>]
+  [--path <raw-path> | --path-hex <hex> | --message-contains <literal> | --message-contains-hex <hex>]
+  [--scan-limit <1..4096> (message search)]
 usage: fg blame <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   (--path <raw-path> | --path-hex <hex>) [--line-start <n>] [--line-end <n>]
 
@@ -48,8 +54,8 @@ Log is child-before-parent, with native-ID ties, NOT timestamp order. With a
 path it lists only commits whose exact path entry differs from a parent (or a
 root containing it): unsimplified, all parents kept, no rename inference.
 Message search is case-sensitive byte-exact contains in the message only,
-never regex or author-header search. Filter before paging; total counts matches.
-The 1..4096-byte literal cannot combine with path or first-parent. Every scanned
+never regex or author-header search. Full-DAG results count all matches.
+The 1..4096-byte literal cannot combine with a path filter. Every scanned
 body, including nonmatches and skipped matches, consumes the metadata budget.
 First-parent is explicit: only the prefix through the requested page is read,
 with no total-history count. Cursor binds head/ref/tip; every call revalidates
@@ -57,8 +63,10 @@ from the visible tip. Skipped prefix plus page consume the unchanged limits, so
 later pages can exhaust their budget. With a path, compare only against the
 first parent and bind the exact raw path into a distinct cursor. Path pages
 count matching rows while cursor offsets count evaluated chain positions;
-visited work includes the skipped prefix and comparison lookahead. First-parent
-cannot combine with --after or message search.
+visited work includes the skipped prefix and comparison lookahead. With a message
+filter, --scan-limit bounds newly examined positions per page (default 256); even
+an empty matching page can advance. The cursor binds the exact literal. First-parent
+cannot combine with --after.
 Blame traces exact same-path lines through ALL parents; the first stored parent
 with a matching line wins. No rename/copy guessing or whitespace normalization.
 Line intervals are zero-based and half-open. Raw bytes and commit bodies remain
@@ -82,6 +90,7 @@ enum Query {
     Log(LogOptions),
     FirstParent(FirstParentOptions),
     FirstParentPath(FirstParentPathOptions),
+    FirstParentMessage(FirstParentMessageOptions),
     PathLog(PathLogOptions),
     MessageLog(MessageLogOptions),
     Blame(BlameOptions),
@@ -90,6 +99,7 @@ enum Answer {
     Log(HistoryPage),
     FirstParent(FirstParentPage),
     FirstParentPath(FirstParentPathPage),
+    FirstParentMessage(FirstParentMessagePage),
     Blame(BlameResult),
 }
 
@@ -108,6 +118,17 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.query {
+            Query::FirstParentMessage(query) => node
+                .runtime()
+                .block_on(node.read_first_parent_message_history_in(
+                    &request,
+                    &options.reference,
+                    &Default::default(),
+                    options.head,
+                    query,
+                ))
+                .map(|(head, result)| (head, Answer::FirstParentMessage(result)))
+                .map_err(|e| e.to_string()),
             Query::FirstParentPath(query) => node
                 .runtime()
                 .block_on(node.read_first_parent_path_history_in(
@@ -188,6 +209,7 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
     let rendered = match answer {
         Answer::Log(page) => render_log(&options, head, &page)?,
         Answer::FirstParent(page) => first_parent::render(&options, head, &page)?,
+        Answer::FirstParentMessage(page) => first_parent_message::render(&options, head, &page)?,
         Answer::FirstParentPath(page) => first_parent_path::render(&options, head, &page)?,
         Answer::Blame(result) => render_blame(&options, head, &result)?,
     };
@@ -251,6 +273,7 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
                         | "--limit"
                         | "--path"
                         | "--path-hex"
+                        | "--scan-limit"
                         | "--cursor"
                         | "--message-contains"
                         | "--message-contains-hex"
@@ -310,12 +333,17 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         (None, Some(value)) => Some(unhex(value, MAX_MESSAGE_CONTAINS_BYTES)?),
         (Some(_), Some(_)) => return Err("supply at most one message-contains encoding".into()),
     };
+    if flags.contains_key("--scan-limit")
+        && (!flags.contains_key("--first-parent") || message.is_none())
+    {
+        return Err("--scan-limit requires first-parent message search".into());
+    }
     if message.is_some()
-        && ["--path", "--path-hex", "--first-parent", "--cursor"]
+        && ["--path", "--path-hex"]
             .iter()
             .any(|flag| flags.contains_key(flag))
     {
-        return Err("message-contains cannot combine with path or first-parent history".into());
+        return Err("message-contains cannot combine with path history".into());
     }
     let query = if is_blame {
         limits.max_blob_bytes = number("--max-blob-bytes", limits.max_blob_bytes)?;
@@ -336,7 +364,17 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         query.validate().map_err(|e| e.to_string())?;
         Query::Blame(query)
     } else if flags.contains_key("--first-parent") {
-        if flags.contains_key("--path") || flags.contains_key("--path-hex") {
+        if let Some(message_contains) = message {
+            first_parent_message::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+                message_contains,
+            )?
+        } else if flags.contains_key("--path") || flags.contains_key("--path-hex") {
             first_parent_path::parse(
                 &flags,
                 &reference,
@@ -552,7 +590,10 @@ fn render_log(
         Query::Log(query) => (query, None, None),
         Query::PathLog(query) => (&query.log, Some(query.path.as_slice()), None),
         Query::MessageLog(query) => (&query.log, None, Some(query.message_contains.as_slice())),
-        Query::Blame(_) | Query::FirstParent(_) | Query::FirstParentPath(_) => {
+        Query::Blame(_)
+        | Query::FirstParent(_)
+        | Query::FirstParentPath(_)
+        | Query::FirstParentMessage(_) => {
             return Err("history operation mismatch".into());
         }
     };

@@ -442,3 +442,69 @@ fn recent_native_history_above_4096_commits_succeeds_without_raising_the_dag_lim
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn native_message_search_resumes_an_empty_window_on_the_same_visible_branch() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (_scratch, mut node, tip, _) = super::super::super::tests::fixture(format, false);
+        let reference = RefName::try_new(b"refs/heads/main").unwrap();
+        let mut query = FirstParentMessageOptions {
+            message_contains: b"base".to_vec(),
+            cursor: None,
+            limit: 1,
+            scan_limit: 1,
+            limits: HistoryLimits::default(),
+        };
+        let request = node.request_context();
+        let visible = RefVisibility::new();
+        let (head, page) =
+            node.runtime()
+                .block_on(node.read_first_parent_message_history_in(
+                    &request, &reference, &visible, None, &query,
+                ))
+                .unwrap();
+        assert_eq!(page.tip, tip);
+        assert!(page.commits.is_empty());
+        assert_eq!(page.stop_reason(&query), "scan_limit");
+        query.cursor = page.continuation(head, &reference);
+        let (_, last) = node
+            .runtime()
+            .block_on(node.read_first_parent_message_history_in(
+                &request,
+                &reference,
+                &visible,
+                Some(head),
+                &query,
+            ))
+            .unwrap();
+        last.validate(&query).unwrap();
+        assert_eq!(last.visited_commits, 2);
+        assert!(last.root_reached && last.commits[0].parents.is_empty());
+        assert_eq!(
+            last.commits[0]
+                .body
+                .split(|&byte| byte == b'\n')
+                .next_back()
+                .unwrap(),
+            b"base"
+        );
+        let topic = RefName::try_new(b"refs/heads/topic").unwrap();
+        assert!(
+            matches!(node.runtime().block_on(node.read_first_parent_message_history_in(&request, &topic, &visible,None, &query)),
+            Err(NodeHistoryRefusal::History(error)) if *error == HistoryError::InvalidOptions)
+        );
+        let mut hidden = RefVisibility::new();
+        hidden
+            .push_rule(reference.as_bytes(), &fgit_wire::WireLimits::default())
+            .unwrap();
+        assert!(matches!(
+            node.runtime().block_on(
+                node.read_first_parent_message_history_in(
+                    &request, &reference, &hidden, None, &query
+                )
+            ),
+            Err(NodeHistoryRefusal::Unavailable)
+        ));
+        node.shutdown().unwrap();
+    }
+}

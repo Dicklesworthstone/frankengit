@@ -12,7 +12,7 @@ mod tests;
 
 use super::{HistoryError, HistoryPage, HistorySource, LogOptions, graph, record};
 use fgit_types::{GitHashAlgorithm, GitOid};
-use matcher::Matcher;
+pub(super) use matcher::Matcher;
 
 /// Maximum literal query size. The linear matcher uses at most this many
 /// `usize` entries of temporary prefix state; it retains no message index.
@@ -30,7 +30,7 @@ impl MessageLogOptions {
     }
 }
 
-fn validate_needle(needle: &[u8]) -> Result<(), HistoryError> {
+pub(super) fn validate_needle(needle: &[u8]) -> Result<(), HistoryError> {
     if needle.is_empty() || needle.len() > MAX_MESSAGE_CONTAINS_BYTES {
         return Err(HistoryError::InvalidOptions);
     }
