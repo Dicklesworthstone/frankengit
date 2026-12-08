@@ -123,14 +123,24 @@ struct ReadGrant {
     discussions: bool,
     reviews: bool,
 }
+#[cfg(test)]
 fn authenticate(
     profile: &Profile,
     envelope: &Envelope<'_>,
     request: &Request<'_>,
 ) -> Result<ReadGrant, ApiError> {
+    authenticate_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", request)
+}
+
+fn authenticate_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    request: &Request<'_>,
+) -> Result<ReadGrant, ApiError> {
     let grant = profile
         .credentials
-        .authenticate(super::bearer_only(envelope.authorization()))
+        .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|error| ApiError::from_status(Status::from(error), false))?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(ApiError::not_found());
@@ -169,13 +179,31 @@ fn read_error(code: &'static str) -> ApiError {
 /// A bounded wait can span credential rotation. Do not disclose a page selected
 /// under a different principal or effective grant, even if the new grant is
 /// broader: the caller must explicitly restart with the new cursor contract.
+#[cfg(test)]
 fn revalidate_wait_grant(
     profile: &Profile,
     envelope: &Envelope<'_>,
     request: &Request<'_>,
     original: ReadGrant,
 ) -> Result<(), ApiError> {
-    if request.wait_ms != 0 && authenticate(profile, envelope, request)? != original {
+    revalidate_wait_grant_head(
+        profile,
+        envelope,
+        b"GET / HTTP/1.1\r\n\r\n",
+        request,
+        original,
+    )
+}
+
+fn revalidate_wait_grant_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    request: &Request<'_>,
+    original: ReadGrant,
+) -> Result<(), ApiError> {
+    if request.wait_ms != 0 && authenticate_head(profile, envelope, raw_head, request)? != original
+    {
         return Err(ApiError::new(Status::Forbidden, "event_grant_changed"));
     }
     Ok(())
@@ -184,13 +212,23 @@ fn revalidate_wait_grant(
 /// No node is opened/leased before credentials, independent endpoint ceilings,
 /// request shape and the principal's bounded read quota have passed. This uses
 /// the expensive-read quota, never mutation or outcome-recovery quota.
+#[cfg(test)]
 fn prepare(
     profile: &Profile,
     envelope: &Envelope<'_>,
     read_ahead: &[u8],
 ) -> Result<(OneNode, String), ApiError> {
+    prepare_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", read_ahead)
+}
+
+fn prepare_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    read_ahead: &[u8],
+) -> Result<(OneNode, String), ApiError> {
     let request = Request::parse(envelope)?;
-    let grant = authenticate(profile, envelope, &request)?;
+    let grant = authenticate_head(profile, envelope, raw_head, &request)?;
     if !read_ahead.is_empty() {
         return Err(ApiError::bad("body_not_allowed"));
     }
@@ -202,7 +240,8 @@ fn prepare(
     let result = execute(&node, &request, grant, profile.maximum_response_bytes);
     // Recheck even a refused read: snapshot movement itself reveals repository
     // activity and must not outlive the credential that authorized the wait.
-    let result = revalidate_wait_grant(profile, envelope, &request, grant).and(result);
+    let result =
+        revalidate_wait_grant_head(profile, envelope, raw_head, &request, grant).and(result);
     match result {
         Ok(body) => Ok((node, body)),
         Err(error) => {
@@ -257,13 +296,30 @@ fn execute(
 /// The outer connection already tracks whether a final response has started.
 /// A refusal is serialized here before returning Err; a failed success write or
 /// post-response cleanup never emits a contradictory second HTTP response.
+#[cfg(test)]
 pub(super) fn serve(
     profile: &Profile,
     envelope: &Envelope<'_>,
     read_ahead: &[u8],
     writer: &mut impl Write,
 ) -> Result<(), Status> {
-    let (node, body) = match prepare(profile, envelope, read_ahead) {
+    serve_head(
+        profile,
+        envelope,
+        b"GET / HTTP/1.1\r\n\r\n",
+        read_ahead,
+        writer,
+    )
+}
+
+pub(super) fn serve_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    read_ahead: &[u8],
+    writer: &mut impl Write,
+) -> Result<(), Status> {
+    let (node, body) = match prepare_head(profile, envelope, raw_head, read_ahead) {
         Ok(prepared) => prepared,
         Err(error) => {
             let body = format!(

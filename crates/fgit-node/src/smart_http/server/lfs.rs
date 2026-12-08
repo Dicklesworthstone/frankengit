@@ -258,14 +258,24 @@ fn media_type(actual: Option<&str>, expected: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn authorize(
     profile: &Profile,
     envelope: &Envelope<'_>,
     request: &Request<'_>,
 ) -> Result<Grant, Failure> {
+    authorize_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", request)
+}
+
+fn authorize_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    request: &Request<'_>,
+) -> Result<Grant, Failure> {
     let grant = profile
         .credentials
-        .authenticate(envelope.authorization())
+        .authenticate_head(envelope.authorization(), raw_head)
         .map_err(|error| Failure::new(Status::from(error), "lfs_authentication_required"))?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(Failure::not_found());
@@ -427,6 +437,7 @@ enum Response<'operation, 'live> {
 fn execute<'operation, 'live>(
     profile: &Profile,
     envelope: &Envelope<'_>,
+    raw_head: &[u8],
     prefix: &[u8],
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -435,7 +446,7 @@ fn execute<'operation, 'live>(
     local: Option<SocketAddr>,
 ) -> Result<Response<'operation, 'live>, Failure> {
     let request = Request::parse(envelope)?;
-    let grant = authorize(profile, envelope, &request)?;
+    let grant = authorize_head(profile, envelope, raw_head, &request)?;
     let service = profile.lfs.as_ref().ok_or_else(Failure::unavailable)?;
     if envelope.method == "GET"
         && !matches!(request.endpoint, Endpoint::Tus(_))
@@ -535,9 +546,32 @@ fn execute<'operation, 'live>(
 
 /// Own the full LFS response. The outer ResponseWriter suppresses a second
 /// response after either an error or interrupted download has started.
+#[cfg(test)]
 pub(super) fn serve(
     profile: &Profile,
     envelope: &Envelope<'_>,
+    read_ahead: &[u8],
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    deadline: &GitDaemonSessionDeadline,
+    local: Option<SocketAddr>,
+) -> Result<(), Status> {
+    serve_head(
+        profile,
+        envelope,
+        b"GET / HTTP/1.1\r\n\r\n",
+        read_ahead,
+        reader,
+        writer,
+        deadline,
+        local,
+    )
+}
+
+pub(super) fn serve_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
     read_ahead: &[u8],
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -561,7 +595,7 @@ pub(super) fn serve(
         Err(error) => return refuse_request(writer, envelope, error),
     };
     match execute(
-        profile, envelope, read_ahead, reader, writer, &op, &live, local,
+        profile, envelope, raw_head, read_ahead, reader, writer, &op, &live, local,
     ) {
         Ok(Response::Bytes(media, bytes)) => {
             send(writer, envelope.version, Status::Success, media, &bytes)

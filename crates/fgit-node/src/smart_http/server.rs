@@ -1464,10 +1464,11 @@ fn serve_connection_with_routes(
         // not lease a node or grant publication. Keep the original read deadline.
         if discovery::is_route(envelope.target) {
             writer.preserve_request_deadline = true;
-            return discovery::serve(
+            return discovery::serve_head(
                 ingress,
                 routes,
                 &envelope,
+                &bytes[..envelope.consumed],
                 &bytes[envelope.consumed..],
                 &mut writer,
                 &admission_deadline,
@@ -1550,9 +1551,10 @@ fn serve_connection_with_routes(
             // Intake, verification and delivery share the original deadline;
             // neither 100 Continue nor the final response renews it.
             writer.preserve_request_deadline = true;
-            return lfs::serve(
+            return lfs::serve_head(
                 profile,
                 &envelope,
+                &bytes[..envelope.consumed],
                 &bytes[envelope.consumed..],
                 &mut reader,
                 &mut writer,
@@ -1577,7 +1579,13 @@ fn serve_connection_with_routes(
         if events::is_route(envelope.target) {
             // The read-only adapter owns its typed response and pooled-node
             // cleanup. It never enters Git receive or takes a writer slot.
-            return events::serve(profile, &envelope, &bytes[envelope.consumed..], &mut writer);
+            return events::serve_head(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &bytes[envelope.consumed..],
+                &mut writer,
+            );
         }
         if recovery {
             // This read-only child has no mutation intake/Serving transition.

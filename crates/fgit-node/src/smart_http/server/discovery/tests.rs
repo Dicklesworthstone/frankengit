@@ -531,6 +531,15 @@ fn native_root_routing_preserves_auth_method_framing_and_static_shell_boundaries
             400,
         ),
         (
+            "GET",
+            API,
+            format!(
+                "{authorization}X-FrankenGit-Mfa-Proof: 1:2:{}\r\n",
+                "ab".repeat(64)
+            ),
+            401,
+        ),
+        (
             "POST",
             API,
             "Origin: https://evil.invalid\r\n".to_owned(),

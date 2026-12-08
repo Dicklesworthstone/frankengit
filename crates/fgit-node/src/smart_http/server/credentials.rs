@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{
-    DsseEd25519SigningKey, VerifyingKey, sha256_digest, verify_dsse_ed25519, verify_mac,
+    DsseEd25519SigningKey, DsseSignatureError, SignatureError, VerifyingKey, sha256_digest,
+    verify_dsse_ed25519, verify_mac,
 };
 use fgit_identity::reauth::MAX_ELEVATION_WINDOW_SECONDS;
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
@@ -485,6 +486,7 @@ impl CredentialSource {
         }
     }
 
+    #[cfg(test)]
     pub fn authenticate(&self, authorization: Option<&str>) -> Result<Grant, CredentialFailure> {
         self.authenticate_with_mfa(authorization, None)
     }
@@ -949,10 +951,18 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
                         .strip_prefix("mfa:")
                         .ok_or(CredentialFailure::InvalidFile)?;
                     let bytes: [u8; 32] = lower_hex(hex_key)?;
-                    if bytes == [0; 32] {
+                    if bytes == [0; 32]
+                        || (bytes[0] >= 0xed
+                            && bytes[1..31] == [0xff; 30]
+                            && (bytes[31] & 0x7f) == 0x7f)
+                    {
                         return Err(CredentialFailure::InvalidFile);
                     }
-                    Some(VerifyingKey::from_bytes(bytes))
+                    let key = VerifyingKey::from_bytes(bytes);
+                    match verify_dsse_ed25519(&key, MFA_PROOF_PAYLOAD_TYPE, b"", &[0_u8; 64]) {
+                        Err(DsseSignatureError::Signature(SignatureError::Invalid)) => Some(key),
+                        _ => return Err(CredentialFailure::InvalidFile),
+                    }
                 }
             }
         } else {
@@ -2286,6 +2296,24 @@ mod tests {
             extract_mfa_proof(hop_head.as_bytes()),
             Err(CredentialFailure::UnknownCredential)
         );
+
+        // Off-curve Ed25519 y-coordinate (y = 2, Legendre symbol -1) and non-canonical
+        // y >= 2^255 - 19 each reject the entire v3 credential table at parse time.
+        for bad_key_hex in [format!("02{}", "00".repeat(31)), "ff".repeat(32)] {
+            let bad_table = format!(
+                "{HEADER_V3} {} {} {}\n{} {} read,receive all mfa:{bad_key_hex}\n",
+                b.tenant,
+                b.repository,
+                b.incarnation,
+                hex32(&token_hash),
+                principal,
+            );
+            assert_eq!(
+                parse(bad_table.as_bytes(), b).err(),
+                Some(CredentialFailure::InvalidFile),
+                "expected InvalidFile for malformed Ed25519 key {bad_key_hex}"
+            );
+        }
 
         fs::remove_file(path).unwrap();
     }

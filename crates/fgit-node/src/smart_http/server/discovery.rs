@@ -46,10 +46,31 @@ pub(super) fn is_route(target: &str) -> bool {
 
 /// Called after the listener-wide cross-site check and before selecting a
 /// repository. The caller retains the original deadline on its response writer.
+#[cfg(test)]
 pub(super) fn serve(
     ingress: &Profile,
     routes: Option<&Profiles>,
     request: &Envelope<'_>,
+    trailing: &[u8],
+    writer: &mut impl Write,
+    deadline: &GitDaemonSessionDeadline,
+) -> Result<(), Status> {
+    serve_head(
+        ingress,
+        routes,
+        request,
+        b"GET / HTTP/1.1\r\n\r\n",
+        trailing,
+        writer,
+        deadline,
+    )
+}
+
+pub(super) fn serve_head(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    request: &Envelope<'_>,
+    raw_head: &[u8],
     trailing: &[u8],
     writer: &mut impl Write,
     deadline: &GitDaemonSessionDeadline,
@@ -63,10 +84,11 @@ pub(super) fn serve(
             return Err(Status::Timeout);
         }
         if request.target == API {
-            let body = collect(
+            let body = collect_head(
                 ingress,
                 routes,
                 request.authorization(),
+                raw_head,
                 maximum,
                 &mut || !deadline.expired(),
             )?;
@@ -133,10 +155,29 @@ fn validate_request(request: &Envelope<'_>, trailing: &[u8]) -> Result<(), Statu
     Ok(())
 }
 
+#[cfg(test)]
 fn collect(
     ingress: &Profile,
     routes: Option<&Profiles>,
     authorization: Option<&str>,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, Status> {
+    collect_head(
+        ingress,
+        routes,
+        authorization,
+        b"GET / HTTP/1.1\r\n\r\n",
+        maximum,
+        live,
+    )
+}
+
+fn collect_head(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    authorization: Option<&str>,
+    raw_head: &[u8],
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, Status> {
@@ -184,7 +225,10 @@ fn collect(
         if matches!(profile.credentials, CredentialSource::AgentRequest { .. }) {
             return Err(Status::Unavailable);
         }
-        let grant = match profile.credentials.authenticate(Some(authorization)) {
+        let grant = match profile
+            .credentials
+            .authenticate_head(Some(authorization), raw_head)
+        {
             Ok(grant) => grant,
             Err(CredentialFailure::UnknownCredential) => continue,
             Err(error) => return Err(Status::from(error)),

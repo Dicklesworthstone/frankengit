@@ -75,14 +75,24 @@ impl<'a> Request<'a> {
     }
 }
 
+#[cfg(test)]
 fn authenticate(
     profile: &Profile,
     envelope: &Envelope<'_>,
     request: &Request<'_>,
 ) -> Result<PrincipalId, ApiError> {
+    authenticate_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", request)
+}
+
+fn authenticate_head(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    request: &Request<'_>,
+) -> Result<PrincipalId, ApiError> {
     let grant = profile
         .credentials
-        .authenticate(super::bearer_only(envelope.authorization()))
+        .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|error| ApiError::from_status(Status::from(error), false))?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(ApiError::not_found());
@@ -122,7 +132,7 @@ fn prepare(
     deadline: &GitDaemonSessionDeadline,
 ) -> Result<(OneNode, Reply), ApiError> {
     let query = Request::parse(envelope, raw_head, read_ahead)?;
-    let principal = authenticate(profile, envelope, &query)?;
+    let principal = authenticate_head(profile, envelope, raw_head, &query)?;
     profile
         .source_quota
         .evaluate(&principal)

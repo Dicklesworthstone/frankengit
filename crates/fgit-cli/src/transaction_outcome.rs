@@ -460,6 +460,9 @@ fn append_policy_provenance(
                 None => ("null", "null", false),
                 Some(check) => match check(record) {
                     Ok(()) => ("true", "null", false),
+                    Err(fgit_types::RefusalCode::EvidenceMissing) => {
+                        ("false", "\"no_activated_policy_snapshot\"", true)
+                    }
                     Err(_) => ("false", "\"policy_snapshot_mismatch\"", true),
                 },
             };
@@ -803,5 +806,73 @@ mod tests {
         let mismatch = append_policy_provenance(&mut receipt, Ok(None), Some(&reject));
         assert!(mismatch);
         assert!(receipt.contains("\"policy_replay_error\":\"policy_evidence_missing\""));
+
+        struct LegacyPolicyFixture;
+        impl fgit_codec::CanonicalBody for LegacyPolicyFixture {
+            const DOMAIN: fgit_types::DomainTag =
+                fgit_types::DomainTag::from_static("frankengit/admission-policy-decision/v1");
+            const SCHEMA_FAMILY: fgit_types::SchemaFamily =
+                fgit_types::SchemaFamily::from_static("admission-policy-decision");
+            const SCHEMA_MAJOR: u16 = 1;
+            const SCHEMA_MINOR: u16 = 0;
+            fn write_payload(
+                &self,
+                out: &mut fgit_codec::Encoder,
+            ) -> Result<(), fgit_codec::CodecRefusal> {
+                let alg = fgit_authority::outcome_index_root(&[]).unwrap().algorithm();
+                let tx_id = fgit_types::TxId::from_digest(
+                    alg,
+                    fgit_types::CodecVersion::new(1, 0),
+                    fgit_types::DigestBytes::try_new(&[0x11; 32]).unwrap(),
+                );
+                let snapshot_id = fgit_types::PrincipalSnapshotId::from_digest(
+                    alg,
+                    fgit_types::CodecVersion::new(1, 0),
+                    fgit_types::DigestBytes::try_new(&[0x33; 32]).unwrap(),
+                );
+                out.write_internal_object_id(tx_id.as_internal_object_id())?;
+                out.write_digest(&Digest::new(
+                    alg,
+                    fgit_types::DigestBytes::try_new(&[0x22; 32]).unwrap(),
+                ))?;
+                out.write_internal_object_id(snapshot_id.as_internal_object_id())?;
+                out.write_scalar(1_u64);
+                Ok(())
+            }
+            fn read_payload(
+                _: &mut fgit_codec::Decoder<'_>,
+            ) -> Result<Self, fgit_codec::CodecRefusal> {
+                Ok(Self)
+            }
+        }
+        let frame = fgit_codec::encode_body(&LegacyPolicyFixture).unwrap();
+        let record =
+            PolicyDecisionRecord::decode(&frame, fgit_codec::DecodeLimits::DEFAULT).unwrap();
+        let root = Digest::new(
+            fgit_authority::outcome_index_root(&[]).unwrap().algorithm(),
+            fgit_types::DigestBytes::try_new(&[0x55; 32]).unwrap(),
+        );
+
+        let mut missing_snapshot = "{\"state\":\"committed\"}".to_owned();
+        let missing_check =
+            |_: &PolicyDecisionRecord| Err(fgit_types::RefusalCode::EvidenceMissing);
+        assert!(append_policy_provenance(
+            &mut missing_snapshot,
+            Ok(Some((root, &record))),
+            Some(&missing_check),
+        ));
+        assert!(missing_snapshot.contains("\"replay_verified\":false"));
+        assert!(
+            missing_snapshot.contains("\"policy_replay_error\":\"no_activated_policy_snapshot\"")
+        );
+
+        let mut mismatch_snapshot = "{\"state\":\"committed\"}".to_owned();
+        assert!(append_policy_provenance(
+            &mut mismatch_snapshot,
+            Ok(Some((root, &record))),
+            Some(&reject),
+        ));
+        assert!(mismatch_snapshot.contains("\"replay_verified\":false"));
+        assert!(mismatch_snapshot.contains("\"policy_replay_error\":\"policy_snapshot_mismatch\""));
     }
 }
