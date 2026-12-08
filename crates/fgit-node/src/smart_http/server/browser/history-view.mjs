@@ -1,3 +1,4 @@
+import { supportsCommitPatch } from './history-changes.mjs';
 import { HistoryClient, HISTORICAL_FILE_LIMIT } from './history.mjs';
 import { bytePath, messageQuery, HISTORY_LIMITS } from './history-data.mjs';
 import { decimal, oid, text, utf8, hex, unhex } from './pulls-core.mjs';
@@ -89,7 +90,7 @@ export function mountHistory(doc, options = {}) {
       ui.content.append(node('p', 'The historical source service supplied the parent root at this snapshot. Its commit header was outside the displayed history page.'));
     }
     const table = node('table'), heading = node('tr');
-    for (const title of ['Path', 'Change', 'Before', 'After']) heading.append(node('th', title));
+    for (const title of ['Path', 'Change', 'Before', 'After', 'Diff']) heading.append(node('th', title));
     table.append(heading);
     for (const row of report.changes.slice(offset, end)) {
       const tr = node('tr');
@@ -105,13 +106,29 @@ export function mountHistory(doc, options = {}) {
         }
         tr.append(cell);
       }
-      table.append(tr);
+      const diff = node('td');
+      if (supportsCommitPatch(row)) diff.append(button('Show unified diff', () => changedPatch(result, row, offset)));
+      tr.append(diff); table.append(tr);
     }
     ui.content.append(table);
     if (!report.changes.length) ui.content.append(node('p', 'No changed paths.'));
     if (offset > 0) ui.paging.append(button('Previous changed paths', () => renderCommitChanges(result, Math.max(0, offset - COMPARE_PAGE))));
     if (end < report.changes.length) ui.paging.append(button('Next changed paths', () => renderCommitChanges(result, end)));
     ui.status.textContent = `${report.changes.length} changed paths. Expanded directory listings matched their Git tree IDs.`;
+  }
+  async function changedPatch(result, row, offset) {
+    const report = result.raw, current = revision + 1;
+    await run(() => client.commitPatch(report.commit, report.parent, row.path_hex), patch => {
+      const { bytes, raw } = patch;
+      ui.content.append(node('h2', `Unified diff: ${pathLabel(raw.path_hex)}`),
+        node('p', `Parent: ${raw.parent ?? '(empty tree)'}. Commit: ${raw.commit}.`));
+      if (raw.parent !== null && !raw.parent_header_checked) ui.content.append(node('p', 'The historical service supplied the parent root at this snapshot.'));
+      ui.content.append(node('pre', new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(0, PREVIEW_BYTES))));
+      if (bytes.length > PREVIEW_BYTES) ui.content.append(node('p', `Showing the first ${PREVIEW_BYTES} of ${bytes.length} patch bytes.`));
+      ui.content.append(button('Download exact patch', () => downloadBytes(`frankengit-${raw.commit}.patch`, bytes)));
+      ui.status.textContent = `${raw.hunks} hunks. Complete file bytes checked against their Git blob IDs.`;
+    });
+    if (current === revision && client.selection) ui.breadcrumbs.append(button('Back to changed paths', () => renderCommitChanges(result, offset)));
   }
   function changedSource(result, row, side, options = {}) {
     const report = result.raw, entry = row[side], commit = side === 'before' ? report.parent : report.commit;

@@ -1,6 +1,7 @@
 // Compare two commits reachable through the same pinned ref. Only changed
 // directory pairs are expanded. Blobs, symlinks and gitlinks are leaves.
-import { oid, fail } from './pulls-core.mjs';
+import { buildPatch, EDIT_LIMITS, exactText, MULTI_HUNK_PATCH_PROFILE } from './source-patch.mjs';
+import { unhex, oid, fail } from './pulls-core.mjs';
 import { bytePath } from './history-data.mjs';
 import { PATH_PROOF_LIMITS, verifyDirectory } from './source-tree.mjs';
 
@@ -65,4 +66,37 @@ export async function commitChangeReport(selection, commit, parentId, parentTree
   return { type: 'browser_commit_changed_paths', schema_version: 1, read_only: true, selection,
     commit: commit.id, parent: parentId, root_tree: commit.tree, parent_tree: beforeRoot,
     parent_header_checked: parentTree !== null, complete: true, changes };
+}
+
+const REGULAR_MODES = new Map([['file', 0o100644], ['executable', 0o100755]]);
+export function supportsCommitPatch(row) {
+  return [row.before, row.after].every(side => side === null || REGULAR_MODES.has(side.kind));
+}
+
+export async function createCommitPatch(report, row, read, crypto, signal, check) {
+  if (!supportsCommitPatch(row)) fail('Unified diff requires regular or executable files on each present side.');
+  const algorithm = report.selection.object_format;
+  async function file(entry, commit, root) {
+    if (entry === null) return null;
+    const { source } = await read({ kind: 'blob', commit, path_hex: row.path_hex, offset: 0, limit: EDIT_LIMITS.fileBytes });
+    check();
+    if (oid(source.root_tree, algorithm) !== root || source.kind !== entry.kind || oid(source.object_id, algorithm) !== entry.object_id) {
+      fail('Historical blob differs from the checked changed-path entry.');
+    }
+    if (source.next_offset !== null || source.returned_bytes !== source.total_bytes) fail('Unified diff requires complete files of at most 1 MiB per side.');
+    const bytes = unhex(source.content_hex, EDIT_LIMITS.fileBytes);
+    exactText(bytes);
+    return { mode: REGULAR_MODES.get(entry.kind), bytes };
+  }
+  const before = await file(row.before, report.parent, report.parent_tree);
+  const after = await file(row.after, report.commit, report.root_tree);
+  const patch = await buildPatch([{ path_hex: row.path_hex, before, after }], algorithm, { crypto, signal, patchProfile: MULTI_HUNK_PATCH_PROFILE });
+  check();
+  const [identity] = patch.paths;
+  if (identity.path_hex !== row.path_hex || identity.old_blob !== (row.before?.object_id ?? null) || identity.new_blob !== (row.after?.object_id ?? null) ||
+      identity.old_mode !== (before?.mode ?? null) || identity.new_mode !== (after?.mode ?? null)) fail('Patch identities differ from the checked change.');
+  const raw = { type: 'browser_historical_file_patch', schema_version: 1, profile: MULTI_HUNK_PATCH_PROFILE, read_only: true,
+    selection: report.selection, commit: report.commit, parent: report.parent, root_tree: report.root_tree, parent_tree: report.parent_tree,
+    parent_header_checked: report.parent_header_checked, ...identity, patch_bytes: patch.bytes.length };
+  return { raw, bytes: patch.bytes };
 }

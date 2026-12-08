@@ -1,4 +1,4 @@
-import { commitChangeReport } from './history-changes.mjs';
+import { commitChangeReport, createCommitPatch } from './history-changes.mjs';
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
@@ -58,7 +58,7 @@ function httpError(status) {
   error.status = status; return error;
 }
 export class HistoryClient {
-  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null; #logCommits = new Map();
+  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null; #logCommits = new Map(); #changeReport = null;
   // WebIDL fetch refuses any receiver but the global (Chrome: "Illegal invocation"),
   // so the stored fetch is always invoked as a plain call, never as a method of this client.
   constructor({ href, fetchImpl = globalThis.fetch, cryptoImpl = globalThis.crypto, timeoutMs = 30000 }) {
@@ -75,7 +75,7 @@ export class HistoryClient {
     this.#token = token;
   }
   cancel() { this.#generation++; this.#active?.abort(); this.#active = null; this.#blame = null; }
-  disconnect() { this.cancel(); this.#logCommits.clear(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
+  disconnect() { this.cancel(); this.#changeReport = null; this.#logCommits.clear(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
   async #run(work) {
     if (!this.connected) fail('Connect a source-read credential first.');
     this.cancel(); const generation = this.#generation, controller = new AbortController(); this.#active = controller;
@@ -114,10 +114,12 @@ export class HistoryClient {
     return { ...referenceField('ref', selection.ref), object_format: selection.object_format, expected_head: selection.head, expected_commit: selection.tip };
   }
   #rememberLog(page) {
+    this.#changeReport = null;
     this.#logCommits = new Map(page.commits.map(({ id, tree, parents }) => [id, { id, tree, parents }]));
     return page;
   }
   async open(ref, algorithm, options = {}) {
+    this.#changeReport = null;
     this.#logCommits.clear();
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
@@ -150,11 +152,23 @@ export class HistoryClient {
     if (!commit) fail('Select a commit from the current history page.');
     const parent = parentId === null ? null : oid(parentId, selection.object_format);
     if (parent === null ? commit.parents.length !== 0 : !commit.parents.includes(parent)) fail('Select a parent recorded in this commit.');
+    this.#changeReport = null;
     const parentTree = this.#logCommits.get(parent)?.tree ?? null;
     return this.#run(async (signal, check) => {
       const read = query => this.#historical(selection, query, signal, check);
       const raw = await commitChangeReport(selection, commit, parent, parentTree, read, this.#crypto, check);
+      check(); this.#changeReport = raw;
       return { raw, changes: raw.changes };
+    });
+  }
+  async commitPatch(commit, parent, path) {
+    const report = this.#changeReport;
+    if (!report || report.commit !== commit || report.parent !== parent) fail('Select a change from the current commit and parent comparison.');
+    const pathHex = bytePath(path), row = report.changes.find(entry => entry.path_hex === pathHex);
+    if (!row) fail('Select a path in the current comparison.');
+    return this.#run((signal, check) => {
+      const read = query => this.#historical(report.selection, query, signal, check);
+      return createCommitPatch(report, row, read, this.#crypto, signal, check);
     });
   }
   // The first read selects the before tip at the already-pinned authority head.

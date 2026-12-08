@@ -26,7 +26,7 @@ function harness(f = fixture()) {
   const get = name => { const value = elements.get(`history-${name}`); assert.ok(value, `missing ${name}`); return value; };
   get('format').value = f.algorithm; get('path-kind').value = 'text'; get('message-kind').value = 'text'; get('ref').value = f.ref; get('mode').value = 'all';
   const events = new Element('window'), downloads = [], doc = { body: new Element('body'), createElement: tag => new Element(tag), getElementById: id => elements.get(id) };
-  const view = mountHistory(doc, { href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, events, download: data => downloads.push(data) });
+  const view = mountHistory(doc, { href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, events, download: data => downloads.push(data), downloadFile: (name, bytes) => downloads.push({ name, bytes }) });
   return { ...view, get, f, downloads, events, elements,
     async connect() { get('token').value = token; await get('connect').fire('submit'); },
     async blame() { get('path-kind').value = 'hex'; get('path').value = f.path; await get('blame').fire('click'); },
@@ -377,4 +377,23 @@ test('open changed paths and both historical versions of a modified file', async
   await one(h.get('content'), 'Open after').fire('click');
   assert.match(h.get('content').textContent, /ONE/);
   assert.equal(h.f.calls.at(-1).form.get('at_commit'), h.f.tip.object_id);
+});
+
+test('changed file opens an inert unified diff, downloads its exact patch, and returns to the list', async () => {
+  const h = harness(); await h.connect();
+  await buttons(h.get('content'), 'Show changed paths')[0].fire('click');
+  await one(h.get('content'), 'Show unified diff').fire('click');
+  assert.match(h.get('content').textContent, /Unified diff:/);
+  assert.match(h.get('content').textContent, /@@ -1,2 \+1,2 @@/);
+  await one(h.get('content'), 'Download exact patch').fire('click');
+  assert.equal(h.downloads[0].name, `frankengit-${h.f.tip.object_id}.patch`);
+  assert.ok(Buffer.from(h.downloads[0].bytes).includes(Buffer.from('-one\r\n+ONE\r\n')));
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  assert.equal(buttons(h.get('content'), 'Open before').length, 1);
+  h.f.config.mutate = r => { r.source.kind = 'executable'; };
+  await one(h.get('content'), 'Show unified diff').fire('click');
+  assert.match(h.get('status').textContent, /differs from the checked changed-path entry/);
+  assert.equal(buttons(h.get('content'), 'Download exact patch').length, 0);
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  assert.equal(buttons(h.get('content'), 'Show unified diff').length, 1);
 });
