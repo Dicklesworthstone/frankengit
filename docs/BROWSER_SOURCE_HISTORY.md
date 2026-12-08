@@ -80,11 +80,66 @@ share the existing 4,096-commit, 16,384-parent-header and 4 MiB metadata budgets
 older pages can still refuse. **Restart first-parent pages** starts again at the
 same pinned tip; selecting a new head requires an explicit reopen.
 
-Exact-path filtering requires **All parents**. Combining it with first-parent
-mode is refused before networking. Existing blame, historical-file and
+Exact-path filtering is also available in the recent profile, as described
+below. Existing blame, historical-file and
 comparison tools keep their own traversal limits and all-parent semantics;
 opening a recent page does not relax those limits. Sponsored-agent credentials
 require an explicit source-history-read scope at the native gateway.
+
+### Recent first-parent file and directory changes
+
+Choose **Recent first-parent chain — large repositories** and enter an exact
+file or directory path before connecting or reopening. The first request
+already carries both selections, so there is no preliminary complete-DAG query
+that could exceed the repository's history bound. UTF-8 and raw lowercase-hex
+path inputs use the same byte-preserving controls as all-parent history.
+
+```javascript
+const first = await client.open(ref, objectFormat, {
+  first_parent: true, path_hex: '737263', limit: 20, // exact path "src"
+});
+if (first.nextCursor !== null) {
+  await client.log({
+    first_parent: true, path_hex: first.path_hex,
+    limit: first.limit, cursor: first.nextCursor,
+  });
+}
+```
+
+This profile compares the exact path's mode and native object ID with its
+first parent. Directories compare subtree identity. A root matches when the
+path exists. The native reader handles additions, deletions, mode changes and
+recreation without following renames, symlinks or gitlinks. A merge whose entry
+equals its first parent does not match solely because another parent differs.
+The all-parent path profile retains its original any-parent comparison.
+
+The displayed rows are matches; the cursor offset counts evaluated chain
+positions, including nonmatches. A page can begin below the selected ref tip
+and its returned commits need not be adjacent. `scanned_commits` counts the
+positions evaluated after the incoming offset. `visited_commits` additionally
+includes the skipped prefix and any first parent loaded for comparison. The
+lookahead is charged even when it is the root; `root_reached` becomes true only
+when the root itself was evaluated. A subsequent terminal page may therefore
+be empty. A never-present path likewise returns a complete empty terminal
+result when the bounded walk reaches the root.
+
+The distinct `fgfpp1` cursor binds the exact raw path, head, ref, hash domain,
+tip and chain position. **Next first-parent path page** and **Restart first-parent
+path pages** preserve the applied path and page size even after form edits.
+The client refuses a changed cursor binding before networking and requires the
+response's exact continuation and accounting. It checks every returned native
+commit hash and original tree/parent headers. These checks do not independently
+prove the omitted ancestry or path comparison; the authenticated native reader
+owns that traversal.
+
+The same 4,096-commit, 16,384-parent-header and 4 MiB metadata ceilings cover
+skipped, evaluated and lookahead work. Path comparison additionally retains the
+native 100,000-tree-entry and 32 MiB cache limits. Cursor text is bounded to
+12 KiB, including hex expansion of a maximum 4,096-byte path and 1,024-byte ref.
+Sparse changes or deep continuations can exhaust those budgets before filling
+a page. The client presents the refusal and clears previous output; it does
+not display a partial page or silently select another snapshot. Message search
+remains incompatible with first-parent history.
 
 The client recomputes each returned commit's native SHA-1/SHA-256 identity and
 checks its tree/parent summary against the exact body. Arbitrary message and
@@ -166,7 +221,9 @@ source validation; these Rust tests remain unexecuted.
 The focused JavaScript suite is
 `node --test --test-concurrency=1 tests/browser/history*.test.mjs` with the
 repository's pinned Node version. It includes direct first-parent opening,
-cursor/profile conflicts, both native hashes, merge-parent order, malformed
-accounting, stale snapshots, cancellation and form-independent continuation.
+cursor/profile conflicts, direct first-parent path opening, sparse matching
+rows, raw paths, both native hashes, merge-parent order, malformed accounting,
+empty terminal path results, stale snapshots, cancellation and form-independent
+continuation.
 It exercises actual client, validator and controller modules with HTTP/DOM
 doubles, not browser-rendering or native-node deployment evidence.

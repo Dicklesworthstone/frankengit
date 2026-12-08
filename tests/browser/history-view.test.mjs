@@ -142,15 +142,62 @@ test('first-parent history opens directly and retains its profile and cursor aft
   await one(h.get('paging'), 'Restart first-parent pages').fire('click');
   assert.equal(h.f.calls.at(-1).form.has('cursor'), false); assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
 });
-test('first-parent path conflicts refuse before network; choosing all parents restores exact-path history', async () => {
+test('first-parent accepts exact-path history and all parents retains its original profile', async () => {
   const h = harness(); h.get('mode').value = 'first-parent'; await h.connect();
   h.get('path').value = 'file'; const before = h.f.calls.length; await h.get('query').fire('submit');
-  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /Clear the path filter/);
-  assert.equal(h.get('content').textContent, '');
+  assert.equal(h.f.calls.length, before + 1); assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
+  assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
+  assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
   h.get('mode').value = 'all'; await h.get('query').fire('submit');
   assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
   assert.equal(h.f.calls.at(-1).form.has('first_parent'), false);
   assert.match(h.get('content').textContent, /Exact path history/);
+});
+for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: connect opens the selected raw path directly and paging preserves applied values after edits`, async () => {
+    const h = harness(fixture(algorithm, '6469722fff'));
+    h.get('mode').value = 'first-parent'; h.get('path-kind').value = 'hex'; h.get('path').value = h.f.path; h.get('limit').value = '1';
+    await h.connect();
+    assert.equal(h.f.calls.length, 1);
+    assert.equal(h.f.calls[0].form.get('first_parent'), 'true');
+    assert.equal(h.f.calls[0].form.get('path_hex'), h.f.path);
+    assert.equal(h.f.calls[0].form.get('limit'), '1');
+    assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
+    assert.match(h.get('content').textContent, /comparison lookahead/);
+    assert.match(h.get('content').textContent, /Older positions remain unevaluated/);
+    const next = one(h.get('paging'), 'Next first-parent path page');
+    h.get('mode').value = 'all'; h.get('path-kind').value = 'invalid'; h.get('path').value = 'elsewhere';
+    h.get('ref').value = 'refs/heads/other'; h.get('limit').value = '100'; h.get('message').value = 'ignored';
+    await next.fire('click');
+    const form = h.f.calls.at(-1).form;
+    assert.equal(form.get('first_parent'), 'true'); assert.equal(form.get('path_hex'), h.f.path);
+    assert.equal(form.get('limit'), '1'); assert.equal(form.get('ref'), h.f.ref);
+    assert.equal(form.get('expected_head'), h.f.head); assert.equal(form.get('expected_commit'), h.f.tip.object_id);
+    assert.match(form.get('cursor'), /^fgfpp1\//); assert.equal(form.has('after'), false);
+    assert.match(h.get('content').textContent, /root was evaluated/);
+    assert.equal(buttons(h.get('paging'), 'Next first-parent path page').length, 0);
+    await one(h.get('paging'), 'Restart first-parent path pages').fire('click');
+    assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
+    assert.equal(h.f.calls.at(-1).form.get('limit'), '1'); assert.equal(h.f.calls.at(-1).form.has('cursor'), false);
+    assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
+    h.get('mode').value = 'first-parent'; h.get('path-kind').value = 'text'; h.get('path').value = 'absent'; h.get('message').value = '';
+    await h.get('query').fire('submit');
+    assert.match(h.get('content').textContent, /No matching commits remain/);
+    assert.match(h.get('content').textContent, /root was evaluated/);
+  });
+}
+test('first-parent path errors refuse before networking and failed reads clear previous path output', async () => {
+  const h = harness(); h.get('mode').value = 'first-parent'; h.get('path').value = '../bad';
+  await h.connect(); assert.equal(h.f.calls.length, 0); assert.equal(h.get('content').textContent, '');
+  h.get('path').value = 'file'; await h.get('open').fire('click'); assert.equal(h.f.calls.length, 1);
+  assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
+  h.get('message').value = 'conflict'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, 1); assert.match(h.get('status').textContent, /Clear the message search/);
+  assert.equal(h.get('content').textContent, '');
+  h.get('message').value = ''; h.f.config.respond = () => json({}, 413); await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, 2); assert.equal(h.get('content').textContent, '');
+  assert.match(h.get('status').textContent, /resource limit/);
+  assert.equal(buttons(h.get('paging'), 'Next first-parent path page').length, 0);
 });
 test('narrow blame ranges do not claim complete-file verification', async () => {
   const h = harness(); await h.connect(); h.get('first').value = '1'; h.get('end').value = '2'; await h.blame();

@@ -5028,7 +5028,7 @@
     },
     "frankengit_source_log": {
       "title": "frankengit_source_log",
-      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page at one authorized repository snapshot.",
+      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page with an optional exact file/directory path at one authorized repository snapshot.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -5061,18 +5061,19 @@
             },
             "first_parent": {
               "type": "boolean",
-              "description": "Explicit true selects the stored first-parent prefix; false refuses. Omit for DAG/path/message history. Incompatible with after, path_hex or a message filter.",
+              "description": "Explicit true selects the stored first-parent prefix; false refuses. With path_hex, return exact file/directory changes against the first parent. Omit for complete-DAG history. Incompatible with after or a message filter.",
               "x-classification": "selector_position"
             },
             "cursor": {
               "type": "string",
-              "description": "Canonical fgfp1 continuation bound to exact head, raw ref and tip; requires first_parent:true.",
+              "description": "Canonical first-parent continuation: fgfp1 without a path, fgfpp1 with the identical raw path_hex. Binds head, raw ref, hash domain and tip; offset counts evaluated chain positions, including nonmatches. Requires first_parent:true.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 12288,
+              "pattern": "^(?:fgfp1|fgfpp1)/"
             },
             "path_hex": {
               "type": "string",
-              "description": "Optional exact path: only commits whose entry there differs from a parent. Incompatible with first-parent or message filtering.",
+              "description": "Optional exact file/directory path. Complete-DAG mode compares against any parent; first_parent:true compares only against the first parent using a distinct path-bound cursor. Incompatible with message filtering.",
               "x-classification": "selector_position",
               "maxLength": 8192,
               "pattern": "^(?:[0-9a-f]{2})+$"
@@ -5105,7 +5106,7 @@
             },
             "max_commits": {
               "type": "integer",
-              "description": "Lower the visited commit bound (1..4096); first-parent pages charge skipped prefix and returned page.",
+              "description": "Lower the visited commit bound (1..4096); first-parent pages charge skipped prefix, evaluated positions and any path-comparison lookahead. Exhaustion refuses without a partial page.",
               "x-classification": "selector_position"
             }
           },

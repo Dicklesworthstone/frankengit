@@ -10,6 +10,52 @@ use fgit_schema::mcp::{
     validate_server_parity, validate_tool_entry,
 };
 
+#[test]
+fn source_log_declares_both_first_parent_cursor_profiles_and_path_work() {
+    let log = find_tool("frankengit_source_log").unwrap();
+    let cursor = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "cursor")
+        .unwrap();
+    assert_eq!(cursor.max_bytes, Some(12 * 1024));
+    assert_eq!(cursor.pattern, Some("^(?:fgfp1|fgfpp1)/"));
+    assert!(cursor.description.contains("raw path_hex"));
+    let next = log
+        .output_fields
+        .iter()
+        .find(|field| field.name == "next_cursor")
+        .unwrap();
+    assert_eq!(next.max_bytes, cursor.max_bytes);
+    assert!(next.description.contains("fgfpp1"));
+    assert!(
+        log.refusal_codes
+            .contains(&"invalid_first_parent_path_cursor")
+    );
+    for name in ["scanned_commits", "tree_entries", "cached_bytes"] {
+        let field = log
+            .output_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.field_type, "string");
+        assert_eq!(field.classification, FieldClassification::SystemMetadata);
+        assert!(
+            !field.required,
+            "legacy profiles do not acquire new output requirements"
+        );
+    }
+    let first_parent = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "first_parent")
+        .unwrap();
+    assert!(first_parent.description.contains("With path_hex"));
+    assert_eq!(log.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(log.pagination, PaginationRules::SnapshotBoundCursor);
+    validate_tool_entry(log).unwrap();
+}
+
 const fn valid_prototype() -> McpToolEntry {
     McpToolEntry {
         name: "frankengit_prototype_tool",
@@ -1003,14 +1049,26 @@ fn queue_rebase_landing_discovery_requires_complete_series_and_original_key_reco
         .find(|field| field.name == "candidate_commit")
         .unwrap();
     assert!(candidate.description.contains("every rewritten commit"));
-    assert!(candidate.description.contains("final-tree match alone is insufficient"));
+    assert!(
+        candidate
+            .description
+            .contains("final-tree match alone is insufficient")
+    );
     let bundle = tool
         .input_fields
         .iter()
         .find(|field| field.name == "bundle_hex_chunks")
         .unwrap();
-    assert!(bundle.description.contains("original immutable coordinates and key"));
-    assert!(bundle.description.contains("missing unknown-operation bytes cannot publish"));
+    assert!(
+        bundle
+            .description
+            .contains("original immutable coordinates and key")
+    );
+    assert!(
+        bundle
+            .description
+            .contains("missing unknown-operation bytes cannot publish")
+    );
     for artifact in fgit_schema::emit::artifacts().iter().filter(|artifact| {
         matches!(
             artifact.name,
@@ -1296,26 +1354,49 @@ fn related_source_registry_requires_bounded_history_evidence_without_publication
     let tool = find_tool("frankengit_source_related").unwrap();
     validate_tool_entry(tool).unwrap();
     assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
-    assert_eq!(tool.capability, CapabilityRequirement::READ_CANONICAL_OBJECT);
+    assert_eq!(
+        tool.capability,
+        CapabilityRequirement::READ_CANONICAL_OBJECT
+    );
     assert_eq!(tool.principal, PrincipalRequirement::None);
     assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
     assert_eq!(tool.pagination, PaginationRules::Unpaginated);
     assert!(tool.description.contains("SOURCE_HISTORY_READ"));
     assert_eq!(tool.cli_command, "fg related");
-    assert_eq!(tool.rest_api_path, "POST /{repository}/api/v1/source/related");
+    assert_eq!(
+        tool.rest_api_path,
+        "POST /{repository}/api/v1/source/related"
+    );
     assert_eq!(tool.input_fields.len(), 7);
     assert_eq!(
-        tool.input_fields.iter().filter(|f| f.required).map(|f| f.name).collect::<Vec<_>>(),
+        tool.input_fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| f.name)
+            .collect::<Vec<_>>(),
         ["paths_hex"]
     );
     for field in ["files", "seed_paths_hex"] {
         assert_eq!(
-            tool.output_fields.iter().find(|f| f.name == field).unwrap().classification,
+            tool.output_fields
+                .iter()
+                .find(|f| f.name == field)
+                .unwrap()
+                .classification,
             FieldClassification::UntrustedContent
         );
     }
-    for field in ["history_complete", "results_truncated", "total_related_files"] {
+    for field in [
+        "history_complete",
+        "results_truncated",
+        "total_related_files",
+    ] {
         assert!(tool.output_fields.iter().any(|f| f.name == field));
     }
-    assert!(!tool.input_fields.iter().any(|f| matches!(f.name, "principal" | "force" | "idempotency_key")));
+    assert!(
+        !tool
+            .input_fields
+            .iter()
+            .any(|f| matches!(f.name, "principal" | "force" | "idempotency_key"))
+    );
 }

@@ -1,7 +1,7 @@
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
-import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
+import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, firstParentPathCursor, firstParentPathPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
 export const HISTORICAL_FILE_LIMIT = 8 * 1024 * 1024;
 const ENDPOINTS = new Set(['log', 'blame', 'historical-tree', 'historical-blob', 'diff']);
 function rootFor(href) {
@@ -16,10 +16,11 @@ function rootFor(href) {
 function logOptions(options = {}) {
   keys(options, ['after', 'limit', 'path_hex', 'message_contains_hex', 'first_parent', 'cursor']);
   if (Object.hasOwn(options, 'first_parent')) {
-    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'path_hex') || Object.hasOwn(options, 'message_contains_hex')) fail('First-parent history cannot combine with an offset, path or message filter.');
+    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'message_contains_hex')) fail('First-parent history cannot combine with an offset or message filter.');
+    const path = Object.hasOwn(options, 'path_hex') ? { path_hex: bytePath(options.path_hex) } : {};
     const cursor = options.cursor ?? null;
-    if (cursor !== null && (typeof cursor !== 'string' || cursor.length > 4096)) fail('Invalid first-parent cursor.');
-    return { first_parent: true, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
+    if (cursor !== null && (typeof cursor !== 'string' || cursor.length > (path.path_hex === undefined ? 4096 : HISTORY_LIMITS.pathCursorBytes))) fail('Invalid first-parent cursor.');
+    return { first_parent: true, ...path, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
   }
   if (Object.hasOwn(options, 'cursor')) fail('A cursor requires explicit first-parent history.');
   const path_hex = bytePath(options.path_hex ?? null, true), message_contains_hex = messageQuery(options.message_contains_hex ?? null);
@@ -28,9 +29,12 @@ function logOptions(options = {}) {
     limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex, message_contains_hex };
 }
 function logFields(query) {
-  if (query.first_parent) return { first_parent: 'true', limit: query.limit, ...(query.cursor === null ? {} : { cursor: query.cursor }) };
+  if (query.first_parent) return { first_parent: 'true', limit: query.limit, ...(query.path_hex === undefined ? {} : { path_hex: query.path_hex }), ...(query.cursor === null ? {} : { cursor: query.cursor }) };
   return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }),
     ...(query.message_contains_hex === null ? {} : { message_contains_hex: query.message_contains_hex }) };
+}
+function historyPage(query) {
+  return query.first_parent ? (query.path_hex === undefined ? firstParentPage : firstParentPathPage) : logPage;
 }
 function httpError(status) {
   const error = new Error(({ 401: 'Credential rejected or revoked.', 403: 'Source read permission is missing or disabled.',
@@ -97,21 +101,25 @@ export class HistoryClient {
   async open(ref, algorithm, options = {}) {
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
-      keys(options, ['first_parent', 'limit']);
+      keys(options, ['first_parent', 'limit', 'path_hex']);
+      if (Object.hasOwn(options, 'path_hex') && options.first_parent !== true) fail('Opening with a path requires explicit first-parent history.');
       const request = { ref: fullRef(ref), object_format: format(algorithm) }, query = logOptions(options);
       const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal); check();
-      const page = await (query.first_parent ? firstParentPage : logPage)(raw, request, null, query, this.#crypto, check); check();
+      const page = await historyPage(query)(raw, request, null, query, this.#crypto, check); check();
       if (this.#scope && Object.keys(page.selection.scope).some(key => page.selection.scope[key] !== this.#scope[key])) fail('Repository incarnation changed. Reconnect explicitly.');
       this.#scope = page.selection.scope; this.#selection = page.selection; return page;
     });
   }
   async log(options = {}) {
     const selection = this.#base(), query = logOptions(options);
-    if (query.first_parent && query.cursor !== null) firstParentCursor(query.cursor, selection);
+    if (query.first_parent && query.cursor !== null) {
+      if (query.path_hex === undefined) firstParentCursor(query.cursor, selection);
+      else firstParentPathCursor(query.cursor, selection, query.path_hex);
+    }
     return this.#run(async (signal, check) => {
       const fields = { ...this.#fields(selection), ...logFields(query) };
       const raw = await this.#request('log', fields, signal); check();
-      return (query.first_parent ? firstParentPage : logPage)(raw, selection, selection, query, this.#crypto, check);
+      return historyPage(query)(raw, selection, selection, query, this.#crypto, check);
     });
   }
   // The first read selects the before tip at the already-pinned authority head.

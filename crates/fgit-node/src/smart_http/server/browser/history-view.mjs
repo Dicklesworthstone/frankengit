@@ -70,6 +70,19 @@ export function mountHistory(doc, options = {}) {
     return section;
   }
   function renderLog(result) {
+    if (result.first_parent && result.path_hex !== undefined) {
+      ui.content.append(node('h2', `Recent first-parent file/directory history: ${pathLabel(result.path_hex)}`),
+        node('p', `${result.commits.length} matching commits from evaluated chain positions ${result.after}–${result.after + result.scannedCommits} (zero-based, end exclusive). Exact entries are compared with the first parent. Native commit IDs checked; author identities are not authenticated.`),
+        node('p', `${result.visitedCommits} commits and ${result.visitedParentEdges} parent headers visited; ${result.metadataBytes} native metadata bytes, ${result.treeEntries} tree entries, and ${result.cachedBytes} bytes retained for path comparisons. Visited work includes the skipped prefix and any comparison lookahead.`),
+        node('p', result.rootReached ? 'The first-parent root was evaluated; this is the last page for the selected path.' : 'Older positions remain unevaluated. A parent loaded for comparison does not mean the root was reached; no total history count is claimed.'));
+      for (const commit of result.commits) ui.content.append(commitView(commit));
+      if (!result.commits.length) ui.content.append(node('p', 'No matching commits remain for this exact path in the pinned first-parent chain.'));
+      const applied = { first_parent: true, path_hex: result.path_hex, limit: result.limit };
+      if (result.after > 0) ui.paging.append(button('Restart first-parent path pages', () => log(applied)));
+      if (result.nextCursor !== null) ui.paging.append(button('Next first-parent path page', () => log({ ...applied, cursor: result.nextCursor })));
+      ui.status.textContent = 'First-parent path page checked. Continuations retain the exact path, snapshot, reference, tip and page size; traversal limits include skipped and comparison work.';
+      return;
+    }
     if (result.first_parent) {
       ui.content.append(node('h2', 'Recent first-parent history'),
         node('p', `Showing ${result.after}–${result.after + result.commits.length} on the stored first-parent chain (zero-based, end exclusive). Native commit IDs checked; author identities are not authenticated.`),
@@ -252,7 +265,13 @@ export function mountHistory(doc, options = {}) {
     if (ui.mode.value !== 'all') throw new Error('Choose a history view.');
     return {};
   }
-  const open = () => { compared = null; return run(() => client.open(ui.ref.value, ui.format.value, modeOptions()), renderLog); };
+  const open = () => { compared = null; return run(() => {
+    const mode = modeOptions();
+    if (!mode.first_parent) return client.open(ui.ref.value, ui.format.value, mode);
+    const selectedPath = path(true);
+    if (message() !== null) throw new Error('Clear the message search or choose all-parent history.');
+    return client.open(ui.ref.value, ui.format.value, { ...mode, ...(selectedPath === null ? {} : { path_hex: selectedPath }), limit: decimal(ui.limit.value, 'history page size', 1) });
+  }, renderLog); };
   ui.connect.addEventListener('submit', event => {
     event.preventDefault(); const token = ui.token.value; ui.token.value = '';
     try { client.connect(token); return open(); } catch (error) { disconnect(); ui.status.textContent = error.message; }
@@ -263,9 +282,8 @@ export function mountHistory(doc, options = {}) {
   ui.query.addEventListener('submit', event => {
     event.preventDefault(); return run(() => {
       const mode = modeOptions(), selectedPath = path(true), selectedMessage = message();
-      if (mode.first_parent && selectedPath !== null) throw new Error('Clear the path filter or choose all-parent history.');
       if (mode.first_parent && selectedMessage !== null) throw new Error('Clear the message search or choose all-parent history.');
-      return client.log({ ...mode, ...(mode.first_parent ? {} : { path_hex: selectedPath, message_contains_hex: selectedMessage }), limit: decimal(ui.limit.value, 'history page size', 1) });
+      return client.log({ ...mode, ...(mode.first_parent ? (selectedPath === null ? {} : { path_hex: selectedPath }) : { path_hex: selectedPath, message_contains_hex: selectedMessage }), limit: decimal(ui.limit.value, 'history page size', 1) });
     }, renderLog);
   });
   ui.blame.addEventListener('click', () => run(() => {

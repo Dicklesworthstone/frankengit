@@ -19,10 +19,26 @@ export function fixture(algorithm = 'sha1', path = '66696c65') {
   const common = { schema_version: 1, tenant_id: scope.tenant, repository_id: scope.repository, repository_incarnation: scope.incarnation,
     object_format: algorithm, source_head: 'authority-head', snapshot_token: head, ref_hex: hex(bytes(ref)), source_commit: tip.object_id,
     read_only: true, transaction_created: false, published: false };
-  const calls = [], config = { mutate: null, respond: null };
+  const calls = [], config = { mutate: null, respond: null, pathMatches: null };
   function log(form) {
     if (form.get('first_parent') === 'true') {
       const after = Number(form.get('cursor')?.split('/').at(-1) ?? 0), limit = Number(form.get('limit') ?? 20);
+      if (form.has('path_hex')) {
+        const selectedPath = form.get('path_hex'), matches = []; let end = after;
+        while (end < records.length && matches.length < limit) {
+          const row = records[end], parent = records[end + 1];
+          if (selectedPath === path && (config.pathMatches === null ? !parent || row.tree !== parent.tree : config.pathMatches.has(row.object_id))) matches.push(row);
+          end++;
+        }
+        const root = end === records.length, visited = records.slice(0, end + Number(!root));
+        const trees = new Set(visited.map(row => row.tree)).size;
+        return { ...common, type: 'source_first_parent_path_log', profile: 'first-parent-path-prefix-v1', ordering: 'stored-first-parent-v1',
+          path_hex: selectedPath, path_selection: 'changed-against-first-parent-v1', history_simplified: false, renames_followed: false,
+          author_identity_verified: false, page_complete: true, after, limit, root_reached: root, scanned_commits: end - after,
+          visited_commits: visited.length, visited_parent_edges: visited.reduce((count, row) => count + row.parents.length, 0),
+          metadata_bytes: visited.reduce((count, row) => count + row.body_hex.length / 2, 0), tree_entries: trees, cached_bytes: trees * 64,
+          next_cursor: root ? null : `fgfpp1/${head}/${common.ref_hex}/${algorithm}/${common.source_commit}/${selectedPath}/${end}`, commits: matches };
+      }
       const end = Math.min(after + limit, records.length), visited = records.slice(0, end), root = end === records.length;
       return { ...common, type: 'source_first_parent_log', profile: 'first-parent-prefix-v1', ordering: 'stored-first-parent-v1',
         author_identity_verified: false, page_complete: true, after, limit, root_reached: root, visited_commits: end,

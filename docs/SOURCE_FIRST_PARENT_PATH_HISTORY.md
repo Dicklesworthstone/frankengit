@@ -1,7 +1,8 @@
 # Recent file and directory history on large repositories
 
 `fg log --first-parent --path`, HTTP `source/log` with `first_parent=true` and
-`path_hex`, and MCP `frankengit_source_log` with the same fields return recent
+`path_hex`, MCP `frankengit_source_log` with the same fields, and the
+[history browser](BROWSER_SOURCE_HISTORY.md) return recent
 exact-path changes without traversing the complete ancestor DAG. This removes
 the full-DAG profile's requirement that all reachable history fit inside the
 4,096-commit budget before even one matching row can be returned.
@@ -36,6 +37,14 @@ For continuation, keep the same path and reference and add the returned
 this profile. Omitting `first_parent` retains the existing complete-DAG,
 any-parent path history. Omitting the path retains ordinary first-parent
 history and its unchanged `fgfp1` cursor.
+
+In `/ui/history/`, choose **Recent first-parent chain — large repositories**
+and enter the exact file or directory path before connecting or reopening.
+The first request includes that path and profile. **Next first-parent path
+page** and **Restart first-parent path pages** retain the applied path and
+page size even if the form is edited afterward. The browser checks returned
+native commit hashes and headers and displays matching rows separately from
+scanned positions and comparison work.
 
 ## Exact selection and merge semantics
 
