@@ -20,7 +20,7 @@ use fgit_git_object::{
 };
 use fgit_treefs::{
     BaseView, ObjectSource, ObjectSourceError, PathPolicy, ReadGrant, TreeCapability, TreePath,
-    WorkspaceId,
+    WorkspaceId, is_unrepresentable_read_only_component,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{
@@ -346,23 +346,38 @@ impl OneNode {
         // Keep the operator's grants at top-level containers so existing
         // TreeFS traversal remains authorized, but avoid scanning unrelated
         // root scopes for a path-restricted query. This is not a delegation.
-        let prefixes: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                query.scope().prefixes().is_empty()
-                    || query
-                        .scope()
-                        .prefixes()
-                        .iter()
-                        .any(|prefix| prefix.components().next() == Some(entry.name.as_slice()))
-            })
-            .map(|entry| TreePath::parse_default(&entry.name))
-            .collect::<Result<_, _>>()
-            .map_err(|_| {
-                NodeWorkspaceRefusal::Object(ObjectSourceError::Refused {
-                    reason: "unsupported source root path".to_owned(),
-                })
-            })?;
+        // For whole-repository trusted-local reads (`scope.prefixes()` empty),
+        // single-component root names containing control bytes (< 0x20) are
+        // skipped and counted in `root_unrepresentable` rather than refusing
+        // the entire scope. Any other invalid root path still fails closed.
+        let whole_repository = query.scope().prefixes().is_empty();
+        let mut prefixes = Vec::new();
+        let mut root_unrepresentable = 0_usize;
+        for entry in &entries {
+            if !whole_repository
+                && !query
+                    .scope()
+                    .prefixes()
+                    .iter()
+                    .any(|prefix| prefix.components().next() == Some(entry.name.as_slice()))
+            {
+                continue;
+            }
+            match TreePath::parse_default(&entry.name) {
+                Ok(path) => prefixes.push(path),
+                Err(refusal)
+                    if whole_repository
+                        && is_unrepresentable_read_only_component(&entry.name, &refusal) =>
+                {
+                    root_unrepresentable += 1;
+                }
+                Err(_) => {
+                    return Err(NodeWorkspaceRefusal::Object(ObjectSourceError::Refused {
+                        reason: "unsupported source root path".to_owned(),
+                    }));
+                }
+            }
+        }
         // TreeCapability's prefix evaluator is linear in grant count. Bound
         // this separately instead of allowing a quadratic 50,000-root scan.
         if prefixes.len() > 4096 {
@@ -388,9 +403,17 @@ impl OneNode {
                     files_read: 0,
                     bytes_read: 0,
                     bytes_searched: 0,
-                    non_regular_entries: 0,
+                    non_regular_entries: root_unrepresentable,
                 }),
             ));
+        }
+        let mut run_limits = limits;
+        if root_unrepresentable > 0 {
+            run_limits.max_entries = limits
+                .max_entries
+                .checked_sub(root_unrepresentable)
+                .filter(|remaining| *remaining > 0)
+                .ok_or_else(|| search_error(SearchError::Budget("tree entries")))?;
         }
         let metadata_bytes = commit_body
             .len()
@@ -445,14 +468,19 @@ impl OneNode {
         source.bytes.set(metadata_bytes);
         source.objects.set(2);
         let result = query
-            .run(&base, &source, &mut capability, 0, limits, &|| {
+            .run(&base, &source, &mut capability, 0, run_limits, &|| {
                 !workspace_request_live(request)
             })
             .map_err(search_error);
         if !workspace_request_live(request) {
             return Err(search_error(SearchError::Cancelled));
         }
-        result.map(|report| (head, forge_position_root, report))
+        result.map(|mut report| {
+            if root_unrepresentable > 0 {
+                query.add_non_regular_entries(&mut report, root_unrepresentable);
+            }
+            (head, forge_position_root, report)
+        })
     }
 }
 
@@ -468,6 +496,7 @@ trait LocalSearch: Sync {
         limits.max_file_bytes
     }
     fn empty(&self, source: SourceSearchReport) -> Self::Report;
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize);
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,
@@ -485,6 +514,9 @@ impl LocalSearch for SourceQuery {
     }
     fn empty(&self, source: SourceSearchReport) -> Self::Report {
         source
+    }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        report.non_regular_entries = report.non_regular_entries.saturating_add(extra);
     }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
@@ -504,12 +536,17 @@ impl LocalSearch for SourceQueryBatch {
         Self::scope(self)
     }
     fn empty(&self, source: SourceSearchReport) -> Self::Report {
-        self.empty_report(
+        let mut report = self.empty_report(
             source.repository,
             source.source_rcr,
             source.source_commit,
             source.source_tree,
-        )
+        );
+        report.non_regular_entries = source.non_regular_entries;
+        report
+    }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        report.non_regular_entries = report.non_regular_entries.saturating_add(extra);
     }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,

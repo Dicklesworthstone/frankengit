@@ -45,6 +45,11 @@ impl LocalSearch for Build {
     fn empty(&self, source: SourceSearchReport) -> Self::Report {
         Ok(data::Corpus::empty(source))
     }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        if let Ok(corpus) = report {
+            corpus.add_non_regular_entries(extra);
+        }
+    }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,

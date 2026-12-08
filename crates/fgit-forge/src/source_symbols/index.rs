@@ -620,6 +620,11 @@ impl Corpus {
     pub const fn source(&self) -> &SourceSearchReport {
         &self.source
     }
+    /// Adds skipped unrepresentable root entry counts observed during
+    /// whole-repository root selection before tree traversal.
+    pub const fn add_non_regular_entries(&mut self, extra: usize) {
+        self.source.non_regular_entries = self.source.non_regular_entries.saturating_add(extra);
+    }
     /// Current paths whose tables were reused without fetching/scanning blobs.
     #[must_use]
     pub const fn reused_files(&self) -> usize {

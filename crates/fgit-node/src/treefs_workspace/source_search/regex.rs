@@ -21,6 +21,9 @@ impl LocalSearch for RegexQuery {
             lines_searched: 0,
         }
     }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        report.source.non_regular_entries = report.source.non_regular_entries.saturating_add(extra);
+    }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,

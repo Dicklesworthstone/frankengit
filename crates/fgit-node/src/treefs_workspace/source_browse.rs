@@ -12,11 +12,12 @@ use fgit_git_object::{
 };
 use fgit_treefs::{
     BaseEntry, BaseError, BaseView, ObjectSource, ObjectSourceError, PathPolicy, ReadGrant,
-    TreeCapability, TreePath, WorkspaceId,
+    TreeCapability, TreePath, WorkspaceId, is_unrepresentable_read_only_component,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{
     ByteCount, GitHashAlgorithm as Format, GitOid as Oid, RefName, RepositoryAuthorityHeadId,
+    RepositoryCommitId,
 };
 use fgit_wire::visibility::RefVisibility;
 use std::cell::Cell;
@@ -111,6 +112,123 @@ impl OneNode {
             },
         )
         .await
+    }
+
+    /// Verifies the current visible commit and root tree OID for read-only
+    /// index revalidation without requiring every root entry name to parse as a
+    /// strict `TreePath`. Single-component control-byte names (`< 0x20`) are
+    /// tolerated to match read-only search/index skip-and-count semantics,
+    /// while all other invalid root names (such as `.git`, `..`, or embedded
+    /// `/`) still fail closed.
+    pub(crate) async fn verify_current_root_tree_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: RepositoryAuthorityHeadId,
+        expected_commit: Oid,
+    ) -> Result<(RepositoryAuthorityHeadId, RepositoryCommitId, Oid, Oid), NodeWorkspaceRefusal>
+    {
+        admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;
+        live(request)?;
+        let selected = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| NodeWorkspaceRefusal::Authority(Box::new(e)))?;
+        if selected.snapshot().hidden_refs.hides(reference.as_bytes()) {
+            return Err(NodeWorkspaceRefusal::RefUnavailable);
+        }
+        let commit = *selected
+            .snapshot()
+            .refs
+            .get(reference)
+            .ok_or(NodeWorkspaceRefusal::RefUnavailable)?;
+        let head = selected.basis().id();
+        if expected_head != head {
+            return Err(error(SourceBrowseError::SnapshotMoved));
+        }
+        if expected_commit != commit {
+            return Err(error(SourceBrowseError::CommitMoved));
+        }
+        let rcr = match selected.selected_closure().source() {
+            ClosureSelectionSource::RepositoryCommit(rcr)
+            | ClosureSelectionSource::CumulativeHistory { latest: rcr, .. }
+            | ClosureSelectionSource::CapsuleCheckpoint {
+                latest: Some(rcr), ..
+            } => rcr,
+            ClosureSelectionSource::EmptyGenesis
+            | ClosureSelectionSource::CapsuleCheckpoint { latest: None, .. } => {
+                return Err(NodeWorkspaceRefusal::RefUnavailable);
+            }
+        };
+        let exhaustion = Cell::new(None);
+        let source = VerifiedFabricPackSource {
+            fabric: &self.fabric,
+            object_format: self.object_format,
+            maximum_object_bytes: MAX_OBJECT_BYTES
+                .min(usize::try_from(self.max_object_bytes).unwrap_or(usize::MAX)),
+            database_context: request.authority(),
+            database_exhaustion: &exhaustion,
+            session_is_live: None,
+        };
+        let read = |id: Oid, expected: ObjectType| {
+            live(request)?;
+            if !selected
+                .selected_closure()
+                .closure()
+                .objects()
+                .contains(&id)
+            {
+                return Err(NodeWorkspaceRefusal::RefUnavailable);
+            }
+            let body = source.read_object(&id);
+            live(request)?;
+            let (kind, body) = body.map_err(|e| {
+                NodeWorkspaceRefusal::Object(ObjectSourceError::Refused {
+                    reason: e.to_string(),
+                })
+            })?;
+            if kind != expected {
+                return Err(NodeWorkspaceRefusal::CommitRequired);
+            }
+            Ok(body)
+        };
+        let parse = ParseLimits {
+            max_object_bytes: source.maximum_object_bytes,
+            max_tree_entries: MAX_ENTRIES,
+            tree_reference_bytes: self.object_format.digest_len(),
+            ..ParseLimits::default()
+        };
+        let commit_body = read(commit, ObjectType::Commit)?;
+        let ParsedObject::Commit(parsed) = parse_object_body(
+            ObjectType::Commit,
+            &commit_body,
+            AcceptanceProfile::GitCompatibleImport,
+            &parse,
+        )
+        .map_err(|_| NodeWorkspaceRefusal::CommitRequired)?
+        else {
+            return Err(NodeWorkspaceRefusal::CommitRequired);
+        };
+        let tree = parsed
+            .tree_reference()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| Oid::from_hex(self.object_format, &s.to_ascii_lowercase()).ok())
+            .ok_or(NodeWorkspaceRefusal::CommitRequired)?;
+        let root_body = read(tree, ObjectType::Tree)?;
+        let entries = parse_tree(&root_body, AcceptanceProfile::GitCompatibleImport, &parse)
+            .map_err(|e| base_error(e.into()))?;
+        for (index, entry) in entries.iter().enumerate() {
+            if index % 1024 == 0 {
+                live(request)?;
+            }
+            if let Err(refusal) = TreePath::parse_default(&entry.name)
+                && !is_unrepresentable_read_only_component(&entry.name, &refusal)
+            {
+                return Err(base_error(BaseError::Path(refusal)));
+            }
+        }
+        live(request)?;
+        Ok((head, rcr, commit, tree))
     }
 
     /// Explicit local-owner read boundary, not remote authentication or an

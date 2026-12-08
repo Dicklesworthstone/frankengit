@@ -42,6 +42,7 @@ impl LocalSearch for Hydrate<'_> {
         }
         Ok(Assembly::default())
     }
+    fn add_non_regular_entries(&self, _report: &mut Self::Report, _extra: usize) {}
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,

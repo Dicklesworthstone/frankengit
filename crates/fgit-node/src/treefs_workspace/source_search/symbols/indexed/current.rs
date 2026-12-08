@@ -6,7 +6,6 @@ use super::{
 };
 #[cfg(test)]
 use super::{Format, SchemaFamily, SchemaId};
-use fgit_forge::source_browse::{SourceBrowseAction, SourceBrowseContent, SourceBrowseQuery};
 use fgit_types::RepositoryCommitId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,31 +102,19 @@ impl OneNode {
         ),
     ) -> Result<data::Source, Failure> {
         let &(head, rcr, forge, commit) = selected;
-        let query = SourceBrowseQuery {
-            path: None,
-            expected_head: Some(head),
-            expected_commit: Some(commit),
-            action: SourceBrowseAction::List {
-                after: None,
-                limit: 1,
-            },
-        };
-        // The native reader verifies the original commit/root tree and checks
-        // current visibility again. A moved head refuses; it is not reselected.
-        let native = self
-            .browse_source_local_in(request, reference, &query)
+        // Verify the original commit and root tree under current visibility
+        // without failing on single-component control-byte root entry names
+        // skipped by read-only search/index builds (frankengit-ltkt).
+        let (verified_head, verified_rcr, verified_commit, root_tree) = self
+            .verify_current_root_tree_local_in(request, reference, head, commit)
             .await
             .map_err(Failure::Source)?;
         live(request)?;
-        if native.repository_id != self.repository_id
-            || native.source_head != head
-            || native.source_rcr != rcr
-            || native.source_commit != commit
-            || native.path.is_some()
-            || native.object_id != native.root_tree
-            || native.root_tree.is_zero()
-            || native.root_tree.algorithm() != self.object_format
-            || !matches!(native.content, SourceBrowseContent::Directory { .. })
+        if verified_head != head
+            || verified_rcr != rcr
+            || verified_commit != commit
+            || root_tree.is_zero()
+            || root_tree.algorithm() != self.object_format
         {
             return Err(Failure::Index(data::Error::Invalid(
                 "current native source",
@@ -143,7 +130,7 @@ impl OneNode {
             rcr,
             forge,
             commit,
-            tree: native.root_tree,
+            tree: root_tree,
         })
     }
 }

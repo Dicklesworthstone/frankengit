@@ -141,6 +141,9 @@ pub struct SymbolSearchReport {
     pub files_read: usize,
     pub bytes_read: usize,
     pub bytes_searched: usize,
+    /// Selected symlink/gitlink entries and skipped unrepresentable read-only
+    /// tree entry names (control bytes below `0x20`) under fully granted
+    /// scopes, whose payloads are never read.
     pub non_regular_entries: usize,
     pub unsupported_language_files: usize,
     pub declarations_examined: usize,
@@ -164,7 +167,7 @@ impl SymbolSearchReport {
             files_read: 0,
             bytes_read: 0,
             bytes_searched: 0,
-            non_regular_entries: 0,
+            non_regular_entries: source.non_regular_entries,
             unsupported_language_files: 0,
             declarations_examined: 0,
             macro_bodies_skipped: 0,

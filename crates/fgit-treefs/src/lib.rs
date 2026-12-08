@@ -78,7 +78,10 @@ pub use archive::{
     ArchiveCompleteness, ArchiveProfile, ArchiveReceipt, ArchiveRefusal, ArchiveVerification,
     TarLimits, UstarArchive, ZipArchive, ZipLimits,
 };
-pub use base::{BaseEntry, BaseError, BaseView, DirectoryListing, ObjectSource, ObjectSourceError};
+pub use base::{
+    BaseEntry, BaseError, BaseView, DirectoryListing, ObjectSource, ObjectSourceError,
+    ReadOnlyDirectoryListing, is_unrepresentable_read_only_component,
+};
 pub use candidate_sparse::{CandidateManifestRefusal, SparseCandidateManifest};
 pub use capability::{
     CapabilityRefusal, GrantScope, ReadGrant, SymlinkPolicy, TreeCapability, WorkspaceId,

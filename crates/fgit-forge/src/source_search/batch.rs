@@ -105,6 +105,9 @@ pub struct SourceSearchBatchReport {
     pub files_read: usize,
     pub bytes_read: usize,
     pub bytes_searched: usize,
+    /// Selected symlink/gitlink entries and skipped unrepresentable read-only
+    /// tree entry names (control bytes below `0x20`) under fully granted
+    /// scopes, whose payloads are never read.
     pub non_regular_entries: usize,
 }
 

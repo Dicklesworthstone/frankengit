@@ -65,6 +65,9 @@ impl LocalSearch for InventoryRequest {
             omissions: Vec::new(),
         }
     }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        report.source.non_regular_entries = report.source.non_regular_entries.saturating_add(extra);
+    }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,
@@ -199,10 +202,25 @@ fn discover_selected<A: GitHashAlgorithm, S: ObjectSource<A>>(
     if depth > limits.max_depth {
         return Err(SearchError::Budget("index tree depth"));
     }
-    let children = base
-        .list(source, capability, directory, now)
+    let listing = base
+        .list_read_only(source, capability, directory, now)
         .map_err(|error| SearchError::Base(Box::new(error)))?;
-    for (name, entry) in children {
+    if listing.unrepresentable_entries > 0 {
+        found.entries = found
+            .entries
+            .checked_add(listing.unrepresentable_entries)
+            .filter(|count| *count <= limits.max_entries)
+            .ok_or(SearchError::Budget("index tree entries"))?;
+        if directory.is_some_and(|dir| {
+            prefixes.is_empty() || prefixes.iter().any(|prefix| dir.starts_with(prefix))
+        }) {
+            found.excluded = found
+                .excluded
+                .checked_add(listing.unrepresentable_entries)
+                .ok_or(SearchError::Budget("index tree entries"))?;
+        }
+    }
+    for (name, entry) in listing.entries {
         check(cancelled)?;
         found.entries += 1;
         if found.entries > limits.max_entries {

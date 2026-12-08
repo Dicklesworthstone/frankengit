@@ -222,6 +222,37 @@ impl From<ObjectError> for BaseError {
 /// typed entry the base holds there.
 pub type DirectoryListing<A> = Vec<(Vec<u8>, BaseEntry<A>)>;
 
+/// One directory's read-only immediate listing: disclosable representable
+/// children paired with the count of skipped unrepresentable entry names under
+/// a parent fully covered by the caller's read grant.
+///
+/// Under the repository root (`directory == None`) or a traversal-only ancestor
+/// (`GrantScope::DirectoryTraversal`), `unrepresentable_entries` is always `0`
+/// so partial capabilities never acquire an existence oracle for entries outside
+/// their read scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadOnlyDirectoryListing<A: GitHashAlgorithm> {
+    /// Disclosable representable immediate children in tree order.
+    pub entries: DirectoryListing<A>,
+    /// Immediate children whose raw Git tree name contained a control byte
+    /// (`< 0x20`) and were skipped under a parent fully covered by a read grant.
+    pub unrepresentable_entries: usize,
+}
+
+/// Whether a raw single-component Git tree entry name failed [`TreePath`]
+/// parsing solely because it contains an ASCII control byte (`0x01..=0x1f`)
+/// that Git permits in tree objects but `TreeFS` refuses to represent.
+///
+/// Embedded path separators (`/`) and NUL bytes return `false` so malformed
+/// multi-component or NUL-bearing tree names (for example `a\x1b/..`) still
+/// fail closed instead of being masked by an earlier control byte.
+#[must_use]
+pub fn is_unrepresentable_read_only_component(name: &[u8], refusal: &PathRefusal) -> bool {
+    matches!(refusal, PathRefusal::ControlByte { .. })
+        && !name.contains(&b'/')
+        && !name.contains(&0)
+}
+
 /// An immutable view of repository state pinned to one exact commit.
 ///
 /// The view is `Clone` and carries no interior mutability: two workspaces may
@@ -445,6 +476,10 @@ impl<A: GitHashAlgorithm> BaseView<A> {
     /// for `None`. Ancestors of readable prefixes may be listed as directories,
     /// but their unrelated children and non-directory ancestor entries refuse
     /// disclosure rather than acquiring payload-read authority.
+    ///
+    /// Workspace, sparse-manifest, export, and archive materialization MUST use
+    /// this strict variant so unrepresentable tree entry names fail closed
+    /// rather than causing silent data loss.
     pub fn list<S: ObjectSource<A>>(
         &self,
         source: &S,
@@ -452,6 +487,42 @@ impl<A: GitHashAlgorithm> BaseView<A> {
         directory: Option<&TreePath>,
         now: u64,
     ) -> Result<DirectoryListing<A>, BaseError> {
+        self.list_entries(source, capability, directory, now, false)
+            .map(|listing| listing.entries)
+    }
+
+    /// Read-only directory listing for search and indexing consumers.
+    ///
+    /// Returns the same disclosable representable children as [`Self::list`],
+    /// but skips immediate tree entries whose raw single-component name fails
+    /// [`TreePath`] parsing solely because of an ASCII control byte (`< 0x20`).
+    /// Skipped entries are counted in
+    /// [`ReadOnlyDirectoryListing::unrepresentable_entries`] ONLY when
+    /// `directory` is fully covered by a read grant (`GrantScope::Path`); at
+    /// the root (`None`) or on a traversal-only ancestor
+    /// (`GrantScope::DirectoryTraversal`), skipped entries are never counted so
+    /// partial capabilities never gain an existence oracle.
+    ///
+    /// Every other path refusal (for example `..`, `.`, `.git`, embedded `/`,
+    /// NUL, or path/component length overflow) still fails closed.
+    pub fn list_read_only<S: ObjectSource<A>>(
+        &self,
+        source: &S,
+        capability: &mut TreeCapability,
+        directory: Option<&TreePath>,
+        now: u64,
+    ) -> Result<ReadOnlyDirectoryListing<A>, BaseError> {
+        self.list_entries(source, capability, directory, now, true)
+    }
+
+    fn list_entries<S: ObjectSource<A>>(
+        &self,
+        source: &S,
+        capability: &mut TreeCapability,
+        directory: Option<&TreePath>,
+        now: u64,
+        skip_unrepresentable: bool,
+    ) -> Result<ReadOnlyDirectoryListing<A>, BaseError> {
         // Directory resolution rechecks this too, but the root arm has no
         // resolving path and must never skip the repository boundary.
         self.check_repository(capability)?;
@@ -470,6 +541,7 @@ impl<A: GitHashAlgorithm> BaseView<A> {
             Some(path) => capability.authorize_directory(path, now)?,
             None => capability.authorize_root(now)?,
         };
+        let parent_fully_granted = matches!(grant.scope(), GrantScope::Path(_));
         let body = self.read_object(source, &tree_oid, GitObjectKind::Tree, &grant)?;
         capability.charge_fetch(body.len() as u64)?;
         let entries = parse_tree(
@@ -479,6 +551,7 @@ impl<A: GitHashAlgorithm> BaseView<A> {
         )?;
 
         let mut out = Vec::with_capacity(entries.len());
+        let mut unrepresentable_entries = 0_usize;
         for entry in entries {
             // Reaching the root tree is necessary to get to any authorised
             // descendant, but the listing must not become an existence oracle
@@ -491,8 +564,21 @@ impl<A: GitHashAlgorithm> BaseView<A> {
             // Filtering happens BEFORE classify, so an unauthorised name is not
             // even parsed into a typed entry on its way to being discarded.
             let child = match &scope {
-                Some(prefix) => prefix.join(&entry.name, &self.path_policy)?,
-                None => TreePath::parse(&entry.name, &self.path_policy)?,
+                Some(prefix) => prefix.join(&entry.name, &self.path_policy),
+                None => TreePath::parse(&entry.name, &self.path_policy),
+            };
+            let child = match child {
+                Ok(child) => child,
+                Err(refusal)
+                    if skip_unrepresentable
+                        && is_unrepresentable_read_only_component(&entry.name, &refusal) =>
+                {
+                    if parent_fully_granted {
+                        unrepresentable_entries += 1;
+                    }
+                    continue;
+                }
+                Err(refusal) => return Err(BaseError::Path(refusal)),
             };
             if !capability.admits_disclosure(&child) {
                 continue;
@@ -509,7 +595,10 @@ impl<A: GitHashAlgorithm> BaseView<A> {
             }
             out.push((entry.name.clone(), classified));
         }
-        Ok(out)
+        Ok(ReadOnlyDirectoryListing {
+            entries: out,
+            unrepresentable_entries,
+        })
     }
 }
 

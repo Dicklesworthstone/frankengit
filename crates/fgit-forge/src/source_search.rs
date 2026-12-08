@@ -182,7 +182,9 @@ pub struct SourceSearchReport {
     pub bytes_read: usize,
     /// Bytes actually passed through the matcher, including lookahead.
     pub bytes_searched: usize,
-    /// Selected symlink/gitlink entries, whose payloads are never read.
+    /// Selected symlink/gitlink entries and skipped unrepresentable read-only
+    /// tree entry names (control bytes below `0x20`) under fully granted
+    /// scopes, whose payloads are never read.
     pub non_regular_entries: usize,
 }
 
@@ -354,11 +356,27 @@ pub(super) fn discover<A: GitHashAlgorithm, S: ObjectSource<A>>(
     if depth > ctx.limits.max_depth {
         return Err(SearchError::Budget("directory depth"));
     }
-    let children = ctx
+    let listing = ctx
         .base
-        .list(ctx.source, ctx.capability, directory, ctx.now)
+        .list_read_only(ctx.source, ctx.capability, directory, ctx.now)
         .map_err(|e| SearchError::Base(Box::new(e)))?;
-    for (name, entry) in children {
+    if listing.unrepresentable_entries > 0 {
+        discovery.entries = discovery
+            .entries
+            .checked_add(listing.unrepresentable_entries)
+            .filter(|count| *count <= ctx.limits.max_entries)
+            .ok_or(SearchError::Budget("tree entries"))?;
+        // Only count unrepresentable children when this directory itself lies
+        // inside the query scope. A narrowed prefix like `dir/sub` cannot
+        // match an unrepresentable immediate sibling `dir/<ctrl>`.
+        if directory.is_some_and(|dir| ctx.query.includes(dir)) {
+            discovery.excluded = discovery
+                .excluded
+                .checked_add(listing.unrepresentable_entries)
+                .ok_or(SearchError::Budget("tree entries"))?;
+        }
+    }
+    for (name, entry) in listing.entries {
         checkpoint(ctx.cancelled)?;
         discovery.entries += 1;
         if discovery.entries > ctx.limits.max_entries {

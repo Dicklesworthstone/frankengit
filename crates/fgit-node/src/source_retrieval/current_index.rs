@@ -11,7 +11,7 @@ use crate::{
     ClosureSelectionSource, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
     PackContextCheckpoint, checkpoint_pack_context,
 };
-use fgit_forge::source_browse::{SourceBrowseAction, SourceBrowseError, SourceBrowseQuery};
+use fgit_forge::source_browse::SourceBrowseError;
 pub use fgit_graph::GenerationActivation;
 use fgit_graph::lexical::{
     IndexError, LexicalError, LexicalIndexStore, LexicalNamespace, LexicalSelection,
@@ -262,28 +262,15 @@ impl OneNode {
         };
         let forge_position_root = selected.basis().body().forge_position_root;
         drop(selected);
-        let browse = self
-            .browse_source_local_in(
-                request,
-                query.reference,
-                &SourceBrowseQuery {
-                    path: None,
-                    expected_head: Some(head),
-                    expected_commit: Some(commit),
-                    action: SourceBrowseAction::List {
-                        after: None,
-                        limit: 1,
-                    },
-                },
-            )
+        let (verified_head, verified_rcr, verified_commit, root_tree) = self
+            .verify_current_root_tree_local_in(request, query.reference, head, commit)
             .await?;
         live(request)?;
-        if browse.repository_id != self.repository_id
-            || browse.source_head != head
-            || browse.source_commit != commit
-            || browse.source_rcr != rcr
-            || browse.object_id != browse.root_tree
-            || browse.path.is_some()
+        if verified_head != head
+            || verified_commit != commit
+            || verified_rcr != rcr
+            || root_tree.is_zero()
+            || root_tree.algorithm() != self.object_format
         {
             return Err(index_error(IndexError::SourceMismatch));
         }
@@ -299,9 +286,8 @@ impl OneNode {
             source_rcr: rcr,
             forge_position_root,
             commit,
-            tree: browse.root_tree,
+            tree: root_tree,
         };
-        drop(browse);
         let _initial_pin = if let Some(exact) = query.generation {
             Some(
                 self.pin_index_generation(exact.generation_id)

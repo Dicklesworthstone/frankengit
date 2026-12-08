@@ -298,27 +298,27 @@ fn matching_limit_uses_lookahead_and_budget_errors_never_claim_absence() {
     node.shutdown().unwrap();
 }
 
-/// frankengit-mkgq acceptance 2: a root entry whose name is not a valid
-/// TreePath (here a control byte) makes a search a typed refusal, never a
-/// partial answer:
-/// - the unscoped local search (what `fg source search` runs) refuses while
-///   narrowing root scopes, with "unsupported source root path";
-/// - a prefix query and a capability-scoped search refuse while listing the
-///   base tree, with the exact path refusal: the listing parses every root
-///   child before filtering. So an unrepresentable sibling currently refuses
-///   an unrelated scope; making that scope searchable is frankengit-ltkt, not
-///   a claim here.
-///
-/// The near-identical tree without that entry searches normally on every path.
+/// frankengit-ltkt (superseding the frankengit-mkgq control-byte refusal for
+/// read-only search): a root entry whose name contains an ASCII control byte
+/// (`< 0x20`) is skipped rather than refusing the whole search scope:
+/// - the unscoped trusted-local whole-repository search counts the skipped root
+///   entry in `non_regular_entries` (`+1` vs the clean twin) and returns the
+///   exact same matches;
+/// - a capability-scoped search covering only `src` and a prefix-narrowed local
+///   query (`src`) skip the unrelated root control-byte entry WITHOUT counting
+///   it (no root existence oracle), matching the clean twin identically;
+/// - non-control-byte invalid root names (for example `.git`) still fail closed
+///   on every path.
 #[test]
-fn a_root_entry_that_is_not_a_tree_path_refuses_the_search_and_its_twin_succeeds() {
+fn a_control_byte_root_entry_is_skipped_and_counted_only_for_whole_repo_while_git_metadata_refuses()
+{
     use fgit_treefs::{BaseError, PathRefusal};
-    let listing = |result: &Result<SourceSearchReport, NodeWorkspaceRefusal>| {
+    let git_metadata_listing = |result: &Result<SourceSearchReport, NodeWorkspaceRefusal>| {
         matches!(
             result,
             Err(NodeWorkspaceRefusal::SourceSearch(error))
                 if matches!(&**error, SearchError::Base(base)
-                    if matches!(**base, BaseError::Path(PathRefusal::ControlByte { byte: 0x1b, .. })))
+                    if matches!(**base, BaseError::Path(PathRefusal::GitMetadata { .. })))
         )
     };
     let unsupported = |result: &Result<SourceSearchReport, NodeWorkspaceRefusal>| {
@@ -335,25 +335,62 @@ fn a_root_entry_that_is_not_a_tree_path_refuses_the_search_and_its_twin_succeeds
         }
     };
     for format in [Format::Sha1, Format::Sha256] {
+        let twin = Scratch::new();
+        let (twin_node, _) = fixture(&twin, format);
+        let twin_whole = local(&twin_node, &query(&[]), SearchLimits::default()).unwrap();
+        let twin_narrowed = whole_scoped(&twin_node, format).unwrap();
+        let twin_prefixed = local(
+            &twin_node,
+            &query(&[b"src".to_vec()]),
+            SearchLimits::default(),
+        )
+        .unwrap();
+        twin_node.shutdown().unwrap();
+
         let scratch = Scratch::new();
         let (node, _) = fixture_with_root_entry(&scratch, format, Some("e\u{1b}.rs"));
-        let whole = local(&node, &query(&[]), SearchLimits::default());
-        assert!(unsupported(&whole), "{whole:?}");
-        let narrowed = whole_scoped(&node, format);
-        assert!(listing(&narrowed), "{narrowed:?}");
-        let prefixed = local(&node, &query(&[b"src".to_vec()]), SearchLimits::default());
-        assert!(listing(&prefixed), "{prefixed:?}");
+        let whole = local(&node, &query(&[]), SearchLimits::default()).unwrap();
+        assert_eq!(whole.matches, twin_whole.matches);
+        assert_eq!(whole.files_selected, twin_whole.files_selected);
+        assert_eq!(whole.files_read, twin_whole.files_read);
+        assert_eq!(
+            whole.non_regular_entries,
+            twin_whole.non_regular_entries + 1
+        );
+
+        let narrowed = whole_scoped(&node, format).unwrap();
+        assert_eq!(narrowed.matches, twin_narrowed.matches);
+        assert_eq!(narrowed.files_selected, twin_narrowed.files_selected);
+        assert_eq!(narrowed.files_read, twin_narrowed.files_read);
+        assert_eq!(
+            narrowed.non_regular_entries,
+            twin_narrowed.non_regular_entries
+        );
+
+        let prefixed = local(&node, &query(&[b"src".to_vec()]), SearchLimits::default()).unwrap();
+        assert_eq!(prefixed.matches, twin_prefixed.matches);
+        assert_eq!(prefixed.files_selected, twin_prefixed.files_selected);
+        assert_eq!(prefixed.files_read, twin_prefixed.files_read);
+        assert_eq!(
+            prefixed.non_regular_entries,
+            twin_prefixed.non_regular_entries
+        );
         node.shutdown().unwrap();
 
-        let twin = Scratch::new();
-        let (node, _) = fixture(&twin, format);
-        let whole = local(&node, &query(&[]), SearchLimits::default());
-        assert!(whole.is_ok(), "{whole:?}");
-        let narrowed = whole_scoped(&node, format);
-        assert!(narrowed.is_ok(), "{narrowed:?}");
-        let prefixed = local(&node, &query(&[b"src".to_vec()]), SearchLimits::default());
-        assert!(prefixed.is_ok(), "{prefixed:?}");
-        node.shutdown().unwrap();
+        let metadata_scratch = Scratch::new();
+        let (metadata_node, _) = fixture_with_root_entry(&metadata_scratch, format, Some(".git"));
+        assert!(unsupported(&local(
+            &metadata_node,
+            &query(&[]),
+            SearchLimits::default()
+        )));
+        assert!(git_metadata_listing(&whole_scoped(&metadata_node, format)));
+        assert!(git_metadata_listing(&local(
+            &metadata_node,
+            &query(&[b"src".to_vec()]),
+            SearchLimits::default()
+        )));
+        metadata_node.shutdown().unwrap();
     }
 }
 

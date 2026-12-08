@@ -20,6 +20,11 @@ impl LocalSearch for SymbolQuery {
     fn empty(&self, source: SourceSearchReport) -> Self::Report {
         Ok(SymbolSearchReport::empty(source))
     }
+    fn add_non_regular_entries(&self, report: &mut Self::Report, extra: usize) {
+        if let Ok(report) = report {
+            report.non_regular_entries = report.non_regular_entries.saturating_add(extra);
+        }
+    }
     fn run<A: GitHashAlgorithm, S: ObjectSource<A>>(
         &self,
         base: &BaseView<A>,

@@ -15,10 +15,10 @@ use support::*;
 
 const RUST: &[u8] = b"pub fn needle() {}\npub fn needle_more() {}\npub struct Shape;\nmacro_rules! needle_macro { () => { fn needle_generated() {} }; }\npub fn r#type() {}\nconst TEXT: &str = \"fn needle_string() {}\";\n";
 // Non-UTF-8 and terminal-hostile (DEL), yet representable: TreeFS refuses
-// control bytes below 0x20 in any path component, so a name carrying ESC can
-// never be granted, listed or read. That refusal is pinned separately by
-// a_control_byte_root_name_is_a_typed_refusal_that_publishes_nothing
-// (frankengit-mkgq).
+// control bytes below 0x20 in any path component, so read-only search skips
+// and counts a name carrying ESC under a fully granted scope rather than
+// refusing the entire repository (frankengit-ltkt, superseding the
+// frankengit-mkgq refusal contract).
 const RAW_PATH: &[u8] = b"b\xff\x7f.rs";
 const OTHER: &[u8] = b"pub fn needle() {}\n";
 
@@ -408,26 +408,80 @@ fn missing_index_never_falls_back_and_budget_or_trust_refusals_do_not_publish() 
     }
 }
 
-/// A root entry whose name TreeFS cannot represent (here an ESC byte) cannot
-/// be granted, listed or read, so the symbol search refuses the source with a
-/// typed error instead of silently skipping it, and publishes nothing. The
-/// permitted twin is native_cli_scans_and_index_reads_agree_in_both_hash_domains:
-/// the same fixture without this entry (frankengit-mkgq).
+/// Supersedes the original `frankengit-mkgq` whole-scope refusal per
+/// `frankengit-ltkt`: a single root entry containing an ASCII control byte
+/// (`< 0x20`, here ESC) is skipped and counted in `non_regular_entries` for
+/// read-only symbol search and symbol index builds rather than breaking search
+/// across the whole repository, emits no raw control bytes on stdout/stderr,
+/// and still publishes nothing on read-only CLI invocations.
+///
+/// The permitted twin without `e\x1b.rs` is
+/// `native_cli_scans_and_index_reads_agree_in_both_hash_domains`, where
+/// `non_regular_entries` is `2` (`link.rs` + `module.rs`); here it is `3`.
 #[test]
-fn a_control_byte_root_name_is_a_typed_refusal_that_publishes_nothing() {
+fn a_control_byte_root_name_is_skipped_and_counted_without_publishing_or_leaking_escape_bytes() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();
-        let (node, _) = native_fixture(&root, format, Some((b"e\x1b.rs", b"pub fn needle() {}")));
+        let (node, commit) =
+            native_fixture(&root, format, Some((b"e\x1b.rs", b"pub fn needle() {}")));
         let before = generation(&node);
         node.shutdown().unwrap();
-        let output = invoke(&arguments(&root, format, false), 2);
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains("unsupported source root path"), "{error}");
-        assert!(!error.contains('\x1b'));
+
+        let live_output = invoke(&arguments(&root, format, false), 0);
+        let live_text = body(&live_output);
+        assert!(live_text.contains("\"match_count\":2"), "{live_text}");
+        assert!(live_text.contains(&commit.to_string()), "{live_text}");
+        assert!(
+            live_text.contains("\"unsupported_language_files\":1"),
+            "{live_text}"
+        );
+        assert!(
+            live_text.contains("\"non_regular_entries\":3"),
+            "{live_text}"
+        );
+        assert!(
+            live_text.contains("\"repository_changed\":false,\"index_changed\":false"),
+            "{live_text}"
+        );
+        assert!(!live_text.contains('\x1b') && !live_text.contains('\x7f'));
+        assert!(!live_output.stderr.contains(&0x1b));
+
+        // Read-only search must still publish nothing.
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
+
+        // Explicit symbol index build also succeeds past `e\x1b.rs` and agrees
+        // with live scan on both matches and `non_regular_entries`.
+        node.runtime()
+            .block_on(node.build_source_symbol_index_local_in(
+                &node.request_context(),
+                &reference(),
+                None,
+                None,
+                None,
+                Default::default(),
+            ))
+            .unwrap();
         node.shutdown().unwrap();
+
+        let indexed_output = invoke(&arguments(&root, format, true), 0);
+        let indexed_text = body(&indexed_output);
+        assert!(indexed_text.contains("\"match_count\":2"), "{indexed_text}");
+        assert!(indexed_text.contains(&commit.to_string()), "{indexed_text}");
+        assert!(
+            indexed_text.contains("\"unsupported_language_files\":1"),
+            "{indexed_text}"
+        );
+        assert!(
+            indexed_text.contains("\"non_regular_entries\":3"),
+            "{indexed_text}"
+        );
+        assert!(
+            indexed_text.contains("\"repository_changed\":false,\"index_changed\":false"),
+            "{indexed_text}"
+        );
+        assert!(!indexed_text.contains('\x1b') && !indexed_text.contains('\x7f'));
+        assert!(!indexed_output.stderr.contains(&0x1b));
     }
 }
 
