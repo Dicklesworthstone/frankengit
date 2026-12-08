@@ -2,14 +2,15 @@
 //!
 //! Comparisons use exact, case-sensitive UTF-8 bytes. There is no truthiness,
 //! numeric coercion, interpolation, general expression evaluator or shell
-//! substitution. A predicate contains one reference, one comparison and one
-//! literal, with an optional explicit status gate.
+//! substitution. A single status gate controls an ordered disjunction of
+//! conjunctions. Each term compares one typed reference with one literal.
 use super::{Job, NeedsOutputReference, Node, Span, StepOutputReference, WorkflowRefusal, outputs};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bounds are checked before allocating parsed references or literal values.
 pub const MAX_CONDITION_BYTES: usize = 16 * 1024;
 pub const MAX_CONDITION_VALUE_BYTES: usize = outputs::MAX_OUTPUT_VALUE_BYTES;
+pub const MAX_CONDITION_TERMS: usize = 16;
 const MAX_CONDITION_REFERENCE_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,6 +98,24 @@ pub struct ConditionPredicate {
     pub value: String,
 }
 
+impl ConditionPredicate {
+    fn token(&self) -> String {
+        format!(
+            "{} {} '{}'",
+            self.reference.token(),
+            self.comparison.token(),
+            self.value.replace('\'', "''")
+        )
+    }
+}
+
+/// Nonempty, bounded alternatives of ordered conjunctions.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompoundCondition {
+    gate: StatusGate,
+    groups: Vec<Vec<ConditionPredicate>>,
+}
+
 /// Status-only conditions retain their historical canonical representation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Condition {
@@ -104,6 +123,7 @@ pub enum Condition {
     Failure,
     Always,
     Predicate(ConditionPredicate),
+    Compound(CompoundCondition),
 }
 impl Condition {
     #[must_use]
@@ -113,6 +133,7 @@ impl Condition {
             Self::Failure => StatusGate::Failure,
             Self::Always => StatusGate::Always,
             Self::Predicate(predicate) => predicate.gate,
+            Self::Compound(compound) => compound.gate,
         }
     }
 
@@ -124,19 +145,57 @@ impl Condition {
         }
     }
 
-    /// A canonical expression, subsequently escaped as one graph record field.
-    /// Single quotes in literal data are doubled; data is never evaluated again.
+    pub fn predicates(&self) -> impl Iterator<Item = &ConditionPredicate> {
+        let groups = match self {
+            Self::Compound(compound) => compound.groups.as_slice(),
+            _ => &[],
+        };
+        self.predicate().into_iter().chain(groups.iter().flatten())
+    }
+
+    /// Called only after status and containment gates have admitted evaluation.
+    pub fn evaluate_predicates<E>(
+        &self,
+        mut test: impl FnMut(&ConditionPredicate) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        match self {
+            Self::Predicate(predicate) => test(predicate),
+            Self::Compound(compound) => {
+                'alternatives: for group in &compound.groups {
+                    for term in group {
+                        if !test(term)? {
+                            continue 'alternatives;
+                        }
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Canonical text, subsequently escaped as one graph record field.
     #[must_use]
     pub fn token(&self) -> String {
+        let gate = self.status_gate().token();
         match self {
-            Self::Predicate(predicate) => format!(
-                "{} && {} {} '{}'",
-                predicate.gate.token(),
-                predicate.reference.token(),
-                predicate.comparison.token(),
-                predicate.value.replace('\'', "''")
-            ),
-            _ => self.status_gate().token().to_owned(),
+            Self::Predicate(predicate) => format!("{gate} && {}", predicate.token()),
+            Self::Compound(compound) => {
+                let groups = compound
+                    .groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(ConditionPredicate::token)
+                            .collect::<Vec<_>>()
+                            .join(" && ")
+                    })
+                    .collect::<Vec<_>>();
+                format!("{gate} && ({})", groups.join(" || "))
+            }
+            _ => gate.to_owned(),
         }
     }
 }
@@ -173,9 +232,9 @@ pub(super) fn lower(
     parse(value).ok_or_else(|| {
         invalid(
             if construct == "job.if" {
-                "one closed status gate or bounded needs comparison (job.if)"
+                "a status gate with bounded needs comparisons (job.if)"
             } else {
-                "one closed status gate or bounded needs/steps comparison (step.if)"
+                "a status gate with bounded needs/steps comparisons (step.if)"
             },
             span,
         )
@@ -197,13 +256,51 @@ fn parse(value: &str) -> Option<Condition> {
         }
     }
     let mut gate = StatusGate::Success;
+    let mut explicit_gate = false;
     for candidate in [StatusGate::Success, StatusGate::Failure, StatusGate::Always] {
         if let Some(rest) = text.strip_prefix(candidate.token()) {
             text = rest.trim_start().strip_prefix("&&")?.trim_start();
             gate = candidate;
+            explicit_gate = true;
             break;
         }
     }
+    let grouped = text.starts_with('(');
+    if grouped {
+        text = text.strip_prefix('(')?.strip_suffix(')')?.trim();
+    }
+    let (first, mut rest) = parse_term(text, gate)?;
+    if rest.is_empty() {
+        return Some(Condition::Predicate(first));
+    }
+    let mut groups = Vec::new();
+    let mut group = vec![first];
+    let mut count = 1;
+    while !rest.is_empty() {
+        if count == MAX_CONDITION_TERMS {
+            return None;
+        }
+        if let Some(next) = rest.strip_prefix("&&") {
+            rest = next;
+        } else {
+            rest = rest.strip_prefix("||")?;
+            // Keep the explicit gate outside every branch. In ordinary Boolean
+            // syntax "gate && a || b" would allow b to bypass the gate.
+            if explicit_gate && !grouped {
+                return None;
+            }
+            groups.push(std::mem::take(&mut group));
+        }
+        let (term, next) = parse_term(rest.trim_start(), gate)?;
+        group.push(term);
+        rest = next;
+        count += 1;
+    }
+    groups.push(group);
+    Some(Condition::Compound(CompoundCondition { gate, groups }))
+}
+
+fn parse_term(text: &str, gate: StatusGate) -> Option<(ConditionPredicate, &str)> {
     let end = text.find(|c: char| c.is_whitespace() || matches!(c, '=' | '!'))?;
     let reference = reference(&text[..end])?;
     let tail = text[end..].trim_start();
@@ -212,7 +309,7 @@ fn parse(value: &str) -> Option<Condition> {
     } else {
         (Comparison::Ne, tail.strip_prefix("!=")?)
     };
-    let value = literal_value(literal.trim())?;
+    let (value, rest) = literal_value(literal.trim_start())?;
     if matches!(
         reference,
         ConditionReference::NeedsResult { .. }
@@ -224,12 +321,15 @@ fn parse(value: &str) -> Option<Condition> {
     ) {
         return None;
     }
-    Some(Condition::Predicate(ConditionPredicate {
-        gate,
-        reference,
-        comparison,
-        value,
-    }))
+    Some((
+        ConditionPredicate {
+            gate,
+            reference,
+            comparison,
+            value,
+        },
+        rest.trim_start(),
+    ))
 }
 
 fn reference(text: &str) -> Option<ConditionReference> {
@@ -279,13 +379,14 @@ fn valid_job_identifier(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn literal_value(text: &str) -> Option<String> {
-    let mut chars = text.strip_prefix('\'')?.chars().peekable();
-    let mut value = String::with_capacity(text.len().min(MAX_CONDITION_VALUE_BYTES));
-    while let Some(character) = chars.next() {
+fn literal_value(text: &str) -> Option<(String, &str)> {
+    let content = text.strip_prefix('\'')?;
+    let mut chars = content.char_indices().peekable();
+    let mut value = String::new();
+    while let Some((index, character)) = chars.next() {
         let character = if character == '\'' {
-            if chars.peek() != Some(&'\'') {
-                return chars.all(char::is_whitespace).then_some(value);
+            if !matches!(chars.peek(), Some((_, '\''))) {
+                return Some((value, &content[index + 1..]));
             }
             chars.next();
             '\''
@@ -338,47 +439,46 @@ fn validate_source_condition(
 ) -> Result<(), WorkflowRefusal> {
     let Some(node) = node else { return Ok(()) };
     let condition = lower(Some(node), construct, node.span())?;
-    let Some(predicate) = condition.predicate() else {
-        return Ok(());
-    };
-    if let Some(step) = predicate.reference.step()
-        && earlier.is_none_or(|ids| !ids.contains(step))
-    {
-        return Err(invalid(
-            "a condition reference to an earlier named step in the same job",
-            node.span(),
-        ));
-    }
-    if let Some(need) = predicate.reference.dependency() {
-        let direct = match job.get("needs") {
-            Some(Node::Scalar { value, .. }) => value == need,
-            Some(Node::Sequence { items, .. }) => items
-                .iter()
-                .any(|item| matches!(item, Node::Scalar { value, .. } if value == need)),
-            _ => false,
-        };
-        let producer = sources.get(need).filter(|_| direct).ok_or_else(|| {
-            invalid(
-                "a condition reference to a declared direct nonmatrix dependency",
-                node.span(),
-            )
-        })?;
-        if producer.get("strategy").is_some() {
+    for predicate in condition.predicates() {
+        if let Some(step) = predicate.reference.step()
+            && earlier.is_none_or(|ids| !ids.contains(step))
+        {
             return Err(invalid(
-                "a condition reference to a declared direct nonmatrix dependency",
+                "a condition reference to an earlier named step in the same job",
                 node.span(),
             ));
         }
-        if let ConditionReference::NeedsOutput(reference) = &predicate.reference
-            && producer
-                .get("outputs")
-                .and_then(|outputs| outputs.get(reference.output_name()))
-                .is_none()
-        {
-            return Err(invalid(
-                "a condition output declared by its direct nonmatrix dependency",
-                node.span(),
-            ));
+        if let Some(need) = predicate.reference.dependency() {
+            let direct = match job.get("needs") {
+                Some(Node::Scalar { value, .. }) => value == need,
+                Some(Node::Sequence { items, .. }) => items
+                    .iter()
+                    .any(|item| matches!(item, Node::Scalar { value, .. } if value == need)),
+                _ => false,
+            };
+            let producer = sources.get(need).filter(|_| direct).ok_or_else(|| {
+                invalid(
+                    "a condition reference to a declared direct nonmatrix dependency",
+                    node.span(),
+                )
+            })?;
+            if producer.get("strategy").is_some() {
+                return Err(invalid(
+                    "a condition reference to a declared direct nonmatrix dependency",
+                    node.span(),
+                ));
+            }
+            if let ConditionReference::NeedsOutput(reference) = &predicate.reference
+                && producer
+                    .get("outputs")
+                    .and_then(|outputs| outputs.get(reference.output_name()))
+                    .is_none()
+            {
+                return Err(invalid(
+                    "a condition output declared by its direct nonmatrix dependency",
+                    node.span(),
+                ));
+            }
         }
     }
     Ok(())
@@ -407,34 +507,35 @@ fn validate_condition(
     by_name: &BTreeMap<&str, &Job>,
     earlier: Option<&BTreeSet<&str>>,
 ) -> Result<(), WorkflowRefusal> {
-    let Some(predicate) = condition.predicate() else {
-        return Ok(());
-    };
-    if let Some(step) = predicate.reference.step()
-        && earlier.is_none_or(|ids| !ids.contains(step))
-    {
-        return Err(invalid(
-            "a condition reference to an earlier named step in the same job",
-            span,
-        ));
-    }
-    if let Some(need) = predicate.reference.dependency() {
-        let producer = by_name
-            .get(need)
-            .filter(|producer| producer.matrix.is_none() && job.needs.iter().any(|id| id == need))
-            .ok_or_else(|| {
-                invalid(
-                    "a condition reference to a declared direct nonmatrix dependency",
-                    span,
-                )
-            })?;
-        if let ConditionReference::NeedsOutput(reference) = &predicate.reference
-            && !producer.outputs.contains_key(reference.output_name())
+    for predicate in condition.predicates() {
+        if let Some(step) = predicate.reference.step()
+            && earlier.is_none_or(|ids| !ids.contains(step))
         {
             return Err(invalid(
-                "a condition output declared by its direct nonmatrix dependency",
+                "a condition reference to an earlier named step in the same job",
                 span,
             ));
+        }
+        if let Some(need) = predicate.reference.dependency() {
+            let producer = by_name
+                .get(need)
+                .filter(|producer| {
+                    producer.matrix.is_none() && job.needs.iter().any(|id| id == need)
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "a condition reference to a declared direct nonmatrix dependency",
+                        span,
+                    )
+                })?;
+            if let ConditionReference::NeedsOutput(reference) = &predicate.reference
+                && !producer.outputs.contains_key(reference.output_name())
+            {
+                return Err(invalid(
+                    "a condition output declared by its direct nonmatrix dependency",
+                    span,
+                ));
+            }
         }
     }
     Ok(())

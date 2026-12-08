@@ -35,11 +35,11 @@ pub(super) fn lower_command(
             WorkflowError::UnsupportedRunner(job.runs_on.clone()),
         ));
     }
-    if job.condition.predicate().is_some()
+    if job.condition.predicates().next().is_some()
         || job
             .steps
             .iter()
-            .any(|step| step.condition.predicate().is_some())
+            .any(|step| step.condition.predicates().next().is_some())
     {
         return Err(unsupported(
             job,

@@ -361,3 +361,65 @@ fn plain_status_and_output_reference_apis_remain_distinct() {
     assert!(NeedsOutputReference::parse("${{ needs.build.result }}").is_err());
     assert!(StepOutputReference::parse("${{ steps.before.outcome }}").is_err());
 }
+
+#[test]
+fn compound_conditions_bind_order_operators_and_every_reference() {
+    let a = "needs.build.result == 'success'";
+    let b = "needs.build.outputs.flag == 'one && two || ) it''s'";
+    let c = "needs.build.outputs.flag != ''";
+    let compile_condition = |condition: &str| graph(&source(condition, "success()"));
+    let plan = compile_condition(&format!("{a} || {b} && {c}"));
+    assert!(plan.canonical_bytes().starts_with("fgit-workflow/v14\n"));
+    assert_eq!(
+        plan.canonical_bytes(),
+        compile_condition(&format!("success() && ({a} || {b} && {c})")).canonical_bytes()
+    );
+    assert_ne!(
+        plan.canonical_bytes(),
+        compile_condition(&format!("{b} && {c} || {a}")).canonical_bytes()
+    );
+    assert_ne!(
+        plan.canonical_bytes(),
+        compile_condition(&format!("{a} && {b} && {c}")).canonical_bytes()
+    );
+    for rejected in [
+        format!("success() && {a} || {b}"),
+        format!("{a} || needs.unknown.result == 'success'"),
+        format!("{a} && needs.build.outputs.undeclared == ''"),
+        format!("{a} ||"),
+        format!("({a}) && {b}"),
+        format!("{a} && ({b} || {c})"),
+        std::iter::repeat_n(a, 17).collect::<Vec<_>>().join(" && "),
+    ] {
+        refuse(&source(&rejected, "success()"));
+    }
+    let maximum = std::iter::repeat_n(a, 16).collect::<Vec<_>>().join(" || ");
+    assert!(compile_condition(&maximum).has_conditional_predicates());
+    refuse(&source(
+        "success()",
+        "steps.before.outcome == 'success' || steps.later.outcome == 'success'",
+    ));
+}
+
+#[test]
+fn compound_selection_resolves_only_needed_terms_in_source_order() {
+    let plan = graph(&source(
+        "always() && (needs.build.outputs.flag == 'a' && needs.build.outputs.flag == 'b' || needs.build.outputs.flag == 'c' && needs.build.outputs.flag == 'd')",
+        "success()",
+    ));
+    let condition = &plan.jobs[1].condition;
+    for (values, result, visited) in [
+        ([Some(false), None, Some(true), Some(true)], Ok(true), "acd"),
+        ([Some(true), Some(true), None, None], Ok(true), "ab"),
+        ([Some(true), None, Some(true), Some(true)], Err(()), "ab"),
+        ([Some(false), None, Some(false), None], Ok(false), "ac"),
+    ] {
+        let mut seen = String::new();
+        let selected = condition.evaluate_predicates(|term| {
+            seen.push_str(&term.value);
+            let index = usize::from(term.value.as_bytes()[0] - b'a');
+            values[index].ok_or(())
+        });
+        assert_eq!((selected, seen.as_str()), (result, visited));
+    }
+}

@@ -65,6 +65,8 @@ pub const STEP_OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v12";
 /// Comparisons bind their status gate, typed reference, operation and literal.
 /// Status-only conditions retain every previous canonical byte.
 pub const CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v13";
+/// Multiple comparisons with ordered short-circuit selection.
+pub const COMPOUND_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v14";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,7 +167,12 @@ impl WorkflowGraph {
             .jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
-        let version = if self.has_conditional_predicates() {
+        let version = if self
+            .conditions()
+            .any(|condition| matches!(condition, Condition::Compound(_)))
+        {
+            COMPOUND_CONDITION_CANONICAL_VERSION
+        } else if self.has_conditional_predicates() {
             CONDITION_CANONICAL_VERSION
         } else if self.has_step_output_bindings() {
             STEP_OUTPUT_CANONICAL_VERSION
@@ -390,12 +397,13 @@ impl WorkflowGraph {
     /// Whether execution must evaluate comparisons over settled observations.
     #[must_use]
     pub fn has_conditional_predicates(&self) -> bool {
-        self.jobs.iter().any(|job| {
-            job.condition.predicate().is_some()
-                || job
-                    .steps
-                    .iter()
-                    .any(|step| step.condition.predicate().is_some())
+        self.conditions()
+            .any(|condition| condition.predicates().next().is_some())
+    }
+
+    fn conditions(&self) -> impl Iterator<Item = &Condition> {
+        self.jobs.iter().flat_map(|job| {
+            std::iter::once(&job.condition).chain(job.steps.iter().map(|step| &step.condition))
         })
     }
 

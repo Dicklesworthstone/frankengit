@@ -42,7 +42,7 @@ fn unsupported_expressions_refuse_at_the_condition_span() {
         assert!(matches!(
             error,
             WorkflowRefusal::Malformed {
-                expected: "one closed status gate or bounded needs comparison (job.if)",
+                expected: "a status gate with bounded needs comparisons (job.if)",
                 ..
             }
         ));

@@ -41,9 +41,9 @@ describes the capture and export contract used in the example.
 
 ## Accepted syntax
 
-A condition is one of `success()`, `failure()`, or `always()`, or one comparison
-using `==` or `!=` against a single-quoted string. A comparison may have one
-leading status gate joined by `&&`:
+A condition is a status gate (`success()`, `failure()`, or `always()`) or a
+sequence of comparisons using `==` or `!=` against single-quoted strings. A
+leading status gate may be joined to the comparisons by `&&`.
 
 ```yaml
 if: needs.build.result == 'success'
@@ -85,10 +85,30 @@ The condition parser caps an expression at 16 KiB and a decoded literal at
 8 KiB scalar cap can be the tighter expression limit. These are byte bounds,
 including UTF-8 multibyte characters. NUL in a literal refuses.
 
-General expressions remain unsupported: no `||`, chained comparisons, arbitrary
-parentheses or functions, `cancelled()`, index syntax, context wildcards, numeric
-or boolean literals, partial interpolation, or conditions substituted into
-scripts. A supported comparison is evaluated once as typed data.
+### Combining results and outputs
+
+Use up to sixteen comparisons to select a job or step. For example, a diagnostic
+job that declares direct dependencies on both `build` and `test` can run after
+either fails.
+
+```yaml
+needs: [build, test]
+if: failure() && (needs.build.result == 'failure' || needs.test.result == 'failure')
+```
+
+Comparisons joined by `&&` form a group. Groups joined by `||` are
+alternatives. The runner evaluates from left to right, skips the rest of a
+false group, and stops after the first true group. A result guard can therefore
+protect an unavailable output, as in
+`always() && (needs.build.result == 'success' && needs.build.outputs.channel == 'release')`.
+An unavailable output in an evaluated comparison still refuses the consumer.
+Source binding checks validate every reference, including short-circuited ones.
+
+The status gate applies to the entire expression. With an explicit gate, put
+the alternatives inside a single outer pair of parentheses. A bare expression
+has the ordinary success gate. Parentheses around individual groups, nested
+expressions, arbitrary functions and interpolation remain unsupported. Quoted
+literal contents may contain operators, parentheses or doubled single quotes.
 
 ## Status gates and results
 
@@ -174,7 +194,9 @@ from a well-defined comparison whose result is false, which simply skips work.
 
 ## Identity, recovery, and execution profiles
 
-A workflow using a comparison selects `fgit-workflow/v13`. Its canonical graph
+A workflow with a single comparison per condition selects `fgit-workflow/v13`.
+A condition containing two or more comparisons selects `fgit-workflow/v14` and
+commits their order, grouping and operators. Its canonical graph
 includes the gate, reference, comparison operator, and exact literal, with
 record delimiters escaped. Changing a selected output, result, literal, or
 operator changes the graph commitment. Status-only conditions and workflows
@@ -206,6 +228,6 @@ the familiar shape documented in the GitHub
 [contexts reference](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 and [expressions reference](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions).
 This is a bounded native profile. In particular, exact case-sensitive comparison,
-missing-output refusal, one comparison per condition, direct nonmatrix dependency
+missing-output refusal, bounded comparison lists, direct nonmatrix dependency
 selection, and the existing containment gates are explicit native rules. This
 implementation does not claim general GitHub expression compatibility.

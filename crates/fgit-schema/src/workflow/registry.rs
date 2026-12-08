@@ -93,7 +93,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "job.if",
         status: ConstructStatus::Normalized,
-        reason: "closed success()/failure()/always() gates and one exact string ==/!= comparison over a direct nonmatrix needs result or declared output; bare comparisons imply success(), and arbitrary expressions refuse",
+        reason: "one status gate and up to 16 short-circuited ==/!= comparisons over direct nonmatrix needs results or declared outputs; && binds before ||; bare comparisons imply success()",
     },
     Construct {
         key: "job.needs",
@@ -153,7 +153,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.if",
         status: ConstructStatus::Normalized,
-        reason: "closed status gates and one exact string ==/!= comparison over direct nonmatrix needs or earlier named step outcome/conclusion/output; values are literal, missing outputs refuse, and predicates grant no authority",
+        reason: "one status gate and up to 16 short-circuited ==/!= comparisons over direct nonmatrix needs or earlier step outcomes/conclusions/outputs; selected missing values refuse",
     },
     Construct {
         key: "step.name",

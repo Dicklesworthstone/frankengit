@@ -241,3 +241,60 @@ fn result_only_predicate_cannot_revive_work_after_a_caller_cancellation_rebounds
     assert_eq!(report.jobs[1].outcome, JobOutcome::Cancelled);
     assert!(report.jobs[1].steps.is_empty());
 }
+
+#[test]
+fn compound_jobs_short_circuit_unavailable_outputs_without_weakening_status_gates() {
+    let result = "needs.build.result == 'failure'";
+    let absent = "needs.build.outputs.version != ''";
+    let success = "needs.build.result == 'success'";
+    for (condition, expected) in [
+        (
+            format!("always() && ({result} || {absent})"),
+            JobOutcome::Succeeded,
+        ),
+        (
+            format!("always() && ({success} && {absent})"),
+            JobOutcome::Skipped,
+        ),
+        (
+            format!("always() && ({success} || {absent})"),
+            JobOutcome::Refused,
+        ),
+        (
+            format!("always() && ({result} || {success} && {absent})"),
+            JobOutcome::Succeeded,
+        ),
+        (format!("{result} || {absent}"), JobOutcome::Skipped),
+    ] {
+        let source = conditioned_job(&condition).replace(
+            "    env:\n      VERSION: '${{ needs.build.outputs.version }}'\n",
+            "",
+        );
+        let mut worker = Executor::new(failed_output());
+        let report = run(&source, &mut worker, 65536);
+        assert_eq!(report.jobs[1].outcome, expected, "{condition}");
+        assert_eq!(
+            worker.started.len(),
+            1 + usize::from(expected == JobOutcome::Succeeded)
+        );
+        assert!(!report.succeeded());
+    }
+}
+
+#[test]
+fn compound_step_selects_actual_command_from_prior_step_outcome_and_output() {
+    let source = "name: steps\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n      - id: emit\n        run: emit\n      - if: steps.emit.outcome == 'failure' || steps.emit.conclusion == 'success' && steps.emit.outputs.version == 'ready'\n        run: release\n";
+    for (value, selected) in [("ready", true), ("preview", false)] {
+        let mut worker = Executor::new(produced(value));
+        let report = run(source, &mut worker, 65536);
+        assert_eq!(report.jobs[0].outcome, JobOutcome::Succeeded);
+        assert_eq!(
+            worker.scripts,
+            if selected {
+                vec!["emit", "release"]
+            } else {
+                vec!["emit"]
+            }
+        );
+    }
+}

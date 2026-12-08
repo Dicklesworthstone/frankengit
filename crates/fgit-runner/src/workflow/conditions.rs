@@ -38,11 +38,10 @@ pub(crate) fn job_condition(
     if !gate {
         return Ok(false);
     }
-    let Some(predicate) = condition.predicate() else {
-        return Ok(true);
-    };
-    let actual = dependency_value(&predicate.reference, completed, exported);
-    compare(predicate, actual)
+    condition.evaluate_predicates(|predicate| {
+        let actual = dependency_value(&predicate.reference, completed, exported);
+        compare(predicate, actual)
+    })
 }
 
 /// Skips are scheduler state, never fabricated process observations. Keeping
@@ -90,22 +89,21 @@ pub(super) fn step_condition(
     if !gate {
         return Ok(false);
     }
-    let Some(predicate) = condition.predicate() else {
-        return Ok(true);
-    };
-    let actual = match &predicate.reference {
-        ConditionReference::StepOutcome { step } => {
-            states.states.get(step.as_str()).map(|state| state.0)
-        }
-        ConditionReference::StepConclusion { step } => {
-            states.states.get(step.as_str()).map(|state| state.1)
-        }
-        ConditionReference::StepOutput(reference) => {
-            output_values::observed_step_value(report, reference)
-        }
-        reference => dependency_value(reference, completed, exported),
-    };
-    compare(predicate, actual)
+    condition.evaluate_predicates(|predicate| {
+        let actual = match &predicate.reference {
+            ConditionReference::StepOutcome { step } => {
+                states.states.get(step.as_str()).map(|state| state.0)
+            }
+            ConditionReference::StepConclusion { step } => {
+                states.states.get(step.as_str()).map(|state| state.1)
+            }
+            ConditionReference::StepOutput(reference) => {
+                output_values::observed_step_value(report, reference)
+            }
+            reference => dependency_value(reference, completed, exported),
+        };
+        compare(predicate, actual)
+    })
 }
 
 fn dependency_value<'a>(
