@@ -456,7 +456,7 @@ export function apiError(status) {
 function requirePublicationEnvelope(path, method, body, key, read) {
   const route = path.split('?', 1)[0];
   const publication = /^pulls\/[1-9][0-9]*\/(?:open|update|close|reopen|retarget|merge|fast-forward|reviews\/(?:approve|request-changes|withdraw))$/.test(route) ||
-    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land|land-candidate|land-squash)$/.test(route) ||
+    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land|land-candidate|land-squash|land-rebase)$/.test(route) ||
     (method !== 'GET' && /^pulls\/[1-9][0-9]*\/(?:comments(?:\/append)?|labels(?:\/add)?)$/.test(route)) ||
     /^source\/(?:apply|initial\/apply|rebase\/apply|branches\/(?:create|update|delete|rename|transaction)|bundle\/(?:import|fetch)|tags\/(?:lightweight|annotated|delete))$/.test(route);
   const recovery = route === 'outcomes';
@@ -612,9 +612,9 @@ export class Transport {
     if (this.#queues) {
       const list = /^queues(?:\?[^#]*)?$/.test(path);
       const selected = /^(?:queues|pulls)\/[1-9][0-9]*(?:\?[^#]*)?$/.test(path);
-      const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash)$/.test(path);
-      const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix)?$/.test(path);
-      const inspect = /^pulls\/[1-9][0-9]*\/inspect$/.test(path);
+      const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash|land-rebase)$/.test(path);
+      const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix)?$/.test(path) || /^pulls\/[1-9][0-9]*\/prepare-rebase$/.test(path);
+      const inspect = /^pulls\/[1-9][0-9]*\/inspect(?:-rebase)?$/.test(path);
       const targetTree = path === 'source/tree';
       const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land)$/.test(path);
       const outcome = path === 'outcomes';
@@ -730,7 +730,7 @@ export class Transport {
       : this.#artifacts
       ? /^artifacts\/[0-9a-f]{64}(?:\/content)?$/.test(path)
       : this.#queues
-      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|land-candidate|land-squash))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/inspect)?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
+      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|land-candidate|land-squash|land-rebase))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/(?:inspect|prepare-rebase|inspect-rebase))?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
       : this.#checkEvidence
       ? /^pulls\/[1-9][0-9]*\/checks\/evidence\?[^#]+$/.test(path)
       : this.#pullReadOnly

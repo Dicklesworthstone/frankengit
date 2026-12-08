@@ -403,6 +403,69 @@ independent outcome API when the write ceiling has been narrowed. A fresh
 request without valid complete bundle bytes cannot publish. A lost response
 or `outcome_unknown` does not establish rollback.
 
+### Browser rebase workflow
+
+The queue page at `/ui/queues/` supports the complete rebase lifecycle. Enable
+the queue and PR read surfaces and use a credential with the independent
+`read,pulls-read,queues-read` grants to prepare and inspect. Landing still
+requires the separately enabled `queues-land` authority and target-write
+ceiling described above.
+
+1. Load the queue, select **Prepare rebase series** on its first entry, and load
+   the head PR's coordinates at the selected queue snapshot. Retain the exact
+   queue version, PR version, native source/target reference bytes and tips, and
+   explicitly enter the expected policy epoch. A stale target requires an
+   explicit target refresh and new observations before preparation.
+2. Enter the upstream boundary excluded from the replayed source suffix, the
+   committer and timestamp, and an explicit empty-commit policy (`stop`, `drop`
+   or `keep`). Choose direct path matching or exact rename detection. Rebase
+   preserves original authors and messages; it does not use the merge/squash
+   author or message controls.
+3. Choose **Prepare and inspect complete candidate**. The browser calls the
+   existing PR `prepare-rebase` and `inspect-rebase` endpoints as bounded reads,
+   without a publication key. PR preparation verifies the exact PR subject;
+   the browser independently retains the observed queue head and version. It
+   does not label the PR response as a native queue-preparation receipt.
+4. Inspect every rewritten commit's hash, native author/message bytes, single
+   parent, tree, and intermediate changes. The original source-to-final
+   comparison is shown separately, so a temporary protected-path change cannot
+   disappear behind an empty final diff. Native commit text previews share a
+   512 KiB display budget; clipping is explicit, while the complete inspection
+   download retains every verified commit body and comparison.
+5. Export the exact candidate for independent review on the Pull requests
+   page, and collect any required checks for that complete series. Text and
+   native byte reference identities survive this handoff. Stage the inspected
+   landing, save its private recovery receipt, then explicitly confirm and send
+   it to `/queues/{number}/land-rebase`. Native admission rechecks the original
+   queue, PR, refs, policy and evidence before the coupled publication.
+
+A conflict or `became_empty` result shows the stopped source commit and any
+provisional completed steps, but exposes no publishable bundle or staging
+control. An empty stop can be prepared again after an explicit policy choice.
+A conflict can be resolved through the PR rebase workflow and its completed
+candidate exported for import here. Changing the source instead requires new
+queue/PR observations and any corresponding evidence.
+
+**Import an independently prepared candidate** accepts the existing
+`frankengit-browser-candidate-v1` JSON artifact, bounded to 24 MiB with the
+existing 16 MiB bundle limit. First select the exact queue head, landing method,
+PR coordinates and policy epoch. The artifact must match that repository
+incarnation, method and complete subject. The browser verifies the checksum and
+always sends the original bundle through a fresh native inspection; an
+exported report or checksum never substitutes for verification. A rebase uses
+`inspect-rebase`, and a generic merge inspection cannot unlock its staging
+control. Imported artifacts do not need new author, message or replay inputs;
+the page identifies the absent preparation receipt instead of inventing one.
+
+Candidate reads and imports create no transaction. Draft or method edits clear
+the inspected candidate but retain any already-staged request. A lost response,
+reload or later queue movement preserves its original `land-rebase` action,
+exact command and bundle bytes, and original recovery key. Receipt restoration
+does not inspect, prepare or send a replacement. An explicit identical retry
+uses the original credential; an explicitly selected rotated recovery-only
+credential can query only the original outcome. The ordered-prefix browser
+preview continues to use merge commits.
+
 ## Read consistency and bounds
 
 List queries accept `limit=1..100` (default `50`), `after`, and `expected_head`.
@@ -505,3 +568,12 @@ publication, unchanged FIFO and refs, stale observations, lost-response retry,
 subsequent PR edits, original refused/committed outcomes and process restart.
 Parser and credential tests cover both deployment ceilings, same-credential
 grants before body acceptance, raw ref bytes and full-size encoded PR bodies.
+
+`tests/browser/queues-rebase.test.mjs` and `queues-view.test.mjs` exercise the
+browser queue rebase lifecycle with controlled HTTP/DOM peers and real native
+commit hashes: both object formats, byte references, complete-series inspection,
+conflict/empty stops, imported artifacts, independent PR review handoff,
+substituted-method refusal, explicit staging, lost replies and original-key
+recovery. They also prove that queue transport additions do not admit PR merge,
+review or source publication routes. These are browser protocol/controller
+tests; the native TCP suites above establish repository publication behavior.

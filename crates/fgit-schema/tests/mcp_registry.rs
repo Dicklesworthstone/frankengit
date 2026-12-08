@@ -625,8 +625,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 113"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 109"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 114"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 110"));
     assert!(
         mcp_tools
             .contents
@@ -649,7 +649,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 113"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 114"));
 }
 
 #[test]
@@ -659,7 +659,7 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 109);
+    assert_eq!(active_names.len(), 110);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));

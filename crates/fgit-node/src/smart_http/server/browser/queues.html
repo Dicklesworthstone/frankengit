@@ -46,7 +46,7 @@
         <label>Expected queue version<input id="queue-version" inputmode="numeric" autocomplete="off" required></label>
         <label>Target reference format<select id="target-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
         <label>Full target branch reference<input id="target-ref" autocomplete="off" maxlength="2048" spellcheck="false" required placeholder="refs/heads/main"></label>
-        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="refresh">Refresh the head PR after the target advances</option><option value="prepare-prefix">Test an ordered prefix of this queue</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option></select></label>
+        <label>Action<select id="queue-action"><option value="enqueue">Enqueue PR</option><option value="dequeue">Dequeue PR</option><option value="reorder">Replace complete queue order</option><option value="refresh">Refresh the head PR after the target advances</option><option value="prepare-prefix">Test an ordered prefix of this queue</option><option value="land">Land queue head by fast-forward</option><option value="land-candidate">Prepare, inspect and land a queue-head merge commit</option><option value="land-squash">Prepare, inspect and land a queue-head squash commit</option><option value="land-rebase">Prepare, inspect and land a queue-head rebase series</option></select></label>
 
         <fieldset id="pr-fields">
           <legend>Exact pull request coordinates</legend>
@@ -82,27 +82,45 @@
         </fieldset>
         <fieldset id="candidate-fields" hidden disabled>
           <legend>Commit parameters</legend>
-          <label>Author<input id="candidate-author" maxlength="1024" autocomplete="off" required placeholder="Name &lt;email&gt;"></label>
-          <label>Committer<input id="candidate-committer" maxlength="1024" autocomplete="off" required placeholder="Name &lt;email&gt;"></label>
-          <label>Commit timestamp (Unix seconds)<input id="candidate-timestamp" inputmode="numeric" autocomplete="off" required></label>
-          <label>Commit message format<select id="candidate-message-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
-          <label>Explicit commit message<textarea id="candidate-message" rows="5" maxlength="131072" autocomplete="off" spellcheck="false" required></textarea></label>
-          <label>Native merge profile<select id="candidate-profile"><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option><option value="builtin-attributes-v1">Built-in attribute drivers</option><option value="recursive-path-merge-v1">Recursive path merge (multiple merge bases)</option><option value="compact-path-merge-v1">Compact Myers path merge</option></select></label>
+          <label>Committer<input id="candidate-committer" maxlength="1024" autocomplete="off" placeholder="Name &lt;email&gt;"></label>
+          <label>Commit timestamp (Unix seconds)<input id="candidate-timestamp" inputmode="numeric" autocomplete="off"></label>
+          <fieldset id="candidate-merge-fields">
+            <legend>Merge or squash commit</legend>
+            <label>Author<input id="candidate-author" maxlength="1024" autocomplete="off" placeholder="Name &lt;email&gt;"></label>
+            <label>Commit message format<select id="candidate-message-kind"><option value="text">Text</option><option value="hex">Native bytes as lowercase hex</option></select></label>
+            <label>Explicit commit message<textarea id="candidate-message" rows="5" maxlength="131072" autocomplete="off" spellcheck="false"></textarea></label>
+            <label>Native merge profile<select id="candidate-profile"><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option><option value="builtin-attributes-v1">Built-in attribute drivers</option><option value="recursive-path-merge-v1">Recursive path merge (multiple merge bases)</option><option value="compact-path-merge-v1">Compact Myers path merge</option></select></label>
+          </fieldset>
+          <fieldset id="candidate-rebase-fields" hidden disabled>
+            <legend>Complete rebase series</legend>
+            <label>Upstream boundary commit (excluded from the replayed source suffix)<input id="candidate-upstream" maxlength="71" autocomplete="off" spellcheck="false"></label>
+            <label>When a replayed commit becomes empty<select id="candidate-empty"><option value="stop">Stop for an explicit decision</option><option value="drop">Drop empty commits</option><option value="keep">Keep empty commits</option></select></label>
+            <label>Rebase file matching<select id="candidate-rebase-profile"><option value="path-merge-v1">Direct path merge</option><option value="exact-renames-v1">Exact rename detection</option></select></label>
+            <p>The source suffix is replayed in order onto the exact target. Original authors and messages are retained; the committer and timestamp above apply to rewritten commits. Every rewritten commit and intermediate change is inspected.</p>
+          </fieldset>
           <button id="candidate-prepare" type="button">Prepare and inspect complete candidate</button>
-          <p class="hint">Preparation requires independent repository read, PR-read and queue-read grants. It preserves the selected queue version, head, refs, tips and policy epoch. It creates no transaction and grants no landing permission. Conflicts stop here; update the source explicitly and reselect the queue.</p>
+          <p class="hint">Preparation requires independent repository read, PR-read and queue-read grants. The browser retains the selected queue version and head alongside the exact PR refs, tips and policy epoch. Rebase preparation verifies the PR subject; queue membership is checked again at landing. Preparation creates no transaction and grants no landing permission. Conflicts and empty stops expose no publishable candidate.</p>
         </fieldset>
         <button id="prepare" type="submit">Prepare exact request — do not send</button>
+      </form>
+      <form id="candidate-import">
+        <fieldset id="candidate-import-fields" hidden disabled>
+          <legend>Import an independently prepared candidate</legend>
+          <label>PR candidate artifact (JSON, up to 24 MiB)<input id="candidate-import-file" type="file" accept="application/json,.json" required></label>
+          <button id="candidate-import-submit" type="submit">Import and inspect for the selected queue head</button>
+          <p class="hint">Select the exact queue-head PR coordinates, expected policy epoch and landing method above. The artifact must match that subject. Its complete original bundle receives a fresh native inspection before staging; importing does not send a landing.</p>
+        </fieldset>
       </form>
     </section>
 
     <section id="candidate-section" aria-labelledby="candidate-heading" hidden>
       <h2 id="candidate-heading">Complete native candidate inspection</h2>
-      <p>The entire bundle and every reported changed path pass native inspection before this candidate can be staged. The commit hash and selected parent shape are checked: target then source for merge, or target alone for squash. Binary bodies remain excluded. Any draft edit clears this candidate; it never changes an unresolved prepared request.</p>
+      <p>The entire bundle and every reported changed path pass native inspection before this candidate can be staged. Commit hashes and parents are checked: target then source for merge, target alone for squash, or a complete linear chain from the target for rebase. Rebase inspection includes every rewritten commit and intermediate change. Binary bodies remain excluded. Any draft edit clears this candidate; it never changes an unresolved prepared request.</p>
       <div id="candidate-report"></div>
       <button id="candidate-bundle-download" type="button">Save exact candidate bundle</button>
-      <button id="candidate-inspection-download" type="button">Save complete inspection and native landing form</button>
+      <button id="candidate-inspection-download" type="button">Save complete inspection and exact landing guards</button>
       <button id="candidate-review-download" type="button">Export candidate for independent PR review</button>
-      <p class="hint">For text branch refs, a reviewer can import that candidate on the Pull requests page using their own credential. Reviews and checks bind this exact candidate and remain separate from landing. Native byte refs are retained in the bundle and inspection downloads.</p>
+      <p class="hint">A reviewer can import that candidate on the Pull requests page using their own credential. Text and native byte references retain their exact identity. Reviews and checks bind this exact candidate and remain separate from landing. The source branch is preserved by queue landing.</p>
     </section>
 
     <section id="prefix-section" aria-labelledby="prefix-heading" hidden>

@@ -2,7 +2,7 @@
 import { Transport, copy, fail, form, hex, integer, keys, oid, pinned, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
 import { base64, fromBase64, recovery } from './pulls-actions.mjs';
 import { makeBoundary, PREPARATION_LIMIT } from './pulls-candidate.mjs';
-import { prefixReply, prefixRequest, queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
+import { prefixReply, prefixRequest, queueCandidateRequest, queueCandidateSummary, queueImportedCandidate, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
 import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, REFRESH_RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
   queuePublication, queueRequestKey, queueReference, queueScope, queueShow } from './queues-protocol.mjs';
 export { RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT } from './queues-protocol.mjs';
@@ -111,6 +111,7 @@ export class QueueClient {
     if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
     const request = queuePreparationRequest(number, fields, metadata, scope);
     this.#validateObserved(number, request.action, request.fields);
+    const queueHead = this.#observed.get(number).head;
     return this.#runPreparation(async check => {
       let artifact;
       try {
@@ -119,14 +120,36 @@ export class QueueClient {
         check();
         const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
         artifact = result.artifact; check();
-        if (artifact) {
-          const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
-          const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
-          check();
-          const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
-          artifact.metadata = copy(result.metadata); artifact.inspection = copy(inspected.reply); this.#artifact = artifact;
-        }
+        if (artifact) await this.#inspectCandidate(artifact, result.metadata, queueHead, check);
         return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
+      } finally {
+        if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
+      }
+    });
+  }
+  async #inspectCandidate(artifact, metadata, queueHead, check) {
+    const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
+    const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
+    check();
+    const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
+    artifact.metadata = copy(metadata); artifact.inspection = copy(inspected.reply); artifact.queueHead = queueHead;
+    this.#artifact = artifact;
+    return inspected;
+  }
+  async importCandidate(number, fields, serialized, method) {
+    const scope = this.#selected();
+    if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
+    const selected = normalizeQueueFields('land', fields, scope.format), action = queueCandidateAction(method);
+    this.#validateObserved(number, action, selected);
+    const queueHead = this.#observed.get(number).head;
+    return this.#runPreparation(async check => {
+      let artifact;
+      try {
+        artifact = await queueImportedCandidate(number, selected, serialized, scope, method, this.#transport.crypto); check();
+        // A checksum or an exported review report cannot substitute for native
+        // inspection of these exact bytes under the selected method and subject.
+        const inspected = await this.#inspectCandidate(artifact, null, queueHead, check);
+        return { binding: inspected.binding, head: inspected.head, metadata: null, candidate: this.candidate };
       } finally {
         if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
       }
@@ -176,7 +199,7 @@ export class QueueClient {
   exportReviewCandidate() {
     this.#ordinary();
     if (!this.candidateReady || this.#busy) fail('Prepare and completely inspect a queue candidate first.');
-    const a = this.#artifact, raw = a.metadata.subject;
+    const a = this.#artifact, raw = a.inspection.subject;
     const fields = { ...subject({ object_format: a.scope.format, pull_request_version: a.fields.pull_request_version,
       policy_epoch: a.fields.policy_epoch, ...subjectReferences(raw), source_tip: a.fields.source_tip, target_tip: a.fields.target_tip }),
       merge_base: a.fields.merge_base, candidate_commit: a.fields.candidate_commit };

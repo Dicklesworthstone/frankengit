@@ -11,11 +11,12 @@ export const CANDIDATE_RECEIPT_LIMIT = 24 * 1024 * 1024;
 const SCOPE_FIELDS = ['schema_version', 'tenant_id', 'repository_id', 'repository_incarnation', 'object_format'];
 const READ_FIELDS = [...SCOPE_FIELDS, 'source_head', 'snapshot_token'];
 const REASONS = ['withdrawn', 'conflict', 'check-failed', 'base-moved', 'evicted', 'admin-override'];
-export const isQueueCandidate = action => action === 'land-candidate' || action === 'land-squash';
+export const isQueueCandidate = action => ['land-candidate', 'land-squash', 'land-rebase'].includes(action);
 export function queueCandidateAction(method) {
   if (method === 'merge-commit') return 'land-candidate';
   if (method === 'squash') return 'land-squash';
-  fail('Choose merge-commit or squash for a queue candidate.');
+  if (method === 'rebase') return 'land-rebase';
+  fail('Choose merge-commit, squash or rebase for a queue candidate.');
 }
 export function queueInteger(value, name, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
   integer(value, name, minimum, maximum);
@@ -112,7 +113,8 @@ export function normalizeQueueFields(action, fields, algorithm) {
   const refresh = action === 'refresh';
   const extra = ({ refresh: [...candidate, 'expected_policy_epoch', 'expected_recorded_target_tip', 'title', 'body'], enqueue: [...candidate, 'priority'], dequeue: ['pull_request', 'reason'], reorder: ['entry'], land: [...candidate, 'expected_policy_epoch'],
     'land-candidate': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'],
-    'land-squash': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'] })[action];
+    'land-squash': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'],
+    'land-rebase': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'] })[action];
   if (!extra) fail('Unsupported queue action.');
   keys(fields, [...common, ...extra]); format(algorithm);
   const normalized = { expected_version: queueInteger(fields.expected_version, 'expected queue version', action === 'enqueue' ? 0 : 1,
@@ -184,7 +186,7 @@ function sameAction(reply, pending) {
         oid(proposed.expected_target_tip, scope.format) !== f.expected_target_tip) fail('Queue publication changed the exact PR or tips.');
     if (action === 'refresh' && oid(proposed.expected_recorded_target_tip, scope.format) !== f.expected_recorded_target_tip) fail('Queue refresh changed the original target tip.');
     if (action === 'enqueue') queueInteger(proposed.priority, 'returned queue priority', 0, 0xffffffff);
-    const method = action === 'land-squash' ? 'squash' : action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only';
+    const method = action === 'land-rebase' ? 'rebase' : action === 'land-squash' ? 'squash' : action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only';
     if (action === 'enqueue' ? proposed.priority !== f.priority : (action !== 'refresh' && proposed.method !== method) || proposed.expected_policy_epoch !== f.expected_policy_epoch) fail('Queue publication changed priority, method or policy.');
     if (isQueueCandidate(action) && (oid(proposed.merge_base, scope.format) !== f.merge_base || oid(proposed.expected_commit, scope.format) !== f.expected_commit)) fail('Queue publication changed the inspected candidate.');
   } else if (action === 'dequeue') {

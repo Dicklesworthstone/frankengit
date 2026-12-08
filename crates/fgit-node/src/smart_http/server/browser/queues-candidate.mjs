@@ -1,8 +1,10 @@
 // Exact queue preparation, native full inspection and retained landing bytes.
 // Queue selection is a guard; only the native coupled decision grants landing.
-import { FORM_LIMIT, copy, fail, form, integer, keys, oid, pinned, record, text, unhex, utf8 } from './pulls-core.mjs';
+import { FORM_LIMIT, SUBJECT_FIELDS, commandReference, copy, fail, form, integer, keys, oid, pinned, record, subject as pullSubject, text, unhex, utf8 } from './pulls-core.mjs';
 import { checkedBundle, checkedPath, digest, inspectionReply, mergeProfile, multipart, preparationEnvelope, recursiveBase, recursivePreparationFailure } from './pulls-candidate.mjs';
-import { COMMAND_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
+import { fromBase64 } from './pulls-actions.mjs';
+import { rebasePreparationCommand, rebasePreparationReply, rebaseInspectionReply } from './pulls-rebase.mjs';
+import { CANDIDATE_RECEIPT_LIMIT, COMMAND_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueCommand, queueInteger, queueReference, queueScope } from './queues-protocol.mjs';
 
 function closed(value, names) {
   keys(value, names);
@@ -50,6 +52,13 @@ export function queuePreparationRequest(number, fields, metadata, scope) {
   queueInteger(number, 'queue number', 1); queueScope(scope);
   const normalized = normalizeQueueFields('land', fields, scope.format);
   const method = metadata.method ?? 'merge-commit', action = queueCandidateAction(method);
+  if (method === 'rebase') {
+    keys(metadata, ['method', 'upstream', 'committer', 'timestamp', 'empty', 'merge_profile']);
+    const { method: _, ...parameters } = metadata;
+    const command = rebasePreparationCommand(subject(normalized, scope.format), parameters);
+    return { number, fields: normalized, profile: command.profile, method, action, command, body: form(command),
+      path: `pulls/${normalized.pull_request}/prepare-rebase` };
+  }
   const command = { ...queueCommand('land', normalized, scope), ...commitParameters(metadata) };
   const body = form(command);
   if (utf8.encode(body).length > FORM_LIMIT) fail('Queue preparation form exceeds 256 KiB.');
@@ -69,6 +78,19 @@ export function queueLandingForm(commandForm, fields, scope, action = 'land-cand
   return commandForm;
 }
 export async function queuePreparationReply(response, request, scope, crypto) {
+  if (request.method === 'rebase') {
+    const result = await rebasePreparationReply(response, request.fields.pull_request, request.command, scope, crypto);
+    const selected = pinned(result.metadata, scope), artifact = result.artifact;
+    if (artifact) {
+      const fields = normalizeQueueFields(request.action, { ...request.fields,
+        merge_base: artifact.fields.merge_base, expected_commit: artifact.fields.candidate_commit }, scope.format);
+      // PR preparation verifies the exact PR subject, not queue membership. Keep
+      // the original queue guards independently; native landing decides both.
+      Object.assign(artifact, { queue: request.number, queueFields: fields,
+        commandForm: form(queueCommand(request.action, fields, scope)) });
+    }
+    return { ...selected, ...result };
+  }
   const { metadata, bundle } = preparationEnvelope(response);
   recursivePreparationFailure(response, metadata, request.profile, 'merge_queue_error');
   const selected = pinned(metadata, scope);
@@ -111,10 +133,37 @@ export async function queuePreparationReply(response, request, scope, crypto) {
 export function queueInspectionRequest(artifact, boundary) {
   // Raw ref alternatives are preserved across preparation, inspection and land.
   const command = form(artifact.fields), upload = multipart(command, artifact.bundle, boundary);
-  return { ...upload, path: `pulls/${artifact.number}/inspect` };
+  return { ...upload, path: `pulls/${artifact.number}/inspect${artifact.method === 'rebase' ? '-rebase' : ''}` };
 }
 export async function queueInspectionReply(reply, artifact, crypto) {
-  return inspectionReply(reply, artifact, crypto, queueCandidateSubject);
+  return artifact.method === 'rebase' ? rebaseInspectionReply(reply, artifact, crypto)
+    : inspectionReply(reply, artifact, crypto, queueCandidateSubject);
+}
+export async function queueImportedCandidate(number, fields, serialized, scope, method, crypto) {
+  queueInteger(number, 'queue number', 1); queueScope(scope);
+  text(serialized, CANDIDATE_RECEIPT_LIMIT, 'candidate receipt');
+  const receipt = JSON.parse(serialized);
+  closed(receipt, ['schema', 'number', 'scope', 'method', 'fields', 'bundle_base64', 'sha256']);
+  const action = queueCandidateAction(method), suppliedScope = queueScope(receipt.scope);
+  if (receipt.schema !== 'frankengit-browser-candidate-v1' || receipt.method !== method ||
+      Object.keys(scope).some(key => scope[key] !== suppliedScope[key])) fail('Candidate method or repository incarnation differs from the selection.');
+  const selected = normalizeQueueFields('land', fields, scope.format);
+  keys(receipt.fields, [...SUBJECT_FIELDS, 'merge_base', 'candidate_commit']);
+  const imported = pullSubject(receipt.fields), expected = subject(selected, scope.format);
+  if (receipt.number !== selected.pull_request || imported.object_format !== scope.format ||
+      ['source_ref', 'target_ref'].some(name => commandReference(imported, name).hex !== expected[`${name}_hex`]) ||
+      ['pull_request_version', 'policy_epoch', 'source_tip', 'target_tip'].some(name => imported[name] !== expected[name])) {
+    fail('Imported candidate changed the selected queue-head PR, references, versions, policy or tips.');
+  }
+  const queueFields = normalizeQueueFields(action, { ...selected, merge_base: receipt.fields.merge_base,
+    expected_commit: receipt.fields.candidate_commit }, scope.format);
+  const bundle = fromBase64(receipt.bundle_base64);
+  try {
+    if (receipt.sha256 !== await digest(bundle, crypto)) fail('Candidate file was changed.');
+    return { queue: number, number: selected.pull_request, scope, method, queueFields,
+      commandForm: form(queueCommand(action, queueFields, scope)), fields: { ...expected,
+        merge_base: queueFields.merge_base, candidate_commit: queueFields.expected_commit }, bundle, sha256: receipt.sha256 };
+  } catch (error) { bundle.fill(0); throw error; }
 }
 export function queueCandidateRequest(number, fields, scope, commandForm, bundle, nonce, action = 'land-candidate') {
   queueInteger(number, 'queue number', 1); queueScope(scope); checkedBundle(bundle);
@@ -127,7 +176,7 @@ export function queueCandidateRequest(number, fields, scope, commandForm, bundle
 }
 export function queueCandidateSummary(artifact, metadata, inspection) {
   return { number: artifact.queue, pull_request: artifact.number, method: artifact.method, fields: copy(artifact.queueFields), scope: copy(artifact.scope),
-    sha256: artifact.sha256, bundle_bytes: artifact.bundle.length, metadata: copy(metadata), inspection: copy(inspection) };
+    queue_snapshot: artifact.queueHead, sha256: artifact.sha256, bundle_bytes: artifact.bundle.length, metadata: copy(metadata), inspection: copy(inspection) };
 }
 
 function checkConflicts(conflicts, algorithm) {

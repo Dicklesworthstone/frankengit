@@ -1,6 +1,7 @@
 // Transport fixtures only: the native queue/candidate owners are doubled.
 // The shared fixture independently computes actual Git commit-body hashes.
 import { fixture } from './pulls-candidate-fixtures.mjs';
+import { sample as rebaseSample } from './pulls-rebase-fixtures.mjs';
 import { actor, hex } from './pulls-fixtures.mjs';
 export function queueFixture(algorithm = 'sha1', raw = false, method = 'merge-commit') {
   const f = fixture(algorithm, method), scope = f.artifact.scope;
@@ -41,8 +42,20 @@ export function candidatePublication(pending, committed = true) {
     ...ref('target_ref', f.target_ref_hex), expected_version: f.expected_version,
     proposed_action: { name: pending.action, pull_request: f.pull_request, expected_pull_request_version: f.expected_pull_request_version,
       ...ref('source_ref', f.source_ref_hex), expected_source_tip: f.expected_source_tip, expected_target_tip: f.expected_target_tip,
-      method: pending.action === 'land-squash' ? 'squash' : 'merge-commit', expected_policy_epoch: f.expected_policy_epoch, merge_base: f.merge_base, expected_commit: f.expected_commit },
+      method: pending.action === 'land-rebase' ? 'rebase' : pending.action === 'land-squash' ? 'squash' : 'merge-commit', expected_policy_epoch: f.expected_policy_epoch, merge_base: f.merge_base, expected_commit: f.expected_commit },
     tx_id: 'queue-candidate-original', decision_sequence: 8, outcome: committed ? 'committed' : 'refused', committed,
     repository_commit_id: committed ? 'queue-candidate-rcr' : null, refusal_record_id: committed ? null : 'queue-candidate-refusal',
     refusal_code: committed ? null : 'PolicyDenied', refs_changed: committed, delivery_acknowledged: null, historical_outcome: true, complete: true };
+}
+
+export function queueRebaseFixture(algorithm = 'sha1', raw = false, mergeProfile = undefined) {
+  const f = queueFixture(algorithm, raw), r = rebaseSample(algorithm, mergeProfile), subject = f.metadata.subject;
+  const metadata = { ...r.metadata, subject }, inspection = { ...r.inspection, subject };
+  const landingFields = { ...f.fields, merge_base: r.fields.merge_base, expected_commit: r.fields.candidate_commit };
+  const command = new URLSearchParams(f.commandForm); command.set('expected_commit', r.fields.candidate_commit);
+  const mixed = (meta = metadata, bundle = r.bundle) => f.mixed(meta, bundle);
+  const prepared = (meta = metadata, bundle = r.bundle) => new Response(mixed(meta, bundle), { status: 200, headers: { 'Content-Type': f.type } });
+  const commitMetadata = { method: 'rebase', upstream: r.command.upstream, committer: r.command.committer,
+    timestamp: r.command.timestamp, empty: r.command.empty, ...(mergeProfile === undefined ? {} : { merge_profile: mergeProfile }) };
+  return { ...f, bundle: r.bundle, metadata, inspection, landingFields, commandForm: command.toString(), mixed, prepared, commitMetadata };
 }

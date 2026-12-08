@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mountQueues } from '../../crates/fgit-node/src/smart_http/server/browser/queues-view.mjs';
 import { token, actor, ids, head, hex, json, webcrypto, deferred, row, data, show as prShow } from './pulls-fixtures.mjs';
-import { queueFixture } from './queues-candidate-fixtures.mjs';
+import { queueFixture, queueRebaseFixture, candidatePublication } from './queues-candidate-fixtures.mjs';
 
 const html = readFileSync(new URL('../../crates/fgit-node/src/smart_http/server/browser/queues.html', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../../crates/fgit-node/src/smart_http/server/browser/queues-view.mjs', import.meta.url), 'utf8');
@@ -511,6 +511,134 @@ test('switching a queue candidate method invalidates inspection before any landi
   h.nodes['queue-change'].fire('submit'); await settled();
   assert.equal(h.app.client.pending, null);
   assert.equal(h.calls.some(call => call.headers['Idempotency-Key']), false);
+});
+
+function rebaseHarness(f = queueRebaseFixture(), extra = () => null) {
+  const h = harness(async (call, app) => {
+    const changed = await extra(call, app); if (changed != null) return changed;
+    const path = new URL(call.url).pathname;
+    if (path.endsWith('/queues')) return json(f.page);
+    if (path.endsWith('/queues/7')) return json(f.show);
+    if (path.endsWith('/pulls/1')) return json(prShow({ object_format: f.scope.format,
+      pull_request: row(1, { version: 4, data: data({ ...f.refs, object_format: f.scope.format,
+        source_tip: f.fields.expected_source_tip, target_tip: f.fields.expected_target_tip }) }) }));
+    if (path.endsWith('/prepare-rebase')) return f.prepared();
+    if (path.endsWith('/inspect-rebase')) return json(f.inspection);
+    if (path.endsWith('/land-rebase')) return json(candidatePublication(app.client.pending));
+    return null;
+  });
+  const select = async () => {
+    await h.connect(); await h.open(); click(h.nodes.selected, 'Prepare rebase series'); await settled();
+    h.nodes['load-pull'].fire('click'); await settled(); h.nodes['policy-epoch'].value = '1';
+  };
+  const prepare = async () => {
+    await select(); h.nodes['candidate-upstream'].value = f.commitMetadata.upstream;
+    h.nodes['candidate-committer'].value = f.commitMetadata.committer; h.nodes['candidate-timestamp'].value = String(f.commitMetadata.timestamp);
+    h.nodes['candidate-prepare'].fire('click'); await settled();
+  };
+  return { ...h, f, select, prepareRebase: prepare };
+}
+
+test('queue page prepares and displays actual authors, messages, ordered parents and temporary changes for a complete rebase', async () => {
+  for (const algorithm of ['sha1', 'sha256']) for (const raw of [false, true]) {
+    const h = rebaseHarness(queueRebaseFixture(algorithm, raw)); await h.prepareRebase();
+    assert.equal(h.nodes['queue-action'].value, 'land-rebase'); assert.equal(h.nodes['candidate-rebase-fields'].hidden, false);
+    assert.equal(h.nodes['candidate-merge-fields'].disabled, true); assert.equal(h.nodes['candidate-import-fields'].disabled, false);
+    assert.equal(h.app.client.candidateReady, true); assert.equal(h.nodes.prepare.disabled, false); assert.equal(h.app.client.pending, null);
+    const shown = h.nodes['candidate-report'].textContent;
+    assert.match(shown, /inspected rebase series \(2 commits\)/);
+    assert.match(shown, /author Author <author@example.invalid> 1 \+0000/);
+    assert.match(shown, /committer Maintainer <maintainer@example.invalid> 7 \+0000/);
+    assert.match(shown, /Add protected configuration/); assert.match(shown, /Remove temporary configuration/);
+    for (const step of h.f.inspection.commits) { assert.ok(shown.includes(step.commit)); assert.ok(shown.includes(`Parent: ${step.parent}`)); }
+    assert.match(shown, /added: protected\/settings/); assert.match(shown, /deleted: protected\/settings/);
+    assert.match(shown, /Original source compared with the final rebased candidate/); assert.match(shown, /No changed paths in this comparison/);
+    assert.ok(shown.includes(h.f.refs.source_ref_hex)); assert.ok(shown.includes(h.f.refs.target_ref_hex));
+    const preparation = h.calls.find(c => c.url.endsWith('/prepare-rebase')), command = new URLSearchParams(preparation.body);
+    assert.equal(command.has('author'), false); assert.equal(command.has('message'), false);
+    assert.equal(h.calls.some(c => c.headers['Idempotency-Key']), false);
+    h.nodes['candidate-inspection-download'].fire('click'); await settled();
+    const report = JSON.parse(h.downloads.at(-1).contents);
+    assert.equal(report.method, 'rebase'); assert.equal(report.queue_snapshot, h.f.page.snapshot_token);
+    assert.deepEqual(report.landing_guards, h.f.landingFields); assert.deepEqual(report.inspection.commits, h.f.inspection.commits);
+    h.nodes['queue-change'].fire('submit'); await settled(); assert.equal(h.app.client.pending.action, 'land-rebase');
+    assert.equal(h.calls.some(c => c.headers['Idempotency-Key']), false);
+    await h.send(); assert.equal(h.app.client.pending, null); assert.match(h.nodes.status.textContent, /Canonical committed · land-rebase/);
+  }
+});
+
+test('queue rebase conflict and empty stops disclose provisional work and never expose a staged candidate', async () => {
+  for (const state of ['conflicted', 'became_empty']) {
+    const f = queueRebaseFixture(), stopped = { ...f.metadata, state, candidate_commit: null, root_tree: null, bundle: null,
+      series_complete: false, provisional_steps: true, steps: f.metadata.steps.slice(0, 1), step_count: 1,
+      stopped_commit: f.metadata.steps[1].original, conflicts: state === 'conflicted'
+        ? [{ path_hex: hex('<script>conflict</script>'), kind: 'content', base: null, ours: null, theirs: null }] : [] };
+    const h = rebaseHarness(f, c => c.url.endsWith('/prepare-rebase') ? json(stopped, 409) : null); await h.prepareRebase();
+    assert.equal(h.app.client.candidateReady, false); assert.equal(h.nodes.prepare.disabled, true);
+    assert.match(h.nodes['candidate-report'].textContent, /1 provisional steps completed/);
+    assert.ok(h.nodes['candidate-report'].textContent.includes(stopped.stopped_commit));
+    assert.equal(h.calls.some(c => c.url.endsWith('/inspect-rebase') || c.headers['Idempotency-Key']), false);
+    if (state === 'became_empty') assert.match(h.nodes.status.textContent, /explicit empty-commit policy/);
+    else assert.match(h.nodes['candidate-report'].textContent, /<script>conflict<\/script>/);
+  }
+  const h = rebaseHarness(queueRebaseFixture(), c => c.url.endsWith('/inspect-rebase') ? json(queueFixture().inspection) : null);
+  await h.prepareRebase(); assert.equal(h.app.client.candidateReady, false); assert.equal(h.nodes.prepare.disabled, true);
+  assert.match(h.nodes.status.textContent, /complete series/); assert.equal(h.app.client.pending, null);
+});
+
+test('queue page imports a completed rebase for its original subject without requiring new commit metadata', async () => {
+  const prepared = rebaseHarness(); await prepared.prepareRebase();
+  prepared.nodes['candidate-review-download'].fire('click'); await settled(); const serialized = prepared.downloads.at(-1).contents;
+  const h = rebaseHarness(); await h.select(); file(h.nodes['candidate-import-file'], serialized);
+  h.nodes['candidate-import'].fire('submit'); await settled();
+  assert.equal(h.nodes['candidate-import-file'].value, ''); assert.equal(h.app.client.candidateReady, true);
+  assert.match(h.nodes['candidate-report'].textContent, /Imported artifact; no preparation receipt was supplied/);
+  assert.equal(h.calls.filter(c => c.url.endsWith('/prepare-rebase')).length, 0);
+  assert.equal(h.calls.filter(c => c.url.endsWith('/inspect-rebase')).length, 1);
+  for (const name of ['candidate-author', 'candidate-message', 'candidate-committer', 'candidate-timestamp', 'candidate-upstream']) {
+    assert.equal(h.nodes[name].value, '');
+    // A browser must not block the staging form on unused preparation inputs.
+    const tag = new RegExp(`<(?:input|textarea)\\b[^>]*id="${name}"[^>]*>`).exec(html)?.[0];
+    assert.ok(tag); assert.doesNotMatch(tag, /\brequired\b/);
+  }
+  h.nodes['candidate-inspection-download'].fire('click'); await settled();
+  assert.equal(JSON.parse(h.downloads.at(-1).contents).preparation, null);
+  h.nodes['queue-change'].fire('submit'); await settled(); assert.equal(h.app.client.pending.action, 'land-rebase');
+  await h.send(); assert.equal(h.app.client.pending, null);
+});
+
+test('candidate file limits, wrong methods and edits during import cannot replace the selected queue subject', async () => {
+  const prepared = rebaseHarness(); await prepared.prepareRebase(); const receipt = JSON.parse(prepared.app.client.exportReviewCandidate());
+  const h = rebaseHarness(); await h.select(); const count = h.calls.length;
+  h.nodes['candidate-import-file'].files = [{ size: 24 * 1024 * 1024 + 1, arrayBuffer() { assert.fail('oversize candidate file read'); } }];
+  h.nodes['candidate-import'].fire('submit'); await settled(); assert.match(h.nodes.status.textContent, /24 MiB/);
+  h.nodes['candidate-import-file'].files = [{ size: 1, arrayBuffer: async () => Uint8Array.of(255).buffer }];
+  h.nodes['candidate-import'].fire('submit'); await settled(); assert.equal(h.app.client.candidateReady, false);
+  file(h.nodes['candidate-import-file'], JSON.stringify({ ...receipt, method: 'squash' }));
+  h.nodes['candidate-import'].fire('submit'); await settled(); assert.match(h.nodes.status.textContent, /method/);
+  const waiting = deferred(), bytes = new TextEncoder().encode(JSON.stringify(receipt));
+  h.nodes['candidate-import-file'].files = [{ size: bytes.length, arrayBuffer: () => waiting.promise }];
+  h.nodes['candidate-import'].fire('submit'); await settled();
+  h.nodes['source-tip'].value = 'e'.repeat(40); h.nodes['source-tip'].fire('input'); waiting.resolve(bytes.buffer); await settled();
+  assert.match(h.nodes.status.textContent, /selection changed/); assert.equal(h.app.client.candidateReady, false);
+  assert.equal(h.app.client.pending, null); assert.equal(h.calls.length, count);
+});
+
+test('queue rebase response loss survives method edits and page reload with the original route, bytes and key', async () => {
+  const h = rebaseHarness(queueRebaseFixture(), c => c.url.endsWith('/land-rebase') ? Promise.reject(new Error('rebase response lost')) : null);
+  await h.prepareRebase(); h.nodes['queue-change'].fire('submit'); await settled(); const original = h.app.client.pending;
+  await h.send(); assert.equal(h.app.client.pending.key, original.key);
+  const bytes = new Uint8Array(await h.calls.at(-1).body.arrayBuffer());
+  h.nodes['candidate-upstream'].value = 'e'.repeat(40); h.nodes['candidate-upstream'].fire('input'); await h.action('land-squash');
+  assert.equal(h.app.client.pending.action, 'land-rebase'); assert.equal(h.app.client.candidateReady, false);
+  h.nodes['receipt-download'].fire('click'); await settled(); const receipt = h.downloads.at(-1).contents;
+  assert.equal(JSON.parse(receipt).request.action, 'land-rebase'); assert.equal(receipt.includes(token), false);
+  h.lifecycle.fire('pagehide'); const next = rebaseHarness(); await next.connect();
+  file(next.nodes['receipt-import-file'], receipt); next.nodes['receipt-import'].fire('submit'); await settled();
+  assert.equal(next.app.client.pending.key, original.key); assert.equal(next.calls.some(c => c.url.endsWith('/inspect-rebase')), false);
+  await next.send(); assert.equal(next.app.client.pending, null); assert.match(next.calls.at(-1).url, /land-rebase$/);
+  assert.equal(next.calls.at(-1).headers['Idempotency-Key'], original.key);
+  assert.deepEqual(new Uint8Array(await next.calls.at(-1).body.arrayBuffer()), bytes);
 });
 
 function prefixHarness(algorithm, adjust = () => {}) {
