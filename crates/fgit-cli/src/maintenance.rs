@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fgit_node::storage_maintenance::{
-    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions,
+    MAX_NODE_REPAIR_PAGES, NodeCompactionOptions, NodeGcOptions, NodeRepairCursor,
+    NodeRepairOptions, RaptorProtectOptions,
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
@@ -33,7 +34,8 @@ const REPAIR_USAGE: &str =
   [--object-format sha1|sha256] [--expected-head <snapshot-token>]
 usage: fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
-  [--max-targets <1..65535>] [--drop-source-symbols <N>]
+  [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
+  [--drop-source-symbols <N>]
 
 `protect` encodes eligible node objects (<=8 KiB microsegments) using fgit-raptorq
 (DUR-016 / microsegment_v1) and prints exact storage-amplification metrics.
@@ -43,7 +45,10 @@ original commitments and revalidating the current RepositoryAuthorityHead.
 Repair validates the complete inventory (at most 65536 entries), then loads
 at most 512 targets and 8 MiB of decoded target storage per page. --max-targets
 is an additional upper bound. A moved head or changed custody refuses success.
-Exit 0: clean/repaired; 3: suspect targets remain or dry-run repairable; 2: error.";
+--max-pages bounds this call; --cursor resumes the same head, inventory and
+repair settings. Every call still validates the complete inventory first.
+Exit 0: selected suffix complete and clean/repaired; 4: more targets remain;
+3: suspect targets remain or dry-run repairable (takes precedence over 4); 2: error.";
 
 const COMPACT_USAGE: &str =
     "usage: fg compact <storage-root> <tenant-id> <repository-id> --trusted-local
@@ -214,6 +219,8 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let mut apply = false;
     let mut expected_head: Option<RepositoryAuthorityHeadId> = None;
     let mut max_targets = None;
+    let mut max_pages = None;
+    let mut cursor = None;
     let mut drop_source_symbols = None;
     let mut idx = 4;
     while idx < args.len() {
@@ -256,6 +263,22 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                             return Err("--max-targets must be >= 1".into());
                         }
                         set_once(&mut max_targets, parsed, flag)?;
+                    }
+                    "--max-pages" if !protect_mode => {
+                        let parsed: u32 = value
+                            .parse()
+                            .map_err(|_| "invalid --max-pages integer".to_owned())?;
+                        if parsed == 0 || parsed > MAX_NODE_REPAIR_PAGES {
+                            return Err("--max-pages must be in 1..=65536".into());
+                        }
+                        set_once(&mut max_pages, parsed, flag)?;
+                    }
+                    "--cursor" if !protect_mode => {
+                        set_once(
+                            &mut cursor,
+                            NodeRepairCursor::parse(value).map_err(|error| error.to_string())?,
+                            flag,
+                        )?;
                     }
                     "--drop-source-symbols" if !protect_mode => {
                         let parsed: usize = value
@@ -314,6 +337,8 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         apply,
         expected_head,
         max_targets: max_targets.unwrap_or(512),
+        max_pages,
+        cursor,
         drop_source_symbols_for_drill: drop_source_symbols.unwrap_or(0),
     };
     let result = node
@@ -322,12 +347,21 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"inventory_entries\":{},\"inventory_metadata_bytes\":{},\"peak_loaded_targets\":{},\"peak_loaded_bundle_bytes\":{},\"peak_loaded_target_bytes\":{},\"scrub_pages\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"repairs_deferred\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"inventory_digest\":{},\"skipped_before_cursor\":{},\"remaining_targets\":{},\"inventory_complete\":{},\"next_cursor\":{},\"inventory_entries\":{},\"inventory_metadata_bytes\":{},\"peak_loaded_targets\":{},\"peak_loaded_bundle_bytes\":{},\"peak_loaded_target_bytes\":{},\"scrub_pages\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"repairs_deferred\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
         report.apply,
         report.targets_loaded,
+        quote(&fgit_crypto::lowercase_hex(&report.inventory_digest)),
+        report.skipped_before_cursor,
+        report.remaining_targets,
+        report.inventory_complete,
+        report
+            .next_cursor
+            .as_ref()
+            .map(|cursor| quote(&cursor.encode()))
+            .unwrap_or_else(|| "null".to_owned()),
         report.inventory_entries,
         report.inventory_metadata_bytes,
         report.peak_loaded_targets,
@@ -348,7 +382,13 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         return Err(error);
     }
     let unresolved = report.health.suspect_targets > report.health.repairs_published;
-    Ok(if unresolved { 3 } else { 0 })
+    Ok(if unresolved {
+        3
+    } else if report.inventory_complete {
+        0
+    } else {
+        4
+    })
 }
 
 pub fn run_compact(args: &[String]) -> Result<u8, String> {

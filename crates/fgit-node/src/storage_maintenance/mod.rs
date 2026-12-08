@@ -34,6 +34,7 @@ use crate::{AdmissionMaterializationRefusal, NodeRefusal, OneNode};
 pub use compaction::{NodeCompactionOptions, NodeCompactionReport};
 pub use gc::{NodeGcOptions, NodeGcReport};
 pub use raptorq_repair::{
+    MAX_NODE_REPAIR_CURSOR_BYTES, MAX_NODE_REPAIR_PAGES, NodeRepairCursor, NodeRepairCursorRefusal,
     NodeRepairOptions, NodeRepairReport, RaptorProtectOptions, RaptorProtectReport,
 };
 
@@ -121,6 +122,12 @@ impl From<ScrubRefusal> for StorageMaintenanceRefusal {
 impl From<RaptorRefusal> for StorageMaintenanceRefusal {
     fn from(value: RaptorRefusal) -> Self {
         Self::Raptor(value)
+    }
+}
+
+impl From<NodeRepairCursorRefusal> for StorageMaintenanceRefusal {
+    fn from(value: NodeRepairCursorRefusal) -> Self {
+        Self::InvalidQuery(value.reason())
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::mem::size_of;
 
+use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_object_fabric::fabric::ManifestEntry;
 
 use super::custody::BundleStamp;
@@ -24,6 +25,67 @@ pub(super) struct SelectedTarget {
 
 pub(super) fn selection_bytes(targets: &Vec<SelectedTarget>) -> usize {
     targets.capacity() * size_of::<SelectedTarget>()
+}
+
+pub(super) fn inventory_digest(
+    inventory: Option<&ProtectedInventory>,
+    selected: &[SelectedTarget],
+    live: &mut impl FnMut() -> bool,
+) -> Result<[u8; 32], StorageMaintenanceRefusal> {
+    check_live(live)?;
+    let mut digest = Sha256Hasher::new();
+    digest.update(b"fgit.raptorq.repair-selection.v1\0");
+    let entries = inventory.map_or(&[][..], ProtectedInventory::entries);
+    digest.update(&(entries.len() as u64).to_be_bytes());
+    digest.update(&(selected.len() as u64).to_be_bytes());
+    let mut selected_index = 0;
+    for (index, (_, name)) in entries.iter().enumerate() {
+        check_live(live)?;
+        digest.update(&(name.len() as u16).to_be_bytes());
+        digest.update(name.as_bytes());
+        if let Some(target) = selected.get(selected_index)
+            && target.inventory_index == index
+        {
+            digest.update(&[1]);
+            digest.update(&(target.bundle_bytes as u64).to_be_bytes());
+            digest.update(&target.bundle_digest);
+            selected_index += 1;
+        } else {
+            digest.update(&[0]);
+        }
+    }
+    // File stamps and memory charges deliberately stay out of this identity:
+    // identical content remains resumable after restart, recopy, or migration
+    // between supported architectures. New calls still obtain fresh stamps.
+    Ok(digest.finish())
+}
+
+pub(super) fn resume_position(
+    inventory: Option<&ProtectedInventory>,
+    selected: &[SelectedTarget],
+    digest: [u8; 32],
+    cursor: Option<&NodeRepairCursor>,
+) -> Result<usize, StorageMaintenanceRefusal> {
+    let Some(cursor) = cursor else {
+        return Ok(0);
+    };
+    let invalid = || {
+        StorageMaintenanceRefusal::InvalidQuery(
+            "repair cursor does not match the complete selected inventory",
+        )
+    };
+    if cursor.inventory_digest() != digest
+        || cursor.skipped() == 0
+        || cursor.skipped() >= selected.len()
+    {
+        return Err(invalid());
+    }
+    let inventory = inventory.ok_or_else(invalid)?;
+    let previous = &selected[cursor.skipped() - 1];
+    if inventory.entries()[previous.inventory_index].0 != cursor.after() {
+        return Err(invalid());
+    }
+    Ok(cursor.skipped())
 }
 
 pub(super) fn read_manifest(

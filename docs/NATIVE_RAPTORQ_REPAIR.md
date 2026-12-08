@@ -16,7 +16,8 @@ fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
 
 fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
-  [--max-targets <1..65535>] [--drop-source-symbols <N>]
+  [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
+  [--drop-source-symbols <N>]
 ```
 
 `protect` reports the selected authority head, protected and skipped object
@@ -24,6 +25,81 @@ counts, manifest identities, and exact storage-amplification quantities. `run`
 defaults to a dry run; `--apply` permits verified repair placement. The source
 symbol drop option is a reconstruction drill applied to the symbols passed to
 the decoder; it does not delete persisted symbol custody.
+
+## Bounded windows and continuation
+
+Without `--max-pages`, repair walks the complete selected suffix as before.
+With it, a successful call processes at most that many worker pages and returns
+`next_cursor` when more selected targets remain. For example:
+
+```sh
+fg repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+  --trusted-local --apply --max-targets 64 --max-pages 2
+
+# Copy next_cursor from the JSON report, preserving its complete value.
+fg repair run "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" \
+  --trusted-local --apply --max-targets 128 --max-pages 2 \
+  --cursor "$NEXT_CURSOR"
+```
+
+The next call may use a different page size or page budget, or omit
+`--max-pages` to finish the suffix. The node API exposes the same behavior as
+`NodeRepairOptions.max_pages` and `.cursor`. `NodeRepairCursor::parse` returns a
+focused `NodeRepairCursorRefusal` for malformed tokens; `.encode()` produces
+the canonical form. The native maintenance API maps this refusal into its
+existing `InvalidQuery` category.
+
+Each call authenticates current authority and performs complete inventory
+preflight again before processing pages. The cursor binds the exact authority
+head, content digest of the complete owned inventory, last selected manifest,
+number of preceding selected targets, apply/dry-run mode and symbol-drop drill
+setting. Changing any of those bindings refuses before worker or health-log
+effects. A moved authority head returns `StaleAuthorityBasis`. A supplied
+`--expected-head` must also match. A zero or oversized page budget refuses even
+when no protected inventory exists.
+
+The inventory digest streams canonically ordered owned bundle names, their
+eligibility, and the length and SHA-256 digest of every selected bundle. It is
+independent of inode numbers, timestamps and machine-specific allocation sizes,
+so restart and identical-byte replacement can preserve a continuation. Each
+new call still captures and checks fresh file stamps. Unrelated names consume
+the complete inventory work bound but do not enter this content identity.
+
+The bounded textual `fgrq1` profile accepts at most 512 bytes. Its fields are:
+
+```text
+fgrq1/alg:<head-alg>:<head-hex>/<inventory-sha256-hex>/alg:<manifest-alg>:<manifest-hex>/<skipped>/<apply|dry-run>/<drop-source-symbols>
+```
+
+It requires canonical lowercase hexadecimal and unsigned decimal fields. A
+cursor is an untrusted position selector, not a credential or proof that its
+claimed earlier prefix was inspected. The node verifies the exact position
+against the complete selected inventory and refuses terminal or out-of-range
+selectors. Every report separates `skipped_before_cursor` from the targets
+actually checked by this call. `inventory_complete` means the selected suffix
+was exhausted; it does not certify a caller-selected earlier prefix or imply
+that every suspect was repaired.
+
+Only a successfully completed window, after final authority and custody
+validation, returns a continuation. Cancellation, changed custody and other
+refusals do not produce a success cursor. An applying call may already have
+completed physical repairs or appended health records before an error; retry
+from the last successful cursor, or start a fresh full walk. Full preflight
+still costs work proportional to the complete bounded inventory, so
+`--max-pages` limits worker pages rather than total inventory-read work.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The selected suffix completed with no unresolved suspects in this call. |
+| `4` | This window completed cleanly and `next_cursor` selects remaining targets. |
+| `3` | This call has unresolved suspects, including dry-run repairable, refused or deferred repairs; this takes precedence over status 4. |
+| `2` | Invalid request, cancellation, stale basis, changed custody or another refusal. |
+
+Continue from `next_cursor` to inspect later targets, but retain unresolved
+counts from every window. Reaching the end does not clear earlier refused or
+budget-deferred repairs; retry those through a fresh walk after addressing the
+cause. The report's health and repaired-object counters describe only this
+call, never a fabricated cumulative success across cursor submissions.
 
 ## Bounded coverage
 
@@ -139,6 +215,10 @@ were undone.
 `fg repair run` and `NodeRepairReport` retain the existing selected-target,
 health and repair counts and add:
 
+- `inventory_digest`: the content identity used for continuation matching;
+- `skipped_before_cursor`: selected targets before the requested suffix;
+- `remaining_targets`, `inventory_complete` and `next_cursor`: whether this
+  window reached the end of that suffix and how to continue;
 - `inventory_entries`: all names examined, including unrelated entries;
 - `inventory_metadata_bytes`: allocated identity/name storage plus compact
   selected descriptors, bounded by the two 16 MiB budgets;
@@ -151,7 +231,7 @@ The CLI also reports the number of `scrub_pages` and `repairs_deferred` by the
 worker budget. Health metrics are folded incrementally after each successful
 append; the node does not accumulate every health record in memory. A checked
 target is not necessarily a repaired target: refused or deferred repairs remain
-visible, and the CLI returns status 3 while suspects remain unresolved.
+visible, and the CLI returns status 3 while suspects in this call remain unresolved.
 
 These byte counts are logical allocation accounting, not total process RSS.
 They exclude allocator/Arc headers, kernel directory state, transient wire and
@@ -172,3 +252,7 @@ The publication race, cancellation, occupied-custody and missing-object reopen
 regressions live in `raptorq_repair/publication_tests.rs`. This local replacement
 fence does not implement the separate distributed `RepairPlacementIntent`
 publication protocol.
+
+Continuation codec tests live in `raptorq_repair/cursor.rs`; real-node bounded
+window, restart, changed-settings, changed-content, forged-position and stale-head
+cases live in `tests/storage_maintenance/raptorq_continuation.rs`.

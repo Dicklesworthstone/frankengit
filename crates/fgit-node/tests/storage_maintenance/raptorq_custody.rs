@@ -1,6 +1,9 @@
 //! Real-node protection, incomplete-custody refusal, and cancellation/retry.
 
 use super::*;
+
+#[path = "raptorq_continuation.rs"]
+mod continuation;
 use fgit_object_fabric::SegmentLimits;
 use fgit_object_fabric::fabric::{
     ImmutableObjectFabric, ManifestLimits, PlacementBackend, PlacementReceipt, SegmentManifest,

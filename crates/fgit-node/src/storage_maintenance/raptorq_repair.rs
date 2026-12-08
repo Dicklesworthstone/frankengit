@@ -51,6 +51,7 @@ use super::{
 };
 use crate::{NodeRequestContext, OneNode};
 
+mod cursor;
 mod custody;
 #[cfg(all(test, unix))]
 mod publication_tests;
@@ -58,6 +59,12 @@ mod targets;
 
 use custody::ProtectedInventory;
 use targets::SelectedTarget;
+
+pub use cursor::{MAX_NODE_REPAIR_CURSOR_BYTES, NodeRepairCursor, NodeRepairCursorRefusal};
+
+/// Maximum explicit page budget in one repair call. The inventory has the same
+/// finite target ceiling, so a larger budget cannot add coverage.
+pub const MAX_NODE_REPAIR_PAGES: u32 = 65_536;
 
 /// Parameters for `OneNode::protect_raptorq_microsegments_in`.
 #[derive(Clone, Debug, Default)]
@@ -99,6 +106,12 @@ pub struct NodeRepairOptions {
     /// Maximum microsegment targets walked per scrub page. The source also
     /// bounds each page to 512 targets and 8 MiB of decoded target storage.
     pub max_targets: u16,
+    /// Optional maximum worker pages in this call; `None` walks the selected
+    /// suffix completely. Every call still performs full inventory preflight.
+    pub max_pages: Option<u32>,
+    /// Untrusted continuation selector, rebound to current authority and the
+    /// complete validated inventory before any worker effects.
+    pub cursor: Option<NodeRepairCursor>,
     /// Destructive drill knob: drop this many systematic source symbols before
     /// passing symbols to `RaptorQ` so repair symbols must reconstruct the bytes.
     pub drop_source_symbols_for_drill: usize,
@@ -110,6 +123,8 @@ impl Default for NodeRepairOptions {
             apply: false,
             expected_head: None,
             max_targets: 512,
+            max_pages: None,
+            cursor: None,
             drop_source_symbols_for_drill: 0,
         }
     }
@@ -122,6 +137,17 @@ pub struct NodeRepairReport {
     pub generation: u64,
     pub apply: bool,
     pub targets_loaded: usize,
+    /// Content digest of the complete owned inventory and selected bundles.
+    pub inventory_digest: [u8; 32],
+    /// Targets preceding the caller-selected suffix. This is not work credit.
+    pub skipped_before_cursor: usize,
+    /// Selected targets after the last page processed by this call.
+    pub remaining_targets: usize,
+    /// Whether the selected suffix was exhausted, not whether every target was
+    /// repaired or any caller-selected earlier prefix was inspected.
+    pub inventory_complete: bool,
+    /// Present only after a successful bounded window with targets remaining.
+    pub next_cursor: Option<NodeRepairCursor>,
     /// All directory entries examined, including names not owned by RaptorQ.
     pub inventory_entries: usize,
     /// Allocated inventory slots/names and compact selected-target descriptors.
@@ -687,12 +713,36 @@ impl OneNode {
         if options.max_targets == 0 {
             return Err(ScrubRefusal::ZeroTargetLimit.into());
         }
+        if options
+            .max_pages
+            .is_some_and(|pages| pages == 0 || pages > MAX_NODE_REPAIR_PAGES)
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "repair page budget must be 1..=65536",
+            ));
+        }
+        if let Some(cursor) = &options.cursor
+            && (cursor.apply() != options.apply
+                || cursor.drop_source_symbols_for_drill() != options.drop_source_symbols_for_drill)
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "repair cursor settings differ from this request",
+            ));
+        }
         let materialized = self
             .materialize_admission_in(request)
             .await
             .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
         let authority_head = materialized.basis().id();
         let generation = materialized.basis().generation().get();
+        if let Some(cursor) = &options.cursor
+            && cursor.authority_head() != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected: cursor.authority_head(),
+                current: authority_head,
+            });
+        }
         if let Some(expected) = options.expected_head
             && expected != authority_head
         {
@@ -719,6 +769,13 @@ impl OneNode {
         };
         ensure_live(request, &mut live)?;
         let targets_loaded = selected.len();
+        let inventory_digest = targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
+        let skipped_before_cursor = targets::resume_position(
+            inventory.as_ref(),
+            &selected,
+            inventory_digest,
+            options.cursor.as_ref(),
+        )?;
         let inventory_entries = inventory
             .as_ref()
             .map_or(0, ProtectedInventory::scanned_entries);
@@ -741,6 +798,11 @@ impl OneNode {
                 generation,
                 apply: options.apply,
                 targets_loaded: 0,
+                inventory_digest,
+                skipped_before_cursor,
+                remaining_targets: 0,
+                inventory_complete: true,
+                next_cursor: None,
                 inventory_entries,
                 inventory_metadata_bytes,
                 peak_loaded_targets: 0,
@@ -812,7 +874,7 @@ impl OneNode {
             self.runtime
                 .request_cx(fgit_runtime::BudgetClass::BackgroundController)
         });
-        let mut after = None;
+        let mut after = options.cursor.as_ref().map(NodeRepairCursor::after);
         let mut scrub_pages = Vec::new();
         let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
             if !live() {
@@ -834,9 +896,16 @@ impl OneNode {
                 }
             };
             let remaining = report.remaining_targets;
+            if report.resume_after <= after && remaining != 0 {
+                break Err(ScrubRefusal::NonCanonicalTargetOrder.into());
+            }
             after = report.resume_after;
             scrub_pages.push(report);
-            if remaining == 0 || after.is_none() {
+            if remaining == 0
+                || options
+                    .max_pages
+                    .is_some_and(|limit| scrub_pages.len() >= limit as usize)
+            {
                 break Ok(());
             }
         };
@@ -858,11 +927,31 @@ impl OneNode {
             .await?;
         source.verify_custody()?;
         let health = health_ledger.health.borrow().metrics();
+        let remaining_targets = health.remaining_targets as usize;
+        let next_cursor = if remaining_targets == 0 {
+            None
+        } else {
+            Some(NodeRepairCursor::new(
+                authority_head,
+                inventory_digest,
+                after.ok_or(StorageMaintenanceRefusal::InvalidQuery(
+                    "repair window made no progress",
+                ))?,
+                targets_loaded - remaining_targets,
+                options.apply,
+                options.drop_source_symbols_for_drill,
+            )?)
+        };
         Ok(NodeRepairReport {
             authority_head,
             generation,
             apply: options.apply,
             targets_loaded,
+            inventory_digest,
+            skipped_before_cursor,
+            remaining_targets,
+            inventory_complete: remaining_targets == 0,
+            next_cursor,
             inventory_entries,
             inventory_metadata_bytes,
             peak_loaded_targets: source.peak_loaded_targets.get(),

@@ -42,8 +42,11 @@ Pinned stock Git 2.54.0 also mirrored this project’s 5.35 GB history over raw 
 Local RaptorQ repair validates inventories of up to 65,536 entries and then
 loads repair symbols in pages bounded by both target count and decoded bytes.
 It rechecks bundle custody and the selected authority head before returning a
-completed report, including healthy-only walks. `fg repair run` reports inventory
-and peak page allocation counters alongside unresolved repairs. The
+completed report, including healthy-only walks. `fg repair run --max-pages N`
+returns a content- and head-bound continuation for remaining targets; `--cursor`
+resumes that selected suffix after revalidating the complete inventory. Reports
+separate skipped positions, work in this call, remaining targets, peak page
+allocation counters and unresolved repairs. The
 [native repair guide](docs/NATIVE_RAPTORQ_REPAIR.md) explains the bounds,
 cancellation, retry, and the existing 8 KiB protected-source profile.
 
