@@ -867,7 +867,7 @@ fn corrupted_omitted_bytes_reject_the_source_and_allow_a_later_verified_variant(
             &PackLimits::default(),
             &mut || true,
             &Permit,
-            MAX_CAPTURE_BYTES,
+            DEFAULT_CAPTURE_BYTES,
         )
         .unwrap();
         {

@@ -317,7 +317,7 @@ bounded cache reservation, persistence format and later visibility checks.
 Neither filtered output nor an earlier private branch can widen a later fetch.
 
 This optional pass has finite memory and work limits. Raw bytes must fit the
-existing 64 MiB per-representation ceiling and shared cache budget. Both the
+configured per-representation ceiling and shared cache budget. Both the
 inflated entry-program total and reconstructed native-body total must fit the
 minimum of the exact upload allowance, cache capacity and configured receive
 expansion limit. Canonical objects must also fit the configured receive object
@@ -341,7 +341,11 @@ a measured whole-repository clone speedup or removal of the cache size limits.
 
 The default is **128 MiB**, including conservative metadata charges. Zero
 disables retained-pack capture and reuse. At most 64 representations are
-retained, and each original input or generated allocation must fit **64 MiB**.
+retained. The per-pack raw allocation limit is **64 MiB** at the default
+setting. Increasing the budget above 128 MiB raises the per-pack limit to
+half the configured budget. For example, a 256 MiB cache can retain a
+128 MiB pack if its object metadata also fits. Smaller budgets must fit the
+raw allocation and metadata within their configured total.
 Both its length and allocation capacity count; a pack outside the retention bound is
 still received normally under the independent receive envelope.
 

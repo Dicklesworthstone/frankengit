@@ -193,9 +193,26 @@ fn rechecksums_cannot_hide_duplicate_unsorted_or_invalid_hints() {
 }
 
 #[test]
+fn durable_record_uses_the_same_large_pack_envelope_as_live_capture() {
+    let raw_bytes = 96 << 20;
+    let fixture = Fixture::new(GitHashAlgorithm::Sha1, raw_bytes * 2);
+    let header = fixture.store.header(1, raw_bytes, [42; 32]).unwrap();
+    let encoded = fixture.store.encode_header(&header);
+    let length = header.encoded_bytes as u64;
+    assert!(fixture.store.decode_header(&encoded, length).is_some());
+    assert!(fixture.store.header(1, raw_bytes + 1, [42; 32]).is_none());
+
+    let smaller = Fixture::new(
+        GitHashAlgorithm::Sha1,
+        crate::DEFAULT_RECEIVED_PACK_CACHE_BYTES,
+    );
+    assert!(smaller.store.decode_header(&encoded, length).is_none());
+}
+
+#[test]
 fn wrong_namespace_and_impossible_lengths_refuse_before_payload_allocation() {
     let format = GitHashAlgorithm::Sha256;
-    let fixture = Fixture::new(format, MAX_CAPTURE_BYTES + 8192);
+    let fixture = Fixture::new(format, super::super::DEFAULT_CAPTURE_BYTES + 8192);
     let raw = [11; 64];
     let hints = objects(format, &[9]);
     fixture.put(&raw, &hints);
@@ -229,13 +246,13 @@ fn wrong_namespace_and_impossible_lengths_refuse_before_payload_allocation() {
     assert!(
         fixture
             .store
-            .header(1, MAX_CAPTURE_BYTES + 1, [0; 32])
+            .header(1, super::super::DEFAULT_CAPTURE_BYTES + 1, [0; 32])
             .is_none()
     );
     assert!(
         fixture
             .store
-            .header(1, MAX_CAPTURE_BYTES, [0; 32])
+            .header(1, super::super::DEFAULT_CAPTURE_BYTES, [0; 32])
             .is_some()
     );
     for count in [0, u32::MAX] {

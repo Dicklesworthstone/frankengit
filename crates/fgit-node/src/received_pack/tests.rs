@@ -94,7 +94,7 @@ fn fixture(format: GitHashAlgorithm, entries: &[Input]) -> Fixture {
         &PackLimits::default(),
         &mut || true,
         &NativeChecksumVerifier,
-        MAX_CAPTURE_BYTES,
+        DEFAULT_CAPTURE_BYTES,
     )
     .unwrap();
     objects.sort_by_key(|object| object.id);
@@ -590,7 +590,7 @@ fn public_quarantine_metadata_and_permissive_verifiers_do_not_establish_proof() 
         &PackLimits::default(),
         &mut || true,
         &Permit,
-        MAX_CAPTURE_BYTES,
+        DEFAULT_CAPTURE_BYTES,
     )
     .unwrap();
     retain(&cache, &f);
@@ -705,6 +705,21 @@ mod hybrid;
 mod long_history;
 mod selective;
 mod thin;
+
+#[test]
+fn larger_pack_capture_requires_an_enlarged_budget_and_still_charges_metadata() {
+    let default = ReceivedPackCache::new(crate::DEFAULT_RECEIVED_PACK_CACHE_BYTES);
+    let large = 96 << 20;
+    assert!(default.reserve_streamed_capture(large, 1).is_none());
+
+    let cache = ReceivedPackCache::new(large * 2);
+    assert_eq!(cache.capture_limit(), large);
+    assert!(cache.reserve_streamed_capture(large + 1, 1).is_none());
+    let reservation = cache.reserve_streamed_capture(large, 1).unwrap();
+    assert!(cache.reserve_streamed_capture(large, 1).is_none());
+    drop(reservation);
+    assert!(cache.reserve_streamed_capture(large, 1).is_some());
+}
 
 #[test]
 fn streamed_capture_transfers_one_preallocated_reservation_without_double_charging() {
