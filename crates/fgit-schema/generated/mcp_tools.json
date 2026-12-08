@@ -2729,7 +2729,7 @@
       "kind": "tool",
       "owner_subsystem": "git-core",
       "support_profile": "active",
-      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page with an optional exact file/directory path at one authorized repository snapshot.",
+      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page with an optional exact path or byte-exact message window at one authorized repository snapshot.",
       "read_mutation": "read_only",
       "capability": "read_canonical_object",
       "principal": "none",
@@ -2747,7 +2747,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["ref_not_found", "snapshot_moved", "commit_not_found", "reference_unavailable", "source_commit_moved", "invalid_first_parent", "conflicting_history_modes", "cursor_requires_first_parent", "invalid_first_parent_cursor", "invalid_first_parent_path_cursor", "cursor_head_mismatch", "cursor_commit_mismatch", "invalid_history_options", "invalid_message_contains", "duplicate_message_contains_encoding"],
+      "refusal_codes": ["ref_not_found", "snapshot_moved", "commit_not_found", "reference_unavailable", "source_commit_moved", "invalid_first_parent", "conflicting_history_modes", "cursor_requires_first_parent", "invalid_first_parent_cursor", "invalid_first_parent_path_cursor", "invalid_first_parent_message_cursor", "scan_limit_requires_first_parent_message", "cursor_head_mismatch", "cursor_commit_mismatch", "invalid_history_options", "invalid_message_contains", "duplicate_message_contains_encoding"],
       "cli_command": "fg log",
       "rest_api_path": "/api/v1/source/log"
     },

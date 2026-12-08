@@ -201,7 +201,10 @@ fn schema_and_parser_accept_raw_maximum_paths_with_a_bounded_cursor() {
         cursor_schema["maxLength"].unsigned(),
         Some(MAX_FIRST_PARENT_PATH_CURSOR_BYTES as u64)
     );
-    assert_eq!(cursor_schema["pattern"].text(), Some("^(?:fgfp1|fgfpp1)/"));
+    assert_eq!(
+        cursor_schema["pattern"].text(),
+        Some("^(?:fgfp1|fgfpp1|fgfpm1)/")
+    );
     assert_eq!(
         schema.object().unwrap()["additionalProperties"],
         Value::Bool(false)

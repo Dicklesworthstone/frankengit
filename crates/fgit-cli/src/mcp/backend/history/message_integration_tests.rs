@@ -285,3 +285,65 @@ fn mcp_message_search_reads_native_history_and_continues_matching_pages_after_re
         backend.close().unwrap();
     }
 }
+
+#[test]
+fn first_parent_message_windows_continue_from_empty_and_matching_pages_after_reopen() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new();
+        let mut options = fixture.options(format);
+        let reference = RefName::try_new(b"refs/heads/messages-\xff").unwrap();
+        let commits = seed(&mut options, &reference);
+        let mut arguments = object([
+            ("reference_hex", text(hex(reference.as_bytes()))),
+            ("first_parent", Value::Bool(true)),
+            ("message_contains_hex", text("0aff")),
+            ("scan_limit", json::number(1)),
+            ("limit", json::number(1)),
+        ])
+        .object()
+        .unwrap()
+        .clone();
+        let mut backend = NodeTools::open(options.clone()).unwrap();
+        let before = authority(&backend.node);
+        let mut protocol = initialize(&mut backend);
+        let empty = invoke(&mut protocol, &mut backend, 2, arguments.clone());
+        let empty = result(&empty);
+        assert!(ids(empty).is_empty());
+        assert_eq!(empty["profile"], text("first-parent-message-prefix-v1"));
+        assert_eq!(empty["stop_reason"], text("scan_limit"));
+        assert_eq!(empty["scanned_commits"], text("1"));
+        assert_eq!(empty["source_commit"], text(commits[3].to_string()));
+        assert_eq!(empty["reference_hex"], text(hex(reference.as_bytes())));
+        assert!(!empty.contains_key("total_commits") && !empty.contains_key("next_after"));
+        let cursor = empty["next_cursor"].clone();
+        assert!(cursor.text().unwrap().starts_with("fgfpm1/"));
+        backend.close().unwrap();
+
+        let mut backend = NodeTools::open(options).unwrap();
+        let mut protocol = initialize(&mut backend);
+        arguments.insert("cursor".into(), cursor);
+        let mut changed = arguments.clone();
+        changed.insert("message_contains_hex".into(), text("0afe"));
+        assert_eq!(
+            backend.call(LOG, &changed).unwrap_err().code,
+            "invalid_first_parent_message_cursor"
+        );
+        let first = invoke(&mut protocol, &mut backend, 2, arguments.clone());
+        let first = result(&first);
+        assert_eq!(ids(first), vec![commits[2].to_string()]);
+        assert_eq!(first["stop_reason"], text("match_limit"));
+        assert_eq!(first["visited_commits"], text("2"));
+        assert_eq!(first["message_contains_hex"], text("0aff"));
+        arguments.insert("cursor".into(), first["next_cursor"].clone());
+        arguments.insert("scan_limit".into(), json::number(2));
+        let last = invoke(&mut protocol, &mut backend, 3, arguments);
+        let last = result(&last);
+        assert_eq!(ids(last), vec![commits[0].to_string()]);
+        assert_eq!(last["stop_reason"], text("root_reached"));
+        assert_eq!(last["root_reached"], Value::Bool(true));
+        assert_eq!(last["next_cursor"], Value::Null);
+        assert_eq!(last["complete"], Value::Bool(true));
+        assert_eq!(authority(&backend.node), before);
+        backend.close().unwrap();
+    }
+}

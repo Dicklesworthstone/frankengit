@@ -19,7 +19,7 @@ fn source_log_declares_both_first_parent_cursor_profiles_and_path_work() {
         .find(|field| field.name == "cursor")
         .unwrap();
     assert_eq!(cursor.max_bytes, Some(12 * 1024));
-    assert_eq!(cursor.pattern, Some("^(?:fgfp1|fgfpp1)/"));
+    assert_eq!(cursor.pattern, Some("^(?:fgfp1|fgfpp1|fgfpm1)/"));
     assert!(cursor.description.contains("raw path_hex"));
     let next = log
         .output_fields
@@ -28,11 +28,33 @@ fn source_log_declares_both_first_parent_cursor_profiles_and_path_work() {
         .unwrap();
     assert_eq!(next.max_bytes, cursor.max_bytes);
     assert!(next.description.contains("fgfpp1"));
+    assert!(next.description.contains("fgfpm1"));
+    assert!(
+        log.refusal_codes
+            .contains(&"invalid_first_parent_message_cursor")
+    );
+    assert!(
+        log.refusal_codes
+            .contains(&"scan_limit_requires_first_parent_message")
+    );
+    let scan = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "scan_limit")
+        .unwrap();
+    assert_eq!(scan.field_type, "integer");
+    assert!(!scan.required);
     assert!(
         log.refusal_codes
             .contains(&"invalid_first_parent_path_cursor")
     );
-    for name in ["scanned_commits", "tree_entries", "cached_bytes"] {
+    for name in [
+        "scanned_commits",
+        "tree_entries",
+        "cached_bytes",
+        "scan_limit",
+        "stop_reason",
+    ] {
         let field = log
             .output_fields
             .iter()

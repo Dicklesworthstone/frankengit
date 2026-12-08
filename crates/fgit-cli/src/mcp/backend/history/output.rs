@@ -107,6 +107,7 @@ pub(super) fn log(
     if query.path.is_some()
         || query.first_parent.is_some()
         || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
         || (query.log_path.is_some() && query.message.is_some())
         || report.after != query.after
         || (report.total_commits == 0 && !filtered)
@@ -199,6 +200,7 @@ pub(super) fn first_parent(
         || query.log_path.is_some()
         || query.message.is_some()
         || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
         || query.after != options.log_options().after
         || report.after != query.after
         || report.visited_commits != end
@@ -301,6 +303,7 @@ pub(super) fn first_parent_path(
         || query.log_path.is_some()
         || query.message.is_some()
         || query.first_parent.is_some()
+        || query.first_parent_message.is_some()
         || query.after != options.log_options().after
         || query.limit != options.limit
         || query.limits != options.limits
@@ -352,6 +355,66 @@ pub(super) fn first_parent_path(
     Ok(result)
 }
 
+pub(super) fn first_parent_message(
+    format: GitHashAlgorithm,
+    query: &Query,
+    head: RepositoryAuthorityHeadId,
+    report: &fgit_forge::history::first_parent::message::FirstParentMessagePage,
+) -> Result<Object, ToolError> {
+    let options = query.first_parent_message.as_ref().ok_or_else(invalid)?;
+    check_pin(query, format, head, report.tip)?;
+    if query.path.is_some()
+        || query.log_path.is_some()
+        || query.message.is_some()
+        || query.first_parent.is_some()
+        || query.first_parent_path.is_some()
+        || query.after != report.after
+        || query.limits != options.limits
+        || query.limit != options.limit
+        || options.cursor.as_ref().is_some_and(|cursor| {
+            cursor.position.source_head != head || cursor.position.reference != query.reference
+        })
+    {
+        return Err(invalid());
+    }
+    report.validate(options).map_err(|_| invalid())?;
+    let mut result = common("source_history_page", &query.reference, report.tip);
+    result.insert("profile".into(), text("first-parent-message-prefix-v1"));
+    result.insert("scope".into(), text("first_parent_matching_message"));
+    result.insert("order".into(), text("first-parent-stored-order"));
+    result.insert("path_hex".into(), Value::Null);
+    result.insert(
+        "message_contains_hex".into(),
+        text(hex(&options.message_contains)),
+    );
+    result.insert("message_selection".into(), text("byte-exact-contains-v1"));
+    result.insert("root_reached".into(), Value::Bool(report.root_reached));
+    result.insert("stop_reason".into(), text(report.stop_reason(options)));
+    for (name, value) in [
+        ("after", report.after),
+        ("limit", query.limit),
+        ("scan_limit", options.scan_limit),
+        ("scanned_commits", report.visited_commits - report.after),
+        ("visited_commits", report.visited_commits),
+        ("visited_parent_edges", report.visited_parent_edges),
+        ("metadata_bytes", report.metadata_bytes),
+    ] {
+        result.insert(name.into(), text(value.to_string()));
+    }
+    result.insert(
+        "commits".into(),
+        Value::Array(report.commits.iter().map(record).collect()),
+    );
+    result.insert(
+        "next_cursor".into(),
+        report
+            .continuation(head, &query.reference)
+            .map_or(Value::Null, |cursor| text(cursor.encode())),
+    );
+    result.insert("complete".into(), Value::Bool(true));
+    Ok(result)
+}
+
 pub(super) fn blame(
     format: GitHashAlgorithm,
     query: &Query,
@@ -372,6 +435,7 @@ pub(super) fn blame(
         || query.log_path.is_some()
         || query.first_parent.is_some()
         || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
         || query.path.as_ref() != Some(&report.path)
         || report.total_lines > query.limits.max_lines
         || query.after > report.total_lines

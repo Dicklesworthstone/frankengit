@@ -34,7 +34,7 @@ fn message_queries_are_literal_bounded_and_incompatible_modes_refuse() {
             ),
             ("message_contains_hex", vec![text("66"), text("")]),
             ("path_hex", vec![text("61"), Value::Null]),
-            ("first_parent", vec![Value::Bool(true)]),
+            ("first_parent", vec![Value::Bool(false)]),
             ("cursor", vec![text("fgfp1/invalid")]),
             ("after", vec![text("1")]),
         ] {
@@ -116,6 +116,49 @@ fn message_output_requires_the_exact_predicate_and_echoes_lossless_selection() {
                 .object()
                 .unwrap()
                 .contains_key("message_contains")
+        );
+    }
+}
+
+#[test]
+fn first_parent_message_windows_require_a_bounded_integer_and_a_matching_cursor() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut arguments = args();
+        arguments.insert("first_parent".into(), Value::Bool(true));
+        let query = parse(&arguments, false, format).unwrap();
+        let options = query.first_parent_message.unwrap();
+        assert_eq!(options.scan_limit, DEFAULT_MESSAGE_SCAN_LIMIT);
+        assert_eq!(options.message_contains, b"fix");
+        assert!(query.first_parent.is_none() && query.message.is_none());
+        for invalid in [json::number(0), json::number(4097), text("1"), Value::Null] {
+            arguments.insert("scan_limit".into(), invalid);
+            assert!(parse(&arguments, false, format).is_err());
+        }
+        arguments.insert("scan_limit".into(), json::number(4096));
+        assert!(parse(&arguments, false, format).is_ok());
+        let mut full_dag = arguments.clone();
+        full_dag.remove("first_parent");
+        assert_eq!(
+            parse(&full_dag, false, format).err().unwrap().code,
+            "scan_limit_requires_first_parent_message"
+        );
+        let mut unfiltered = arguments.clone();
+        unfiltered.remove("message_contains");
+        assert_eq!(
+            parse(&unfiltered, false, format).err().unwrap().code,
+            "scan_limit_requires_first_parent_message"
+        );
+        assert!(parse(&arguments, true, format).is_err());
+        arguments.insert("after".into(), text("0"));
+        assert_eq!(
+            parse(&arguments, false, format).err().unwrap().code,
+            "conflicting_history_modes"
+        );
+        arguments.remove("after");
+        arguments.insert("cursor".into(), text("fgfp1/invalid"));
+        assert_eq!(
+            parse(&arguments, false, format).err().unwrap().code,
+            "invalid_first_parent_message_cursor"
         );
     }
 }

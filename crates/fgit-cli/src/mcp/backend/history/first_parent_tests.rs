@@ -84,12 +84,7 @@ fn first_parent_arguments_require_explicit_mode_and_keep_dag_and_blame_defaults(
                 "invalid_first_parent"
             );
         }
-        for (name, value) in [
-            ("after", text("0")),
-            ("after", text("1")),
-            ("message_contains", text("literal")),
-            ("message_contains_hex", text("666f6f")),
-        ] {
+        for (name, value) in [("after", text("0")), ("after", text("1"))] {
             let mut bad = valid.clone();
             bad.insert(name.into(), value);
             assert_eq!(
