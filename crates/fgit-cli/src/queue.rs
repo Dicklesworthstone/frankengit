@@ -96,7 +96,9 @@ not publish repository state. Land-candidate validates a two-parent commit; land
 validates a single-parent candidate whose parent is the exact target tip. Both require exact
 candidate evidence before atomically moving the target, merging the PR and completing the
 queue head. The command fixes the sealed method; there is no method fallback.
-Land-rebase validates the complete linear series prepared by fg pr prepare-rebase. Each
+Land-rebase validates the complete linear series prepared by fg pr prepare-rebase. For
+queue-bound preparation, pass --queue, --expected-queue-version and --expected-incarnation
+to fg pr prepare-rebase with its exact PR coordinates and replay options. Each
 rewritten commit and its exact candidate evidence are checked before the same atomic queue
 publication. The original source branch is unchanged. Its first attempt requires --bundle;
 an identical decided retry may omit --bundle to recover without the old file.

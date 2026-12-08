@@ -14,10 +14,11 @@ use fgit_forge::preparation::rebase::{
 };
 use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::review::{ComparisonMode, ReviewOptions, SourceComparison};
-use fgit_forge::{AggregateVersion, PullRequestNumber};
+use fgit_forge::{AggregateVersion, PullRequestNumber, QueueNumber};
 use fgit_node::{NodeConfig, OneNode, PreparedPullRequestRebaseBundle, RebaseBundleInspection};
 use fgit_types::{
-    GitOid, HeadGeneration, PolicyEpoch, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
+    GitOid, HeadGeneration, PolicyEpoch, RefName, RepositoryAuthorityHeadId, RepositoryId,
+    RepositoryIncarnationId, TenantId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -34,6 +35,7 @@ usage: fg pr prepare-rebase <storage-root> <tenant-id> <repository-id> <number> 
   --policy-epoch <n> --upstream <exclusive-common-ancestor>
   --committer <name-and-email> --timestamp <unix-seconds> [--empty stop|drop|keep]
   [--merge-profile path-merge-v1|exact-renames-v1]
+  [--queue <number> --expected-queue-version <version> --expected-incarnation <id>]
   [--max-commits <1..256>] [--max-edges <n>] [--max-tree-entries <n>] [--max-output-bytes <n>]
 usage: fg pr resolve-rebase <storage-root> <tenant-id> <repository-id> <number> <new-bundle>
   <the same exact PR, upstream, committer, profile and empty-policy arguments>
@@ -50,6 +52,9 @@ usage: fg pr inspect-rebase <storage-root> <tenant-id> <repository-id> <number> 
   [--max-diff-work <n>]
 
 Prepare replays a nonempty linear source suffix onto the exact current PR target.
+With --queue, the PR must also be the idle head of that queue at the supplied
+version and repository incarnation. Use upstream and candidate_commit from the
+receipt as --merge-base and --expected-commit for fg queue land-rebase.
 The upstream must be a common ancestor. Original author and message bytes are
 preserved; the supplied committer/time replaces old signatures. A conflict or
 newly-empty stop creates no bundle. The output names the TARGET branch and has
@@ -77,7 +82,15 @@ struct Options {
     path: PathBuf,
     subject: ReviewSubject,
     upstream: GitOid,
+    queue: Option<QueueGuard>,
     operation: Operation,
+}
+
+#[derive(Debug)]
+struct QueueGuard {
+    number: QueueNumber,
+    version: AggregateVersion,
+    incarnation: RepositoryIncarnationId,
 }
 
 #[derive(Debug)]
@@ -133,6 +146,34 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
                             ),
                         )
                         .map_err(|error| error.to_string())
+                } else if let Some(queue) = &options.queue {
+                    let artifact = node
+                        .runtime()
+                        .block_on(node.prepare_queue_head_rebase_bundle_with_profile_in(
+                            &request,
+                            queue.number,
+                            queue.version,
+                            &options.subject,
+                            &Default::default(),
+                            options.upstream,
+                            committer,
+                            *limits,
+                            *empty,
+                            merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    if artifact.number != queue.number || artifact.expected_version != queue.version
+                    {
+                        return Err("queue rebase predecessor mismatch".into());
+                    }
+                    Ok((
+                        PreparedPullRequestRebaseBundle {
+                            source_head: artifact.source_head,
+                            subject: artifact.subject,
+                            preparation: artifact.preparation,
+                        },
+                        Vec::new(),
+                    ))
                 } else {
                     node.runtime()
                         .block_on(node.prepare_pull_request_rebase_bundle_with_profile_in(
@@ -191,11 +232,12 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
 }
 
 fn open(options: &Options) -> Result<OneNode, String> {
-    OneNode::open_existing(
-        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.subject.source_tip.algorithm()),
-    )
-    .map_err(|error| error.to_string())
+    let mut config = NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
+        .with_object_format(options.subject.source_tip.algorithm());
+    if let Some(queue) = &options.queue {
+        config = config.with_expected_repository_incarnation(queue.incarnation);
+    }
+    OneNode::open_existing(config).map_err(|error| error.to_string())
 }
 
 fn after_close<T>(result: Result<T, String>, cleanup: Option<String>) -> Result<T, String> {
@@ -270,6 +312,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     | "--max-edges"
                     | "--max-tree-entries"
             ))
+            || (preparing
+                && !resolving
+                && matches!(
+                    flag,
+                    "--queue" | "--expected-queue-version" | "--expected-incarnation"
+                ))
             || (resolving && matches!(flag, "--expected-head" | "--resolve" | "--resolve-file"))
             || (!preparing
                 && matches!(
@@ -307,6 +355,30 @@ fn parse(args: &[String]) -> Result<Options, String> {
             .get(name)
             .copied()
             .ok_or_else(|| format!("{name} is required"))
+    };
+    let queue = if [
+        "--queue",
+        "--expected-queue-version",
+        "--expected-incarnation",
+    ]
+    .iter()
+    .any(|key| flags.contains_key(key))
+    {
+        let version = AggregateVersion::try_new(decimal(required("--expected-queue-version")?)?)
+            .ok_or("expected queue version must be positive")?;
+        version
+            .next()
+            .and_then(AggregateVersion::next)
+            .map_err(|_| "landing requires two available queue versions")?;
+        Some(QueueGuard {
+            number: QueueNumber::try_new(decimal(required("--queue")?)?)
+                .ok_or("queue number must be positive")?,
+            version,
+            incarnation: RepositoryIncarnationId::from_hex(required("--expected-incarnation")?)
+                .map_err(|_| "invalid repository incarnation ID")?,
+        })
+    } else {
+        None
     };
     let branch = |plain, encoded| {
         let bytes = match (flags.get(plain), flags.get(encoded)) {
@@ -458,6 +530,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         path,
         subject,
         upstream,
+        queue,
         operation,
     })
 }
@@ -632,14 +705,23 @@ fn render_preparation(
             return Err("PR rebase step identity mismatch".into());
         }
     }
+    let queue_fields = options.queue.as_ref().map_or_else(String::new, |queue| {
+        format!(
+            "\"queue_number\":{},\"expected_queue_version\":{},\"repository_incarnation\":{},",
+            queue.number.get(),
+            queue.version.get(),
+            quote(&queue.incarnation.to_string())
+        )
+    });
     let receipt = format!(
         concat!(
             "{{\"type\":\"pull_request_rebase_preparation\",\"schema_version\":1,\"profile\":\"path-v1\",",
-            "\"method\":\"rebase\",\"outcome\":{},{},\"snapshot_token\":{},",
+            "\"method\":\"rebase\",{}\"outcome\":{},{},\"snapshot_token\":{},",
             "\"committer\":{},\"timestamp\":{},\"empty_policy\":{},\"steps\":[{}],",
             "\"bundle_created\":{},\"bundle_path\":{},\"published_to_repository\":false,",
             "\"objects_staged\":false,\"approval_granted\":false,\"node_closed\":true,{}{}{}}}"
         ),
+        queue_fields,
         quote(label),
         subject_fields(options),
         quote(&token(artifact.source_head)),
@@ -880,6 +962,52 @@ mod tests {
     fn change(args: &mut [String], flag: &str, value: String) {
         let at = args.iter().position(|value| value == flag).unwrap();
         args[at + 1] = value;
+    }
+
+    #[test]
+    fn queue_preparation_requires_complete_coordinates_for_both_object_formats() {
+        let incarnation = "33".repeat(16);
+        for width in [40, 64] {
+            let mut input = args(width, true);
+            let guard = [
+                "--queue",
+                "7",
+                "--expected-queue-version",
+                "2",
+                "--expected-incarnation",
+                &incarnation,
+            ];
+            input.extend(guard.map(str::to_owned));
+            let queue = parse(&input).unwrap().queue.unwrap();
+            assert_eq!(queue.number.get(), 7);
+            assert_eq!(queue.version.get(), 2);
+            assert_eq!(queue.incarnation.to_string(), incarnation);
+            for key in [
+                "--queue",
+                "--expected-queue-version",
+                "--expected-incarnation",
+            ] {
+                let mut partial = input.clone();
+                let at = partial.iter().position(|arg| arg == key).unwrap();
+                partial.drain(at..at + 2);
+                assert!(parse(&partial).is_err());
+            }
+            let version = input
+                .iter()
+                .position(|arg| arg == "--expected-queue-version")
+                .unwrap()
+                + 1;
+            for exhausted in [0, u64::MAX - 1, u64::MAX] {
+                let mut invalid = input.clone();
+                invalid[version] = exhausted.to_string();
+                assert!(parse(&invalid).is_err());
+            }
+            let mut inspect = args(width, false);
+            inspect.extend(guard.map(str::to_owned));
+            assert!(parse(&inspect).is_err());
+            input[0] = "resolve-rebase".into();
+            assert!(parse(&input).unwrap_err().contains("inapplicable"));
+        }
     }
 
     #[test]

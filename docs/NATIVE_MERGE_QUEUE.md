@@ -494,13 +494,15 @@ and both live branch tips. If the PR still records an older target after the
 previous head landed, complete the explicit refresh described above and use its
 new PR version.
 
-Use the existing [native PR rebase workflow](NATIVE_PULL_REQUEST_REBASE.md) with
-those exact observations. Preparation remains a read-only PR operation; it does
-not reserve the queue head or authorize a target update:
+Supply the queue number, version and repository incarnation during preparation.
+The node checks that the PR is first in the idle queue and reads the PR, refs
+and policy at the same snapshot. A later reorder requires a fresh observation.
+Inspect the returned series with the ordinary PR rebase command.
 
 ```bash
 fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
   --trusted-local --profile path-v1 --expected-version "$PR_VERSION" \
+  --queue "$QUEUE" --expected-queue-version "$QUEUE_VERSION" --expected-incarnation "$INCARNATION" \
   --source-ref "$SOURCE_REF" --expected-source "$SOURCE_COMMIT" \
   --target-ref "$TARGET_REF" --expected-target "$TARGET_COMMIT" \
   --policy-epoch "$POLICY_EPOCH" --upstream "$MERGE_BASE" \
