@@ -35,6 +35,10 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("pulls-candidate.mjs"),
         )),
+        b"/ui/queues/pulls-rebase.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("pulls-rebase.mjs"),
+        )),
         b"/ui/queues/pulls-comments.mjs" => Some((
             "text/javascript; charset=utf-8",
             include_str!("pulls-comments.mjs"),
@@ -126,6 +130,7 @@ mod tests {
             "pulls-actions.mjs",
             "pulls-candidate.mjs",
             "pulls-comments.mjs",
+            "pulls-rebase.mjs",
             "browser.css",
         ] {
             let target = format!("/repo.git/ui/queues/{suffix}");
