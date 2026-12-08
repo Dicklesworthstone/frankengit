@@ -80,8 +80,8 @@ counts against `max_metadata_bytes` (default 4 MiB), even if it does not match o
 lies outside the returned page; each body is at most 64 KiB. A smaller `limit`
 does not make an over-budget search complete. Missing/corrupt ancestry,
 cancellation and exhausted bounds return errors, never partial success or a
-false no-match result. Message, path and first-parent profiles are mutually
-exclusive; message fields on blame or with a cursor also return 400. Existing
+false no-match result. Message search cannot combine with a path or first-parent
+profile; message fields on blame or with a cursor also return 400. Existing
 source-read credentials, hidden-ref policy and response limits apply unchanged.
 
 ### Bounded recent first-parent history
@@ -140,8 +140,10 @@ constant-cost arbitrary-depth pagination or a guarantee that the next page can
 complete within the selected budgets.
 
 `first_parent` accepts only `true`. It cannot be combined with any `after`
-field, including `after=0`, a path/message filter, `max_tree_entries` or
-`max_cached_bytes`. `cursor` without this mode is refused. Unknown, duplicate,
+field, including `after=0`, or a message filter. Adding `path_hex` selects
+[recent first-parent path history](SOURCE_FIRST_PARENT_PATH_HISTORY.md), with
+its own path-bound cursor and tree/cache accounting. `max_tree_entries` and
+`max_cached_bytes` require a path. `cursor` without first-parent mode is refused. Unknown, duplicate,
 oversized or noncanonical fields and cursor/ref/format/pin conflicts return
 400. The ordinary log and exact-path profiles keep their existing behavior.
 

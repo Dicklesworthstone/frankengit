@@ -1,6 +1,8 @@
 //! Read-only native commit-DAG pages and exact line ancestry. Native author
 //! and signature fields remain untrusted metadata, never authenticated identity.
 #[cfg(test)]
+mod first_parent_path_tests;
+#[cfg(test)]
 mod first_parent_tests;
 #[cfg(test)]
 mod message_tests;
@@ -9,6 +11,9 @@ mod output;
 mod tests;
 
 use super::*;
+use fgit_forge::history::first_parent::path::{
+    FirstParentPathCursor, FirstParentPathOptions, MAX_FIRST_PARENT_PATH_CURSOR_BYTES,
+};
 use fgit_forge::history::first_parent::{FirstParentCursor, FirstParentOptions};
 use fgit_forge::history::message::{MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions};
 use fgit_forge::history::path::PathLogOptions;
@@ -27,7 +32,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: LOG,
-            description: "Page a visible ref's complete bounded DAG, exact path_hex changes, literal message_contains/message_contains_hex matches, or explicit first_parent:true recent history. Message search is case-sensitive bytes in commit messages only, filtered before pagination, with every examined body charged to the 128 KiB metadata budget. Message, path and first-parent modes are mutually exclusive. First-parent uses its cursor; other nonzero offsets require expected_head. Exact commit bytes and parent order; author headers are not authentication.",
+            description: "Page a visible ref's complete bounded DAG, exact path_hex changes, literal message_contains/message_contains_hex matches, or explicit first_parent:true recent history. First-parent with path_hex reads bounded file/directory changes against the first parent; its distinct cursor binds the exact path and counts chain positions, including nonmatches. Visited work includes skipped prefix and comparison lookahead; exhaustion refuses. Message search is case-sensitive bytes in commit messages only, filtered before pagination, with every examined body charged to the 128 KiB metadata budget; it cannot combine with path or first-parent. First-parent uses its cursor; other nonzero offsets require expected_head. Exact commit bytes and parent order; author headers are not authentication.",
             schema: input_schema(false),
         },
         Tool {
@@ -52,6 +57,8 @@ struct Query {
     message: Option<Vec<u8>>,
     /// Explicit recent-history profile; its cursor owns the continuation pin.
     first_parent: Option<FirstParentOptions>,
+    /// Exact path on the bounded first-parent prefix, with a path-bound cursor.
+    first_parent_path: Option<FirstParentPathOptions>,
 }
 fn bound(args: &Object, field: &str, default: usize, max: usize) -> Result<usize, ToolError> {
     let value = args
@@ -108,14 +115,9 @@ fn parse(args: &Object, blame: bool, format: GitHashAlgorithm) -> Result<Query, 
         _ => return Err(ToolError::invalid("invalid_first_parent")),
     };
     if first_parent
-        && [
-            "after",
-            "path_hex",
-            "message_contains",
-            "message_contains_hex",
-        ]
-        .iter()
-        .any(|name| args.contains_key(*name))
+        && ["after", "message_contains", "message_contains_hex"]
+            .iter()
+            .any(|name| args.contains_key(*name))
     {
         return Err(ToolError::invalid("conflicting_history_modes"));
     }
@@ -226,7 +228,7 @@ fn parse(args: &Object, blame: bool, format: GitHashAlgorithm) -> Result<Query, 
         }
         (None, limit)
     };
-    let log_path = if blame {
+    let mut log_path = if blame {
         None
     } else {
         string(args, "path_hex")?
@@ -236,7 +238,44 @@ fn parse(args: &Object, blame: bool, format: GitHashAlgorithm) -> Result<Query, 
     limits
         .validate()
         .map_err(|_| ToolError::invalid("invalid_history_limits"))?;
-    let first_parent = if first_parent {
+    let mut first_parent_path = None;
+    let first_parent = if first_parent && log_path.is_some() {
+        let path = log_path
+            .take()
+            .ok_or(ToolError::invalid("invalid_history_path"))?;
+        let cursor = string(args, "cursor")?
+            .map(|value| {
+                FirstParentPathCursor::decode(value)
+                    .map_err(|_| ToolError::invalid("invalid_first_parent_path_cursor"))
+            })
+            .transpose()?;
+        if let Some(cursor) = &cursor {
+            if cursor.reference != reference
+                || cursor.tip.algorithm() != format
+                || cursor.path != path
+            {
+                return Err(ToolError::invalid("invalid_first_parent_path_cursor"));
+            }
+            if expected_head.is_some_and(|head| head != cursor.source_head) {
+                return Err(ToolError::invalid("cursor_head_mismatch"));
+            }
+            if expected_commit.is_some_and(|commit| commit != cursor.tip) {
+                return Err(ToolError::invalid("cursor_commit_mismatch"));
+            }
+        }
+        let options = FirstParentPathOptions {
+            path,
+            cursor,
+            limit,
+            limits,
+        };
+        options
+            .validate()
+            .map_err(|_| ToolError::invalid("invalid_history_options"))?;
+        after = options.log_options().after;
+        first_parent_path = Some(options);
+        None
+    } else if first_parent {
         let cursor = string(args, "cursor")?
             .map(|value| {
                 FirstParentCursor::decode(value)
@@ -278,6 +317,7 @@ fn parse(args: &Object, blame: bool, format: GitHashAlgorithm) -> Result<Query, 
         log_path,
         message,
         first_parent,
+        first_parent_path,
     })
 }
 
@@ -371,6 +411,30 @@ pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Val
         (
             actual_head,
             output::blame(backend.options.format, &query, &report)?,
+        )
+    } else if let Some(options) = &query.first_parent_path {
+        let (head, report) = backend
+            .node
+            .runtime()
+            .block_on(backend.node.read_first_parent_path_history_in(
+                &request,
+                &query.reference,
+                &Default::default(),
+                query.expected_head,
+                options,
+            ))
+            .map_err(|error| {
+                if error.is_snapshot_moved() {
+                    ToolError::failed("snapshot_moved")
+                } else if error.is_unavailable() {
+                    ToolError::failed("reference_unavailable")
+                } else {
+                    failure(error.history_error())
+                }
+            })?;
+        (
+            head,
+            output::first_parent_path(backend.options.format, &query, head, &report)?,
         )
     } else if let Some(options) = &query.first_parent {
         let (head, report) = backend
@@ -555,14 +619,19 @@ fn input_schema(blame: bool) -> Value {
         properties.insert("message_contains_hex".into(), bytes);
         properties.insert(
             "first_parent".into(),
-            object([("type", text("boolean")), ("const", Value::Bool(true))]),
+            object([
+                ("type", text("boolean")),
+                ("const", Value::Bool(true)),
+                ("description", text("Read only the bounded first-parent prefix. With path_hex, compare the exact file/directory entry against the first parent and retain its distinct path-bound cursor; offsets count evaluated chain positions.")),
+            ]),
         );
         properties.insert(
             "cursor".into(),
             object([
                 ("type", text("string")),
-                ("maxLength", json::number(4096)),
-                ("pattern", text("^fgfp1/")),
+                ("maxLength", json::number(MAX_FIRST_PARENT_PATH_CURSOR_BYTES as u64)),
+                ("pattern", text("^(?:fgfp1|fgfpp1)/")),
+                ("description", text("Original first-parent continuation. fgfpp1 requires the identical path_hex; fgfp1 is accepted only without a path. Every call revalidates the pinned visible tip and skipped prefix.")),
             ]),
         );
     }

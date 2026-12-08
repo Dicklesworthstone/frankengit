@@ -20,7 +20,7 @@ impl Source {
             cancel_after_reads: Cell::new(usize::MAX),
         }
     }
-    fn commit(&mut self, parents: &[GitOid], message: Option<&[u8]>) -> GitOid {
+    fn add_commit(&mut self, parents: &[GitOid], message: Option<&[u8]>) -> GitOid {
         let tree = git_object_id(self.format, GitObjectKind::Tree, b"");
         let mut header = format!("tree {tree}\n");
         for parent in parents {
@@ -92,11 +92,11 @@ fn ids(page: &HistoryPage) -> Vec<GitOid> {
 fn matching_precedes_pagination_and_preserves_full_graph_order_and_parent_identity() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = Source::new(format);
-        let root = source.commit(&[], Some(b"fix root\n"));
-        let left = source.commit(&[root], Some(b"fix left\n"));
-        let right = source.commit(&[root], Some(b"fix right\n"));
-        let merge = source.commit(&[left, right], Some(b"integration\n"));
-        let tip = source.commit(&[merge], Some(b"release\n"));
+        let root = source.add_commit(&[], Some(b"fix root\n"));
+        let left = source.add_commit(&[root], Some(b"fix left\n"));
+        let right = source.add_commit(&[root], Some(b"fix right\n"));
+        let merge = source.add_commit(&[left, right], Some(b"integration\n"));
+        let tip = source.add_commit(&[merge], Some(b"release\n"));
         let mut query = options(b"fix");
         query.log.limit = 1;
         let first = message_history(&source, format, tip, &query).unwrap();
@@ -136,9 +136,9 @@ fn matching_precedes_pagination_and_preserves_full_graph_order_and_parent_identi
 fn messages_are_raw_bytes_and_headers_and_separator_free_imports_do_not_match() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = Source::new(format);
-        let imported = source.commit(&[], None);
-        let raw = source.commit(&[imported], Some(b"Title\nbody\xff\0tail\n"));
-        let tip = source.commit(&[raw], Some(b"other\n"));
+        let imported = source.add_commit(&[], None);
+        let raw = source.add_commit(&[imported], Some(b"Title\nbody\xff\0tail\n"));
+        let tip = source.add_commit(&[raw], Some(b"other\n"));
         for needle in [b"HeaderNeedle".as_slice(), b"title", b"absent"] {
             let page = message_history(&source, format, tip, &options(needle)).unwrap();
             assert_eq!((page.total_commits, page.next_after), (0, None));
@@ -159,9 +159,9 @@ fn messages_are_raw_bytes_and_headers_and_separator_free_imports_do_not_match() 
 #[test]
 fn nonmatches_skipped_matches_and_the_tail_all_consume_metadata_budget() {
     let mut source = Source::new(GitHashAlgorithm::Sha256);
-    let root = source.commit(&[], Some(b"match root"));
-    let middle = source.commit(&[root], Some(b"match middle"));
-    let tip = source.commit(&[middle], Some(b"irrelevant tip"));
+    let root = source.add_commit(&[], Some(b"match root"));
+    let middle = source.add_commit(&[root], Some(b"match middle"));
+    let tip = source.add_commit(&[middle], Some(b"irrelevant tip"));
     let total: usize = source.commits.values().map(|row| row.1.len()).sum();
     let mut query = options(b"match");
     query.log.limit = 1;
@@ -197,8 +197,8 @@ fn nonmatches_skipped_matches_and_the_tail_all_consume_metadata_budget() {
 #[test]
 fn corrupt_nonmatching_ancestors_missing_history_and_cancellation_never_truncate_success() {
     let mut source = Source::new(GitHashAlgorithm::Sha1);
-    let root = source.commit(&[], Some(b"irrelevant"));
-    let tip = source.commit(&[root], Some(b"match"));
+    let root = source.add_commit(&[], Some(b"irrelevant"));
+    let tip = source.add_commit(&[root], Some(b"match"));
     let mut query = options(b"match");
     query.log.limit = 1;
     source.commits.get_mut(&root).unwrap().1.push(b'!');

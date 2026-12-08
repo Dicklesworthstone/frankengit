@@ -4,6 +4,7 @@
 
 mod blame;
 mod first_parent;
+mod first_parent_path;
 mod related;
 
 #[cfg(test)]
@@ -16,6 +17,7 @@ use std::io::Read;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentOptions;
+use fgit_forge::history::first_parent::path::FirstParentPathOptions;
 use fgit_forge::history::message::{
     MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions, message_contains,
 };
@@ -112,6 +114,7 @@ struct Command {
     path: Option<Vec<u8>>,
     message: Option<Vec<u8>>,
     first_parent: Option<FirstParentOptions>,
+    first_parent_path: Option<FirstParentPathOptions>,
 }
 impl Command {
     fn parse(bytes: &[u8], format: GitHashAlgorithm) -> Result<Self, ApiError> {
@@ -144,6 +147,16 @@ impl Command {
             }
         }
         let selection = selection(&mut fields, format)?;
+        if let Some(options) = first_parent_path::parse(&mut fields, &selection, format)? {
+            return Ok(Self {
+                selection,
+                options: options.log_options(),
+                path: None,
+                message: None,
+                first_parent: None,
+                first_parent_path: Some(options),
+            });
+        }
         if let Some(options) = first_parent::parse(&mut fields, &selection, format)? {
             return Ok(Self {
                 selection,
@@ -151,6 +164,7 @@ impl Command {
                 path: None,
                 message: None,
                 first_parent: Some(options),
+                first_parent_path: None,
             });
         }
         let path = fields
@@ -219,6 +233,7 @@ impl Command {
             path,
             message,
             first_parent: None,
+            first_parent_path: None,
         })
     }
 }
@@ -333,6 +348,33 @@ pub(super) fn execute(
     let maximum = usize::try_from(maximum_response)
         .unwrap_or(usize::MAX)
         .min(MAX_REPLY_BYTES);
+    if let Some(options) = &command.first_parent_path {
+        let (head, page) = drive_request_while(
+            node,
+            &context,
+            node.read_first_parent_path_history_in(
+                &context,
+                &command.selection.reference,
+                &RefVisibility::new(),
+                command.selection.expected_head,
+                options,
+            ),
+            &mut live,
+        )
+        .map_err(|error| {
+            failure(
+                error.is_snapshot_moved(),
+                error.is_unavailable(),
+                error.is_unpinned_continuation(),
+                error.history_error(),
+            )
+        })?;
+        return Ok(Reply {
+            status: Status::Success,
+            body: first_parent_path::render(node, &command, head, &page, maximum, &mut live)?,
+            terminal: None,
+        });
+    }
     if let Some(options) = &command.first_parent {
         let (head, page) = drive_request_while(
             node,

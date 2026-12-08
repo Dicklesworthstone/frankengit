@@ -10,6 +10,8 @@ use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
 use std::collections::BTreeSet;
 
 mod cursor;
+/// Exact-path changes along the bounded, authenticated first-parent prefix.
+pub mod path;
 
 /// A selection precondition, not an authentication credential. The node must
 /// check all bindings and traverse from its authenticated visible reference.

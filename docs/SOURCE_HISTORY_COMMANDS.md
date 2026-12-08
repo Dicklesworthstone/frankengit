@@ -107,8 +107,10 @@ bounded recent-history access, not constant-cost arbitrary-depth pagination.
 `--max-commits` and `--max-edges` can still select narrower bounds. Metadata byte
 accounting describes visited native bodies, not total physical I/O.
 
-`--first-parent` cannot be combined with a path/message filter or `--after`; use its
-returned cursor. Default log, path history and blame retain their existing
+`--first-parent` cannot be combined with a message filter or `--after`; use its
+returned cursor. Adding `--path` or `--path-hex` selects the separate
+[recent exact-path profile](SOURCE_FIRST_PARENT_PATH_HISTORY.md), with a
+path-bound cursor and charged comparison lookahead. Default log, path history and blame retain their existing
 profiles. Both native hash formats and raw reference bytes are supported.
 The same explicit profile is available through
 [HTTP `source/log`](SOURCE_HISTORY_HTTP.md),

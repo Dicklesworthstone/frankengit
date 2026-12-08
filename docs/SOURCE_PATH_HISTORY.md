@@ -5,6 +5,11 @@ URL-encoded form field. It returns file or directory change history from the
 same current visible ref used by ordinary source history. No host checkout,
 external Git engine, blob read, or canonical mutation is performed.
 
+This page describes the complete-DAG, any-parent profile. For recent file or
+directory history on repositories beyond its ancestry ceiling, add
+`first_parent=true` to select the separately bounded
+[first-parent path profile](SOURCE_FIRST_PARENT_PATH_HISTORY.md).
+
 Example form for `src`:
 
 ```text

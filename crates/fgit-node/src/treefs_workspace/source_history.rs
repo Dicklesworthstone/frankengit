@@ -3,6 +3,8 @@
 
 #[path = "source_history/first_parent.rs"]
 mod first_parent;
+#[path = "source_history/first_parent_path.rs"]
+mod first_parent_path;
 #[path = "source_history/related.rs"]
 mod related;
 

@@ -46,8 +46,8 @@ fn explicit_first_parent_mode_preserves_other_history_modes_and_limits() {
     ));
     for extra in [
         vec!["--first-parent", "--after", "0"],
-        vec!["--first-parent", "--path", "file"],
-        vec!["--first-parent", "--path-hex", "66"],
+        vec!["--first-parent", "--path", "../file"],
+        vec!["--first-parent", "--path-hex", "6F"],
         vec!["--first-parent", "--first-parent"],
         vec!["--first-parent", "--limit", "0"],
         vec!["--first-parent", "--limit", "101"],

@@ -2,11 +2,14 @@
 //! complete, snapshot-bound results are rendered only after explicit shutdown.
 #[path = "source_history_first_parent.rs"]
 mod first_parent;
+#[path = "source_history_first_parent_path.rs"]
+mod first_parent_path;
 #[cfg(test)]
 #[path = "source_history_message_tests.rs"]
 mod message_tests;
 
 use super::publication_support::quote;
+use fgit_forge::history::first_parent::path::{FirstParentPathOptions, FirstParentPathPage};
 use fgit_forge::history::first_parent::{FirstParentOptions, FirstParentPage};
 use fgit_forge::history::message::{
     MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions, message_contains,
@@ -31,6 +34,7 @@ usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   [--limit <1..100>] [--after <offset> --expected-head <snapshot-token>]
 usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   --first-parent [--limit <1..100>] [--cursor <first-parent-cursor>]
+  [--path <raw-path> | --path-hex <hex>]
 usage: fg blame <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   (--path <raw-path> | --path-hex <hex>) [--line-start <n>] [--line-end <n>]
 
@@ -50,7 +54,11 @@ body, including nonmatches and skipped matches, consumes the metadata budget.
 First-parent is explicit: only the prefix through the requested page is read,
 with no total-history count. Cursor binds head/ref/tip; every call revalidates
 from the visible tip. Skipped prefix plus page consume the unchanged limits, so
-later pages can exhaust their budget. It cannot combine with --path or --after.
+later pages can exhaust their budget. With a path, compare only against the
+first parent and bind the exact raw path into a distinct cursor. Path pages
+count matching rows while cursor offsets count evaluated chain positions;
+visited work includes the skipped prefix and comparison lookahead. First-parent
+cannot combine with --after or message search.
 Blame traces exact same-path lines through ALL parents; the first stored parent
 with a matching line wins. No rename/copy guessing or whitespace normalization.
 Line intervals are zero-based and half-open. Raw bytes and commit bodies remain
@@ -73,6 +81,7 @@ struct Options {
 enum Query {
     Log(LogOptions),
     FirstParent(FirstParentOptions),
+    FirstParentPath(FirstParentPathOptions),
     PathLog(PathLogOptions),
     MessageLog(MessageLogOptions),
     Blame(BlameOptions),
@@ -80,6 +89,7 @@ enum Query {
 enum Answer {
     Log(HistoryPage),
     FirstParent(FirstParentPage),
+    FirstParentPath(FirstParentPathPage),
     Blame(BlameResult),
 }
 
@@ -98,6 +108,17 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.query {
+            Query::FirstParentPath(query) => node
+                .runtime()
+                .block_on(node.read_first_parent_path_history_in(
+                    &request,
+                    &options.reference,
+                    &Default::default(),
+                    options.head,
+                    query,
+                ))
+                .map(|(head, result)| (head, Answer::FirstParentPath(result)))
+                .map_err(|e| e.to_string()),
             Query::FirstParent(query) => node
                 .runtime()
                 .block_on(node.read_first_parent_history_in(
@@ -167,6 +188,7 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
     let rendered = match answer {
         Answer::Log(page) => render_log(&options, head, &page)?,
         Answer::FirstParent(page) => first_parent::render(&options, head, &page)?,
+        Answer::FirstParentPath(page) => first_parent_path::render(&options, head, &page)?,
         Answer::Blame(result) => render_blame(&options, head, &result)?,
     };
     emit(&mut std::io::stdout().lock(), &rendered)
@@ -181,7 +203,14 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         return Err(USAGE.into());
     }
     if args.len() > 48
-        || args.iter().any(|arg| arg.len() > 8192)
+        || args.iter().enumerate().any(|(index, arg)| {
+            let maximum = if index > 4 && args[index - 1] == "--cursor" {
+                fgit_forge::history::first_parent::path::MAX_FIRST_PARENT_PATH_CURSOR_BYTES
+            } else {
+                8192
+            };
+            arg.len() > maximum
+        })
         || args.iter().map(String::len).sum::<usize>() > 128 * 1024
     {
         return Err("history arguments exceed the bounded profile".into());
@@ -307,14 +336,25 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         query.validate().map_err(|e| e.to_string())?;
         Query::Blame(query)
     } else if flags.contains_key("--first-parent") {
-        first_parent::parse(
-            &flags,
-            &reference,
-            format,
-            head,
-            limits,
-            number("--limit", 50)?,
-        )?
+        if flags.contains_key("--path") || flags.contains_key("--path-hex") {
+            first_parent_path::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+            )?
+        } else {
+            first_parent::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+            )?
+        }
     } else {
         if flags.contains_key("--cursor") {
             return Err("--cursor requires --first-parent".into());
@@ -512,7 +552,9 @@ fn render_log(
         Query::Log(query) => (query, None, None),
         Query::PathLog(query) => (&query.log, Some(query.path.as_slice()), None),
         Query::MessageLog(query) => (&query.log, None, Some(query.message_contains.as_slice())),
-        Query::Blame(_) | Query::FirstParent(_) => return Err("history operation mismatch".into()),
+        Query::Blame(_) | Query::FirstParent(_) | Query::FirstParentPath(_) => {
+            return Err("history operation mismatch".into());
+        }
     };
     let end = page
         .after

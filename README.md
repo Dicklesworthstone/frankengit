@@ -535,6 +535,10 @@ and run under finite operation scopes, byte envelopes and expiry. An independent
 and authority-bound context with the actual agent and sponsor retained. The
 separate `source-history-read` grant enables bounded log, blame, historical
 tree/blob reads and comparisons of visible references through HTTP and MCP.
+Recent [file and directory history](docs/SOURCE_FIRST_PARENT_PATH_HISTORY.md)
+can follow a bounded first-parent prefix, so a small page no longer requires
+the complete ancestor DAG to fit in memory. CLI, HTTP and MCP share exact path
+comparisons and a cursor pinned to the reference, authority head, tip and path.
 That history grant also supports [related-source discovery](docs/RELATED_SOURCE_CONTEXT.md):
 `fg related`, `frankengit_source_related`, and the source `related` HTTP route
 find current files changed alongside exact seed paths in a bounded recent

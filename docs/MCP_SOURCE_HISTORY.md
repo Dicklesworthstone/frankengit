@@ -49,8 +49,8 @@ as canonical lowercase hex for non-UTF-8, NUL or multiline bytes. Supply one
 encoding with 1–4,096 decoded bytes. This is not a regex or an author search:
 only bytes after the native header/message separator match, without encoding
 conversion or Unicode normalization. Separator-free Git-compatible imported
-commits have empty messages. Message, path and first-parent modes are mutually
-exclusive, and blame rejects both message fields.
+commits have empty messages. Message search cannot combine with a path or
+first-parent mode, and blame rejects both message fields.
 
 The native reader filters before pagination over the complete bounded DAG.
 The result retains `type: "source_history_page"`, original parent headers and
@@ -115,7 +115,10 @@ forge-only publication, refuses the old cursor rather than silently refreshing
 it. A caller must explicitly start a new read. No historical object is made
 readable merely by putting its ID into a cursor.
 
-First-parent mode cannot combine with `after`, even `"0"`, `path_hex` or a message filter.
+First-parent mode cannot combine with `after`, even `"0"`, or a message filter.
+Adding `path_hex` selects [recent file/directory changes](SOURCE_FIRST_PARENT_PATH_HISTORY.md)
+against the first parent, using a distinct path-bound `fgfpp1` cursor and
+explicit scanned-commit, lookahead, tree-entry and cache accounting.
 A cursor without `first_parent: true` refuses. The flag accepts only the JSON
 boolean `true`; explicit `false` refuses. Omitting it retains the
 complete-DAG/path-history behavior. Blame accepts neither first-parent field.

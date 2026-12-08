@@ -87,8 +87,8 @@ fn first_parent_arguments_require_explicit_mode_and_keep_dag_and_blame_defaults(
         for (name, value) in [
             ("after", text("0")),
             ("after", text("1")),
-            ("path_hex", text(hex(b"file"))),
-            ("path_hex", Value::Null),
+            ("message_contains", text("literal")),
+            ("message_contains_hex", text("666f6f")),
         ] {
             let mut bad = valid.clone();
             bad.insert(name.into(), value);
@@ -255,7 +255,7 @@ fn first_parent_schemas_expose_closed_fields_only_on_log() {
     );
     assert_eq!(
         fields["cursor"].object().unwrap()["maxLength"].unsigned(),
-        Some(4096)
+        Some(MAX_FIRST_PARENT_PATH_CURSOR_BYTES as u64)
     );
     assert_eq!(
         schema.object().unwrap()["additionalProperties"],

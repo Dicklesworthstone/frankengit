@@ -33,12 +33,12 @@ impl PathLogOptions {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Entry {
+pub(super) struct Entry {
     mode: u32,
     oid: GitOid,
 }
 
-struct Paths<'a, S> {
+pub(super) struct Paths<'a, S> {
     source: &'a S,
     format: GitHashAlgorithm,
     path: &'a [u8],
@@ -47,8 +47,33 @@ struct Paths<'a, S> {
     entries: usize,
     cached: usize,
 }
-impl<S: HistorySource> Paths<'_, S> {
-    fn select(&mut self, root: GitOid) -> Result<Option<Entry>, HistoryError> {
+impl<'a, S: HistorySource> Paths<'a, S> {
+    pub(super) fn new(
+        source: &'a S,
+        format: GitHashAlgorithm,
+        path: &'a [u8],
+        limits: HistoryLimits,
+    ) -> Self {
+        Self {
+            source,
+            format,
+            path,
+            limits,
+            roots: BTreeMap::new(),
+            entries: 0,
+            cached: 0,
+        }
+    }
+
+    pub(super) fn tree_entries(&self) -> usize {
+        self.entries
+    }
+
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.cached
+    }
+
+    pub(super) fn select(&mut self, root: GitOid) -> Result<Option<Entry>, HistoryError> {
         self.source.checkpoint()?;
         if let Some(entry) = self.roots.get(&root) {
             return Ok(*entry);
@@ -136,15 +161,7 @@ pub fn path_history(
     options.validate()?;
     let log = options.log;
     let graph = graph(source, format, tip, log.limits)?;
-    let mut paths = Paths {
-        source,
-        format,
-        path: &options.path,
-        limits: log.limits,
-        roots: BTreeMap::new(),
-        entries: 0,
-        cached: 0,
-    };
+    let mut paths = Paths::new(source, format, &options.path, log.limits);
     let mut matches = Vec::new();
     for id in &graph.order {
         source.checkpoint()?;
