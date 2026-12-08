@@ -15,6 +15,7 @@ mod situation;
 mod store;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 pub use control::{NativeTaskClaimOutcome, NativeTaskReleaseOutcome};
 pub use definition::NativeTaskDefinition;
@@ -23,7 +24,8 @@ pub use recovery::{
 };
 pub use request::NativeTaskClaimRequest;
 pub use situation::{NativeTaskSituation, NativeTaskSituationReadiness, SITUATION_PROFILE};
-pub use store::NativeTaskStore;
+pub use store::{NativeTaskHistoryEntry, NativeTaskHistoryKind, NativeTaskStore};
+pub use transfer::{NativeTaskCrossHeadTransferOutcome, NativeTaskCrossHeadTransferRecovery};
 
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_types::{Digest, DigestBytes, PrincipalId, RepositoryId};

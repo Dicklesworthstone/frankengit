@@ -1,10 +1,11 @@
 //! Durable native task custody, original recovery and separately approved checks.
-mod files;
+pub(super) mod files;
 mod options;
 mod output;
 mod patch;
 mod recovery;
 mod situation;
+mod transfer;
 
 use super::Clock;
 use fgit_agent::native_tasks::{
@@ -33,15 +34,22 @@ const USAGE: &str = "usage: fg agent task native <operation> <absolute-storage-r
 Operations:
   create --definition <absolute-json-file>
   show [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
+  history [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
   situation --request-file <absolute-file> --expected-request HEX --expected-run HEX
     [--effect-journal <original-native-attempt-directory> --expected-effect-entries N
      --expected-effect-bytes N --expected-effect-digest HEX]
   prepare-claim --expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX
-    --expected-generation HEX --allow-operations <comma-separated-operation-class-names>
-    --budget-bytes <1..1073741824> --budget-cpu-micros <1..3600000000>
+    --expected-generation HEX (--allow-operations <names> --budget-bytes <N> --budget-cpu-micros <N>
+      | --receiver-run-file <absolute-file> --expected-run HEX)
     --lease-secs <1..86400> --approval-root HEX --request-file <new-absolute-file>
   claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
   recover-claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
+  transfer --request-file <source-request-file> --expected-request HEX --expected-run HEX
+    --allow-operations <comma-separated-operation-class-names>
+    --budget-bytes <1..1073741824> --budget-cpu-micros <1..3600000000>
+    --lease-secs <1..86400> --receiver-run-file <new-absolute-file> [--max-ancestry-hops <1..1024>]
+  recover-transfer --expected-envelope HEX
+    [--expected-tail-entries N --expected-tail-bytes N --expected-tail-digest HEX]
   release --request-file <absolute-file> --expected-request HEX --expected-run HEX
     --disposition open|rework
   recover-release --request-file <absolute-file> --expected-request HEX --expected-run HEX
@@ -282,6 +290,9 @@ fn perform(
             clock.check(request)?;
             report.finish("observed", 0);
         }
+        Action::History { expected } => {
+            transfer::history(node, request, clock, options, *expected, report, &now)?;
+        }
         Action::Situation { original, journal } => {
             situation::collect(
                 node,
@@ -301,53 +312,108 @@ fn perform(
             lifetime_secs,
             approval,
             request_file,
+            receiver_run,
         } => {
             let destination = files::Destination::prepare(request_file, &options.directory)?;
             let (authenticated, authority) = authenticate(node, request, clock)?;
+            let (run, claim_authority, expiry) = match receiver_run {
+                Some((run_file, expected_run)) => {
+                    let checkpoint_bytes = files::read(run_file, MAX_REQUEST_BYTES, true)?;
+                    let checkpoint =
+                        fgit_agent::run_checkpoint::RunCheckpoint::decode(&checkpoint_bytes)
+                            .map_err(|error| format!("corrupt receiver run checkpoint: {error}"))?;
+                    let restored = node
+                        .runtime()
+                        .block_on(node.restore_agent_run_checkpoint_in(
+                            request,
+                            &checkpoint,
+                            expected_run,
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    current_source(node, request, clock, &restored)?;
+                    let restored_authority = restored
+                        .authority_read_receipt()
+                        .ok_or("restored receiver run lacks authority receipt")?
+                        .clone();
+                    let requested_expiry = LogicalTime::new(
+                        clock
+                            .now()
+                            .value()
+                            .checked_add(lifetime_secs * 1_000_000_000)
+                            .ok_or("run lease expiry overflow")?,
+                    );
+                    let expiry =
+                        LogicalTime::new(requested_expiry.value().min(restored.expiry().value()));
+                    if expiry <= clock.now() {
+                        return Err("receiver run has already expired".into());
+                    }
+                    (restored, restored_authority, expiry)
+                }
+                None => {
+                    let scope = scope.ok_or("--allow-operations is required")?;
+                    let budget = budget.ok_or("--budget-bytes and --budget-cpu-micros required")?;
+                    let expiry = LogicalTime::new(
+                        clock
+                            .now()
+                            .value()
+                            .checked_add(lifetime_secs * 1_000_000_000)
+                            .ok_or("run lease expiry overflow")?,
+                    );
+                    let seed = IntentRun::new_authenticated(
+                        RunId::new(0),
+                        authority.clone(),
+                        scope,
+                        budget,
+                        expiry,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let mut identity = b"frankengit/native-agent-task-run/v1\0".to_vec();
+                    identity.extend_from_slice(
+                        seed.commitment()
+                            .map_err(|error| error.to_string())?
+                            .as_bytes(),
+                    );
+                    identity.extend_from_slice(options.sponsor.as_bytes());
+                    identity.extend_from_slice(options.directory.as_os_str().as_encoded_bytes());
+                    identity.extend_from_slice(generation);
+                    identity.extend_from_slice(approval.bytes().as_bytes());
+                    let digest = sha256_digest(&identity);
+                    let mut id = [0u8; 16];
+                    id.copy_from_slice(&digest[..16]);
+                    let fresh = IntentRun::new_authenticated(
+                        RunId::new(u128::from_be_bytes(id)),
+                        authority.clone(),
+                        scope,
+                        budget,
+                        expiry,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    (fresh, authority, expiry)
+                }
+            };
             let mut store = NativeTaskStore::open(
                 &options.directory,
-                &authority,
+                &claim_authority,
                 options.sponsor,
                 Some(*expected),
                 &now,
             )
             .map_err(|error| error.to_string())?;
-            let expiry = LogicalTime::new(
-                clock
-                    .now()
-                    .value()
-                    .checked_add(lifetime_secs * 1_000_000_000)
-                    .ok_or("run lease expiry overflow")?,
-            );
-            let seed = IntentRun::new_authenticated(
-                RunId::new(0),
-                authority.clone(),
-                *scope,
-                *budget,
-                expiry,
-            )
-            .map_err(|error| error.to_string())?;
-            let mut identity = b"frankengit/native-agent-task-run/v1\0".to_vec();
-            identity.extend_from_slice(
-                seed.commitment()
-                    .map_err(|error| error.to_string())?
-                    .as_bytes(),
-            );
-            identity.extend_from_slice(options.sponsor.as_bytes());
-            identity.extend_from_slice(options.directory.as_os_str().as_encoded_bytes());
-            identity.extend_from_slice(generation);
-            identity.extend_from_slice(approval.bytes().as_bytes());
-            let digest = sha256_digest(&identity);
-            let mut id = [0u8; 16];
-            id.copy_from_slice(&digest[..16]);
-            let run = IntentRun::new_authenticated(
-                RunId::new(u128::from_be_bytes(id)),
-                authority,
-                *scope,
-                *budget,
-                expiry,
-            )
-            .map_err(|error| error.to_string())?;
+            if receiver_run.is_some()
+                && !matches!(
+                    store
+                        .view()
+                        .map_err(|error| error.to_string())?
+                        .snapshot
+                        .assignment(),
+                    fgit_agent::TaskProjectionAssignment::Assigned { .. }
+                )
+            {
+                return Err(
+                    "--receiver-run-file may only claim a task with a persisted transfer assignment"
+                        .into(),
+                );
+            }
             let prepared = store
                 .prepare_claim(&run, &authenticated, *generation, *approval, expiry)
                 .map_err(|error| error.to_string())?;
@@ -366,6 +432,46 @@ fn perform(
             report.finish("prepared", 0);
             // Cancellation after fsync does not erase the saved request/pins.
             clock.check(request)?;
+        }
+        Action::Transfer {
+            source,
+            scope,
+            budget,
+            lifetime_secs,
+            max_hops,
+            receiver_run_file,
+        } => {
+            transfer::transfer(
+                node,
+                request,
+                clock,
+                options,
+                transfer::TransferParams {
+                    source,
+                    scope: *scope,
+                    budget: *budget,
+                    lifetime_secs: *lifetime_secs,
+                    max_hops: *max_hops,
+                    receiver_run_file,
+                },
+                report,
+                &now,
+            )?;
+        }
+        Action::RecoverTransfer {
+            expected_envelope,
+            expected,
+        } => {
+            transfer::recover_transfer(
+                node,
+                request,
+                clock,
+                options,
+                expected_envelope,
+                *expected,
+                report,
+                &now,
+            )?;
         }
         Action::Claim(original) => claim(node, request, clock, options, original, report, &now)?,
         Action::RecoverClaim(original) => {

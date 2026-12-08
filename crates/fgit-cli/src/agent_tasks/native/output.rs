@@ -5,7 +5,7 @@ use fgit_agent::native_tasks::{
 };
 use fgit_agent::{
     AuthorityBoundTaskProjectionSnapshot, AuthorityReadReceipt, IntentRun, LogicalTime, TaskPhase,
-    TaskProjectionStoreExecution, TaskProjectionStoreFlushDisposition,
+    TaskProjectionAssignment, TaskProjectionStoreExecution, TaskProjectionStoreFlushDisposition,
     TaskProjectionStoreWriteDisposition,
 };
 use fgit_schema::json::{Value, number, object, text};
@@ -274,6 +274,16 @@ pub(super) fn snapshot(value: &AuthorityBoundTaskProjectionSnapshot) -> Value {
             ])
         })
         .unwrap_or(Value::Null);
+    let assignment = match value.assignment() {
+        TaskProjectionAssignment::Unassigned => text("unassigned"),
+        TaskProjectionAssignment::Assigned {
+            run_id,
+            run_commitment,
+        } => object([
+            ("run_id", text(run_id.to_string())),
+            ("run_commitment", text(hex(run_commitment.as_bytes()))),
+        ]),
+    };
     object([
         ("snapshot_id", text(hex(value.snapshot_id().as_bytes()))),
         ("task_id", text(value.task_id().to_string())),
@@ -291,6 +301,7 @@ pub(super) fn snapshot(value: &AuthorityBoundTaskProjectionSnapshot) -> Value {
                 TaskPhase::Superseded => "superseded",
             }),
         ),
+        ("assignment", assignment),
         ("lease", lease),
     ])
 }

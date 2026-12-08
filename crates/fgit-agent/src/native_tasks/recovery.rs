@@ -6,7 +6,7 @@
 //! from the freshly observed current task. Neither recovery path writes a frame,
 //! invokes compare-and-replace, or extends the original run or lease.
 
-use super::codec::{self, Entry, Row};
+use super::codec::{self, Entry, EntryKind, Row};
 use super::control::Control;
 use super::{
     NativeTaskClaimRequest, NativeTaskPosition, NativeTaskRefusal, NativeTaskStore, NativeTaskView,
@@ -97,6 +97,9 @@ impl NativeTaskStore<'_> {
             .get(index)
             .ok_or(NativeTaskRefusal::NotObserved)?;
         let claimed = Row::from_snapshot(control.application.snapshot())?;
+        if recorded.kind != EntryKind::Standard {
+            return Err(NativeTaskRefusal::NotObserved);
+        }
         if recorded.before != claimed || recorded.after.lease.is_some() {
             return Err(NativeTaskRefusal::Corrupt);
         }

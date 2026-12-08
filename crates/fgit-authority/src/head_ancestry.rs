@@ -47,6 +47,18 @@ impl AuthorityHeadAncestryReceiptId {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Reconstructs a persisted ancestry-receipt identity from durable storage
+    /// bytes, refusing the reserved all-zero value. Decoding proves no ancestry
+    /// on its own; callers verify it against an authenticated envelope/receipt.
+    #[must_use]
+    pub fn from_record(bytes: [u8; 32]) -> Option<Self> {
+        if bytes == [0; 32] {
+            None
+        } else {
+            Some(Self(bytes))
+        }
+    }
 }
 
 impl fmt::Display for AuthorityHeadAncestryReceiptId {

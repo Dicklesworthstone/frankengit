@@ -3,7 +3,11 @@ use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub(super) fn read(path: &Path, maximum: usize, private: bool) -> Result<Vec<u8>, String> {
+pub(in crate::agent_tasks) fn read(
+    path: &Path,
+    maximum: usize,
+    private: bool,
+) -> Result<Vec<u8>, String> {
     let before =
         fs::symlink_metadata(path).map_err(|error| format!("cannot inspect input: {error}"))?;
     check_file(&before, maximum, private)?;
@@ -90,7 +94,7 @@ pub(super) fn same_file(a: &Metadata, b: &Metadata) -> bool {
 
 /// The request file is independent of the task journal. The already-open parent
 /// descriptor anchors create and flush; create-new never overwrites prior pins.
-pub(super) struct Destination {
+pub(in crate::agent_tasks) struct Destination {
     parent: File,
     metadata: Metadata,
     directory: PathBuf,

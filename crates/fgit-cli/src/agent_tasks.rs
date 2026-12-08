@@ -1,6 +1,7 @@
 //! Authority-bound Beads reads and explicit trusted-local native task custody.
 //! Task text remains untrusted; scheduler writes never grant repository effects.
 
+mod beads_claim;
 #[cfg(test)]
 mod beads_tests;
 mod native;
@@ -21,24 +22,28 @@ use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str =
-    "usage: fg agent task show <storage-root> <tenant-id> <repository-id> <exact-beads-id>
+    "usage: fg agent task <show|prepare-claim|claim|reconcile> <storage-root> <tenant-id> <repository-id> <exact-beads-id>
   --trusted-local --sponsor <principal-id>
   --beads-root <absolute-beads-directory> --br <absolute-br-0.7.6-executable>
   [--object-format sha1|sha256] [--expires-after-secs <1..300>]
   [--max-output-bytes <1..8388608>]
 
-Native durable task custody: fg agent task native --help
-  create, show, prepare-claim, claim, and release one explicit native task;
-  prepare-patch and recover-patch retain and export one native patch candidate.
+  prepare-claim: --lease-secs <1..300> --approval-root <64-hex> --request-file <new-private-file>
+  claim:         --request-file <file> --expected-request <64-hex> --expected-run <64-hex>
+  reconcile:     --request-file <file> --expected-request <64-hex> --expected-run <64-hex>
 
-Authenticates the current repository authority head, opens a bounded read-only
-IntentRun, and reads exactly one task from an explicitly selected Beads database.
-Returns the exact source commitment, native unclaimed-task snapshot when
-available, retained claim history, and untrusted Beads document as JSON.
-The operator authorizes both local reads and execution of the trusted br binary.
-No task is claimed, released, imported, exported, or activated by this command.
+Native durable task custody: fg agent task native --help
+  create, show, history, prepare-claim, claim, release, transfer, and recover-transfer
+  for one explicit native task; prepare-patch and recover-patch retain one candidate.
+
+Authenticates the current repository authority head, opens a bounded IntentRun,
+and interacts with an explicitly selected Beads database (br 0.7.6).
+The operator authorizes local reads/writes and execution of the trusted br binary.
+show never claims, releases, or exports; claim performs at most one br update
+--claim --if-unchanged plus br sync --flush-only and confirms both database and
+JSONL export; reconcile is strictly read-only across database and export.
 Global --timeout-secs may shorten the shared 30-second default lifetime.
-Exit 0: complete requested task read; exit 2: refusal, no task document on stdout.";
+Exit 0: complete/confirmed; 2: refusal; 3: conflict; 4: needs reconciliation.";
 
 struct Clock {
     origin: Instant,
@@ -104,6 +109,9 @@ fn run_with(arguments: &[String], output: &mut impl Write) -> Result<u8, String>
     let Some((operation, args)) = arguments.split_first() else {
         return Err(USAGE.into());
     };
+    if matches!(operation.as_str(), "prepare-claim" | "claim" | "reconcile") {
+        return beads_claim::run_with(operation, args, output);
+    }
     if operation != "show" {
         return Err(USAGE.into());
     }

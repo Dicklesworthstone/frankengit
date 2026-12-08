@@ -4,19 +4,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::codec::{self, Entry, Header, Input, Row};
+use super::codec::{self, Entry, EntryKind, Header, Input, Row};
 use super::{
     Clock, JOURNAL_NAME, MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, MAX_RECORD_BYTES,
     NativeTaskDefinition, NativeTaskPosition, NativeTaskRefusal, NativeTaskView, adapter_identity,
     digest,
 };
 use crate::{
-    AuthorityReadReceipt, TaskProjectionMutationEnvelope, TaskProjectionPersistedState,
-    TaskProjectionStore, TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal,
-    TaskProjectionStoreKey, TaskProjectionStoreReadRefusal, TaskProjectionStoreWriteOutcome,
+    AuthorityReadReceipt, CrossHeadTaskTransferEnvelope, CrossHeadTaskTransferPersistedState,
+    CrossHeadTaskTransferStore, LogicalTime, TaskPhase, TaskProjectionAssignment,
+    TaskProjectionMutationEnvelope, TaskProjectionPersistedState, TaskProjectionStore,
+    TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal, TaskProjectionStoreKey,
+    TaskProjectionStoreReadRefusal, TaskProjectionStoreWriteOutcome,
     TaskProjectionStoreWriteRefusal,
 };
-use fgit_types::PrincipalId;
+use fgit_types::{Digest, PrincipalId};
+
+/// Kind of one durable transition recorded in `task.journal`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeTaskHistoryKind {
+    Claim,
+    Release,
+    CrossHeadTransfer,
+}
+
+/// One verified historical transition from the hash-chained native task journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeTaskHistoryEntry {
+    pub entry_index: u64,
+    pub kind: NativeTaskHistoryKind,
+    pub before_generation: [u8; 32],
+    pub after_generation: [u8; 32],
+    pub before_phase: TaskPhase,
+    pub after_phase: TaskPhase,
+    pub before_assignment: TaskProjectionAssignment,
+    pub after_assignment: TaskProjectionAssignment,
+    pub has_lease_after: bool,
+    pub envelope_id: [u8; 32],
+    pub transition_or_acceptance_id: [u8; 32],
+    pub inner_or_ancestry_id: [u8; 32],
+    pub evidence_root: Digest,
+    pub observed_at: LogicalTime,
+    pub position: NativeTaskPosition,
+}
 
 // A forked child may briefly inherit the same open-file description before
 // close-on-exec runs. Explicitly releasing this guard's lock avoids extending
@@ -201,6 +231,52 @@ impl<'a> NativeTaskStore<'a> {
             origin: self.origin,
         })
     }
+    /// Durable read-only lease, release, and transfer history lookup over the
+    /// complete locked hash-chained task journal. Never mutates or activates.
+    pub fn history(&mut self) -> Result<Vec<NativeTaskHistoryEntry>, NativeTaskRefusal> {
+        self.reload()?;
+        let header = self.header.encode()?;
+        let mut position = NativeTaskPosition {
+            entries: 0,
+            bytes: header.len() as u64,
+            digest: self.origin,
+        };
+        let mut rows = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            (self.clock)()?;
+            let encoded = entry.encode()?;
+            position = codec::frame(position, &encoded)?.1;
+            let kind = match (
+                entry.kind,
+                entry.before.lease.is_some(),
+                entry.after.lease.is_some(),
+            ) {
+                (EntryKind::CrossHeadTransfer, _, _) => NativeTaskHistoryKind::CrossHeadTransfer,
+                (EntryKind::Standard, false, true) => NativeTaskHistoryKind::Claim,
+                (EntryKind::Standard, true, false) => NativeTaskHistoryKind::Release,
+                _ => return Err(NativeTaskRefusal::Corrupt),
+            };
+            rows.push(NativeTaskHistoryEntry {
+                entry_index: u64::try_from(idx + 1).map_err(|_| NativeTaskRefusal::Limit)?,
+                kind,
+                before_generation: entry.before.generation,
+                after_generation: entry.after.generation,
+                before_phase: entry.before.phase,
+                after_phase: entry.after.phase,
+                before_assignment: entry.before.assignment,
+                after_assignment: entry.after.assignment,
+                has_lease_after: entry.after.lease.is_some(),
+                envelope_id: entry.envelope,
+                transition_or_acceptance_id: entry.transition,
+                inner_or_ancestry_id: entry.inner_transition,
+                evidence_root: entry.evidence,
+                observed_at: entry.at,
+                position,
+            });
+        }
+        Ok(rows)
+    }
+
     #[must_use]
     pub const fn position(&self) -> NativeTaskPosition {
         self.position
@@ -289,6 +365,26 @@ impl<'a> NativeTaskStore<'a> {
             None => Ok(TaskProjectionPersistedState::new(
                 self.row()
                     .snapshot(&self.authority, self.header.task_id(), at)?,
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+    pub(super) fn cross_head_observation(
+        &mut self,
+    ) -> Result<CrossHeadTaskTransferPersistedState, NativeTaskRefusal> {
+        self.reload()?;
+        let at = (self.clock)()?;
+        if at < self.header.created_at || at < self.authority.verified_at_logical_time() {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        match self.entries.last() {
+            Some(entry) => entry.cross_head_observation(&self.authority, self.header.task_id(), at),
+            None => Ok(CrossHeadTaskTransferPersistedState::new(
+                self.row()
+                    .snapshot(&self.authority, self.header.task_id(), at)?,
+                None,
                 None,
                 None,
                 None,
@@ -393,11 +489,11 @@ impl TaskProjectionStore for NativeTaskStore<'_> {
             self.last_error = Some(error);
             TaskProjectionStoreWriteRefusal::Unavailable
         })?;
-        if self
-            .entries
-            .last()
-            .is_some_and(|last| last.envelope == entry.envelope && last.after == entry.after)
-        {
+        if self.entries.last().is_some_and(|last| {
+            last.kind == EntryKind::Standard
+                && last.envelope == entry.envelope
+                && last.after == entry.after
+        }) {
             return Ok(TaskProjectionStoreWriteOutcome::IdenticalRetry);
         }
         if self.row() != entry.before {
@@ -420,6 +516,88 @@ impl TaskProjectionStore for NativeTaskStore<'_> {
     fn flush(
         &mut self,
         _: &TaskProjectionMutationEnvelope,
+    ) -> Result<TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal> {
+        if self.failed {
+            Err(TaskProjectionStoreFlushRefusal::Unavailable)
+        } else {
+            Ok(TaskProjectionStoreFlushOutcome::NotRequired)
+        }
+    }
+}
+
+impl CrossHeadTaskTransferStore for NativeTaskStore<'_> {
+    fn adapter_identity(&self) -> [u8; 32] {
+        adapter_identity()
+    }
+    fn read(
+        &mut self,
+        key: TaskProjectionStoreKey,
+    ) -> Result<Option<CrossHeadTaskTransferPersistedState>, TaskProjectionStoreReadRefusal> {
+        if key.repository_id() != self.header.repository || key.task_id() != self.header.task_id() {
+            return Err(TaskProjectionStoreReadRefusal::Policy);
+        }
+        self.cross_head_observation().map(Some).map_err(|error| {
+            let refusal = if matches!(
+                error,
+                NativeTaskRefusal::Corrupt | NativeTaskRefusal::Anchor
+            ) {
+                TaskProjectionStoreReadRefusal::Corrupt
+            } else {
+                TaskProjectionStoreReadRefusal::Unavailable
+            };
+            self.last_error = Some(error);
+            refusal
+        })
+    }
+    fn compare_and_replace(
+        &mut self,
+        envelope: &CrossHeadTaskTransferEnvelope,
+    ) -> Result<TaskProjectionStoreWriteOutcome, TaskProjectionStoreWriteRefusal> {
+        let attempt = || -> Result<Entry, NativeTaskRefusal> {
+            if envelope.adapter_identity() != adapter_identity()
+                || envelope.repository_id() != self.header.repository
+                || envelope.task_id() != self.header.task_id()
+                || envelope.receiver_predecessor().authority_read_receipt() != &self.authority
+            {
+                return Err(NativeTaskRefusal::Binding);
+            }
+            Entry::from_cross_head_transfer(envelope)
+        };
+        let entry = attempt().map_err(|error| {
+            self.last_error = Some(error);
+            TaskProjectionStoreWriteRefusal::Policy
+        })?;
+        self.reload().map_err(|error| {
+            self.last_error = Some(error);
+            TaskProjectionStoreWriteRefusal::Unavailable
+        })?;
+        if self.entries.last().is_some_and(|last| {
+            last.kind == EntryKind::CrossHeadTransfer
+                && last.envelope == entry.envelope
+                && last.after == entry.after
+        }) {
+            return Ok(TaskProjectionStoreWriteOutcome::IdenticalRetry);
+        }
+        if self.row() != entry.before {
+            return Ok(TaskProjectionStoreWriteOutcome::PreconditionFailed);
+        }
+        match self.append(entry) {
+            Ok(()) => Ok(TaskProjectionStoreWriteOutcome::Applied),
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                if error == NativeTaskRefusal::OutcomeUnknown {
+                    Ok(TaskProjectionStoreWriteOutcome::Ambiguous {
+                        probe_root: digest(envelope.envelope_id().as_bytes()),
+                    })
+                } else {
+                    Err(TaskProjectionStoreWriteRefusal::Unavailable)
+                }
+            }
+        }
+    }
+    fn flush(
+        &mut self,
+        _: &CrossHeadTaskTransferEnvelope,
     ) -> Result<TaskProjectionStoreFlushOutcome, TaskProjectionStoreFlushRefusal> {
         if self.failed {
             Err(TaskProjectionStoreFlushRefusal::Unavailable)

@@ -4,8 +4,8 @@ use super::{
     NativeTaskRefusal, NativeTaskStore,
 };
 use crate::{
-    IntentRun, LogicalTime, TaskPhase, TaskProjectionMutationEnvelope,
-    run_checkpoint::RunCheckpoint,
+    IntentRun, IntentRunCommitment, LogicalTime, RunId, TaskPhase, TaskProjectionAssignment,
+    TaskProjectionMutationEnvelope, run_checkpoint::RunCheckpoint,
 };
 use fgit_authority::AuthenticatedHead;
 use fgit_crypto::sha256_digest;
@@ -24,6 +24,7 @@ pub struct NativeTaskClaimRequest {
     pub(super) claimed_position: NativeTaskPosition,
     pub(super) previous_generation: [u8; 32],
     pub(super) previous_phase: TaskPhase,
+    pub(super) previous_assignment: TaskProjectionAssignment,
     pub(super) claimed_at: LogicalTime,
     pub(super) expires_at: LogicalTime,
     pub(super) approval: Digest,
@@ -33,7 +34,10 @@ pub struct NativeTaskClaimRequest {
 }
 impl NativeTaskClaimRequest {
     pub fn encode(&self) -> Result<Vec<u8>, NativeTaskRefusal> {
-        let mut bytes = b"FGTREQ01".to_vec();
+        let mut bytes = match self.previous_assignment {
+            TaskProjectionAssignment::Unassigned => b"FGTREQ01".to_vec(),
+            TaskProjectionAssignment::Assigned { .. } => b"FGTREQ02".to_vec(),
+        };
         bytes.extend_from_slice(self.repository.as_bytes());
         bytes.extend_from_slice(self.sponsor.as_bytes());
         bytes.extend_from_slice(&self.origin);
@@ -41,6 +45,14 @@ impl NativeTaskClaimRequest {
         position(&mut bytes, self.claimed_position);
         bytes.extend_from_slice(&self.previous_generation);
         bytes.push(codec::phase(self.previous_phase)?);
+        if let TaskProjectionAssignment::Assigned {
+            run_id,
+            run_commitment,
+        } = self.previous_assignment
+        {
+            bytes.extend_from_slice(&run_id.value().to_be_bytes());
+            bytes.extend_from_slice(run_commitment.as_bytes());
+        }
         bytes.extend_from_slice(&self.claimed_at.value().to_be_bytes());
         bytes.extend_from_slice(&self.expires_at.value().to_be_bytes());
         put_digest(&mut bytes, self.approval)?;
@@ -63,17 +75,40 @@ impl NativeTaskClaimRequest {
             return Err(NativeTaskRefusal::Limit);
         }
         let mut input = Input(bytes);
-        if input.take(8)? != b"FGTREQ01" {
-            return Err(NativeTaskRefusal::Corrupt);
-        }
+        let assigned_v2 = match input.take(8)? {
+            b"FGTREQ01" => false,
+            b"FGTREQ02" => true,
+            _ => return Err(NativeTaskRefusal::Corrupt),
+        };
+        let repository = RepositoryId::from_bytes(input.array()?);
+        let sponsor = PrincipalId::from_bytes(input.array()?);
+        let origin = input.array()?;
+        let before_position = read_position(&mut input)?;
+        let claimed_position = read_position(&mut input)?;
+        let previous_generation = input.array()?;
+        let previous_phase = codec::read_phase(input.byte()?)?;
+        let previous_assignment = if assigned_v2 {
+            let run_id = RunId::new(u128::from_be_bytes(input.array()?));
+            let raw_commitment = input.array()?;
+            if raw_commitment == [0; 32] {
+                return Err(NativeTaskRefusal::Corrupt);
+            }
+            TaskProjectionAssignment::assigned(
+                run_id,
+                IntentRunCommitment::from_record(raw_commitment),
+            )
+        } else {
+            TaskProjectionAssignment::Unassigned
+        };
         let value = Self {
-            repository: RepositoryId::from_bytes(input.array()?),
-            sponsor: PrincipalId::from_bytes(input.array()?),
-            origin: input.array()?,
-            before_position: read_position(&mut input)?,
-            claimed_position: read_position(&mut input)?,
-            previous_generation: input.array()?,
-            previous_phase: codec::read_phase(input.byte()?)?,
+            repository,
+            sponsor,
+            origin,
+            before_position,
+            claimed_position,
+            previous_generation,
+            previous_phase,
+            previous_assignment,
             claimed_at: LogicalTime::new(input.u64()?),
             expires_at: LogicalTime::new(input.u64()?),
             approval: input.digest()?,
@@ -84,7 +119,15 @@ impl NativeTaskClaimRequest {
             identity: sha256_digest(bytes),
         };
         input.finish()?;
-        if !matches!(value.previous_phase, TaskPhase::Open | TaskPhase::Rework)
+        let valid_phase = if assigned_v2 {
+            matches!(
+                value.previous_phase,
+                TaskPhase::InProgress | TaskPhase::Rework
+            )
+        } else {
+            matches!(value.previous_phase, TaskPhase::Open | TaskPhase::Rework)
+        };
+        if !valid_phase
             || value.expires_at <= value.claimed_at
             || value.previous_generation == [0; 32]
             || value.origin == [0; 32]
@@ -155,6 +198,16 @@ impl NativeTaskStore<'_> {
         if row.lease.is_some() {
             return Err(NativeTaskRefusal::Claimed);
         }
+        if let TaskProjectionAssignment::Assigned {
+            run_id,
+            run_commitment,
+        } = row.assignment
+        {
+            let actual_commitment = run.commitment().map_err(|_| NativeTaskRefusal::Binding)?;
+            if run.run_id() != run_id || actual_commitment != run_commitment {
+                return Err(NativeTaskRefusal::Binding);
+            }
+        }
         if run.authority_read_receipt() != Some(&self.authority) {
             return Err(NativeTaskRefusal::Binding);
         }
@@ -170,6 +223,7 @@ impl NativeTaskStore<'_> {
             claimed_position: self.position,
             previous_generation: row.generation,
             previous_phase: row.phase,
+            previous_assignment: row.assignment,
             claimed_at,
             expires_at,
             approval: approval_root,

@@ -1,4 +1,4 @@
-use super::codec::{self, Entry, Row};
+use super::codec::{self, Entry, EntryKind, Row};
 use super::{
     NativeTaskClaimRequest, NativeTaskPosition, NativeTaskRefusal, NativeTaskStore,
     adapter_identity, digest,
@@ -63,7 +63,7 @@ pub(super) fn build(
         task,
         request.previous_generation,
         request.previous_phase,
-        TaskProjectionAssignment::Unassigned,
+        request.previous_assignment,
         request.claimed_at,
     )
     .map_err(|_| NativeTaskRefusal::Control("predecessor"))?;
@@ -73,7 +73,13 @@ pub(super) fn build(
         request.previous_generation,
         request.previous_phase,
         WorkRankingInputs::new(0, 1, 1),
-        WorkEligibilityInputs::new(0, None, None, true, WorkConflict::Clear),
+        WorkEligibilityInputs::new(
+            0,
+            request.previous_assignment.run_id(),
+            None,
+            true,
+            WorkConflict::Clear,
+        ),
     );
     let frontier = WorkFrontier::build_action_scoped(&observed, vec![item])
         .map_err(|_| NativeTaskRefusal::Control("frontier"))?;
@@ -87,6 +93,14 @@ pub(super) fn build(
         .collect();
     let purpose = match request.previous_phase {
         TaskPhase::Open => PlanCheckpointPurpose::ImplementSlice,
+        TaskPhase::InProgress
+            if matches!(
+                request.previous_assignment,
+                TaskProjectionAssignment::Assigned { .. }
+            ) =>
+        {
+            PlanCheckpointPurpose::ImplementSlice
+        }
         TaskPhase::Rework => PlanCheckpointPurpose::RepairSlice,
         _ => return Err(NativeTaskRefusal::Control("task phase")),
     };
@@ -150,7 +164,7 @@ fn task_id(request: &NativeTaskClaimRequest) -> crate::WorkTaskId {
     bytes.extend_from_slice(request.definition.name().as_bytes());
     crate::WorkTaskId::from_bytes(sha256_digest(&bytes))
 }
-fn situation(
+pub(super) fn situation(
     run: &IntentRun,
     generation: [u8; 32],
     at: LogicalTime,
@@ -207,7 +221,10 @@ impl NativeTaskStore<'_> {
         }
         Ok(control)
     }
-    fn verify_prefix(&self, expected: NativeTaskPosition) -> Result<(), NativeTaskRefusal> {
+    pub(super) fn verify_prefix(
+        &self,
+        expected: NativeTaskPosition,
+    ) -> Result<(), NativeTaskRefusal> {
         let header = self.header.encode()?;
         let mut position = NativeTaskPosition {
             entries: 0,
@@ -290,7 +307,10 @@ impl NativeTaskStore<'_> {
         let index = usize::try_from(request.claimed_position.entries - 1)
             .map_err(|_| NativeTaskRefusal::Limit)?;
         let original = self.entries.get(index).ok_or(NativeTaskRefusal::Anchor)?;
-        if original.envelope != request.envelope || original.after != claimed {
+        if original.kind != EntryKind::Standard
+            || original.envelope != request.envelope
+            || original.after != claimed
+        {
             return Err(NativeTaskRefusal::Binding);
         }
         let claim = TaskClaimReceipt::admit(
@@ -302,10 +322,11 @@ impl NativeTaskStore<'_> {
         .map_err(|_| NativeTaskRefusal::Control("original claim"))?;
         let now = (self.clock)()?;
         let row = self.row();
-        let previous_release = self
-            .entries
-            .last()
-            .filter(|entry| entry.before == claimed && entry.after.lease.is_none());
+        let previous_release = self.entries.last().filter(|entry| {
+            entry.kind == EntryKind::Standard
+                && entry.before == claimed
+                && entry.after.lease.is_none()
+        });
         let resolved_at = if row == claimed {
             now
         } else if let Some(entry) = previous_release {

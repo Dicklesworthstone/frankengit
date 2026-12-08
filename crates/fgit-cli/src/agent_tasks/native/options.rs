@@ -31,6 +31,9 @@ pub(super) enum Action {
     Show {
         expected: Option<NativeTaskPosition>,
     },
+    History {
+        expected: Option<NativeTaskPosition>,
+    },
     Situation {
         original: OriginalRequest,
         journal: Option<EffectObservation>,
@@ -38,11 +41,24 @@ pub(super) enum Action {
     PrepareClaim {
         expected: NativeTaskPosition,
         generation: [u8; 32],
-        scope: ClassSet,
-        budget: ResourceVector,
+        scope: Option<ClassSet>,
+        budget: Option<ResourceVector>,
         lifetime_secs: u64,
         approval: Digest,
         request_file: PathBuf,
+        receiver_run: Option<(PathBuf, [u8; 32])>,
+    },
+    Transfer {
+        source: OriginalRequest,
+        scope: ClassSet,
+        budget: ResourceVector,
+        lifetime_secs: u64,
+        max_hops: usize,
+        receiver_run_file: PathBuf,
+    },
+    RecoverTransfer {
+        expected_envelope: [u8; 32],
+        expected: Option<NativeTaskPosition>,
     },
     Claim(OriginalRequest),
     RecoverClaim(OriginalRequest),
@@ -89,8 +105,11 @@ impl Action {
         match self {
             Self::Create { .. } => "create",
             Self::Show { .. } => "show",
+            Self::History { .. } => "history",
             Self::Situation { .. } => "situation",
             Self::PrepareClaim { .. } => "prepare-claim",
+            Self::Transfer { .. } => "transfer",
+            Self::RecoverTransfer { .. } => "recover-transfer",
             Self::Claim(_) => "claim",
             Self::RecoverClaim(_) => "recover-claim",
             Self::PreparePatch { .. } => "prepare-patch",
@@ -236,30 +255,97 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         "show" => Action::Show {
             expected: anchor(&flags)?,
         },
+        "history" => Action::History {
+            expected: anchor(&flags)?,
+        },
         "situation" => Action::Situation {
             original: original()?,
             journal: situation_journal(&flags)?,
         },
-        "prepare-claim" => Action::PrepareClaim {
-            expected: anchor(&flags)?
-                .ok_or("prepare-claim requires all three independent tail pins")?,
-            generation: commitment(required("--expected-generation")?)?,
-            scope: scope(required("--allow-operations")?)?,
-            budget: ResourceVector::single(
-                Grade::Bytes,
-                integer("--budget-bytes", 1, 1024 * 1024 * 1024)?,
-            )
-            .with(
-                Grade::CpuMicros,
-                integer("--budget-cpu-micros", 1, 3_600_000_000)?,
-            ),
-            lifetime_secs: integer("--lease-secs", 1, 86_400)?,
-            approval: Digest::new(
-                DigestAlgorithm::Sha256.id(),
-                DigestBytes::try_new(&commitment(required("--approval-root")?)?)
-                    .map_err(|error| error.to_string())?,
-            ),
-            request_file: absolute(required("--request-file")?, "request file")?,
+        "prepare-claim" => {
+            let receiver_run = match (
+                flags.get("--receiver-run-file").copied(),
+                flags.get("--expected-run").copied(),
+            ) {
+                (None, None) => None,
+                (Some(path), Some(expected_run)) => {
+                    if flags.contains_key("--allow-operations")
+                        || flags.contains_key("--budget-bytes")
+                        || flags.contains_key("--budget-cpu-micros")
+                    {
+                        return Err(
+                            "prepare-claim with --receiver-run-file uses the checkpoint's attenuated scope and budget; do not pass --allow-operations/--budget-*"
+                                .into(),
+                        );
+                    }
+                    Some((
+                        absolute(path, "receiver run file")?,
+                        commitment(expected_run)?,
+                    ))
+                }
+                _ => {
+                    return Err(
+                        "--receiver-run-file and --expected-run must be provided together".into(),
+                    );
+                }
+            };
+            let (scope, budget) = if receiver_run.is_some() {
+                (None, None)
+            } else {
+                (
+                    Some(scope(required("--allow-operations")?)?),
+                    Some(
+                        ResourceVector::single(
+                            Grade::Bytes,
+                            integer("--budget-bytes", 1, 1024 * 1024 * 1024)?,
+                        )
+                        .with(
+                            Grade::CpuMicros,
+                            integer("--budget-cpu-micros", 1, 3_600_000_000)?,
+                        ),
+                    ),
+                )
+            };
+            Action::PrepareClaim {
+                expected: anchor(&flags)?
+                    .ok_or("prepare-claim requires all three independent tail pins")?,
+                generation: commitment(required("--expected-generation")?)?,
+                scope,
+                budget,
+                lifetime_secs: integer("--lease-secs", 1, 86_400)?,
+                approval: Digest::new(
+                    DigestAlgorithm::Sha256.id(),
+                    DigestBytes::try_new(&commitment(required("--approval-root")?)?)
+                        .map_err(|error| error.to_string())?,
+                ),
+                request_file: absolute(required("--request-file")?, "request file")?,
+                receiver_run,
+            }
+        }
+        "transfer" => {
+            let max_hops = match flags.get("--max-ancestry-hops").copied() {
+                Some(raw) => integer_value(raw, "--max-ancestry-hops", 1, 1024)? as usize,
+                None => 64,
+            };
+            Action::Transfer {
+                source: original()?,
+                scope: scope(required("--allow-operations")?)?,
+                budget: ResourceVector::single(
+                    Grade::Bytes,
+                    integer("--budget-bytes", 1, 1024 * 1024 * 1024)?,
+                )
+                .with(
+                    Grade::CpuMicros,
+                    integer("--budget-cpu-micros", 1, 3_600_000_000)?,
+                ),
+                lifetime_secs: integer("--lease-secs", 1, 86_400)?,
+                max_hops,
+                receiver_run_file: absolute(required("--receiver-run-file")?, "receiver run file")?,
+            }
+        }
+        "recover-transfer" => Action::RecoverTransfer {
+            expected_envelope: commitment(required("--expected-envelope")?)?,
+            expected: anchor(&flags)?,
         },
         "claim" => Action::Claim(original()?),
         "recover-claim" => Action::RecoverClaim(original()?),
@@ -335,7 +421,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
 fn specific(operation: &str) -> Result<&'static [&'static str], String> {
     match operation {
         "create" => Ok(&["--definition"]),
-        "show" => Ok(&[
+        "show" | "history" => Ok(&[
             "--expected-tail-entries",
             "--expected-tail-bytes",
             "--expected-tail-digest",
@@ -360,6 +446,25 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--lease-secs",
             "--approval-root",
             "--request-file",
+            "--receiver-run-file",
+            "--expected-run",
+        ]),
+        "transfer" => Ok(&[
+            "--request-file",
+            "--expected-request",
+            "--expected-run",
+            "--allow-operations",
+            "--budget-bytes",
+            "--budget-cpu-micros",
+            "--lease-secs",
+            "--receiver-run-file",
+            "--max-ancestry-hops",
+        ]),
+        "recover-transfer" => Ok(&[
+            "--expected-envelope",
+            "--expected-tail-entries",
+            "--expected-tail-bytes",
+            "--expected-tail-digest",
         ]),
         "claim" | "recover-claim" => {
             Ok(&["--request-file", "--expected-request", "--expected-run"])

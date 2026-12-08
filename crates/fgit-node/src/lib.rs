@@ -10306,6 +10306,28 @@ impl OneNode {
         self.authenticate_authority_head_in(&request).await
     }
 
+    /// Reads the current authority head and proves it descends from an exact
+    /// historical ancestor head within a bounded hop limit.
+    pub async fn authenticate_authority_head_descendant_in(
+        &self,
+        request: &NodeRequestContext,
+        ancestor_head_id: RepositoryAuthorityHeadId,
+        ancestor_generation: HeadGeneration,
+        max_hops: usize,
+    ) -> Result<fgit_authority::CurrentAuthorityHead, fgit_authority::AuthorityHeadAncestryRefusal>
+    {
+        fgit_authority::read_current_authority_head_descendant_async(
+            &self.authority,
+            request.authority(),
+            &self.head_key,
+            self.repository_id,
+            ancestor_head_id,
+            ancestor_generation,
+            max_hops,
+        )
+        .await
+    }
+
     /// Whether an existing authority head differs from the genesis an
     /// initialization requests, in either its canonical or legacy form.
     ///

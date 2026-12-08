@@ -1330,3 +1330,5 @@ mod historical_recovery {
 
 #[path = "tests/situation.rs"]
 mod situation;
+#[path = "tests/transfer.rs"]
+mod transfer;

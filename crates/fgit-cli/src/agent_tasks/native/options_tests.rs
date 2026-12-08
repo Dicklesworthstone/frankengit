@@ -233,10 +233,12 @@ fn explicit_prepare_preserves_exact_authority_pins_scope_budgets_and_destination
         lifetime_secs,
         approval,
         request_file,
+        receiver_run,
     } = options.action
     else {
         panic!("prepare action")
     };
+    assert!(receiver_run.is_none());
     assert_eq!(
         expected,
         NativeTaskPosition {
@@ -248,15 +250,15 @@ fn explicit_prepare_preserves_exact_authority_pins_scope_budgets_and_destination
     assert_eq!(generation, [0x22; 32]);
     assert_eq!(
         scope,
-        ClassSet::from_classes(&[
+        Some(ClassSet::from_classes(&[
             OperationClass::TreeFsWorkspace,
             OperationClass::SubmitEvidence,
             OperationClass::ConsumeBudget
-        ])
+        ]))
     );
     assert_eq!(
         budget,
-        ResourceVector::single(Grade::Bytes, 4096).with(Grade::CpuMicros, 65536)
+        Some(ResourceVector::single(Grade::Bytes, 4096).with(Grade::CpuMicros, 65536))
     );
     assert_eq!(lifetime_secs, 60);
     assert_eq!(approval.bytes().as_bytes(), &[0x33; 32]);
@@ -901,4 +903,110 @@ fn situation_effect_inventory_requires_all_independent_pins_and_accepts_anchored
         ],
     );
     assert!(parse(&recover).is_err());
+}
+
+#[test]
+fn history_transfer_recover_transfer_and_receiver_prepare_claim_options_parse_and_refuse_conflicts()
+{
+    let hist = parse(&base("history")).unwrap();
+    assert!(matches!(hist.action, Action::History { expected: None }));
+
+    let mut xfer = recovery("transfer");
+    add(
+        &mut xfer,
+        &[
+            "--allow-operations",
+            "treefs_workspace",
+            "--budget-bytes",
+            "8192",
+            "--budget-cpu-micros",
+            "10000",
+            "--lease-secs",
+            "120",
+            "--receiver-run-file",
+            "/private/recv.run",
+            "--max-ancestry-hops",
+            "16",
+        ],
+    );
+    let parsed_xfer = parse(&xfer).unwrap();
+    assert!(matches!(
+        parsed_xfer.action,
+        Action::Transfer { max_hops: 16, .. }
+    ));
+
+    let mut rec_xfer = base("recover-transfer");
+    add(&mut rec_xfer, &["--expected-envelope", &"ab".repeat(32)]);
+    assert!(matches!(
+        parse(&rec_xfer).unwrap().action,
+        Action::RecoverTransfer { .. }
+    ));
+    // All-zero envelope refuses.
+    assert!(parse(&replace(&rec_xfer, "--expected-envelope", &"00".repeat(32))).is_err());
+
+    // Receiver prepare-claim with --receiver-run-file + --expected-run succeeds.
+    let mut recv_prep = base("prepare-claim");
+    add(
+        &mut recv_prep,
+        &[
+            "--expected-tail-entries",
+            "2",
+            "--expected-tail-bytes",
+            "1024",
+            "--expected-tail-digest",
+            &"11".repeat(32),
+            "--expected-generation",
+            &"22".repeat(32),
+            "--receiver-run-file",
+            "/private/recv.run",
+            "--expected-run",
+            &"33".repeat(32),
+            "--lease-secs",
+            "60",
+            "--approval-root",
+            &"44".repeat(32),
+            "--request-file",
+            "/private/recv-claim.req",
+        ],
+    );
+    let parsed_recv = parse(&recv_prep).unwrap();
+    assert!(matches!(
+        parsed_recv.action,
+        Action::PrepareClaim {
+            scope: None,
+            budget: None,
+            receiver_run: Some(_),
+            ..
+        }
+    ));
+
+    // Refusal twin: mixing --receiver-run-file with --allow-operations refuses.
+    let mut mixed = recv_prep.clone();
+    add(&mut mixed, &["--allow-operations", "treefs_workspace"]);
+    assert!(parse(&mixed).is_err());
+
+    // Refusal twin: --receiver-run-file without --expected-run refuses.
+    let mut missing_pin = base("prepare-claim");
+    add(
+        &mut missing_pin,
+        &[
+            "--expected-tail-entries",
+            "2",
+            "--expected-tail-bytes",
+            "1024",
+            "--expected-tail-digest",
+            &"11".repeat(32),
+            "--expected-generation",
+            &"22".repeat(32),
+            "--receiver-run-file",
+            "/private/recv.run",
+            "--lease-secs",
+            "60",
+            "--approval-root",
+            &"44".repeat(32),
+            "--request-file",
+            "/private/recv-claim.req",
+        ],
+    );
+    assert!(parse(&missing_pin).is_err());
 }

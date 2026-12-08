@@ -705,6 +705,19 @@ pub fn reconcile_beads_claim<T: BeadsTransport>(
     confirm(transport, request)
 }
 
+/// Fresh-process read-only reconciliation for a prepared Beads claim after the
+/// operator or host has established that any earlier writer process is quiescent.
+/// Issues zero mutations and zero flushes; confirms only when both database and
+/// flushed JSONL export carry the exact retained claim history and `updated_at`.
+pub fn reconcile_prepared_beads_claim<T: BeadsTransport>(
+    transport: &mut T,
+    mut request: BeadsClaimRequest,
+) -> BeadsClaimOutcome {
+    request.attempted = true;
+    request.writer_quiescent = true;
+    confirm(transport, request)
+}
+
 fn validate_dispatch_time(
     request: &BeadsClaimRequest,
     at: LogicalTime,
