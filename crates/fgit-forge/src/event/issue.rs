@@ -9,11 +9,18 @@ use crate::aggregate::{
 use fgit_codec::{CodecRefusal, Decoder, Encoder};
 use fgit_types::{PrincipalId, RefusalCode};
 
+pub mod anchor;
 mod append;
 mod assignees;
+pub mod cross_reference;
 mod labels;
+pub use anchor::IssueCommentAnchor;
 pub use append::IssueCommentIntent;
 pub use assignees::IssueAssigneesIntent;
+pub use cross_reference::{
+    CrossReferenceEdge, CrossReferenceTarget, MAX_CROSS_REFERENCE_NOTE_BYTES, MAX_CROSS_REFERENCES,
+    validate_edges as validate_cross_references,
+};
 pub use labels::IssueLabelsIntent;
 
 pub const MAX_TITLE_BYTES: usize = 256;
@@ -74,6 +81,22 @@ pub enum IssueAction {
     AddLabels {
         labels: Vec<String>,
     },
+    /// Attach one canonical typed cross-reference edge from this issue to a PR,
+    /// issue, discussion, or native Git commit (never parsed from text at read time).
+    AddCrossReference {
+        target: CrossReferenceTarget,
+        note: String,
+    },
+    /// Remove an existing canonical typed cross-reference edge.
+    RemoveCrossReference {
+        target: CrossReferenceTarget,
+    },
+    /// Append a comment anchored via `fgit-doc` (`fg027`) to a prior version's
+    /// body span on this issue.
+    CommentAnchored {
+        body: String,
+        anchor: IssueCommentAnchor,
+    },
 }
 impl IssueAction {
     pub fn validate(&self) -> Result<(), CodecRefusal> {
@@ -121,6 +144,15 @@ impl IssueAction {
                 }
                 validate_assignees(assignees)
             }
+            Self::AddCrossReference { target, note } => {
+                target.validate()?;
+                cross_reference::validate_note(note)
+            }
+            Self::RemoveCrossReference { target } => target.validate(),
+            Self::CommentAnchored { body, anchor } => {
+                validate_comment_body(body)?;
+                anchor.validate()
+            }
         }
     }
     #[must_use]
@@ -138,6 +170,9 @@ impl IssueAction {
             Self::SetMilestone { .. } => "set-milestone",
             Self::ClearMilestone => "clear-milestone",
             Self::AddLabels { .. } => "add-labels",
+            Self::AddCrossReference { .. } => "add-cross-reference",
+            Self::RemoveCrossReference { .. } => "remove-cross-reference",
+            Self::CommentAnchored { .. } => "comment-anchored",
         }
     }
     fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
@@ -155,6 +190,9 @@ impl IssueAction {
             Self::SetMilestone { .. } => 10,
             Self::ClearMilestone => 11,
             Self::AddLabels { .. } => 12,
+            Self::AddCrossReference { .. } => 13,
+            Self::RemoveCrossReference { .. } => 14,
+            Self::CommentAnchored { .. } => 15,
         });
         match self {
             Self::Open {
@@ -192,6 +230,17 @@ impl IssueAction {
             } => {
                 out.write_scalar(milestone.get());
                 out.write_scalar(expected_milestone_version.get());
+            }
+            Self::AddCrossReference { target, note } => {
+                target.write(out)?;
+                out.write_bytes("issue.cross_ref.note", note.as_bytes())?;
+            }
+            Self::RemoveCrossReference { target } => {
+                target.write(out)?;
+            }
+            Self::CommentAnchored { body, anchor } => {
+                out.write_bytes("issue.comment", body.as_bytes())?;
+                anchor.write(out)?;
             }
             Self::Close | Self::Reopen | Self::Lock | Self::Unlock | Self::ClearMilestone => {}
         }
@@ -246,6 +295,21 @@ impl IssueAction {
             11 => Self::ClearMilestone,
             12 => Self::AddLabels {
                 labels: read_labels(input)?,
+            },
+            13 => Self::AddCrossReference {
+                target: CrossReferenceTarget::read(input)?,
+                note: text(
+                    input,
+                    "issue.cross_ref.note",
+                    MAX_CROSS_REFERENCE_NOTE_BYTES,
+                )?,
+            },
+            14 => Self::RemoveCrossReference {
+                target: CrossReferenceTarget::read(input)?,
+            },
+            15 => Self::CommentAnchored {
+                body: text(input, "issue.comment", MAX_BODY_BYTES)?,
+                anchor: IssueCommentAnchor::read(input)?,
             },
             observed => {
                 return Err(CodecRefusal::VariantUnknown {
@@ -387,6 +451,17 @@ impl IssueCommand {
         self.action
             .validate()
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
+        if matches!(
+            &self.action,
+            IssueAction::AddCrossReference {
+                target: CrossReferenceTarget::Issue(target),
+                ..
+            } | IssueAction::RemoveCrossReference {
+                target: CrossReferenceTarget::Issue(target),
+            } if *target == self.number
+        ) {
+            return Err(RefusalCode::EvidenceInvalid);
+        }
         if matches!(self.action, IssueAction::Open { .. })
             != (self.expected_version == ExpectedVersion::NewStream)
         {
@@ -428,6 +503,9 @@ pub struct IssueSnapshot {
     /// Current issue membership. Historical streams without membership events
     /// derive None; the referenced milestone has its own independent version.
     pub milestone: Option<MilestoneNumber>,
+    /// Canonical typed cross-reference edges sorted by target. Never derived
+    /// by string parsing titles, bodies, or comments at read time.
+    pub cross_references: Vec<CrossReferenceEdge>,
     pub opened_by: PrincipalId,
     pub last_actor: PrincipalId,
     pub comments: u64,
@@ -470,6 +548,7 @@ pub fn apply_event(
             state: IssueState::Open,
             locked: false,
             milestone: None,
+            cross_references: Vec::new(),
             opened_by: change.actor,
             last_actor: change.actor,
             comments: 0,
@@ -480,6 +559,8 @@ pub fn apply_event(
     }
     validate_assignees(&previous.assignees).map_err(|_| RefusalCode::EvidenceInvalid)?;
     validate_labels(&previous.labels).map_err(|_| RefusalCode::EvidenceInvalid)?;
+    cross_reference::validate_edges(&previous.cross_references)
+        .map_err(|_| RefusalCode::EvidenceInvalid)?;
     let mut next = previous.clone();
     match &change.action {
         IssueAction::Open { .. } => return Err(RefusalCode::ProtectedRefTransitionDenied),
@@ -551,6 +632,54 @@ pub fn apply_event(
                     next.labels.insert(index, label.clone());
                 }
             }
+        }
+        IssueAction::AddCrossReference { target, note } => {
+            if matches!(target, CrossReferenceTarget::Issue(other) if *other == number) {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            let pos = match next
+                .cross_references
+                .binary_search_by(|edge| edge.target.cmp(target))
+            {
+                Ok(_) => return Err(RefusalCode::ProtectedRefTransitionDenied),
+                Err(pos) => pos,
+            };
+            if next.cross_references.len() >= MAX_CROSS_REFERENCES {
+                return Err(RefusalCode::ResourceBudgetExceeded);
+            }
+            next.cross_references.insert(
+                pos,
+                CrossReferenceEdge {
+                    target: target.clone(),
+                    added_by: change.actor,
+                    added_at_version: event.version,
+                    note: note.clone(),
+                },
+            );
+        }
+        IssueAction::RemoveCrossReference { target } => {
+            if matches!(target, CrossReferenceTarget::Issue(other) if *other == number) {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            let Ok(pos) = next
+                .cross_references
+                .binary_search_by(|edge| edge.target.cmp(target))
+            else {
+                return Err(RefusalCode::EvidenceStale);
+            };
+            next.cross_references.remove(pos);
+        }
+        IssueAction::CommentAnchored { anchor, .. } => {
+            if previous.locked {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
+            if anchor.target_version > previous.version {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            next.comments = next
+                .comments
+                .checked_add(1)
+                .ok_or(RefusalCode::ResourceBudgetExceeded)?;
         }
     }
     next.version = event.version;
@@ -672,6 +801,7 @@ impl CompiledIssueQuery {
         validate_body(&issue.body)?;
         validate_labels(&issue.labels)?;
         validate_assignees(&issue.assignees)?;
+        cross_reference::validate_edges(&issue.cross_references)?;
         if issue.comments >= issue.version.get() {
             return Err(invalid_native("issue.comments"));
         }
@@ -742,6 +872,7 @@ mod query_tests {
             locked: false,
             opened_by: PrincipalId::from_bytes([1; 16]),
             milestone: None,
+            cross_references: Vec::new(),
             last_actor: PrincipalId::from_bytes([2; 16]),
             comments: 0,
         }

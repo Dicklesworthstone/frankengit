@@ -14,6 +14,9 @@ const USAGE: &str = "\
 usage: fg inbox list <storage-root> <tenant-id> <repository-id>
   --trusted-local --principal <id> [--limit <1..100>] [--unread-only] [--include-muted]
   [--after <thread-number> --expected-head <snapshot-token>]
+usage: fg inbox rebuild <storage-root> <tenant-id> <repository-id>
+  --trusted-local --principal <id> [--limit <1..100>] [--unread-only] [--include-muted]
+  [--after <thread-number> --expected-head <snapshot-token>]
 usage: fg inbox show <storage-root> <tenant-id> <repository-id> <thread-number>
   --trusted-local --principal <id> [--expected-head <snapshot-token>]
 usage: fg inbox <subscribe|mute|automatic|read|unread> <storage-root> <tenant-id> <repository-id> <thread-number>
@@ -45,7 +48,14 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             && args[1] == "--help"
             && matches!(
                 args[0].as_str(),
-                "list" | "show" | "subscribe" | "mute" | "automatic" | "read" | "unread"
+                "list"
+                    | "rebuild"
+                    | "show"
+                    | "subscribe"
+                    | "mute"
+                    | "automatic"
+                    | "read"
+                    | "unread"
             ))
     {
         write_read(out, USAGE)?;
@@ -103,6 +113,18 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
                         target,
                         read.expected_head,
                     ))
+                } else if read.rebuild {
+                    node.runtime()
+                        .block_on(node.rebuild_notification_inbox_for_kind_in(
+                            &request,
+                            &session,
+                            options.kind,
+                            read.after,
+                            read.limit,
+                            read.expected_head,
+                            read.unread_only,
+                            read.include_muted,
+                        ))
                 } else {
                     node.runtime()
                         .block_on(node.read_notification_inbox_for_kind_in(

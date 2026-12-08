@@ -1,13 +1,16 @@
 //! Parse exact-version commands and explicit append intents before node or file IO.
 use fgit_authority::IdempotencyKey;
-use fgit_forge::aggregate::{AggregateVersion, ExpectedVersion, IssueNumber, MilestoneNumber};
+use fgit_forge::aggregate::{
+    AggregateVersion, DiscussionNumber, ExpectedVersion, IssueNumber, MilestoneNumber,
+    PullRequestNumber,
+};
 use fgit_forge::event::issue::{
-    IssueAction, IssueAssigneesIntent, IssueCommand, IssueCommentIntent, IssueEdit,
-    IssueLabelsIntent, MAX_ASSIGNEES, MAX_BODY_BYTES, MAX_LABELS,
+    CrossReferenceTarget, IssueAction, IssueAssigneesIntent, IssueCommand, IssueCommentIntent,
+    IssueEdit, IssueLabelsIntent, MAX_ASSIGNEES, MAX_BODY_BYTES, MAX_LABELS,
 };
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, GitHashAlgorithm, PrincipalId, RepositoryAuthorityHeadId,
+    CANONICAL_CODEC_VERSION, GitHashAlgorithm, GitOid, PrincipalId, RepositoryAuthorityHeadId,
     RepositoryId, TenantId,
 };
 use std::collections::BTreeMap;
@@ -24,10 +27,23 @@ pub(super) struct Options {
 #[derive(Debug)]
 pub(super) enum Operation {
     Mutate(Mutation),
+    AnchoredComment(AnchoredCommentMutation),
     AppendComment(Mutation<IssueCommentIntent>),
     AddAssignees(Mutation<IssueAssigneesIntent>),
     AddLabels(Mutation<IssueLabelsIntent>),
     Read(ReadOptions),
+}
+#[derive(Debug)]
+pub(super) struct AnchoredCommentMutation {
+    pub principal: PrincipalId,
+    pub key: Vec<u8>,
+    pub number: IssueNumber,
+    pub expected_version: AggregateVersion,
+    pub body: String,
+    pub body_file: Option<PathBuf>,
+    pub target_version: AggregateVersion,
+    pub byte_start: u32,
+    pub byte_end: u32,
 }
 #[derive(Debug)]
 pub(super) struct Mutation<C = IssueCommand> {
@@ -74,6 +90,8 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
             | "unassign"
             | "set-milestone"
             | "clear-milestone"
+            | "link"
+            | "unlink"
     );
     if !mutate && !matches!(action, "list" | "show") {
         return Err(super::USAGE.to_owned());
@@ -126,6 +144,11 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                         && flag == "--assignee")
                     || (action == "set-milestone"
                         && matches!(flag, "--milestone" | "--expected-milestone-version"))
+                    || (action == "comment"
+                        && matches!(flag, "--anchor-version" | "--anchor-start" | "--anchor-end"))
+                    || (matches!(action, "link" | "unlink")
+                        && matches!(flag, "--pr" | "--issue" | "--discussion" | "--commit"))
+                    || (action == "link" && flag == "--note")
                     || (matches!(action, "open" | "edit" | "comment" | "append-comment")
                         && matches!(flag, "--body" | "--body-file"))
             } else {
@@ -260,67 +283,121 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
                 version.next().map_err(|_| "issue version is exhausted")?;
                 ExpectedVersion::Exactly(version)
             };
-            let title = flags.get("--title").map(|value| (*value).to_owned());
-            let action = match action {
-                "open" => IssueAction::Open {
-                    title: title.ok_or("--title is required")?,
-                    body: body.unwrap_or_default(),
-                    labels,
-                },
-                "edit" => IssueAction::Edit(IssueEdit {
-                    title,
-                    body: if supplied_body {
-                        Some(body.unwrap_or_default())
-                    } else {
-                        None
+            let has_anchor_flags = flags.contains_key("--anchor-version")
+                || flags.contains_key("--anchor-start")
+                || flags.contains_key("--anchor-end");
+            if action == "comment" && has_anchor_flags {
+                let ExpectedVersion::Exactly(expected_version) = expected_version else {
+                    return Err("anchored comment requires a positive expected version".to_owned());
+                };
+                let target_version =
+                    AggregateVersion::try_new(decimal(required(&flags, "--anchor-version")?)?)
+                        .ok_or("--anchor-version must be positive")?;
+                if target_version > expected_version {
+                    return Err("--anchor-version cannot exceed --expected-version".to_owned());
+                }
+                let byte_start = u32::try_from(decimal(required(&flags, "--anchor-start")?)?)
+                    .map_err(|_| "--anchor-start overflow")?;
+                let byte_end = u32::try_from(decimal(required(&flags, "--anchor-end")?)?)
+                    .map_err(|_| "--anchor-end overflow")?;
+                if byte_start >= byte_end || (byte_end as usize) > MAX_BODY_BYTES {
+                    return Err("anchor span must satisfy 0 <= start < end <= 65536".to_owned());
+                }
+                let comment_body = body.unwrap_or_default();
+                let probe_body = if body_file.is_some() {
+                    "file-body-probe".to_owned()
+                } else {
+                    comment_body.clone()
+                };
+                IssueAction::Comment { body: probe_body }
+                    .validate()
+                    .map_err(|_| "invalid anchored issue comment body")?;
+                Operation::AnchoredComment(AnchoredCommentMutation {
+                    principal,
+                    key,
+                    number: number.ok_or("missing issue number")?,
+                    expected_version,
+                    body: comment_body,
+                    body_file,
+                    target_version,
+                    byte_start,
+                    byte_end,
+                })
+            } else {
+                let title = flags.get("--title").map(|value| (*value).to_owned());
+                let action = match action {
+                    "open" => IssueAction::Open {
+                        title: title.ok_or("--title is required")?,
+                        body: body.unwrap_or_default(),
+                        labels,
                     },
-                    labels: if clear_labels || !labels.is_empty() {
-                        Some(labels)
-                    } else {
-                        None
+                    "edit" => IssueAction::Edit(IssueEdit {
+                        title,
+                        body: if supplied_body {
+                            Some(body.unwrap_or_default())
+                        } else {
+                            None
+                        },
+                        labels: if clear_labels || !labels.is_empty() {
+                            Some(labels)
+                        } else {
+                            None
+                        },
+                    }),
+                    "comment" => IssueAction::Comment {
+                        body: body.unwrap_or_default(),
                     },
-                }),
-                "comment" => IssueAction::Comment {
-                    body: body.unwrap_or_default(),
-                },
-                "close" => IssueAction::Close,
-                "reopen" => IssueAction::Reopen,
-                "lock" => IssueAction::Lock,
-                "unlock" => IssueAction::Unlock,
-                "assign" => IssueAction::Assign { assignees },
-                "unassign" => IssueAction::Unassign { assignees },
-                "set-milestone" => IssueAction::SetMilestone {
-                    milestone: MilestoneNumber::try_new(decimal(required(&flags, "--milestone")?)?)
+                    "close" => IssueAction::Close,
+                    "reopen" => IssueAction::Reopen,
+                    "lock" => IssueAction::Lock,
+                    "unlock" => IssueAction::Unlock,
+                    "assign" => IssueAction::Assign { assignees },
+                    "unassign" => IssueAction::Unassign { assignees },
+                    "set-milestone" => IssueAction::SetMilestone {
+                        milestone: MilestoneNumber::try_new(decimal(required(
+                            &flags,
+                            "--milestone",
+                        )?)?)
                         .ok_or("milestone number must be positive")?,
-                    expected_milestone_version: AggregateVersion::try_new(decimal(required(
-                        &flags,
-                        "--expected-milestone-version",
-                    )?)?)
-                    .ok_or("milestone version must be positive")?,
-                },
-                "clear-milestone" => IssueAction::ClearMilestone,
-                _ => unreachable!("action whitelist"),
-            };
-            let command = IssueCommand {
-                number: number.ok_or("missing issue number")?,
-                expected_version,
-                action,
-            };
-            // Only the syntax probe gets a placeholder. Actual file bytes replace
-            // the command's body and are validated before any node is opened.
-            let mut probe = command.clone();
-            if body_file.is_some() {
-                *body_slot(&mut probe)? = "file-body-probe".to_owned();
+                        expected_milestone_version: AggregateVersion::try_new(decimal(required(
+                            &flags,
+                            "--expected-milestone-version",
+                        )?)?)
+                        .ok_or("milestone version must be positive")?,
+                    },
+                    "clear-milestone" => IssueAction::ClearMilestone,
+                    "link" => IssueAction::AddCrossReference {
+                        target: parse_cross_reference_target(&flags, format)?,
+                        note: flags
+                            .get("--note")
+                            .map_or_else(String::new, |value| (*value).to_owned()),
+                    },
+                    "unlink" => IssueAction::RemoveCrossReference {
+                        target: parse_cross_reference_target(&flags, format)?,
+                    },
+                    _ => unreachable!("action whitelist"),
+                };
+                let command = IssueCommand {
+                    number: number.ok_or("missing issue number")?,
+                    expected_version,
+                    action,
+                };
+                // Only the syntax probe gets a placeholder. Actual file bytes replace
+                // the command's body and are validated before any node is opened.
+                let mut probe = command.clone();
+                if body_file.is_some() {
+                    *body_slot(&mut probe)? = "file-body-probe".to_owned();
+                }
+                probe.proposed_event(principal).map_err(|_| {
+                    "invalid issue title, body, labels, cross-reference, or action/version combination"
+                })?;
+                Operation::Mutate(Mutation {
+                    principal,
+                    key,
+                    command,
+                    body_file,
+                })
             }
-            probe
-                .proposed_event(principal)
-                .map_err(|_| "invalid issue title, body, labels, or action/version combination")?;
-            Operation::Mutate(Mutation {
-                principal,
-                key,
-                command,
-                body_file,
-            })
         }
     } else {
         let after = flags
@@ -364,6 +441,40 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, String> {
         format,
         operation,
     })
+}
+
+fn parse_cross_reference_target(
+    flags: &BTreeMap<&str, &str>,
+    format: GitHashAlgorithm,
+) -> Result<CrossReferenceTarget, String> {
+    let mut selected = Vec::new();
+    if let Some(value) = flags.get("--pr") {
+        let number = PullRequestNumber::try_new(decimal(value)?)
+            .ok_or("pull request number must be positive")?;
+        selected.push(CrossReferenceTarget::PullRequest(number));
+    }
+    if let Some(value) = flags.get("--issue") {
+        let number =
+            IssueNumber::try_new(decimal(value)?).ok_or("target issue number must be positive")?;
+        selected.push(CrossReferenceTarget::Issue(number));
+    }
+    if let Some(value) = flags.get("--discussion") {
+        let number = DiscussionNumber::try_new(decimal(value)?)
+            .ok_or("discussion number must be positive")?;
+        selected.push(CrossReferenceTarget::Discussion(number));
+    }
+    if let Some(value) = flags.get("--commit") {
+        let oid = GitOid::from_hex(format, value)
+            .map_err(|_| "commit OID must be valid lowercase hex matching --object-format")?;
+        selected.push(CrossReferenceTarget::Commit(oid));
+    }
+    if selected.len() != 1 {
+        return Err(
+            "supply exactly one cross-reference target: --pr, --issue, --discussion, or --commit"
+                .to_owned(),
+        );
+    }
+    Ok(selected.remove(0))
 }
 
 pub(super) fn body_slot(command: &mut IssueCommand) -> Result<&mut String, String> {

@@ -17,6 +17,7 @@ use crate::aggregate::{
 pub mod admission;
 pub mod agent_credential;
 pub mod discussion;
+pub mod evolution;
 pub mod issue;
 pub mod milestone;
 pub mod notification;

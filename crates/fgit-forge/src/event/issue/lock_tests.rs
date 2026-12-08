@@ -74,7 +74,14 @@ fn lock_action_goldens_are_new_payloadless_tags_with_strict_decode_boundaries() 
             "a lock cannot create an issue"
         );
     }
-    for tag in [0u32, 13, u32::MAX] {
+    for tag in [13u32, 14, 15] {
+        assert!(
+            IssueAction::read(&mut Decoder::new(&tag.to_be_bytes(), DecodeLimits::DEFAULT))
+                .is_err(),
+            "payload-carrying action tag {tag} must refuse truncated 4-byte input"
+        );
+    }
+    for tag in [0u32, 16, u32::MAX] {
         assert!(matches!(
             IssueAction::read(&mut Decoder::new(&tag.to_be_bytes(), DecodeLimits::DEFAULT)),
             Err(CodecRefusal::VariantUnknown { field: "issue.action", observed, .. }) if observed == tag

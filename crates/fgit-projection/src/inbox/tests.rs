@@ -705,3 +705,155 @@ fn file_backed_sync_repairs_row_tamper_and_upgrades_legacy_v2_schema() {
     });
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn property_wipe_and_rebuild_matches_incremental_sync_across_randomized_inbox_states() {
+    fn next_rand(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    let (dir, db_incremental) = scratch_db_path("prop-incremental");
+    let db_rebuilt = dir.join("rebuilt.sqlite");
+    run_case(|cx| {
+        let db_incremental = db_incremental.clone();
+        let db_rebuilt = db_rebuilt.clone();
+        async move {
+            let mut rng = 0x5EED_F645_1234_ABCD_u64;
+            let kinds = [
+                InboxKind::Issue,
+                InboxKind::Discussion,
+                InboxKind::PullRequest,
+            ];
+            let all_reasons = [
+                InboxReason::Author,
+                InboxReason::Participant,
+                InboxReason::Assignee,
+                InboxReason::Subscribed,
+            ];
+
+            for step in 1u64..=24 {
+                let kind = kinds[(step as usize) % kinds.len()];
+                let mut step_binding = binding();
+                step_binding.kind = kind;
+                step_binding.authority_head = head((step as u8).wrapping_add(10));
+                step_binding.authority_head_generation = step;
+                step_binding.forge_position_root = digest((step as u8).wrapping_add(50));
+                step_binding.outbox_root = digest((step as u8).wrapping_add(90));
+
+                let thread_count = ((next_rand(&mut rng) % 12) + 1) as u64;
+                let mut rows = Vec::with_capacity(thread_count as usize);
+                for offset in 0..thread_count {
+                    let thread_number = offset * 2 + 1 + (next_rand(&mut rng) % 2);
+                    let thread_version = (next_rand(&mut rng) % 20) + 1;
+                    let latest_other_version = if next_rand(&mut rng) % 4 == 0 {
+                        None
+                    } else {
+                        Some((next_rand(&mut rng) % thread_version) + 1)
+                    };
+                    let pref_version = if next_rand(&mut rng) % 3 == 0 {
+                        None
+                    } else {
+                        Some((next_rand(&mut rng) % 5) + 1)
+                    };
+                    let read_through = if pref_version.is_some() && next_rand(&mut rng) % 2 == 0 {
+                        Some((next_rand(&mut rng) % thread_version) + 1)
+                    } else {
+                        None
+                    };
+                    let muted = pref_version.is_some() && next_rand(&mut rng) % 4 == 0;
+                    let mut reasons = Vec::new();
+                    for reason in all_reasons {
+                        if reason == InboxReason::Subscribed && (pref_version.is_none() || muted) {
+                            continue;
+                        }
+                        if next_rand(&mut rng) % 3 == 0 {
+                            reasons.push(reason);
+                        }
+                    }
+                    if reasons.is_empty() && !muted {
+                        reasons.push(InboxReason::Author);
+                    }
+                    rows.push(InboxRow {
+                        thread_number,
+                        thread_version,
+                        preference_version: pref_version,
+                        read_through,
+                        latest_other_version,
+                        reasons,
+                        muted,
+                    });
+                }
+                // Deliberately permute row input order across generations to test
+                // canonical ordering & digest invariance.
+                let mut permuted_rows = rows.clone();
+                permuted_rows.reverse();
+
+                let snap_inc = InboxSnapshot {
+                    binding: step_binding,
+                    rows,
+                };
+                let snap_reb = InboxSnapshot {
+                    binding: step_binding,
+                    rows: permuted_rows,
+                };
+
+                let mut incremental = InboxSession::open_file(&db_incremental)?;
+                assert_eq!(
+                    incremental.sync_snapshot(&cx, snap_inc).await?,
+                    InboxSyncOutcome::InstalledGeneration
+                );
+
+                // Wipe database + all prefix-matched fsqlite sidecars and rebuild from scratch.
+                if let (Some(parent), Some(stem)) = (db_rebuilt.parent(), db_rebuilt.file_name())
+                    && let Ok(entries) = std::fs::read_dir(parent)
+                {
+                    let prefix = stem.as_encoded_bytes();
+                    for entry in entries.flatten() {
+                        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                let mut rebuilt = InboxSession::open_file(&db_rebuilt)?;
+                assert_eq!(
+                    rebuilt.sync_snapshot(&cx, snap_reb).await?,
+                    InboxSyncOutcome::InstalledGeneration
+                );
+
+                // Compare every filter combination and paged read byte-for-byte.
+                for (unread_only, include_muted) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let q = InboxQuery {
+                        after_thread: None,
+                        limit: NonZeroU16::new(3).expect("limit"),
+                        unread_only,
+                        include_muted,
+                    };
+                    let p_inc = incremental.read_page(&cx, &step_binding, q).await?;
+                    let p_reb = rebuilt.read_page(&cx, &step_binding, q).await?;
+                    assert_eq!(
+                        p_inc, p_reb,
+                        "step {step} unread={unread_only} muted={include_muted}"
+                    );
+                    if let Some(after) = p_inc.next_thread {
+                        let q2 = InboxQuery {
+                            after_thread: Some(after),
+                            ..q
+                        };
+                        let p_inc2 = incremental.read_page(&cx, &step_binding, q2).await?;
+                        let p_reb2 = rebuilt.read_page(&cx, &step_binding, q2).await?;
+                        assert_eq!(p_inc2, p_reb2, "step {step} page 2");
+                    }
+                }
+                incremental.close(&cx).await?;
+                rebuilt.close(&cx).await?;
+            }
+            Ok(())
+        }
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}

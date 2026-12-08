@@ -105,6 +105,9 @@ pub const fn classify_event(
                 IssueAction::SetMilestone { .. } => ForgeOperation::IssueSetMilestone,
                 IssueAction::ClearMilestone => ForgeOperation::IssueClearMilestone,
                 IssueAction::AddLabels { .. } => ForgeOperation::IssueExactAddLabels,
+                IssueAction::AddCrossReference { .. }
+                | IssueAction::RemoveCrossReference { .. } => ForgeOperation::IssueEdit,
+                IssueAction::CommentAnchored { .. } => ForgeOperation::IssueExactComment,
             },
             ForgeEventPayload::MilestoneChangedNative(_) => ForgeOperation::MilestoneChange,
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,

@@ -13,8 +13,11 @@ use fgit_admission::merge::native::{issues, objects::MergeObjectLimits};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{OutcomeLookup, TerminalOutcome};
 use fgit_forge::{
-    IssueNumber,
-    event::issue::{IssueAssigneesIntent, IssueCommand, IssueCommentIntent, IssueLabelsIntent},
+    AggregateVersion, IssueNumber,
+    event::issue::{
+        IssueAction, IssueAssigneesIntent, IssueCommand, IssueCommentAnchor, IssueCommentIntent,
+        IssueEdit, IssueLabelsIntent,
+    },
 };
 use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{RefusalCode, RepositoryAuthorityHeadId, TxId};
@@ -309,6 +312,148 @@ impl OneNode {
             cache.insert(self, kind, index);
         }
         Ok(page)
+    }
+
+    /// Compute a canonical `fgit-doc` (`fg027`) anchor over one historical
+    /// issue body/comment text at `[byte_start, byte_end)`.
+    ///
+    /// Pure helper: parses `target_body` with `fgit_doc::ParseProfile::DEFAULT`,
+    /// selects the tightest AST node covering `[byte_start, byte_end)`, derives
+    /// the canonical `Anchor` via `fgit_doc::Anchor::create`, and digests both
+    /// `AnchorId::canonical_bytes()` and `ProfileId::canonical_bytes()`.
+    pub fn compute_issue_comment_anchor_from_body(
+        number: IssueNumber,
+        target_version: AggregateVersion,
+        target_body: &str,
+        byte_start: u32,
+        byte_end: u32,
+    ) -> Result<IssueCommentAnchor, &'static str> {
+        let start = byte_start as usize;
+        let end = byte_end as usize;
+        if start >= end
+            || end > target_body.len()
+            || !target_body.is_char_boundary(start)
+            || !target_body.is_char_boundary(end)
+        {
+            return Err("invalid_anchor_span");
+        }
+        let parsed = fgit_doc::parse_with(target_body, fgit_doc::ParseProfile::DEFAULT)
+            .map_err(|_| "document_parse_refused")?;
+        let document = parsed.document();
+        let mut stack: Vec<fgit_doc::NodeId> = document.roots().iter().rev().copied().collect();
+        let mut best_node_id: Option<(u32, u32, fgit_doc::NodeId)> = None;
+        while let Some(node_id) = stack.pop() {
+            let Some(node) = document.node(node_id) else {
+                continue;
+            };
+            let span = node.span();
+            if span.byte_start() <= byte_start && span.byte_end() >= byte_end {
+                let candidate = (
+                    span.byte_end().saturating_sub(span.byte_start()),
+                    node_id.index(),
+                    node_id,
+                );
+                if best_node_id
+                    .is_none_or(|current| (candidate.0, candidate.1) < (current.0, current.1))
+                {
+                    best_node_id = Some(candidate);
+                }
+            }
+            for child in node.children().iter().rev().copied() {
+                stack.push(child);
+            }
+        }
+        let best_node_id = best_node_id
+            .map(|(_, _, id)| id)
+            .or_else(|| document.roots().first().copied())
+            .ok_or("anchor_node_not_found")?;
+        let source_label = format!("issue/{}/v{}", number.get(), target_version.get());
+        let source_id = fgit_doc::SourceObjectId::new(source_label.as_bytes())
+            .map_err(|_| "anchor_source_id_refused")?;
+        let anchor = fgit_doc::Anchor::create(
+            document,
+            best_node_id,
+            source_id,
+            fgit_doc::AnchorBasis::Whole,
+            fgit_doc::Limits::DEFAULT,
+        )
+        .map_err(|_| "anchor_create_refused")?;
+        let anchor_id = fgit_crypto::sha256_digest(anchor.id().canonical_bytes());
+        let parse_profile_sha256 =
+            fgit_crypto::sha256_digest(&document.profile().canonical_bytes());
+        let result = IssueCommentAnchor {
+            target_version,
+            byte_start,
+            byte_end,
+            anchor_id,
+            parse_profile_sha256,
+        };
+        result.validate().map_err(|_| "invalid_anchor")?;
+        Ok(result)
+    }
+
+    /// Read canonical issue history up to `target_version` and derive a real
+    /// `fgit-doc` comment anchor over the target event's body text.
+    pub async fn compute_issue_comment_anchor_in(
+        &self,
+        request: &NodeRequestContext,
+        number: IssueNumber,
+        target_version: AggregateVersion,
+        byte_start: u32,
+        byte_end: u32,
+    ) -> Result<IssueCommentAnchor, String> {
+        let mut cursor = 0u64;
+        let mut expected_head = None;
+        let mut target_body = None;
+        loop {
+            let page = self
+                .read_issue_history_in(request, number, cursor, 100, expected_head)
+                .await
+                .map_err(|error| format!("cannot read issue history for anchor: {error}"))?;
+            if expected_head.is_none() {
+                expected_head = Some(page.source_head);
+            }
+            for event in &page.events {
+                if event.version == target_version {
+                    if let fgit_forge::ForgeEventPayload::IssueChangedNative(change) =
+                        &event.payload
+                    {
+                        target_body = match &change.action {
+                            IssueAction::Open { body, .. }
+                            | IssueAction::Comment { body }
+                            | IssueAction::CommentAnchored { body, .. } => Some(body.clone()),
+                            IssueAction::Edit(IssueEdit {
+                                body: Some(body), ..
+                            }) => Some(body.clone()),
+                            _ => None,
+                        };
+                    }
+                    break;
+                }
+            }
+            if target_body.is_some() {
+                break;
+            }
+            match page.next_after {
+                Some(next) if next < target_version.get() => cursor = next,
+                _ => break,
+            }
+        }
+        let body = target_body.ok_or_else(|| {
+            format!(
+                "issue #{} version {} does not exist or has no body text to anchor",
+                number.get(),
+                target_version.get()
+            )
+        })?;
+        Self::compute_issue_comment_anchor_from_body(
+            number,
+            target_version,
+            &body,
+            byte_start,
+            byte_end,
+        )
+        .map_err(|code| format!("issue comment anchor refused: {code}"))
     }
 }
 const fn validate_page(

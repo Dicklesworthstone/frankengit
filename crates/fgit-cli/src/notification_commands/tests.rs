@@ -18,7 +18,7 @@ fn arguments(action: &str, extra: &[&str]) -> Vec<String> {
         "11".repeat(16),
         "22".repeat(16),
     ];
-    if action != "list" {
+    if !matches!(action, "list" | "rebuild") {
         args.push("7".into());
     }
     args.extend([
@@ -387,4 +387,18 @@ fn native_cli_preserves_read_prefix_and_recovers_commit_after_lost_output() {
         rows(&final_state)[0].object().unwrap()["mode"].text(),
         Some("participating")
     );
+    // Explicit inbox rebuild produces identical threads & snapshot binding and marks rebuilt:true.
+    let listed = fixture.call("list", &[]);
+    let rebuilt = fixture.call("rebuild", &[]);
+    let listed_obj = listed.object().unwrap();
+    let rebuilt_obj = rebuilt.object().unwrap();
+    assert_eq!(rebuilt_obj["rebuilt"], Value::Bool(true));
+    assert!(!listed_obj.contains_key("rebuilt"));
+    assert_eq!(rebuilt_obj["threads"], listed_obj["threads"]);
+    assert_eq!(rebuilt_obj["source_head"], listed_obj["source_head"]);
+    assert_eq!(
+        rebuilt_obj["forge_position_root"],
+        listed_obj["forge_position_root"]
+    );
+    assert_eq!(rebuilt_obj["outbox_root"], listed_obj["outbox_root"]);
 }

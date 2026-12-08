@@ -2,7 +2,10 @@
 
 use fgit_admission::merge::native::issues::{IssueHistoryPage, IssuePage};
 use fgit_authority::TerminalOutcome;
-use fgit_forge::event::issue::{IssueAction, IssueSnapshot, IssueState, validate_assignees};
+use fgit_forge::event::issue::{
+    CrossReferenceEdge, IssueAction, IssueCommentAnchor, IssueSnapshot, IssueState,
+    validate_assignees, validate_cross_references,
+};
 use fgit_forge::{AggregateId, ForgeEventPayload, IssueNumber};
 use fgit_types::{DecisionOutcome, PrincipalId, RepositoryAuthorityHeadId, TxId};
 use std::fmt::Write as _;
@@ -67,6 +70,42 @@ fn assignees(values: &[PrincipalId]) -> String {
             .map(|id| quote(&id.to_string()))
             .collect::<Vec<_>>()
             .join(",")
+    )
+}
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    out
+}
+fn cross_references(edges: &[CrossReferenceEdge]) -> String {
+    format!(
+        "[{}]",
+        edges
+            .iter()
+            .map(|edge| format!(
+                "{{\"target_kind\":{},\"target_id\":{},\"added_by\":{},\"added_at_version\":{},\"note\":{}}}",
+                quote(edge.target.kind_name()),
+                quote(&edge.target.target_id_string()),
+                quote(&edge.added_by.to_string()),
+                edge.added_at_version.get(),
+                quote(&edge.note)
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+fn comment_anchor_json(anchor: &IssueCommentAnchor) -> String {
+    format!(
+        "{{\"target_version\":{},\"byte_start\":{},\"byte_end\":{},\"anchor_id\":{},\"parse_profile_sha256\":{}}}",
+        anchor.target_version.get(),
+        anchor.byte_start,
+        anchor.byte_end,
+        quote(&hex_bytes(&anchor.anchor_id)),
+        quote(&hex_bytes(&anchor.parse_profile_sha256))
     )
 }
 fn action(value: &IssueAction, render: Option<super::rendered::Rendering>) -> String {
@@ -135,6 +174,23 @@ fn action(value: &IssueAction, render: Option<super::rendered::Rendering>) -> St
                 assignees(values)
             )
         }
+        IssueAction::AddCrossReference { target, note } => format!(
+            "{{\"name\":\"add-cross-reference\",\"target_kind\":{},\"target_id\":{},\"note\":{}}}",
+            quote(target.kind_name()),
+            quote(&target.target_id_string()),
+            quote(note)
+        ),
+        IssueAction::RemoveCrossReference { target } => format!(
+            "{{\"name\":\"remove-cross-reference\",\"target_kind\":{},\"target_id\":{}}}",
+            quote(target.kind_name()),
+            quote(&target.target_id_string())
+        ),
+        IssueAction::CommentAnchored { body, anchor } => format!(
+            "{{\"name\":\"comment-anchored\",\"body\":{}{},\"anchor\":{}}}",
+            quote(body),
+            rendered(body),
+            comment_anchor_json(anchor)
+        ),
     }
 }
 
@@ -266,13 +322,14 @@ fn snapshot(
     .validate()
     .map_err(|_| ApiError::unavailable())?;
     validate_assignees(&value.assignees).map_err(|_| ApiError::unavailable())?;
+    validate_cross_references(&value.cross_references).map_err(|_| ApiError::unavailable())?;
     if value.comments >= value.version.get() {
         return Err(ApiError::unavailable());
     }
     Ok(format!(
         concat!(
             "{{\"number\":{},\"version\":{},\"title\":{},\"body\":{}{},\"labels\":{},",
-            "\"state\":{},\"opened_by\":{},\"last_actor\":{},\"comments\":{},\"assignees\":{},\"locked\":{},\"milestone\":{}}}"
+            "\"state\":{},\"opened_by\":{},\"last_actor\":{},\"comments\":{},\"assignees\":{},\"locked\":{},\"milestone\":{},\"cross_references\":{}}}"
         ),
         value.number.get(),
         value.version.get(),
@@ -296,7 +353,8 @@ fn snapshot(
         value.comments,
         assignees(&value.assignees),
         value.locked,
-        optional(value.milestone.map(|number| number.get()))
+        optional(value.milestone.map(|number| number.get())),
+        cross_references(&value.cross_references)
     ))
 }
 fn head_token(head: RepositoryAuthorityHeadId) -> String {

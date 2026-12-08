@@ -164,6 +164,9 @@ pub(super) fn page(
         out.insert("limit".into(), json::number(u64::from(read.limit)));
         out.insert("unread_only".into(), Value::Bool(read.unread_only));
         out.insert("include_muted".into(), Value::Bool(read.include_muted));
+        if read.rebuild {
+            out.insert("rebuilt".into(), Value::Bool(true));
+        }
     }
     Ok((
         Value::Object(out)

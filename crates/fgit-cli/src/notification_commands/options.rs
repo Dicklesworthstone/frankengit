@@ -40,6 +40,7 @@ pub(super) struct ReadOptions {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub unread_only: bool,
     pub include_muted: bool,
+    pub rebuild: bool,
 }
 pub(super) fn action_name(action: NotificationAction) -> &'static str {
     match action {
@@ -68,23 +69,24 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         operation,
         "subscribe" | "mute" | "automatic" | "read" | "unread"
     );
-    if !mutate && !matches!(operation, "list" | "show") {
+    let list_like = matches!(operation, "list" | "rebuild");
+    if !mutate && !list_like && operation != "show" {
         return Err(super::USAGE.into());
     }
     let tenant = TenantId::from_hex(&args[2]).map_err(|_| "invalid tenant ID")?;
     let repository = RepositoryId::from_hex(&args[3]).map_err(|_| "invalid repository ID")?;
-    let number = if operation == "list" {
+    let number = if list_like {
         None
     } else {
         Some(decimal(args.get(4).ok_or("thread number required")?)?)
     };
-    let mut at = if operation == "list" { 4 } else { 5 };
+    let mut at = if list_like { 4 } else { 5 };
     let mut flags = BTreeMap::new();
     while at < args.len() {
         let flag = args[at].as_str();
         at += 1;
         let boolean = flag == "--trusted-local"
-            || (operation == "list" && matches!(flag, "--unread-only" | "--include-muted"));
+            || (list_like && matches!(flag, "--unread-only" | "--include-muted"));
         let allowed = boolean
             || matches!(
                 flag,
@@ -92,7 +94,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             )
             || (mutate && matches!(flag, "--expected-version" | "--idempotency-key"))
             || (!mutate && flag == "--expected-head")
-            || (operation == "list" && matches!(flag, "--after" | "--limit"))
+            || (list_like && matches!(flag, "--after" | "--limit"))
             || (operation == "read" && flag == "--read-through");
         if !allowed {
             return Err(format!("unknown or inapplicable inbox option {flag}"));
@@ -210,6 +212,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             expected_head,
             unread_only: flags.contains_key("--unread-only"),
             include_muted: flags.contains_key("--include-muted"),
+            rebuild: operation == "rebuild",
         })
     };
     Ok(Options {

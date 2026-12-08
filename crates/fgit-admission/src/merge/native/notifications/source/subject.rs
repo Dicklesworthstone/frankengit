@@ -139,7 +139,9 @@ impl NotificationSubjectSnapshot {
                     change.actor,
                     matches!(
                         change.action,
-                        IssueAction::Open { .. } | IssueAction::Comment { .. }
+                        IssueAction::Open { .. }
+                            | IssueAction::Comment { .. }
+                            | IssueAction::CommentAnchored { .. }
                     ),
                 ))
             }

@@ -16,9 +16,11 @@ use fgit_authority::{
 };
 use fgit_chronicle::PublicationBasis;
 use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState};
-use fgit_forge::event::issue::{IssueCommand, IssueSnapshot, apply_event};
+use fgit_forge::event::issue::{
+    CrossReferenceTarget, IssueAction, IssueCommand, IssueEdit, IssueSnapshot, apply_event,
+};
 use fgit_forge::{AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, IssueNumber};
-use fgit_types::{AsciiSlug, RefusalCode, RepositoryAuthorityHeadId};
+use fgit_types::{AsciiSlug, GitHashAlgorithm, RefusalCode, RepositoryAuthorityHeadId};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod append;
@@ -43,6 +45,17 @@ pub fn proposal(
     context: &AdmissionContext,
     command: &IssueCommand,
 ) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
+    if let IssueAction::AddCrossReference {
+        target: CrossReferenceTarget::Commit(oid),
+        ..
+    }
+    | IssueAction::RemoveCrossReference {
+        target: CrossReferenceTarget::Commit(oid),
+    } = &command.action
+        && oid.algorithm() != context.object_format
+    {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
     let event = command
         .proposed_event(context.principal_id)
         .map_err(unavailable)?;
@@ -92,11 +105,29 @@ where
         attempt,
         limits,
         projection,
-        &IssueValidation,
+        &IssueValidation {
+            object_format: context.object_format,
+        },
     )
     .await
 }
-struct IssueValidation;
+struct IssueValidation {
+    object_format: GitHashAlgorithm,
+}
+fn event_body_text(event: &ForgeEvent) -> Option<&str> {
+    let fgit_forge::ForgeEventPayload::IssueChangedNative(change) = &event.payload else {
+        return None;
+    };
+    match &change.action {
+        IssueAction::Open { body, .. }
+        | IssueAction::Comment { body }
+        | IssueAction::CommentAnchored { body, .. } => Some(body.as_str()),
+        IssueAction::Edit(IssueEdit {
+            body: Some(body), ..
+        }) => Some(body.as_str()),
+        _ => None,
+    }
+}
 impl<S, P> metadata::MetadataValidation<S, P> for IssueValidation
 where
     S: AsyncAuthorityStore + ?Sized,
@@ -119,6 +150,15 @@ where
         let AggregateId::Issue(number) = event.aggregate else {
             return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
         };
+        let anchor_history_window = match &event.payload {
+            fgit_forge::ForgeEventPayload::IssueChangedNative(change) => match &change.action {
+                IssueAction::CommentAnchored { anchor, .. } => {
+                    Some((anchor.target_version.get().saturating_sub(1), 1))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let timelines = replay_selected(
             store,
             cx,
@@ -126,12 +166,45 @@ where
             &resolved.forge,
             &resolved.outbox,
             &BTreeSet::from([number]),
-            None,
+            anchor_history_window,
             &|| projection.merge_checkpoint(cx).is_err(),
         )
         .await?;
         let previous = timelines.get(&number).map(|timeline| &timeline.issue);
         apply_event(previous, event).map_err(ProjectionFailure::Refuse)?;
+        if let fgit_forge::ForgeEventPayload::IssueChangedNative(change) = &event.payload {
+            match &change.action {
+                IssueAction::AddCrossReference {
+                    target: CrossReferenceTarget::Commit(oid),
+                    ..
+                }
+                | IssueAction::RemoveCrossReference {
+                    target: CrossReferenceTarget::Commit(oid),
+                } if oid.algorithm() != self.object_format => {
+                    return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
+                }
+                IssueAction::CommentAnchored { anchor, .. } => {
+                    let target_event = timelines.get(&number).and_then(|timeline| {
+                        timeline
+                            .events
+                            .iter()
+                            .find(|prior| prior.version == anchor.target_version)
+                    });
+                    let Some(target_body) = target_event.and_then(event_body_text) else {
+                        return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale).into());
+                    };
+                    let start = anchor.byte_start as usize;
+                    let end = anchor.byte_end as usize;
+                    if end > target_body.len()
+                        || !target_body.is_char_boundary(start)
+                        || !target_body.is_char_boundary(end)
+                    {
+                        return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
+                    }
+                }
+                _ => {}
+            }
+        }
         // Membership is an issue-owned change, but its selected target is an
         // independent exact read precondition. Never look up a fresh head here:
         // the issue and milestone must both be valid at this publication basis.

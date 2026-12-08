@@ -1,4 +1,5 @@
 //! Resumable canonical forge-event feed for trusted local integrations.
+mod replay;
 use crate::publication_support::quote;
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
@@ -11,6 +12,7 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 const USAGE: &str = "usage: fg events <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--limit <1..100>] [--after <repository-sequence:event-index>]
   [--expected-head <snapshot-token>]
+usage: fg events replay-issues <records.ndjson> [--mode authoritative|non-authoritative]
 
 Reads canonical forge events in committed repository order. Cursor values remain
 append-stable across later commits; --expected-head optionally pins one exact
@@ -35,6 +37,9 @@ struct Options {
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
+    if args.first().is_some_and(|arg| arg == "replay-issues") {
+        return replay::run(&args[1..]);
+    }
     if args == ["--help"] {
         write_page(&mut std::io::stdout().lock(), USAGE)?;
         return Ok(0);

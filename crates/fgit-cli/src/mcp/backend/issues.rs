@@ -3,7 +3,9 @@ pub(super) mod rendered;
 mod search;
 
 use super::*;
-use fgit_forge::event::issue::{IssueAction, IssueSnapshot, IssueState};
+use fgit_forge::event::issue::{
+    CrossReferenceEdge, IssueAction, IssueCommentAnchor, IssueSnapshot, IssueState,
+};
 use fgit_forge::{AggregateId, ForgeEventPayload, IssueNumber};
 
 pub(super) fn tools() -> Vec<Tool> {
@@ -140,6 +142,49 @@ fn labels(values: &[String]) -> Value {
 fn assignees(values: &[fgit_types::PrincipalId]) -> Value {
     Value::Array(values.iter().map(|id| text(id.to_string())).collect())
 }
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    out
+}
+fn cross_references(edges: &[CrossReferenceEdge]) -> Value {
+    Value::Array(
+        edges
+            .iter()
+            .map(|edge| {
+                object([
+                    ("target_kind", text(edge.target.kind_name())),
+                    ("target_id", text(edge.target.target_id_string())),
+                    ("added_by", text(edge.added_by.to_string())),
+                    (
+                        "added_at_version",
+                        text(edge.added_at_version.get().to_string()),
+                    ),
+                    ("note", text(edge.note.clone())),
+                ])
+            })
+            .collect(),
+    )
+}
+fn comment_anchor(anchor: &IssueCommentAnchor) -> Value {
+    object([
+        (
+            "target_version",
+            text(anchor.target_version.get().to_string()),
+        ),
+        ("byte_start", json::number(u64::from(anchor.byte_start))),
+        ("byte_end", json::number(u64::from(anchor.byte_end))),
+        ("anchor_id", text(hex_bytes(&anchor.anchor_id))),
+        (
+            "parse_profile_sha256",
+            text(hex_bytes(&anchor.parse_profile_sha256)),
+        ),
+    ])
+}
 fn snapshot(issue: &IssueSnapshot) -> Value {
     object([
         ("number", text(issue.number.get().to_string())),
@@ -162,6 +207,10 @@ fn snapshot(issue: &IssueSnapshot) -> Value {
         (
             "milestone",
             optional(issue.milestone.map(|number| number.get())),
+        ),
+        (
+            "cross_references",
+            cross_references(&issue.cross_references),
         ),
     ])
 }
@@ -220,6 +269,22 @@ fn action(action: &IssueAction) -> Value {
                 ("assignees", assignees(values)),
             ])
         }
+        IssueAction::AddCrossReference { target, note } => object([
+            ("name", text("add-cross-reference")),
+            ("target_kind", text(target.kind_name())),
+            ("target_id", text(target.target_id_string())),
+            ("note", text(note.clone())),
+        ]),
+        IssueAction::RemoveCrossReference { target } => object([
+            ("name", text("remove-cross-reference")),
+            ("target_kind", text(target.kind_name())),
+            ("target_id", text(target.target_id_string())),
+        ]),
+        IssueAction::CommentAnchored { body, anchor } => object([
+            ("name", text("comment-anchored")),
+            ("body", text(body.clone())),
+            ("anchor", comment_anchor(anchor)),
+        ]),
     }
 }
 #[cfg(test)]

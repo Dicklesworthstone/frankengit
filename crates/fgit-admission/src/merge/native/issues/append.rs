@@ -72,12 +72,16 @@ where
         attempt,
         limits,
         projection,
-        &AppendValidation,
+        &AppendValidation {
+            object_format: context.object_format,
+        },
     )
     .await
 }
 
-struct AppendValidation;
+struct AppendValidation {
+    object_format: fgit_types::GitHashAlgorithm,
+}
 impl<S, P> metadata::MetadataValidation<S, P> for AppendValidation
 where
     S: AsyncAuthorityStore + ?Sized,
@@ -114,7 +118,9 @@ where
         // Replay the same authenticated canonical history as a strict issue
         // mutation. Replanning neither skips permissions nor creates an issue.
         <IssueValidation as metadata::MetadataValidation<S, P>>::validate(
-            &IssueValidation,
+            &IssueValidation {
+                object_format: self.object_format,
+            },
             store,
             cx,
             basis,

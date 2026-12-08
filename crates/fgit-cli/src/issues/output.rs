@@ -3,8 +3,8 @@ use super::options::{Mutation, Options, ReadOptions, expected_version, head_toke
 use crate::publication_support::quote;
 use fgit_authority::TerminalOutcome;
 use fgit_forge::event::issue::{
-    IssueAction, IssueAssigneesIntent, IssueCommentIntent, IssueLabelsIntent, IssueSnapshot,
-    IssueState, validate_assignees,
+    CrossReferenceEdge, IssueAction, IssueAssigneesIntent, IssueCommentAnchor, IssueCommentIntent,
+    IssueLabelsIntent, IssueSnapshot, IssueState, validate_assignees, validate_cross_references,
 };
 use fgit_forge::{AggregateId, ForgeEvent, ForgeEventPayload, IssueNumber};
 use fgit_types::{DecisionOutcome, PrincipalId, RepositoryAuthorityHeadId, TxId};
@@ -27,6 +27,42 @@ fn assignees(values: &[PrincipalId]) -> String {
             .map(|id| quote(&id.to_string()))
             .collect::<Vec<_>>()
             .join(",")
+    )
+}
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    out
+}
+fn cross_references(edges: &[CrossReferenceEdge]) -> String {
+    format!(
+        "[{}]",
+        edges
+            .iter()
+            .map(|edge| format!(
+                "{{\"target_kind\":{},\"target_id\":{},\"added_by\":{},\"added_at_version\":{},\"note\":{}}}",
+                quote(edge.target.kind_name()),
+                quote(&edge.target.target_id_string()),
+                quote(&edge.added_by.to_string()),
+                edge.added_at_version.get(),
+                quote(&edge.note)
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+fn comment_anchor_json(anchor: &IssueCommentAnchor) -> String {
+    format!(
+        "{{\"target_version\":{},\"byte_start\":{},\"byte_end\":{},\"anchor_id\":{},\"parse_profile_sha256\":{}}}",
+        anchor.target_version.get(),
+        anchor.byte_start,
+        anchor.byte_end,
+        quote(&hex_bytes(&anchor.anchor_id)),
+        quote(&hex_bytes(&anchor.parse_profile_sha256))
     )
 }
 fn action(value: &IssueAction) -> String {
@@ -80,6 +116,22 @@ fn action(value: &IssueAction) -> String {
                 assignees(values)
             )
         }
+        IssueAction::AddCrossReference { target, note } => format!(
+            "{{\"name\":\"add-cross-reference\",\"target_kind\":{},\"target_id\":{},\"note\":{}}}",
+            quote(target.kind_name()),
+            quote(&target.target_id_string()),
+            quote(note)
+        ),
+        IssueAction::RemoveCrossReference { target } => format!(
+            "{{\"name\":\"remove-cross-reference\",\"target_kind\":{},\"target_id\":{}}}",
+            quote(target.kind_name()),
+            quote(&target.target_id_string())
+        ),
+        IssueAction::CommentAnchored { body, anchor } => format!(
+            "{{\"name\":\"comment-anchored\",\"body\":{},\"anchor\":{}}}",
+            quote(body),
+            comment_anchor_json(anchor)
+        ),
     }
 }
 pub(super) fn mutation(
@@ -251,13 +303,15 @@ fn snapshot(value: &IssueSnapshot) -> Result<String, String> {
     .validate()
     .map_err(|_| "invalid issue snapshot metadata")?;
     validate_assignees(&value.assignees).map_err(|_| "invalid issue snapshot assignees")?;
+    validate_cross_references(&value.cross_references)
+        .map_err(|_| "invalid issue snapshot cross references")?;
     if value.comments >= value.version.get() {
         return Err("invalid issue comment count".to_owned());
     }
     Ok(format!(
         concat!(
             "{{\"number\":{},\"version\":{},\"title\":{},\"body\":{},\"labels\":{},",
-            "\"state\":{},\"opened_by\":{},\"last_actor\":{},\"comments\":{},\"assignees\":{},\"locked\":{},\"milestone\":{}}}"
+            "\"state\":{},\"opened_by\":{},\"last_actor\":{},\"comments\":{},\"assignees\":{},\"locked\":{},\"milestone\":{},\"cross_references\":{}}}"
         ),
         value.number.get(),
         value.version.get(),
@@ -275,7 +329,8 @@ fn snapshot(value: &IssueSnapshot) -> Result<String, String> {
         value.locked,
         value
             .milestone
-            .map_or_else(|| "null".to_owned(), |number| number.get().to_string())
+            .map_or_else(|| "null".to_owned(), |number| number.get().to_string()),
+        cross_references(&value.cross_references)
     ))
 }
 fn header(

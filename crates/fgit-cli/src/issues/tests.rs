@@ -1056,3 +1056,119 @@ fn add_assignees_receipts_preserve_terminal_identity_even_when_output_fails() {
         }));
     }
 }
+
+#[test]
+fn link_unlink_and_anchored_comment_parsing_enforce_bounds_and_hash_domains() {
+    use fgit_forge::event::issue::CrossReferenceTarget;
+    use fgit_forge::{DiscussionNumber, PullRequestNumber};
+    use fgit_types::{GitOid, GitOidSha1, GitOidSha256};
+
+    let mut link_pr = input("link");
+    link_pr.extend(["--pr", "4", "--note", "fixes regression"].map(str::to_owned));
+    let parsed = parse(&link_pr).unwrap();
+    assert_eq!(
+        mutation(&parsed).command.action,
+        IssueAction::AddCrossReference {
+            target: CrossReferenceTarget::PullRequest(PullRequestNumber::try_new(4).unwrap()),
+            note: "fixes regression".into(),
+        }
+    );
+
+    let mut link_disc = input("link");
+    link_disc.extend(["--discussion", "9"].map(str::to_owned));
+    assert_eq!(
+        mutation(&parse(&link_disc).unwrap()).command.action,
+        IssueAction::AddCrossReference {
+            target: CrossReferenceTarget::Discussion(DiscussionNumber::try_new(9).unwrap()),
+            note: String::new(),
+        }
+    );
+
+    let sha1_hex = "ab".repeat(20);
+    let sha256_hex = "cd".repeat(32);
+    let mut link_sha1 = input("link");
+    link_sha1.extend(["--commit", &sha1_hex].map(str::to_owned));
+    assert_eq!(
+        mutation(&parse(&link_sha1).unwrap()).command.action,
+        IssueAction::AddCrossReference {
+            target: CrossReferenceTarget::Commit(GitOid::Sha1(
+                GitOidSha1::from_hex(&sha1_hex).unwrap()
+            )),
+            note: String::new(),
+        }
+    );
+    let mut link_sha256 = input("link");
+    link_sha256.extend(["--object-format", "sha256", "--commit", &sha256_hex].map(str::to_owned));
+    assert_eq!(
+        mutation(&parse(&link_sha256).unwrap()).command.action,
+        IssueAction::AddCrossReference {
+            target: CrossReferenceTarget::Commit(GitOid::Sha256(
+                GitOidSha256::from_hex(&sha256_hex).unwrap()
+            )),
+            note: String::new(),
+        }
+    );
+    // Cross-domain commit OID is refused before node I/O.
+    let mut mismatch = input("link");
+    mismatch.extend(["--object-format", "sha1", "--commit", &sha256_hex].map(str::to_owned));
+    assert!(parse(&mismatch).is_err());
+
+    // Multiple or zero targets are refused.
+    let mut none = input("link");
+    assert!(parse(&none).is_err());
+    none.extend(["--pr", "1", "--issue", "2"].map(str::to_owned));
+    assert!(parse(&none).is_err());
+
+    // Unlink rejects --note.
+    let mut unlink = input("unlink");
+    unlink.extend(["--pr", "4"].map(str::to_owned));
+    assert!(parse(&unlink).is_ok());
+    unlink.extend(["--note", "not-allowed"].map(str::to_owned));
+    assert!(parse(&unlink).is_err());
+
+    // Anchored comment requires all three anchor flags together and bounded spans.
+    let mut anchored = input("comment");
+    anchored.extend(
+        [
+            "--anchor-version",
+            "1",
+            "--anchor-start",
+            "0",
+            "--anchor-end",
+            "5",
+        ]
+        .map(str::to_owned),
+    );
+    let Operation::AnchoredComment(parsed_anchor) = parse(&anchored).unwrap().operation else {
+        panic!("expected anchored comment operation");
+    };
+    assert_eq!(parsed_anchor.target_version, AggregateVersion::FIRST);
+    assert_eq!(parsed_anchor.byte_start, 0);
+    assert_eq!(parsed_anchor.byte_end, 5);
+
+    // Partial anchor flags, reversed spans, or future target_version fail closed.
+    for bad in [
+        vec!["--anchor-version", "1"],
+        vec!["--anchor-version", "1", "--anchor-start", "0"],
+        vec![
+            "--anchor-version",
+            "2",
+            "--anchor-start",
+            "0",
+            "--anchor-end",
+            "5",
+        ],
+        vec![
+            "--anchor-version",
+            "1",
+            "--anchor-start",
+            "5",
+            "--anchor-end",
+            "5",
+        ],
+    ] {
+        let mut args = input("comment");
+        args.extend(bad.into_iter().map(str::to_owned));
+        assert!(parse(&args).is_err());
+    }
+}

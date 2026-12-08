@@ -72,12 +72,16 @@ where
         attempt,
         limits,
         projection,
-        &AssigneesValidation,
+        &AssigneesValidation {
+            object_format: context.object_format,
+        },
     )
     .await
 }
 
-struct AssigneesValidation;
+struct AssigneesValidation {
+    object_format: fgit_types::GitHashAlgorithm,
+}
 impl<S, P> metadata::MetadataValidation<S, P> for AssigneesValidation
 where
     S: AsyncAuthorityStore + ?Sized,
@@ -115,7 +119,9 @@ where
         // on every attempt. The requested set's bound alone is insufficient:
         // a competing addition can exhaust the current issue's assignee limit.
         <IssueValidation as metadata::MetadataValidation<S, P>>::validate(
-            &IssueValidation,
+            &IssueValidation {
+                object_format: self.object_format,
+            },
             store,
             cx,
             basis,

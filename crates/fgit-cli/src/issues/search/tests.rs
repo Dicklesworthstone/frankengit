@@ -69,6 +69,7 @@ fn parses_filters_and_reuses_exact_read_identity_contract() {
                 opened_by: PrincipalId::from_bytes([3; 16]),
                 last_actor: PrincipalId::from_bytes([4; 16]),
                 comments: 0,
+                cross_references: Vec::new(),
             })
             .unwrap()
     );

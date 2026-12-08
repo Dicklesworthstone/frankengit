@@ -102,6 +102,17 @@ pub struct NotificationInboxPage {
     pub sync_outcome: Option<InboxSyncOutcome>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InboxReadOptions {
+    kind: NotificationTargetKind,
+    after: u64,
+    limit: u16,
+    expected_head: Option<RepositoryAuthorityHeadId>,
+    unread_only: bool,
+    include_muted: bool,
+    wipe_before_sync: bool,
+}
+
 const fn inbox_kind_for(kind: NotificationTargetKind) -> InboxKind {
     match kind {
         NotificationTargetKind::Issue => InboxKind::Issue,
@@ -491,6 +502,35 @@ impl OneNode {
             .join("inbox")
             .join(format!("inbox-{key_hex}.sqlite"))
     }
+    /// Explicitly wipe the disposable SQLModel inbox projection for this
+    /// authenticated recipient and kind, then rebuild it from canonical
+    /// repository authority under the projection file gate.
+    pub async fn rebuild_notification_inbox_for_kind_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        kind: NotificationTargetKind,
+        after: u64,
+        limit: u16,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        unread_only: bool,
+        include_muted: bool,
+    ) -> Result<NotificationInboxPage, NotificationReadRefusal> {
+        self.read_or_rebuild_notification_inbox_for_kind_in(
+            request,
+            session,
+            InboxReadOptions {
+                kind,
+                after,
+                limit,
+                expected_head,
+                unread_only,
+                include_muted,
+                wipe_before_sync: true,
+            },
+        )
+        .await
+    }
     /// Remote adapters first check the selected kind's disclosure and service grants.
     /// The session supplies the recipient; page tokens only request retained
     /// ancestors in the current configuration, policy and retention epoch.
@@ -505,14 +545,35 @@ impl OneNode {
         unread_only: bool,
         include_muted: bool,
     ) -> Result<NotificationInboxPage, NotificationReadRefusal> {
-        if limit == 0 || limit > 100 {
+        self.read_or_rebuild_notification_inbox_for_kind_in(
+            request,
+            session,
+            InboxReadOptions {
+                kind,
+                after,
+                limit,
+                expected_head,
+                unread_only,
+                include_muted,
+                wipe_before_sync: false,
+            },
+        )
+        .await
+    }
+    async fn read_or_rebuild_notification_inbox_for_kind_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        options: InboxReadOptions,
+    ) -> Result<NotificationInboxPage, NotificationReadRefusal> {
+        if options.limit == 0 || options.limit > 100 {
             return Err(NotificationReadRefusal::InvalidLimit);
         }
-        if after != 0 && expected_head.is_none() {
+        if options.after != 0 && options.expected_head.is_none() {
             return Err(NotificationReadRefusal::SnapshotRequired);
         }
         let (binding, mut threads) = self
-            .notification_source_in(request, session, kind, expected_head)
+            .notification_source_in(request, session, options.kind, options.expected_head)
             .await?;
         let rows: Vec<InboxRow> = threads
             .values()
@@ -524,15 +585,18 @@ impl OneNode {
             .attached_native_cx()
             .ok_or(NotificationReadRefusal::MissingRuntime)?;
         let query = InboxQuery {
-            after_thread: (after != 0).then_some(after),
-            limit: NonZeroU16::new(limit).ok_or(NotificationReadRefusal::InvalidLimit)?,
-            unread_only,
-            include_muted,
+            after_thread: (options.after != 0).then_some(options.after),
+            limit: NonZeroU16::new(options.limit).ok_or(NotificationReadRefusal::InvalidLimit)?,
+            unread_only: options.unread_only,
+            include_muted: options.include_muted,
         };
         let projection_path = prepare_projection_path(
-            &self.notification_inbox_projection_path(binding.principal, kind),
+            &self.notification_inbox_projection_path(binding.principal, options.kind),
         )?;
         let _file_lease = lock_projection_file(&projection_path, request, &cx).await?;
+        if options.wipe_before_sync {
+            remove_projection_files(&projection_path);
+        }
         let snapshot = InboxSnapshot { binding, rows };
         let (sync_outcome, page) =
             match run_inbox_projection_once(&cx, &projection_path, snapshot.clone(), query).await {
@@ -559,7 +623,7 @@ impl OneNode {
             result.push(view);
         }
         Ok(NotificationInboxPage {
-            kind,
+            kind: options.kind,
             binding: page.binding,
             threads: result,
             next_after: page.next_thread,

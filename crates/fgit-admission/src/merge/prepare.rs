@@ -371,6 +371,17 @@ pub fn prepare_event(
             {
                 return Err(RefusalCode::EvidenceInvalid);
             }
+            if let fgit_forge::event::issue::IssueAction::AddCrossReference {
+                target: fgit_forge::event::issue::CrossReferenceTarget::Commit(oid),
+                ..
+            }
+            | fgit_forge::event::issue::IssueAction::RemoveCrossReference {
+                target: fgit_forge::event::issue::CrossReferenceTarget::Commit(oid),
+            } = &change.action
+                && oid.algorithm() != context.object_format
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
             verify_issue_seal(context, event, attempt)?;
             // A selected milestone is a second exact predecessor in this same
             // authority basis. Its open-state replay is owned by admission;

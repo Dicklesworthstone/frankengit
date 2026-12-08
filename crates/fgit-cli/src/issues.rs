@@ -6,8 +6,10 @@ mod search;
 mod tests;
 use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
+use fgit_forge::ExpectedVersion;
 use fgit_forge::event::issue::{
-    IssueAssigneesIntent, IssueCommentIntent, IssueLabelsIntent, MAX_BODY_BYTES,
+    IssueAction, IssueAssigneesIntent, IssueCommand, IssueCommentIntent, IssueLabelsIntent,
+    MAX_BODY_BYTES,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
@@ -17,16 +19,18 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "\
-usage: fg issue <open|edit|close|reopen|lock|unlock|comment|assign|unassign|set-milestone|clear-milestone> <storage-root> <tenant-id> <repository-id> <number>
+usage: fg issue <open|edit|close|reopen|lock|unlock|comment|assign|unassign|set-milestone|clear-milestone|link|unlink> <storage-root> <tenant-id> <repository-id> <number>
   --trusted-local --principal <id> --idempotency-key <key> --expected-version <version>
   [--object-format sha1|sha256]
   open: --expected-version 0 --title <text> (--body <text> | --body-file <file>) [--label <text> ...]
   edit: positive version; one or more of --title, --body/--body-file, --label ... or --clear-labels
-  comment: positive version; --body <text> or --body-file <file>
+  comment: positive version; --body <text> or --body-file <file> [--anchor-version <v> --anchor-start <byte> --anchor-end <byte>]
   close/reopen/lock/unlock: positive version; no title, body, label or assignee options
   assign/unassign: positive version; --assignee <principal-id> ... (1..16 IDs)
   set-milestone: positive issue version; --milestone <number> --expected-milestone-version <version>
   clear-milestone: positive issue version; no milestone options
+  link: positive version; one of --pr <n> | --issue <n> | --discussion <n> | --commit <oid> [--note <text>]
+  unlink: positive version; one of --pr <n> | --issue <n> | --discussion <n> | --commit <oid>
 
 usage: fg issue append-comment <storage-root> <tenant-id> <repository-id> <number>
   --trusted-local --principal <id> --idempotency-key <key>
@@ -89,6 +93,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     | "unassign"
                     | "set-milestone"
                     | "clear-milestone"
+                    | "link"
+                    | "unlink"
                     | "list"
                     | "show"
             ))
@@ -106,6 +112,16 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 .command
                 .proposed_event(mutation.principal)
                 .map_err(|_| "invalid issue command or file contents")?;
+        }
+        Operation::AnchoredComment(mutation) => {
+            if let Some(path) = &mutation.body_file {
+                mutation.body = read_body_file(path)?;
+            }
+            IssueAction::Comment {
+                body: mutation.body.clone(),
+            }
+            .validate()
+            .map_err(|_| "invalid anchored issue comment or file contents")?;
         }
         Operation::AppendComment(mutation) => {
             if let Some(path) = &mutation.body_file {
@@ -142,6 +158,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {
             Operation::Mutate(_)
+            | Operation::AnchoredComment(_)
             | Operation::AppendComment(_)
             | Operation::AddAssignees(_)
             | Operation::AddLabels(_) => {
@@ -150,6 +167,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 // now refuses. Unknown commands still hit that same intake gate.
                 let (principal, key) = match &options.operation {
                     Operation::Mutate(mutation) => (mutation.principal, &mutation.key),
+                    Operation::AnchoredComment(mutation) => (mutation.principal, &mutation.key),
                     Operation::AppendComment(mutation) => (mutation.principal, &mutation.key),
                     Operation::AddAssignees(mutation) => (mutation.principal, &mutation.key),
                     Operation::AddLabels(mutation) => (mutation.principal, &mutation.key),
@@ -159,53 +177,90 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     principal,
                     IdempotencyKey::new(key.clone()).map_err(|_| "invalid retry key")?,
                 );
-                node.runtime()
-                    .block_on(async {
-                        match &options.operation {
-                            Operation::Mutate(mutation) => {
-                                node.admit_issue_durable_in(
+                match &options.operation {
+                    Operation::AnchoredComment(mutation) => {
+                        service.clone()?;
+                        let anchor =
+                            node.runtime()
+                                .block_on(node.compute_issue_comment_anchor_in(
                                     &request,
-                                    &session,
-                                    &mutation.command,
-                                    Default::default(),
-                                )
-                                .await
+                                    mutation.number,
+                                    mutation.target_version,
+                                    mutation.byte_start,
+                                    mutation.byte_end,
+                                ))?;
+                        let command = IssueCommand {
+                            number: mutation.number,
+                            expected_version: ExpectedVersion::Exactly(mutation.expected_version),
+                            action: IssueAction::CommentAnchored {
+                                body: mutation.body.clone(),
+                                anchor,
+                            },
+                        };
+                        let result = node
+                            .runtime()
+                            .block_on(node.admit_issue_durable_in(
+                                &request,
+                                &session,
+                                &command,
+                                Default::default(),
+                            ))
+                            .map_err(|error| error.to_string())?;
+                        Ok(Completed::AnchoredMutation(command, result))
+                    }
+                    _ => node
+                        .runtime()
+                        .block_on(async {
+                            match &options.operation {
+                                Operation::Mutate(mutation) => {
+                                    node.admit_issue_durable_in(
+                                        &request,
+                                        &session,
+                                        &mutation.command,
+                                        Default::default(),
+                                    )
+                                    .await
+                                }
+                                Operation::AppendComment(mutation) => {
+                                    node.admit_issue_comment_durable_in(
+                                        &request,
+                                        &session,
+                                        &mutation.command,
+                                        Default::default(),
+                                    )
+                                    .await
+                                }
+                                Operation::AddAssignees(mutation) => {
+                                    node.admit_issue_assignees_durable_in(
+                                        &request,
+                                        &session,
+                                        &mutation.command,
+                                        Default::default(),
+                                    )
+                                    .await
+                                }
+                                Operation::AddLabels(mutation) => {
+                                    node.admit_issue_labels_durable_in(
+                                        &request,
+                                        &session,
+                                        &mutation.command,
+                                        Default::default(),
+                                    )
+                                    .await
+                                }
+                                Operation::AnchoredComment(_) | Operation::Read(_) => {
+                                    unreachable!("mutation branch")
+                                }
                             }
-                            Operation::AppendComment(mutation) => {
-                                node.admit_issue_comment_durable_in(
-                                    &request,
-                                    &session,
-                                    &mutation.command,
-                                    Default::default(),
-                                )
-                                .await
+                        })
+                        .map(Completed::Mutation)
+                        .map_err(|error| match service {
+                            Ok(()) => error.to_string(),
+                            Err(service) => {
+                                format!("{error}; service intake also refused: {service}")
                             }
-                            Operation::AddAssignees(mutation) => {
-                                node.admit_issue_assignees_durable_in(
-                                    &request,
-                                    &session,
-                                    &mutation.command,
-                                    Default::default(),
-                                )
-                                .await
-                            }
-                            Operation::AddLabels(mutation) => {
-                                node.admit_issue_labels_durable_in(
-                                    &request,
-                                    &session,
-                                    &mutation.command,
-                                    Default::default(),
-                                )
-                                .await
-                            }
-                            Operation::Read(_) => unreachable!("mutation branch"),
-                        }
-                    })
-                    .map(Completed::Mutation)
-                    .map_err(|error| match service {
-                        Ok(()) => error.to_string(),
-                        Err(service) => format!("{error}; service intake also refused: {service}"),
-                    })
+                        }),
+                }
             }
             Operation::Read(read) => {
                 service?;
@@ -260,6 +315,25 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             &terminal,
             cleanup.as_deref(),
         ),
+        (
+            Operation::AnchoredComment(anchored),
+            Ok(Completed::AnchoredMutation(command, (tx, terminal))),
+        ) => {
+            let resolved = Mutation {
+                principal: anchored.principal,
+                key: anchored.key.clone(),
+                command,
+                body_file: anchored.body_file.clone(),
+            };
+            finish_mutation(
+                &mut std::io::stdout().lock(),
+                &options,
+                &resolved,
+                tx,
+                &terminal,
+                cleanup.as_deref(),
+            )
+        }
         (Operation::AppendComment(mutation), Ok(Completed::Mutation((tx, terminal)))) => {
             finish_append_comment(
                 &mut std::io::stdout().lock(),
@@ -302,7 +376,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 format!("; shutdown also failed: {value}")
             });
             match operation {
-                Operation::Mutate(_) => Err(format!(
+                Operation::Mutate(_) | Operation::AnchoredComment(_) => Err(format!(
                     "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry the identical command, version and content. Do not replace the key or refresh the expected version"
                 )),
                 Operation::AppendComment(_) => Err(format!(
@@ -326,6 +400,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
 }
 enum Completed {
     Mutation((TxId, TerminalOutcome)),
+    AnchoredMutation(IssueCommand, (TxId, TerminalOutcome)),
     Read(String, u8),
 }
 fn finish_mutation(
