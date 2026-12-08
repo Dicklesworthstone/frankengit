@@ -389,9 +389,10 @@ PR metadata, and displayed review evidence. Reload the conversation explicitly t
 observe the result. Open, closed, and merged native PRs use the same discussion
 flow, subject to the server's independent read and write grants.
 
-To attach the draft to source, load a complete PR source diff and choose
-**Comment on Before lines** or **Comment on After lines** for an eligible
-nonempty text-hunk range. These controls select at most 128 lines and 64 KiB
+To attach the draft to source, load a complete PR source diff. Enter a
+one-based file line number or an inclusive range such as `15-18` beside the
+Before or After text, then choose its **Comment** button. An eligible complete
+hunk is preselected. For a larger hunk, enter a range within the displayed lines. These controls select at most 128 lines and 64 KiB
 from a blob within the 1 MiB profile. The page retains the exact PR basis and
 source coordinates and displays the selected original bytes as inert text.
 Load the conversation when needed, write the comment body, and choose

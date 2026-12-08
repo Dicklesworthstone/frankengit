@@ -50,7 +50,7 @@ export function sourceCommentFields(anchor) {
 
 // Select one complete before/after text span from a validated, snapshot-bound
 // PR diff. Candidate inspections and imported reports are not source selectors.
-export function sourceCommentSelection(diff, entryIndex, hunkIndex, side) {
+export function sourceCommentHunk(diff, entryIndex, hunkIndex, side) {
   const reply = diff?.reply;
   if (reply?.type !== 'source_diff' || reply.profile !== 'native-tree-review-v1' ||
       reply.complete !== true || reply.read_only !== true || reply.transaction_created !== false ||
@@ -62,19 +62,39 @@ export function sourceCommentSelection(diff, entryIndex, hunkIndex, side) {
   integer(entryIndex, 'source comment entry'); integer(hunkIndex, 'source comment hunk');
   const entry = diff.comparison?.entries?.[entryIndex], content = entry?.content, hunk = content?.hunks?.[hunkIndex];
   if (content?.type !== 'text' || content.algorithm !== 'Myers' || !hunk || !entry[side]) fail('Select a nonempty native text span.');
-  const bytes = unhex(hunk[`${side}_hex`], SOURCE_COMMENT_LIMITS.spanBytes), span = hunk[side === 'before' ? 'old' : 'new'];
+  const bytes = unhex(hunk[`${side}_hex`], SOURCE_COMMENT_LIMITS.blobBytes), span = hunk[side === 'before' ? 'old' : 'new'];
   const total = integer(content[`${side}_bytes`], 'source comment blob bytes', 1, SOURCE_COMMENT_LIMITS.blobBytes);
   if (!bytes.length || bytes.includes(0) || span.byte_end - span.byte_start !== bytes.length || span.byte_end > total ||
       (span.byte_end < total && bytes.at(-1) !== 10)) fail('Source comments require complete nonbinary lines.');
-  let lines = bytes.at(-1) === 10 ? 0 : 1;
-  for (const byte of bytes) if (byte === 10) lines += 1;
-  if (span.line_count !== lines) fail('Source comment bytes and line count disagree.');
-  const anchor = sourceCommentAnchor({ profile: SOURCE_COMMENT_PROFILE,
+  const offsets = [0];
+  for (let index = 0; index < bytes.length; index += 1) {
+    if (bytes[index] === 10) offsets.push(index + 1);
+  }
+  if (offsets.at(-1) !== bytes.length) offsets.push(bytes.length);
+  if (span.line_count !== offsets.length - 1) fail('Source comment bytes and line count disagree.');
+  integer(span.byte_start, 'hunk byte start', 0, total - bytes.length);
+  integer(span.line_start, 'hunk line start', 0, span.byte_start);
+  if ((span.byte_start === 0) !== (span.line_start === 0)) fail('Invalid source hunk origin.');
+  const first = span.line_start + 1, last = span.line_start + span.line_count;
+  const basis = { profile: SOURCE_COMMENT_PROFILE,
     pull_request_version: reply.pull_request.version, source_ref_hex: reply.after_ref_hex, target_ref_hex: reply.before_ref_hex,
     source_tip: reply.requested_after, target_tip: reply.requested_before, compared_base: reply.compared_before,
     comparison: reply.mode === 'merge-base' ? 'merge_base' : 'direct', path_hex: entry.path_hex,
-    side, blob: entry[side].oid, mode: entry[side].mode.toString(8), ...span }, selected.binding.format);
-  return { number: reply.pull_request.number, head: selected.head, anchor, excerpt_hex: hunk[`${side}_hex`] };
+    side, blob: entry[side].oid, mode: entry[side].mode.toString(8) };
+  const hex = hunk[`${side}_hex`];
+  return { first, last, select(start = first, end = last) {
+    integer(start, 'first selected line', first, last);
+    integer(end, 'last selected line', start, last);
+    const from = offsets[start - first], to = offsets[end - first + 1];
+    const anchor = sourceCommentAnchor({ ...basis,
+      byte_start: span.byte_start + from, byte_end: span.byte_start + to,
+      line_start: start - 1, line_count: end - start + 1 }, selected.binding.format);
+    return { number: reply.pull_request.number, head: selected.head, anchor, excerpt_hex: hex.slice(2 * from, 2 * to) };
+  } };
+}
+
+export function sourceCommentSelection(diff, entryIndex, hunkIndex, side) {
+  return sourceCommentHunk(diff, entryIndex, hunkIndex, side).select();
 }
 
 export function commentsReply(reply, number, { after = 0, limit = 20, head = null, scope = null } = {}) {

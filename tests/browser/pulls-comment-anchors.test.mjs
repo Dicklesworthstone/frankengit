@@ -164,6 +164,49 @@ test('source selection uses exact LF-delimited bytes, side identity and bounded 
   }
 });
 
+test('line picker uses absolute source lines and preserves CRLF and unterminated non-UTF-8 bytes', async () => {
+  for (const format of ['sha1', 'sha256']) {
+    const raw = sourceDiff(format), content = raw.entries[0].content;
+    for (const span of [content.hunks[0].old, content.hunks[0].new]) {
+      Object.assign(span, { byte_start: 10, byte_end: 15, line_start: 3 });
+    }
+    content.before_bytes = content.after_bytes = 15;
+    const result = await validatedDiff(raw), doc = fakeDocument(), parent = doc.createElement('div'), selected = [];
+    const { commentButtons } = renderPullDiff(doc, parent, result, { onComment: value => selected.push(value) });
+    for (const [side, button] of commentButtons.entries()) {
+      const siblings = button.parentNode.children;
+      const field = siblings[siblings.indexOf(button) - 1].children[0];
+      for (const invalid of ['3', '6', '5-4', '4.5', '4-', '4-6']) {
+        field.value = invalid; button.click();
+        assert.match(siblings[siblings.indexOf(button) + 1].textContent, /line|range/);
+        assert.equal(selected.length, side);
+      }
+      field.value = side === 0 ? '4' : '5'; button.click();
+    }
+    assert.equal(selected.length, 2);
+    assert.deepEqual(selected.map(({ anchor, excerpt_hex }) =>
+      [anchor.side, anchor.line_start, anchor.line_count, anchor.byte_start, anchor.byte_end, excerpt_hex]), [
+      ['before', 3, 1, 10, 13, '610d0a'], ['after', 4, 1, 13, 15, 'fe63'],
+    ]);
+  }
+});
+
+test('a reviewer can choose an eligible range inside a hunk exceeding the comment line limit', async () => {
+  const raw = sourceDiff('sha1', 'direct', { entries: [spanEntry('a\n'.repeat(130), 'b\n'.repeat(130), 130)] });
+  const result = await validatedDiff(raw), doc = fakeDocument(), parent = doc.createElement('div'), selected = [];
+  const { commentButtons } = renderPullDiff(doc, parent, result, { onComment: value => selected.push(value) });
+  const button = commentButtons[1], siblings = button.parentNode.children;
+  const field = siblings[siblings.indexOf(button) - 1].children[0];
+  for (const invalid of ['', '1-129']) {
+    field.value = invalid; button.click(); assert.equal(selected.length, 0);
+  }
+  field.value = '3-130'; button.click();
+  assert.equal(selected.length, 1);
+  assert.deepEqual(selected[0].anchor, anchor('sha1', { comparison: 'direct', compared_base: 'b'.repeat(40),
+    byte_start: 4, byte_end: 260, line_start: 2, line_count: 128 }));
+  assert.equal(selected[0].excerpt_hex, '620a'.repeat(128));
+});
+
 test('added and deleted source only offer their present side; binary and mode-only changes have no source action', async () => {
   for (const side of ['before', 'after']) {
     const raw = sourceDiff(), entry = raw.entries[0], absent = side === 'before' ? 'after' : 'before', span = absent === 'before' ? 'old' : 'new';

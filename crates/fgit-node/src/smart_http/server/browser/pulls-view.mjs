@@ -8,7 +8,7 @@ import { candidateMethod } from './pulls-candidate.mjs';
 import { ResolutionEditor } from './pulls-resolution-view.mjs';
 import { appendChecksPanel } from './pulls-checks.mjs';
 import { appendCheckEvidenceAccess } from './pulls-check-evidence.mjs';
-import { sourceCommentSelection } from './pulls-comments.mjs';
+import { sourceCommentHunk, SOURCE_COMMENT_LIMITS } from './pulls-comments.mjs';
 
 export const DISPLAY_BYTES = 512 * 1024;
 const DISPLAY_HUNKS = 256;
@@ -124,17 +124,31 @@ function renderComparison(doc, parent, comparison, kind, comments = null, budget
         item(doc, section, 'pre', displayBytes(bytes.slice(0, count * 2)) || '(empty byte span)');
         if (count * 2 !== bytes.length) { clipped = true; item(doc, section, 'p', 'This byte span is clipped in the display.'); }
         if (comments && count && count * 2 === bytes.length) {
-          let selection = null;
-          try { selection = sourceCommentSelection(comments.result, entryIndex, hunkIndex, label.toLowerCase()); }
-          catch { /* This span remains readable; unsupported source selections have no comment action. */ }
-          if (selection) {
-            const anchor = selection.anchor, control = element(doc, 'button',
-              `Comment on ${label} lines ${anchor.line_start + 1}–${anchor.line_start + anchor.line_count}`);
-            control.type = 'button'; control.addEventListener('click', event => {
-              event.preventDefault(); comments.onComment(structuredClone(selection));
-            });
-            section.append(control); commentButtons.push(control);
-          }
+          let source;
+          try { source = sourceCommentHunk(comments.result, entryIndex, hunkIndex, label.toLowerCase()); }
+          catch { continue; }
+          const { first, last } = source;
+          if (first === last && count > SOURCE_COMMENT_LIMITS.spanBytes) continue;
+          const whole = last - first + 1 <= SOURCE_COMMENT_LIMITS.lines && count <= SOURCE_COMMENT_LIMITS.spanBytes;
+          const rangeLabel = element(doc, 'label', `${label} line or range (${first}–${last}) `);
+          const range = element(doc, 'input');
+          range.type = 'text'; range.maxLength = 32;
+          range.value = whole ? (first === last ? String(first) : `${first}-${last}`) : '';
+          rangeLabel.append(range);
+          const control = element(doc, 'button', whole ? `Comment on ${label} lines ${first}–${last}` : `Comment on ${label} lines`);
+          const error = element(doc, 'span');
+          error.setAttribute('role', 'status');
+          range.addEventListener('input', () => { error.textContent = ''; control.textContent = `Comment on ${label} lines`; });
+          control.type = 'button'; control.addEventListener('click', event => {
+            event.preventDefault();
+            const match = /^([1-9][0-9]*)(?:-([1-9][0-9]*))?$/.exec(range.value.trim());
+            try {
+              if (!match) fail('Enter a line number or an inclusive range, such as 4-6.');
+              const selection = source.select(Number(match[1]), Number(match[2] ?? match[1]));
+              error.textContent = ''; comments.onComment(selection);
+            } catch (cause) { error.textContent = cause.message; }
+          });
+          section.append(rangeLabel, control, error); commentButtons.push(control);
         }
       }
     }
@@ -547,7 +561,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       const diffPanel = element(doc, 'section'), diffOutput = element(doc, 'div');
       item(doc, diffPanel, 'h3', 'Compare recorded PR changes');
       item(doc, diffPanel, 'p', 'Inspect changed paths without preparing a merge candidate. Both Git-read and PR-read grants are required. Reads keep this exact snapshot and both recorded tips; a stale snapshot must be reloaded explicitly.');
-      item(doc, diffPanel, 'p', 'Choose a Before or After text block to attach a source comment. Blocks must contain 1–128 complete lines and at most 64 KiB; clipped or non-text blocks have no source-comment button.');
+      item(doc, diffPanel, 'p', 'Enter a line number or an inclusive range on the Before or After side to attach a source comment. Select up to 128 complete lines and 64 KiB from a fully displayed text block.');
       let lastDiff = null;
       const compareButtons = [];
       const exportDiff = button(diffPanel, 'Download full diff JSON', () => run('export', async () => {
