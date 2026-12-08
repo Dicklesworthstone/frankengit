@@ -16,6 +16,7 @@ const USAGE: &str =
   [--expected-incarnation <id>] [--ref-hex]
   [--source-ref-hex <hex> instead of --source-ref]
   [--workflow-hex <hex> instead of --workflow] [--input-hex <hex> instead of --input]
+  [workflow execution budget options from fg workflow run --help]
   [--artifact-root <absolute-private-directory>]
   [--artifact-logs] [--artifact <workflow:job:output> ...]
   [--artifact-hex <workflow-path-hex:job:output-path-hex> ...]
@@ -188,6 +189,32 @@ mod tests {
             "--merge-base".into(),
             "d".repeat(format.digest_len() * 2),
         ]
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn merge_and_squash_candidates_keep_selected_execution_budgets() {
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            for method in ["merge-commit", "squash"] {
+                let mut input = args(format);
+                input.extend([
+                    "--method".into(),
+                    method.into(),
+                    "--workflow-step-timeout-secs".into(),
+                    "700".into(),
+                    "--workflow-run-timeout-secs".into(),
+                    "1400".into(),
+                    "--workflow-stream-bytes".into(),
+                    "1048576".into(),
+                    "--workflow-total-output-bytes".into(),
+                    "8388608".into(),
+                ]);
+                let (options, _, _) = parse(&input).unwrap();
+                assert_eq!(options.limits.step_timeout.as_secs(), 700);
+                assert_eq!(options.limits.run_timeout.as_secs(), 1400);
+                assert_eq!(options.limits.stream_bytes, 1024 * 1024);
+                assert_eq!(options.limits.total_output_bytes, 8 * 1024 * 1024);
+            }
+        }
     }
     #[test]
     fn exact_merge_coordinates_and_byte_refs_parse_without_io_in_both_formats() {

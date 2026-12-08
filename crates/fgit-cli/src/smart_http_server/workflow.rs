@@ -52,6 +52,7 @@ pub(super) fn parse(
     }
     .map_err(|error| error.to_string())?;
     let interval = Duration::from_millis(number(flags, "--workflow-interval-ms", 1000, 60000)?);
+    let limits = crate::workflow_limits::parse(flags)?;
     let mut config = WorkflowWatchConfig::try_new(
         format,
         reference,
@@ -65,6 +66,7 @@ pub(super) fn parse(
             .map_err(std::io::Error::other)?;
         config.with_attempt_timeout(Duration::from_secs(seconds))
     })
+    .and_then(|config| config.with_limits(limits))
     .map_err(|error| error.to_string())?;
 
     if flags.contains_key("--workflow-ordered-branch-updates") {
@@ -289,6 +291,7 @@ mod tests {
 
     mod artifacts;
     mod collection;
+    mod limits;
     mod rebase;
     mod refresh;
 

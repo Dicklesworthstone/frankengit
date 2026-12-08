@@ -35,7 +35,9 @@ fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --workflow-ref refs/heads/main --workflow-dir ci \
   --workflow-input ci --workflow-input src \
   --workflow-run-parent /private/workflow-runs \
-  --workflow-interval-ms 1000 --workflow-attempt-timeout-secs 300 \
+  --workflow-interval-ms 1000 --workflow-attempt-timeout-secs 900 \
+  --workflow-step-timeout-secs 300 --workflow-run-timeout-secs 600 \
+  --workflow-stream-bytes 1048576 --workflow-total-output-bytes 8388608 \
   --workflow-publish-checks --workflow-principal PUBLISHER \
   --allow-pulls --allow-receive
 ```
@@ -51,8 +53,19 @@ optional check publication.
 The polling interval accepts 10–60000 milliseconds and defaults to 1000. Each
 attempt accepts a 1–3600 second deadline and defaults to 300. Pending publication,
 one source poll and its resulting publication share that finite request; an
-active attempt never renews its budget. Existing per-step, per-run and output
-limits continue to apply.
+active attempt never renews its budget.
+
+The four workflow execution options shown above select the native per-step,
+per-run, per-stream, and cumulative-output limits. Their defaults remain 60
+seconds, 600 seconds, 256 KiB, and 16 MiB respectively. See
+[operator budget ranges](NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits)
+for exact bounds and all supported command surfaces. The complete profile is
+validated before opening the service. These options require the full explicit
+workflow service configuration, and cannot enable execution on their own.
+They do not grant a publisher, queue landing authority, or an HTTP capability.
+A shorter attempt deadline, remaining service lifetime, or YAML deadline still
+wins over a larger execution cap. Saved pending execution retains its original
+profile and recovery identity.
 
 The CLI requires `--continuous --stop-file` so its signal and file controls own
 execution drain. Create the regular stop file or send SIGTERM/SIGINT to stop the

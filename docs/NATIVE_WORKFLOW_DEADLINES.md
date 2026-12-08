@@ -1,4 +1,4 @@
-# Native workflow job and step deadlines
+# Native workflow time and output budgets
 
 Trusted workflows accept `timeout-minutes` on a job or a `run` step. Each value
 is a literal decimal integer from **1 through 60**. It is an additional ceiling
@@ -31,6 +31,88 @@ above still gets at most 60 seconds. An operator-selected profile must already
 permit longer execution for a larger YAML cap to have any effect. The trusted
 coordinator also intersects its configured time and runner-resource ceilings
 before calling the workflow interpreter.
+
+## Selecting operator limits
+
+The native execution commands accept the same four options:
+
+| Option | Default | Accepted range |
+| --- | --- | --- |
+| `--workflow-step-timeout-secs` | `60` | `1`–`3600`, no greater than the selected run limit |
+| `--workflow-run-timeout-secs` | `600` | `1`–`3600` |
+| `--workflow-stream-bytes` | `262144` (256 KiB) | `1`–`2097152` (2 MiB) |
+| `--workflow-total-output-bytes` | `16777216` (16 MiB) | `2`–`16777216` (16 MiB) |
+
+These options work with `fg workflow run`, `run-candidate`,
+`run-merge-candidate`, `run-rebase-candidate`, `dispatch`,
+`dispatch-merge-candidate`, and both finite and continuous `watch`. The
+HTTP-owned workflow service accepts the same names with its existing explicit
+service configuration. Direct execution, candidate execution, dispatch,
+artifact-enabled execution, and every watched source receive the selected
+native profile.
+
+For example, allow a five-minute command within a fifteen-minute workflow:
+
+```sh
+fg --timeout-secs 1200 workflow run NODE TENANT REPOSITORY refs/heads/main \
+  --trusted-local --workflow ci/build.yml --input ci --input src \
+  --run-parent /private/workflow-runs \
+  --run-id 00112233445566778899aabbccddeeff00 \
+  --workflow-step-timeout-secs 300 --workflow-run-timeout-secs 900 \
+  --workflow-stream-bytes 1048576 --workflow-total-output-bytes 8388608
+```
+
+The run parent must satisfy the existing private-directory requirements, and
+the example run ID must be replaced with an unused ID for a new execution.
+The explicit global command deadline in this example covers source selection,
+execution, and the rest of the command. The selected workflow profile allows
+five minutes per step, fifteen minutes for the workflow, 1 MiB per captured
+stream, and 8 MiB of cumulative retained output.
+
+Values are canonical positive decimal integers: leading zeros, signs,
+whitespace, fractions, unit suffixes, overflow, duplicates, and missing values
+refuse during argument parsing. Omitted options keep their native defaults.
+The complete resulting profile is validated before repository access. For
+example, a step cap of `900` also requires a run cap of at least `900`; leaving
+the default run cap of `600` refuses instead of silently changing either value.
+
+### Workflow limits and outer request limits
+
+An execution limit and an outer request deadline are separate ceilings. Raising
+a workflow cap cannot extend an already shorter command request, caller
+cancellation, or a watch/service attempt:
+
+- A leading `fg --timeout-secs N` governs the whole foreground command or
+  explicitly bounded service lifetime.
+- Continuous `workflow watch` uses `--attempt-timeout-secs N` for each owned
+  poll, execution, and publication attempt; its default is 300 seconds.
+- `serve-http` uses `--workflow-attempt-timeout-secs N` for the corresponding
+  controller attempt; its default is also 300 seconds.
+- YAML job and step `timeout-minutes` values can further shorten execution.
+
+For a continuous watcher to use a nine-hundred-second workflow profile, select
+an attempt timeout large enough for that execution and its other owned work.
+When an outer request has less time remaining, its deadline still wins. A
+running attempt never receives a renewed budget between stages.
+
+### Output accounting and saved profiles
+
+`--workflow-stream-bytes` bounds one captured stdout or stderr stream.
+`--workflow-total-output-bytes` bounds cumulative retained output across jobs
+and steps, including native output-value capture and exports under their
+existing accounting rules. Matrix variants share that allowance. A directory
+dispatch shares one run deadline and one total-output allowance across all
+selected child workflows; starting another child does not reset either budget.
+The outer dispatch request and cumulative artifact delivery/capture budgets
+remain independent. These options do not create OS disk quotas or change
+artifact storage limits.
+
+The selected execution profile is retained in reports and trusted check
+evidence. It also participates in existing watch prestart and collection
+configuration identities. Recovery continues from the exact saved observation;
+changing command options does not revise that evidence or permit rerunning an
+occupied attempt. A retained execution binding may refuse a restart with a
+different profile. Reconcile pending custody using the original configuration.
 
 ## Budget meaning
 

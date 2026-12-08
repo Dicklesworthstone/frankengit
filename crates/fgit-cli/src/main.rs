@@ -42,6 +42,7 @@ mod verify_read;
 mod verify_ref;
 mod webhook_commands;
 mod workflow_command;
+mod workflow_limits;
 mod workflow_merge_watch;
 #[cfg(target_os = "linux")]
 mod workspace;

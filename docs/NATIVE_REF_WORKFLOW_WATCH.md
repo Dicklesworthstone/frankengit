@@ -145,6 +145,16 @@ capture/input flags match `fg workflow dispatch`. The global leading
 idle waits; no poll resets that request budget. Defaults are one poll, 1000 ms
 between polls, the native workflow limits, and the configured command deadline.
 
+Use `--workflow-step-timeout-secs`, `--workflow-run-timeout-secs`,
+`--workflow-stream-bytes`, and `--workflow-total-output-bytes` to select the
+execution profile for each dispatched workflow. The same options work in finite
+and continuous mode, including PR source and merge candidates, merge queues,
+ordered branch changes, and artifact-enabled attempts. Exact ranges and the
+relationship to the outer attempt deadline are documented in
+[native workflow budgets](NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits).
+The selected values are part of retained execution configuration; they cannot
+rewrite a saved result or silently change a pending attempt after restart.
+
 ### Ordered branch execution after a restart
 
 Add `--ordered-branch-updates` to a trusted local branch watch or to one

@@ -25,6 +25,8 @@ const USAGE: &str =
   [--refresh-queue-head --refresh-principal <id>]
   [--continuous --stop-file <initially-absent-path> [--attempt-timeout-secs <1..3600>]]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
+  [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+  [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
   [--artifact-root <absolute-private-directory>] [--artifact-logs]
   Artifact capture/input flags have the same meaning as workflow dispatch.
   --artifact-logs retains bounded raw step stdout/stderr, including failed-step
@@ -37,6 +39,8 @@ Each attempt (pending publication, one poll, and resulting publication) has a
 fresh finite deadline: 300 seconds by default, or --attempt-timeout-secs.
 An explicit global --timeout-secs still bounds the WHOLE service, including idle
 waits, and caps each attempt's remaining time. No live attempt renews its budget.
+The four workflow budget options set inner execution caps; attempt and command
+deadlines can only shorten them. Saved event custody binds these exact limits.
 Create the initially absent regular stop file, or send SIGTERM/SIGINT, to drain.
 The stop file is never removed. A failed stop-file observation also stops work.
 Continuous readiness is emitted before polling; an idle operator stop exits 0.
@@ -647,7 +651,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                         merge,
                     )
@@ -662,7 +666,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                         merge,
                     )
@@ -676,7 +680,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -689,7 +693,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -701,7 +705,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -713,7 +717,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await

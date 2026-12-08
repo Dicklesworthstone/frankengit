@@ -55,6 +55,8 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    --workflow-input <repository-path> [--workflow-input <repository-path> ...]
    --workflow-run-parent <absolute-private-directory>
    [--workflow-interval-ms <10..60000>] [--workflow-attempt-timeout-secs <1..3600>]
+   [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+   [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
    [--workflow-ordered-branch-updates [--workflow-allow-ancestor-checks]]
    [--workflow-publish-checks --workflow-principal <id>]
    [--workflow-land-queue-head --workflow-landing-principal <id>]
@@ -112,6 +114,12 @@ by default. Use --workflow-ref-hex for exact branch or tag bytes instead of
 --workflow-ref. --workflow-publish-checks and --workflow-principal require an explicit
 --expected-incarnation. Workflow file/log capture requires --artifact-root. Readiness
 follows exclusive workflow custody; execution begins after readiness is flushed.
+Execution defaults to 60 seconds per step, 600 seconds per workflow, 262144 bytes
+per captured stream, and 16777216 bytes of total execution output. The four
+workflow execution-limit options select finite operator caps; step time may not
+exceed workflow time. The separate attempt deadline, request cancellation, and
+committed job/step timeout-minutes may stop work sooner. Longer runs also need
+an appropriate --workflow-attempt-timeout-secs; no execution option extends it.
 --workflow-ordered-branch-updates replays reachable branch changes after settlement.
 It accepts a plain branch, one explicit --workflow-pull-request source head, or
 source heads discovered by --workflow-pull-requests. Merge candidates and queues
@@ -554,6 +562,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--workflow-max-artifact-input-total-mib"
             )
             && crate::workflow_merge_watch::server_option(name).is_none()
+            && !crate::workflow_limits::is_option(name)
         {
             return Err("unknown serve-http option".into());
         }

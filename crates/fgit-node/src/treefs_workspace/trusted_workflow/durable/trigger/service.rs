@@ -384,6 +384,12 @@ impl WorkflowWatchConfig {
     pub const fn attempt_timeout(&self) -> Duration {
         self.attempt_timeout.duration()
     }
+    /// Native execution caps. The enclosing attempt deadline and cancellation
+    /// remain independent and can stop a run before these ceilings are reached.
+    #[must_use]
+    pub const fn limits(&self) -> WorkflowLimits {
+        self.limits
+    }
     #[must_use]
     pub const fn publisher(&self) -> Option<PrincipalId> {
         self.publisher

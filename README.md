@@ -338,6 +338,18 @@ shares the evaluator and preserves the decisions in recoverable check evidence.
 See [native workflow conditions](docs/NATIVE_WORKFLOW_CONDITIONS.md) for the
 accepted syntax, default success gate, empty-value behavior, and recovery rules.
 
+### Configure native workflow execution budgets
+
+Workflow commands and the HTTP-owned workflow service accept explicit step and
+run durations through `--workflow-step-timeout-secs` and
+`--workflow-run-timeout-secs`, plus `--workflow-stream-bytes` and
+`--workflow-total-output-bytes` for retained output. This lets an operator admit
+longer build and test commands within finite native bounds. Direct runs,
+candidate workflows, dispatch, and continuous watchers share the profile;
+shorter request and YAML deadlines still apply. See
+[workflow budgets](docs/NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits)
+for defaults, exact ranges, an example, and recovery behavior.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

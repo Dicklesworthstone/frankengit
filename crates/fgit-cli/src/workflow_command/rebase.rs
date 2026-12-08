@@ -16,6 +16,7 @@ const USAGE: &str = "usage: fg workflow run-rebase-candidate <storage-root> <ten
   [--expected-incarnation <id>] [--ref-hex]
   [--source-ref-hex <hex> instead of --source-ref]
   [--workflow-hex <hex> instead of --workflow] [--input-hex <hex> instead of --input]
+  [workflow execution budget options from fg workflow run --help]
   [artifact capture/input options from fg workflow run --help]
 
 Execute the final tree and scripts of an already prepared linear rebase series.
@@ -121,6 +122,29 @@ mod tests {
             args.extend([flag.into(), value]);
         }
         args
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn rebase_candidates_keep_selected_execution_budgets() {
+        for format in ["sha1", "sha256"] {
+            let mut input = args(format);
+            input.extend([
+                "--workflow-step-timeout-secs".into(),
+                "750".into(),
+                "--workflow-run-timeout-secs".into(),
+                "1500".into(),
+                "--workflow-stream-bytes".into(),
+                "1048576".into(),
+                "--workflow-total-output-bytes".into(),
+                "8388608".into(),
+            ]);
+            let (options, _) = parse(&input).unwrap();
+            assert_eq!(options.limits.step_timeout.as_secs(), 750);
+            assert_eq!(options.limits.run_timeout.as_secs(), 1500);
+            assert_eq!(options.limits.stream_bytes, 1024 * 1024);
+            assert_eq!(options.limits.total_output_bytes, 8 * 1024 * 1024);
+        }
     }
 
     #[test]

@@ -59,6 +59,51 @@ fn queue_args() -> Vec<String> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn finite_and_continuous_watch_profiles_preserve_inner_budgets_and_outer_deadlines() {
+    let mut tag = args();
+    tag[4] = "refs/tags/v1".into();
+    let mut pull = args();
+    pull.extend(["--pull-request".into(), "7".into()]);
+    let mut ordered = args();
+    ordered.push("--ordered-branch-updates".into());
+    for base in [args(), tag, pull, ordered, merge_args(), queue_args()] {
+        for continuous in [false, true] {
+            let mut input = base.clone();
+            if continuous {
+                input.extend([
+                    "--continuous".into(),
+                    "--stop-file".into(),
+                    "/private/workflow.stop".into(),
+                    "--attempt-timeout-secs".into(),
+                    "35".into(),
+                ]);
+            }
+            input.extend([
+                "--workflow-step-timeout-secs".into(),
+                "900".into(),
+                "--workflow-run-timeout-secs".into(),
+                "1800".into(),
+                "--workflow-stream-bytes".into(),
+                "1048576".into(),
+                "--workflow-total-output-bytes".into(),
+                "8388608".into(),
+            ]);
+            let parsed = options(&input).unwrap();
+            assert_eq!(parsed.execution.limits.step_timeout.as_secs(), 900);
+            assert_eq!(parsed.execution.limits.run_timeout.as_secs(), 1800);
+            assert_eq!(parsed.execution.limits.stream_bytes, 1024 * 1024);
+            assert_eq!(parsed.execution.limits.total_output_bytes, 8 * 1024 * 1024);
+            if continuous {
+                assert_eq!(parsed.attempt_timeout, Duration::from_secs(35));
+            }
+            input.extend(["--workflow-stream-bytes".into(), "1048576".into()]);
+            assert!(options(&input).is_err());
+        }
+    }
+}
+
+#[test]
 fn queue_watch_selects_target_and_current_head_without_implicit_check_publication() {
     let mut input = queue_args();
     let parsed = options(&input).unwrap();
