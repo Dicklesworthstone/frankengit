@@ -10,7 +10,8 @@ const USAGE = `Usage:
     --tenant HEX --repository-id HEX --principal HEX --object-format sha1|sha256
     --recovery-directory /new/private/recovery-directory
     [--attestation DSSE --trust-key PEM --source-repository OWNER/REPO --minimum-sequence N]
-    [--max-input-mib 1..128] [--expect-sha256 HEX] [--expect-ref REF=OID | --expect-ref-hex HEX=OID] [--exact-refs]
+    [--max-input-mib N] [--file-backed [--max-expanded-mib N] [--max-blob-mib N]]
+    [--expect-sha256 HEX] [--expect-ref REF=OID | --expect-ref-hex HEX=OID] [--exact-refs]
   node scripts/import_git_bundle_native.mjs status /recovery-directory --trusted-local
     --fg /absolute/path/to/fg [--intent-sha256 HEX]
   node scripts/import_git_bundle_native.mjs retry /recovery-directory --trusted-local
@@ -21,7 +22,11 @@ Import restores portable Git SOURCE into an already initialized node through
 native verification and one atomic absent-ref import. It never initializes,
 replaces, force-updates or restores forge/capsule state. The native executable
 is explicitly operator-trusted; no shell, upstream Git or decoder fallback.
-The buffered input limit defaults to 16 MiB and accepts 1..128 MiB with at most ${NATIVE_SOURCE_IMPORT_MAX_REFS} direct references.
+The input limit defaults to 16 MiB and accepts 1..128 MiB in buffered mode.
+Use --file-backed to stream a full bundle into durable recovery custody. Its
+input, expanded-data and single-blob limits default to 16, 128 and 32 MiB
+respectively. Each accepts 1..16384 MiB. Retry uses the saved limits.
+Both profiles accept up to ${NATIVE_SOURCE_IMPORT_MAX_REFS} direct references.
 Independent 1 MiB argument and saved-intent limits also apply.
 
 Before submission, an exclusive owner-only recovery directory retains and syncs
@@ -35,7 +40,7 @@ Exit 0: committed; 3: canonical refusal; 4: unknown/nonterminal; 2: error.
 An error after submission can still mean the import committed. Use status.
 `;
 // Action/path plus every fixed import option, including the complete approval group.
-const MAX_ARGUMENTS = 32 + 2 * NATIVE_SOURCE_IMPORT_MAX_REFS;
+const MAX_ARGUMENTS = 37 + 2 * NATIVE_SOURCE_IMPORT_MAX_REFS;
 export function parseImportArguments(args) {
   if (args.length < 2 || args.length > MAX_ARGUMENTS || args.some(arg => arg.length > 8300 || arg.includes('\0'))
     || args.reduce((n, arg) => n + Buffer.byteLength(arg), 0) > 1024 * 1024) throw new Error('invalid_import_arguments');
@@ -44,24 +49,28 @@ export function parseImportArguments(args) {
   const options = {}, expected = {}, approval = {}, seen = new Set();
   const common = { '--fg': 'fg', '--timeout-secs': 'timeoutMs' };
   const initial = { '--storage': 'storage', '--tenant': 'tenant', '--repository-id': 'repository',
-    '--principal': 'principal', '--object-format': 'format', '--recovery-directory': 'recovery', '--max-input-mib': 'maxInputMiB' };
+    '--principal': 'principal', '--object-format': 'format', '--recovery-directory': 'recovery' };
+  const limits = { '--max-input-mib': ['maxInputMiB', 'native_input_limit'],
+    '--max-expanded-mib': ['maxExpandedMiB', 'native_expanded_limit'], '--max-blob-mib': ['maxBlobMiB', 'native_blob_limit'] };
   const signed = { '--attestation': 'envelope', '--trust-key': 'key', '--source-repository': 'repository', '--minimum-sequence': 'minimum_sequence' };
   for (let at = 2; at < args.length; at++) {
     const flag = args[at];
     if (!['--expect-ref', '--expect-ref-hex'].includes(flag) && seen.has(flag)) throw new Error('duplicate_import_option');
     seen.add(flag);
     if (flag === '--trusted-local') { options.trustedLocal = true; continue; }
+    if (action === 'import' && flag === '--file-backed') { options.fileBacked = true; continue; }
     if (action === 'import' && flag === '--exact-refs') { expected.exact_refs = true; continue; }
     const allowed = Object.hasOwn(common, flag) || (action === 'import'
-      ? Object.hasOwn(initial, flag) || Object.hasOwn(signed, flag) || ['--expect-sha256', '--expect-ref', '--expect-ref-hex'].includes(flag)
+      ? Object.hasOwn(initial, flag) || Object.hasOwn(limits, flag) || Object.hasOwn(signed, flag) || ['--expect-sha256', '--expect-ref', '--expect-ref-hex'].includes(flag)
       : flag === '--intent-sha256');
     if (!allowed) throw new Error('unknown_import_option');
     const value = args[++at];
     if (!value || value.startsWith('--')) throw new Error('missing_import_option_value');
     if (Object.hasOwn(signed, flag)) approval[signed[flag]] = value;
-    else if (flag === '--max-input-mib') {
-      if (!/^[1-9][0-9]{0,2}$/.test(value) || Number(value) > 128) throw new Error('native_input_limit');
-      options.maxInputMiB = Number(value);
+    else if (Object.hasOwn(limits, flag)) {
+      const [name, error] = limits[flag];
+      if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 16384) throw new Error(error);
+      options[name] = Number(value);
     } else if (flag === '--timeout-secs') {
       if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 3600) throw new Error('invalid_import_timeout');
       options.timeoutMs = Number(value) * 1000;
@@ -77,6 +86,8 @@ export function parseImportArguments(args) {
     } else options[common[flag] ?? initial[flag]] = value;
   }
   if (action === 'import') {
+    if (!options.fileBacked && (options.maxExpandedMiB !== undefined || options.maxBlobMiB !== undefined)) throw new Error('native_file_backed_required');
+    if (!options.fileBacked && options.maxInputMiB > 128) throw new Error('native_input_limit');
     options.expected = expected;
     if (Object.keys(approval).length) {
       if (Object.keys(approval).length !== 4) throw new Error('complete_import_approval_required');

@@ -37,14 +37,47 @@ When the verified pack exceeds 64 MiB, submission and retry pass the selected
 input limit to `fg bundle import --file-backed`. Smaller packs continue to use
 the buffered receive path. The operator still holds the source bytes
 in memory, and both profiles use the same pinned snapshot, key and authority decision.
-The direct reference ceiling is 4096, matching native direct-ref admission,
-and expanded content retains its independent 128 MiB profile. Initial verification,
+The direct reference ceiling is 4096, matching native direct-ref admission.
+Buffered imports have an independent 128 MiB expanded-content ceiling. Initial verification,
 saved-intent recovery and explicit retry use that same reference ceiling.
 The independent 1 MiB total CLI-argument and saved-intent limits remain in force;
 long ref names or extensive identity pins can reach a byte limit before the
 count ceiling. Native bundle/header, verification-report and admission-envelope
 byte bounds also remain enforced. Parent and child allocations both matter for
 provisioning.
+
+## Restore a large or highly compressed Git bundle
+
+Choose `--file-backed` on the initial import. The operator streams the source in
+bounded chunks, verifies a private snapshot with native `fg`, and retains the
+verified bytes in the recovery directory. The same profile works for a small
+pack whose Git objects expand to several GiB.
+
+```sh
+node scripts/import_git_bundle_native.mjs import ./backup.bundle \
+  --trusted-local --fg "$FG" --storage "$NODE_STORAGE" \
+  --tenant "$TENANT" --repository-id "$REPOSITORY" --principal "$PRINCIPAL" \
+  --object-format sha256 --recovery-directory "$RECOVERY" \
+  --file-backed --max-input-mib 1024 --max-expanded-mib 6144 --max-blob-mib 512 \
+  --expect-sha256 "$KNOWN_BUNDLE_SHA256" --timeout-secs 900
+```
+
+| Option | Default | What it bounds |
+| --- | --- | --- |
+| `--max-input-mib` | 16 MiB | Complete source bundle |
+| `--max-expanded-mib` | 128 MiB | Total expanded object data |
+| `--max-blob-mib` | 32 MiB | Individual streamed blobs and blob delta bases or results |
+
+Each limit accepts 1 through 16,384 MiB in this profile. Size the limits from
+the compressed input and its contents independently. Allow disk space for the
+recovery copy, the verifier's temporary snapshot, native verification scratch
+and destination staging. Native object-count, ref, metadata and work bounds also apply.
+
+The version 4 intent records all three limits, the file-backed profile and any
+signed source approval. A pending retry verifies the retained bundle under those
+same limits and submits with the original key. A terminal outcome remains
+readable after the bundle is removed. Use the ordinary `status` and `retry`
+commands below.
 
 ## Responsibility before publication
 
@@ -135,7 +168,7 @@ that decision and reports `node_closed:false`; its command exit remains an error
 
 ```sh
 node --test tests/operator/native-import-receipt.test.mjs \
-  tests/operator/native-source-import.test.mjs
+  tests/operator/native-source-import.test.mjs tests/operator/native-source-import-file.test.mjs
 FG_NATIVE_BIN="$PWD/target/release/fg" \
   node --test tests/operator/native-source-import.test.mjs
 ```
@@ -182,8 +215,10 @@ full-width positive-u64 sequence floor, validity period, and exact bytes before
 any native verifier/admission is invoked. A valid signature never skips native
 Git content checks or independently supplied artifact/reference constraints.
 
-Signed intents use version 2 and retain immutable copies of the exact approval
-and public key plus their SHA-256 digests and original trust policy. Unsigned
+Signed intents retain immutable copies of the exact approval and public key,
+their SHA-256 digests and the original trust policy. The default buffered profile
+uses version 2 for signed imports, a custom buffered input bound uses version 3,
+and the explicit file-backed profile uses version 4. Unsigned
 version-1 intents remain readable without migration. An unresolved signed retry
 must reauthenticate those retained bytes under that same policy; it cannot select
 another key, lower the floor, use replacement source paths, or fall back to
