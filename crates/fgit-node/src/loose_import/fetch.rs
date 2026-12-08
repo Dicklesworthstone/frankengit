@@ -27,6 +27,22 @@ pub enum LocalGitFetchUpdatePolicy {
     /// Fast-forward present sources. Remove an explicitly mapped tracking ref
     /// only for an absent source branch and an exact destination old ID.
     PruneMissingTrackingRefs,
+    /// Allow present mapped refs to be rewritten and prune missing tracking
+    /// refs under the same exact leases in one atomic decision.
+    AllowRewritesAndPrune,
+}
+
+impl LocalGitFetchUpdatePolicy {
+    pub(super) const fn permits_rewrites(self) -> bool {
+        matches!(self, Self::AllowRewrites | Self::AllowRewritesAndPrune)
+    }
+
+    const fn permits_prune(self) -> bool {
+        matches!(
+            self,
+            Self::PruneMissingTrackingRefs | Self::AllowRewritesAndPrune
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,7 +189,7 @@ pub(super) fn select_with_policy(
     for mapping in mappings {
         checkpoint(live)?;
         let Some(target) = lookup(&mapping.source) else {
-            if policy != LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs {
+            if !policy.permits_prune() {
                 return Err(Refusal::SourceMissing);
             }
             if !mapping.source.as_bytes().starts_with(b"refs/heads/")
@@ -190,7 +206,7 @@ pub(super) fn select_with_policy(
         }
         if mapping.destination.as_bytes().starts_with(b"refs/tags/")
             && mapping.expected_old.is_some_and(|old| old != target)
-            && policy != LocalGitFetchUpdatePolicy::AllowRewrites
+            && !policy.permits_rewrites()
         {
             return Err(Refusal::TagChanged);
         }
@@ -275,9 +291,7 @@ pub(super) fn require_updates<'m, E>(
             if !mapping.destination.as_bytes().starts_with(b"refs/tags/") {
                 return Err(Refusal::DestinationNamespace.into());
             }
-            if mapping.expected_old.is_some_and(|old| old != target)
-                && policy != LocalGitFetchUpdatePolicy::AllowRewrites
-            {
+            if mapping.expected_old.is_some_and(|old| old != target) && !policy.permits_rewrites() {
                 return Err(Refusal::TagChanged.into());
             }
             continue;
@@ -312,7 +326,7 @@ pub(super) fn require_updates<'m, E>(
             // Validate the root kind even on create and equal-tip reassertion.
             if mapping.expected_old.is_none()
                 || mapping.expected_old == Some(identity)
-                || policy == LocalGitFetchUpdatePolicy::AllowRewrites
+                || policy.permits_rewrites()
             {
                 found = true;
                 break;

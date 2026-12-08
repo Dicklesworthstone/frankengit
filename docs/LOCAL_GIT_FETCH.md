@@ -95,7 +95,11 @@ inventory after verifying the selected objects. A present source follows the
 ordinary fast-forward rules. Include additional mappings to publish their
 updates and the deletion in one transaction. A stale destination tip refuses
 the whole transaction. Initial import and mapped fetch without `--prune`
-retain all tracking refs. Use separate requests for pruning and forced rewrites.
+retain all tracking refs. Use `--force --prune` when a single upstream refresh includes both a
+rewritten branch and a deleted branch. Supply explicit mappings and the old
+destination ID for each existing ref. The rewrite and deletion commit in the
+same transaction. Only present source mappings request force. A missing branch
+can still delete only its explicitly mapped tracking ref at the leased old ID.
 
 ## Ancestry and publication
 
@@ -118,17 +122,18 @@ fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-rewrite "
   --map refs/heads/main refs/remotes/origin/main "$old_tip" --force --json
 ```
 
-This permits non-fast-forward branch updates and tag replacement for every
-mapping in the request. It still requires the complete selected object graph,
+This permits non-fast-forward branch updates and tag replacement for each
+present source mapping. It still requires the complete selected object graph,
 commit targets for branch destinations, exact old IDs, current hidden-ref
 authorization and protected-branch policy. A stale old ID refuses the entire
 atomic request, including companion mappings. Force never refreshes an old ID
 or grants a policy exception. `--force` without a mapping is invalid.
 
-The force flag is part of the canonical request identity even when every ref
-command would also be valid without it. Retain the same flag when retrying an
-operation. Switching it under an already sealed key is a different request and
-is refused; use a new key only after resolving the original operation.
+The force bit on each present source mapping is part of canonical request
+identity even when that update would also be valid without it. A prune-only
+batch has ordinary delete commands under either flag combination. Retain the
+same flags when retrying. Changing a sealed update’s force bit under the
+original key is refused.
 
 ### Verification and admission
 

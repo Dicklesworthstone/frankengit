@@ -20,7 +20,7 @@ const USAGE: &str = "usage: fg import <storage-root> <tenant-id-hex> <repository
   [--expected-incarnation <id>] [--timeout-secs <positive-integer>] [--max-expanded-mib <1..16384>] [--json]\n\
   [--map <source-ref> <destination-ref> <absent|exact-old-oid>] ...\n\
   [--map-hex <source-ref-hex> <destination-ref-hex> <absent|exact-old-oid>] ...\n\
-  [--force | --prune (mapped fetch only)]\n\
+  [--force] [--prune] (mapped fetch only)\n\
 Without mappings, import all source refs into absent same-name destinations.\n\
 A mapping source can also be HEAD, including a detached checkout.\n\
 With mappings, fetch only selected refs atomically: branches and remote-tracking\n\
@@ -158,8 +158,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             _ => return Err(format!("unknown or duplicate import option {flag:?}")),
         }
     }
-    if options.prune && (options.force || options.mappings.is_empty()) {
-        return Err("--prune requires explicit mappings and is incompatible with --force".into());
+    if options.prune && options.mappings.is_empty() {
+        return Err("--prune requires explicit mappings".into());
     }
     if options.force && options.mappings.is_empty() {
         return Err(

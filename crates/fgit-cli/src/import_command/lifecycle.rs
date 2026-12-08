@@ -77,12 +77,11 @@ pub(super) fn execute(
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
         let admission = if !options.mappings.is_empty() {
-            let policy = if options.prune {
-                LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs
-            } else if options.force {
-                LocalGitFetchUpdatePolicy::AllowRewrites
-            } else {
-                LocalGitFetchUpdatePolicy::FastForwardOnly
+            let policy = match (options.force, options.prune) {
+                (false, false) => LocalGitFetchUpdatePolicy::FastForwardOnly,
+                (true, false) => LocalGitFetchUpdatePolicy::AllowRewrites,
+                (false, true) => LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs,
+                (true, true) => LocalGitFetchUpdatePolicy::AllowRewritesAndPrune,
             };
             node.runtime()
                 .block_on(node.fetch_loose_git_directory_with_policy_durable_in(

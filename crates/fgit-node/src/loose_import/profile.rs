@@ -178,11 +178,12 @@ impl OneNode {
     /// Current protection, hidden-ref policy and every independently supplied
     /// expected-old tip still govern the one atomic canonical decision.
     ///
-    /// The explicit rewrite request is bound into every canonical force bit,
+    /// The explicit rewrite request is bound into each non-delete command’s force bit,
     /// so changing it under an existing key cannot alias the original request.
     /// `PruneMissingTrackingRefs` retains fast-forward rules for present
     /// sources and deletes only mapped tracking refs with an absent source
-    /// branch and a supplied exact lease. All commands publish atomically.
+    /// branch and a supplied exact lease. `AllowRewritesAndPrune` applies both
+    /// policies in one publication. Deletes retain their ordinary force bit.
     pub async fn fetch_loose_git_directory_with_policy_durable_in(
         &self,
         request: &NodeRequestContext,
@@ -306,10 +307,8 @@ impl OneNode {
         };
         let mut validated = validate_source_import(&updates, &receipt, closure)
             .map_err(NodeSourceImportRefusal::Validation)?;
-        if update_policy == LocalGitFetchUpdatePolicy::AllowRewrites {
-            validated = validated
-                .request_forced_updates()
-                .map_err(NodeSourceImportRefusal::Validation)?;
+        if update_policy.permits_rewrites() {
+            validated = validated.request_rewrites_of_non_deletes();
         }
         let context = AdmissionContext {
             head_key: self.head_key.clone(),

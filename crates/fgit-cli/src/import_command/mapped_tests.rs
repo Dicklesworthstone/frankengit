@@ -116,9 +116,16 @@ fn prune_requires_mappings_and_uses_the_fast_forward_update_policy() {
     let options = parse(&args).unwrap();
     assert!(options.prune);
     assert!(!options.force);
-    for extra in ["--prune", "--force"] {
-        let mut invalid = args.clone();
-        invalid.push(extra.into());
-        assert!(parse(&invalid).is_err());
-    }
+    let mut duplicate = args.clone();
+    duplicate.push("--prune".into());
+    assert!(parse(&duplicate).is_err());
+
+    let mut combined = args;
+    combined.push("--force".into());
+    let options = parse(&combined).unwrap();
+    assert!(options.prune && options.force);
+    assert_eq!(
+        options.mappings[0].expected_old.unwrap().to_string(),
+        "a".repeat(40)
+    );
 }

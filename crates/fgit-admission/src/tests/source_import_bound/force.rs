@@ -228,10 +228,18 @@ fn force_opt_in_refuses_any_delete_without_weakening_ordinary_delete_validation(
                 Err(RefusalCode::ForceNotPermitted)
             );
             let (store, backing, projection, context) = fixture(format);
+            let selective = ordinary.clone().request_rewrites_of_non_deletes();
+            let input = source_import_input(&selective);
+            assert!(
+                input
+                    .updates
+                    .iter()
+                    .all(|update| update.force != update.new.is_zero())
+            );
             committed(admit_validated_source_import(
                 &store,
                 &context,
-                &ordinary,
+                &selective,
                 AdmissionLimits::default(),
                 &projection,
             ));
