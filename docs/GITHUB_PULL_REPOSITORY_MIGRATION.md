@@ -141,6 +141,12 @@ children or mix manual child sends with the coordinator. Existing original-key
 recovery remains available for separately supervised recovery where necessary.
 No completed plan may be regenerated to escape uncertain destination outcomes.
 
+For open PRs that should land on an existing integration branch, include the
+[`open_targets` map](GITHUB_PULL_MIGRATION.md#keep-open-prs-on-an-existing-integration-branch)
+in the destination selection. All batches must agree on the captured tip for a
+shared target. Each batch's bootstrap selection contains only its private
+snapshot branches.
+
 ## Ordered execution and recovery
 
 ```js

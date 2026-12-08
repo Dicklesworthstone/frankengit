@@ -134,3 +134,25 @@ test('native label migration recovers a lost reply and continues the original co
   assert.equal(writes[1].body, 'expected_version=0&label=bug');
   assert.equal(writes[2].fields.expected_version, '0');
 });
+
+test('open pulls retain their mapped integration branch through preparation, recovery and submission', async t => {
+  const f = await migrationFixture(t, { select: { open_targets: [
+    { ref: 'refs/heads/main', destination: 'refs/heads/trunk' },
+  ] } });
+  const existing = [{ ref: 'refs/heads/trunk', new_commit: 'b'.repeat(40) }];
+  const inspected = await inspectGithubPullImport({ workdir: f.workdir, confirm: f.prepared.plan_sha256 });
+  assert.deepEqual(inspected.existing_target_refs, existing);
+  const requirements = await githubPullBranchRequirements({
+    workdir: f.workdir, confirm: f.prepared.plan_sha256, principal: '77'.repeat(16),
+  });
+  assert.deepEqual(requirements.existing_target_refs, existing);
+  assert.deepEqual(requirements.selection.refs, [{ ref: 'refs/heads/import/github/pr-9/head', new_commit: 'a'.repeat(40) }]);
+  assert.equal(f.peer.calls.length, 0);
+  const completed = await executeGithubPullImport(f.run);
+  assert.equal(completed.complete, true);
+  assert.equal(f.peer.mutations[0].fields.target_ref, 'refs/heads/trunk');
+  assert.equal(f.peer.mutations[0].fields.target_tip, 'b'.repeat(40));
+  assert.equal(f.peer.mutations[0].fields.source_ref, 'refs/heads/import/github/pr-9/head');
+  assert.equal((await executeGithubPullImport({ ...f.run, operation: 'recover' })).complete, true);
+  assert.equal(f.peer.mutations.filter(row => row.action === 'open').length, 1);
+});

@@ -10,7 +10,7 @@ import { directory, readPrivate, writeNew, syncDirectory, encode, digest, pin, s
 import { loadGithubPullCollection, collectionGuard, collectionRead, collectionLifetime, batchName }
   from './github-pull-collection-store.mjs';
 import { parseGithubPullCapture } from './github-pull-source.mjs';
-import { githubPullImportSelection, compileGithubPullImport, githubPullImportRequestBytes } from './github-pull-import-plan.mjs';
+import { githubPullImportSelection, compileGithubPullImport, githubPullImportRequestBytes, collectGithubOpenTargetTips } from './github-pull-import-plan.mjs';
 import { prepareGithubPullImport, loadGithubPullImport, executeGithubPullImport,
   githubPullBranchRequirements } from './github-pull-import.mjs';
 import { readImportJournal } from './native-pull-import-journal.mjs';
@@ -43,9 +43,11 @@ async function captureAt(source,index,life) {
 // an inventory's names. Compile EVERY batch before creating any destination key.
 async function preflight(source,selection,maxSteps,maxBytes,life) {
   window(selection,source.pulls);let steps=0,bytes=0;
+  const targetTips = new Map();
   for(let i=0;i<source.rows.length;i++) {
     const {capture}=await captureAt(source,i,life);
     const compiled=compileGithubPullImport(capture,selectionAt(selection,i*source.inventory.batch_size));
+    collectGithubOpenTargetTips(targetTips, compiled.existingTargets);
     steps+=compiled.steps.length;bytes+=githubPullImportRequestBytes(compiled,life.check);
     if(steps>maxSteps||bytes>maxBytes)fail('plan_capacity');
   }
@@ -113,11 +115,13 @@ async function contents(root,m,life,sealed,synchronize) {
   const children=join(root,'batches'),childrenIdentity=await directory(children);
   await inventory(children,m.batches.map((_,i)=>slot(i)),life);
   const states=[],identities=[];let steps=0,bytes=0;
+  const targetTips = new Map();
   for(const [i,row] of m.batches.entries()) {
     life.check();await directory(root,identity);await directory(children,childrenIdentity);
     if(row.first_index!==i*source.inventory.batch_size||row.pulls!==source.rows[i].pulls||
         row.capture_sha256!==source.rows[i].capture_sha256)fail('batch_partition');
     const child=await loadGithubPullImport(join(children,slot(i)),row.plan_sha256,childLife(life),synchronize),cm=child.manifest;
+    collectGithubOpenTargetTips(targetTips, child.compiled.existingTargets);
     if(cm.capture_sha256!==row.capture_sha256||cm.credential_fingerprint!==m.credential_fingerprint||
         !isDeepStrictEqual(cm.selection,selectionAt(m.selection,row.first_index))||cm.step_count!==row.steps||
         cm.request_bytes!==row.request_bytes||child.compiled.mapping.length!==row.pulls)fail('child_plan_changed');

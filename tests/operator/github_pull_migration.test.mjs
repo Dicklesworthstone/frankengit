@@ -164,3 +164,16 @@ test('invalid options and wrong root pins refuse without contacting destination'
   for(const extra of [{confirm:'0'.repeat(64)},{maxOperations:0},{maxOperations:8193},{force:true},{selection:{}},{operation:'recover',retryKey:'x'}])await assert.rejects(executeGithubPullMigration({...f.run,...extra}));
   assert.equal(f.peer.calls.length,0);
 });
+
+test('conflicting live targets in different collection batches refuse before any request is prepared', async t => {
+  const f = await wholeMigrationFixture(t, {
+    prepare: false, batchSize: 1, pulls: [9, 17],
+    select: { open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] },
+    source: { alter({ kind, n, value }) {
+      if (kind === 'pull' && n === 17) value.base.sha = 'c'.repeat(40);
+    } },
+  });
+  await assert.rejects(prepareGithubPullMigration(f.input), /conflicting_open_target_tips/);
+  await assert.rejects(stat(f.workdir), { code: 'ENOENT' });
+  assert.equal(f.peer.calls.length, 0);
+});

@@ -76,7 +76,8 @@ function summary(loaded){
   return {type:'github_pull_import_prepared',schema_version:1,workdir:loaded.root,plan_sha256:loaded.planSha256,
     capture_sha256:loaded.manifest.capture_sha256,source:loaded.capture.source,destination:loaded.manifest.selection.endpoint,
     scope:loaded.manifest.selection.scope,steps:loaded.intents.length,request_bytes:loaded.manifest.request_bytes,
-    mapping:loaded.compiled.mapping,required_refs:loaded.compiled.refs,network_accessed:false,
+    mapping:loaded.compiled.mapping,required_refs:loaded.compiled.refs,
+    ...(loaded.compiled.selection.open_targets ? { existing_target_refs: loaded.compiled.existingTargets } : {}),network_accessed:false,
     mutation_submitted:false,canonical_restore:false,atomic_batch:false,approvals_imported:false,refs_changed:false};
 }
 export async function prepareGithubPullImport(raw){
@@ -124,8 +125,9 @@ export async function githubPullBranchRequirements(raw){
   const principal=raw.principal,o=options(Object.fromEntries(Object.entries(raw).filter(([k])=>k!=='principal')),false),life=lifetime(o);
   try{
     const loaded=await loadGithubPullImport(o.workdir,o.confirm,life),s=loaded.manifest.selection;
-    const selection={endpoint:s.endpoint,scope:pullScope({...s.scope,principal_id:principal}),namespace:s.namespace,refs:loaded.compiled.refs};
+    const selection={endpoint:s.endpoint,scope:pullScope({...s.scope,principal_id:principal}),namespace:s.namespace,refs:loaded.compiled.bootstrapRefs};
     life.check();return {type:'github_pull_branch_requirements',plan_sha256:o.confirm,capture_sha256:loaded.manifest.capture_sha256,
-      requirements_sha256:digest(encode(selection)),selection,network_accessed:false,mutation_submitted:false};
+      requirements_sha256:digest(encode(selection)),selection,
+      ...(s.open_targets ? { existing_target_refs: loaded.compiled.existingTargets } : {}),network_accessed:false,mutation_submitted:false};
   }finally{life.close();}
 }

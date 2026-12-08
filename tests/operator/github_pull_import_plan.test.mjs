@@ -80,3 +80,35 @@ test('native labels are opt-in, canonical and independently bounded during offli
   row.labels = [];
   assert.equal(compileGithubPullImport(capture, optIn).steps.length, 5);
 });
+
+test('live destination targets are explicit, pinned and limited to open PRs', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17], discussions: 0, reviews: 0, inlines: 0 });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const map = { ref: 'refs/heads/main', destination: 'refs/heads/releases/trunk' };
+  const selected = { ...target(), open_targets: [map] };
+  const plan = compileGithubPullImport(capture, selected);
+  assert.deepEqual(plan.existingTargets, [{ ref: map.destination, new_commit: 'b'.repeat(40) }]);
+  assert.equal(plan.refs.length, 3);
+  assert.deepEqual(plan.bootstrapRefs.map(row => row.ref), [9, 17].map(n =>
+    'refs/heads/import/github/pr-' + n + '/head').sort());
+  for (const step of plan.steps.filter(row => row.action === 'open')) {
+    assert.equal(step.fields.target_ref, map.destination);
+    assert.equal(step.fields.target_tip, 'b'.repeat(40));
+    assert.equal(step.fields.source_tip, 'a'.repeat(40));
+  }
+  for (const invalid of [[], [map, map], [{ ...map, destination: 'refs/heads/import' }],
+    [{ ...map, destination: target().namespace + 'pr-9/base' }], [{ ...map, destination: 'refs/tags/release' }]]) {
+    assert.throws(() => githubPullImportSelection({ ...target(), open_targets: invalid }));
+  }
+  const last = capture.pulls[1].pull;
+  last.base.sha = 'e'.repeat(40);
+  assert.throws(() => compileGithubPullImport(capture, selected), /conflicting_open_target_tips/);
+  last.base.ref = 'older';
+  assert.throws(() => compileGithubPullImport(capture, selected), /unmapped_open_target/);
+  last.state = 'closed';
+  last.closed_at = AT;
+  const mixed = compileGithubPullImport(capture, selected);
+  assert.equal(mixed.mapping[1].target_ref, target().namespace + 'pr-17/base');
+  assert.equal(mixed.bootstrapRefs.length, 3);
+  assert.equal(mixed.existingTargets.length, 1);
+});

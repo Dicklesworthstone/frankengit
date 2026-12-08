@@ -163,6 +163,34 @@ request identities and publish the same ordinary import format when complete.
 Keep the preparation pin distinct from the resulting import-plan pin; these
 phases never execute the sender or provision branches.
 
+### Keep open PRs on an existing integration branch
+
+To continue reviewing and merging open PRs after a migration, add an
+`open_targets` map to the destination selection. This example maps GitHub
+PRs targeting `main` to the existing `trunk` branch on the destination.
+
+```json
+"open_targets": [
+  { "ref": "refs/heads/main", "destination": "refs/heads/trunk" }
+]
+```
+
+Supply one mapping for each base branch used by an open PR. The native PR
+opens only while the mapped branch points at the captured base commit.
+Branch bootstrap still creates the isolated head for each PR, including fork
+PRs. Closed and previously merged PRs retain their historical head and base
+branches. Omitting the map retains the original snapshot-only behavior.
+
+`inspect` reports all required refs and lists the existing targets in
+`existing_target_refs`. The `requirements` command includes only private
+snapshot branches in its create-only bootstrap file. It reports the existing
+targets and their exact commits separately. Preparation refuses an unmapped
+open PR, a target overlapping the private namespace, or two open PRs that
+require different commits at one destination branch. Repository-wide
+preparation checks this across batches before generating request keys.
+If a target moves after preparation, the native open request is refused.
+The migration leaves the integration branch at its current tip.
+
 ### Provision the required historical branches
 
 `inspect` reports every required branch and exact tip. `requirements` emits a

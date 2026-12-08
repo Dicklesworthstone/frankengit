@@ -1,14 +1,39 @@
 // Foreign aliases remain provenance. Every step goes through a native command.
 import { pullFields,pullScope,pullU64,pullCommand,pullHash,preparePullWithIdentity,pullCanonical } from '../operator/pull_command.mjs';
 import { outcomeEndpoint } from '../operator/transaction_outcome.mjs';
+import { branch } from './branch-bootstrap-protocol.mjs';
 import { githubPullCaptureBytes,parseGithubPullCapture,encodeGithubPulls,pullSourceNumber,githubPullFail as fail } from './github-pull-source.mjs';
 
 export const GITHUB_PULL_IMPORT_SCHEMA='frankengit-github-pull-import-v1';
 export const GITHUB_PULL_IMPORT_LIMITS=Object.freeze({steps:8192,requestBytes:64*1024*1024});
 const L=GITHUB_PULL_IMPORT_LIMITS;
+const byRef = (a, b) => Buffer.compare(Buffer.from(a.ref), Buffer.from(b.ref));
+
+// An operator selects real target branches explicitly. Never infer one from a
+// fork label, a source URL or a captured default branch.
+function openTargets(rows, namespace) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 4096) fail('open_target_map');
+  const seen = new Set();
+  return rows.map(row => {
+    pullFields(row, ['ref', 'destination']);
+    const ref = branch(row.ref), destination = branch(row.destination);
+    if (seen.has(ref)) fail('duplicate_open_target');
+    if (destination.startsWith(namespace) || namespace.startsWith(destination + '/')) fail('open_target_namespace');
+    seen.add(ref);
+    return { ref, destination };
+  }).sort(byRef);
+}
+
+export function collectGithubOpenTargetTips(tips, required) {
+  for (const { ref, new_commit } of required) {
+    if (tips.has(ref) && tips.get(ref) !== new_commit) fail('conflicting_open_target_tips');
+    tips.set(ref, new_commit);
+  }
+}
+
 export function githubPullImportSelection(raw){
   const required=['endpoint','scope','number_start','namespace'];
-  pullFields(raw,[...required,'merged','drafts','labels','max_steps','max_request_bytes'],required);
+  pullFields(raw,[...required,'merged','drafts','labels','open_targets','max_steps','max_request_bytes'],required);
   const scope=pullScope(raw.scope),endpoint=outcomeEndpoint(raw.endpoint),number_start=pullU64(raw.number_start,1n);
   if(scope.object_format!=='sha1')fail('destination_hash_domain');
   // This deliberately narrow generated-name namespace has no escaping or lossy
@@ -20,6 +45,7 @@ export function githubPullImportSelection(raw){
   // Preserve the canonical bytes of selection manifests prepared before label import.
   return {endpoint,scope,number_start,namespace:raw.namespace,merged,drafts,
     ...(raw.labels === 'native' ? { labels: 'native' } : {}),
+    ...(Object.hasOwn(raw, 'open_targets') ? { open_targets: openTargets(raw.open_targets, raw.namespace) } : {}),
     max_steps:pullSourceNumber(raw.max_steps??L.steps,1,L.steps),
     max_request_bytes:pullSourceNumber(raw.max_request_bytes??L.requestBytes,1,L.requestBytes)};
 }
@@ -48,6 +74,8 @@ export function compileGithubPullImport(rawCapture,rawSelection){
   // Detach and fully validate source before any caller can mutate its nested data.
   const bytes=githubPullCaptureBytes(rawCapture),capture=parseGithubPullCapture(bytes),selection=githubPullImportSelection(rawSelection);
   const captureSha256=pullHash(bytes),steps=[],mapping=[],refs=[];let encodedBytes=0;
+  const destinations = new Map(selection.open_targets?.map(row => [row.ref, row.destination]));
+  const targetTips = new Map();
   const add=(sourceNumber,number,action,fields)=>{
     if(steps.length===selection.max_steps)fail('import_step_limit');
     const command=pullCommand(number,action,fields,selection.scope.object_format);
@@ -58,13 +86,21 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     const p=entry.pull,number=pullU64(String(BigInt(selection.number_start)+BigInt(index)),1n);
     if(p.merged&&selection.merged!=='as-closed')fail('merged_requires_consent');
     if(p.draft&&selection.drafts!=='as-ordinary')fail('draft_requires_consent');
-    const source_ref=`${selection.namespace}pr-${p.number}/head`,target_ref=`${selection.namespace}pr-${p.number}/base`;
+    const source_ref=`${selection.namespace}pr-${p.number}/head`;
+    let target_ref=`${selection.namespace}pr-${p.number}/base`;
+    const usesLiveTarget = p.state === 'open' && selection.open_targets !== undefined;
+    if (usesLiveTarget) {
+      target_ref = destinations.get(`refs/heads/${p.base.ref}`);
+      if (target_ref === undefined) fail('unmapped_open_target');
+      collectGithubOpenTargetTips(targetTips, [{ ref: target_ref, new_commit: p.base.sha }]);
+    }
     const fields={source_ref,target_ref,source_tip:p.head.sha,target_tip:p.base.sha,title:p.title,body:p.body??''};
     add(p.number,number,'open',{expected_version:'0',...fields});
     if (selection.labels === 'native' && p.labels.length > 0) {
       add(p.number, number, 'set-labels', { expected_version: '0', labels: p.labels.map(label => label.name) });
     }
-    refs.push({ref:source_ref,new_commit:p.head.sha},{ref:target_ref,new_commit:p.base.sha});
+    refs.push({ref:source_ref,new_commit:p.head.sha});
+    if (!usesLiveTarget) refs.push({ref:target_ref,new_commit:p.base.sha});
     mapping.push({source:p.number,source_id:p.id,destination:number,source_state:p.merged?'merged':p.state,
       source_draft:p.draft,destination_state:p.state,source_ref,target_ref});
     let discussion=0;
@@ -84,6 +120,8 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     for(const row of entry.inline)observation('inline-review-comment',row);
     if(p.state==='closed')add(p.number,number,'close',{expected_version:'1',...fields});
   }
-  refs.sort((a,b)=>Buffer.compare(Buffer.from(a.ref),Buffer.from(b.ref)));
-  return {selection,captureSha256,steps,mapping,refs,encodedBytes,stepsSha256:pullHash(encodeGithubPulls(steps))};
+  const existingTargets = [...targetTips].map(([ref, new_commit]) => ({ ref, new_commit })).sort(byRef);
+  const bootstrapRefs = refs.sort(byRef);
+  const requiredRefs = [...bootstrapRefs, ...existingTargets].sort(byRef);
+  return {selection,captureSha256,steps,mapping,refs:requiredRefs,bootstrapRefs,existingTargets,encodedBytes,stepsSha256:pullHash(encodeGithubPulls(steps))};
 }
