@@ -26,6 +26,7 @@
 //! silent drop"* — is therefore checkable rather than asserted, and
 //! `tests/workflow_spans.rs` checks it.
 
+pub mod conditions;
 pub mod context;
 pub mod deadline;
 mod defaults;
@@ -36,9 +37,10 @@ pub mod registry;
 pub mod triggers;
 pub mod yaml;
 
+pub use conditions::{Comparison, Condition, ConditionPredicate, ConditionReference, StatusGate};
 pub use context::{ContextRefusal, StepContext, StepShell};
 pub use deadline::TimeoutMinutes;
-pub use graph::{Condition, Job, Step, Trigger, WorkflowGraph};
+pub use graph::{Job, Step, Trigger, WorkflowGraph};
 pub use outputs::{NeedsOutputReference, OutputRefusal, OutputValues, StepOutputReference};
 pub use registry::{CONSTRUCTS, ConstructStatus};
 pub use yaml::{Limits, Node, Span};

@@ -1,0 +1,211 @@
+# Native workflow conditions
+
+Trusted native workflows can select jobs and steps from settled job results,
+earlier step outcomes, and captured output values. The compiler accepts a small,
+typed comparison language. The native workflow executor and trusted coordinator
+use the same evaluator, and the complete condition is bound into workflow
+identity before execution.
+
+```yaml
+name: select package work
+on: workflow_dispatch
+jobs:
+  package:
+    runs-on: fgit-trusted-local
+    outputs:
+      channel: ${{ steps.manifest.outputs.channel }}
+    steps:
+      - id: manifest
+        run: printf 'channel=preview\n' > "$FGIT_OUTPUT"
+      - if: steps.manifest.outputs.channel == 'preview'
+        run: printf 'validate preview package\n'
+  preview:
+    runs-on: fgit-trusted-local
+    needs: package
+    if: needs.package.outputs.channel == 'preview'
+    steps:
+      - run: printf 'publish preview package\n'
+  diagnose:
+    runs-on: fgit-trusted-local
+    needs: package
+    if: failure() && needs.package.result == 'failure'
+    steps:
+      - run: printf 'report package failure\n'
+```
+
+The scripts above print the selected action; they do not publish an artifact.
+Use this source with the existing trusted-local `fg workflow run`, workflow
+dispatch, or native workflow service. Condition support requires no new runner
+endpoint or permission. [Workflow output values](NATIVE_WORKFLOW_OUTPUT_VALUES.md)
+describes the capture and export contract used in the example.
+
+## Accepted syntax
+
+A condition is one of `success()`, `failure()`, or `always()`, or one comparison
+using `==` or `!=` against a single-quoted string. A comparison may have one
+leading status gate joined by `&&`:
+
+```yaml
+if: needs.build.result == 'success'
+if: success() && needs.build.outputs.channel != 'stable'
+if: failure() && steps.compile.outcome == 'failure'
+if: always() && needs.optional.result == 'skipped'
+if: ${{ steps.manifest.outputs.channel == 'preview' }}
+```
+
+These are alternative field values, not multiple `if` keys in one mapping.
+The optional `${{ ... }}` wrapper must enclose the entire expression. An omitted
+gate means `success()`. Equivalent whitespace, wrapping, and an explicit default
+gate produce the same semantic graph. Exact source bytes remain separately
+bound into the workflow run.
+
+Comparisons use **exact, case-sensitive UTF-8 values**. `preview` differs from
+`Preview`; `01` differs from `1`. The parser does not perform numeric conversion,
+truthiness, expression interpolation, or shell evaluation. Write a literal
+single quote by doubling it, as in `steps.emit.outputs.name == 'it''s ready'`.
+Backslashes and shell-looking text remain data. An empty literal is `''`.
+
+| Reference | Where it is allowed | Required producer |
+| --- | --- | --- |
+| `needs.JOB.result` | Job or step condition | Declared direct, nonmatrix dependency |
+| `needs.JOB.outputs.NAME` | Job or step condition | Declared output of that direct, nonmatrix dependency |
+| `steps.ID.outcome` | Step condition | Earlier explicitly named step in the same job |
+| `steps.ID.conclusion` | Step condition | Earlier explicitly named step in the same job |
+| `steps.ID.outputs.NAME` | Step condition | Earlier explicitly named step in the same job |
+
+Job conditions cannot refer to their own steps. A display `name` does not create
+a step ID. Self references, forward references, unrelated jobs, undeclared
+dependency exports, and ambiguous matrix producers refuse during compilation.
+Validation occurs both before and after matrix expansion. A generated matrix
+job name cannot bypass the original source's dependency rules. Local step
+references work independently within each expanded matrix instance.
+
+The condition parser caps an expression at 16 KiB and a decoded literal at
+8,192 bytes. The YAML parser's configured scalar bound also applies; its default
+8 KiB scalar cap can be the tighter expression limit. These are byte bounds,
+including UTF-8 multibyte characters. NUL in a literal refuses.
+
+General expressions remain unsupported: no `||`, chained comparisons, arbitrary
+parentheses or functions, `cancelled()`, index syntax, context wildcards, numeric
+or boolean literals, partial interpolation, or conditions substituted into
+scripts. A supported comparison is evaluated once as typed data.
+
+## Status gates and results
+
+For a job, `success()` requires all direct dependencies to have succeeded;
+`failure()` requires an ordinary failed, timed-out, or output-limited dependency;
+`always()` permits settled dependencies including condition-skipped jobs. For a
+step, these gates inspect whether an earlier command in that job has an
+untolerated ordinary failure. They do not rewrite the job's earlier outcome.
+An absent dependency observation cannot make a job eligible.
+
+Result comparisons accept only `success`, `failure`, `skipped`, or `cancelled`.
+Native timed-out and output-limited observations map to `failure` for a result
+comparison. Their original typed observations remain unchanged in evidence.
+
+An ordinary failed command still fails its job after a successful diagnostic
+step. To run diagnostics after such a failure, include the explicit failure or
+always gate:
+
+```yaml
+steps:
+  - id: compile
+    run: exit 7
+  - if: failure() && steps.compile.outcome == 'failure'
+    run: printf 'compile failed\n'
+```
+
+The bare comparison `steps.compile.outcome == 'failure'` retains the implicit
+success gate and therefore skips after that untolerated failure. Likewise,
+`needs.build.result == 'failure'` alone does not enable a downstream job after
+the build fails. The leading gate is evaluated before any referenced value is
+looked up; a false gate skips without trying to resolve an unavailable output.
+
+### Raw outcomes, conclusions, and skipped steps
+
+With [step `continue-on-error`](NATIVE_WORKFLOW_CONTINUE_ON_ERROR.md), an ordinary
+failed command can have `outcome == 'failure'` and `conclusion == 'success'`:
+
+```yaml
+steps:
+  - id: probe
+    continue-on-error: true
+    run: exit 7
+  - if: steps.probe.outcome == 'failure'
+    run: printf 'the optional command failed\n'
+  - if: steps.probe.conclusion == 'success'
+    run: printf 'the workflow may continue\n'
+```
+
+The saved step observation retains the nonzero exit and explicit tolerance
+decision. Only the conclusion incorporates that tolerance. A condition-skipped
+named step has both status values `skipped`. The scheduler records that private
+selection state without fabricating a process execution or a `StepReport`.
+
+Status gates never override request cancellation, a run or job deadline, output
+budgets, matrix fail-fast, or unsettled process custody. A cancelled or refused
+dependency remains ineligible even under `always()`. A predicate cannot resume
+later work after containment is lost.
+
+## Missing values are different from empty values
+
+The producer and output availability rules match environment bindings. A step
+output is available only after a successful raw command with complete capture
+and settled process custody. A tolerated failure does not make its captured
+values usable. A dependency export is available only after the entire producer
+job succeeds and its cleanup completes.
+
+`empty=` in `FGIT_OUTPUT` supplies a present empty string and can satisfy
+`steps.emit.outputs.empty == ''`. An unwritten output is unavailable. When the
+status gate permits evaluation, an unavailable value refuses the consumer; it
+does not become an empty string, a false equality, or a successful inequality.
+
+For example, `always() && needs.build.outputs.channel != ''` refuses when
+`build` skipped and exported no value. It cannot select work accidentally. A
+missing job-condition value refuses before a consumer workspace opens. A
+missing step-condition value refuses before that conditional command starts;
+normal workspace cleanup still runs. `continue-on-error` cannot tolerate an
+input-resolution refusal. Independent jobs retain their normal scheduling
+behavior.
+
+Unknown bindings are compile-time errors. A declared, valid binding whose
+producer supplies no usable value is an execution-time refusal. Both differ
+from a well-defined comparison whose result is false, which simply skips work.
+
+## Identity, recovery, and execution profiles
+
+A workflow using a comparison selects `fgit-workflow/v13`. Its canonical graph
+includes the gate, reference, comparison operator, and exact literal, with
+record delimiters escaped. Changing a selected output, result, literal, or
+operator changes the graph commitment. Status-only conditions and workflows
+without the new predicates keep their existing canonical bytes.
+
+The existing execution-report encodings remain unchanged. Reports retain raw
+step outcomes, tolerance decisions, exact output observations, selected step
+indices, job outcomes, and the graph commitment. The trusted execution journal
+binds these observations to the admitted source and graph. Reopening completed
+evidence does not reevaluate the workflow, reread output files, or execute a
+previously skipped command. Existing exact-attempt refusal and idempotent check
+publication still apply.
+
+The trusted coordinator retains successful settled job exports and evaluates
+job eligibility with the same function used by the workflow executor. Its
+older command-only execution profile rejects comparisons anywhere in the
+graph before queue admission, runner reservation, or check-fact creation;
+it cannot silently discard a condition it cannot execute.
+
+Conditions select trusted work. They do not independently grant check success,
+repository write authority, secret access, or a stronger process-isolation
+profile. Canonical publication still uses the existing exact-source check
+admission path.
+
+## Compatibility boundary
+
+The `needs`, `steps`, outcome/conclusion names, and default status gate follow
+the familiar shape documented in the GitHub
+[contexts reference](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+and [expressions reference](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions).
+This is a bounded native profile. In particular, exact case-sensitive comparison,
+missing-output refusal, one comparison per condition, direct nonmatrix dependency
+selection, and the existing containment gates are explicit native rules. This
+implementation does not claim general GitHub expression compatibility.

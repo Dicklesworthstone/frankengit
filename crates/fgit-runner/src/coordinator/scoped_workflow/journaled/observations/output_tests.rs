@@ -203,6 +203,56 @@ fn unsuccessful_steps_keep_capture_cost_without_exporting_values() {
 }
 
 #[test]
+fn dependency_predicates_share_settled_exports_with_coordinator_and_round_trip_skips() {
+    let source = format!(
+        "{}  suppressed:\n    runs-on: fgit-trusted-local\n    needs: build\n    if: needs.build.outputs.nothing != ''\n    steps:\n      - run: forbidden\n",
+        SOURCE.replace(
+            "    needs: build\n",
+            "    needs: build\n    if: needs.build.outputs.nothing == ''\n",
+        ),
+    );
+    for format in [false, true] {
+        let mut worker = Worker {
+            outcome: StepOutcome::Succeeded,
+            consumers: 0,
+            begins: 0,
+            closes: 0,
+        };
+        let (batch, receipt) = produce_with_worker(format, &source, &mut worker);
+        assert_eq!(worker.consumers, 1);
+        assert_eq!((worker.begins, worker.closes), (2, 2));
+        let decoded = decode(&receipt.frame()).unwrap();
+        assert_eq!(decoded.report(), receipt.report());
+        let suppressed = decoded
+            .report()
+            .jobs
+            .iter()
+            .find(|job| job.id == "suppressed")
+            .unwrap();
+        assert_eq!(suppressed.outcome, JobOutcome::Skipped);
+        assert!(suppressed.steps.is_empty());
+        assert_eq!(decoded.job_attempt("suppressed"), Some(0));
+        for (index, fact) in batch.facts().iter().enumerate() {
+            if fact.status != CheckRunStatus::Completed {
+                continue;
+            }
+            let frame = receipt.job_frame(&fact.job_id).unwrap();
+            let observed =
+                verify_trusted_job(&batch, index, &frame, MAX_OBSERVATION_BYTES, &|| true).unwrap();
+            assert_eq!(
+                observed.report().jobs[0],
+                *receipt
+                    .report()
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == fact.job_id)
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
 fn output_evidence_refuses_aliases_duplicate_names_and_invalid_utf8() {
     let (_, receipt) = produce_outputs(false, StepOutcome::Succeeded);
     let original = receipt.report().to_json();

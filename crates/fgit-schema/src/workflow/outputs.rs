@@ -105,7 +105,7 @@ impl OutputValues {
 }
 
 /// One named step's observed output, selected by a job export or a later step.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct StepOutputReference {
     step: String,
     output: String,
@@ -129,7 +129,7 @@ impl StepOutputReference {
 }
 
 /// One direct dependency's declared job output, resolved before a step starts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct NeedsOutputReference {
     job: String,
     output: String,

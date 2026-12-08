@@ -363,6 +363,102 @@ fn failed_job_handoff_stops_before_opening_a_dependency() {
 }
 
 #[test]
+fn conditional_diagnostics_and_skips_keep_exact_attempts_across_journal_reopen() {
+    let source = "name: conditional custody\non: push\njobs:\n  first:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: fail\n  second:\n    runs-on: fgit-trusted-local\n    needs: first\n    if: failure() && needs.first.result == 'failure'\n    steps:\n      - run: diagnose\n  suppressed:\n    runs-on: fgit-trusted-local\n    needs: first\n    if: always() && needs.first.result == 'success'\n    steps:\n      - run: forbidden\n";
+    let temp = Temp::new();
+    let graph = WorkflowPlan::compile(source).unwrap().graph_commitment();
+    let mut c = coordinator();
+    let mut prepared = enqueue(&mut c, 1, source);
+    let mut journal =
+        FileCheckJournal::create(&temp.path(), scope(), CheckJournalLimits::default()).unwrap();
+    let mut executor = Executor::new(temp.path());
+    executor.fail_first = true;
+    let receipt = c
+        .execute_trusted_workflow_journaled(
+            &mut prepared,
+            &mut executor,
+            &mut journal,
+            200,
+            &|| true,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(executor.started, ["first", "second"]);
+    assert_eq!(executor.closed, 2);
+    assert!(executor.journal_lengths[1] > executor.journal_lengths[0]);
+    assert_eq!(
+        receipt
+            .report()
+            .jobs
+            .iter()
+            .map(|job| job.outcome)
+            .collect::<Vec<_>>(),
+        [
+            JobOutcome::Failed,
+            JobOutcome::Succeeded,
+            JobOutcome::Skipped
+        ],
+    );
+    assert_eq!(
+        c.execute_trusted_workflow_journaled(
+            &mut prepared,
+            &mut executor,
+            &mut journal,
+            201,
+            &|| true,
+        )
+        .unwrap()
+        .commitment(),
+        receipt.commitment(),
+    );
+    assert_eq!(executor.started, ["first", "second"]);
+    c.verify_quiescence().unwrap();
+    let pin = journal.pin();
+    drop(c);
+    drop(prepared);
+    drop(journal);
+    let mut reopened = FileCheckJournal::open(
+        &temp.path(),
+        scope(),
+        CheckJournalLimits::default(),
+        Some(pin),
+        &|| true,
+    )
+    .unwrap();
+    let mut recovered = 0;
+    for batch in collect(&mut reopened) {
+        for (index, fact) in batch.facts().iter().enumerate() {
+            if fact.status != CheckRunStatus::Completed {
+                continue;
+            }
+            let bytes = reopened
+                .read_evidence(fact.receipt_commitment.unwrap())
+                .unwrap();
+            assert_eq!(bytes, receipt.job_frame(&fact.job_id).unwrap());
+            let observation = super::observations::verify_trusted_job(
+                &batch,
+                index,
+                &bytes,
+                super::observations::MAX_OBSERVATION_BYTES,
+                &|| true,
+            )
+            .unwrap();
+            assert_eq!(
+                observation.job_attempt(&fact.job_id),
+                Some(u32::from(fact.job_id != "suppressed")),
+            );
+            assert_eq!(observation.report().graph, graph);
+            if fact.job_id == "suppressed" {
+                assert_eq!(fact.conclusion, Some(CheckRunConclusion::ActionRequired));
+                assert!(observation.report().jobs[0].steps.is_empty());
+            }
+            recovered += 1;
+        }
+    }
+    assert_eq!(recovered, 3);
+}
+
+#[test]
 fn initial_journal_capacity_failure_runs_nothing_and_keeps_queue_owned() {
     let temp = Temp::new();
     let mut c = coordinator();

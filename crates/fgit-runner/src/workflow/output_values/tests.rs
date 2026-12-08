@@ -6,6 +6,8 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+#[path = "condition_tests.rs"]
+mod conditions;
 #[path = "step_environment_tests.rs"]
 mod step_environment;
 

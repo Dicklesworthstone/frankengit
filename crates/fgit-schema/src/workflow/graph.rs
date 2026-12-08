@@ -17,12 +17,13 @@
 //! bytes so a future change to any of these rules is a visible version bump
 //! rather than a silent reordering of everyone's goldens.
 
+pub use super::conditions::Condition;
 use crate::workflow::defaults::{DefaultsScope, RunDefaults};
 use crate::workflow::registry;
 use crate::workflow::yaml::{Node, Span};
 use crate::workflow::{
-    StepContext, StepOutputReference, TimeoutMinutes, WorkflowRefusal, context, deadline, matrix,
-    outputs,
+    StepContext, StepOutputReference, TimeoutMinutes, WorkflowRefusal, conditions, context,
+    deadline, matrix, outputs,
 };
 use std::collections::BTreeMap;
 
@@ -61,6 +62,9 @@ pub const OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v11";
 /// Earlier same-job step outputs used as literal environment inputs.
 /// Output-only v11 graphs retain their existing canonical bytes.
 pub const STEP_OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v12";
+/// Comparisons bind their status gate, typed reference, operation and literal.
+/// Status-only conditions retain every previous canonical byte.
+pub const CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v13";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,55 +79,6 @@ pub struct Trigger {
     pub name: String,
     /// Where it came from.
     pub span: Span,
-}
-
-/// Closed condition profile. This is deliberately not a general expression
-/// evaluator: repository text can choose only terminal-state predicates whose
-/// meaning is fixed by the native scheduler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Condition {
-    Success,
-    Failure,
-    Always,
-}
-impl Condition {
-    #[must_use]
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::Success => "success()",
-            Self::Failure => "failure()",
-            Self::Always => "always()",
-        }
-    }
-}
-fn condition(
-    node: Option<&Node>,
-    construct: &'static str,
-    span: Span,
-) -> Result<Condition, WorkflowRefusal> {
-    let Some(node) = node else {
-        return Ok(Condition::Success);
-    };
-    match expect_scalar(node, "if")?.trim() {
-        "success()" => Ok(Condition::Success),
-        "failure()" => Ok(Condition::Failure),
-        "always()" => Ok(Condition::Always),
-        _ => {
-            let expected = if construct == "job.if" {
-                "one of success(), failure(), or always() (job.if)"
-            } else {
-                "one of success(), failure(), or always() (step.if)"
-            };
-            Err(WorkflowRefusal::Malformed {
-                expected,
-                span: if node.span().is_empty() {
-                    span
-                } else {
-                    node.span()
-                },
-            })
-        }
-    }
 }
 
 /// One step of a job.
@@ -210,7 +165,9 @@ impl WorkflowGraph {
             .jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
-        let version = if self.has_step_output_bindings() {
+        let version = if self.has_conditional_predicates() {
+            CONDITION_CANONICAL_VERSION
+        } else if self.has_step_output_bindings() {
             STEP_OUTPUT_CANONICAL_VERSION
         } else if self.has_output_values() {
             OUTPUT_CANONICAL_VERSION
@@ -298,7 +255,7 @@ impl WorkflowGraph {
                 lines.push(format!(
                     "job-if\t{}\t{}",
                     escape(&job.id),
-                    job.condition.token()
+                    escape(&job.condition.token())
                 ));
             }
             if let Some(timeout) = job.timeout_minutes {
@@ -378,7 +335,7 @@ impl WorkflowGraph {
                     lines.push(format!(
                         "step-if\t{}\t{index}\t{}",
                         escape(&job.id),
-                        step.condition.token()
+                        escape(&step.condition.token())
                     ));
                 }
                 if step.continue_on_error {
@@ -428,6 +385,18 @@ impl WorkflowGraph {
         self.jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| step.continue_on_error))
+    }
+
+    /// Whether execution must evaluate comparisons over settled observations.
+    #[must_use]
+    pub fn has_conditional_predicates(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            job.condition.predicate().is_some()
+                || job
+                    .steps
+                    .iter()
+                    .any(|step| step.condition.predicate().is_some())
+        })
     }
 
     /// Whether execution requires native output capture and value resolution.
@@ -602,7 +571,7 @@ fn lower_step(
         id,
         name,
         run,
-        condition: condition(node.get("if"), "step.if", node.span())?,
+        condition: conditions::lower(node.get("if"), "step.if", node.span())?,
         continue_on_error: continue_on_error(node.get("continue-on-error"))?,
         span: node.span(),
         context: context::lower(node, environment, needs, defaults, expanded_bytes)?,
@@ -706,7 +675,7 @@ pub(super) fn lower_job(
         needs,
         steps,
         outputs: outputs::lower_exports(node)?,
-        condition: condition(node.get("if"), "job.if", span)?,
+        condition: conditions::lower(node.get("if"), "job.if", span)?,
         timeout_minutes: deadline::lower(node.get("timeout-minutes"), "job.timeout-minutes")?,
         span,
     };
@@ -809,8 +778,10 @@ pub fn lower(document: &Node) -> Result<WorkflowGraph, WorkflowRefusal> {
     let environment = context::lower_environment(document, context::EnvironmentScope::Workflow)?;
     let defaults = RunDefaults::lower(document, DefaultsScope::Workflow)?;
     outputs::validate_source_bindings(entries)?;
+    conditions::validate_source_bindings(entries)?;
     let jobs = matrix::lower_jobs(entries, span, &environment, defaults)?;
     outputs::validate_dependencies(&jobs)?;
+    conditions::validate_dependencies(&jobs)?;
 
     Ok(WorkflowGraph {
         name,

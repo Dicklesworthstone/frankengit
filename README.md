@@ -326,6 +326,18 @@ output budget, survive journal recovery, and appear in downloadable PR check
 evidence. See [workflow output values](docs/NATIVE_WORKFLOW_OUTPUT_VALUES.md) for
 an executable example, limits and the exact supported forms.
 
+### Select workflow work from results and outputs
+
+Job and step conditions can compare settled dependency results, earlier step
+outcomes or conclusions, and captured output values. For example,
+`if: needs.package.outputs.channel == 'preview'` selects a downstream job, and
+`if: failure() && steps.compile.outcome == 'failure'` selects diagnostics after
+an ordinary command failure. Comparisons are exact, bounded, and graph-bound;
+an unavailable value refuses before the consumer runs. The trusted coordinator
+shares the evaluator and preserves the decisions in recoverable check evidence.
+See [native workflow conditions](docs/NATIVE_WORKFLOW_CONDITIONS.md) for the
+accepted syntax, default success gate, empty-value behavior, and recovery rules.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the

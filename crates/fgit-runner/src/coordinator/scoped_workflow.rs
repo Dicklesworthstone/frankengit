@@ -738,6 +738,12 @@ where
                 .map(|step| step.observation.clone())
                 .collect(),
         );
+        if report.outcome == JobOutcome::Succeeded
+            && let Some(values) = &report.output_values
+        {
+            run.job_output_values
+                .insert(report.id.clone(), values.clone());
+        }
         let conclusion = match report.outcome {
             JobOutcome::Succeeded | JobOutcome::Skipped => CheckRunConclusion::ActionRequired,
             JobOutcome::Failed | JobOutcome::Refused | JobOutcome::OutputLimit => {

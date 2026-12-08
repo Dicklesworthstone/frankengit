@@ -42,7 +42,7 @@
       "key": "job.if",
       "status": "normalized",
       "refuses": false,
-      "reason": "only the closed native predicates success(), failure(), and always() are accepted; all other expressions refuse"
+      "reason": "closed success()/failure()/always() gates and one exact string ==/!= comparison over a direct nonmatrix needs result or declared output; bare comparisons imply success(), and arbitrary expressions refuse"
     },
     {
       "key": "job.needs",
@@ -114,7 +114,7 @@
       "key": "step.if",
       "status": "normalized",
       "refuses": false,
-      "reason": "only success(), failure(), and always() are accepted; conditions observe native terminal outcomes and grant no authority"
+      "reason": "closed status gates and one exact string ==/!= comparison over direct nonmatrix needs or earlier named step outcome/conclusion/output; values are literal, missing outputs refuse, and predicates grant no authority"
     },
     {
       "key": "step.name",

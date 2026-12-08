@@ -7,6 +7,11 @@ explicitly export selected values for a direct dependent job. The native
 workflow compiler, executor, retained reports and check recovery share this
 contract.
 
+[Native conditions](NATIVE_WORKFLOW_CONDITIONS.md) can also select a job or step
+by comparing one of these captured values with an exact string. Comparisons use
+the same successful-producer rules and distinguish an absent value from a
+present empty value.
+
 ```yaml
 name: package and consume
 on: workflow_dispatch
@@ -75,8 +80,9 @@ evaluated as another expression. For example, a value containing
 `$(touch file)` stays those literal characters when passed as `"$VALUE"`.
 A captured empty string remains a present environment value.
 
-The closed subset supports earlier-step environment bindings, job exports and
-direct-dependency environment bindings. General expressions, partial
+The closed subset supports earlier-step environment bindings, job exports,
+direct-dependency environment bindings, and bounded condition comparisons.
+General expressions, partial
 interpolation, script interpolation and multiline output-file commands remain
 unsupported. Earlier-step references work within each expanded matrix job:
 each instance reads only its own prior observations. A `needs` output producer
@@ -144,6 +150,9 @@ Workflows using earlier-step environment bindings select
 Workflows using only the earlier named-capture, job-export and dependency-output
 features retain their version 11 canonical bytes. Other existing graph versions
 retain their bytes as well.
+
+Adding a result/output comparison selects version 13 as described in the
+[condition identity contract](NATIVE_WORKFLOW_CONDITIONS.md#identity-recovery-and-execution-profiles).
 
 Execution report schema 4 remains unchanged: it includes each step ID, raw
 captured byte count, exact output values and the job's exported map. Values use

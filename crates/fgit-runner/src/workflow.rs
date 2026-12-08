@@ -8,7 +8,7 @@
 use crate::Commitment;
 use fgit_schema::workflow::OutputValues;
 pub use fgit_schema::workflow::triggers::TriggerSelectionError;
-use fgit_schema::workflow::{self, Condition, Job, WorkflowGraph};
+use fgit_schema::workflow::{self, Job, WorkflowGraph};
 pub use fgit_schema::workflow::{Job as WorkflowJob, StepContext, StepShell};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,7 @@ pub use process::{
 };
 mod output_values;
 pub use output_values::{StepExecution, StepOutputCapture, StepOutputObservation};
+pub(crate) mod conditions;
 
 pub const TRUSTED_RUNNER_LABEL: &str = "fgit-trusted-local";
 pub const PROFILE: &str = "trusted-local-foreground-v1";
@@ -198,10 +199,11 @@ impl WorkflowPlan {
             return Err(WorkflowError::UnsupportedStepContext);
         }
         let deadlines = self.graph.has_deadlines();
+        let predicates = self.graph.has_conditional_predicates();
         let caller_cancelled = Cell::new(false);
         let caller_live = || {
             let allowed = live();
-            if (deadlines || output_values) && !allowed {
+            if (deadlines || output_values || predicates) && !allowed {
                 caller_cancelled.set(true);
             }
             allowed && !caller_cancelled.get()
@@ -238,20 +240,35 @@ impl WorkflowPlan {
                 failure: None,
                 output_values: output_values.then(OutputValues::default),
             };
-            if containment_lost || cancelled || !run_live() {
+            let run_job = if containment_lost || cancelled || !run_live() {
                 result.outcome = if containment_lost || cancelled {
                     JobOutcome::Cancelled
                 } else {
                     stopped()
                 };
+                false
             } else if job
                 .matrix
                 .as_ref()
                 .is_some_and(|binding| stopped_matrices.contains(binding.source_job()))
-                || !job_condition(job.condition, &job.needs, &completed)
             {
                 result.outcome = JobOutcome::Skipped;
+                false
             } else {
+                match conditions::job_condition(&job.condition, &job.needs, &completed, &exported) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        result.outcome = JobOutcome::Skipped;
+                        false
+                    }
+                    Err(failure) => {
+                        result.outcome = JobOutcome::Refused;
+                        result.failure = Some(failure);
+                        false
+                    }
+                }
+            };
+            if run_job {
                 // Workspace/custody startup consumes the same absolute job
                 // budget as its steps and output capture. It never resets.
                 let job_started = elapsed();
@@ -286,13 +303,30 @@ impl WorkflowPlan {
                     }
                     Ok(()) => {
                         let mut ordinary_failed = false;
+                        let mut step_states = conditions::StepStates::default();
                         for (step_index, step) in job.steps.iter().enumerate() {
                             if !job_live() {
                                 result.outcome = job_stopped();
                                 break;
                             }
-                            if !step_condition(step.condition, ordinary_failed) {
-                                continue;
+                            match conditions::step_condition(
+                                &step.condition,
+                                ordinary_failed,
+                                &completed,
+                                &exported,
+                                &step_states,
+                                &result,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    step_states.skipped(step.id.as_deref());
+                                    continue;
+                                }
+                                Err(failure) => {
+                                    result.outcome = JobOutcome::Refused;
+                                    result.failure = Some(failure);
+                                    break;
+                                }
                             }
                             if remaining < 2 {
                                 result.outcome = JobOutcome::OutputLimit;
@@ -465,6 +499,7 @@ impl WorkflowPlan {
                                     let tolerated =
                                         !containment_lost && step_report.can_tolerate_failure();
                                     step_report.outcome_tolerated = tolerated;
+                                    step_states.observed(step.id.as_deref(), outcome, tolerated);
                                     result.steps.push(step_report);
                                     if tolerated {
                                         // Preserve the actual failed observation. Only this
@@ -644,44 +679,6 @@ impl WorkflowPlan {
             report.jobs.push(result);
         }
         Ok(report)
-    }
-}
-
-fn job_condition(
-    condition: Condition,
-    needs: &[String],
-    completed: &BTreeMap<&str, JobOutcome>,
-) -> bool {
-    let states = needs
-        .iter()
-        .filter_map(|need| completed.get(need.as_str()).copied())
-        .collect::<Vec<_>>();
-    if states.len() != needs.len() {
-        return false;
-    }
-    let unsafe_terminal = states
-        .iter()
-        .any(|state| matches!(state, JobOutcome::Cancelled | JobOutcome::Refused));
-    match condition {
-        Condition::Success => states.iter().all(|state| *state == JobOutcome::Succeeded),
-        Condition::Failure => {
-            !unsafe_terminal
-                && states.iter().any(|state| {
-                    matches!(
-                        state,
-                        JobOutcome::Failed | JobOutcome::TimedOut | JobOutcome::OutputLimit
-                    )
-                })
-        }
-        Condition::Always => !unsafe_terminal,
-    }
-}
-
-const fn step_condition(condition: Condition, ordinary_failed: bool) -> bool {
-    match condition {
-        Condition::Success => !ordinary_failed,
-        Condition::Failure => ordinary_failed,
-        Condition::Always => true,
     }
 }
 

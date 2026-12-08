@@ -93,7 +93,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "job.if",
         status: ConstructStatus::Normalized,
-        reason: "only the closed native predicates success(), failure(), and always() are accepted; all other expressions refuse",
+        reason: "closed success()/failure()/always() gates and one exact string ==/!= comparison over a direct nonmatrix needs result or declared output; bare comparisons imply success(), and arbitrary expressions refuse",
     },
     Construct {
         key: "job.needs",
@@ -153,7 +153,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.if",
         status: ConstructStatus::Normalized,
-        reason: "only success(), failure(), and always() are accepted; conditions observe native terminal outcomes and grant no authority",
+        reason: "closed status gates and one exact string ==/!= comparison over direct nonmatrix needs or earlier named step outcome/conclusion/output; values are literal, missing outputs refuse, and predicates grant no authority",
     },
     Construct {
         key: "step.name",

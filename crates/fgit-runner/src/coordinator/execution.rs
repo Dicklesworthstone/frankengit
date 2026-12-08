@@ -35,6 +35,17 @@ pub(super) fn lower_command(
             WorkflowError::UnsupportedRunner(job.runs_on.clone()),
         ));
     }
+    if job.condition.predicate().is_some()
+        || job
+            .steps
+            .iter()
+            .any(|step| step.condition.predicate().is_some())
+    {
+        return Err(unsupported(
+            job,
+            "typed condition predicates require the job-scoped workflow executor",
+        ));
+    }
     if !job.outputs.is_empty()
         || job
             .steps

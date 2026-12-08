@@ -73,7 +73,7 @@ pub(super) fn resolve_step_environment(
     context.resolve_step_outputs(|reference| observed_step_value(report, reference))
 }
 
-fn observed_step_value<'a>(
+pub(super) fn observed_step_value<'a>(
     report: &'a JobReport,
     reference: &StepOutputReference,
 ) -> Option<&'a str> {
