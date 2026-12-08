@@ -43,7 +43,7 @@ function button(node, prefix) {
 const commentReads = calls => calls.filter(call => new URL(call.url).pathname.endsWith('/comments') && call.method === 'GET');
 const writes = calls => calls.filter(call => call.method === 'POST' && call.headers['Idempotency-Key']);
 
-async function harness({ observed = show(), read = null, dispatch = null, compare = null } = {}) {
+async function harness({ observed = show(), read = null, dispatch = null, compare = null, source = null } = {}) {
   const doc = fakeDocument(), calls = [], digests = new Set(), candidate = candidateFixture(observed.object_format);
   const node = id => { const value = doc.getElementById(id); assert.ok(value, `missing template control ${id}`); return value; };
   // The shared DOM double discovers controls but does not implement option
@@ -75,6 +75,7 @@ async function harness({ observed = show(), read = null, dispatch = null, compar
     const call = { url: String(url), ...options, bytes: options.body === undefined ? null
       : typeof options.body === 'string' ? options.body : await options.body.text() };
     calls.push(call);
+    if (source && url.pathname.includes('/api/v1/source/')) return source(call);
     if (url.pathname.endsWith('/comments/append')) {
       assert.equal(call.method, 'POST');
       return dispatch ? dispatch(call, app.client.pending) : json(terminal(app.client.pending));
@@ -161,6 +162,82 @@ test('anchored conversation renders exact and outdated source identities as iner
   assert.equal(writes(h.calls).length, 0); assert.equal(h.client.pending, null); assert.equal(h.client.candidate, null);
   assert.equal(h.node('comment-stage').disabled, false);
   h.disconnect(); assert.equal(h.node('conversation').textContent, '');
+});
+
+function postedSource(format, side, change = value => value) {
+  const file = Buffer.from([0x61, 0x0a, 0xff, 0x62, 0x0d, 0x0a, 0x63]);
+  const blob = createHash(format).update(`blob ${file.length}\0`).update(file).digest('hex');
+  const width = blob.length, target = 'b'.repeat(width), tip = 'f'.repeat(width), root = 'e'.repeat(width);
+  const original = anchor(format, { blob, side, byte_start: 2, byte_end: 7, line_start: 1, line_count: 2,
+    mode: '100755', path_hex: '7372632fff' });
+  const ref = original[side === 'before' ? 'target_ref_hex' : 'source_ref_hex'];
+  const commit = side === 'before' ? original.compared_base : original.source_tip;
+  const read = () => json(conversation({ object_format: format, discussion_version: 1, comments: [
+    comment(1, { anchor: original, anchor_status: side === 'before' ? 'outdated' : 'exact' })] }));
+  const observed = show({ object_format: format, pull_request: row(1, { data: data({ object_format: format,
+    source_tip: original.source_tip, target_tip: target }) }) });
+  const common = { ...ids, object_format: format, ref: null, ref_hex: ref, snapshot_token: conversationHead,
+    source_head: 'conversation-authority-head', source_rcr: 'source-record', root_tree: root, read_only: true,
+    published: false, transaction_created: false };
+  const source = call => {
+    assert.equal(call.method, 'POST'); assert.equal(call.headers['Idempotency-Key'], undefined);
+    const fields = Object.fromEntries(new URLSearchParams(call.bytes));
+    assert.equal(fields.ref_hex, ref); assert.equal(fields.object_format, format); assert.equal(fields.expected_head, conversationHead);
+    if (new URL(call.url).pathname.endsWith('/source/tree')) {
+      assert.equal(fields.limit, '1');
+      return json({ ...common, type: 'source_tree', path_hex: null, after_hex: null, entries: [], limit: 1,
+        object_id: root, source_commit: tip });
+    }
+    assert.ok(new URL(call.url).pathname.endsWith('/source/historical-blob'));
+    assert.equal(fields.expected_ref_tip, tip); assert.equal(fields.at_commit, commit); assert.equal(fields.path_hex, original.path_hex);
+    assert.equal(fields.offset, '0'); assert.equal(fields.limit, '1048576');
+    const reply = change({ schema_version: 1, type: 'historical_source', selection: 'visible-ref-ancestor-v1',
+      read_only: true, published: false, transaction_created: false, source_ref_tip: tip, at_commit: commit,
+      source: { ...common, type: 'source_blob', source_commit: commit, object_id: blob, path_hex: original.path_hex,
+        kind: 'executable', symlink_followed: false, offset: 0, next_offset: null, total_bytes: file.length,
+        returned_bytes: file.length, content_hex: file.toString('hex') } });
+    return reply instanceof Response || reply instanceof Promise ? reply : json(reply);
+  };
+  return { observed, read, source, original };
+}
+
+for (const [format, side] of [['sha1', 'after'], ['sha256', 'before']]) {
+  test(`${format}: a posted ${side} comment opens original verified lines through its visible reference`, async t => {
+    const h = await harness(postedSource(format, side)); t.after(h.disconnect);
+    await h.load(); assert.equal(h.calls.some(call => new URL(call.url).pathname.includes('/source/')), false);
+    button(h.node('conversation'), 'Show original source lines').click(); await h.ready();
+    assert.match(h.node('status').textContent, /Original source lines verified/);
+    assert.ok(h.node('conversation').textContent.includes('\\xffb\\x0d\nc'));
+    assert.equal(writes(h.calls).length, 0); assert.equal(h.client.pending, null);
+  });
+}
+
+test('source denial, changed identity, forged bytes and incorrect line numbers reveal no excerpt', async t => {
+  for (const [change, lineStart] of [
+    [() => json({}, 404), 1],
+    [value => { value.source.repository_incarnation = 'another-incarnation'; return value; }, 1],
+    [value => { value.source.path_hex = '7a'; return value; }, 1],
+    [value => { value.source.content_hex = '620aff620d0a63'; return value; }, 1],
+    [value => value, 2],
+  ]) {
+    const options = postedSource('sha1', 'before', change);
+    options.original.line_start = lineStart;
+    const h = await harness(options); t.after(h.disconnect); await h.load();
+    button(h.node('conversation'), 'Show original source lines').click(); await h.ready();
+    assert.doesNotMatch(h.node('status').textContent, /Original source lines verified/);
+    assert.equal(h.node('conversation').textContent.includes('\\xffb'), false);
+    assert.ok(h.node('conversation').textContent.includes('Discussion entry 1'));
+    assert.equal(writes(h.calls).length, 0);
+  }
+});
+
+test('disconnect while reading historical bytes discards the original excerpt', async t => {
+  const late = deferred(), h = await harness(postedSource('sha1', 'after', value => late.promise.then(() => json(value))));
+  t.after(h.disconnect); await h.load();
+  button(h.node('conversation'), 'Show original source lines').click();
+  await until(() => h.calls.some(call => new URL(call.url).pathname.endsWith('/historical-blob')));
+  h.disconnect(); late.resolve(); await h.ready();
+  assert.equal(h.node('conversation').textContent, ''); assert.equal(writes(h.calls).length, 0);
 });
 
 for (const format of ['sha1', 'sha256']) for (const mode of ['merge-base', 'direct']) {

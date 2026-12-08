@@ -662,7 +662,19 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
         for (const comment of result.reply.comments) {
           const section = element(doc, 'section'); nodes.conversation.append(section);
           item(doc, section, 'h3', `Comment ${comment.version} · ${comment.actor}`);
-          if (comment.anchor) renderCommentAnchor(doc, section, comment.anchor, comment.anchor_status);
+          if (comment.anchor) {
+            renderCommentAnchor(doc, section, comment.anchor, comment.anchor_status);
+            const excerpt = element(doc, 'div');
+            button(section, 'Show original source lines', () => run('read', async guard => {
+              if (conversation !== result || selected?.row !== row) fail('Reload this conversation to view its source.');
+              excerpt.replaceChildren();
+              const bytes = await client.commentSource(number, result, comment.version); guard();
+              if (conversation !== result || selected?.row !== row) fail('The selected conversation changed.');
+              item(doc, excerpt, 'pre', displayBytes(bytes));
+              status('Original source lines verified against the Git blob recorded on this comment.');
+            }));
+            section.append(excerpt);
+          }
           section.append(markdownBody(doc, comment.body, comment.body_rendered, {
             cryptoImpl, current: () => client.connected && generation === renderGeneration && conversation === result && selected?.row === row,
           }).element);
