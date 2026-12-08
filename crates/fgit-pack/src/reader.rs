@@ -5,7 +5,7 @@ use crate::{
     Deadline, DeltaBase, DeltaObject, EntryKind, ObjectFormat, ObjectId, PackEntryHeader,
     PackError, PackHeader, PackLimits, PackObject, PackTrailerVerifier, ParsedDeltaBase,
     checkpoint, decode_entry_header, object_id_from_bytes, parse_delta_base, parse_pack_header,
-    split_pack_trailer, validate_object_count, validate_pack_trailer,
+    split_pack_trailer, validate_object_count, validate_pack_trailer_with_deadline,
 };
 
 /// An inflated pack entry that is still quarantine data.
@@ -272,7 +272,7 @@ pub fn read_verified_pack(
     deadline: &mut impl Deadline,
     verifier: &impl PackTrailerVerifier,
 ) -> Result<QuarantinedPack, PackError> {
-    validate_pack_trailer(input, format, limits, verifier)?;
+    validate_pack_trailer_with_deadline(input, format, limits, verifier, deadline)?;
     parse_quarantined_pack(input, format, limits, deadline)
 }
 

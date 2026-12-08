@@ -128,6 +128,21 @@ pub trait PackTrailerVerifier {
     /// Returns `true` only when `trailer` is the native digest of `body` in
     /// `format`'s identity domain.
     fn verify(&self, body: &[u8], trailer: &[u8], format: ObjectFormat) -> bool;
+
+    /// Bounded native implementations checkpoint inside the digest loop.
+    /// Existing injected verifiers still receive their complete input.
+    fn verify_with_deadline(
+        &self,
+        body: &[u8],
+        trailer: &[u8],
+        format: ObjectFormat,
+        deadline: &mut dyn Deadline,
+    ) -> Result<bool, PackError> {
+        checkpoint(deadline)?;
+        let matches = self.verify(body, trailer, format);
+        checkpoint(deadline)?;
+        Ok(matches)
+    }
 }
 
 /// Verifies a pack trailer before exposing even its raw body to an admitting
@@ -139,8 +154,19 @@ pub fn validate_pack_trailer<'a>(
     limits: &PackLimits,
     verifier: &impl PackTrailerVerifier,
 ) -> Result<&'a [u8], PackError> {
+    validate_pack_trailer_with_deadline(input, format, limits, verifier, &mut || true)
+}
+
+/// Verify a pack trailer under the request's cancellation/deadline boundary.
+pub fn validate_pack_trailer_with_deadline<'a>(
+    input: &'a [u8],
+    format: ObjectFormat,
+    limits: &PackLimits,
+    verifier: &impl PackTrailerVerifier,
+    deadline: &mut impl Deadline,
+) -> Result<&'a [u8], PackError> {
     let (body, trailer) = split_pack_trailer(input, format, limits)?;
-    if verifier.verify(body, trailer, format) {
+    if verifier.verify_with_deadline(body, trailer, format, deadline)? {
         Ok(body)
     } else {
         Err(PackError::TrailerChecksumMismatch)

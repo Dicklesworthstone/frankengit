@@ -66,6 +66,7 @@ pub use pack::{
     EntryKind, PackEntryHeader, PackHeader, PackTrailerVerifier, ParsedDeltaBase,
     decode_entry_header, decode_ofs_delta_base, parse_delta_base, parse_pack_header,
     split_pack_trailer, validate_object_count, validate_pack_trailer,
+    validate_pack_trailer_with_deadline,
 };
 pub use reader::{
     QuarantinedEntry, QuarantinedPack, RetainedPackBytes, parse_quarantined_pack,

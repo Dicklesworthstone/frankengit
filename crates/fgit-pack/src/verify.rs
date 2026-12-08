@@ -1,9 +1,36 @@
+use fgit_crypto::{DigestHasher, Sha1Hasher, Sha256Hasher};
 use fgit_git_object::{AcceptanceProfile, ObjectError, ObjectType, ParseLimits, ParsedObject};
 
 use crate::{
-    EntryKind, IdxChecksumVerifier, ObjectFormat, ObjectId, PackError, PackTrailerVerifier,
-    QuarantinedEntry,
+    Deadline, EntryKind, IdxChecksumVerifier, ObjectFormat, ObjectId, PackError,
+    PackTrailerVerifier, QuarantinedEntry, checkpoint,
 };
+
+#[derive(Clone)]
+pub(super) enum NativeHasher {
+    Sha1(Sha1Hasher),
+    Sha256(Sha256Hasher),
+}
+impl NativeHasher {
+    pub(super) const fn new(format: ObjectFormat) -> Self {
+        match format {
+            ObjectFormat::Sha1 => Self::Sha1(Sha1Hasher::new()),
+            ObjectFormat::Sha256 => Self::Sha256(Sha256Hasher::new()),
+        }
+    }
+    pub(super) fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(h) => h.update(bytes),
+            Self::Sha256(h) => h.update(bytes),
+        }
+    }
+    pub(super) fn finish(self) -> ObjectId {
+        match self {
+            Self::Sha1(h) => fgit_types::native::GitOidSha1::from_bytes(h.finish()).into(),
+            Self::Sha256(h) => fgit_types::native::GitOidSha256::from_bytes(h.finish()).into(),
+        }
+    }
+}
 
 /// Native Git SHA trailer verifier backed exclusively by `fgit-crypto`.
 /// It is suitable for both pack and idx v2 checksum boundaries.
@@ -13,6 +40,22 @@ pub struct NativeChecksumVerifier;
 impl PackTrailerVerifier for NativeChecksumVerifier {
     fn verify(&self, body: &[u8], trailer: &[u8], format: ObjectFormat) -> bool {
         digest_matches(body, trailer, format)
+    }
+
+    fn verify_with_deadline(
+        &self,
+        body: &[u8],
+        trailer: &[u8],
+        format: ObjectFormat,
+        deadline: &mut dyn Deadline,
+    ) -> Result<bool, PackError> {
+        let mut hash = NativeHasher::new(format);
+        for chunk in body.chunks(crate::STREAM_PACK_CHUNK_BYTES) {
+            checkpoint(deadline)?;
+            hash.update(chunk);
+        }
+        checkpoint(deadline)?;
+        Ok(hash.finish().as_bytes() == trailer)
     }
 }
 
@@ -123,6 +166,58 @@ pub fn verify_base_entry(
 mod tests {
     use super::*;
     use crate::PackEntryHeader;
+
+    #[test]
+    fn native_trailer_hash_checks_deadline_between_chunks_in_both_formats() {
+        use crate::{NativeChecksumVerifier, ObjectFormat, PackError};
+
+        let body = vec![0x5a; 3 * crate::STREAM_PACK_CHUNK_BYTES + 7];
+        let limits = crate::PackLimits::default();
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let mut pack = body.clone();
+            match format {
+                ObjectFormat::Sha1 => pack.extend(fgit_crypto::sha1_digest(&body)),
+                ObjectFormat::Sha256 => pack.extend(fgit_crypto::sha256_digest(&body)),
+            }
+            assert_eq!(
+                crate::validate_pack_trailer_with_deadline(
+                    &pack,
+                    format,
+                    &limits,
+                    &NativeChecksumVerifier,
+                    &mut || true,
+                ),
+                Ok(body.as_slice())
+            );
+            pack[3] ^= 1;
+            assert_eq!(
+                crate::validate_pack_trailer_with_deadline(
+                    &pack,
+                    format,
+                    &limits,
+                    &NativeChecksumVerifier,
+                    &mut || true,
+                ),
+                Err(PackError::TrailerChecksumMismatch)
+            );
+
+            // Expire during the digest. A one-shot hash returns the checksum
+            // mismatch instead and never stops inside this malformed input.
+            let mut checkpoints = 0;
+            let result = crate::read_verified_pack(
+                &pack,
+                format,
+                &limits,
+                &mut || {
+                    checkpoints += 1;
+                    checkpoints < 3
+                },
+                &NativeChecksumVerifier,
+            );
+            assert_eq!(result, Err(PackError::DeadlineExceeded));
+            assert_eq!(checkpoints, 3);
+        }
+    }
 
     #[test]
     fn verifies_object_type_and_native_oid_without_accepting_deltas_as_typed() {

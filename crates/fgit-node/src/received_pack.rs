@@ -27,7 +27,8 @@ use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_git_object::ObjectType;
 use fgit_pack::{
     Deadline, EntryKind, NativeChecksumVerifier, PackError, PackLimits, PackOrderKey,
-    PackWriteError, ParsedDeltaBase, QuarantinedPack, RetainedPackBytes, validate_pack_trailer,
+    PackWriteError, ParsedDeltaBase, QuarantinedPack, RetainedPackBytes,
+    validate_pack_trailer_with_deadline,
 };
 use fgit_types::GitOid;
 
@@ -368,16 +369,19 @@ impl ReceivedPackCache {
         };
         // The public parser accepts a verifier trait, so independently require
         // the native checksum before establishing reusable custody.
-        if validate_pack_trailer(
+        match validate_pack_trailer_with_deadline(
             bytes.bytes(),
             bytes.format(),
             limits,
             &NativeChecksumVerifier,
-        )
-        .is_err()
-        {
-            check(deadline)?;
-            return Ok(None);
+            deadline,
+        ) {
+            Ok(_) => {}
+            Err(PackError::DeadlineExceeded) => return Err(PackError::DeadlineExceeded),
+            Err(_) => {
+                check(deadline)?;
+                return Ok(None);
+            }
         }
         check(deadline)?;
         let mut metadata = Vec::new();

@@ -8,9 +8,10 @@
 use std::fmt;
 use std::io::{self, BufRead};
 
-use fgit_crypto::{DigestHasher, Sha1Hasher, Sha256Hasher};
+use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_deflate::{BoundedStreamProgress, CancellationProbe, Inflater};
 
+use crate::verify::NativeHasher;
 use crate::{
     Deadline, EntryKind, ObjectFormat, ObjectId, PackEntryHeader, PackError, PackHeader,
     PackLimits, ParsedDeltaBase, QuarantinedEntry, checkpoint, decode_entry_header,
@@ -489,32 +490,6 @@ struct Probe<'a, D>(&'a mut D);
 impl<D: Deadline> CancellationProbe for Probe<'_, D> {
     fn is_cancelled(&mut self) -> bool {
         !self.0.checkpoint()
-    }
-}
-
-#[derive(Clone)]
-enum NativeHasher {
-    Sha1(Sha1Hasher),
-    Sha256(Sha256Hasher),
-}
-impl NativeHasher {
-    const fn new(format: ObjectFormat) -> Self {
-        match format {
-            ObjectFormat::Sha1 => Self::Sha1(Sha1Hasher::new()),
-            ObjectFormat::Sha256 => Self::Sha256(Sha256Hasher::new()),
-        }
-    }
-    fn update(&mut self, bytes: &[u8]) {
-        match self {
-            Self::Sha1(h) => h.update(bytes),
-            Self::Sha256(h) => h.update(bytes),
-        }
-    }
-    fn finish(self) -> ObjectId {
-        match self {
-            Self::Sha1(h) => fgit_types::native::GitOidSha1::from_bytes(h.finish()).into(),
-            Self::Sha256(h) => fgit_types::native::GitOidSha256::from_bytes(h.finish()).into(),
-        }
     }
 }
 
