@@ -14,6 +14,15 @@ results. The trusted-local operator grants remain the authority for each later
 operation. This is the single-head queue profile; it does not construct a
 multi-PR speculative batch or grant automatic landing authority.
 
+For a linear rebase, select `prepare_queue_rebase` on the same tool. Supply the
+queue and PR coordinates, the exclusive common ancestor in `upstream`,
+`profile: "path-v1"`, a committer and timestamp, and the empty-commit policy.
+The receipt describes each original and rewritten commit. Inspect the clean
+bundle with its returned `inspection_arguments` and pass the reviewed
+`publication_arguments` plus the original idempotency key to
+`frankengit_queue_land_rebase`. A conflict or an empty-commit stop returns
+the stopping point without a landing bundle.
+
 ## Launch grants
 
 Queue preparation requires all three read grants together:
@@ -37,7 +46,7 @@ applies, including hiding a complete queue when one of its sources is hidden.
 | Queue preparation | `--allow-source --allow-pulls --allow-queues` | Supply the exact queue and PR subject plus explicit commit metadata. |
 | Candidate inspection | `--allow-source --allow-pulls` | Submit the returned `inspection_arguments` to `frankengit_source_candidate`. |
 | Candidate review | `--allow-review-writes` | Submit `candidate_arguments` to `frankengit_pull_review` with an independently chosen decision, reviewer version and original key. |
-| Queue landing | `--allow-queue-landings` | Submit the original queue `publication_arguments` to the returned `publication_tool`: `frankengit_queue_land_candidate` or `frankengit_queue_land_squash`, with a caller-owned original key. |
+| Queue landing | `--allow-queue-landings` | Submit the original queue `publication_arguments` to the returned `publication_tool`: `frankengit_queue_land_candidate`, `frankengit_queue_land_squash`, or `frankengit_queue_land_rebase`, with a caller-owned original key. |
 | Outcome recovery | `--allow-outcomes` | Query `frankengit_transaction_outcome` with the original key. |
 
 Refresh, review, landing and outcome sessions require the launch-bound `--principal` and

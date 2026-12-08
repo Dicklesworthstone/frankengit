@@ -4,8 +4,10 @@ mod inspection;
 #[cfg(test)]
 mod tests;
 
+use super::super::super::queues;
 use super::*;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
+use fgit_forge::QueueNumber;
 use fgit_forge::preparation::rebase::resolutions::{
     RebaseCommitResolution, RebaseResolvedStep, validate_rebase_resolutions,
 };
@@ -29,6 +31,7 @@ const PREPARATION_LIMITS: &[(&str, usize, usize)] = &[
 
 #[derive(Debug)]
 struct Input {
+    queue: Option<(QueueNumber, AggregateVersion)>,
     selection: Selection,
     request: RebaseRequest,
     committer: RebaseCommitter,
@@ -38,7 +41,9 @@ struct Input {
 }
 impl Input {
     fn operation(&self) -> &'static str {
-        if self.resolutions.is_some() {
+        if self.queue.is_some() {
+            QUEUE_REBASE_PREPARE
+        } else if self.resolutions.is_some() {
             REBASE_RESOLVE
         } else {
             REBASE_PREPARE
@@ -87,8 +92,9 @@ fn limit(
 }
 
 fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
-    let resolving = match required(args, "operation")? {
-        REBASE_PREPARE => false,
+    let operation = required(args, "operation")?;
+    let resolving = match operation {
+        REBASE_PREPARE | QUEUE_REBASE_PREPARE => false,
         REBASE_RESOLVE => true,
         _ => return Err(ToolError::invalid("unsupported_rebase_profile")),
     };
@@ -105,12 +111,25 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
     if resolving {
         allowed.push("resolutions");
     }
+    if operation == QUEUE_REBASE_PREPARE {
+        allowed.extend(["queue_number", "expected_queue_version"]);
+    }
     require_fields(args, &allowed)?;
     if required(args, "profile")? != "path-v1" {
         return Err(ToolError::invalid("unsupported_rebase_profile"));
     }
     let merge_profile = super::super::replay::input::parse_merge_profile(args)?;
     let selection = selection(args, format)?;
+    let queue = if operation == QUEUE_REBASE_PREPARE {
+        selection
+            .subject
+            .pull_request_version
+            .next()
+            .map_err(|_| ToolError::invalid("pr_version_exhausted"))?;
+        Some(queue::coordinates(args)?)
+    } else {
+        None
+    };
     if resolving && selection.expected_head.is_none() {
         return Err(ToolError::invalid("resolution_snapshot_required"));
     }
@@ -167,6 +186,7 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
         None
     };
     Ok(Input {
+        queue,
         selection,
         request,
         committer,
@@ -223,6 +243,12 @@ pub(super) fn schema(operation: &str) -> Value {
         "timestamp",
         "empty",
     ];
+    if operation == QUEUE_REBASE_PREPARE {
+        for name in ["queue_number", "expected_queue_version"] {
+            properties.insert(name.into(), super::super::super::decimal_schema());
+            required.push(name);
+        }
+    }
     if operation == REBASE_RESOLVE {
         properties.insert(
             "resolutions".into(),
@@ -238,13 +264,54 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     if backend.options.agent_token_file.is_some() || backend.agent.is_some() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
-    if required(args, "operation")? == REBASE_INSPECT {
+    let operation = required(args, "operation")?;
+    if operation == QUEUE_REBASE_PREPARE && !backend.options.queues.read {
+        return Err(ToolError::invalid("tool_not_granted"));
+    }
+    if operation == REBASE_INSPECT {
         return inspection::call(backend, args);
     }
     let input = parse(args, backend.options.format)?;
     let context = backend.command_context();
     checkpoint(&mut || context.is_live())?;
-    let result = if let Some(recipes) = &input.resolutions {
+    let result = if let Some((number, version)) = input.queue {
+        let prepared = backend
+            .node
+            .runtime()
+            .block_on(
+                backend
+                    .node
+                    .prepare_queue_head_rebase_bundle_with_profile_in(
+                        &context,
+                        number,
+                        version,
+                        &input.selection.subject,
+                        &Default::default(),
+                        input.request.upstream,
+                        &input.committer,
+                        input.limits,
+                        input.request.empty,
+                        input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
+                    ),
+            )
+            .map_err(|error| match error {
+                NodeWorkspaceRefusal::StaleWorkspaceBase if context.is_live() => {
+                    ToolError::failed("queue_subject_moved")
+                }
+                other => preparation_error(other, context.is_live()),
+            })?;
+        if prepared.number != number || prepared.expected_version != version {
+            return Err(invalid_report());
+        }
+        Ok((
+            fgit_node::PreparedPullRequestRebaseBundle {
+                source_head: prepared.source_head,
+                subject: prepared.subject,
+                preparation: prepared.preparation,
+            },
+            Vec::new(),
+        ))
+    } else if let Some(recipes) = &input.resolutions {
         backend.node.runtime().block_on(
             backend
                 .node
@@ -393,8 +460,18 @@ fn render(
     if let Some(profile) = input.merge_profile {
         fields.insert("merge_profile".into(), text(profile.as_str()));
     }
+    let kind = if let Some((number, version)) = input.queue {
+        fields.insert("queue_number".into(), text(number.get().to_string()));
+        fields.insert(
+            "expected_queue_version".into(),
+            text(version.get().to_string()),
+        );
+        "queue_rebase_preparation"
+    } else {
+        "pull_rebase_preparation"
+    };
     fields.extend([
-        ("type".into(), text("pull_rebase_preparation")),
+        ("type".into(), text(kind)),
         ("schema_version".into(), json::number(1)),
         ("operation".into(), text(input.operation())),
         ("profile".into(), text("path-v1")),
@@ -513,14 +590,38 @@ fn render(
             }
             let bytes = artifact.bundle.as_deref().ok_or_else(invalid_report)?;
             let digest = sha256_digest(bytes);
-            let handoff = arguments(
-                &prepared.subject,
-                CandidateBinding {
-                    merge_base: request.upstream,
-                    commit: plan.commit,
-                },
-                bytes,
-            )?;
+            let candidate = CandidateBinding {
+                merge_base: request.upstream,
+                commit: plan.commit,
+            };
+            let handoff = arguments(&prepared.subject, candidate, bytes)?;
+            let (publisher, publication) = if let Some((number, version)) = input.queue {
+                let incarnation = backend.node.repository_incarnation_id();
+                let fields = queue::landing_fields(
+                    number,
+                    version,
+                    &prepared.subject,
+                    incarnation,
+                    candidate,
+                    bytes,
+                )?;
+                let command =
+                    queues::parse_rebase_landing(&fields, backend.options.format, incarnation)
+                        .map_err(|_| invalid_report())?;
+                if command.number != number
+                    || command.expected_version != version
+                    || command.pull_request != prepared.subject.pull_request
+                    || command.expected_pull_request_version
+                        != prepared.subject.pull_request_version
+                    || command.expected_policy_epoch != prepared.subject.policy_epoch
+                    || command.merge != candidate.merge(&prepared.subject)
+                {
+                    return Err(invalid_report());
+                }
+                (queues::LAND_REBASE, queue::finish_landing(fields)?)
+            } else {
+                (super::super::super::merge_writes::NAME, handoff.clone())
+            };
             let mut inspect = handoff.object().ok_or_else(invalid_report)?.clone();
             inspect.insert("operation".into(), text(REBASE_INSPECT));
             inspect.insert(
@@ -541,15 +642,12 @@ fn render(
                 ("merge_base".into(), text(raw_oid(request.upstream))),
                 ("bundle_sha256".into(), text(hex(&digest))),
                 ("bundle_bytes".into(), text(bytes.len().to_string())),
-                ("candidate_arguments".into(), handoff.clone()),
-                ("publication_arguments".into(), handoff),
+                ("candidate_arguments".into(), handoff),
+                ("publication_arguments".into(), publication),
                 ("inspection_arguments".into(), inspect),
                 ("inspection_tool".into(), text(NAME)),
                 ("review_tool".into(), text(reviews::NAME)),
-                (
-                    "publication_tool".into(),
-                    text(super::super::super::merge_writes::NAME),
-                ),
+                ("publication_tool".into(), text(publisher)),
             ]);
         }
         RebasePreparation::Stopped {

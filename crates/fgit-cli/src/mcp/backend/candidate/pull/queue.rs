@@ -28,17 +28,7 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
     if required(args, "operation")? != QUEUE_PREPARE {
         return Err(ToolError::invalid("unsupported_candidate_operation"));
     }
-    let number = QueueNumber::try_new(common::number(args, "queue_number")?)
-        .ok_or(ToolError::invalid("positive_queue_number_required"))?;
-    let expected_version =
-        AggregateVersion::try_new(common::number(args, "expected_queue_version")?)
-            .ok_or(ToolError::invalid("positive_queue_version_required"))?;
-    // A clean result must fit the real two-event queue transition and PR
-    // successor. Refuse exhausted coordinates before expensive object work.
-    expected_version
-        .next()
-        .and_then(AggregateVersion::next)
-        .map_err(|_| ToolError::invalid("version_exhausted"))?;
+    let (number, expected_version) = coordinates(args)?;
     let preparation = prepare::configuration(args, format)?;
     preparation
         .selection
@@ -51,6 +41,21 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
         expected_version,
         preparation,
     })
+}
+
+pub(super) fn coordinates(args: &Object) -> Result<(QueueNumber, AggregateVersion), ToolError> {
+    let number = QueueNumber::try_new(common::number(args, "queue_number")?)
+        .ok_or(ToolError::invalid("positive_queue_number_required"))?;
+    let expected_version =
+        AggregateVersion::try_new(common::number(args, "expected_queue_version")?)
+            .ok_or(ToolError::invalid("positive_queue_version_required"))?;
+    // A clean result must fit the real two-event queue transition and PR
+    // successor. Refuse exhausted coordinates before expensive object work.
+    expected_version
+        .next()
+        .and_then(AggregateVersion::next)
+        .map_err(|_| ToolError::invalid("version_exhausted"))?;
+    Ok((number, expected_version))
 }
 
 pub(super) fn schema() -> Value {
@@ -169,49 +174,14 @@ fn publication_arguments(
     bytes: &[u8],
 ) -> Result<Value, ToolError> {
     let subject = &input.preparation.selection.subject;
-    candidate.validate(subject).map_err(|_| invalid_report())?;
-    let Value::Object(mut fields) = object([
-        ("number", text(input.number.get().to_string())),
-        (
-            "expected_version",
-            text(input.expected_version.get().to_string()),
-        ),
-        ("expected_incarnation", text(incarnation.to_string())),
-        (
-            "object_format",
-            text(subject.source_tip.algorithm().as_str()),
-        ),
-        ("pull_request", text(subject.pull_request.get().to_string())),
-        (
-            "expected_pull_request_version",
-            text(subject.pull_request_version.get().to_string()),
-        ),
-        (
-            "source_reference_hex",
-            text(hex(subject.source_ref.as_bytes())),
-        ),
-        (
-            "target_reference_hex",
-            text(hex(subject.target_ref.as_bytes())),
-        ),
-        ("expected_source", text(raw_oid(subject.source_tip))),
-        ("expected_target", text(raw_oid(subject.target_tip))),
-        (
-            "expected_policy_epoch",
-            text(subject.policy_epoch.get().to_string()),
-        ),
-        ("merge_base", text(raw_oid(candidate.merge_base))),
-        ("candidate_commit", text(raw_oid(candidate.commit))),
-        ("bundle_hex_chunks", encoded_chunks(bytes)?),
-    ]) else {
-        unreachable!()
-    };
-    // Validate against the actual landing adapter, including its tighter branch
-    // and version limits. This local parser key never reaches the node or result.
-    fields.insert(
-        "idempotency_key".into(),
-        text("validate-queue-candidate-template"),
-    );
+    let fields = landing_fields(
+        input.number,
+        input.expected_version,
+        subject,
+        incarnation,
+        candidate,
+        bytes,
+    )?;
     let merge = NativeMerge {
         source_ref: subject.source_ref.clone(),
         target_ref: subject.target_ref.clone(),
@@ -249,6 +219,61 @@ fn publication_arguments(
     if !matches {
         return Err(invalid_report());
     }
+    finish_landing(fields)
+}
+
+pub(super) fn landing_fields(
+    number: QueueNumber,
+    expected_version: AggregateVersion,
+    subject: &ReviewSubject,
+    incarnation: RepositoryIncarnationId,
+    candidate: CandidateBinding,
+    bytes: &[u8],
+) -> Result<Object, ToolError> {
+    candidate.validate(subject).map_err(|_| invalid_report())?;
+    let Value::Object(mut fields) = object([
+        ("number", text(number.get().to_string())),
+        ("expected_version", text(expected_version.get().to_string())),
+        ("expected_incarnation", text(incarnation.to_string())),
+        (
+            "object_format",
+            text(subject.source_tip.algorithm().as_str()),
+        ),
+        ("pull_request", text(subject.pull_request.get().to_string())),
+        (
+            "expected_pull_request_version",
+            text(subject.pull_request_version.get().to_string()),
+        ),
+        (
+            "source_reference_hex",
+            text(hex(subject.source_ref.as_bytes())),
+        ),
+        (
+            "target_reference_hex",
+            text(hex(subject.target_ref.as_bytes())),
+        ),
+        ("expected_source", text(raw_oid(subject.source_tip))),
+        ("expected_target", text(raw_oid(subject.target_tip))),
+        (
+            "expected_policy_epoch",
+            text(subject.policy_epoch.get().to_string()),
+        ),
+        ("merge_base", text(raw_oid(candidate.merge_base))),
+        ("candidate_commit", text(raw_oid(candidate.commit))),
+        ("bundle_hex_chunks", encoded_chunks(bytes)?),
+    ]) else {
+        unreachable!()
+    };
+    // Validate against the actual landing adapter, including its tighter branch
+    // and version limits. This local parser key never reaches the node or result.
+    fields.insert(
+        "idempotency_key".into(),
+        text("validate-queue-candidate-template"),
+    );
+    Ok(fields)
+}
+
+pub(super) fn finish_landing(mut fields: Object) -> Result<Value, ToolError> {
     fields.remove("idempotency_key");
     let arguments = Value::Object(fields);
     arguments

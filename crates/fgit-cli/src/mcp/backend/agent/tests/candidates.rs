@@ -363,6 +363,7 @@ fn sponsored_discovery_and_dispatch_exclude_every_other_candidate_engine() {
         "resolve_pull_rebase",
         "inspect_pull_rebase",
         "prepare_queue_merge",
+        "prepare_queue_rebase",
         "apply",
         "unknown",
     ] {

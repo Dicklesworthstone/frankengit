@@ -99,6 +99,19 @@ pub(super) fn parse_squash_landing(
     Ok(command)
 }
 
+pub(super) fn parse_rebase_landing(
+    args: &Object,
+    format: GitHashAlgorithm,
+    incarnation: RepositoryIncarnationId,
+) -> Result<QueueRebaseLandingCommand, ToolError> {
+    let (_, Command::RebaseLanding { command, .. }) =
+        input::parse(LAND_REBASE, args, format, incarnation)?
+    else {
+        unreachable!()
+    };
+    Ok(command)
+}
+
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
     if !permitted(backend.options.queues, backend.options.writes.pulls, name) {
         return Err(ToolError::invalid("tool_not_granted"));
