@@ -175,20 +175,23 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 };
                 let session = LoopbackReceiveSession::authenticated(
                     principal,
-                    IdempotencyKey::new(key.clone()).map_err(|_| "invalid retry key")?,
+                    IdempotencyKey::new(key.clone()).map_err(|_| {
+                        ExecutionError::PreSubmission("invalid retry key".to_owned())
+                    })?,
                 );
                 match &options.operation {
                     Operation::AnchoredComment(mutation) => {
-                        service.clone()?;
-                        let anchor =
-                            node.runtime()
-                                .block_on(node.compute_issue_comment_anchor_in(
-                                    &request,
-                                    mutation.number,
-                                    mutation.target_version,
-                                    mutation.byte_start,
-                                    mutation.byte_end,
-                                ))?;
+                        service.clone().map_err(ExecutionError::PreSubmission)?;
+                        let anchor = node
+                            .runtime()
+                            .block_on(node.compute_issue_comment_anchor_in(
+                                &request,
+                                mutation.number,
+                                mutation.target_version,
+                                mutation.byte_start,
+                                mutation.byte_end,
+                            ))
+                            .map_err(ExecutionError::PreSubmission)?;
                         let command = IssueCommand {
                             number: mutation.number,
                             expected_version: ExpectedVersion::Exactly(mutation.expected_version),
@@ -205,7 +208,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                                 &command,
                                 Default::default(),
                             ))
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| ExecutionError::Submission(error.to_string()))?;
                         Ok(Completed::AnchoredMutation(command, result))
                     }
                     _ => node
@@ -254,16 +257,18 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                             }
                         })
                         .map(Completed::Mutation)
-                        .map_err(|error| match service {
-                            Ok(()) => error.to_string(),
-                            Err(service) => {
-                                format!("{error}; service intake also refused: {service}")
-                            }
+                        .map_err(|error| {
+                            ExecutionError::Submission(match service {
+                                Ok(()) => error.to_string(),
+                                Err(service) => {
+                                    format!("{error}; service intake also refused: {service}")
+                                }
+                            })
                         }),
                 }
             }
             Operation::Read(read) => {
-                service?;
+                service.map_err(ExecutionError::Submission)?;
                 let (receipt, exit) = if let Some(number) = read.number {
                     let page = node
                         .runtime()
@@ -274,7 +279,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                             read.limit,
                             read.expected_head,
                         ))
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| ExecutionError::Submission(error.to_string()))?;
                     output::history(
                         &options,
                         read,
@@ -282,7 +287,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                         page.issue.as_ref(),
                         &page.events,
                         page.next_after,
-                    )?
+                    )
+                    .map_err(ExecutionError::Submission)?
                 } else {
                     let page = node
                         .runtime()
@@ -292,14 +298,15 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                             read.limit,
                             read.expected_head,
                         ))
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| ExecutionError::Submission(error.to_string()))?;
                     output::list(
                         &options,
                         read,
                         page.source_head,
                         &page.issues,
                         page.next_after,
-                    )?
+                    )
+                    .map_err(ExecutionError::Submission)?
                 };
                 Ok(Completed::Read(receipt, exit))
             }
@@ -372,30 +379,54 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             Ok(exit)
         }
         (operation, Err(error)) => {
-            let cleanup = cleanup.map_or_else(String::new, |value| {
-                format!("; shutdown also failed: {value}")
-            });
-            match operation {
-                Operation::Mutate(_) | Operation::AnchoredComment(_) => Err(format!(
-                    "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry the identical command, version and content. Do not replace the key or refresh the expected version"
-                )),
-                Operation::AppendComment(_) => Err(format!(
-                    "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry append-comment with the identical issue number and body. Do not replace the key or change the command"
-                )),
-                Operation::AddAssignees(_) => Err(format!(
-                    "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry add-assignees with the identical issue number and assignee set. Do not replace the key or change the command"
-                )),
-                Operation::AddLabels(_) => Err(format!(
-                    "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry add-labels with the identical issue number and label set. Do not replace the key or change the command"
-                )),
-                Operation::Read(_) => Err(format!(
-                    "issue read failed: {error}{cleanup}; no complete result returned"
-                )),
-            }
+            Err(format_execution_error(operation, error, cleanup.as_deref()))
         }
         _ => Err(format!(
             "issue operation/result mismatch; cleanup: {cleanup:?}"
         )),
+    }
+}
+
+enum ExecutionError {
+    PreSubmission(String),
+    Submission(String),
+}
+
+fn format_execution_error(
+    operation: &Operation,
+    error: ExecutionError,
+    cleanup: Option<&str>,
+) -> String {
+    let cleanup = cleanup.map_or_else(String::new, |value| {
+        format!("; shutdown also failed: {value}")
+    });
+    match (operation, error) {
+        (Operation::AnchoredComment(_), ExecutionError::PreSubmission(error)) => {
+            format!("anchored issue comment refused before submission: {error}{cleanup}")
+        }
+        (_, ExecutionError::PreSubmission(error)) => {
+            format!("issue command refused before submission: {error}{cleanup}")
+        }
+        (
+            Operation::Mutate(_) | Operation::AnchoredComment(_),
+            ExecutionError::Submission(error),
+        ) => {
+            format!(
+                "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry the identical command, version and content. Do not replace the key or refresh the expected version"
+            )
+        }
+        (Operation::AppendComment(_), ExecutionError::Submission(error)) => format!(
+            "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry append-comment with the identical issue number and body. Do not replace the key or change the command"
+        ),
+        (Operation::AddAssignees(_), ExecutionError::Submission(error)) => format!(
+            "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry add-assignees with the identical issue number and assignee set. Do not replace the key or change the command"
+        ),
+        (Operation::AddLabels(_), ExecutionError::Submission(error)) => format!(
+            "no terminal issue outcome returned: {error}{cleanup}; this is not evidence of non-commit. Recover using fg outcome with the same principal and key, or retry add-labels with the identical issue number and label set. Do not replace the key or change the command"
+        ),
+        (Operation::Read(_), ExecutionError::Submission(error)) => {
+            format!("issue read failed: {error}{cleanup}; no complete result returned")
+        }
     }
 }
 enum Completed {

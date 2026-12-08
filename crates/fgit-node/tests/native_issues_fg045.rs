@@ -316,6 +316,38 @@ fn typed_cross_references_doc_anchors_and_inbox_rebuild_hold_across_hash_formats
                 .is_err()
         );
 
+        // Refusal: cross-block span (heading + paragraph) and inter-block separator span
+        // must fail closed rather than silently falling back to top-level block 0.
+        let cross_block_err = node
+            .runtime()
+            .block_on(node.compute_issue_comment_anchor_in(
+                &node.request_context(),
+                IssueNumber::FIRST,
+                AggregateVersion::FIRST,
+                0,
+                byte_end,
+            ))
+            .unwrap_err();
+        assert!(
+            cross_block_err.contains("anchor_span_not_within_node"),
+            "cross-block span must fail closed without falling back to roots()[0], got: {cross_block_err}"
+        );
+        let gap_start = u32::try_from(body.find("\n\n").unwrap()).unwrap();
+        let gap_err = node
+            .runtime()
+            .block_on(node.compute_issue_comment_anchor_in(
+                &node.request_context(),
+                IssueNumber::FIRST,
+                AggregateVersion::FIRST,
+                gap_start,
+                gap_start + 2,
+            ))
+            .unwrap_err();
+        assert!(
+            gap_err.contains("anchor_span_not_within_node"),
+            "inter-block separator span must fail closed, got: {gap_err}"
+        );
+
         // Refusal at canonical admission: forged anchor targeting a non-body version (v2 = AddCrossReference).
         let bad_target_anchor = IssueCommentAnchor {
             target_version: AggregateVersion::try_new(2).unwrap(),

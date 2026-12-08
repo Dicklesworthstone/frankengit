@@ -365,8 +365,7 @@ impl OneNode {
         }
         let best_node_id = best_node_id
             .map(|(_, _, id)| id)
-            .or_else(|| document.roots().first().copied())
-            .ok_or("anchor_node_not_found")?;
+            .ok_or("anchor_span_not_within_node")?;
         let source_label = format!("issue/{}/v{}", number.get(), target_version.get());
         let source_id = fgit_doc::SourceObjectId::new(source_label.as_bytes())
             .map_err(|_| "anchor_source_id_refused")?;

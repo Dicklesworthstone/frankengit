@@ -1171,4 +1171,20 @@ fn link_unlink_and_anchored_comment_parsing_enforce_bounds_and_hash_domains() {
         args.extend(bad.into_iter().map(str::to_owned));
         assert!(parse(&args).is_err());
     }
+
+    // Pre-submission anchor derivation failure must NOT claim uncertain commit status,
+    // while post-submission transport/admission error preserves non-evidence-of-non-commit.
+    let pre = format_execution_error(
+        &parse(&anchored).unwrap().operation,
+        ExecutionError::PreSubmission("anchor_span_not_within_node".to_owned()),
+        None,
+    );
+    assert!(pre.contains("refused before submission"));
+    assert!(!pre.contains("not evidence of non-commit"));
+    let post = format_execution_error(
+        &parse(&anchored).unwrap().operation,
+        ExecutionError::Submission("io interrupted".to_owned()),
+        None,
+    );
+    assert!(post.contains("this is not evidence of non-commit"));
 }

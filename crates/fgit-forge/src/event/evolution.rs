@@ -380,6 +380,9 @@ impl VersionedForgeEventEnvelope {
         payload_bytes: Vec<u8>,
     ) -> Result<Self, CodecRefusal> {
         schema.validate()?;
+        if schema.matches(ISSUE_EVENT_SCHEMA_V1) || schema.matches(ISSUE_EVENT_SCHEMA_V2) {
+            return Err(invalid_native("evolution.extension_schema_reserved"));
+        }
         if payload_bytes.len() > MAX_ENVELOPE_PAYLOAD_BYTES {
             return Err(invalid_native("evolution.payload_bytes"));
         }
@@ -591,6 +594,12 @@ pub fn upcast_issue_v1_to_v2(
             position,
         });
     }
+    if envelope.requirement != EventRequirement::Required {
+        return Err(SchemaEvolutionRefusal::MalformedPayload {
+            schema: envelope.schema.clone(),
+            position,
+        });
+    }
     let decoded: IssueEventV1 = decode_body(&envelope.payload_bytes, DecodeLimits::default())
         .map_err(|_| SchemaEvolutionRefusal::MalformedPayload {
             schema: envelope.schema.clone(),
@@ -667,6 +676,12 @@ pub fn project_versioned_issue_stream(
             upcasted_events += 1;
             upgraded
         } else if envelope.schema.matches(ISSUE_EVENT_SCHEMA_V2) {
+            if envelope.requirement != EventRequirement::Required {
+                return Err(SchemaEvolutionRefusal::MalformedPayload {
+                    schema: envelope.schema.clone(),
+                    position: *position,
+                });
+            }
             let decoded: ForgeEvent = decode_body(&envelope.payload_bytes, DecodeLimits::default())
                 .map_err(|_| SchemaEvolutionRefusal::MalformedPayload {
                     schema: envelope.schema.clone(),
@@ -1122,5 +1137,119 @@ mod tests {
         assert_eq!(first.events_replayed, 48);
         assert!(first.upcasted_events > 0);
         assert_eq!(first.issues.len(), 4);
+    }
+
+    #[test]
+    fn core_v1_and_v2_schemas_cannot_be_smuggled_as_optional_extensions() {
+        let issue = IssueNumber::FIRST;
+        let v1_schema = EventSchemaName::from_schema_id(ISSUE_EVENT_SCHEMA_V1);
+        let v2_schema = EventSchemaName::from_schema_id(ISSUE_EVENT_SCHEMA_V2);
+
+        // from_extension refuses core v1/v2 schemas regardless of requirement flag.
+        for schema in [&v1_schema, &v2_schema] {
+            for requirement in [
+                EventRequirement::Required,
+                EventRequirement::OptionalExtension,
+            ] {
+                assert!(
+                    VersionedForgeEventEnvelope::from_extension(
+                        issue,
+                        v(1),
+                        schema.clone(),
+                        requirement,
+                        b"payload".to_vec(),
+                    )
+                    .is_err(),
+                    "from_extension must reject reserved core schema {schema}"
+                );
+            }
+        }
+
+        // Crafted/wire-decoded core envelopes marked OptionalExtension fail closed
+        // even in NonAuthoritative projection mode and during direct upcasting.
+        let valid_v1 = VersionedForgeEventEnvelope::from_issue_v1(
+            issue,
+            v(1),
+            &IssueEventV1 {
+                actor: actor(1),
+                action: IssueActionV1::Open {
+                    title: "Core v1".into(),
+                    body: "Body".into(),
+                },
+            },
+        )
+        .unwrap();
+        let crafted_v1 = VersionedForgeEventEnvelope {
+            issue,
+            version: v(1),
+            schema: v1_schema.clone(),
+            requirement: EventRequirement::OptionalExtension,
+            payload_bytes: valid_v1.payload_bytes.clone(),
+            payload_digest: VersionedForgeEventEnvelope::compute_digest(
+                issue,
+                v(1),
+                &v1_schema,
+                EventRequirement::OptionalExtension,
+                &valid_v1.payload_bytes,
+            ),
+        };
+        assert_eq!(
+            upcast_issue_v1_to_v2(&crafted_v1, 1),
+            Err(SchemaEvolutionRefusal::MalformedPayload {
+                schema: v1_schema.clone(),
+                position: 1,
+            })
+        );
+        for mode in [
+            ProjectionMode::Authoritative,
+            ProjectionMode::NonAuthoritative,
+        ] {
+            assert_eq!(
+                project_versioned_issue_stream(&[(1, crafted_v1.clone())], mode),
+                Err(SchemaEvolutionRefusal::MalformedPayload {
+                    schema: v1_schema.clone(),
+                    position: 1,
+                })
+            );
+        }
+
+        let v2_event = IssueCommand {
+            number: issue,
+            expected_version: ExpectedVersion::NewStream,
+            action: IssueAction::Open {
+                title: "Core v2".into(),
+                body: "Body".into(),
+                labels: Vec::new(),
+            },
+        }
+        .proposed_event(actor(1))
+        .unwrap();
+        let valid_v2 = VersionedForgeEventEnvelope::from_issue_v2(&v2_event).unwrap();
+        let crafted_v2 = VersionedForgeEventEnvelope {
+            issue,
+            version: v(1),
+            schema: v2_schema.clone(),
+            requirement: EventRequirement::OptionalExtension,
+            payload_bytes: valid_v2.payload_bytes.clone(),
+            payload_digest: VersionedForgeEventEnvelope::compute_digest(
+                issue,
+                v(1),
+                &v2_schema,
+                EventRequirement::OptionalExtension,
+                &valid_v2.payload_bytes,
+            ),
+        };
+        for mode in [
+            ProjectionMode::Authoritative,
+            ProjectionMode::NonAuthoritative,
+        ] {
+            assert_eq!(
+                project_versioned_issue_stream(&[(1, crafted_v2.clone())], mode),
+                Err(SchemaEvolutionRefusal::MalformedPayload {
+                    schema: v2_schema.clone(),
+                    position: 1,
+                })
+            );
+        }
     }
 }

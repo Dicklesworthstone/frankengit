@@ -157,11 +157,18 @@ fn read_regular_file(path: &Path) -> Result<String, String> {
         return Err("input file changed to a non-regular or oversized file".to_owned());
     }
     let mut bytes = Vec::new();
+    let reserve_len = usize::try_from(opened.len())
+        .unwrap_or(MAX_INPUT_BYTES)
+        .min(MAX_INPUT_BYTES)
+        + 1;
+    bytes
+        .try_reserve(reserve_len)
+        .map_err(|_| "input file allocation refused".to_owned())?;
     file.take((MAX_INPUT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("input read: {error}"))?;
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err("input file exceeds 4 MiB limit".to_owned());
+    if bytes.len() > MAX_INPUT_BYTES || bytes.contains(&0) {
+        return Err("input file exceeds 4 MiB limit or contains NUL".to_owned());
     }
     String::from_utf8(bytes).map_err(|_| "input file must be valid UTF-8".to_owned())
 }
@@ -196,6 +203,9 @@ fn parse_records(contents: &str) -> Result<Vec<(u64, VersionedForgeEventEnvelope
 
 fn parse_envelope(obj: &Object) -> Result<VersionedForgeEventEnvelope, String> {
     if let Some(hex_value) = obj.get("envelope_hex") {
+        if obj.get("kind").is_some() {
+            return Err("ambiguous record: cannot specify both envelope_hex and kind".to_owned());
+        }
         let hex_text = hex_value
             .text()
             .ok_or("envelope_hex must be a JSON string")?;
@@ -556,5 +566,32 @@ mod tests {
             Some("incomplete_optional_extensions")
         );
         assert_eq!(non_auth_obj["skipped_optional_count"], number(1));
+
+        // Ambiguous record containing both envelope_hex and kind fails closed.
+        let ambiguous_path = write_temp_ndjson(
+            "ambiguous.ndjson",
+            &format!(
+                "{{\"envelope_hex\":\"{}\",\"kind\":\"v1\"}}\n",
+                envelopes[0].text().unwrap()
+            ),
+        );
+        let err = run_to(
+            &[ambiguous_path.to_string_lossy().into_owned()],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("ambiguous record"),
+            "expected ambiguous record refusal, got: {err}"
+        );
+
+        // Input containing NUL bytes fails closed during bounded file read.
+        let nul_path = write_temp_ndjson("nul.ndjson", "{\"kind\":\"v1\"}\0\n");
+        let nul_err =
+            run_to(&[nul_path.to_string_lossy().into_owned()], &mut Vec::new()).unwrap_err();
+        assert!(
+            nul_err.contains("NUL"),
+            "expected NUL refusal, got: {nul_err}"
+        );
     }
 }
