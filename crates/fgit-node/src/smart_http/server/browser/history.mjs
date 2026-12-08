@@ -1,3 +1,4 @@
+import { commitChangeReport } from './history-changes.mjs';
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
@@ -57,7 +58,7 @@ function httpError(status) {
   error.status = status; return error;
 }
 export class HistoryClient {
-  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null;
+  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null; #logCommits = new Map();
   // WebIDL fetch refuses any receiver but the global (Chrome: "Illegal invocation"),
   // so the stored fetch is always invoked as a plain call, never as a method of this client.
   constructor({ href, fetchImpl = globalThis.fetch, cryptoImpl = globalThis.crypto, timeoutMs = 30000 }) {
@@ -74,7 +75,7 @@ export class HistoryClient {
     this.#token = token;
   }
   cancel() { this.#generation++; this.#active?.abort(); this.#active = null; this.#blame = null; }
-  disconnect() { this.cancel(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
+  disconnect() { this.cancel(); this.#logCommits.clear(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
   async #run(work) {
     if (!this.connected) fail('Connect a source-read credential first.');
     this.cancel(); const generation = this.#generation, controller = new AbortController(); this.#active = controller;
@@ -112,7 +113,12 @@ export class HistoryClient {
   #fields(selection) {
     return { ...referenceField('ref', selection.ref), object_format: selection.object_format, expected_head: selection.head, expected_commit: selection.tip };
   }
+  #rememberLog(page) {
+    this.#logCommits = new Map(page.commits.map(({ id, tree, parents }) => [id, { id, tree, parents }]));
+    return page;
+  }
   async open(ref, algorithm, options = {}) {
+    this.#logCommits.clear();
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
       keys(options, ['first_parent', 'limit', 'path_hex', 'message_contains_hex', 'scan_limit']);
@@ -121,7 +127,7 @@ export class HistoryClient {
       const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal); check();
       const page = await historyPage(query)(raw, request, null, query, this.#crypto, check); check();
       if (this.#scope && Object.keys(page.selection.scope).some(key => page.selection.scope[key] !== this.#scope[key])) fail('Repository incarnation changed. Reconnect explicitly.');
-      this.#scope = page.selection.scope; this.#selection = page.selection; return page;
+      this.#scope = page.selection.scope; this.#selection = page.selection; return this.#rememberLog(page);
     });
   }
   async log(options = {}) {
@@ -135,7 +141,20 @@ export class HistoryClient {
       }
       const fields = { ...this.#fields(selection), ...logFields(query) };
       const raw = await this.#request('log', fields, signal); check();
-      return historyPage(query)(raw, selection, selection, query, this.#crypto, check);
+      const page = await historyPage(query)(raw, selection, selection, query, this.#crypto, check); check();
+      return this.#rememberLog(page);
+    });
+  }
+  async commitChanges(commitId, parentId = null) {
+    const selection = this.#base(), commit = this.#logCommits.get(oid(commitId, selection.object_format));
+    if (!commit) fail('Select a commit from the current history page.');
+    const parent = parentId === null ? null : oid(parentId, selection.object_format);
+    if (parent === null ? commit.parents.length !== 0 : !commit.parents.includes(parent)) fail('Select a parent recorded in this commit.');
+    const parentTree = this.#logCommits.get(parent)?.tree ?? null;
+    return this.#run(async (signal, check) => {
+      const read = query => this.#historical(selection, query, signal, check);
+      const raw = await commitChangeReport(selection, commit, parent, parentTree, read, this.#crypto, check);
+      return { raw, changes: raw.changes };
     });
   }
   // The first read selects the before tip at the already-pinned authority head.

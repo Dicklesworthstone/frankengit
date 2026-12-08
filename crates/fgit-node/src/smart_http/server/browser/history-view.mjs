@@ -1,6 +1,6 @@
 import { HistoryClient, HISTORICAL_FILE_LIMIT } from './history.mjs';
 import { bytePath, messageQuery, HISTORY_LIMITS } from './history-data.mjs';
-import { decimal, text, utf8, hex, unhex } from './pulls-core.mjs';
+import { decimal, oid, text, utf8, hex, unhex } from './pulls-core.mjs';
 const LINE_PAGE = 200, PREVIEW_BYTES = 65536;
 const COMPARE_PAGE = 25, COMPARE_HUNKS = 128, COMPARE_BYTES = 512 * 1024;
 const visible = value => String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
@@ -67,7 +67,62 @@ export function mountHistory(doc, options = {}) {
     const section = node('article'); section.append(node('h3', commit.id), node('pre', bytePreview(commit.message_hex, 4096)));
     const details = node('details'); details.append(node('summary', 'Exact commit body — identities are untrusted claims'), node('pre', bytePreview(commit.body_hex, 8192)));
     section.append(details, button('Browse this commit tree', () => historical('tree', commit.id)));
+    let parentNumber;
+    if (commit.parents.length > 1) {
+      const label = node('label', `Compare against parent (1–${commit.parents.length}, stored Git order)`);
+      parentNumber = node('input'); parentNumber.type = 'number'; parentNumber.value = '1'; parentNumber.min = '1'; parentNumber.max = String(commit.parents.length);
+      label.append(parentNumber); section.append(label);
+    }
+    section.append(button('Show changed paths', () => run(() => {
+      const index = parentNumber ? decimal(parentNumber.value, 'parent number', 1) - 1 : 0;
+      if (parentNumber && index >= commit.parents.length) throw new Error('Choose a recorded parent.');
+      return client.commitChanges(commit.id, commit.parents[index] ?? null);
+    }, renderCommitChanges)));
     return section;
+  }
+  function renderCommitChanges(result, offset = 0) {
+    clear(); raw = result.raw; ui.download.disabled = false;
+    const report = result.raw, end = Math.min(offset + COMPARE_PAGE, report.changes.length);
+    ui.content.append(node('h2', 'Changed paths in commit'), node('p', `Commit: ${report.commit}`),
+      node('p', report.parent === null ? 'Root commit compared with an empty tree.' : `Compared with parent: ${report.parent}`));
+    if (report.parent !== null && !report.parent_header_checked) {
+      ui.content.append(node('p', 'The historical source service supplied the parent root at this snapshot. Its commit header was outside the displayed history page.'));
+    }
+    const table = node('table'), heading = node('tr');
+    for (const title of ['Path', 'Change', 'Before', 'After']) heading.append(node('th', title));
+    table.append(heading);
+    for (const row of report.changes.slice(offset, end)) {
+      const tr = node('tr');
+      const how = !row.before ? 'Added' : !row.after ? 'Deleted' : row.before.kind !== row.after.kind ? 'Kind or mode changed' : 'Modified';
+      tr.append(node('td', pathLabel(row.path_hex)), node('td', how));
+      for (const side of ['before', 'after']) {
+        const entry = row[side], cell = node('td');
+        if (entry) {
+          cell.append(node('span', `${entry.kind} ${entry.object_id}`));
+          if (entry.kind !== 'gitlink') {
+            cell.append(button(`Open ${side}`, () => changedSource(result, row, side)));
+          }
+        }
+        tr.append(cell);
+      }
+      table.append(tr);
+    }
+    ui.content.append(table);
+    if (!report.changes.length) ui.content.append(node('p', 'No changed paths.'));
+    if (offset > 0) ui.paging.append(button('Previous changed paths', () => renderCommitChanges(result, Math.max(0, offset - COMPARE_PAGE))));
+    if (end < report.changes.length) ui.paging.append(button('Next changed paths', () => renderCommitChanges(result, end)));
+    ui.status.textContent = `${report.changes.length} changed paths. Expanded directory listings matched their Git tree IDs.`;
+  }
+  function changedSource(result, row, side, options = {}) {
+    const report = result.raw, entry = row[side], commit = side === 'before' ? report.parent : report.commit;
+    const root = side === 'before' ? report.parent_tree : report.root_tree;
+    return run(() => client.historical(entry.kind === 'directory' ? 'tree' : 'blob', commit, row.path_hex, options), page => {
+      const algorithm = report.selection.object_format;
+      if (oid(page.source.root_tree, algorithm) !== root || oid(page.source.object_id, algorithm) !== entry.object_id ||
+          (page.query.kind === 'blob' && page.source.kind !== entry.kind)) throw new Error('Opened source differs from the changed path.');
+      renderSource(page, next => changedSource(result, row, side, next));
+      ui.breadcrumbs.append(button('Back to changed paths', () => renderCommitChanges(result)));
+    });
   }
   function renderLog(result) {
     if (result.first_parent && result.message_contains_hex !== undefined) {
@@ -140,7 +195,7 @@ export function mountHistory(doc, options = {}) {
     if (end < result.lines.length) ui.paging.append(button('Next blame rows', () => renderBlame(result, end)));
     ui.status.textContent = `Displaying ${offset}–${end} of ${result.lines.length} validated attribution rows. Origin buttons re-read historical bytes through the same authorized ref.`;
   }
-  function renderSource(result) {
+  function renderSource(result, openRange = null) {
     const { query, source } = result;
     ui.content.append(node('h2', `Historical source: ${pathLabel(query.path_hex)}`), node('p', `Historical commit: ${query.commit}`),
       node('p', `Object: ${source.object_id}. Authorized reference: ${result.selection.ref} @ ${result.selection.tip}.`));
@@ -168,7 +223,7 @@ export function mountHistory(doc, options = {}) {
       }
       ui.content.append(table);
       if (!source.entries.length) ui.content.append(node('p', 'No directory entries on this snapshot page.'));
-      if (source.next_after_hex !== null) ui.paging.append(button('Next directory page', () => historical('tree', query.commit, query.path_hex, { after: source.next_after_hex, limit: query.limit })));
+      if (source.next_after_hex !== null) ui.paging.append(button('Next directory page', () => openRange ? openRange({ after: source.next_after_hex, limit: query.limit }) : historical('tree', query.commit, query.path_hex, { after: source.next_after_hex, limit: query.limit })));
     } else {
       ui.content.append(node('p', `Bytes [${source.offset}, ${source.offset + source.returned_bytes}) of ${source.total_bytes}. ${source.kind === 'symlink' ? 'Symlink payload only; never followed.' : 'Native file range.'}`),
         node('pre', bytePreview(source.content_hex)));
@@ -182,7 +237,7 @@ export function mountHistory(doc, options = {}) {
       }
       if (source.next_offset !== null) ui.paging.append(button('Next file range', () => result.comparisonSide
         ? comparisonFile(result.comparisonSide, query.path_hex, { offset: source.next_offset, limit: query.limit })
-        : historical('blob', query.commit, query.path_hex, { offset: source.next_offset, limit: query.limit })));
+        : openRange ? openRange({ offset: source.next_offset, limit: query.limit }) : historical('blob', query.commit, query.path_hex, { offset: source.next_offset, limit: query.limit })));
       if (result.comparisonSide && query.offset > 0) ui.paging.append(button('Previous file range', () => comparisonFile(result.comparisonSide, query.path_hex, { offset: Math.max(0, query.offset - query.limit), limit: query.limit })));
     }
     ui.status.textContent = result.originBytesVerified ? 'Exact attributed origin bytes checked at the historical commit.' : 'Historical source checked without changing the selected ref snapshot.';

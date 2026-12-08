@@ -15,6 +15,14 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("history-data.mjs"),
         )),
+        b"/ui/history/source-tree.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("source-tree.mjs"),
+        )),
+        b"/ui/history/history-changes.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("history-changes.mjs"),
+        )),
         b"/ui/history/source-reference.mjs" => Some((
             "text/javascript; charset=utf-8",
             include_str!("source-reference.mjs"),
@@ -106,6 +114,8 @@ mod tests {
             "",
             "history.mjs",
             "history-data.mjs",
+            "source-tree.mjs",
+            "history-changes.mjs",
             "source-reference.mjs",
             "history-view.mjs",
             "pulls-core.mjs",

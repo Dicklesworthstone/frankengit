@@ -365,3 +365,16 @@ for (const algorithm of ['sha1', 'sha256']) {
     }
   });
 }
+
+test('open changed paths and both historical versions of a modified file', async () => {
+  const h = harness(); await h.connect();
+  await buttons(h.get('content'), 'Show changed paths')[0].fire('click');
+  assert.match(h.get('content').textContent, /Changed paths in commit/);
+  assert.match(h.get('content').textContent, /Modified/);
+  await one(h.get('content'), 'Open before').fire('click');
+  assert.match(h.get('content').textContent, /one/);
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  await one(h.get('content'), 'Open after').fire('click');
+  assert.match(h.get('content').textContent, /ONE/);
+  assert.equal(h.f.calls.at(-1).form.get('at_commit'), h.f.tip.object_id);
+});

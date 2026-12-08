@@ -244,3 +244,11 @@ empty terminal path results, stale snapshots, cancellation and form-independent
 continuation.
 It exercises actual client, validator and controller modules with HTTP/DOM
 doubles, not browser-rendering or native-node deployment evidence.
+
+### Changed paths in a commit
+
+Choose **Show changed paths** on a history row to compare its tree with a parent recorded in the checked commit body. Merge commits accept a parent number in Git's stored order. For a root commit, every entry is an addition. The comparison covers the full commit even when a path or message filter selected the history row.
+
+The browser reads historical directories through the original visible ref, tip and authority snapshot, skips matching tree IDs, and checks each expanded directory against its native Git hash. If the selected parent is outside the displayed page, the historical service supplies its root tree. The report records whether a checked parent commit header was available. Side-by-side entries preserve modes and raw path bytes. Each readable side opens at its recorded commit and object ID. Gitlinks stay inert.
+
+One comparison shares a deadline and limits of 128 tree pages, 12,800 directory entries, 4 MiB of tree data, 512 changed paths and 2 MiB of result path bytes. An exhausted budget, stale snapshot or invalid tree aborts the comparison. Equal content under two names appears as deletion and addition.

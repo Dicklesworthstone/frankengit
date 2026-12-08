@@ -60,6 +60,11 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str, Asse
     match target.split('?').next()?.as_bytes().strip_prefix(route)? {
         b"/ui/" => Some(("text/html; charset=utf-8", HTML, AssetScope::Source)),
         b"/ui/browser.mjs" => Some(("text/javascript; charset=utf-8", SCRIPT, AssetScope::Source)),
+        b"/ui/source-tree.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("browser/source-tree.mjs"),
+            AssetScope::Source,
+        )),
         b"/ui/source-reference.mjs" => Some((
             "text/javascript; charset=utf-8",
             SOURCE_REFERENCE,
@@ -241,6 +246,7 @@ mod tests {
             "/ui/source-archive.mjs",
             "/ui/source-lfs.mjs",
             "/ui/source-reference.mjs",
+            "/ui/source-tree.mjs",
             "/ui/browser.css",
             "/ui/issues/",
             "/ui/issues.mjs",
@@ -359,6 +365,7 @@ mod tests {
                     ("/ui/source-archive.mjs", source),
                     ("/ui/source-lfs.mjs", source),
                     ("/ui/source-reference.mjs", source),
+                    ("/ui/source-tree.mjs", source),
                     ("/ui/issues/", issues),
                     ("/ui/issues.mjs", issues),
                     ("/ui/issues-view.mjs", issues),
