@@ -206,6 +206,13 @@ prefix:<lowercase-hex> selectors. Prefixes must end with a slash in decoded byte
 At most 64 selectors / 4096 decoded bytes per row restrict every Git and native
 source/merge ref write, including deletes and both ends of renames. They do not
 filter reads or grant a service. See docs/HTTP_REF_WRITE_SCOPES.md.
+Optional v3 uses frankengit-http-credentials-v3 in the same bound header and adds
+a fifth field on every row: token or mfa:<64-lowercase-hex-ed25519-verifying-key>.
+Rows with mfa:<key> authenticate as multi-factor ONLY when the request also
+presents a valid, non-expired X-FrankenGit-Mfa-Proof: <issued>:<expires>:<128-hex-sig>
+header signed by that key over the bound tenant/repository/incarnation/principal/
+token-hash/window payload (see `fg mfa-proof --help`). Without the header they
+remain single-factor; malformed, forged, or expired proofs are refused with 401.
 Choose scopes once in this order:
   read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,reviews-read,reviews-write,merges-write,protection-read,protection-write,lfs-read,lfs-write,artifact-read,queues-read,queues-write,queues-land,notifications-read,notifications-write,discussions-read,discussions-write,default-branch-write
 No scope implies another. The header must match the exact repository incarnation.

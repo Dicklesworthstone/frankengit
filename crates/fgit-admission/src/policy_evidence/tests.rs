@@ -775,10 +775,13 @@ fn exact_minor_dispatch_refuses_future_schema_truncation_suffix_and_tight_bounds
     let mut relabelled_kind = frame.clone();
     relabelled_kind[minor..minor + 2].copy_from_slice(&6_u16.to_be_bytes());
     assert!(PolicyDecisionRecord::decode(&relabelled_kind, DecodeLimits::DEFAULT).is_err());
-    future[minor..minor + 2].copy_from_slice(&7_u16.to_be_bytes());
+    let mut relabelled_timed = frame.clone();
+    relabelled_timed[minor..minor + 2].copy_from_slice(&7_u16.to_be_bytes());
+    assert!(PolicyDecisionRecord::decode(&relabelled_timed, DecodeLimits::DEFAULT).is_err());
+    future[minor..minor + 2].copy_from_slice(&8_u16.to_be_bytes());
     assert!(matches!(
         PolicyDecisionRecord::decode(&future, DecodeLimits::DEFAULT),
-        Err(CodecRefusal::SchemaMinorUnsupported { observed: 7, .. })
+        Err(CodecRefusal::SchemaMinorUnsupported { observed: 8, .. })
     ));
     PolicyDecisionRecord::decode(&frame, DecodeLimits::DEFAULT).unwrap();
 }

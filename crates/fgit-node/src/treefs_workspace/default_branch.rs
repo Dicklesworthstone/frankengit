@@ -45,10 +45,15 @@ enum AdministrationProfile {
     HttpAdministrator,
 }
 impl AdministrationProfile {
-    const fn authentication(self) -> AdmissionAuthentication {
+    const fn permits(self, authentication: &AdmissionAuthentication) -> bool {
         match self {
-            Self::TrustedLocal => AdmissionAuthentication::OperatorAssertion,
-            Self::HttpAdministrator => AdmissionAuthentication::HttpToken,
+            Self::TrustedLocal => {
+                matches!(authentication, AdmissionAuthentication::OperatorAssertion)
+            }
+            Self::HttpAdministrator => matches!(
+                authentication,
+                AdmissionAuthentication::HttpToken | AdmissionAuthentication::HttpMultiFactor
+            ),
         }
     }
 }
@@ -157,7 +162,7 @@ impl OneNode {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
-        if authenticated.authentication() != profile.authentication()
+        if !profile.permits(&authenticated.authentication())
             || authenticated.ref_write_scope.is_some()
         {
             return Err(admission_error(AdmissionError::AsyncProjectionUnavailable(

@@ -153,3 +153,92 @@ fn authentication_activation_keeps_administrator_epoch_and_fact_boundaries() {
         .is_err()
     );
 }
+
+#[test]
+fn timed_policy_requires_kind_31_and_refuses_cross_profile_relabelling() {
+    let timed_source = "policy window { aggregate unix-seconds rule open { when actor.authentication >= multi_factor and aggregate.unix-seconds >= 1700000000 and aggregate.unix-seconds < 1800000000 then allow } default deny \"closed window\" }";
+    let policy = compile_ref_policy(timed_source).unwrap();
+    assert_eq!(
+        ref_policy_profile_name(&policy).unwrap(),
+        "reference_time_window_v1"
+    );
+    assert_eq!(
+        decode_ref_policy(&policy.encode().unwrap()).unwrap(),
+        policy
+    );
+
+    let timed_event = event(installed(timed_source));
+    assert_eq!(timed_event.payload.kind(), 31);
+    let frame = encode_body(&timed_event).unwrap();
+    let decoded = decode_body::<ForgeEvent>(&frame, DecodeLimits::DEFAULT).unwrap();
+    assert_eq!(decoded, timed_event);
+    assert_eq!(encode_body(&decoded).unwrap(), frame);
+    for size in [0, 1, frame.len() / 2, frame.len() - 1] {
+        assert!(decode_body::<ForgeEvent>(&frame[..size], DecodeLimits::DEFAULT).is_err());
+    }
+    let mut suffix = frame;
+    suffix.push(0);
+    assert!(decode_body::<ForgeEvent>(&suffix, DecodeLimits::DEFAULT).is_err());
+
+    let ForgeEventPayload::ReviewProtectionChanged(change) = &timed_event.payload else {
+        panic!("protection")
+    };
+    let mut payload = Encoder::new();
+    change.write(&mut payload).unwrap();
+    let payload = payload.into_bytes();
+    assert!(
+        NativeProtectionEvent::read_with_policy(&mut Decoder::new(&payload, DecodeLimits::DEFAULT))
+            .is_err()
+    );
+    assert!(
+        NativeProtectionEvent::read_with_actor_policy(&mut Decoder::new(
+            &payload,
+            DecodeLimits::DEFAULT
+        ))
+        .is_err()
+    );
+    assert!(
+        NativeProtectionEvent::read_with_authentication_policy(&mut Decoder::new(
+            &payload,
+            DecodeLimits::DEFAULT
+        ))
+        .is_err()
+    );
+    assert!(
+        NativeProtectionEvent::read_with_principal_kind_policy(&mut Decoder::new(
+            &payload,
+            DecodeLimits::DEFAULT
+        ))
+        .is_err()
+    );
+    let mut input = Decoder::new(&payload, DecodeLimits::DEFAULT);
+    assert_eq!(
+        NativeProtectionEvent::read_with_time_window_policy(&mut input).unwrap(),
+        *change
+    );
+    input.finish().unwrap();
+
+    // Non-time-window events cannot be decoded as kind 31.
+    let auth_event = event(installed(AUTHENTICATED));
+    let ForgeEventPayload::ReviewProtectionChanged(auth_change) = &auth_event.payload else {
+        panic!("protection")
+    };
+    let mut auth_payload = Encoder::new();
+    auth_change.write(&mut auth_payload).unwrap();
+    assert!(
+        NativeProtectionEvent::read_with_time_window_policy(&mut Decoder::new(
+            &auth_payload.into_bytes(),
+            DecodeLimits::DEFAULT
+        ))
+        .is_err()
+    );
+
+    // Unsupported aggregates remain refused at compile and decode.
+    let bad_agg = "policy p { aggregate other-metric rule r { when aggregate.other-metric > 0 then allow } default deny \"bad\" }";
+    assert!(compile_ref_policy(bad_agg).is_err());
+    let raw = fgit_policy::compile_and_seal(bad_agg)
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(decode_ref_policy(&raw).is_err());
+}

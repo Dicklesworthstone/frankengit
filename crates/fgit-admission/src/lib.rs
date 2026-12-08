@@ -1864,6 +1864,8 @@ impl CanonicalRefState {
             )
             .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?;
             let id = source.pin(policy);
+            let now = crate::evidence::current_policy_instant()
+                .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?;
             let verdict = crate::policy_bridge::evaluate_effects_protection(
                 &source,
                 &id,
@@ -1872,7 +1874,7 @@ impl CanonicalRefState {
                 crate::policy_bridge::default_principal_snapshot_id(),
                 &self.refs,
                 effects,
-                fgit_policy::PolicyInstant::from_seconds(0),
+                now,
             )
             .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?;
             if let Some(code) = verdict.refusal {

@@ -153,7 +153,7 @@ fn authenticate(
 ) -> Result<LoopbackReceiveSession, ApiError> {
     let grant = profile
         .credentials
-        .authenticate(super::bearer_only(envelope.authorization()))
+        .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|error| ApiError::from_status(Status::from(error)))?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(ApiError::new(Status::NotFound, "not_found"));
@@ -307,6 +307,7 @@ fn append_principal_provenance(
                 Some(AdmissionAuthentication::HttpToken) => "\"http_token\"",
                 Some(AdmissionAuthentication::SshDeployKey) => "\"ssh_deploy_key\"",
                 Some(AdmissionAuthentication::AgentCredential(_)) => "\"agent_credential\"",
+                Some(AdmissionAuthentication::HttpMultiFactor) => "\"http_multi_factor\"",
             };
             let witness = snapshot.agent_provenance().map_or_else(
                 || "null".to_owned(),

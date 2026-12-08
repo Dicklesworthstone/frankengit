@@ -94,7 +94,7 @@ fn adapt_with_nonce(
         let request = parse_head(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         profile
             .credentials
-            .authenticate(request.authorization())
+            .authenticate_head(request.authorization(), &bytes[..request.consumed])
             .map_err(Status::from)?;
         let key = format!("{KEY_PREFIX}{identifier}");
         let normalized = rewrite(&bytes, route, tail, &key, profile.http)?;
@@ -108,7 +108,7 @@ fn adapt_with_nonce(
         // (frankengit-g8fo). Such an RPC is a fresh attempt, exactly as a
         // fresh discovery would be. An explicit key keeps its own identity.
         let request = parse_head(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
-        authorized_grant(&request, profile)?;
+        authorized_grant(&request, &bytes[..request.consumed], profile)?;
         if retry_key(&bytes[..request.consumed])?.is_some() {
             return Ok(Some(bytes));
         }

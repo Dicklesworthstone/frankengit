@@ -1,16 +1,20 @@
 //! Read-only lost-response recovery. It never rebuilds or resubmits a mutation.
 use super::publication_support::{describe, quote, write_terminal_receipt};
 use fgit_admission::MAX_RECEIVE_SESSION_COMMANDS;
-use fgit_admission::evidence::{AdmissionAuthentication, PrincipalSnapshotRecord};
+use fgit_admission::evidence::{
+    AdmissionAuthentication, PolicyDecisionRecord, PrincipalSnapshotRecord,
+};
 use fgit_authority::key_recovery::RequestRecovery;
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, OutcomeLookup};
+use fgit_forge::event::protection::{MAX_REF_POLICY_FRAME_BYTES, decode_ref_policy};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, Digest, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
 use std::collections::BTreeSet;
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fg outcome <storage-root> <tenant-id> <repository-id> --trusted-local\n  --principal <original-principal-id>\n  (--idempotency-key <exact-text> | --idempotency-key-hex <hex> | --key-stdin)\n  [--receive-command-index <INDEX>] [--object-format sha1|sha256]\n\nNo bundle, workspace, command body or transaction ID is needed. The exact key\nis interpreted in the original tenant/repository/principal scope, not as a\ncredential. Stdin is bounded and byte-exact: no newline is removed.\nExit 0: committed; 3: canonical refusal; 4: nonterminal observation; 2: error.\nAn absent key, unobserved seal, or undecided request is NOT proof of rollback.\nFor non-atomic receive, pass the ORIGINAL session key and its zero-based wire\ncommand index in canonical decimal, within the native receive command limit.\nThe selector uses the admission lowerer's existing key rule;\nkey_digest in the receipt identifies the selected child key. One observation\ndoes not establish session length or completion. Without an index, the key is\nused directly, as required for atomic pushes and other sealed transactions.\nRepository creation is separate. This command never retries or cancels work.";
+const USAGE: &str = "usage: fg outcome <storage-root> <tenant-id> <repository-id> --trusted-local\n  --principal <original-principal-id>\n  (--idempotency-key <exact-text> | --idempotency-key-hex <hex> | --key-stdin)\n  [--receive-command-index <INDEX>] [--verify-policy-frame <canonical-policy-frame>]\n  [--object-format sha1|sha256]\n\nNo bundle, workspace, command body or transaction ID is needed. The exact key\nis interpreted in the original tenant/repository/principal scope, not as a\ncredential. Stdin is bounded and byte-exact: no newline is removed.\nExit 0: committed; 3: canonical refusal (or --verify-policy-frame mismatch); 4: nonterminal observation; 2: error.\nAn absent key, unobserved seal, or undecided request is NOT proof of rollback.\nFor non-atomic receive, pass the ORIGINAL session key and its zero-based wire\ncommand index in canonical decimal, within the native receive command limit.\nThe selector uses the admission lowerer's existing key rule;\nkey_digest in the receipt identifies the selected child key. One observation\ndoes not establish session length or completion. Without an index, the key is\nused directly, as required for atomic pushes and other sealed transactions.\n--verify-policy-frame replays a committed transaction's recorded RCR policy\ndecision against the exact canonical snapshot bytes supplied and exits 3 on mismatch.\nRepository creation is separate. This command never retries or cancels work.";
 
 struct Options {
     storage: PathBuf,
@@ -20,6 +24,7 @@ struct Options {
     format: GitHashAlgorithm,
     key: KeyInput,
     receive_command_index: Option<usize>,
+    verify_policy_frame: Option<PathBuf>,
 }
 enum KeyInput {
     Bytes(Vec<u8>),
@@ -32,6 +37,16 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     let options = parse(args)?;
+    let expected_policy = match &options.verify_policy_frame {
+        Some(path) => {
+            let bytes = read_policy_frame_file(path)?;
+            Some(
+                decode_ref_policy(&bytes)
+                    .map_err(|error| format!("invalid --verify-policy-frame: {error}"))?,
+            )
+        }
+        None => None,
+    };
     let bytes = match &options.key {
         KeyInput::Bytes(bytes) => bytes.clone(),
         KeyInput::Stdin => read_key(&mut std::io::stdin().lock())?,
@@ -52,10 +67,17 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         let provenance = node
             .recover_transaction_principal_in(&request, &session, &report)
             .await;
-        Ok::<_, fgit_authority::key_recovery::RecoveryFailure>((report, provenance))
+        let policy_provenance = node
+            .recover_transaction_policy_decision_in(&request, &session, &report)
+            .await;
+        Ok::<_, fgit_authority::key_recovery::RecoveryFailure>((
+            report,
+            provenance,
+            policy_provenance,
+        ))
     });
     let cleanup = node.shutdown().err().map(|e| e.to_string());
-    let (report, provenance) = match operation {
+    let (report, provenance, policy_provenance) = match operation {
         Ok(report) => report,
         Err(error) => {
             return Err(match cleanup {
@@ -64,7 +86,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             });
         }
     };
-    let (mut receipt, status) = render(&options, key_digest, &report, cleanup.as_deref());
+    let (mut receipt, mut status) = render(&options, key_digest, &report, cleanup.as_deref());
     append_principal_provenance(
         &mut receipt,
         provenance
@@ -72,6 +94,22 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             .map(|value| value.as_ref())
             .map_err(|_| ()),
     );
+    let verify_snapshot = expected_policy.as_ref().map(|snapshot| {
+        move |record: &PolicyDecisionRecord| record.verify_replay_against_snapshot(snapshot)
+    });
+    let replay_mismatch = append_policy_provenance(
+        &mut receipt,
+        policy_provenance
+            .as_ref()
+            .map(|value| value.as_ref().map(|(root, record)| (*root, record)))
+            .map_err(|_| ()),
+        verify_snapshot.as_ref().map(|verifier| {
+            verifier as &dyn Fn(&PolicyDecisionRecord) -> Result<(), fgit_types::RefusalCode>
+        }),
+    );
+    if replay_mismatch && status == 0 {
+        status = 3;
+    }
     let known = match &report {
         RequestRecovery::Recovered(request) => {
             report.terminal().map(|outcome| (request.tx_id(), outcome))
@@ -147,6 +185,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut format = GitHashAlgorithm::Sha1;
     let mut key = None;
     let mut receive_command_index = None;
+    let mut verify_policy_frame = None;
     let mut trusted = false;
     let mut seen = BTreeSet::new();
     let mut index = 3;
@@ -162,6 +201,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 | "--idempotency-key-hex"
                 | "--key-stdin"
                 | "--receive-command-index"
+                | "--verify-policy-frame"
         ) {
             return Err(format!("unknown outcome option {flag:?}"));
         }
@@ -226,6 +266,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 receive_command_index = Some(selected);
             }
+            "--verify-policy-frame" => {
+                if value.is_empty() || value.len() > 4096 {
+                    return Err("invalid --verify-policy-frame path".into());
+                }
+                verify_policy_frame = Some(PathBuf::from(value));
+            }
             _ => return Err("inapplicable outcome option".into()),
         }
     }
@@ -240,7 +286,48 @@ fn parse(args: &[String]) -> Result<Options, String> {
         principal: principal.ok_or("the original --principal is required")?,
         key: key.ok_or("exactly one original key input is required")?,
         receive_command_index,
+        verify_policy_frame,
     })
+}
+
+fn read_policy_frame_file(path: &Path) -> Result<Vec<u8>, String> {
+    let before = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
+    if !before.is_file() || before.len() > MAX_REF_POLICY_FRAME_BYTES as u64 {
+        return Err(format!(
+            "--verify-policy-frame must be a regular file of at most {MAX_REF_POLICY_FRAME_BYTES} bytes"
+        ));
+    }
+    let file =
+        File::open(path).map_err(|error| format!("cannot open --verify-policy-frame: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
+    if !opened.is_file() || opened.len() > MAX_REF_POLICY_FRAME_BYTES as u64 {
+        return Err("--verify-policy-frame changed to a non-regular or oversized file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() {
+            return Err("--verify-policy-frame changed while opening".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    let reserve_len = usize::try_from(opened.len())
+        .unwrap_or(MAX_REF_POLICY_FRAME_BYTES)
+        .min(MAX_REF_POLICY_FRAME_BYTES)
+        + 1;
+    bytes
+        .try_reserve(reserve_len)
+        .map_err(|_| "--verify-policy-frame allocation refused".to_owned())?;
+    file.take(MAX_REF_POLICY_FRAME_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read --verify-policy-frame: {error}"))?;
+    if bytes.len() > MAX_REF_POLICY_FRAME_BYTES {
+        return Err("--verify-policy-frame exceeds maximum size".into());
+    }
+    Ok(bytes)
 }
 fn unhex_key(text: &str) -> Result<Vec<u8>, String> {
     if text.len() > 2 * MAX_IDEMPOTENCY_KEY_BYTES
@@ -294,6 +381,7 @@ fn append_principal_provenance(
                 Some(AdmissionAuthentication::HttpToken) => "\"http_token\"",
                 Some(AdmissionAuthentication::SshDeployKey) => "\"ssh_deploy_key\"",
                 Some(AdmissionAuthentication::AgentCredential(_)) => "\"agent_credential\"",
+                Some(AdmissionAuthentication::HttpMultiFactor) => "\"http_multi_factor\"",
             };
             let witness = snapshot.agent_provenance().map_or_else(
                 || "null".to_owned(),
@@ -339,6 +427,95 @@ fn append_principal_provenance(
             ",\"principal_provenance\":{provenance},\"provenance_error\":{error}}}"
         ));
     }
+}
+
+fn append_policy_provenance(
+    receipt: &mut String,
+    policy: Result<Option<(Digest, &PolicyDecisionRecord)>, ()>,
+    verifier: Option<&dyn Fn(&PolicyDecisionRecord) -> Result<(), fgit_types::RefusalCode>>,
+) -> bool {
+    let (view, policy_error, replay_error, mismatch) = match policy {
+        Err(()) => (
+            "{\"state\":\"unavailable\"}".to_owned(),
+            "\"original_policy_evidence_unavailable\"",
+            if verifier.is_some() {
+                "\"policy_evidence_unavailable\""
+            } else {
+                "null"
+            },
+            verifier.is_some(),
+        ),
+        Ok(None) => (
+            "{\"state\":\"not_committed\"}".to_owned(),
+            "null",
+            if verifier.is_some() {
+                "\"policy_evidence_missing\""
+            } else {
+                "null"
+            },
+            verifier.is_some(),
+        ),
+        Ok(Some((root, record))) => {
+            let (replay_verified, replay_error, mismatch) = match verifier {
+                None => ("null", "null", false),
+                Some(check) => match check(record) {
+                    Ok(()) => ("true", "null", false),
+                    Err(_) => ("false", "\"policy_snapshot_mismatch\"", true),
+                },
+            };
+            let snapshot_id = record
+                .activated_snapshot_id()
+                .map_or_else(|| "null".to_owned(), |id| quote(&id.to_string()));
+            let reference_snapshot_ids = record
+                .evaluated()
+                .map(|refs| {
+                    refs.evaluations()
+                        .iter()
+                        .map(|eval| quote(&eval.snapshot_id().to_string()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let evaluated_at = record.evaluated_at().map_or_else(
+                || "null".to_owned(),
+                |instant| instant.seconds().to_string(),
+            );
+            let decision = record.activated_evaluation().map_or("null", |eval| {
+                match eval.decision().token() {
+                    "allow" => "\"allow\"",
+                    _ => "\"deny\"",
+                }
+            });
+            (
+                format!(
+                    concat!(
+                        "{{\"state\":\"recorded\",\"policy_decision_root\":{},",
+                        "\"profile\":{},\"snapshot_id\":{},",
+                        "\"reference_snapshot_ids\":[{}],",
+                        "\"evaluated_at_unix_seconds\":{},\"decision\":{},",
+                        "\"replay_verified\":{}}}"
+                    ),
+                    digest(root),
+                    quote(record.profile_name()),
+                    snapshot_id,
+                    reference_snapshot_ids,
+                    evaluated_at,
+                    decision,
+                    replay_verified
+                ),
+                "null",
+                replay_error,
+                mismatch,
+            )
+        }
+    };
+    if receipt.ends_with('}') {
+        receipt.pop();
+        receipt.push_str(&format!(
+            ",\"policy_provenance\":{view},\"policy_provenance_error\":{policy_error},\"policy_replay_error\":{replay_error}}}"
+        ));
+    }
+    mismatch
 }
 fn render(
     options: &Options,
@@ -602,5 +779,29 @@ mod tests {
             let error = emit(&mut Broken(fail_write), "{}").unwrap_err();
             assert!(error.contains("not proof of non-commit"));
         }
+    }
+
+    #[test]
+    fn verify_policy_frame_option_parses_and_policy_provenance_reports_mismatch() {
+        let mut input = args();
+        input.extend([
+            "--verify-policy-frame".into(),
+            "/tmp/sample-policy.frame".into(),
+        ]);
+        let parsed = parse(&input).unwrap();
+        assert_eq!(
+            parsed.verify_policy_frame,
+            Some(PathBuf::from("/tmp/sample-policy.frame"))
+        );
+
+        let mut dup = input;
+        dup.extend(["--verify-policy-frame".into(), "/tmp/second.frame".into()]);
+        assert!(parse(&dup).is_err());
+
+        let mut receipt = "{\"state\":\"committed\"}".to_owned();
+        let reject = |_: &PolicyDecisionRecord| Err(fgit_types::RefusalCode::EvidenceInvalid);
+        let mismatch = append_policy_provenance(&mut receipt, Ok(None), Some(&reject));
+        assert!(mismatch);
+        assert!(receipt.contains("\"policy_replay_error\":\"policy_evidence_missing\""));
     }
 }

@@ -267,9 +267,11 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    enforce_direct_selected_at(store, cx, basis, refs, fold, None, None, false, cancelled)
-        .await
-        .map(|_| ())
+    enforce_direct_selected_at(
+        store, cx, basis, refs, fold, None, None, None, false, cancelled,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn enforce_direct_selected_at<S, C>(
@@ -280,6 +282,7 @@ async fn enforce_direct_selected_at<S, C>(
     fold: &fgit_txn::TransactionFoldReport,
     principal: Option<PrincipalId>,
     authentication: Option<AdmissionAuthentication>,
+    evaluated_at: Option<fgit_policy::PolicyInstant>,
     source_authorized: bool,
     cancelled: &C,
 ) -> Result<Option<ProtectionState>, ProjectionFailure>
@@ -301,12 +304,13 @@ where
         .await
         .map_err(infrastructure)?;
     if let Some(policy) = selected.protection() {
-        enforce_installed_snapshot_with_authentication(
+        enforce_installed_snapshot_with_authentication_at(
             policy,
             refs,
             &effects.refs,
             principal,
             authentication,
+            evaluated_at,
         )?;
         queue_gate::enforce(policy, basis, refs, &effects.refs, principal, None)?;
         let has_protected = effects.refs.keys().any(|name| {
@@ -327,15 +331,21 @@ where
                     .map(|branch| &branch.name),
             )?;
             let id = source.pin(compiled);
+            let now = match evaluated_at {
+                Some(instant) => instant,
+                None => crate::evidence::current_policy_instant().map_err(|_| {
+                    ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied)
+                })?,
+            };
             let verdict = crate::policy_bridge::evaluate_effects_protection(
                 &source,
                 &id,
                 &crate::policy_bridge::SubjectCodeMap::default(),
-                PrincipalId::from_bytes([0; 16]),
+                principal.unwrap_or_else(|| PrincipalId::from_bytes([0; 16])),
                 crate::policy_bridge::default_principal_snapshot_id(),
                 &std::collections::BTreeMap::new(),
                 &effects.refs,
-                fgit_policy::PolicyInstant::from_seconds(0),
+                now,
             )
             .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
             if let Some(code) = verdict.refusal {
@@ -466,6 +476,8 @@ where
     {
         return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
     }
+    let attempt_instant =
+        crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?;
     let selected = enforce_direct_selected_at(
         store,
         cx,
@@ -474,6 +486,7 @@ where
         fold,
         Some(context.principal_id),
         authentication,
+        Some(attempt_instant),
         source_authorized,
         cancelled,
     )
@@ -494,7 +507,7 @@ where
     if let Some(selected) = selected {
         let branches = review_branches(&selected);
         match selected.protection().and_then(|p| p.ref_policy.as_ref()) {
-            Some(snapshot) => evidence.record_activated_policy(
+            Some(snapshot) => evidence.record_activated_policy_at(
                 context,
                 basis,
                 current,
@@ -503,6 +516,7 @@ where
                 branches,
                 snapshot.clone(),
                 crate::evidence::RefPolicyPublication::Direct,
+                Some(attempt_instant),
             ),
             None => evidence.record_ref_policies(context, basis, current, layout, fold, branches),
         }
@@ -659,6 +673,24 @@ where
                 )
                 .map_err(ProjectionFailure::Unavailable)?;
         }
+        crate::evidence::PolicyDecisionRecord::TimedAuthenticationActivated(record) => {
+            let selected = read_at(store, cx, basis, cancelled)
+                .await
+                .map_err(infrastructure)?;
+            let snapshot = selected
+                .protection()
+                .and_then(|p| p.ref_policy.as_ref())
+                .ok_or(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?;
+            record
+                .verify_provenance(
+                    basis,
+                    current,
+                    layout,
+                    &review_branches(&selected),
+                    snapshot,
+                )
+                .map_err(ProjectionFailure::Unavailable)?;
+        }
     }
     live(cancelled).map_err(infrastructure)
 }
@@ -784,6 +816,8 @@ where
             .verify_prepared(context, basis, prepared)
             .map_err(ProjectionFailure::Refuse)?;
     }
+    let attempt_instant =
+        crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?;
     let selected = if publication == crate::evidence::RefPolicyPublication::Direct {
         enforce_direct_selected_at(
             store,
@@ -793,6 +827,7 @@ where
             &prepared.fold,
             Some(context.principal_id),
             authentication,
+            Some(attempt_instant),
             false,
             cancelled,
         )
@@ -850,7 +885,7 @@ where
     if let Some(snapshot) = selected.protection().and_then(|p| p.ref_policy.as_ref()) {
         prepared
             .evidence
-            .record_activated_policy(
+            .record_activated_policy_at(
                 context,
                 basis,
                 &resolved.refs,
@@ -859,6 +894,7 @@ where
                 review_branches(&selected),
                 snapshot.clone(),
                 publication,
+                Some(attempt_instant),
             )
             .map_err(ProjectionFailure::Refuse)?;
         prepared.materialization.record.policy_decision_root = prepared
@@ -887,6 +923,24 @@ fn enforce_installed_snapshot_with_authentication(
     principal: Option<PrincipalId>,
     authentication: Option<AdmissionAuthentication>,
 ) -> Result<(), ProjectionFailure> {
+    enforce_installed_snapshot_with_authentication_at(
+        policy,
+        refs,
+        effects,
+        principal,
+        authentication,
+        None,
+    )
+}
+
+fn enforce_installed_snapshot_with_authentication_at(
+    policy: &ReviewProtection,
+    refs: &BTreeMap<RefName, GitOid>,
+    effects: &BTreeMap<RefName, fgit_reference::effect::RefEffect>,
+    principal: Option<PrincipalId>,
+    authentication: Option<AdmissionAuthentication>,
+    evaluated_at: Option<fgit_policy::PolicyInstant>,
+) -> Result<(), ProjectionFailure> {
     let Some(snapshot) = &policy.ref_policy else {
         return Ok(());
     };
@@ -899,7 +953,8 @@ fn enforce_installed_snapshot_with_authentication(
         }
         fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceActorIdV1
         | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceAuthenticationV1
-        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1 => {
+        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1
+        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1 => {
             principal.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?
         }
     };
@@ -907,6 +962,38 @@ fn enforce_installed_snapshot_with_authentication(
         .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded))?;
     let updates = crate::policy_bridge::ref_updates_from_effects(refs, effects)
         .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
+    if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1 {
+        let authentication =
+            authentication.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
+        if authentication.agent_provenance().is_some() {
+            return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
+        }
+        let evaluated_at = match evaluated_at {
+            Some(instant) => instant,
+            None => {
+                crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?
+            }
+        };
+        let input = fgit_policy::reference_profile::TimedAuthenticatedReferenceInput::try_new(
+            principal,
+            authentication.authentication_strength(),
+            updates,
+            evaluated_at,
+        )
+        .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
+        let verdict =
+            fgit_policy::reference_profile::evaluate_timed_authenticated(snapshot, &input)
+                .map_err(|_| {
+                    ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied)
+                })?;
+        return if verdict.decision() == fgit_policy::Decision::Allow {
+            Ok(())
+        } else {
+            Err(ProjectionFailure::Refuse(
+                RefusalCode::ProtectedRefTransitionDenied,
+            ))
+        };
+    }
     if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1 {
         let Some(AdmissionAuthentication::AgentCredential(agent)) = authentication else {
             // An authenticated transport or asserted principal ID supplies no

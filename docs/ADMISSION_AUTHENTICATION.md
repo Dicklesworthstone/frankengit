@@ -10,7 +10,8 @@ in committed and refused admission evidence.
 
 | Entry boundary | Recorded method | Policy strength |
 | --- | --- | --- |
-| Accepted HTTP token, including Basic token-as-password | `HttpToken` | `single_factor` |
+| Accepted HTTP token + valid short-lived Ed25519 `X-FrankenGit-Mfa-Proof` (`frankengit-http-credentials-v3`) | `HttpMultiFactor` | `multi_factor` |
+| Accepted HTTP token, including Basic token-as-password (or v3 `mfa:` row without proof) | `HttpToken` | `single_factor` |
 | Authorized SSH deploy-key command | `SshDeployKey` | `single_factor` |
 | Canonical sponsored agent credential, bounded metadata profile | `AgentCredential` with full witness | `single_factor` |
 | Configured raw Git principal, local CLI/MCP principal, or public session constructor | `OperatorAssertion` | `none` |
@@ -43,6 +44,20 @@ memberships, snapshot selectors, evidence, aggregates, time, force intent and
 ancestry remain unavailable, including behind negation or unreachable branches.
 The restricted input has no fields for invented values of those facts. Ordinary
 tokens and SSH keys cannot satisfy `multi_factor` or `hardware_backed`.
+`HttpMultiFactor` (tag `5` in Principal Snapshot 1.1) satisfies `multi_factor`
+only when a `frankengit-http-credentials-v3` row enrolls an Ed25519 verifying key
+and the request presents a valid, non-expired `X-FrankenGit-Mfa-Proof` header
+bound to the exact tenant, repository, incarnation, principal, token digest, and
+bounded validity window (`<= 300s`). Without that header, the row authenticates
+as `HttpToken` (`single_factor`); malformed, forged, expired, or hop-by-hop
+`Connection`-nominated proofs fail closed with HTTP 401. Neither `HttpToken`
+nor `HttpMultiFactor` satisfies `hardware_backed`.
+
+Policies that also reference attempt-pinned `aggregate unix-seconds` select
+`reference_time_window_v1` (required forge event kind `31`, policy-decision
+schema `1.7`), pinning one host-clock Unix instant per admission attempt and
+replaying historical decisions against that recorded `evaluated_at` instant.
+Ambient clock selectors (`now.*`, `clock.*`) remain refused at compile time.
 
 Protection activation remains administrator-authorized, exact-version and
 exact-epoch, with the existing authority-head CAS as its publication point.

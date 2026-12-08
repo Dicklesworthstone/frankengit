@@ -8,7 +8,7 @@ use fgit_chronicle::PublicationBasis;
 use fgit_codec::{
     CanonicalBody, CodecRefusal, DecodeLimits, Decoder, Encoder, decode_body, encode_body,
 };
-use fgit_policy::{Decision, PolicySnapshot, PolicySnapshotId};
+use fgit_policy::{Decision, PolicyInstant, PolicySnapshot, PolicySnapshotId};
 use fgit_txn::TransactionFoldReport;
 use fgit_types::{DomainTag, RefName, RefusalCode, RootLayoutVersion, SchemaFamily};
 
@@ -26,6 +26,7 @@ pub struct ActivatedPolicyDecisionEvidence {
     publication: RefPolicyPublication,
     evaluation: RefPolicyEvaluation,
     pub(super) authentication: Option<AdmissionAuthentication>,
+    pub(super) evaluated_at: Option<PolicyInstant>,
 }
 impl ActivatedPolicyDecisionEvidence {
     #[must_use]
@@ -85,6 +86,36 @@ impl ActivatedPolicyDecisionEvidence {
         publication: RefPolicyPublication,
         authentication: Option<AdmissionAuthentication>,
     ) -> Result<Self, RefusalCode> {
+        Self::evaluate_for_at(
+            profile,
+            base,
+            context,
+            basis,
+            current,
+            layout,
+            fold,
+            review_branches,
+            snapshot,
+            publication,
+            authentication,
+            None,
+        )
+    }
+
+    pub(super) fn evaluate_for_at(
+        profile: Profile,
+        base: PolicyDecisionEvidence,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &CanonicalRefState,
+        layout: RootLayoutVersion,
+        fold: &TransactionFoldReport,
+        review_branches: Vec<RefName>,
+        snapshot: PolicySnapshot,
+        publication: RefPolicyPublication,
+        authentication: Option<AdmissionAuthentication>,
+        evaluated_at: Option<PolicyInstant>,
+    ) -> Result<Self, RefusalCode> {
         let references = EvaluatedPolicyDecisionEvidence::evaluate(
             base,
             context,
@@ -97,19 +128,21 @@ impl ActivatedPolicyDecisionEvidence {
                 RefPolicyPublication::NativeMerge => Vec::new(),
             },
         )?;
-        let evaluation = RefPolicyEvaluation::evaluate_with_authentication(
+        let evaluation = RefPolicyEvaluation::evaluate_with_authentication_at(
             profile,
             snapshot,
             references.principal,
             references.base.principal_snapshot_id,
             references.subjects(profile)?,
             authentication,
+            evaluated_at,
         )?;
         let value = Self {
             references,
             publication,
             evaluation,
             authentication,
+            evaluated_at,
         };
         value.verify_decision(context, basis, fold)?;
         Ok(value)
@@ -118,27 +151,35 @@ impl ActivatedPolicyDecisionEvidence {
     pub fn replay(&self) -> Result<(), RefusalCode> {
         self.references.replay()?;
         if !matches!(
-            (self.evaluation.profile, self.authentication),
+            (
+                self.evaluation.profile,
+                self.authentication,
+                self.evaluated_at
+            ),
             (
                 Profile::RepositoryRefV1 | Profile::RepositoryActorIdV1,
+                None,
                 None
-            ) | (Profile::RepositoryAuthenticationV1, Some(_))
+            ) | (Profile::RepositoryAuthenticationV1, Some(_), None)
                 | (
                     Profile::RepositoryPrincipalKindV1,
-                    Some(AdmissionAuthentication::AgentCredential(_))
+                    Some(AdmissionAuthentication::AgentCredential(_)),
+                    None
                 )
+                | (Profile::RepositoryTimeWindowV1, Some(_), Some(_))
         ) || (self.publication == RefPolicyPublication::NativeMerge
             && !self.references.review_branches.is_empty())
         {
             return Err(RefusalCode::EvidenceInvalid);
         }
-        let actual = RefPolicyEvaluation::evaluate_with_authentication(
+        let actual = RefPolicyEvaluation::evaluate_with_authentication_at(
             self.evaluation.profile,
             self.evaluation.snapshot.clone(),
             self.references.principal,
             self.references.base.principal_snapshot_id,
             self.references.subjects(self.evaluation.profile)?,
             self.authentication,
+            self.evaluated_at,
         )?;
         if actual != self.evaluation {
             return Err(RefusalCode::EvidenceInvalid);
@@ -337,8 +378,11 @@ impl ActivatedPolicyDecisionEvidence {
             || !profile.accepts(&self.evaluation.snapshot)
             || matches!(
                 profile,
-                Profile::RepositoryAuthenticationV1 | Profile::RepositoryPrincipalKindV1
+                Profile::RepositoryAuthenticationV1
+                    | Profile::RepositoryPrincipalKindV1
+                    | Profile::RepositoryTimeWindowV1
             ) != self.authentication.is_some()
+            || (profile == Profile::RepositoryTimeWindowV1) != self.evaluated_at.is_some()
         {
             return Err(invalid("policy_decision.activated_profile"));
         }
@@ -430,6 +474,7 @@ impl ActivatedPolicyDecisionEvidence {
                 trace: trace.to_owned(),
             },
             authentication: None,
+            evaluated_at: None,
         })
     }
 }

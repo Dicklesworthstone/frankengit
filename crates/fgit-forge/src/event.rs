@@ -63,6 +63,7 @@ const KIND_NATIVE_PULL_REQUEST_LABELS_CHANGED: u32 = 27;
 const KIND_REPOSITORY_PRINCIPAL_KIND_REF_POLICY_CHANGED: u32 = 28;
 const KIND_NATIVE_PULL_REQUEST_LABELS_ADDED: u32 = 29;
 const KIND_MERGE_POLICY_PROTECTION_CHANGED: u32 = 30;
+const KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED: u32 = 31;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -223,6 +224,9 @@ impl ForgeEventPayload {
                 if let Some(snapshot) = &change.protection.ref_policy {
                     use fgit_policy::reference_profile::ReferencePolicyProfile;
                     match fgit_policy::reference_profile::classify(snapshot).ok() {
+                        Some(ReferencePolicyProfile::ReferenceTimeWindowV1) => {
+                            KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED
+                        }
                         Some(ReferencePolicyProfile::ReferencePrincipalKindV1) => {
                             KIND_REPOSITORY_PRINCIPAL_KIND_REF_POLICY_CHANGED
                         }
@@ -712,6 +716,9 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
                 protection::NativeProtectionEvent::read_with_principal_kind_policy(input)?,
             )
         }
+        KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
+            protection::NativeProtectionEvent::read_with_time_window_policy(input)?,
+        ),
         KIND_WORKFLOW_CHECK_OBSERVED => ForgeEventPayload::WorkflowCheckObservedNative(
             workflow_check::NativeWorkflowCheck::read(input)?,
         ),

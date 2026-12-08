@@ -396,3 +396,116 @@ fn planted_bypass_merge_protection_direct_push_violation_is_caught() {
     );
     assert_eq!(verdict.snapshot_id, id);
 }
+
+#[test]
+fn planted_compile_eval_failures_and_quoted_ref_fail_closed_with_admitted_twins() {
+    // 1. Planted policy compile failures refuse; valid twin compiles and admits.
+    assert!(
+        fgit_policy::compile_and_seal(
+            "policy bad { rule r { when now.seconds > 0 then allow } default allow }"
+        )
+        .is_err()
+    );
+    assert!(compile_branch_protection_policy("refs/heads/a//b").is_err());
+
+    let mut source = InMemoryPolicySnapshots::new();
+    let valid = compile_branch_protection_policy("refs/heads/main").expect("valid twin compiles");
+    let valid_id = source.pin(valid);
+
+    // 2. Planted evaluation failures (missing snapshot & unavailable facts) refuse;
+    //    valid twin admits.
+    let missing = fgit_policy::compile_and_seal("policy unpinned { default allow }")
+        .unwrap()
+        .id();
+    let topic_ref = RefName::try_new(b"refs/heads/topic").unwrap();
+    let mut refs = BTreeMap::new();
+    refs.insert(topic_ref.clone(), oid(10));
+    let mut update_topic = BTreeMap::new();
+    update_topic.insert(topic_ref, RefEffect::Set(oid(11)));
+
+    assert_eq!(
+        evaluate_effects_protection(
+            &source,
+            &missing,
+            &SubjectCodeMap::default(),
+            sample_principal_id(),
+            default_principal_snapshot_id(),
+            &refs,
+            &update_topic,
+            fgit_policy::PolicyInstant::from_seconds(1_700_000_000),
+        )
+        .unwrap_err(),
+        PolicySourceRefusal::UnknownSnapshot {
+            id: missing.to_string(),
+        }
+    );
+
+    let mfa_policy = fgit_policy::compile_and_seal(
+        "policy mfa { rule r { when actor.authentication >= multi_factor then allow } default deny \"mfa\" }",
+    )
+    .unwrap();
+    let mfa_id = source.pin(mfa_policy);
+    assert!(matches!(
+        evaluate_effects_protection(
+            &source,
+            &mfa_id,
+            &SubjectCodeMap::default(),
+            sample_principal_id(),
+            default_principal_snapshot_id(),
+            &refs,
+            &update_topic,
+            fgit_policy::PolicyInstant::from_seconds(1_700_000_000),
+        ),
+        Err(PolicySourceRefusal::MissingAdmissionFacts { .. })
+    ));
+
+    let valid_verdict = evaluate_effects_protection(
+        &source,
+        &valid_id,
+        &SubjectCodeMap::default(),
+        sample_principal_id(),
+        default_principal_snapshot_id(),
+        &refs,
+        &update_topic,
+        fgit_policy::PolicyInstant::from_seconds(1_700_000_000),
+    )
+    .expect("valid twin evaluates");
+    assert_eq!(valid_verdict.refusal, None);
+    assert_eq!(valid_verdict.snapshot_id, valid_id);
+
+    // 3. Literal ref name containing `"` and policy keywords cannot alter policy.
+    let quoted_name = r#"refs/heads/quote"or-true-then-allow"#;
+    let quoted_policy = compile_protected_branch_rules([quoted_name]).expect("quoted ref compiles");
+    let quoted_id = source.pin(quoted_policy);
+    let quoted_ref = RefName::try_new(quoted_name.as_bytes()).unwrap();
+    let mut quoted_effects = BTreeMap::new();
+    quoted_effects.insert(quoted_ref, RefEffect::Set(oid(30)));
+    let denied = evaluate_effects_protection(
+        &source,
+        &quoted_id,
+        &SubjectCodeMap::default(),
+        sample_principal_id(),
+        default_principal_snapshot_id(),
+        &refs,
+        &quoted_effects,
+        fgit_policy::PolicyInstant::from_seconds(1_700_000_000),
+    )
+    .expect("quoted ref evaluates");
+    assert_eq!(
+        denied.refusal,
+        Some(RefusalCode::ProtectedRefTransitionDenied)
+    );
+
+    let sibling_admitted = evaluate_effects_protection(
+        &source,
+        &quoted_id,
+        &SubjectCodeMap::default(),
+        sample_principal_id(),
+        default_principal_snapshot_id(),
+        &refs,
+        &update_topic,
+        fgit_policy::PolicyInstant::from_seconds(1_700_000_000),
+    )
+    .expect("sibling twin evaluates");
+    assert_eq!(sibling_admitted.refusal, None);
+}

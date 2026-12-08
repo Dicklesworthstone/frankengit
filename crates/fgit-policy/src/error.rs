@@ -576,6 +576,8 @@ pub enum PolicyInputRefusal {
         /// When it claims to expire.
         expires_at: PolicyInstant,
     },
+    /// A timed reference policy evaluation requires a positive attempt instant.
+    EvaluationInstantZero,
 }
 
 impl fmt::Display for PolicyInputRefusal {
@@ -654,6 +656,9 @@ impl fmt::Display for PolicyInputRefusal {
                 formatter,
                 "receipt of kind `{kind}` expires at {expires_at}, at or before its issue at {issued_at}"
             ),
+            Self::EvaluationInstantZero => {
+                formatter.write_str("timed policy evaluation requires a positive unix instant")
+            }
         }
     }
 }

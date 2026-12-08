@@ -1,7 +1,8 @@
 # Canonically activated repository ref policy
 
-The `reference_facts_v1`, `reference_actor_id_v1`, and
-`reference_authentication_v1` profiles make a stored,
+The `reference_facts_v1`, `reference_actor_id_v1`,
+`reference_authentication_v1`, `reference_principal_kind_v1`, and
+`reference_time_window_v1` profiles make a stored,
 administrator-selected DSL snapshot effective on ordinary ref publication and native merges. It is part
 of the existing complete review/check protection policy. It is not selected
 by a local file, an immutable object's existence, or the hidden-ref
@@ -73,14 +74,25 @@ predicates remains `reference_facts_v1` with its historical encoding.
 
 The `reference_authentication_v1` profile additionally accepts authentication
 comparisons against the method established by the admission boundary. HTTP
-tokens and authorized SSH keys establish single-factor strength; explicit
+tokens and authorized SSH keys establish single-factor strength; HTTP v3 MFA
+proofs (`X-FrankenGit-Mfa-Proof`) establish multi-factor strength; explicit
 operator assertions establish none. Legacy missing provenance refuses even a
 negated authentication condition. [Admission authentication](ADMISSION_AUTHENTICATION.md)
 lists supported routes and an installable policy example.
 
+The `reference_time_window_v1` profile (required forge event kind `31`,
+policy-decision schema `1.7`) additionally permits `aggregate unix-seconds`
+comparisons evaluated against one attempt-pinned runtime Unix instant (failing
+closed if zero) and retained inside the RCR policy-decision body for
+deterministic historical replay. Ambient clock selectors remain rejected at
+compile time. `fg outcome --verify-policy-frame <path>` authenticates the
+committed RCR's `policy_decision_root` and replays it against the supplied
+canonical snapshot frame, refusing mismatched snapshots with exit `3`.
+
 An existing-to-existing ref update is `update_unclassified` because this gate
-does not authenticate ancestry. Actor kind/snapshot/membership predicates,
-force intent, fast-forward/non-fast-forward, aggregate reads and accepted
+does not authenticate ancestry. Actor kind/snapshot/membership predicates (outside
+`reference_principal_kind_v1`), force intent, fast-forward/non-fast-forward,
+other aggregate reads and accepted
 evidence predicates are rejected at installation, including negation and
 unreachable branches. Empty or invented facts never make those conditions
 evaluate successfully. Supporting these facts requires their own authenticated

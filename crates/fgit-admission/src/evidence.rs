@@ -25,6 +25,7 @@ pub use policy_decision::{
     AgentAuthenticationPolicyDecisionEvidence, AuthenticationPolicyDecisionEvidence,
     EvaluatedPolicyDecisionEvidence, PolicyDecisionRecord, PrincipalKindPolicyDecisionEvidence,
     RefPolicyEvaluation, RefPolicyInput, RefPolicyPublication,
+    TimedAuthenticationPolicyDecisionEvidence, current_policy_instant,
 };
 #[path = "principal_snapshot.rs"]
 mod principal_snapshot;
@@ -104,6 +105,28 @@ pub struct PolicyDecisionEvidence {
     request_digest: Digest,
     principal_snapshot_id: PrincipalSnapshotId,
     policy_epoch: PolicyEpoch,
+}
+
+impl PolicyDecisionEvidence {
+    #[must_use]
+    pub const fn tx_id(&self) -> TxId {
+        self.tx_id
+    }
+
+    #[must_use]
+    pub const fn request_digest(&self) -> Digest {
+        self.request_digest
+    }
+
+    #[must_use]
+    pub const fn principal_snapshot_id(&self) -> PrincipalSnapshotId {
+        self.principal_snapshot_id
+    }
+
+    #[must_use]
+    pub const fn policy_epoch(&self) -> PolicyEpoch {
+        self.policy_epoch
+    }
 }
 
 impl CanonicalBody for PolicyDecisionEvidence {
@@ -534,6 +557,7 @@ impl DecisionEvidenceBodies {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn record_activated_policy(
         &mut self,
         context: &AdmissionContext,
@@ -545,8 +569,60 @@ impl DecisionEvidenceBodies {
         snapshot: fgit_policy::PolicySnapshot,
         publication: RefPolicyPublication,
     ) -> Result<(), RefusalCode> {
+        self.record_activated_policy_at(
+            context,
+            basis,
+            current,
+            layout,
+            fold,
+            review_branches,
+            snapshot,
+            publication,
+            None,
+        )
+    }
+
+    pub(crate) fn record_activated_policy_at(
+        &mut self,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &crate::CanonicalRefState,
+        layout: fgit_types::RootLayoutVersion,
+        fold: &TransactionFoldReport,
+        review_branches: Vec<fgit_types::RefName>,
+        snapshot: fgit_policy::PolicySnapshot,
+        publication: RefPolicyPublication,
+        evaluated_at: Option<fgit_policy::PolicyInstant>,
+    ) -> Result<(), RefusalCode> {
         let profile = fgit_policy::reference_profile::classify(&snapshot)
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
+        if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1
+        {
+            let authentication = self
+                .principal_snapshot
+                .authentication()
+                .ok_or(RefusalCode::EvidenceMissing)?;
+            let evaluated_at = match evaluated_at {
+                Some(instant) => instant,
+                None => current_policy_instant()?,
+            };
+            let record = TimedAuthenticationPolicyDecisionEvidence::evaluate(
+                self.policy_decision.base().clone(),
+                context,
+                basis,
+                current,
+                layout,
+                fold,
+                review_branches,
+                snapshot,
+                publication,
+                authentication,
+                evaluated_at,
+            )?;
+            self.policy_decision =
+                PolicyDecisionRecord::TimedAuthenticationActivated(Box::new(record));
+            return Ok(());
+        }
         if profile
             == fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1
         {

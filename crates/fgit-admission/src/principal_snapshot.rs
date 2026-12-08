@@ -32,6 +32,9 @@ pub enum AdmissionAuthentication {
     /// A host-verified canonical grant and the real request-scoped IntentRun.
     /// This records provenance; it does not itself authorize any effect.
     AgentCredential(AgentAuthentication),
+    /// An HTTP token paired with a live, host-verified cryptographic MFA proof
+    /// bound to this tenant, repository, incarnation, principal, and token.
+    HttpMultiFactor,
 }
 
 impl AdmissionAuthentication {
@@ -44,6 +47,7 @@ impl AdmissionAuthentication {
             Self::HttpToken => 2,
             Self::SshDeployKey => 3,
             Self::AgentCredential(_) => 4,
+            Self::HttpMultiFactor => 5,
         }
     }
 
@@ -52,6 +56,7 @@ impl AdmissionAuthentication {
             1 => Ok(Self::OperatorAssertion),
             2 => Ok(Self::HttpToken),
             3 => Ok(Self::SshDeployKey),
+            5 => Ok(Self::HttpMultiFactor),
             _ => Err(match u32::try_from(observed) {
                 Ok(observed) => CodecRefusal::VariantUnknown {
                     field: "principal_snapshot.authentication",
@@ -68,7 +73,7 @@ impl AdmissionAuthentication {
     }
 
     /// Conservative mapping from a verified method to policy strength.
-    /// Neither current transport proves MFA or hardware-backed authentication.
+    /// Only a host-verified multi-factor proof achieves `MultiFactor`.
     #[must_use]
     pub const fn authentication_strength(self) -> fgit_policy::AuthenticationStrength {
         match self {
@@ -76,6 +81,7 @@ impl AdmissionAuthentication {
             Self::HttpToken | Self::SshDeployKey | Self::AgentCredential(_) => {
                 fgit_policy::AuthenticationStrength::SingleFactor
             }
+            Self::HttpMultiFactor => fgit_policy::AuthenticationStrength::MultiFactor,
         }
     }
 
@@ -710,6 +716,7 @@ mod tests {
             AdmissionAuthentication::OperatorAssertion,
             AdmissionAuthentication::HttpToken,
             AdmissionAuthentication::SshDeployKey,
+            AdmissionAuthentication::HttpMultiFactor,
         ] {
             let record =
                 PrincipalSnapshotRecord::from_context(&context, &basis, Some(authentication));
@@ -743,11 +750,15 @@ mod tests {
             AdmissionAuthentication::SshDeployKey.authentication_strength(),
             fgit_policy::AuthenticationStrength::SingleFactor
         );
+        assert_eq!(
+            AdmissionAuthentication::HttpMultiFactor.authentication_strength(),
+            fgit_policy::AuthenticationStrength::MultiFactor
+        );
     }
 
     #[test]
     fn unknown_authentication_and_snapshot_versions_refuse() {
-        for tag in [0, 4, u64::MAX] {
+        for tag in [0, 4, 6, u64::MAX] {
             assert!(AdmissionAuthentication::from_code_point(tag).is_err());
         }
         struct UnknownVersion(PrincipalSnapshot);

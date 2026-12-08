@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fgit_authority::IdempotencyKey;
-use fgit_crypto::{sha256_digest, verify_mac};
+use fgit_crypto::{
+    DsseEd25519SigningKey, VerifyingKey, sha256_digest, verify_dsse_ed25519, verify_mac,
+};
+use fgit_identity::reauth::MAX_ELEVATION_WINDOW_SECONDS;
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use fgit_wire::smart_http::Service;
 
@@ -29,6 +32,74 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_GRANTS: usize = 256;
 const HEADER: &str = "frankengit-http-credentials-v1";
 const HEADER_V2: &str = "frankengit-http-credentials-v2";
+const HEADER_V3: &str = "frankengit-http-credentials-v3";
+/// HTTP header carrying a short-lived Ed25519 MFA step-up proof bound to the
+/// tenant, repository, incarnation, principal, and bearer token digest.
+pub const HTTP_MFA_PROOF_HEADER: &str = "X-FrankenGit-Mfa-Proof";
+const MFA_PROOF_PAYLOAD_TYPE: &str = "application/vnd.frankengit.http-mfa-proof.v1";
+const MAX_MFA_PROOF_HEADER_BYTES: usize = 256;
+
+/// Canonical fixed-width payload signed by a second-factor Ed25519 key for
+/// `X-FrankenGit-Mfa-Proof`. Binds tenant, repository, incarnation, principal,
+/// token digest, and explicit half-open validity window `[issued_at, expires_at)`.
+#[must_use]
+pub fn http_mfa_proof_payload(
+    tenant: TenantId,
+    repository: RepositoryId,
+    incarnation: RepositoryIncarnationId,
+    principal: PrincipalId,
+    token_sha256: &[u8; 32],
+    issued_at: u64,
+    expires_at: u64,
+) -> [u8; 112] {
+    let mut payload = [0_u8; 112];
+    payload[0..16].copy_from_slice(tenant.as_bytes());
+    payload[16..32].copy_from_slice(repository.as_bytes());
+    payload[32..48].copy_from_slice(incarnation.as_bytes());
+    payload[48..64].copy_from_slice(principal.as_bytes());
+    payload[64..96].copy_from_slice(token_sha256);
+    payload[96..104].copy_from_slice(&issued_at.to_be_bytes());
+    payload[104..112].copy_from_slice(&expires_at.to_be_bytes());
+    payload
+}
+
+/// Sign an HTTP MFA step-up proof header value (`<issued_at>:<expires_at>:<sig_hex>`)
+/// with an Ed25519 signing key under DSSE PAE domain separation.
+pub fn sign_http_mfa_proof(
+    signing_key: &DsseEd25519SigningKey,
+    tenant: TenantId,
+    repository: RepositoryId,
+    incarnation: RepositoryIncarnationId,
+    principal: PrincipalId,
+    token_sha256: &[u8; 32],
+    issued_at: u64,
+    expires_at: u64,
+) -> Result<String, &'static str> {
+    if issued_at == 0
+        || expires_at <= issued_at
+        || expires_at.saturating_sub(issued_at) > MAX_ELEVATION_WINDOW_SECONDS
+    {
+        return Err("invalid_mfa_proof_window");
+    }
+    let payload = http_mfa_proof_payload(
+        tenant,
+        repository,
+        incarnation,
+        principal,
+        token_sha256,
+        issued_at,
+        expires_at,
+    );
+    let sig = signing_key
+        .sign(MFA_PROOF_PAYLOAD_TYPE, &payload)
+        .map_err(|_| "mfa_proof_sign_failed")?;
+    let mut sig_hex = String::with_capacity(128);
+    for byte in sig {
+        use std::fmt::Write as _;
+        let _ = write!(sig_hex, "{byte:02x}");
+    }
+    Ok(format!("{issued_at}:{expires_at}:{sig_hex}"))
+}
 
 #[cfg(all(test, unix))]
 mod file_open_tests;
@@ -340,7 +411,10 @@ impl Grant {
     pub const fn permits_default_branch_write(&self) -> bool {
         self.scopes.contains(Scope::DefaultBranchWrite)
             && self.ref_write_scope.is_none()
-            && matches!(self.authentication, AdmissionAuthentication::HttpToken)
+            && matches!(
+                self.authentication,
+                AdmissionAuthentication::HttpToken | AdmissionAuthentication::HttpMultiFactor
+            )
     }
     /// Recovery is separately grantable after write access has been withdrawn.
     /// It never permits inspecting another principal's transaction namespace.
@@ -376,6 +450,7 @@ impl Grant {
 struct Entry {
     digest: [u8; 32],
     grant: Grant,
+    mfa_key: Option<VerifyingKey>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -411,7 +486,43 @@ impl CredentialSource {
     }
 
     pub fn authenticate(&self, authorization: Option<&str>) -> Result<Grant, CredentialFailure> {
+        self.authenticate_with_mfa(authorization, None)
+    }
+
+    pub fn authenticate_head(
+        &self,
+        authorization: Option<&str>,
+        raw_head: &[u8],
+    ) -> Result<Grant, CredentialFailure> {
+        let proof = extract_mfa_proof(raw_head)?;
+        self.authenticate_with_mfa(authorization, proof)
+    }
+
+    pub fn authenticate_with_mfa(
+        &self,
+        authorization: Option<&str>,
+        mfa_proof: Option<&str>,
+    ) -> Result<Grant, CredentialFailure> {
+        let now = match mfa_proof {
+            Some(_) => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| CredentialFailure::Unavailable)?
+                .as_secs(),
+            None => 0,
+        };
+        self.authenticate_with_mfa_at(authorization, mfa_proof, now)
+    }
+
+    fn authenticate_with_mfa_at(
+        &self,
+        authorization: Option<&str>,
+        mfa_proof: Option<&str>,
+        now: u64,
+    ) -> Result<Grant, CredentialFailure> {
         if let Self::AgentRequest { digest, grant } = self {
+            if mfa_proof.is_some() {
+                return Err(CredentialFailure::UnknownCredential);
+            }
             let token = authorization
                 .and_then(|value| value.split_once(' '))
                 .filter(|(scheme, token)| {
@@ -430,7 +541,7 @@ impl CredentialSource {
         match self {
             Self::AgentRequest { .. } => Err(CredentialFailure::UnknownCredential),
             Self::Static { digest, principal } => {
-                if !verify_mac(digest, &candidate) {
+                if mfa_proof.is_some() || !verify_mac(digest, &candidate) {
                     return Err(CredentialFailure::UnknownCredential);
                 }
                 // Preserve the static Git profile without silently granting any
@@ -445,19 +556,119 @@ impl CredentialSource {
             }
             Self::File { path, binding } => {
                 let entries = load(path, *binding)?;
-                let mut selected = None;
+                let mut selected: Option<(Grant, Option<VerifyingKey>)> = None;
                 // Inspect the complete bounded table. No prefix comparison and
                 // no early return based on where the matching token is stored.
                 // This is not a measured whole-request constant-time guarantee.
                 for entry in entries {
                     if verify_mac(&entry.digest, &candidate) {
-                        selected = Some(entry.grant);
+                        selected = Some((entry.grant, entry.mfa_key));
                     }
                 }
-                selected.ok_or(CredentialFailure::UnknownCredential)
+                let (mut grant, mfa_key) = selected.ok_or(CredentialFailure::UnknownCredential)?;
+                if let Some(proof) = mfa_proof {
+                    let key = mfa_key.ok_or(CredentialFailure::UnknownCredential)?;
+                    verify_mfa_proof_header(
+                        proof,
+                        *binding,
+                        grant.principal,
+                        &candidate,
+                        &key,
+                        now,
+                    )?;
+                    grant.authentication = AdmissionAuthentication::HttpMultiFactor;
+                }
+                Ok(grant)
             }
         }
     }
+}
+
+/// Extract at most one `X-FrankenGit-Mfa-Proof` header from a validated HTTP head.
+/// Duplicate, malformed, or hop-by-hop `Connection`-nominated headers fail closed.
+pub(super) fn extract_mfa_proof(raw_head: &[u8]) -> Result<Option<&str>, CredentialFailure> {
+    let text = std::str::from_utf8(raw_head).map_err(|_| CredentialFailure::UnknownCredential)?;
+    let mut found: Option<&str> = None;
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(CredentialFailure::UnknownCredential)?;
+        if name.eq_ignore_ascii_case("Connection")
+            && value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(HTTP_MFA_PROOF_HEADER))
+        {
+            return Err(CredentialFailure::UnknownCredential);
+        }
+        if name.eq_ignore_ascii_case(HTTP_MFA_PROOF_HEADER) {
+            if found.is_some() {
+                return Err(CredentialFailure::UnknownCredential);
+            }
+            let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_MFA_PROOF_HEADER_BYTES
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(CredentialFailure::UnknownCredential);
+            }
+            found = Some(trimmed);
+        }
+    }
+    Ok(found)
+}
+
+fn parse_canonical_u64(text: &str) -> Result<u64, CredentialFailure> {
+    if text.is_empty()
+        || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(CredentialFailure::UnknownCredential);
+    }
+    text.parse()
+        .map_err(|_| CredentialFailure::UnknownCredential)
+}
+
+fn verify_mfa_proof_header(
+    proof: &str,
+    binding: Binding,
+    principal: PrincipalId,
+    token_sha256: &[u8; 32],
+    verifying_key: &VerifyingKey,
+    now: u64,
+) -> Result<(), CredentialFailure> {
+    let mut parts = proof.split(':');
+    let issued_at = parse_canonical_u64(parts.next().ok_or(CredentialFailure::UnknownCredential)?)?;
+    let expires_at =
+        parse_canonical_u64(parts.next().ok_or(CredentialFailure::UnknownCredential)?)?;
+    let sig_hex = parts.next().ok_or(CredentialFailure::UnknownCredential)?;
+    if parts.next().is_some() {
+        return Err(CredentialFailure::UnknownCredential);
+    }
+    if issued_at == 0
+        || now == 0
+        || expires_at <= issued_at
+        || expires_at.saturating_sub(issued_at) > MAX_ELEVATION_WINDOW_SECONDS
+        || now < issued_at
+        || now >= expires_at
+    {
+        return Err(CredentialFailure::UnknownCredential);
+    }
+    let signature: [u8; 64] =
+        lower_hex(sig_hex).map_err(|_| CredentialFailure::UnknownCredential)?;
+    let payload = http_mfa_proof_payload(
+        binding.tenant,
+        binding.repository,
+        binding.incarnation,
+        principal,
+        token_sha256,
+        issued_at,
+        expires_at,
+    );
+    verify_dsse_ed25519(verifying_key, MFA_PROOF_PAYLOAD_TYPE, &payload, &signature)
+        .map_err(|_| CredentialFailure::UnknownCredential)
 }
 
 // Basic transports the existing token as the password for ordinary Git
@@ -686,9 +897,10 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
         .next()
         .ok_or(CredentialFailure::InvalidFile)?
         .split(' ');
-    let scoped_refs = match header.next() {
-        Some(HEADER) => false,
-        Some(HEADER_V2) => true,
+    let (scoped_refs, with_mfa_column) = match header.next() {
+        Some(HEADER) => (false, false),
+        Some(HEADER_V2) => (true, false),
+        Some(HEADER_V3) => (true, true),
         _ => return Err(CredentialFailure::InvalidFile),
     };
     let selected = Binding {
@@ -729,13 +941,34 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
                     .map_err(|_| CredentialFailure::InvalidFile)?
                     .map(Arc::new);
         }
+        let mfa_key = if with_mfa_column {
+            match fields.next().ok_or(CredentialFailure::InvalidFile)? {
+                "token" => None,
+                other => {
+                    let hex_key = other
+                        .strip_prefix("mfa:")
+                        .ok_or(CredentialFailure::InvalidFile)?;
+                    let bytes: [u8; 32] = lower_hex(hex_key)?;
+                    if bytes == [0; 32] {
+                        return Err(CredentialFailure::InvalidFile);
+                    }
+                    Some(VerifyingKey::from_bytes(bytes))
+                }
+            }
+        } else {
+            None
+        };
         if fields.next().is_some() || !digests.insert(digest) {
             return Err(CredentialFailure::InvalidFile);
         }
         entries
             .try_reserve(1)
             .map_err(|_| CredentialFailure::Unavailable)?;
-        entries.push(Entry { digest, grant });
+        entries.push(Entry {
+            digest,
+            grant,
+            mfa_key,
+        });
     }
     // A header with zero entries is a valid revoke-all configuration.
     Ok(entries)
@@ -1916,6 +2149,144 @@ mod tests {
             Err(CredentialFailure::UnsafeFile)
         ));
         fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v3_credentials_verify_ed25519_mfa_proofs_and_fail_closed_on_missing_or_forged_proofs() {
+        let b = binding();
+        let principal = PrincipalId::from_bytes([0x77; 16]);
+        let token = "a".repeat(64);
+        let other_token = "b".repeat(64);
+        let token_hash = sha256_digest(token.as_bytes());
+        let other_hash = sha256_digest(other_token.as_bytes());
+        let signing = DsseEd25519SigningKey::from_seed([0x42; 32]);
+        let wrong_signing = DsseEd25519SigningKey::from_seed([0x99; 32]);
+        let pub_hex: String = signing
+            .verifying_key()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let hex32 = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let table = format!(
+            "{HEADER_V3} {} {} {}\n{} {} read,receive,merges-write all mfa:{pub_hex}\n{} {} read,receive all token\n",
+            b.tenant,
+            b.repository,
+            b.incarnation,
+            hex32(&token_hash),
+            principal,
+            hex32(&other_hash),
+            principal,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "fg-http-mfa-v3-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        private_write(&path, table.as_bytes());
+        let source = CredentialSource::File {
+            path: path.clone(),
+            binding: b,
+        };
+        let auth = format!("Bearer {token}");
+        let token_only_auth = format!("Bearer {other_token}");
+
+        // Without MFA header, even an MFA-enrolled credential stays SingleFactor HttpToken.
+        let without_mfa = source
+            .authenticate_with_mfa_at(Some(&auth), None, 1_750_000_050)
+            .unwrap();
+        assert_eq!(
+            without_mfa.authentication,
+            AdmissionAuthentication::HttpToken
+        );
+
+        // Live Ed25519 MFA proof elevates to HttpMultiFactor.
+        let proof = sign_http_mfa_proof(
+            &signing,
+            b.tenant,
+            b.repository,
+            b.incarnation,
+            principal,
+            &token_hash,
+            1_750_000_000,
+            1_750_000_120,
+        )
+        .unwrap();
+        let elevated = source
+            .authenticate_with_mfa_at(Some(&auth), Some(&proof), 1_750_000_050)
+            .unwrap();
+        assert_eq!(
+            elevated.authentication,
+            AdmissionAuthentication::HttpMultiFactor
+        );
+
+        // Boundary instants: before issued_at and at/after expires_at fail closed.
+        for bad_now in [1_749_999_999_u64, 1_750_000_120_u64, 1_750_000_500_u64] {
+            assert_eq!(
+                source
+                    .authenticate_with_mfa_at(Some(&auth), Some(&proof), bad_now)
+                    .err(),
+                Some(CredentialFailure::UnknownCredential)
+            );
+        }
+
+        // Wrong signing key, wrong token binding, or token-only row all refuse (never downgrade!).
+        let wrong_key_proof = sign_http_mfa_proof(
+            &wrong_signing,
+            b.tenant,
+            b.repository,
+            b.incarnation,
+            principal,
+            &token_hash,
+            1_750_000_000,
+            1_750_000_120,
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .authenticate_with_mfa_at(Some(&auth), Some(&wrong_key_proof), 1_750_000_050)
+                .err(),
+            Some(CredentialFailure::UnknownCredential)
+        );
+        assert_eq!(
+            source
+                .authenticate_with_mfa_at(Some(&token_only_auth), Some(&proof), 1_750_000_050)
+                .err(),
+            Some(CredentialFailure::UnknownCredential)
+        );
+
+        // Window exceeding MAX_ELEVATION_WINDOW_SECONDS (300s) is refused by both signer and verifier.
+        assert!(
+            sign_http_mfa_proof(
+                &signing,
+                b.tenant,
+                b.repository,
+                b.incarnation,
+                principal,
+                &token_hash,
+                1_750_000_000,
+                1_750_000_301,
+            )
+            .is_err()
+        );
+
+        // Duplicate or Connection-nominated X-FrankenGit-Mfa-Proof headers fail closed.
+        let dup_head = format!(
+            "POST /repo/git-receive-pack HTTP/1.1\r\n{HTTP_MFA_PROOF_HEADER}: {proof}\r\n{HTTP_MFA_PROOF_HEADER}: {proof}\r\n\r\n"
+        );
+        assert_eq!(
+            extract_mfa_proof(dup_head.as_bytes()),
+            Err(CredentialFailure::UnknownCredential)
+        );
+        let hop_head = format!(
+            "POST /repo/git-receive-pack HTTP/1.1\r\nConnection: keep-alive, {HTTP_MFA_PROOF_HEADER}\r\n{HTTP_MFA_PROOF_HEADER}: {proof}\r\n\r\n"
+        );
+        assert_eq!(
+            extract_mfa_proof(hop_head.as_bytes()),
+            Err(CredentialFailure::UnknownCredential)
+        );
+
         fs::remove_file(path).unwrap();
     }
 }

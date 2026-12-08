@@ -231,11 +231,14 @@ pub fn evaluate(
     Ok(evaluate_facts(
         snapshot,
         input.updates(),
-        Some(input),
-        input.principal().authentication(),
-        Some(input.principal().kind()),
-        &actor_id,
-        Some(&actor_snapshot),
+        EvalSubjectFacts {
+            input: Some(input),
+            authentication: input.principal().authentication(),
+            principal_kind: Some(input.principal().kind()),
+            actor_id: &actor_id,
+            actor_snapshot: Some(&actor_snapshot),
+            evaluated_at: None,
+        },
     ))
 }
 
@@ -245,14 +248,39 @@ pub(crate) fn evaluate_authenticated_reference(
     snapshot: &PolicySnapshot,
     input: &crate::reference_profile::AuthenticatedReferenceInput,
 ) -> PolicyEvaluation {
+    let actor_id = input.principal().to_string();
     evaluate_facts(
         snapshot,
         input.updates(),
-        None,
-        input.authentication(),
-        None,
-        &input.principal().to_string(),
-        None,
+        EvalSubjectFacts {
+            input: None,
+            authentication: input.authentication(),
+            principal_kind: None,
+            actor_id: &actor_id,
+            actor_snapshot: None,
+            evaluated_at: None,
+        },
+    )
+}
+
+/// Called only after the timed reference profile has verified that `unix-seconds`
+/// is the sole declared aggregate. Keeps every other unavailable fact absent.
+pub(crate) fn evaluate_timed_authenticated_reference(
+    snapshot: &PolicySnapshot,
+    input: &crate::reference_profile::TimedAuthenticatedReferenceInput,
+) -> PolicyEvaluation {
+    let actor_id = input.principal().to_string();
+    evaluate_facts(
+        snapshot,
+        input.updates(),
+        EvalSubjectFacts {
+            input: None,
+            authentication: input.authentication(),
+            principal_kind: None,
+            actor_id: &actor_id,
+            actor_snapshot: None,
+            evaluated_at: Some(input.evaluated_at()),
+        },
     )
 }
 
@@ -261,25 +289,34 @@ pub(crate) fn evaluate_agent_reference(
     snapshot: &PolicySnapshot,
     input: &crate::reference_profile::AgentReferenceInput,
 ) -> PolicyEvaluation {
+    let actor_id = input.principal().to_string();
     evaluate_facts(
         snapshot,
         input.updates(),
-        None,
-        AuthenticationStrength::SingleFactor,
-        Some(PrincipalKind::Agent),
-        &input.principal().to_string(),
-        None,
+        EvalSubjectFacts {
+            input: None,
+            authentication: AuthenticationStrength::SingleFactor,
+            principal_kind: Some(PrincipalKind::Agent),
+            actor_id: &actor_id,
+            actor_snapshot: None,
+            evaluated_at: None,
+        },
     )
+}
+
+struct EvalSubjectFacts<'a> {
+    input: Option<&'a PolicyInputRoot>,
+    authentication: AuthenticationStrength,
+    principal_kind: Option<PrincipalKind>,
+    actor_id: &'a str,
+    actor_snapshot: Option<&'a str>,
+    evaluated_at: Option<PolicyInstant>,
 }
 
 fn evaluate_facts(
     snapshot: &PolicySnapshot,
     updates: &[RefUpdateFact],
-    input: Option<&PolicyInputRoot>,
-    authentication: AuthenticationStrength,
-    principal_kind: Option<PrincipalKind>,
-    actor_id: &str,
-    actor_snapshot: Option<&str>,
+    subject_facts: EvalSubjectFacts<'_>,
 ) -> PolicyEvaluation {
     let policy = snapshot.policy();
 
@@ -288,12 +325,13 @@ fn evaluate_facts(
     for (index, update) in updates.iter().enumerate() {
         let facts = Facts {
             policy,
-            input,
-            authentication,
-            principal_kind,
+            input: subject_facts.input,
+            authentication: subject_facts.authentication,
+            principal_kind: subject_facts.principal_kind,
             subject: update,
-            actor_id,
-            actor_snapshot,
+            actor_id: subject_facts.actor_id,
+            actor_snapshot: subject_facts.actor_snapshot,
+            evaluated_at: subject_facts.evaluated_at,
         };
         let outcome = decide_subject(index, &facts);
         if outcome.decision == Decision::Deny {
@@ -403,6 +441,7 @@ struct Facts<'a> {
     subject: &'a RefUpdateFact,
     actor_id: &'a str,
     actor_snapshot: Option<&'a str>,
+    evaluated_at: Option<PolicyInstant>,
 }
 
 impl Facts<'_> {
@@ -434,7 +473,13 @@ impl Facts<'_> {
     }
 
     fn aggregate(&self, name: AggregateName) -> Option<u64> {
-        self.input?.aggregates().get(&name).copied()
+        if let Some(input) = self.input {
+            return input.aggregates().get(&name).copied();
+        }
+        if name.as_str() == crate::reference_profile::UNIX_SECONDS_AGGREGATE {
+            return self.evaluated_at.map(PolicyInstant::seconds);
+        }
+        None
     }
 }
 

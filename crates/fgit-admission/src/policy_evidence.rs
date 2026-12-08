@@ -48,6 +48,22 @@ pub use authentication::{
 #[path = "policy_evidence/principal_kind.rs"]
 mod principal_kind;
 pub use principal_kind::PrincipalKindPolicyDecisionEvidence;
+#[path = "policy_evidence/timed.rs"]
+mod timed;
+pub use timed::TimedAuthenticationPolicyDecisionEvidence;
+
+/// Read the current attempt instant from the host wall clock as whole Unix
+/// seconds. Fails closed if the host clock precedes the Unix epoch or yields 0.
+pub fn current_policy_instant() -> Result<PolicyInstant, RefusalCode> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| RefusalCode::EvidenceInvalid)?
+        .as_secs();
+    if seconds == 0 {
+        return Err(RefusalCode::EvidenceInvalid);
+    }
+    Ok(PolicyInstant::from_seconds(seconds))
+}
 
 /// Exact supported policy-evidence minor. The legacy variant is not a claim
 /// that the historical record retained an evaluated compiled snapshot.
@@ -60,6 +76,7 @@ pub enum PolicyDecisionRecord {
     AuthenticationActivated(Box<AuthenticationPolicyDecisionEvidence>),
     AgentAuthenticationActivated(Box<AgentAuthenticationPolicyDecisionEvidence>),
     PrincipalKindActivated(Box<PrincipalKindPolicyDecisionEvidence>),
+    TimedAuthenticationActivated(Box<TimedAuthenticationPolicyDecisionEvidence>),
 }
 
 impl PolicyDecisionRecord {
@@ -73,6 +90,7 @@ impl PolicyDecisionRecord {
             Self::AuthenticationActivated(body) => &body.0.references.base,
             Self::AgentAuthenticationActivated(body) => &body.0.references.base,
             Self::PrincipalKindActivated(body) => &body.0.references.base,
+            Self::TimedAuthenticationActivated(body) => &body.0.references.base,
         }
     }
 
@@ -85,6 +103,7 @@ impl PolicyDecisionRecord {
             Self::AuthenticationActivated(body) => evidence_root(body.as_ref()),
             Self::AgentAuthenticationActivated(body) => evidence_root(body.as_ref()),
             Self::PrincipalKindActivated(body) => evidence_root(body.as_ref()),
+            Self::TimedAuthenticationActivated(body) => evidence_root(body.as_ref()),
         }
     }
 
@@ -117,6 +136,11 @@ impl PolicyDecisionRecord {
                 Ok(bytes)
             }
             Self::PrincipalKindActivated(body) => {
+                let bytes = encode_body(body.as_ref())?;
+                bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
+                Ok(bytes)
+            }
+            Self::TimedAuthenticationActivated(body) => {
                 let bytes = encode_body(body.as_ref())?;
                 bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
                 Ok(bytes)
@@ -173,11 +197,17 @@ impl PolicyDecisionRecord {
                     PrincipalKindPolicyDecisionEvidence,
                 >(bytes, limits)?))
             }
+            7 => {
+                bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
+                Self::TimedAuthenticationActivated(Box::new(decode_body::<
+                    TimedAuthenticationPolicyDecisionEvidence,
+                >(bytes, limits)?))
+            }
             minor => {
                 return Err(CodecRefusal::schema_minor_unsupported(
                     PolicyDecisionEvidence::DOMAIN,
                     minor,
-                    6,
+                    7,
                 ));
             }
         };
@@ -187,7 +217,7 @@ impl PolicyDecisionRecord {
         Ok(value)
     }
 
-    /// Structural provenance shared by both evaluated evidence versions.
+    /// Structural provenance shared by evaluated evidence versions.
     #[must_use]
     pub fn evaluated(&self) -> Option<&EvaluatedPolicyDecisionEvidence> {
         match self {
@@ -198,6 +228,100 @@ impl PolicyDecisionRecord {
             Self::AuthenticationActivated(body) => Some(&body.0.references),
             Self::AgentAuthenticationActivated(body) => Some(&body.0.references),
             Self::PrincipalKindActivated(body) => Some(&body.0.references),
+            Self::TimedAuthenticationActivated(body) => Some(&body.0.references),
+        }
+    }
+
+    /// Activated repository policy evaluation retained by schemas 1.2..1.7.
+    #[must_use]
+    pub fn activated_evaluation(&self) -> Option<&RefPolicyEvaluation> {
+        match self {
+            Self::Legacy(_) | Self::Evaluated(_) => None,
+            Self::Activated(body) => Some(body.evaluation()),
+            Self::ActorActivated(body) => Some(body.evaluation()),
+            Self::AuthenticationActivated(body) => Some(body.evaluation()),
+            Self::AgentAuthenticationActivated(body) => Some(body.evaluation()),
+            Self::PrincipalKindActivated(body) => Some(body.evaluation()),
+            Self::TimedAuthenticationActivated(body) => Some(body.evaluation()),
+        }
+    }
+
+    /// Activated repository policy snapshot identity bound into this RCR.
+    #[must_use]
+    pub fn activated_snapshot_id(&self) -> Option<PolicySnapshotId> {
+        self.activated_evaluation()
+            .map(RefPolicyEvaluation::snapshot_id)
+    }
+
+    /// Attempt-pinned Unix instant retained by schema 1.7 timed evaluations.
+    #[must_use]
+    pub fn evaluated_at(&self) -> Option<PolicyInstant> {
+        match self {
+            Self::TimedAuthenticationActivated(body) => Some(body.evaluated_at()),
+            _ => None,
+        }
+    }
+
+    /// Stable profile label for operator and recovery receipts.
+    #[must_use]
+    pub const fn profile_name(&self) -> &'static str {
+        match self {
+            Self::Legacy(_) => "legacy_v1_0",
+            Self::Evaluated(_) => "evaluated_ref_v1_1",
+            Self::Activated(_) => "reference_facts_v1",
+            Self::ActorActivated(_) => "reference_actor_id_v1",
+            Self::AuthenticationActivated(_) => "reference_authentication_v1",
+            Self::AgentAuthenticationActivated(_) => "reference_agent_authentication_v1",
+            Self::PrincipalKindActivated(_) => "reference_principal_kind_v1",
+            Self::TimedAuthenticationActivated(_) => "reference_time_window_v1",
+        }
+    }
+
+    /// Replay the recorded activated decision against a caller-supplied policy
+    /// snapshot, refusing if the snapshot identity differs from what the RCR
+    /// actually bound or if replay fails.
+    pub fn verify_replay_against_snapshot(
+        &self,
+        expected: &PolicySnapshot,
+    ) -> Result<(), RefusalCode> {
+        match self {
+            Self::Legacy(_) | Self::Evaluated(_) => Err(RefusalCode::EvidenceMissing),
+            Self::Activated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
+            Self::ActorActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
+            Self::AuthenticationActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
+            Self::AgentAuthenticationActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
+            Self::PrincipalKindActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
+            Self::TimedAuthenticationActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
         }
     }
 
@@ -209,6 +333,7 @@ impl PolicyDecisionRecord {
             Self::AuthenticationActivated(body) => Some(body.authentication()),
             Self::AgentAuthenticationActivated(body) => Some(body.authentication()),
             Self::PrincipalKindActivated(body) => Some(body.authentication()),
+            Self::TimedAuthenticationActivated(body) => Some(body.authentication()),
             _ => None,
         }
     }
@@ -227,6 +352,7 @@ impl PolicyDecisionRecord {
             Self::AuthenticationActivated(body) => body.verify_decision(context, basis, fold),
             Self::AgentAuthenticationActivated(body) => body.verify_decision(context, basis, fold),
             Self::PrincipalKindActivated(body) => body.verify_decision(context, basis, fold),
+            Self::TimedAuthenticationActivated(body) => body.verify_decision(context, basis, fold),
         }
     }
 }
@@ -301,23 +427,25 @@ impl RefPolicyEvaluation {
         principal_snapshot: fgit_types::PrincipalSnapshotId,
         inputs: Vec<RefUpdateFact>,
     ) -> Result<Self, RefusalCode> {
-        Self::evaluate_with_authentication(
+        Self::evaluate_with_authentication_at(
             profile,
             snapshot,
             principal,
             principal_snapshot,
             inputs,
             None,
+            None,
         )
     }
 
-    fn evaluate_with_authentication(
+    fn evaluate_with_authentication_at(
         profile: Profile,
         snapshot: PolicySnapshot,
         principal: PrincipalId,
         principal_snapshot: fgit_types::PrincipalSnapshotId,
         inputs: Vec<RefUpdateFact>,
         authentication: Option<AdmissionAuthentication>,
+        evaluated_at: Option<PolicyInstant>,
     ) -> Result<Self, RefusalCode> {
         // Bound work and possible trace growth BEFORE allocating the evaluator's
         // subject/visit graph. Frozen profiles have one rule; installed policies
@@ -348,10 +476,11 @@ impl RefPolicyEvaluation {
         if !profile.accepts(&snapshot) {
             return Err(RefusalCode::EvidenceInvalid);
         }
-        let evaluation = match (profile, authentication) {
+        let evaluation = match (profile, authentication, evaluated_at) {
             (
                 Profile::RepositoryPrincipalKindV1,
                 Some(AdmissionAuthentication::AgentCredential(agent)),
+                None,
             ) => {
                 agent.validate()?;
                 if agent.agent() != principal {
@@ -363,7 +492,7 @@ impl RefPolicyEvaluation {
                 fgit_policy::reference_profile::evaluate_agent(&snapshot, &input)
                     .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
             }
-            (Profile::RepositoryAuthenticationV1, Some(authentication)) => {
+            (Profile::RepositoryAuthenticationV1, Some(authentication), None) => {
                 let input = fgit_policy::reference_profile::AuthenticatedReferenceInput::try_new(
                     principal,
                     authentication.authentication_strength(),
@@ -373,14 +502,36 @@ impl RefPolicyEvaluation {
                 fgit_policy::reference_profile::evaluate_authenticated(&snapshot, &input)
                     .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
             }
-            (Profile::RepositoryAuthenticationV1 | Profile::RepositoryPrincipalKindV1, None)
-            | (_, Some(_)) => {
+            (Profile::RepositoryTimeWindowV1, Some(authentication), Some(instant)) => {
+                if authentication.agent_provenance().is_some() {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                let input =
+                    fgit_policy::reference_profile::TimedAuthenticatedReferenceInput::try_new(
+                        principal,
+                        authentication.authentication_strength(),
+                        inputs,
+                        instant,
+                    )
+                    .map_err(|_| RefusalCode::EvidenceInvalid)?;
+                fgit_policy::reference_profile::evaluate_timed_authenticated(&snapshot, &input)
+                    .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
+            }
+            (
+                Profile::RepositoryAuthenticationV1
+                | Profile::RepositoryPrincipalKindV1
+                | Profile::RepositoryTimeWindowV1,
+                _,
+                _,
+            )
+            | (_, Some(_), _)
+            | (_, _, Some(_)) => {
                 return Err(RefusalCode::EvidenceInvalid);
             }
-            (_, None) => {
+            (_, None, None) => {
                 // Frozen historical profiles retain their exact evaluation.
                 // Their complete program validation excludes every unavailable
-                // compatibility field, including authentication.
+                // compatibility field, including authentication and time.
                 let input = crate::policy_bridge::build_input_root(
                     principal,
                     principal_snapshot,
@@ -598,7 +749,8 @@ impl EvaluatedPolicyDecisionEvidence {
                 Profile::RepositoryRefV1
                 | Profile::RepositoryActorIdV1
                 | Profile::RepositoryAuthenticationV1
-                | Profile::RepositoryPrincipalKindV1 => true,
+                | Profile::RepositoryPrincipalKindV1
+                | Profile::RepositoryTimeWindowV1 => true,
             })
             .map(RefPolicyInput::evaluator_fact)
             .collect()
@@ -651,6 +803,7 @@ enum Profile {
     RepositoryActorIdV1,
     RepositoryAuthenticationV1,
     RepositoryPrincipalKindV1,
+    RepositoryTimeWindowV1,
 }
 
 impl Profile {
@@ -667,6 +820,7 @@ impl Profile {
             Self::RepositoryPrincipalKindV1 => {
                 Some(ReferencePolicyProfile::ReferencePrincipalKindV1)
             }
+            Self::RepositoryTimeWindowV1 => Some(ReferencePolicyProfile::ReferenceTimeWindowV1),
             Self::HeadDeletionV1 | Self::DirectReviewV1 => None,
         }
     }
@@ -678,6 +832,7 @@ impl Profile {
             Self::RepositoryActorIdV1 => 4,
             Self::RepositoryAuthenticationV1 => 5,
             Self::RepositoryPrincipalKindV1 => 6,
+            Self::RepositoryTimeWindowV1 => 7,
         }
     }
     const fn name(self) -> &'static str {
@@ -688,6 +843,7 @@ impl Profile {
             Self::RepositoryActorIdV1 => "repository_ref_actor_id_v1",
             Self::RepositoryAuthenticationV1 => "repository_ref_authentication_v1",
             Self::RepositoryPrincipalKindV1 => "repository_ref_principal_kind_v1",
+            Self::RepositoryTimeWindowV1 => "repository_ref_time_window_v1",
         }
     }
     const fn reason(self) -> &'static str {
@@ -697,7 +853,8 @@ impl Profile {
             Self::RepositoryRefV1
             | Self::RepositoryActorIdV1
             | Self::RepositoryAuthenticationV1
-            | Self::RepositoryPrincipalKindV1 => "repository policy",
+            | Self::RepositoryPrincipalKindV1
+            | Self::RepositoryTimeWindowV1 => "repository policy",
         }
     }
     const fn predicate(self) -> Predicate {
@@ -707,7 +864,8 @@ impl Profile {
             Self::RepositoryRefV1
             | Self::RepositoryActorIdV1
             | Self::RepositoryAuthenticationV1
-            | Self::RepositoryPrincipalKindV1 => Predicate::Never,
+            | Self::RepositoryPrincipalKindV1
+            | Self::RepositoryTimeWindowV1 => Predicate::Never,
         }
     }
 

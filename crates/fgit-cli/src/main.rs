@@ -16,6 +16,7 @@ mod import_command;
 mod issues;
 mod maintenance;
 mod merge_apply;
+mod mfa_proof;
 mod milestones;
 mod notification_commands;
 mod patch_command;
@@ -581,6 +582,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .is_some_and(|argument| argument == "protection")
     {
         return match protection::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("fg: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "mfa-proof")
+    {
+        return match mfa_proof::run(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("fg: {error}");

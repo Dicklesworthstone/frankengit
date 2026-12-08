@@ -106,6 +106,7 @@ fn append_principal_provenance(
                 Some(AdmissionAuthentication::HttpToken) => text("http_token"),
                 Some(AdmissionAuthentication::SshDeployKey) => text("ssh_deploy_key"),
                 Some(AdmissionAuthentication::AgentCredential(_)) => text("agent_credential"),
+                Some(AdmissionAuthentication::HttpMultiFactor) => text("http_multi_factor"),
             };
             let witness = snapshot.agent_provenance().map_or(Value::Null, |agent| {
                 let root = agent.grant_root();

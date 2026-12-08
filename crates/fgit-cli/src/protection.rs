@@ -37,8 +37,8 @@ usage: fg protection set <storage-root> <tenant-id> <repository-id> --trusted-lo
   [--clear]\n\
   [--object-format sha1|sha256]\n\
 Set replaces the COMPLETE policy, including its optional DSL component. Omission removes that component.\n\
---policy-source compiles bounded ref-fact and actor.id rules; --policy-frame installs the same canonical bytes.\n\
-The DSL may constrain reference names, creation/deletion and the request's actor.id; other actor attributes, ancestry, time and evidence facts refuse.\n\
+--policy-source compiles bounded ref-fact, actor.id, actor.authentication, and aggregate unix-seconds rules; --policy-frame installs the same canonical bytes.\n\
+The DSL may constrain reference names, creation/deletion, actor.id, authentication strength, and attempt-pinned unix-seconds time windows; other actor attributes, ancestry, and external evidence facts refuse.\n\
 Listed reviewers are eligible approvers; the default requires all.\n\
 --require-approvals selects N approvals from that branch's eligible reviewers (1 through their count).\n\
 --require-path-review adds an independent reviewer quorum for actual candidate changes at an exact path or subtree.\n\

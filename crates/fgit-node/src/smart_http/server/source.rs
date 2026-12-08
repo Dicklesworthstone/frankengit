@@ -331,7 +331,7 @@ pub(super) fn authenticate(
 ) -> Result<(LoopbackReceiveSession, Option<HttpReadGrant>), ApiError> {
     let grant = profile
         .credentials
-        .authenticate(super::bearer_only(envelope.authorization()))
+        .authenticate_head(super::bearer_only(envelope.authorization()), raw_head)
         .map_err(|error| ApiError::from_status(Status::from(error), false))?;
     if request.route().as_bytes() != profile.route {
         return Err(ApiError::not_found());

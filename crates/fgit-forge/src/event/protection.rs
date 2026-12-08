@@ -659,6 +659,15 @@ impl NativeProtectionEvent {
             fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1,
         )
     }
+
+    pub(super) fn read_with_time_window_policy(
+        input: &mut Decoder<'_>,
+    ) -> Result<Self, CodecRefusal> {
+        Self::read_with_profile(
+            input,
+            fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1,
+        )
+    }
     fn read_with_profile(
         input: &mut Decoder<'_>,
         profile: fgit_policy::reference_profile::ReferencePolicyProfile,

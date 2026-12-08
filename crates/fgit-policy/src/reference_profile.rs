@@ -8,11 +8,16 @@
 
 use crate::program::{MAX_SET_ELEMENTS, MAX_TEXT_LITERAL_LEN, Predicate, Selector};
 use crate::{
-    AuthenticationStrength, PolicyEvaluation, PolicyInputRefusal, PolicySnapshot, RefUpdateFact,
-    RefUpdateKind,
+    AuthenticationStrength, PolicyEvaluation, PolicyInputRefusal, PolicyInstant, PolicySnapshot,
+    RefUpdateFact, RefUpdateKind,
 };
 use fgit_types::PrincipalId;
 use std::collections::BTreeSet;
+
+/// The sole declared aggregate admitted by [`ReferencePolicyProfile::ReferenceTimeWindowV1`]:
+/// whole Unix seconds pinned once from the host clock at the deciding attempt and
+/// recorded inside the RCR policy decision evidence for deterministic replay.
+pub const UNIX_SECONDS_AGGREGATE: &str = "unix-seconds";
 
 pub const MAX_REFERENCE_POLICY_BYTES: usize = 64 * 1024;
 pub const MAX_REFERENCE_POLICY_RULES: usize = 64;
@@ -33,6 +38,7 @@ pub enum ReferencePolicyProfile {
     ReferenceActorIdV1,
     ReferenceAuthenticationV1,
     ReferencePrincipalKindV1,
+    ReferenceTimeWindowV1,
 }
 impl ReferencePolicyProfile {
     #[must_use]
@@ -42,6 +48,7 @@ impl ReferencePolicyProfile {
             Self::ReferenceActorIdV1 => "reference_actor_id_v1",
             Self::ReferenceAuthenticationV1 => "reference_authentication_v1",
             Self::ReferencePrincipalKindV1 => "reference_principal_kind_v1",
+            Self::ReferenceTimeWindowV1 => "reference_time_window_v1",
         }
     }
 }
@@ -57,6 +64,7 @@ pub fn classify(
         ReferencePolicyProfile::ReferenceActorIdV1,
         ReferencePolicyProfile::ReferenceAuthenticationV1,
         ReferencePolicyProfile::ReferencePrincipalKindV1,
+        ReferencePolicyProfile::ReferenceTimeWindowV1,
     ] {
         match validate_for(profile, snapshot) {
             Ok(_) => return Ok(profile),
@@ -176,6 +184,54 @@ pub fn evaluate_agent(
     Ok(crate::eval::evaluate_agent_reference(snapshot, input))
 }
 
+/// Facts for the timed authentication profile: authenticated principal,
+/// credential strength, structural ref updates, and the attempt-pinned Unix
+/// instant supplied by the host clock (and stored inside the RCR for replay).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimedAuthenticatedReferenceInput {
+    authenticated: AuthenticatedReferenceInput,
+    evaluated_at: PolicyInstant,
+}
+
+impl TimedAuthenticatedReferenceInput {
+    pub fn try_new(
+        principal: PrincipalId,
+        authentication: AuthenticationStrength,
+        updates: Vec<RefUpdateFact>,
+        evaluated_at: PolicyInstant,
+    ) -> Result<Self, PolicyInputRefusal> {
+        if evaluated_at.seconds() == 0 {
+            return Err(PolicyInputRefusal::EvaluationInstantZero);
+        }
+        let authenticated =
+            AuthenticatedReferenceInput::try_new(principal, authentication, updates)?;
+        Ok(Self {
+            authenticated,
+            evaluated_at,
+        })
+    }
+
+    #[must_use]
+    pub const fn principal(&self) -> PrincipalId {
+        self.authenticated.principal()
+    }
+
+    #[must_use]
+    pub const fn authentication(&self) -> AuthenticationStrength {
+        self.authenticated.authentication()
+    }
+
+    #[must_use]
+    pub fn updates(&self) -> &[RefUpdateFact] {
+        self.authenticated.updates()
+    }
+
+    #[must_use]
+    pub const fn evaluated_at(&self) -> PolicyInstant {
+        self.evaluated_at
+    }
+}
+
 /// Validate the whole program, even with no subjects, before the ordinary
 /// policy engine can inspect any restricted fact. Missing facts cannot become
 /// successful predicates through negation or a short-circuited branch.
@@ -189,6 +245,22 @@ pub fn evaluate_authenticated(
         input.updates().iter().map(RefUpdateFact::name),
     )?;
     Ok(crate::eval::evaluate_authenticated_reference(
+        snapshot, input,
+    ))
+}
+
+/// Evaluate the timed authentication profile against a caller-pinned attempt
+/// instant (`aggregate unix-seconds`), without reading any ambient clock.
+pub fn evaluate_timed_authenticated(
+    snapshot: &PolicySnapshot,
+    input: &TimedAuthenticatedReferenceInput,
+) -> Result<PolicyEvaluation, ReferencePolicyRefusal> {
+    validate_evaluation_for(
+        ReferencePolicyProfile::ReferenceTimeWindowV1,
+        snapshot,
+        input.updates().iter().map(RefUpdateFact::name),
+    )?;
+    Ok(crate::eval::evaluate_timed_authenticated_reference(
         snapshot, input,
     ))
 }
@@ -226,7 +298,17 @@ pub fn validate_for(
     snapshot: &PolicySnapshot,
 ) -> Result<usize, ReferencePolicyRefusal> {
     let policy = snapshot.policy();
-    if !policy.aggregates().is_empty() || !policy.evidence().is_empty() {
+    if !policy.evidence().is_empty() {
+        return Err(ReferencePolicyRefusal::UnsupportedFacts);
+    }
+    let aggregates_ok = match profile {
+        ReferencePolicyProfile::ReferenceTimeWindowV1 => policy
+            .aggregates()
+            .iter()
+            .all(|name| name.as_str() == UNIX_SECONDS_AGGREGATE),
+        _ => policy.aggregates().is_empty(),
+    };
+    if !aggregates_ok {
         return Err(ReferencePolicyRefusal::UnsupportedFacts);
     }
     if policy.rules().len() > MAX_REFERENCE_POLICY_RULES {
@@ -346,7 +428,14 @@ fn inspect(
                 profile,
                 ReferencePolicyProfile::ReferenceAuthenticationV1
                     | ReferencePolicyProfile::ReferencePrincipalKindV1
+                    | ReferencePolicyProfile::ReferenceTimeWindowV1
             ) =>
+        {
+            Ok(())
+        }
+        Predicate::AggregateCompare { name, .. }
+            if profile == ReferencePolicyProfile::ReferenceTimeWindowV1
+                && name.as_str() == UNIX_SECONDS_AGGREGATE =>
         {
             Ok(())
         }
@@ -375,6 +464,7 @@ const fn text_selector(profile: ReferencePolicyProfile, selector: Selector) -> b
             ReferencePolicyProfile::ReferenceActorIdV1
                 | ReferencePolicyProfile::ReferenceAuthenticationV1
                 | ReferencePolicyProfile::ReferencePrincipalKindV1
+                | ReferencePolicyProfile::ReferenceTimeWindowV1
         ) && matches!(selector, Selector::ActorId))
 }
 

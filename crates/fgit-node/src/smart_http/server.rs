@@ -14,6 +14,7 @@ mod agent;
 mod artifacts;
 mod browser;
 mod credentials;
+pub use credentials::{HTTP_MFA_PROOF_HEADER, http_mfa_proof_payload, sign_http_mfa_proof};
 mod default_branch;
 mod discovery;
 mod discussions;
@@ -1079,11 +1080,12 @@ impl From<NodeSmartHttpRefusal> for Status {
 /// allocates nothing, so a caller may run it before choosing an attempt.
 fn authorized_grant(
     request: &RequestHead<'_>,
+    raw_head: &[u8],
     profile: &Profile,
 ) -> Result<credentials::Grant, Status> {
     let grant = profile
         .credentials
-        .authenticate(request.authorization())
+        .authenticate_head(request.authorization(), raw_head)
         .map_err(Status::from)?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(Status::NotFound);
@@ -1101,7 +1103,7 @@ fn authenticated_session(
     raw_head: &[u8],
     profile: &Profile,
 ) -> Result<LoopbackReceiveSession, Status> {
-    let grant = authorized_grant(request, profile)?;
+    let grant = authorized_grant(request, raw_head, profile)?;
     let key = retry_key(raw_head)?;
     let key = if request.operation == Operation::Rpc(Service::ReceivePack) {
         key.ok_or(Status::BadRequest)?
