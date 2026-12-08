@@ -29,22 +29,10 @@ pub(super) fn parse(
                 .map_err(|_| ApiError::bad("invalid_first_parent_cursor"))
         })
         .transpose()?;
-    if cursor.as_ref().is_some_and(|cursor| {
-        cursor.reference != selection.reference
-            || cursor.tip.algorithm() != format
-            || selection
-                .expected_head
-                .is_some_and(|head| head != cursor.source_head)
-            || selection
-                .expected_commit
-                .is_some_and(|tip| tip != cursor.tip)
-    }) {
-        return Err(ApiError::bad("first_parent_cursor_selection_mismatch"));
+    if let Some(cursor) = &cursor {
+        check_cursor_selection(cursor, selection, format)?;
     }
-    let mut limits = HistoryLimits::default();
-    limits.max_commits = number(fields, "max_commits", limits.max_commits)?;
-    limits.max_edges = number(fields, "max_edges", limits.max_edges)?;
-    limits.max_metadata_bytes = number(fields, "max_metadata_bytes", limits.max_metadata_bytes)?;
+    let limits = commit_limits(fields)?;
     let options = FirstParentOptions {
         cursor,
         limit: number(fields, "limit", FirstParentOptions::default().limit)?,
@@ -57,6 +45,35 @@ pub(super) fn parse(
         return Err(ApiError::bad("unknown_or_inapplicable_field"));
     }
     Ok(Some(options))
+}
+
+pub(super) fn check_cursor_selection(
+    cursor: &FirstParentCursor,
+    selection: &Selection,
+    format: GitHashAlgorithm,
+) -> Result<(), ApiError> {
+    if cursor.reference != selection.reference
+        || cursor.tip.algorithm() != format
+        || selection
+            .expected_head
+            .is_some_and(|head| head != cursor.source_head)
+        || selection
+            .expected_commit
+            .is_some_and(|tip| tip != cursor.tip)
+    {
+        return Err(ApiError::bad("first_parent_cursor_selection_mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) fn commit_limits(
+    fields: &mut BTreeMap<String, String>,
+) -> Result<HistoryLimits, ApiError> {
+    let mut limits = HistoryLimits::default();
+    limits.max_commits = number(fields, "max_commits", limits.max_commits)?;
+    limits.max_edges = number(fields, "max_edges", limits.max_edges)?;
+    limits.max_metadata_bytes = number(fields, "max_metadata_bytes", limits.max_metadata_bytes)?;
+    Ok(limits)
 }
 
 fn validate_page(

@@ -23,6 +23,26 @@ export function fixture(algorithm = 'sha1', path = '66696c65') {
   function log(form) {
     if (form.get('first_parent') === 'true') {
       const after = Number(form.get('cursor')?.split('/').at(-1) ?? 0), limit = Number(form.get('limit') ?? 20);
+      if (form.has('message_contains_hex')) {
+        const needleHex = form.get('message_contains_hex'), needle = Buffer.from(needleHex, 'hex');
+        const scan = Number(form.get('scan_limit') ?? 256), matches = [];
+        let end = after;
+        while (end < records.length && end < 4096 && end - after < scan && matches.length < limit) {
+          const row = records[end++], body = Buffer.from(row.body_hex, 'hex');
+          if (body.subarray(body.indexOf('\n\n') + 2).includes(needle)) matches.push(row);
+        }
+        const root = end === records.length, visited = records.slice(0, end);
+        const reason = root ? 'root_reached' : end === 4096 ? 'commit_limit' : matches.length === limit ? 'match_limit' : 'scan_limit';
+        const digest = createHash('sha256').update(needle).digest('hex');
+        return { ...common, type: 'source_first_parent_message_log', profile: 'first-parent-message-prefix-v1',
+          scope: 'first_parent_matching_message', ordering: 'stored-first-parent-v1', message_selection: 'byte-exact-contains-v1',
+          message_contains_hex: needleHex, author_identity_verified: false, page_complete: true, after, limit, scan_limit: scan,
+          root_reached: root, stop_reason: reason, scanned_commits: end - after, visited_commits: end,
+          visited_parent_edges: visited.reduce((n, row) => n + row.parents.length, 0),
+          metadata_bytes: visited.reduce((n, row) => n + row.body_hex.length / 2, 0),
+          next_cursor: root || end === 4096 ? null : `fgfpm1/${digest}/fgfp1/${head}/${common.ref_hex}/${algorithm}/${common.source_commit}/${end}`,
+          commits: matches };
+      }
       if (form.has('path_hex')) {
         const selectedPath = form.get('path_hex'), matches = []; let end = after;
         while (end < records.length && matches.length < limit) {

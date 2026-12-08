@@ -22,8 +22,9 @@ fn message_forms_preserve_text_and_hex_bytes_with_pinned_match_offsets() {
         "&message_contains=fix&message_contains_hex=66",
         "&message_contains=fix&message_contains=fix",
         "&message_contains=fix&path_hex=61",
-        "&message_contains=fix&first_parent=true",
-        "&message_contains_hex=66&first_parent=true",
+        "&message_contains=fix&scan_limit=1",
+        "&first_parent=true&scan_limit=1",
+        "&first_parent=true&path_hex=61&scan_limit=1",
         "&message_contains=fix&cursor=fgfp1/invalid",
         "&message_contains=fix&after=1",
         "&message_contains=fix&max_metadata_bytes=0",
@@ -31,6 +32,36 @@ fn message_forms_preserve_text_and_hex_bytes_with_pinned_match_offsets() {
     ] {
         assert!(
             Command::parse((form() + suffix).as_bytes(), GitHashAlgorithm::Sha1).is_err(),
+            "{suffix}"
+        );
+    }
+    for (suffix, expected) in [
+        ("&message_contains=fix+bug", b"fix bug".as_slice()),
+        ("&message_contains_hex=0aff00", b"\n\xff\0"),
+    ] {
+        let parsed = Command::parse(
+            (form() + "&first_parent=true" + suffix).as_bytes(),
+            GitHashAlgorithm::Sha1,
+        )
+        .unwrap();
+        let options = parsed.first_parent_message.unwrap();
+        assert_eq!(options.message_contains, expected);
+        assert_eq!(options.scan_limit, 256);
+    }
+    for suffix in [
+        "&message_contains_hex=FF",
+        "&message_contains=fix&message_contains_hex=666978",
+        "&message_contains=fix&after=0",
+        "&message_contains=fix&max_tree_entries=1",
+        "&message_contains=fix&max_cached_bytes=1",
+        "&message_contains=fix&scan_limit=0",
+        "&message_contains=fix&scan_limit=4097",
+        "&message_contains=fix&scan_limit=1&scan_limit=1",
+        "&message_contains=fix&path_hex=61",
+    ] {
+        let bytes = form() + "&first_parent=true" + suffix;
+        assert!(
+            Command::parse(bytes.as_bytes(), GitHashAlgorithm::Sha1).is_err(),
             "{suffix}"
         );
     }

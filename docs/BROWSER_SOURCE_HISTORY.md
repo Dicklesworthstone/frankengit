@@ -45,8 +45,8 @@ ancestry or result count.
 
 Previous/next controls retain the applied query, page size and snapshot even
 when the form is edited. Historical-file navigation still uses the original
-authorized ref tip. Message search cannot be combined with exact-path history,
-the recent first-parent profile, or the blame form; incompatible selections
+authorized ref tip. Message search cannot be combined with exact-path history
+or the blame form. Incompatible selections
 refuse before networking. Disconnect, credential rejection and page exit clear
 the query with other private inputs.
 
@@ -54,6 +54,23 @@ The complete bounded ancestry scan and its metadata limits still apply to
 nonmatching commits. A search can therefore exceed the existing work limits
 even when its result page is small. This is exact native history search, without
 a regex, case-folding, semantic index or unbounded-history claim.
+
+### Search recent commit messages on a long branch
+
+Choose **Recent first-parent chain**, enter the message text or raw hex, clear
+the path, and connect or reopen the reference. The first request searches the
+selected branch immediately. **Commits per page** limits the number of matches.
+**Commits to scan per recent message page** defaults to 256 new
+commits. A page with zero matches can still offer **Search older commits**.
+That action keeps the original query bytes, snapshot, ref tip, page size and
+scan window even if you edit the form.
+
+The browser checks each returned commit against its native Git ID, extracts
+the message from those bytes and verifies the literal match. A continuation
+binds the query's SHA-256 and the exact position in the selected first-parent
+chain. The node rechecks the prefix under its cumulative work bounds. The page
+distinguishes reaching the root from reaching the 4,096-commit horizon when
+older history remains. Side-parent commits are outside this search.
 
 ### Recent first-parent history
 

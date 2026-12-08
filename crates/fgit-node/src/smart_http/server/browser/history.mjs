@@ -1,7 +1,7 @@
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
-import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, firstParentPathCursor, firstParentPathPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
+import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, firstParentPathCursor, firstParentPathPage, firstParentMessageCursor, firstParentMessagePage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
 export const HISTORICAL_FILE_LIMIT = 8 * 1024 * 1024;
 const ENDPOINTS = new Set(['log', 'blame', 'historical-tree', 'historical-blob', 'diff']);
 function rootFor(href) {
@@ -14,14 +14,21 @@ function rootFor(href) {
   return Object.freeze({ origin: page.origin, api: `${page.origin}${route}/api/v1/source/` });
 }
 function logOptions(options = {}) {
-  keys(options, ['after', 'limit', 'path_hex', 'message_contains_hex', 'first_parent', 'cursor']);
+  keys(options, ['after', 'limit', 'path_hex', 'message_contains_hex', 'first_parent', 'cursor', 'scan_limit']);
   if (Object.hasOwn(options, 'first_parent')) {
-    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'message_contains_hex')) fail('First-parent history cannot combine with an offset or message filter.');
+    if (options.first_parent !== true || Object.hasOwn(options, 'after')) fail('First-parent history requires a cursor for paging.');
     const path = Object.hasOwn(options, 'path_hex') ? { path_hex: bytePath(options.path_hex) } : {};
+    let message = {};
+    if (Object.hasOwn(options, 'message_contains_hex')) {
+      if (path.path_hex !== undefined || options.message_contains_hex === null) fail('Choose either exact path history or commit message search.');
+      message = { message_contains_hex: messageQuery(options.message_contains_hex),
+        scan_limit: integer(options.scan_limit ?? 256, 'first-parent scan window', 1, HISTORY_LIMITS.commits) };
+    } else if (Object.hasOwn(options, 'scan_limit')) fail('A scan window requires first-parent message search.');
     const cursor = options.cursor ?? null;
     if (cursor !== null && (typeof cursor !== 'string' || cursor.length > (path.path_hex === undefined ? 4096 : HISTORY_LIMITS.pathCursorBytes))) fail('Invalid first-parent cursor.');
-    return { first_parent: true, ...path, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
+    return { first_parent: true, ...path, ...message, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
   }
+  if (Object.hasOwn(options, 'scan_limit')) fail('A scan window requires first-parent message search.');
   if (Object.hasOwn(options, 'cursor')) fail('A cursor requires explicit first-parent history.');
   const path_hex = bytePath(options.path_hex ?? null, true), message_contains_hex = messageQuery(options.message_contains_hex ?? null);
   if (path_hex !== null && message_contains_hex !== null) fail('Choose either exact path history or commit message search.');
@@ -29,11 +36,18 @@ function logOptions(options = {}) {
     limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex, message_contains_hex };
 }
 function logFields(query) {
-  if (query.first_parent) return { first_parent: 'true', limit: query.limit, ...(query.path_hex === undefined ? {} : { path_hex: query.path_hex }), ...(query.cursor === null ? {} : { cursor: query.cursor }) };
+  if (query.first_parent) {
+    const fields = { first_parent: 'true', limit: query.limit };
+    if (query.path_hex !== undefined) fields.path_hex = query.path_hex;
+    if (query.message_contains_hex !== undefined) Object.assign(fields, { message_contains_hex: query.message_contains_hex, scan_limit: query.scan_limit });
+    if (query.cursor !== null) fields.cursor = query.cursor;
+    return fields;
+  }
   return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }),
     ...(query.message_contains_hex === null ? {} : { message_contains_hex: query.message_contains_hex }) };
 }
 function historyPage(query) {
+  if (query.first_parent && query.message_contains_hex !== undefined) return firstParentMessagePage;
   return query.first_parent ? (query.path_hex === undefined ? firstParentPage : firstParentPathPage) : logPage;
 }
 function httpError(status) {
@@ -101,8 +115,8 @@ export class HistoryClient {
   async open(ref, algorithm, options = {}) {
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
-      keys(options, ['first_parent', 'limit', 'path_hex']);
-      if (Object.hasOwn(options, 'path_hex') && options.first_parent !== true) fail('Opening with a path requires explicit first-parent history.');
+      keys(options, ['first_parent', 'limit', 'path_hex', 'message_contains_hex', 'scan_limit']);
+      if ((Object.hasOwn(options, 'path_hex') || Object.hasOwn(options, 'message_contains_hex')) && options.first_parent !== true) fail('Opening with a filter requires explicit first-parent history.');
       const request = { ref: fullRef(ref), object_format: format(algorithm) }, query = logOptions(options);
       const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal); check();
       const page = await historyPage(query)(raw, request, null, query, this.#crypto, check); check();
@@ -112,11 +126,13 @@ export class HistoryClient {
   }
   async log(options = {}) {
     const selection = this.#base(), query = logOptions(options);
-    if (query.first_parent && query.cursor !== null) {
-      if (query.path_hex === undefined) firstParentCursor(query.cursor, selection);
-      else firstParentPathCursor(query.cursor, selection, query.path_hex);
-    }
     return this.#run(async (signal, check) => {
+      if (query.first_parent && query.cursor !== null) {
+        if (query.message_contains_hex !== undefined) await firstParentMessageCursor(query.cursor, selection, query.message_contains_hex, this.#crypto);
+        else if (query.path_hex !== undefined) firstParentPathCursor(query.cursor, selection, query.path_hex);
+        else firstParentCursor(query.cursor, selection);
+        check();
+      }
       const fields = { ...this.#fields(selection), ...logFields(query) };
       const raw = await this.#request('log', fields, signal); check();
       return historyPage(query)(raw, selection, selection, query, this.#crypto, check);

@@ -22,7 +22,7 @@ function components(path) {
 export function mountHistory(doc, options = {}) {
   const client = options.client ?? new HistoryClient({ href: options.href ?? globalThis.location.href, fetchImpl: options.fetchImpl, cryptoImpl: options.cryptoImpl });
   const get = id => { const node = doc.getElementById(id); if (!node) throw new Error(`Missing history control ${id}`); return node; };
-  const ids = ['connect', 'token', 'ref', 'format', 'mode', 'open', 'disconnect', 'snapshot', 'query', 'path', 'path-kind', 'message', 'message-kind', 'limit',
+  const ids = ['connect', 'token', 'ref', 'format', 'mode', 'open', 'disconnect', 'snapshot', 'query', 'path', 'path-kind', 'message', 'message-kind', 'limit', 'scan-limit',
     'log', 'first', 'end', 'blame', 'status', 'cancel', 'download', 'breadcrumbs', 'content', 'paging',
     'compare', 'before-ref', 'before-tip', 'compare-mode', 'compare-paths', 'compare-path-kind', 'compare-run'];
   const ui = Object.fromEntries(ids.map(id => [id, get(`history-${id}`)]));
@@ -70,6 +70,19 @@ export function mountHistory(doc, options = {}) {
     return section;
   }
   function renderLog(result) {
+    if (result.first_parent && result.message_contains_hex !== undefined) {
+      ui.content.append(node('h2', 'Recent commit message matches'),
+        node('pre', bytePreview(result.message_contains_hex, HISTORY_LIMITS.messageQuery)),
+        node('p', `Examined ${result.scannedCommits} commits starting at first-parent offset ${result.after}. Found ${result.commits.length} matches on this page.`));
+      for (const commit of result.commits) ui.content.append(commitView(commit));
+      const applied = { first_parent: true, message_contains_hex: result.message_contains_hex, limit: result.limit, scan_limit: result.scan_limit };
+      if (result.after > 0) ui.paging.append(button('Restart message search', () => log(applied)));
+      if (result.nextCursor !== null) ui.paging.append(button('Search older commits', () => log({ ...applied, cursor: result.nextCursor })));
+      const stops = { root_reached: 'Reached the first-parent root.', commit_limit: 'Reached the 4,096-commit limit. Older commits remain unsearched.',
+        match_limit: 'Reached the match limit for this page.', scan_limit: 'Reached the scan window. Older commits remain to search.' };
+      ui.status.textContent = stops[result.stopReason];
+      return;
+    }
     if (result.first_parent && result.path_hex !== undefined) {
       ui.content.append(node('h2', `Recent first-parent file/directory history: ${pathLabel(result.path_hex)}`),
         node('p', `${result.commits.length} matching commits from evaluated chain positions ${result.after}–${result.after + result.scannedCommits} (zero-based, end exclusive). Exact entries are compared with the first parent. Native commit IDs checked; author identities are not authenticated.`),
@@ -265,12 +278,21 @@ export function mountHistory(doc, options = {}) {
     if (ui.mode.value !== 'all') throw new Error('Choose a history view.');
     return {};
   }
+  function recentOptions() {
+    const selectedPath = path(true), selectedMessage = message();
+    if (selectedMessage !== null && selectedPath !== null) throw new Error('Clear the message search or the path filter.');
+    const options = { first_parent: true, limit: decimal(ui.limit.value, 'history page size', 1) };
+    if (selectedPath !== null) options.path_hex = selectedPath;
+    if (selectedMessage !== null) {
+      options.message_contains_hex = selectedMessage;
+      options.scan_limit = decimal(ui['scan-limit'].value, 'first-parent scan window', 1);
+    }
+    return options;
+  }
   const open = () => { compared = null; return run(() => {
     const mode = modeOptions();
     if (!mode.first_parent) return client.open(ui.ref.value, ui.format.value, mode);
-    const selectedPath = path(true);
-    if (message() !== null) throw new Error('Clear the message search or choose all-parent history.');
-    return client.open(ui.ref.value, ui.format.value, { ...mode, ...(selectedPath === null ? {} : { path_hex: selectedPath }), limit: decimal(ui.limit.value, 'history page size', 1) });
+    return client.open(ui.ref.value, ui.format.value, recentOptions());
   }, renderLog); };
   ui.connect.addEventListener('submit', event => {
     event.preventDefault(); const token = ui.token.value; ui.token.value = '';
@@ -281,9 +303,8 @@ export function mountHistory(doc, options = {}) {
   ui.disconnect.addEventListener('click', disconnect); ui.cancel.addEventListener('click', cancel);
   ui.query.addEventListener('submit', event => {
     event.preventDefault(); return run(() => {
-      const mode = modeOptions(), selectedPath = path(true), selectedMessage = message();
-      if (mode.first_parent && selectedMessage !== null) throw new Error('Clear the message search or choose all-parent history.');
-      return client.log({ ...mode, ...(mode.first_parent ? (selectedPath === null ? {} : { path_hex: selectedPath }) : { path_hex: selectedPath, message_contains_hex: selectedMessage }), limit: decimal(ui.limit.value, 'history page size', 1) });
+      if (modeOptions().first_parent) return client.log(recentOptions());
+      return client.log({ path_hex: path(true), message_contains_hex: message(), limit: decimal(ui.limit.value, 'history page size', 1) });
     }, renderLog);
   });
   ui.blame.addEventListener('click', () => run(() => {

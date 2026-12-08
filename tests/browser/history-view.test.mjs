@@ -102,7 +102,7 @@ test('message search form finds older commits and continuations retain the appli
 });
 test('message search profile conflicts refuse without requests and clearing the query restores history', async () => {
   const h = harness(); await h.connect(); h.get('message').value = 'root'; const before = h.f.calls.length;
-  h.get('mode').value = 'first-parent'; await h.get('query').fire('submit');
+  h.get('mode').value = 'first-parent'; h.get('path').value = 'file'; await h.get('query').fire('submit');
   assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /Clear the message search/);
   h.get('mode').value = 'all'; h.get('path').value = 'file'; await h.get('query').fire('submit');
   assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /either exact path history or commit message search/);
@@ -110,6 +110,25 @@ test('message search profile conflicts refuse without requests and clearing the 
   assert.match(h.get('status').textContent, /Clear the message search/);
   h.get('message').value = ''; await h.get('query').fire('submit');
   assert.equal(h.f.calls.length, before + 1); assert.equal(h.f.calls.at(-1).form.has('message_contains_hex'), false);
+});
+for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': open and continue a sparse message search after form edits', async () => {
+  const h = harness(fixture(algorithm)); h.get('mode').value = 'first-parent';
+  h.get('message').value = 'root'; h.get('scan-limit').value = '1'; await h.connect();
+  assert.equal(h.f.calls.length, 1);
+  assert.equal(h.f.calls[0].form.get('message_contains_hex'), hex(bytes('root')));
+  assert.match(h.get('content').textContent, /Found 0 matches on this page/);
+  assert.match(h.get('status').textContent, /Older commits remain to search/);
+  h.get('mode').value = 'all'; h.get('ref').value = 'refs/heads/changed'; h.get('message').value = 'other'; h.get('scan-limit').value = '8';
+  await one(h.get('paging'), 'Search older commits').fire('click');
+  const form = h.f.calls.at(-1).form;
+  assert.equal(form.get('scan_limit'), '1'); assert.equal(form.get('expected_head'), h.f.head);
+  assert.equal(form.get('ref'), h.f.ref); assert.equal(form.get('expected_commit'), h.f.tip.object_id);
+  assert.equal(form.get('message_contains_hex'), hex(bytes('root')));
+  assert.ok(h.get('content').textContent.includes(h.f.base.object_id));
+  assert.match(h.get('status').textContent, /Reached the first-parent root/);
+  assert.equal(buttons(h.get('paging'), 'Search older commits').length, 0);
+  await one(h.get('paging'), 'Restart message search').fire('click');
+  assert.equal(h.f.calls.at(-1).form.has('cursor'), false);
 });
 test('an empty message result is explicit and the query clears on disconnect', async () => {
   const h = harness(); await h.connect(); h.get('message').value = '<img src=x onerror=alert(1)>\u202e';

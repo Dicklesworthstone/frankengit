@@ -27,12 +27,13 @@
       <label>Commit message contains (blank disables search)<textarea id="history-message" rows="2" autocomplete="off" spellcheck="false" maxlength="8192"></textarea></label>
       <label>Message encoding<select id="history-message-kind"><option value="text">UTF-8 text</option><option value="hex">Raw lowercase hex bytes</option></select></label>
       <label>Commits per page<input id="history-limit" inputmode="numeric" value="20" required></label>
+      <label>Commits to scan per recent message page (1–4,096)<input id="history-scan-limit" inputmode="numeric" value="256"></label>
       <button id="history-log" type="submit">Show history</button>
       <label>Blame first line (zero-based)<input id="history-first" inputmode="numeric" value="0"></label>
       <label>Blame end line (exclusive; blank means end of file)<input id="history-end" inputmode="numeric"></label>
       <button id="history-blame" type="button">Blame file at selected ref tip</button>
     </form>
-    <p class="hint">Message search is case-sensitive and literal, including spaces and newlines. It searches the message body, excluding author and other headers. Use all-parent history and clear the path filter; up to 4,096 query bytes are accepted. Counts and pages describe matching commits in the pinned snapshot.</p>
+    <p class="hint">Message search matches exact bytes in commit messages, including spaces and newlines. Clear the path filter to search. All parents searches the complete bounded graph. Recent first-parent searches a window at a time, up to 4,096 chain positions from the selected tip. Choose Search older commits to continue even when a window has no matches.</p>
     <p class="hint">Open a historical file to download its complete, hash-checked bytes up to 8 MiB. Larger files remain available as previews; complete downloads never release a partial prefix.</p>
     <p class="hint">Path history compares exact entries against every parent in All parents mode, or against only the first parent in Recent first-parent mode. No rename guesses are made. Recent path pages retain their applied path and page size; offsets count evaluated chain positions, including nonmatches. Blame is same-path line provenance, not proof of human authorship. A moved snapshot is refused rather than silently refreshed.</p>
     <section aria-labelledby="history-compare-heading">

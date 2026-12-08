@@ -107,6 +107,59 @@ export function firstParentCursor(value, selection) {
       parts[4] !== selection.tip || !/^[1-9][0-9]*$/.test(parts[5])) fail('First-parent cursor changed its snapshot, reference, tip or profile.');
   return integer(Number(parts[5]), 'first-parent offset', 1, HISTORY_LIMITS.commits);
 }
+export async function firstParentMessageCursor(value, selection, messageHex, crypto) {
+  text(value, 4096, 'first-parent message cursor', true);
+  const needle = unhex(messageQuery(messageHex), HISTORY_LIMITS.messageQuery);
+  const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', needle)));
+  const prefix = `fgfpm1/${digest}/`;
+  if (!value.startsWith(prefix)) fail('First-parent cursor does not match the selected message.');
+  return firstParentCursor(value.slice(prefix.length), selection);
+}
+export async function firstParentMessagePage(reply, request, previous, query, crypto, check) {
+  const selection = selected(reply, request, previous), needle = unhex(query.message_contains_hex, HISTORY_LIMITS.messageQuery);
+  const after = query.cursor === null ? 0 : await firstParentMessageCursor(query.cursor, selection, query.message_contains_hex, crypto);
+  check();
+  if (reply.type !== 'source_first_parent_message_log' || reply.profile !== 'first-parent-message-prefix-v1' ||
+      reply.ordering !== 'stored-first-parent-v1' || reply.scope !== 'first_parent_matching_message' ||
+      reply.message_selection !== 'byte-exact-contains-v1' || reply.message_contains_hex !== query.message_contains_hex ||
+      reply.after !== after || reply.limit !== query.limit || reply.scan_limit !== query.scan_limit ||
+      reply.page_complete !== true || typeof reply.root_reached !== 'boolean' || reply.author_identity_verified !== false ||
+      !Array.isArray(reply.commits) || reply.commits.length > query.limit ||
+      ['total_commits', 'total_commits_scope', 'next_after', 'path_hex'].some(field => Object.hasOwn(reply, field))) fail('Invalid first-parent message search page.');
+  const scanned = integer(reply.scanned_commits, 'scanned message count', 0, query.scan_limit);
+  const visited = integer(after + scanned, 'visited first-parent positions', 1, HISTORY_LIMITS.commits);
+  if (reply.visited_commits !== visited || reply.commits.length > scanned || (scanned === 0 && (!after || !reply.root_reached))) fail('Invalid message scan accounting.');
+  integer(reply.visited_parent_edges, 'visited parent headers', visited - Number(reply.root_reached), HISTORY_LIMITS.edges);
+  integer(reply.metadata_bytes, 'visited commit bytes', 1, HISTORY_LIMITS.metadata);
+  // This client uses the native default cumulative commit allowance.
+  const reason = reply.root_reached ? 'root_reached' : visited === HISTORY_LIMITS.commits ? 'commit_limit' :
+    reply.commits.length === query.limit ? 'match_limit' : 'scan_limit';
+  if (reply.stop_reason !== reason || (reason === 'scan_limit' && scanned !== query.scan_limit)) fail('Invalid message search stop reason.');
+  if (reply.root_reached || visited === HISTORY_LIMITS.commits) {
+    if (reply.next_cursor !== null) fail('Unexpected message search continuation.');
+  } else if (await firstParentMessageCursor(reply.next_cursor, selection, query.message_contains_hex, crypto) !== visited) fail('Message search cursor does not advance to the verified position.');
+  check();
+  const commits = [], seen = new Set();
+  let bytes = 0, edges = 0;
+  for (const row of reply.commits) {
+    if (typeof row?.body_hex !== 'string' || (bytes += row.body_hex.length / 2) > reply.metadata_bytes) fail('Message search exceeds reported metadata.');
+    const commit = await commitRecord(row, selection.object_format, crypto, check);
+    edges += commit.parents.length;
+    if (edges > reply.visited_parent_edges || seen.has(commit.id) || commit.parents.some(parent => seen.has(parent)) ||
+        (!commit.parents.length && (!reply.root_reached || row !== reply.commits.at(-1))) ||
+        findBytes(unhex(commit.message_hex, HISTORY_LIMITS.commitBytes), needle) < 0) fail('Invalid commit or nonmatching message in search response.');
+    seen.add(commit.id); commits.push(commit);
+  }
+  if (commits.length && commits.length === scanned) {
+    if ((!after && (commits[0].id !== selection.tip || bytes !== reply.metadata_bytes || edges !== reply.visited_parent_edges)) ||
+        commits.some((row, i) => i > 0 && commits[i - 1].parents[0] !== row.id) ||
+        (commits.at(-1).parents.length === 0) !== reply.root_reached) fail('Message search contradicts the stored first-parent chain.');
+  }
+  check();
+  return { selection, first_parent: true, after, limit: query.limit, scan_limit: query.scan_limit, message_contains_hex: query.message_contains_hex,
+    commits, scannedCommits: scanned, visitedCommits: visited, rootReached: reply.root_reached,
+    stopReason: reason, nextCursor: reply.next_cursor, raw: reply };
+}
 export async function firstParentPage(reply, request, previous, query, crypto, check) {
   const selection = selected(reply, request, previous);
   const after = query.cursor === null ? 0 : firstParentCursor(query.cursor, selection), { limit } = query;

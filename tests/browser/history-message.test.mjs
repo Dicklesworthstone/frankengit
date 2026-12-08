@@ -54,7 +54,7 @@ test('message query shape, byte limit and incompatible profiles refuse before ne
   for (const query of [
     { message_contains_hex: '' }, { message_contains_hex: 'f' }, { message_contains_hex: 'FF' },
     { message_contains_hex: '00'.repeat(4097) }, { message_contains_hex: 'zz' },
-    { message_contains_hex: '61', path_hex: f.path }, { message_contains_hex: '61', first_parent: true },
+    { message_contains_hex: '61', path_hex: f.path }, { message_contains_hex: '61', first_parent: true, after: 0 },
     { message_contains_hex: '61', cursor: 'unbound' }, { message_contains: 'text' },
   ]) await assert.rejects(client.log(query));
   assert.equal(f.calls.length, before);
