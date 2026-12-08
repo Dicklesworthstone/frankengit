@@ -333,10 +333,17 @@ fn http_rpc_fragmented(
     } else {
         bytes.to_vec()
     };
+    let mut intake_calls = 0;
     for fragment in input.chunks(width) {
-        let step = rpc.push(fragment, &mut || true).unwrap();
+        let step = rpc
+            .push_with_intake(fragment, &mut || true, || {
+                intake_calls += 1;
+                Ok::<(), RpcError>(())
+            })
+            .unwrap();
         assert_eq!(step.consumed, fragment.len());
     }
+    assert_eq!(intake_calls, usize::from(!b"0000".starts_with(bytes)));
     rpc
 }
 

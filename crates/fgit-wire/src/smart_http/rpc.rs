@@ -541,36 +541,57 @@ impl ReceiveRpc {
         input: &[u8],
         cancellation: &mut C,
     ) -> Result<RpcProgress, RpcError> {
-        let result = self.push_inner(input, cancellation);
+        self.push_with_intake(input, cancellation, || Ok(()))
+    }
+
+    /// Runs the host's intake check once, when decoded payload first differs
+    /// from a flush-only probe, before feeding any bytes to the Git parser.
+    /// A refusal invalidates the machine exactly like a framing error.
+    pub fn push_with_intake<C, E>(
+        &mut self,
+        input: &[u8],
+        cancellation: &mut C,
+        intake: impl FnMut() -> Result<(), E>,
+    ) -> Result<RpcProgress, E>
+    where
+        C: ReceiveCancellation,
+        E: From<RpcError>,
+    {
+        let result = self.push_inner(input, cancellation, intake);
         if result.is_err() {
             self.machine = None;
         }
         result
     }
-    fn push_inner<C: ReceiveCancellation>(
+    fn push_inner<C: ReceiveCancellation, E: From<RpcError>>(
         &mut self,
         input: &[u8],
         cancellation: &mut C,
-    ) -> Result<RpcProgress, RpcError> {
+        mut intake: impl FnMut() -> Result<(), E>,
+    ) -> Result<RpcProgress, E> {
         let machine = self.machine.as_mut().ok_or(RpcError::FailedRequest)?;
         checkpoint(cancellation)?;
         let mut consumed = 0;
         while consumed < input.len() && !self.body.is_complete() {
             checkpoint(cancellation)?;
-            let step = self.body.push(&input[consumed..])?;
+            let step = self.body.push(&input[consumed..]).map_err(RpcError::from)?;
             consumed += step.consumed;
             for fragment in step.data.chunks(self.chunk_bytes) {
                 checkpoint(cancellation)?;
+                let checking_probe = self.probe.matched.is_some();
                 let Some((prefix, fragment)) = self.probe.push(fragment) else {
                     continue;
                 };
+                if checking_probe {
+                    intake()?;
+                }
                 // The parsed request stays private until HTTP and pack
                 // validation, and is disclosed only to report a refusal.
                 for bytes in [prefix, fragment] {
                     if bytes.is_empty() {
                         continue;
                     }
-                    for event in machine.push_bytes(bytes)?.events {
+                    for event in machine.push_bytes(bytes).map_err(RpcError::from)?.events {
                         if let ReceiveEvent::RequestReady(request) = event {
                             self.request = Some(request);
                         }

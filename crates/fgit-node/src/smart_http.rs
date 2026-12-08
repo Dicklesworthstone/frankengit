@@ -31,8 +31,8 @@ use fgit_wire::smart_http::rpc::{
     ReceiveRpc, RpcError, UploadRpc, receive_discovery, upload_discovery,
 };
 use fgit_wire::smart_http::{
-    HttpError, HttpLimits, Operation, ProtocolVersion, RequestHead, ResponseEncoder, Service,
-    success_head,
+    BodyFraming, HttpError, HttpLimits, Operation, ProtocolVersion, RequestHead, ResponseEncoder,
+    Service, success_head,
 };
 use fgit_wire::{Capabilities, Packet, UploadPackRepository, WireError, WireLimits};
 
@@ -1140,9 +1140,16 @@ impl OneNode {
         if !cancellation.checkpoint() {
             return Err(RpcError::Cancelled.into());
         }
-        // Keep the raw receive boundary's ordering: authenticate, rate-limit,
-        // then check intake before retaining any untrusted transaction bytes.
-        self.push_quota.evaluate(&authenticated.principal_id())?;
+        // Known-length pushes can be rate-limited before reading the socket.
+        // For an ambiguous body the wire decoder holds only the flush prefix
+        // and charges the principal before releasing real bytes to quarantine.
+        let charge_on_payload = matches!(
+            request.body,
+            BodyFraming::ContentLength(4) | BodyFraming::Chunked
+        );
+        if !charge_on_payload {
+            self.push_quota.evaluate(&authenticated.principal_id())?;
+        }
         fgit_types::cell::admits_staging_intake(self.cell_state())
             .map_err(NodeReceiveTransportRefusal::CellState)?;
 
@@ -1150,14 +1157,20 @@ impl OneNode {
         let context = self.smart_http_receive_context(receive_limits.wire.clone())?;
         let mut rpc = ReceiveRpc::new(request, request.requested_version, context, http_limits)?
             .with_pack_retention(self.received_pack_cache().capture_limit());
-        let decoded_body_bytes =
-            match body.consume(cancellation, |bytes, live| rpc.push(bytes, live)) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    command_limit::report_http(request, &error, &receive_limits.wire, writer)?;
-                    return Err(error);
+        let decoded_body_bytes = match body.consume(cancellation, |bytes, live| {
+            rpc.push_with_intake(bytes, live, || -> Result<(), NodeSmartHttpRefusal> {
+                if charge_on_payload {
+                    self.push_quota.evaluate(&authenticated.principal_id())?;
                 }
-            };
+                Ok(())
+            })
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                command_limit::report_http(request, &error, &receive_limits.wire, writer)?;
+                return Err(error);
+            }
+        };
         if rpc.is_probe() {
             // git's remote-curl sends a lone flush packet before any request
             // larger than http.postBuffer and sends nothing more unless it is
