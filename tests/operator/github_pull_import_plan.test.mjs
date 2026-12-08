@@ -112,3 +112,31 @@ test('live destination targets are explicit, pinned and limited to open PRs', as
   assert.equal(mixed.bootstrapRefs.length, 3);
   assert.equal(mixed.existingTargets.length, 1);
 });
+
+test('same-repository heads use their native branch while fork, deleted and closed heads stay private', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17], discussions: 0, reviews: 0, inlines: 0 });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const first = capture.pulls[0].pull, second = capture.pulls[1].pull;
+  first.head.repo = { ...capture.source };
+  const selection = { ...target(), open_heads: 'same-repository',
+    open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] };
+  const plan = compileGithubPullImport(capture, selection);
+  assert.equal(plan.mapping[0].source_ref, 'refs/heads/topic');
+  assert.equal(plan.mapping[1].source_ref, target().namespace + 'pr-17/head');
+  assert.deepEqual(plan.existingHeads, [{ ref: 'refs/heads/topic', new_commit: first.head.sha }]);
+  assert.deepEqual(plan.bootstrapRefs, [{ ref: plan.mapping[1].source_ref, new_commit: second.head.sha }]);
+  second.head.repo = null;
+  assert.equal(compileGithubPullImport(capture, selection).mapping[1].source_ref, plan.mapping[1].source_ref);
+  second.head.repo = { ...capture.source };
+  second.head.sha = 'd'.repeat(40);
+  assert.throws(() => compileGithubPullImport(capture, selection), /conflicting_open_branch_tips/);
+  second.head.ref = 'trunk';
+  assert.throws(() => compileGithubPullImport(capture, selection));
+  second.head.ref = 'import/github/pr-9/head';
+  assert.throws(() => compileGithubPullImport(capture, selection), /open_head_namespace/);
+  first.state = second.state = 'closed';
+  first.closed_at = second.closed_at = AT;
+  const historical = compileGithubPullImport(capture, selection);
+  assert.equal(historical.bootstrapRefs.length, 4);
+  assert.deepEqual(historical.existingHeads, []);
+});

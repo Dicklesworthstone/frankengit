@@ -156,3 +156,22 @@ test('open pulls retain their mapped integration branch through preparation, rec
   assert.equal((await executeGithubPullImport({ ...f.run, operation: 'recover' })).complete, true);
   assert.equal(f.peer.mutations.filter(row => row.action === 'open').length, 1);
 });
+
+test('a migration using two existing branches needs no create-only bootstrap selection', async t => {
+  const f = await migrationFixture(t, {
+    source: { alter({ kind, value }) { if (kind === 'pull') value.head.repo = { ...value.base.repo }; } },
+    select: { open_heads: 'same-repository', open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] },
+  });
+  const records = await githubPullBranchRequirements({
+    workdir: f.workdir, confirm: f.prepared.plan_sha256, principal: '77'.repeat(16),
+  });
+  assert.equal(records.bootstrap_required, false);
+  assert.equal(records.selection, null);
+  assert.equal(records.requirements_sha256, null);
+  assert.deepEqual(records.existing_head_refs, [{ ref: 'refs/heads/topic', new_commit: 'a'.repeat(40) }]);
+  assert.deepEqual(records.existing_target_refs, [{ ref: 'refs/heads/trunk', new_commit: 'b'.repeat(40) }]);
+  const result = await executeGithubPullImport(f.run);
+  assert.equal(result.complete, true);
+  assert.equal(f.peer.mutations[0].fields.source_ref, 'refs/heads/topic');
+  assert.equal(f.peer.mutations[0].fields.target_ref, 'refs/heads/trunk');
+});

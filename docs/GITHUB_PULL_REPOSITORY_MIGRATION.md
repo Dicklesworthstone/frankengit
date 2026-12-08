@@ -145,7 +145,9 @@ For open PRs that should land on an existing integration branch, include the
 [`open_targets` map](GITHUB_PULL_MIGRATION.md#keep-open-prs-on-an-existing-integration-branch)
 in the destination selection. All batches must agree on the captured tip for a
 shared target. Each batch's bootstrap selection contains only its private
-snapshot branches.
+snapshot branches. The optional `open_heads: "same-repository"` selection also
+reuses same-repository head branches and exposes their exact prerequisites.
+A batch that uses existing branches on both sides needs no bootstrap file. Omit `--principal` and `--out` for this read. A supplied output path is left untouched. Supply both flags whenever the plan calls for branch creation.
 
 ## Ordered execution and recovery
 

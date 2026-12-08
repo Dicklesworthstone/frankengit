@@ -11,6 +11,10 @@ const byRef = (a, b) => Buffer.compare(Buffer.from(a.ref), Buffer.from(b.ref));
 
 // An operator selects real target branches explicitly. Never infer one from a
 // fork label, a source URL or a captured default branch.
+function overlapsNamespace(ref, namespace) {
+  return ref.startsWith(namespace) || namespace.startsWith(ref + '/');
+}
+
 function openTargets(rows, namespace) {
   if (!Array.isArray(rows) || !rows.length || rows.length > 4096) fail('open_target_map');
   const seen = new Set();
@@ -18,22 +22,22 @@ function openTargets(rows, namespace) {
     pullFields(row, ['ref', 'destination']);
     const ref = branch(row.ref), destination = branch(row.destination);
     if (seen.has(ref)) fail('duplicate_open_target');
-    if (destination.startsWith(namespace) || namespace.startsWith(destination + '/')) fail('open_target_namespace');
+    if (overlapsNamespace(destination, namespace)) fail('open_target_namespace');
     seen.add(ref);
     return { ref, destination };
   }).sort(byRef);
 }
 
-export function collectGithubOpenTargetTips(tips, required) {
+export function collectGithubBranchTips(tips, required, conflict = 'conflicting_open_target_tips') {
   for (const { ref, new_commit } of required) {
-    if (tips.has(ref) && tips.get(ref) !== new_commit) fail('conflicting_open_target_tips');
+    if (tips.has(ref) && tips.get(ref) !== new_commit) fail(conflict);
     tips.set(ref, new_commit);
   }
 }
 
 export function githubPullImportSelection(raw){
   const required=['endpoint','scope','number_start','namespace'];
-  pullFields(raw,[...required,'merged','drafts','labels','open_targets','max_steps','max_request_bytes'],required);
+  pullFields(raw,[...required,'merged','drafts','labels','open_targets','open_heads','max_steps','max_request_bytes'],required);
   const scope=pullScope(raw.scope),endpoint=outcomeEndpoint(raw.endpoint),number_start=pullU64(raw.number_start,1n);
   if(scope.object_format!=='sha1')fail('destination_hash_domain');
   // This deliberately narrow generated-name namespace has no escaping or lossy
@@ -42,9 +46,11 @@ export function githubPullImportSelection(raw){
   const merged=raw.merged??'refuse',drafts=raw.drafts??'refuse';
   if(!['refuse','as-closed'].includes(merged)||!['refuse','as-ordinary'].includes(drafts))fail('lifecycle_consent');
   if (Object.hasOwn(raw, 'labels') && raw.labels !== 'native') fail('label_profile');
+  if (Object.hasOwn(raw, 'open_heads') && raw.open_heads !== 'same-repository') fail('open_head_profile');
   // Preserve the canonical bytes of selection manifests prepared before label import.
   return {endpoint,scope,number_start,namespace:raw.namespace,merged,drafts,
     ...(raw.labels === 'native' ? { labels: 'native' } : {}),
+    ...(raw.open_heads === 'same-repository' ? { open_heads: 'same-repository' } : {}),
     ...(Object.hasOwn(raw, 'open_targets') ? { open_targets: openTargets(raw.open_targets, raw.namespace) } : {}),
     max_steps:pullSourceNumber(raw.max_steps??L.steps,1,L.steps),
     max_request_bytes:pullSourceNumber(raw.max_request_bytes??L.requestBytes,1,L.requestBytes)};
@@ -75,7 +81,7 @@ export function compileGithubPullImport(rawCapture,rawSelection){
   const bytes=githubPullCaptureBytes(rawCapture),capture=parseGithubPullCapture(bytes),selection=githubPullImportSelection(rawSelection);
   const captureSha256=pullHash(bytes),steps=[],mapping=[],refs=[];let encodedBytes=0;
   const destinations = new Map(selection.open_targets?.map(row => [row.ref, row.destination]));
-  const targetTips = new Map();
+  const targetTips = new Map(), headTips = new Map();
   const add=(sourceNumber,number,action,fields)=>{
     if(steps.length===selection.max_steps)fail('import_step_limit');
     const command=pullCommand(number,action,fields,selection.scope.object_format);
@@ -86,20 +92,28 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     const p=entry.pull,number=pullU64(String(BigInt(selection.number_start)+BigInt(index)),1n);
     if(p.merged&&selection.merged!=='as-closed')fail('merged_requires_consent');
     if(p.draft&&selection.drafts!=='as-ordinary')fail('draft_requires_consent');
-    const source_ref=`${selection.namespace}pr-${p.number}/head`;
+    let source_ref=`${selection.namespace}pr-${p.number}/head`;
+    const sourceRepo = p.head.repo;
+    const usesLiveHead = p.state === 'open' && selection.open_heads === 'same-repository' &&
+      sourceRepo?.id === capture.source.id && sourceRepo.full_name.toLowerCase() === capture.source.full_name.toLowerCase();
+    if (usesLiveHead) {
+      source_ref = branch(`refs/heads/${p.head.ref}`);
+      if (overlapsNamespace(source_ref, selection.namespace)) fail('open_head_namespace');
+      collectGithubBranchTips(headTips, [{ ref: source_ref, new_commit: p.head.sha }], 'conflicting_open_branch_tips');
+    }
     let target_ref=`${selection.namespace}pr-${p.number}/base`;
     const usesLiveTarget = p.state === 'open' && selection.open_targets !== undefined;
     if (usesLiveTarget) {
       target_ref = destinations.get(`refs/heads/${p.base.ref}`);
       if (target_ref === undefined) fail('unmapped_open_target');
-      collectGithubOpenTargetTips(targetTips, [{ ref: target_ref, new_commit: p.base.sha }]);
+      collectGithubBranchTips(targetTips, [{ ref: target_ref, new_commit: p.base.sha }]);
     }
     const fields={source_ref,target_ref,source_tip:p.head.sha,target_tip:p.base.sha,title:p.title,body:p.body??''};
     add(p.number,number,'open',{expected_version:'0',...fields});
     if (selection.labels === 'native' && p.labels.length > 0) {
       add(p.number, number, 'set-labels', { expected_version: '0', labels: p.labels.map(label => label.name) });
     }
-    refs.push({ref:source_ref,new_commit:p.head.sha});
+    if (!usesLiveHead) refs.push({ref:source_ref,new_commit:p.head.sha});
     if (!usesLiveTarget) refs.push({ref:target_ref,new_commit:p.base.sha});
     mapping.push({source:p.number,source_id:p.id,destination:number,source_state:p.merged?'merged':p.state,
       source_draft:p.draft,destination_state:p.state,source_ref,target_ref});
@@ -121,7 +135,12 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     if(p.state==='closed')add(p.number,number,'close',{expected_version:'1',...fields});
   }
   const existingTargets = [...targetTips].map(([ref, new_commit]) => ({ ref, new_commit })).sort(byRef);
+  const existingHeads = [...headTips].map(([ref, new_commit]) => ({ ref, new_commit })).sort(byRef);
+  // A stacked change can use one live branch as both a head and a base.
+  collectGithubBranchTips(targetTips, existingHeads, 'conflicting_open_branch_tips');
   const bootstrapRefs = refs.sort(byRef);
-  const requiredRefs = [...bootstrapRefs, ...existingTargets].sort(byRef);
-  return {selection,captureSha256,steps,mapping,refs:requiredRefs,bootstrapRefs,existingTargets,encodedBytes,stepsSha256:pullHash(encodeGithubPulls(steps))};
+  const requiredRefs = [...bootstrapRefs];
+  for (const [ref, new_commit] of targetTips) requiredRefs.push({ ref, new_commit });
+  requiredRefs.sort(byRef);
+  return {selection,captureSha256,steps,mapping,refs:requiredRefs,bootstrapRefs,existingTargets,existingHeads,encodedBytes,stepsSha256:pullHash(encodeGithubPulls(steps))};
 }

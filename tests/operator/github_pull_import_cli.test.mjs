@@ -215,3 +215,38 @@ test('one-shot CLI encoded capacity preflight creates no custody and the exact b
  const done=value(await run(t,['run','--workdir',workdir,'--confirm',accepted.plan_sha256,'--token-file',f.tokenFile]));
  assert.equal(done.complete,true);assert.equal(f.peer.mutations.length,accepted.steps);
 });
+
+test('requirements CLI omits the bootstrap file when both branches already exist', async t => {
+  const f = await migrationFixture(t, {
+    source: { alter({ kind, value }) { if (kind === 'pull') value.head.repo = { ...value.base.repo }; } },
+    select: { open_heads: 'same-repository', open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] },
+  });
+  const path = join(f.root, 'branches.json');
+  const command = [...args(f, 'requirements')];
+  const result = value(await run(t, command));
+  assert.deepEqual(value(await run(t, [...command, '--principal', '77'.repeat(16), '--out', path])), result);
+  assert.equal(result.bootstrap_required, false);
+  assert.equal(result.selection_path, null);
+  assert.equal(result.existing_head_refs[0].ref, 'refs/heads/topic');
+  assert.equal(result.existing_target_refs[0].ref, 'refs/heads/trunk');
+  await assert.rejects(access(path), { code: 'ENOENT' });
+  await writeFile(path, 'already here', {mode:0o600});
+  assert.deepEqual(value(await run(t, [...command, '--out', path])), result);
+  assert.equal(await readFile(path, 'utf8'), 'already here');
+  assert.equal(f.peer.calls.length, 0);
+});
+
+test('branch creation requirements still need a principal and new output path', async t => {
+  const f = await migrationFixture(t), command = [...args(f,'requirements')];
+  const path = join(f.root, 'required-branches.json');
+  for (const flags of [[], ['--out', path], ['--principal', '77'.repeat(16)]]) {
+    const attempt = await run(t, [...command, ...flags]);
+    assert.equal(attempt.code, 2, attempt.stderr);
+    assert.equal(JSON.parse(attempt.stderr).code, 'github_pull_arguments');
+  }
+  await writeFile(path, 'keep existing bytes', {mode:0o600});
+  const refused = await run(t, [...command, '--principal', '77'.repeat(16), '--out', path]);
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.equal(await readFile(path, 'utf8'), 'keep existing bytes');
+  assert.equal(f.peer.calls.length, 0);
+});

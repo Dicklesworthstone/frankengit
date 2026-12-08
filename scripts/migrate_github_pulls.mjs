@@ -19,7 +19,7 @@ const HELP=`usage: node scripts/migrate_github_pulls.mjs capture --repository OW
        node scripts/migrate_github_pulls.mjs prepare-status --workdir PREPARATION --confirm PREPARATION_SHA256
        node scripts/migrate_github_pulls.mjs inspect|status --workdir JOB --confirm PLAN_SHA256
        node scripts/migrate_github_pulls.mjs run|recover --workdir JOB --confirm PLAN_SHA256 [--token-file NATIVE_TOKEN] [--ca-file PRIVATE_PEM] [--max-operations 1..8192]
-       node scripts/migrate_github_pulls.mjs requirements --workdir JOB --confirm PLAN_SHA256 --principal HEX32 --out NEW_BRANCH_SELECTION
+       node scripts/migrate_github_pulls.mjs requirements --workdir JOB --confirm PLAN_SHA256 [--principal HEX32 --out NEW_BRANCH_SELECTION]
 capture: [--max-requests 1..4096] [--max-read-bytes 1..268435456] [--max-source-retries 0..10]
 Source retries default to 0; an explicit allowance is shared across both observations.
 Only eligible source GET failures retry, within the original request/byte/deadline bounds.
@@ -48,7 +48,7 @@ function options(args){
     inspect:[['--workdir','--confirm'],[]],status:[['--workdir','--confirm'],[]],
     run:[['--workdir','--confirm'],['--token-file','--ca-file','--max-operations','--retry-key']],
     recover:[['--workdir','--confirm'],['--token-file','--ca-file','--max-operations']],
-    requirements:[['--workdir','--confirm','--principal','--out'],[]],
+    requirements:[['--workdir','--confirm'],['--principal','--out']],
   };
   if(!Object.hasOwn(definitions,operation))throw operatorError('github_pull_command');
   const [required,optional]=definitions[operation],allowed=new Set([...required,...optional,'--timeout-ms']),flags=new Map(),numbers=[];
@@ -121,10 +121,14 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
       result=await operation({workdir:operatorPath(f.get('--workdir')),confirm:f.get('--confirm'),
         ...(f.has('--max-requests')?{maxRequests:decimal(f.get('--max-requests'))}:{}),timeoutMs:remaining(),signal:combined});
     }else if(o.operation==='requirements'){
-      const path=await privateRecordPath(await outsideWorktree(f.get('--out')));await absentRecord(path);check();
       const r=await githubPullBranchRequirements({workdir:operatorPath(f.get('--workdir')),confirm:f.get('--confirm'),principal:f.get('--principal'),timeoutMs:remaining(),signal:combined});
-      pending={path,requirements_sha256:r.requirements_sha256,plan_sha256:r.plan_sha256};
-      await saveOperatorRecord(path,encode(r.selection),check);result={...r,selection_path:path};
+      if(r.selection) {
+        if(!f.has('--out'))throw operatorError('github_pull_arguments');
+        const path=await privateRecordPath(await outsideWorktree(f.get('--out')));await absentRecord(path);check();
+        result={...r,selection_path:null};
+        pending={path,requirements_sha256:r.requirements_sha256,plan_sha256:r.plan_sha256};
+        await saveOperatorRecord(path,encode(r.selection),check);result.selection_path=path;
+      }else result={...r,selection_path:null};
     }else if(o.operation==='inspect'){
       result=await inspectGithubPullImport({workdir:operatorPath(f.get('--workdir')),confirm:f.get('--confirm'),timeoutMs:remaining(),signal:combined});
     }else{
@@ -138,7 +142,8 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
     if(o.operation==='prepare-resume')return result.preparation_complete?0:3;
     return execution?(result.complete?0:result.state==='refused'?1:3):0;
   }catch(error){
-    try{await write(stderr,{type:'github_pull_error',code:typeof error.code==='string'&&/^[A-Za-z0-9_]+$/.test(error.code)?error.code:'github_pull_operation_failed',
+    const code=error.code==='github_pull_bootstrap_principal_required'?'github_pull_arguments':error.code;
+    try{await write(stderr,{type:'github_pull_error',code:typeof code==='string'&&/^[A-Za-z0-9_]+$/.test(code)?code:'github_pull_operation_failed',
       ...(pending?{capture_progress:pending}:{}),...(error.import_progress?{import_progress:error.import_progress}:{}),
       ...(error.preparation_progress?{preparation_progress:error.preparation_progress}:{}),
       ...(result?{retained_result:result}:{}),mutation_submitted:execution?null:false,outcome_unknown:execution},10000);}catch{}

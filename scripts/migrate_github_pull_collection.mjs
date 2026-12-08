@@ -22,7 +22,7 @@ const HELP=`usage: node scripts/migrate_github_pull_collection.mjs prepare
     [--token-file NATIVE_TOKEN] [--ca-file PRIVATE_PEM] [--max-operations 1..8192]
   node scripts/migrate_github_pull_collection.mjs batch --workdir JOB --confirm MIGRATION_SHA256 --batch N
   node scripts/migrate_github_pull_collection.mjs requirements --workdir JOB --confirm MIGRATION_SHA256
-    --batch N --principal BRANCH_PRINCIPAL_HEX32 --out NEW_PRIVATE_SELECTION
+    --batch N [--principal BRANCH_PRINCIPAL_HEX32 --out NEW_PRIVATE_SELECTION]
 run only: [--retry-key ORIGINAL_PENDING_KEY]; all: [--timeout-ms 1..300000]
 Prepare is offline and one-shot; interrupted preparation is retained, not repaired.
 Execution is restartable with the same outer pin and original child request keys.
@@ -35,7 +35,7 @@ const definitions={
   run:[['--workdir','--confirm'],['--token-file','--ca-file','--max-operations','--retry-key']],
   recover:[['--workdir','--confirm'],['--token-file','--ca-file','--max-operations']],
   batch:[['--workdir','--confirm','--batch'],[]],
-  requirements:[['--workdir','--confirm','--batch','--principal','--out'],[]]
+  requirements:[['--workdir','--confirm','--batch'],['--principal','--out']]
 };
 const fail=code=>{throw operatorError(`github_pull_migration_${code}`);};
 function decimal(text,max) {
@@ -82,13 +82,15 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
         ...(f.has('--max-steps')?{maxSteps:decimal(f.get('--max-steps'),32768)}:{}),
         ...(f.has('--max-request-bytes')?{maxRequestBytes:decimal(f.get('--max-request-bytes'),134217728)}:{}),...config()});
     } else if(o.operation==='batch'||o.operation==='requirements') {
-      let path;
-      if(o.operation==='requirements') {
-        path=operatorPath(f.get('--out'));await privatePullDirectory(dirname(path));path=await privateRecordPath(path);await absentRecord(path);life.check();
-      }
-      result=await githubPullMigrationBatch({workdir,confirm:f.get('--confirm'),batch:decimal(f.get('--batch'),10000),
-        ...(o.operation==='requirements'?{principal:f.get('--principal')}:{}),...config()});
-      if(path) {
+      const includeRequirements=o.operation==='requirements';
+      const batch=await githubPullMigrationBatch({workdir,confirm:f.get('--confirm'),batch:decimal(f.get('--batch'),10000),
+        ...(f.has('--principal')?{principal:f.get('--principal')}:{}),...config()},{includeRequirements});
+      if(!includeRequirements)result=batch;
+      else if(!batch.selection)result={...batch,selection_path:null};
+      else {
+        if(!f.has('--out'))fail('arguments');
+        let path=operatorPath(f.get('--out'));await privatePullDirectory(dirname(path));path=await privateRecordPath(path);await absentRecord(path);life.check();
+        result=batch;
         pending={path,requirements_sha256:result.requirements_sha256,migration_sha256:f.get('--confirm')};
         await saveOperatorRecord(path,encode(result.selection),life.check);result={...result,selection_path:path};
       }
@@ -103,7 +105,8 @@ export async function main(args,{stdout=process.stdout,stderr=process.stderr,sig
     await write(stdout,result,Math.min(10000,life.remaining()));
     return execution?(result.complete?0:result.state==='refused'?1:3):0;
   } catch(error) {
-    try{await write(stderr,{type:'github_pull_migration_error',code:typeof error?.code==='string'&&/^[A-Za-z0-9_]+$/.test(error.code)?error.code:'github_pull_migration_unavailable',
+    const code=error?.code==='github_pull_bootstrap_principal_required'?'github_pull_migration_arguments':error?.code;
+    try{await write(stderr,{type:'github_pull_migration_error',code:typeof code==='string'&&/^[A-Za-z0-9_]+$/.test(code)?code:'github_pull_migration_unavailable',
       ...(error?.migration_progress?{migration_progress:error.migration_progress}:{}),
       ...(error?.import_progress?{child_progress:error.import_progress}:{}),...(pending?{output_progress:pending}:{}),
       ...(result?{retained_result:result}:{}),outcome_unknown:execution},10000);}catch{}

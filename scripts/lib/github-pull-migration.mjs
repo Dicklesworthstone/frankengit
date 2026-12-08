@@ -10,7 +10,7 @@ import { directory, readPrivate, writeNew, syncDirectory, encode, digest, pin, s
 import { loadGithubPullCollection, collectionGuard, collectionRead, collectionLifetime, batchName }
   from './github-pull-collection-store.mjs';
 import { parseGithubPullCapture } from './github-pull-source.mjs';
-import { githubPullImportSelection, compileGithubPullImport, githubPullImportRequestBytes, collectGithubOpenTargetTips } from './github-pull-import-plan.mjs';
+import { githubPullImportSelection, compileGithubPullImport, githubPullImportRequestBytes, collectGithubBranchTips } from './github-pull-import-plan.mjs';
 import { prepareGithubPullImport, loadGithubPullImport, executeGithubPullImport,
   githubPullBranchRequirements } from './github-pull-import.mjs';
 import { readImportJournal } from './native-pull-import-journal.mjs';
@@ -47,7 +47,8 @@ async function preflight(source,selection,maxSteps,maxBytes,life) {
   for(let i=0;i<source.rows.length;i++) {
     const {capture}=await captureAt(source,i,life);
     const compiled=compileGithubPullImport(capture,selectionAt(selection,i*source.inventory.batch_size));
-    collectGithubOpenTargetTips(targetTips, compiled.existingTargets);
+    collectGithubBranchTips(targetTips, compiled.existingTargets);
+    collectGithubBranchTips(targetTips, compiled.existingHeads, 'conflicting_open_branch_tips');
     steps+=compiled.steps.length;bytes+=githubPullImportRequestBytes(compiled,life.check);
     if(steps>maxSteps||bytes>maxBytes)fail('plan_capacity');
   }
@@ -121,7 +122,8 @@ async function contents(root,m,life,sealed,synchronize) {
     if(row.first_index!==i*source.inventory.batch_size||row.pulls!==source.rows[i].pulls||
         row.capture_sha256!==source.rows[i].capture_sha256)fail('batch_partition');
     const child=await loadGithubPullImport(join(children,slot(i)),row.plan_sha256,childLife(life),synchronize),cm=child.manifest;
-    collectGithubOpenTargetTips(targetTips, child.compiled.existingTargets);
+    collectGithubBranchTips(targetTips, child.compiled.existingTargets);
+    collectGithubBranchTips(targetTips, child.compiled.existingHeads, 'conflicting_open_branch_tips');
     if(cm.capture_sha256!==row.capture_sha256||cm.credential_fingerprint!==m.credential_fingerprint||
         !isDeepStrictEqual(cm.selection,selectionAt(m.selection,row.first_index))||cm.step_count!==row.steps||
         cm.request_bytes!==row.request_bytes||child.compiled.mapping.length!==row.pulls)fail('child_plan_changed');
@@ -236,13 +238,13 @@ export async function executeGithubPullMigration(raw) {
       new_operations:operations,mutations_dispatched:dispatched,outcome_unknown:true,complete:false};throw e;
   } finally{life.close();}
 }
-export async function githubPullMigrationBatch(raw) {
+export async function githubPullMigrationBatch(raw, { includeRequirements = false } = {}) {
   pullFields(raw,['workdir','confirm','batch','principal','timeoutMs','signal'],['workdir','confirm','batch']);
   const o={...raw,workdir:safePath(raw.workdir),confirm:pin(raw.confirm)},life=collectionLifetime(o);
   try {
     const loaded=await loadGithubPullMigration(o.workdir,o.confirm,life),index=number(o.batch,1,loaded.manifest.batches.length,'migration_batch')-1;
     const row=loaded.manifest.batches[index],workdir=join(o.workdir,'batches',slot(index));
-    const requirements=o.principal===undefined?{}:await githubPullBranchRequirements({workdir,confirm:row.plan_sha256,principal:o.principal,...config(life)});
+    const requirements=!includeRequirements && o.principal===undefined?{}:await githubPullBranchRequirements({workdir,confirm:row.plan_sha256,principal:o.principal,...config(life)});
     return {...requirements,type:'github_pull_migration_batch',migration_sha256:o.confirm,batch:o.batch,
       workdir,plan_sha256:row.plan_sha256,capture_sha256:row.capture_sha256,pulls:row.pulls,
       destination_number_start:selectionAt(loaded.manifest.selection,row.first_index).number_start,

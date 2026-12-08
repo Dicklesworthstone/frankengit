@@ -77,6 +77,7 @@ function summary(loaded){
     capture_sha256:loaded.manifest.capture_sha256,source:loaded.capture.source,destination:loaded.manifest.selection.endpoint,
     scope:loaded.manifest.selection.scope,steps:loaded.intents.length,request_bytes:loaded.manifest.request_bytes,
     mapping:loaded.compiled.mapping,required_refs:loaded.compiled.refs,
+    ...(loaded.compiled.selection.open_heads ? { existing_head_refs: loaded.compiled.existingHeads } : {}),
     ...(loaded.compiled.selection.open_targets ? { existing_target_refs: loaded.compiled.existingTargets } : {}),network_accessed:false,
     mutation_submitted:false,canonical_restore:false,atomic_batch:false,approvals_imported:false,refs_changed:false};
 }
@@ -121,13 +122,16 @@ export function executeGithubPullImport(raw){return executePreparedPullImport(ra
 // An independent branch principal is mandatory. This returns the existing
 // generic bootstrap selection, not a new key or an implicit branch mutation.
 export async function githubPullBranchRequirements(raw){
-  pullFields(raw,['workdir','confirm','principal','timeoutMs','signal'],['workdir','confirm','principal']);
+  pullFields(raw,['workdir','confirm','principal','timeoutMs','signal'],['workdir','confirm']);
   const principal=raw.principal,o=options(Object.fromEntries(Object.entries(raw).filter(([k])=>k!=='principal')),false),life=lifetime(o);
   try{
     const loaded=await loadGithubPullImport(o.workdir,o.confirm,life),s=loaded.manifest.selection;
-    const selection={endpoint:s.endpoint,scope:pullScope({...s.scope,principal_id:principal}),namespace:s.namespace,refs:loaded.compiled.bootstrapRefs};
+    const refs=loaded.compiled.bootstrapRefs,hasBranches=!s.open_heads||refs.length>0;
+    if(hasBranches && principal===undefined)fail('bootstrap_principal_required');
+    const selection=hasBranches ? {endpoint:s.endpoint,scope:pullScope({...s.scope,principal_id:principal}),namespace:s.namespace,refs} : null;
     life.check();return {type:'github_pull_branch_requirements',plan_sha256:o.confirm,capture_sha256:loaded.manifest.capture_sha256,
-      requirements_sha256:digest(encode(selection)),selection,
+      requirements_sha256:selection ? digest(encode(selection)) : null,selection,
+      ...(s.open_heads ? { bootstrap_required: hasBranches, existing_head_refs: loaded.compiled.existingHeads } : {}),
       ...(s.open_targets ? { existing_target_refs: loaded.compiled.existingTargets } : {}),network_accessed:false,mutation_submitted:false};
   }finally{life.close();}
 }

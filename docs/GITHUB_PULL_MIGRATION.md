@@ -191,6 +191,24 @@ preparation checks this across batches before generating request keys.
 If a target moves after preparation, the native open request is refused.
 The migration leaves the integration branch at its current tip.
 
+### Continue updating a same-repository PR branch
+
+When the destination already contains the source branches, add
+`"open_heads": "same-repository"` to the selection. Open PRs whose head
+repository matches the captured repository by numeric ID and name retain the
+original `refs/heads/<branch>` and its exact commit. Subsequent pushes and PR
+updates can use this branch. Fork heads, deleted source repositories and
+closed PRs keep their isolated snapshot refs. The option works independently
+of `open_targets`.
+
+`inspect` and `requirements` list these prerequisites in `existing_head_refs`.
+If all selected heads and bases already belong to existing branches,
+`requirements` returns `bootstrap_required: false` and `selection_path: null`.
+In that case it creates no bootstrap file. Omit `--principal` and `--out` for this read. A supplied output path is left untouched. Supply both flags whenever the plan calls for branch creation. Import the Git history and establish
+the listed exact branch tips before submitting the ordinary PR requests.
+A branch shared by several heads or bases must have one consistent commit
+across the selected repository migration.
+
 ### Provision the required historical branches
 
 `inspect` reports every required branch and exact tip. `requirements` emits a
