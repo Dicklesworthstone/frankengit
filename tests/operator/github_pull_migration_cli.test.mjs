@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { readFile,writeFile,rm,unlink,stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access,readFile,writeFile,rm,unlink,stat } from 'node:fs/promises';
 import { main } from '../../scripts/migrate_github_pull_collection.mjs';
 import { executeGithubPullMigration } from '../../scripts/lib/github-pull-migration.mjs';
 import { wholeMigrationFixture,childPath } from './github-pull-migration-fixture.mjs';
@@ -106,7 +107,12 @@ test('status emits no unescaped terminal controls and never reads a token',async
   const r=await run(t,args(f,'status'));assert.equal(value(r).network_accessed,false);assert(!/[\x00-\x08\x1b\x7f-\x9f]/.test(r.stdout));
   assert.equal(f.peer.calls.length,before);
 });
-test('help distinguishes source completion and destination plan pins',async t=>{
+test('installed migration commands are executable and collection help distinguishes its pins',async t=>{
+  if (process.platform !== 'win32') {
+    for (const path of [script, new URL('../../scripts/migrate_github_pulls.mjs', import.meta.url)]) {
+      await access(path, constants.X_OK);
+    }
+  }
   const r=value(await run(t,['--help']));assert.match(r.usage,/COLLECTION_COMPLETE_SHA256/);assert.match(r.usage,/MIGRATION_SHA256/);
 });
 
