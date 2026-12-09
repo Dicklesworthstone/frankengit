@@ -23,9 +23,9 @@ completion of the forge, `frankengit-asa3`, or the release compatibility matrix.
 
 The editor supports create, modify, delete, explicit file rename, and
 regular/executable mode changes for up to 64 touched paths, including binary regular files containing NUL and arbitrary
-byte values. A complete file is limited to 256 KiB. Both the combined before/after
-input and generated patch are limited to 1 MiB, with an additional 65,536-line
-combined-input budget (lines are delimited by LF bytes).
+byte values. A complete file is limited to 256 KiB. Retained before/after images
+are limited to 4 MiB and the generated patch to 1 MiB, with an additional
+65,536-line combined-input budget (lines are delimited by LF bytes).
 Ancestor/descendant conflicts and duplicate paths are refused. Paths are exact
 bytes, including non-UTF-8 names; the browser emits Git C-quoted path headers
 and full-file hunks. File content is not normalized by patch construction.
@@ -50,6 +50,63 @@ browser is not widened by this change. Existing-branch source authoring still
 requires an existing commit-valued branch and does not initialize a repository,
 rewrite history or implement directory moves. Unsupported work refuses rather
 than calling Git in production or silently changing semantics.
+
+### Save and restore editable drafts
+
+**Save editable draft** downloads `frankengit-source-draft.json`, preserving the
+complete queued changes, explicit rename pairs and current author, committer,
+timestamp and message fields. The checkpoint includes the original and edited
+bytes and modes, raw path bytes, exact branch commit/tree, repository incarnation,
+and repository origin/route. Empty files, binary bytes, executable-bit changes,
+deletions, CRLF and missing final newlines survive without text conversion.
+Unfinished metadata may be saved; ordinary preparation still requires valid,
+complete commit metadata before creating a candidate.
+
+Queue the current file before saving if its action, bytes or mode differ from
+the queued effect. An unchanged loaded original needs no additional queued edit.
+The page refuses to save while an unapplied patch, batch/directory import or LFS
+file selection remains, so a downloaded checkpoint cannot silently omit that
+work. Save performs no repository request and leaves the current queue intact.
+There is no automatic browser-storage copy; retain the downloaded file before
+closing the page. It contains source data, but no access token, inspected bundle,
+publication request or idempotency key.
+
+To resume, connect an ordinary repository credential, choose the file under
+**Saved editable draft (10 MiB maximum)** and select **Restore editable draft**.
+Existing local work or metadata requires explicit discard confirmation. The
+client checks the complete file before adopting any restored edit. It reads the
+current selected branch and requires the exact saved commit, root tree, hash
+domain, tenant, repository and incarnation at the same origin/route. Unrelated
+authority changes are permitted when that branch base is unchanged; subsequent
+reads use the newly selected authority snapshot consistently.
+
+Every saved original image is compared with complete native blob bytes, identity
+and mode. New files and rename destinations require proven absence from complete,
+hash-verified directory inventories. A missing listing row, partial page, HTTP
+error or missing permission cannot establish absence. Restoring a draft cannot
+overwrite a directory or follow a symlink/gitlink. The complete restored queue,
+rename grouping and metadata replace the current view only after these checks
+succeed. Failed validation, interrupted reads and cancellation preserve existing
+work; a disconnect still clears the live view and credentials as usual.
+
+Checkpoints share the 64-path, 256 KiB/file, 4 MiB retained-image, 65,536-line and
+1 MiB generated-patch bounds. Each rename uses two path slots. The encoded JSON
+has a separate 10 MiB ceiling because its byte images use hex. Restore shares the
+source inventory's 128-page, 2 MiB metadata and 60-second inventory/read limits.
+Unknown fields, malformed bytes, duplicate/overlapping paths, incomplete rename
+pairs and unsupported modes refuse before adoption.
+
+A successful restore invalidates any earlier inspected candidate. Prepare and
+inspect the restored edits, then separately prepare and confirm their publication
+through the ordinary exact-base native command. A pending original publication
+blocks checkpoint save and restore; retain its original-request recovery receipt
+instead. A draft is not evidence of publication, and restoring it neither sends
+a write nor resumes a potentially submitted request.
+
+Changing branch-selector text retains current work until an explicit selection
+is confirmed. Selecting another base asks before replacing local work. Restoration
+refuses a moved branch tip; it does not silently refresh or merge saved edits onto
+new history. Explicit three-way reconciliation remains a separate operation.
 
 ### Import local files or a directory into existing history
 

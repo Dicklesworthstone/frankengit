@@ -53,10 +53,14 @@ test('source UI completes native authoring but never publishes without a separat
   assert.equal(s.f.calls.at(-1).endpoint, 'source/apply'); assert.equal(s.client.pending, null);
   assert(s.el('status').textContent.includes('Canonical committed')); assert.equal(s.app.queued.length, 0);
 });
-test('changing branch selection clears old files, queue, and candidate before any new authoring', async () => {
+test('changing branch selection preserves draft files until replacement is explicitly confirmed', async () => {
   const s = await setup(); await queueAndInspect(s); s.el('branch').value = 'refs/heads/other'; await s.el('branch').fire('input');
-  assert.equal(s.client.selection, null); assert.equal(s.client.candidate, null); assert.equal(s.app.queued.length, 0);
-  assert.equal(s.el('file-text').value, ''); assert(s.el('prepare-edits').disabled);
+  const calls = s.f.calls.length;
+  assert.equal(s.client.selection.fields.ref, 'refs/heads/main'); assert.equal(s.client.candidate, null); assert.equal(s.app.queued.length, 1);
+  assert.equal(s.el('file-text').value, 'after'); assert(s.el('prepare-edits').disabled); assert(!s.el('save-draft').disabled);
+  await s.el('select-base').fire(); assert.equal(s.f.calls.length, calls); assert.equal(s.app.queued.length, 1);
+  assert.match(s.el('status').textContent, /Current draft kept/);
+  s.el('branch').value = 'refs/heads/main'; await s.el('branch').fire('input'); assert(!s.el('prepare-edits').disabled);
 });
 test('commit metadata edits invalidate the inspected candidate', async () => {
   const s = await setup(); await queueAndInspect(s); s.el('message').value = 'another meaning'; await s.el('message').fire('input');
