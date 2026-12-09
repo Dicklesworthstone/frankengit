@@ -92,7 +92,7 @@ fn minimum_checkpoint_and_index_budget_are_explicit_and_bounded() {
     assert_eq!(options.query.query.name(), b"needle");
     for (flag, value) in [
         ("--max-index-bytes", "0"),
-        ("--max-index-bytes", "33554433"),
+        ("--max-index-bytes", "67108865"),
         ("--minimum-number", "1"),
         ("--minimum-generation", "alg:1:abcd"),
         ("--after", "1"),
@@ -102,6 +102,9 @@ fn minimum_checkpoint_and_index_budget_are_explicit_and_bounded() {
         args.extend([flag, value].map(str::to_owned));
         assert!(parse(&args).is_err(), "{flag} {value}");
     }
+    let mut ceiling = self::args();
+    ceiling.extend(["--max-index-bytes", "67108864"].map(str::to_owned));
+    assert_eq!(parse(&ceiling).unwrap().maximum_payload_bytes, 67_108_864);
     let mut duplicate = args;
     duplicate.extend(["--max-index-bytes", "10"].map(str::to_owned));
     assert!(parse(&duplicate).is_err());

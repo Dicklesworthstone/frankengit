@@ -55,7 +55,8 @@ fn sponsored_retarget_requires_write_scope_and_keeps_original_authenticated_acto
             "agent_operation_not_granted"
         );
         reader.close().unwrap();
-        let mut no_write = fixture.replacement(0x65);
+        let writer_options = fixture.replacement(0x65);
+        let mut no_write = writer_options.clone();
         no_write.writes.pulls = false;
         let mut no_write = NodeTools::open(no_write).unwrap();
         assert_eq!(
@@ -63,7 +64,7 @@ fn sponsored_retarget_requires_write_scope_and_keeps_original_authenticated_acto
             "tool_not_granted"
         );
         no_write.close().unwrap();
-        let mut agent = NodeTools::open(fixture.replacement(0x65)).unwrap();
+        let mut agent = NodeTools::open(writer_options).unwrap();
         let first = agent.call(RETARGET, &input).unwrap();
         committed(&first);
         assert_eq!(first.object().unwrap()["action"].text(), Some("retarget"));

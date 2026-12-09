@@ -136,7 +136,7 @@ fn refuses_unsupported_queries_duplicates_limits_and_unqualified_pins() {
         ["--max-work", "0"],
         ["--max-files", "01"],
         ["--max-files", "20001"],
-        ["--max-bytes", "67108865"],
+        ["--max-bytes", "268435457"],
         ["--max-file-bytes", "8388609"],
         ["--expected-head", "1234"],
         ["--expected-head", "alg:01:abcd"],
@@ -146,6 +146,12 @@ fn refuses_unsupported_queries_duplicates_limits_and_unqualified_pins() {
         args.extend(pair.map(str::to_owned));
         assert!(options::parse(&args).is_err(), "{pair:?}");
     }
+    let mut ceiling = args();
+    ceiling.extend(["--max-bytes", "268435456"].map(str::to_owned));
+    assert_eq!(
+        options::parse(&ceiling).unwrap().limits.max_total_bytes,
+        268_435_456
+    );
     for name in ["", "r#type", "a::b", "é", "1name", "a-b"] {
         let mut args = args();
         args[6] = name.into();

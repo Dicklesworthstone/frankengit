@@ -264,7 +264,10 @@ fn original_bound_decisions_reconstruct_every_step_and_never_publish_a_successfu
         let stop_prepared = fixture.call(&args).unwrap();
         let stop_prepared = stop_prepared.object().unwrap();
         stopped(stop_prepared, "conflicted");
-        assert_eq!(stop_prepared["merge_profile"].text(), Some("exact-renames-v1"));
+        assert_eq!(
+            stop_prepared["merge_profile"].text(),
+            Some("exact-renames-v1")
+        );
         let stop_resolution = fixture.resolve(stop_prepared, vec![recipe(fixture.first, "ours")]);
         let empty = fixture.call(&stop_resolution).unwrap();
         let empty = empty.object().unwrap();
@@ -483,7 +486,6 @@ fn snapshot_tip_budget_integrity_and_capability_refusals_leave_source_unchanged(
     }
 }
 
-
 #[test]
 fn protocol_rebase_follows_the_same_move_through_every_step_and_preserves_publication_leases() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -521,7 +523,10 @@ fn protocol_rebase_follows_the_same_move_through_every_step_and_preserves_public
             let diff = commit.object().unwrap()["diff"].object().unwrap();
             let changes = rows(diff, "entries");
             assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0].object().unwrap()["path_hex"].text(), Some(hex(b"moved").as_str()));
+            assert_eq!(
+                changes[0].object().unwrap()["path_hex"].text(),
+                Some(hex(b"moved").as_str())
+            );
         }
         let mut bounded = args.clone();
         bounded.insert("max_commits".into(), json::number(1));
@@ -531,20 +536,56 @@ fn protocol_rebase_follows_the_same_move_through_every_step_and_preserves_public
         let mut publication = prepared["publication_arguments"].object().unwrap().clone();
         assert!(!publication.contains_key("merge_profile"));
         publication.insert("idempotency_key".into(), text("exact-rename-series"));
-        assert_eq!(fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap_err().code, "tool_not_granted");
+        assert_eq!(
+            fixture
+                .call_tool(PUBLICATION_TOOL, &publication)
+                .unwrap_err()
+                .code,
+            "tool_not_granted"
+        );
         fixture.allow_publication();
         let applied = fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap();
-        assert_eq!(applied.object().unwrap()["outcome"].text(), Some("committed"));
-        let blob_args = fields([
-            ("reference_hex", text(hex(fixture.source.as_bytes()))),
-            ("path_hex", text(hex(b"moved"))),
-        ]);
-        let blob = fixture.call_tool("frankengit_source_blob", &blob_args).unwrap();
-        assert_eq!(blob.object().unwrap()["bytes_hex"].text(), Some(hex(b"second\n").as_str()));
+        assert_eq!(
+            applied.object().unwrap()["outcome"].text(),
+            Some("committed")
+        );
+        // `fixture.source` carries non-UTF-8 bytes (`refs/heads/topic-\xff`),
+        // so read the published moved blob via the native raw-ref browse API
+        // rather than `frankengit_source_blob`'s UTF-8 `reference` field.
+        let request = fixture.backend().node.request_context();
+        let report = fixture
+            .backend()
+            .node
+            .runtime()
+            .block_on(fixture.backend().node.browse_source_local_in(
+                &request,
+                &fixture.source,
+                &fgit_forge::source_browse::SourceBrowseQuery {
+                    path: Some(b"moved".to_vec()),
+                    expected_head: None,
+                    expected_commit: None,
+                    action: fgit_forge::source_browse::SourceBrowseAction::Read {
+                        offset: 0,
+                        limit: 64,
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            report.content,
+            fgit_forge::source_browse::SourceBrowseContent::Blob { ref bytes, .. }
+                if bytes == b"second\n"
+        ));
         assert_eq!(fixture.refs()[&fixture.onto], fixture.onto_tip);
         let options = fixture.backend().options.clone();
         fixture.reopen(options);
-        assert_eq!(applied, fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap());
-        assert_eq!(fixture.call(&args).unwrap_err().code, "source_snapshot_moved");
+        assert_eq!(
+            applied,
+            fixture.call_tool(PUBLICATION_TOOL, &publication).unwrap()
+        );
+        assert_eq!(
+            fixture.call(&args).unwrap_err().code,
+            "source_snapshot_moved"
+        );
     }
 }

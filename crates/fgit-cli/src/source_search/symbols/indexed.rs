@@ -14,8 +14,8 @@ const USAGE: &str = "usage: fg search --symbols --indexed-current <storage-root>
   [--path <prefix> | --path-hex <bytes>]... [--object-format sha1|sha256]
   [--expected-head <snapshot-token>] [--expected-commit <native-oid>]
   [--minimum-generation <token> --minimum-number <number>]
-  [--max-index-bytes <1..33554432>] [--max-matches <1..4096>]
-  [--max-work <1..67108864>] [--max-bytes <1..67108864>]
+  [--max-index-bytes <1..67108864>] [--max-matches <1..4096>]
+  [--max-work <1..67108864>] [--max-bytes <1..268435456>]
   [--max-file-bytes <1..8388608>] [--max-files <1..20000>]
 
 Read an existing persisted Rust declaration index without scanning source blobs.

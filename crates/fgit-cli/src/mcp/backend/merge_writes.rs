@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(method["default"].text(), Some("merge-commit"));
         assert_eq!(
             method["enum"],
-            Value::Array(vec![text("merge-commit"), text("squash")])
+            Value::Array(vec![text("merge-commit"), text("squash"), text("rebase")])
         );
         let Value::Array(required) = &fields["required"] else {
             unreachable!()

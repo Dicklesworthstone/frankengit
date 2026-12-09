@@ -122,12 +122,25 @@ fn refresh_service_requires_the_full_paired_operator_configuration_before_io() {
         vec!["--workflow-refresh-principal"],
         vec!["--workflow-pull-request", "7"],
         vec!["--workflow-pull-requests"],
-        vec!["--workflow-merge-method", "squash"],
+        vec!["--workflow-merge-method", "fast-forward"],
     ] {
         let mut arguments = refresh_arguments();
         arguments.extend(extra.into_iter().map(str::to_owned));
         assert!(parse_server(&arguments).is_err(), "{arguments:?}");
     }
+    // Explicit squash is admitted with automatic queue refresh (233f93d95)
+    // while retaining every separate operator identity.
+    let mut squash = refresh_arguments();
+    squash.extend(["--workflow-merge-method", "squash"].map(str::to_owned));
+    let squash_service = parse_server(&squash).unwrap().workflow_service.unwrap();
+    assert_eq!(
+        squash_service.merge_candidate().unwrap().style(),
+        Some(fgit_forge::preparation::MergeCommitStyle::Squash)
+    );
+    assert_eq!(
+        squash_service.queue_refresh_principal(),
+        Some(PrincipalId::from_bytes([0x77; 16]))
+    );
     for invalid in [
         "",
         "77",

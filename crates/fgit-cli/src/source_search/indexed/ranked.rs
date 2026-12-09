@@ -7,7 +7,7 @@ const RANKED_USAGE: &str = "usage: fg search --ranked --indexed-current <storage
   [--token-profile ascii-word-postings-v1|unicode-word-postings-v1]
   [--channel content|path] [--path <prefix> | --path-hex <bytes>]...
   [--object-format sha1|sha256] [--max-results <1..4096>]
-  [--max-work <1..16777216>] [--max-index-bytes <1..33554432>]
+  [--max-work <1..16777216>] [--max-index-bytes <1..134217728>]
   [--expected-head <snapshot-token>] [--expected-commit <native-oid>]
   [--generation <token> --generation-number <number>]
   [--minimum-generation <token> --minimum-number <number>]

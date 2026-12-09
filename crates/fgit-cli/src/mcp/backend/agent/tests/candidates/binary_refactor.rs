@@ -84,11 +84,19 @@ fn sponsored_binary_refactor_retains_authenticated_request_and_inspectable_hando
         );
         let review = inspected.object().unwrap()["review"].object().unwrap();
         assert_eq!(review["completion_scope"], text("entire_candidate_tree"));
-        assert_eq!(review["entry_count"], text("2"));
+        assert_eq!(review["entry_count"], text("3"));
         let Value::Array(entries) = &review["entries"] else {
             panic!("complete review entries");
         };
-        let moved = entries[0].object().unwrap();
+        assert_eq!(entries.len(), 3);
+        let dir = entries[0].object().unwrap();
+        assert_eq!(dir["path_hex"], text(hex(b"assets")));
+        assert_eq!(dir["after"].object().unwrap()["mode"], text("040000"));
+        assert_eq!(
+            dir["content"].object().unwrap()["kind"],
+            text("object_only")
+        );
+        let moved = entries[1].object().unwrap();
         assert_eq!(moved["path_hex"], text(hex(DESTINATION.as_bytes())));
         assert_eq!(
             moved["after"].object().unwrap()["oid"],
@@ -100,6 +108,9 @@ fn sponsored_binary_refactor_retains_authenticated_request_and_inspectable_hando
             moved["content"].object().unwrap()["after_bytes"],
             text(AFTER.len().to_string())
         );
+        let deleted = entries[2].object().unwrap();
+        assert_eq!(deleted["path_hex"], text(hex(b"file")));
+        assert_eq!(deleted["after"], Value::Null);
         let candidate =
             GitOid::from_hex(format, input["expected_candidate"].text().unwrap()).unwrap();
         assert!(backend.node.read_git_object(candidate).is_err());

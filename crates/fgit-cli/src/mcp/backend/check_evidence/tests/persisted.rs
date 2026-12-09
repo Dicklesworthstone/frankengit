@@ -44,9 +44,11 @@ fn listed_selection(backend: &mut NodeTools) -> (Value, Object) {
 }
 
 fn invoke(server: &mut Server, backend: &mut NodeTools, arguments: Object) -> Value {
+    static NEXT_RPC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
+    let id = NEXT_RPC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let message = object([
         ("jsonrpc", text("2.0")),
-        ("id", json::number(2)),
+        ("id", json::number(id)),
         ("method", text("tools/call")),
         (
             "params",

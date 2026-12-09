@@ -117,7 +117,7 @@ fn missing_trust_duplicates_unsupported_modes_and_limits_refuse_before_open() {
         ["--max-results", "4097"],
         ["--max-results", "0"],
         ["--max-work", "16777217"],
-        ["--max-index-bytes", "33554433"],
+        ["--max-index-bytes", "134217729"],
         ["--object-format", "other"],
         ["--max-results", "01"],
     ] {
@@ -125,6 +125,15 @@ fn missing_trust_duplicates_unsupported_modes_and_limits_refuse_before_open() {
         a.extend(pair.map(str::to_owned));
         assert!(options::parse(&a).is_err(), "{pair:?}");
     }
+    let mut ceiling = args();
+    ceiling.extend(["--max-index-bytes", "134217728"].map(str::to_owned));
+    assert_eq!(
+        options::parse(&ceiling)
+            .unwrap()
+            .read_limits
+            .max_payload_bytes,
+        134_217_728
+    );
     for pair in [["--channel", "content"], ["--max-results", "1"]] {
         let mut a = args();
         a.extend(pair.map(str::to_owned));

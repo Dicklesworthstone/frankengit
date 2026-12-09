@@ -98,11 +98,22 @@ fn binary_refactor_prepares_inspects_and_publishes_exact_bytes_modes_and_tree() 
         assert_eq!(inspected["bundle_sha256"], prepared["bundle_sha256"]);
         let review = inspected["review"].object().unwrap();
         assert_eq!(review["completion_scope"], text("entire_candidate_tree"));
-        assert_eq!(review["entry_count"], text("2"));
+        assert_eq!(review["entry_count"], text("3"));
         let Value::Array(entries) = &review["entries"] else {
             panic!("complete review entries");
         };
-        let moved = entries[1].object().unwrap();
+        assert_eq!(entries.len(), 3);
+        let deleted = entries[0].object().unwrap();
+        assert_eq!(deleted["path_hex"], text(hex(b"README")));
+        assert_eq!(deleted["after"], Value::Null);
+        let dir = entries[1].object().unwrap();
+        assert_eq!(dir["path_hex"], text(hex(b"assets")));
+        assert_eq!(dir["after"].object().unwrap()["mode"], text("040000"));
+        assert_eq!(
+            dir["content"].object().unwrap()["kind"],
+            text("object_only")
+        );
+        let moved = entries[2].object().unwrap();
         assert_eq!(moved["path_hex"], text(hex(DESTINATION.as_bytes())));
         assert_eq!(moved["before"], Value::Null);
         assert_eq!(

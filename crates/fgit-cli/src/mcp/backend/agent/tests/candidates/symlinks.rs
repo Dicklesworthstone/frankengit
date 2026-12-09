@@ -117,18 +117,29 @@ fn sponsored_symlink_candidates_preserve_inert_targets_and_inspectable_handoff()
             assert_eq!(witness.credential_id(), fixture.credential);
             assert!(backend.response_checkpoint(OUTPUT_BYTES).is_ok());
             assert!(backend.response_checkpoint(OUTPUT_BYTES + 1).is_err());
-            backend.options.writes.source = true;
-            backend.options.principal = Some(SPONSOR);
+            let mut publication = result["publication_arguments"].object().unwrap().clone();
+            publication.insert(
+                "idempotency_key".into(),
+                text(format!("symlink-candidate-cannot-publish-{index}")),
+            );
             assert_eq!(
                 backend
-                    .call(
-                        "frankengit_source_publish",
-                        result["publication_arguments"].object().unwrap()
-                    )
+                    .call("frankengit_source_publish", &publication)
                     .unwrap_err()
                     .code,
                 "tool_not_granted"
             );
+            backend.options.writes.source = true;
+            backend.options.principal = Some(SPONSOR);
+            assert_eq!(
+                backend
+                    .call("frankengit_source_publish", &publication)
+                    .unwrap_err()
+                    .code,
+                "agent_operation_not_granted"
+            );
+            backend.options.writes.source = false;
+            backend.options.principal = None;
             assert_eq!(authority(&backend), before);
         }
         backend.close().unwrap();

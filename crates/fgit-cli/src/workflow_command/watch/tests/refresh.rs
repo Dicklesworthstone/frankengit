@@ -97,12 +97,25 @@ fn automatic_refresh_refuses_incomplete_authority_and_selection_before_repositor
         vec!["--refresh-principal", "77777777777777777777777777777777"],
         vec!["--refresh-principal"],
         vec!["--pull-request", "7"],
-        vec!["--merge-method", "squash"],
+        vec!["--merge-method", "fast-forward"],
     ] {
         let mut input = refresh_args();
         input.extend(extra.into_iter().map(str::to_owned));
         assert!(options(&input).is_err(), "{input:?}");
     }
+    // Explicit squash is admitted with automatic queue refresh (233f93d95)
+    // while retaining every separate operator identity.
+    let mut squash = refresh_args();
+    squash.extend(["--merge-method", "squash"].map(str::to_owned));
+    let squash_parsed = options(&squash).unwrap();
+    assert_eq!(
+        squash_parsed.merge_candidate.unwrap().style(),
+        Some(fgit_forge::preparation::MergeCommitStyle::Squash)
+    );
+    assert_eq!(
+        squash_parsed.queue_refresh_principal,
+        Some(fgit_types::PrincipalId::from_bytes([0x77; 16]))
+    );
     for invalid in [
         "",
         "77",

@@ -158,16 +158,19 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
     options.pulls = true;
     let mut backend = NodeTools::open(options).unwrap();
     let mut server = start(&mut backend);
+    let mut next_id = 2_u64;
     for (number, values) in [
         ("1", vec!["bug"]),
         ("3", vec!["urgent"]),
         ("5", vec!["bug", "urgent"]),
         ("7", vec!["bug", "urgent"]),
     ] {
+        let open_id = next_id;
+        next_id += 1;
         committed(&invoke(
             &mut server,
             &mut backend,
-            2,
+            open_id,
             OPEN,
             set(
                 args(
@@ -180,10 +183,12 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
                 text(number),
             ),
         ));
+        let write_id = next_id;
+        next_id += 1;
         committed(&invoke(
             &mut server,
             &mut backend,
-            3,
+            write_id,
             WRITE,
             labels(number, "0", &format!("label-{number}"), &values),
         ));
@@ -192,10 +197,12 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
         ("labels", Value::Array(vec![text("urgent"), text("bug")])),
         ("limit", json::number(1)),
     ]);
+    let list_first_id = next_id;
+    next_id += 1;
     let first = invoke(
         &mut server,
         &mut backend,
-        4,
+        list_first_id,
         "frankengit_pull_list",
         query.clone(),
     );
@@ -218,7 +225,7 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
     let next = invoke(
         &mut server,
         &mut backend,
-        5,
+        next_id,
         "frankengit_pull_list",
         continued,
     );

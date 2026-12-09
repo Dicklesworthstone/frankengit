@@ -26,7 +26,7 @@ const USAGE: &str =
   [--path <prefix> | --path-hex <bytes>]... [--object-format sha1|sha256]
   [--expected-head <snapshot-token>] [--expected-commit <native-oid>]
   [--max-matches <1..4096>] [--max-work <1..67108864>]
-  [--max-bytes <1..67108864>] [--max-file-bytes <1..8388608>]
+  [--max-bytes <1..268435456>] [--max-file-bytes <1..8388608>]
   [--max-files <1..20000>]
 
 Search declaration heads in .rs regular files in one verified native snapshot.

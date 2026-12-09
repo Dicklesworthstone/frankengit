@@ -365,7 +365,7 @@ fn current_administrator_policy_refuses_nonadmins_and_historical_refusals_stay_r
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
         policy(
             &backend.node,
-            actor(),
+            other(),
             other(),
             ExpectedVersion::NewStream,
             "install-policy",
@@ -432,7 +432,7 @@ fn original_key_retry_survives_changed_default_deleted_target_policy_rotation_an
         branch_change(&backend.node, TOPIC, tip, true, "delete-former-default");
         policy(
             &backend.node,
-            actor(),
+            other(),
             other(),
             ExpectedVersion::NewStream,
             "replace-admin",

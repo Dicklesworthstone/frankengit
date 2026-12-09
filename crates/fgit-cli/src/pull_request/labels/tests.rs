@@ -256,7 +256,12 @@ fn terminal_receipts_preserve_original_facts_through_cleanup_or_output_failure()
         }));
         let error = write_terminal_receipt(&mut Broken, &report, tx, &terminal).unwrap_err();
         assert!(error.contains(&tx.to_string()));
-        assert!(error.contains(if committed { "committed" } else { "refused" }));
+        assert!(error.contains(&describe(tx, &terminal)));
+        assert!(error.contains(if committed {
+            "committed"
+        } else {
+            "canonical refusal"
+        }));
     }
 }
 struct Broken;
@@ -352,6 +357,11 @@ fn addition_receipts_keep_original_additions_without_inventing_a_current_version
         assert!(!report.contains("original-private-key"));
         let error = write_terminal_receipt(&mut Broken, &report, tx, &terminal).unwrap_err();
         assert!(error.contains(&tx.to_string()));
-        assert!(error.contains(if committed { "committed" } else { "refused" }));
+        assert!(error.contains(&describe(tx, &terminal)));
+        assert!(error.contains(if committed {
+            "committed"
+        } else {
+            "canonical refusal"
+        }));
     }
 }

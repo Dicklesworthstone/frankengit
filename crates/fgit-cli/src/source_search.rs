@@ -12,7 +12,7 @@ use fgit_types::{GitHashAlgorithm, HeadGeneration, RefName, RepositoryId, Tenant
 use std::io::Write;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: fg search <storage-root> <tenant-id> <repository-id> <ref> --trusted-local (--literal <text> | --literal-hex <bytes>) [--object-format sha1|sha256] [--path <prefix> | --path-hex <prefix-bytes>]... [--ignore-ascii-case] [--max-matches <1..4096>] [--max-bytes <1..67108864>] [--max-file-bytes <1..8388608>] [--max-files <1..20000>]\nExit 0: complete answer (including zero matches); 3: truncated match prefix; 2: error. LiteralBytesV1 searches regular-file bytes, never symlink targets or submodules.";
+const USAGE: &str = "usage: fg search <storage-root> <tenant-id> <repository-id> <ref> --trusted-local (--literal <text> | --literal-hex <bytes>) [--object-format sha1|sha256] [--path <prefix> | --path-hex <prefix-bytes>]... [--ignore-ascii-case] [--max-matches <1..4096>] [--max-bytes <1..268435456>] [--max-file-bytes <1..8388608>] [--max-files <1..20000>]\nExit 0: complete answer (including zero matches); 3: truncated match prefix; 2: error. LiteralBytesV1 searches regular-file bytes, never symlink targets or submodules.";
 struct Options {
     storage: PathBuf,
     tenant: TenantId,

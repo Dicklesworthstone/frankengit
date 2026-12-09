@@ -12,7 +12,7 @@ const USAGE: &str = "usage: fg search --regex <storage-root> <tenant-id> <reposi
   [--object-format sha1|sha256] [--ignore-ascii-case]
   [--path <prefix> | --path-hex <bytes>]... [--max-matches <1..4096>]
   [--max-files <1..20000>] [--max-file-bytes <1..8388608>]
-  [--max-bytes <1..67108864>] [--max-regex-steps <1..67108864>]
+  [--max-bytes <1..268435456>] [--max-regex-steps <1..67108864>]
   [--expected-head <alg:N:hex>] [--expected-commit <native-oid>]
 
 One leftmost-longest byte span per matching LF line, not all occurrences.
