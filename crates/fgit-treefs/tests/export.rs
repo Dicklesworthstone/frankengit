@@ -1568,3 +1568,417 @@ fn crash_boundary_predicates_match_their_phases() {
 // Non-production fixture identity: this reserved tag deliberately has no registered digest width.
 const FIXTURE_ALGORITHM_CODE_POINT: u16 = 0xfff1;
 const _: () = assert!(FIXTURE_ALGORITHM_CODE_POINT >= 0xfff0);
+
+/// Regression for frankengit-461v: a narrow-read capability must preserve
+/// every undisclosed sibling's exact `(mode, name, OID)` without fetching or
+/// descending into undisclosed payloads/subtrees, matching the near-identical
+/// full-scope export byte-for-byte while `BaseView::list` keeps hiding those
+/// siblings.
+fn check_narrow_read_export_preserves_undisclosed_siblings<A: fgit_crypto::GitHashAlgorithm>() {
+    use fgit_treefs::capability::SymlinkPolicy;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    struct TrackingSource<A: fgit_crypto::GitHashAlgorithm> {
+        objects: BTreeMap<Vec<u8>, Vec<u8>>,
+        reads: RefCell<BTreeSet<Vec<u8>>>,
+        _marker: core::marker::PhantomData<A>,
+    }
+
+    impl<A: fgit_crypto::GitHashAlgorithm> TrackingSource<A> {
+        fn new() -> Self {
+            Self {
+                objects: BTreeMap::new(),
+                reads: RefCell::new(BTreeSet::new()),
+                _marker: core::marker::PhantomData,
+            }
+        }
+
+        fn insert(&mut self, kind: GitObjectKind, body: Vec<u8>) -> GitOid<A> {
+            let oid = GitOid::<A>::of_object(kind, &body);
+            self.objects.insert(oid.digest_bytes().to_vec(), body);
+            oid
+        }
+
+        fn blob(&mut self, body: &[u8]) -> GitOid<A> {
+            self.insert(GitObjectKind::Blob, body.to_vec())
+        }
+
+        fn tree(&mut self, entries: &[TreeEntry], parse_limits: &ParseLimits) -> GitOid<A> {
+            let body = emit_tree(
+                entries,
+                AcceptanceProfile::GitCompatibleImport,
+                parse_limits,
+            )
+            .expect("fixture tree emits");
+            self.insert(GitObjectKind::Tree, body)
+        }
+
+        fn clear_reads(&self) {
+            self.reads.borrow_mut().clear();
+        }
+
+        fn was_read(&self, oid: &GitOid<A>) -> bool {
+            self.reads.borrow().contains(oid.digest_bytes())
+        }
+    }
+
+    impl<A: fgit_crypto::GitHashAlgorithm> ObjectSource<A> for TrackingSource<A> {
+        fn read_object(
+            &self,
+            oid: &GitOid<A>,
+            _kind: GitObjectKind,
+            _grant: &ReadGrant,
+        ) -> Result<Vec<u8>, ObjectSourceError> {
+            self.reads.borrow_mut().insert(oid.digest_bytes().to_vec());
+            self.objects
+                .get(oid.digest_bytes())
+                .cloned()
+                .ok_or_else(|| ObjectSourceError::NotFound {
+                    oid_hex: format!("{oid:?}"),
+                })
+        }
+    }
+
+    let parse_limits = ParseLimits {
+        tree_reference_bytes: A::DIGEST_LEN,
+        ..ParseLimits::default()
+    };
+    let entry_of = |mode: &[u8], name: &[u8], oid: &GitOid<A>| TreeEntry {
+        mode: mode.to_vec(),
+        name: name.to_vec(),
+        object_id: oid.digest_bytes().to_vec(),
+    };
+
+    let mut source = TrackingSource::<A>::new();
+    let readme = source.blob(b"# FrankenGit\n");
+    let cargo_toml = source.blob(b"[workspace]\n");
+    let run_script = source.blob(b"#!/bin/sh\nexit 0\n");
+    let root_link = source.blob(b"README.md");
+    let vendor_commit = source.blob(b"submodule-commit-stand-in");
+    let secret_src = source.blob(b"pub fn hidden() {}\n");
+    let docs_readme = source.blob(b"# Docs\n");
+    let existing_agent = source.blob(b"old plan\n");
+
+    let crates_tree = source.tree(
+        &[entry_of(b"100644", b"lib.rs", &secret_src)],
+        &parse_limits,
+    );
+    let agents_tree = source.tree(
+        &[entry_of(b"100644", b"existing.md", &existing_agent)],
+        &parse_limits,
+    );
+    let docs_tree = source.tree(
+        &[
+            entry_of(b"40000", b"agents", &agents_tree),
+            entry_of(b"100644", b"readme.md", &docs_readme),
+        ],
+        &parse_limits,
+    );
+    let root_entries = vec![
+        entry_of(b"100644", b"Cargo.toml", &cargo_toml),
+        entry_of(b"100644", b"README.md", &readme),
+        entry_of(b"40000", b"crates", &crates_tree),
+        entry_of(b"40000", b"docs", &docs_tree),
+        entry_of(b"100755", b"run.sh", &run_script),
+        entry_of(b"120000", b"top-link", &root_link),
+        entry_of(b"160000", b"vendor", &vendor_commit),
+    ];
+    let root = source.tree(&root_entries, &parse_limits);
+
+    let view = BaseView::new(
+        repository_id(),
+        rcr_id(),
+        root,
+        root,
+        parse_limits.clone(),
+        PathPolicy::default(),
+    );
+    let planner = ExportPlanner::new(ExportLimits::default(), parse_limits.clone());
+
+    let mut overlay = Overlay::new();
+    let plan_body = overlay.intern(b"# Agent plan\n".to_vec());
+    overlay.put(
+        path(b"docs/agents/plan.md"),
+        OverlayEntry::File {
+            content: fgit_treefs::overlay::ContentRef::Overlay(plan_body),
+            mode: FileMode::Regular,
+            class: EntryClass::Content,
+        },
+    );
+
+    // 1. Narrow read=[docs], write=[docs/agents] with SymlinkPolicy::Refuse.
+    let mut narrow_docs = TreeCapability::new(
+        WorkspaceId::from_bytes([0x46; 16]),
+        repository_id(),
+        vec![path(b"docs")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::Refuse);
+
+    // Public BaseView::list still hides every undisclosed sibling (no oracle).
+    let listed_root = view
+        .list(&source, &mut narrow_docs, None, 0)
+        .expect("narrow root listing succeeds");
+    let listed_names: Vec<Vec<u8>> = listed_root.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        listed_names,
+        vec![b"docs".to_vec()],
+        "BaseView::list must continue filtering undisclosed siblings"
+    );
+
+    source.clear_reads();
+    let narrow_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut narrow_docs,
+            &overlay,
+            0,
+            &never_cancelled(),
+        )
+        .expect("narrow-read export succeeds without dropping siblings");
+
+    // No undisclosed sibling payload or subtree was read from ObjectSource.
+    for untouched in [
+        &cargo_toml,
+        &readme,
+        &crates_tree,
+        &secret_src,
+        &run_script,
+        &root_link,
+        &vendor_commit,
+    ] {
+        assert!(
+            !source.was_read(untouched),
+            "undisclosed sibling object {untouched:?} must never be fetched during export"
+        );
+    }
+
+    // 2. Near-identical full-scope capability covering every top-level entry.
+    let mut full_scope = TreeCapability::new(
+        WorkspaceId::from_bytes([0x47; 16]),
+        repository_id(),
+        vec![
+            path(b"Cargo.toml"),
+            path(b"README.md"),
+            path(b"crates"),
+            path(b"docs"),
+            path(b"run.sh"),
+            path(b"top-link"),
+            path(b"vendor"),
+        ],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::Refuse);
+    let full_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut full_scope,
+            &overlay,
+            0,
+            &never_cancelled(),
+        )
+        .expect("full-scope export succeeds");
+
+    assert_eq!(
+        narrow_plan.root_tree(),
+        full_plan.root_tree(),
+        "narrow-read export must produce the exact same root tree OID as full-scope export"
+    );
+    assert_eq!(
+        narrow_plan, full_plan,
+        "narrow-read export must produce the exact same ExportPlan objects as full-scope export"
+    );
+
+    // Verify every undisclosed top-level sibling keeps its exact (mode, name, OID).
+    let exported_root_obj = narrow_plan
+        .get(narrow_plan.root_tree())
+        .expect("rebuilt root tree in plan");
+    let exported_root_entries = parse_tree(
+        exported_root_obj.body(),
+        AcceptanceProfile::StrictCreate,
+        &parse_limits,
+    )
+    .expect("exported root tree parses");
+    assert_eq!(exported_root_entries.len(), root_entries.len());
+    for expected in &root_entries {
+        let actual = exported_root_entries
+            .iter()
+            .find(|e| e.name == expected.name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "sibling {} disappeared from exported root",
+                    String::from_utf8_lossy(&expected.name)
+                )
+            });
+        assert_eq!(actual.mode, expected.mode);
+        if expected.name == b"docs" {
+            assert_ne!(
+                actual.object_id, expected.object_id,
+                "docs tree must update"
+            );
+        } else {
+            assert_eq!(
+                actual.object_id,
+                expected.object_id,
+                "undisclosed sibling {} must keep its exact base OID",
+                String::from_utf8_lossy(&expected.name)
+            );
+        }
+    }
+
+    // 3. Even narrower read=[docs/agents], write=[docs/agents]: intermediate
+    // traversal ancestor `docs/` must ALSO preserve its undisclosed sibling
+    // `docs/readme.md` verbatim without reading `docs_readme`.
+    let mut nested_narrow = TreeCapability::new(
+        WorkspaceId::from_bytes([0x48; 16]),
+        repository_id(),
+        vec![path(b"docs/agents")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::Refuse);
+    source.clear_reads();
+    let nested_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut nested_narrow,
+            &overlay,
+            0,
+            &never_cancelled(),
+        )
+        .expect("nested narrow-read export preserves siblings at every ancestor level");
+    assert_eq!(
+        nested_plan, full_plan,
+        "nested narrow-read export must also match the full-scope export byte-for-byte"
+    );
+    assert!(
+        !source.was_read(&docs_readme),
+        "undisclosed intermediate sibling docs/readme.md must not be fetched"
+    );
+
+    // 4. Empty overlay under narrow read reproduces the exact base root OID.
+    let mut empty_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x49; 16]),
+        repository_id(),
+        vec![path(b"docs")],
+        vec![path(b"docs/agents")],
+    );
+    let empty_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut empty_cap,
+            &Overlay::new(),
+            0,
+            &never_cancelled(),
+        )
+        .expect("empty overlay under narrow read exports");
+    assert_eq!(
+        empty_plan.root_tree(),
+        &root,
+        "empty overlay under narrow read must reproduce the exact base root OID"
+    );
+
+    // 5. Deleting the only file in docs/agents removes docs/agents while keeping
+    // undisclosed docs/readme.md and all undisclosed top-level siblings intact.
+    let mut delete_overlay = Overlay::new();
+    delete_overlay.put(path(b"docs/agents/existing.md"), OverlayEntry::Whiteout);
+    let mut delete_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4a; 16]),
+        repository_id(),
+        vec![path(b"docs/agents")],
+        vec![path(b"docs/agents")],
+    );
+    let delete_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut delete_cap,
+            &delete_overlay,
+            0,
+            &never_cancelled(),
+        )
+        .expect("deleting edited directory preserves undisclosed siblings");
+    let del_root = parse_tree(
+        delete_plan.get(delete_plan.root_tree()).unwrap().body(),
+        AcceptanceProfile::StrictCreate,
+        &parse_limits,
+    )
+    .unwrap();
+    assert_eq!(del_root.len(), root_entries.len());
+    let del_docs_entry = del_root.iter().find(|e| e.name == b"docs").unwrap();
+    let del_docs_oid = {
+        let mut hex = String::with_capacity(del_docs_entry.object_id.len() * 2);
+        use std::fmt::Write as _;
+        for byte in &del_docs_entry.object_id {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        A::parse_hex(&hex).expect("valid docs oid")
+    };
+    let del_docs_entries = parse_tree(
+        delete_plan.get(&del_docs_oid).unwrap().body(),
+        AcceptanceProfile::StrictCreate,
+        &parse_limits,
+    )
+    .unwrap();
+    assert_eq!(
+        del_docs_entries,
+        vec![entry_of(b"100644", b"readme.md", &docs_readme)],
+        "emptying docs/agents must remove agents while retaining undisclosed docs/readme.md"
+    );
+
+    // 6. Planted negative: an overlay attempting to delete or modify an
+    // undisclosed sibling (or a readable-but-unwritable path) is refused.
+    let mut unauthorized_whiteout = Overlay::new();
+    unauthorized_whiteout.put(path(b"README.md"), OverlayEntry::Whiteout);
+    let mut attack_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4b; 16]),
+        repository_id(),
+        vec![path(b"docs")],
+        vec![path(b"docs/agents")],
+    );
+    let refused_undisclosed = planner.plan(
+        &view,
+        &source,
+        &mut attack_cap,
+        &unauthorized_whiteout,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_undisclosed, Err(ExportRefusal::Base(ref msg)) if msg.contains("outside scope")),
+        "whiteout on undisclosed sibling must be refused; got {refused_undisclosed:?}"
+    );
+
+    let mut unauthorized_readonly_write = Overlay::new();
+    let bad_body = unauthorized_readonly_write.intern(b"tampered\n".to_vec());
+    unauthorized_readonly_write.put(
+        path(b"docs/readme.md"),
+        OverlayEntry::File {
+            content: fgit_treefs::overlay::ContentRef::Overlay(bad_body),
+            mode: FileMode::Regular,
+            class: EntryClass::Content,
+        },
+    );
+    let refused_readonly = planner.plan(
+        &view,
+        &source,
+        &mut attack_cap,
+        &unauthorized_readonly_write,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_readonly, Err(ExportRefusal::Base(ref msg)) if msg.contains("write outside scope")),
+        "write outside write scope must be refused; got {refused_readonly:?}"
+    );
+}
+
+#[test]
+fn narrow_read_export_preserves_undisclosed_siblings_for_sha1_and_sha256() {
+    check_narrow_read_export_preserves_undisclosed_siblings::<Sha1>();
+    check_narrow_read_export_preserves_undisclosed_siblings::<fgit_crypto::Sha256>();
+}

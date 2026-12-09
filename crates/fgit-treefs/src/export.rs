@@ -353,6 +353,13 @@ impl ExportPlanner {
             if cancelled() {
                 return Err(ExportRefusal::Cancelled);
             }
+            // Refuse any overlay entry outside the capability's authorized
+            // write (and read) scope before allocating blobs or rebuilding
+            // trees, so narrow-read export cannot delete or overwrite
+            // undisclosed siblings via an unauthorized overlay entry.
+            capability
+                .authorize_write(path, now)
+                .map_err(|error| ExportRefusal::Base(BaseError::Capability(error).to_string()))?;
             match entry {
                 OverlayEntry::Conflict { .. } => {
                     return Err(ExportRefusal::UnresolvedConflict { path: path.clone() });
@@ -482,10 +489,12 @@ impl ExportPlanner {
         admitted_bytes: &mut usize,
         now: u64,
     ) -> Result<Option<GitOid<A>>, ExportRefusal> {
-        // Start from what the base holds here. A directory absent from the base
-        // is a new directory, not an error.
+        // Start from what the base holds here, carrying through untouched
+        // siblings outside the capability's read scope by their exact base
+        // (mode, name, OID) without fetching or descending into them. A
+        // directory absent from the base is a new directory, not an error.
         let mut level: BTreeMap<Vec<u8>, Resolved<A>> = BTreeMap::new();
-        match base.list(source, capability, directory, now) {
+        match base.list_for_export(source, capability, directory, now) {
             Ok(entries) => {
                 for (name, entry) in entries {
                     level.insert(name, resolved_from_base(&entry));

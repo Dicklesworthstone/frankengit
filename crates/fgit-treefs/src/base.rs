@@ -487,7 +487,26 @@ impl<A: GitHashAlgorithm> BaseView<A> {
         directory: Option<&TreePath>,
         now: u64,
     ) -> Result<DirectoryListing<A>, BaseError> {
-        self.list_entries(source, capability, directory, now, false)
+        self.list_entries(source, capability, directory, now, false, false)
+            .map(|listing| listing.entries)
+    }
+
+    /// Lists immediate children of `directory` (or the root for `None`) so
+    /// [`crate::export::ExportPlanner`] can rebuild ancestor trees without
+    /// silently deleting untouched siblings outside the capability's read scope.
+    ///
+    /// Undisclosed siblings are classified purely from the already-authorized
+    /// parent tree body (exact mode, name, and base OID) and are never fetched
+    /// or descended into. Public callers continue to use [`Self::list`] or
+    /// [`Self::list_read_only`], which filter out undisclosed entries.
+    pub(crate) fn list_for_export<S: ObjectSource<A>>(
+        &self,
+        source: &S,
+        capability: &mut TreeCapability,
+        directory: Option<&TreePath>,
+        now: u64,
+    ) -> Result<DirectoryListing<A>, BaseError> {
+        self.list_entries(source, capability, directory, now, false, true)
             .map(|listing| listing.entries)
     }
 
@@ -512,7 +531,7 @@ impl<A: GitHashAlgorithm> BaseView<A> {
         directory: Option<&TreePath>,
         now: u64,
     ) -> Result<ReadOnlyDirectoryListing<A>, BaseError> {
-        self.list_entries(source, capability, directory, now, true)
+        self.list_entries(source, capability, directory, now, true, false)
     }
 
     fn list_entries<S: ObjectSource<A>>(
@@ -522,6 +541,7 @@ impl<A: GitHashAlgorithm> BaseView<A> {
         directory: Option<&TreePath>,
         now: u64,
         skip_unrepresentable: bool,
+        include_undisclosed_siblings: bool,
     ) -> Result<ReadOnlyDirectoryListing<A>, BaseError> {
         // Directory resolution rechecks this too, but the root arm has no
         // resolving path and must never skip the repository boundary.
@@ -581,6 +601,13 @@ impl<A: GitHashAlgorithm> BaseView<A> {
                 Err(refusal) => return Err(BaseError::Path(refusal)),
             };
             if !capability.admits_disclosure(&child) {
+                if include_undisclosed_siblings {
+                    // Carry untouched out-of-scope siblings through by their
+                    // exact base entry (mode, name, OID) so narrow-read export
+                    // never proposes deleting them. Their payloads and subtrees
+                    // are never fetched or descended into.
+                    out.push((entry.name.clone(), classify(&entry)?));
+                }
                 continue;
             }
             let classified = classify(&entry)?;
