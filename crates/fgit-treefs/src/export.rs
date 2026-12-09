@@ -367,9 +367,6 @@ impl ExportPlanner {
                 OverlayEntry::File {
                     content: ContentRef::Overlay(_),
                     ..
-                }
-                | OverlayEntry::Symlink {
-                    target: ContentRef::Overlay(_),
                 } => {
                     let body = overlay
                         .body(entry)
@@ -377,13 +374,59 @@ impl ExportPlanner {
                     let object = ExportedObject::<A>::new(GitObjectKind::Blob, body.to_vec());
                     admit_object(&mut objects, &mut admitted_bytes, &self.limits, object)?;
                 }
-                OverlayEntry::File {
-                    content: ContentRef::Base { .. },
-                    ..
+                OverlayEntry::Symlink {
+                    target: ContentRef::Overlay(_),
+                } => {
+                    capability.check_symlink(path).map_err(|error| {
+                        ExportRefusal::Base(BaseError::Capability(error).to_string())
+                    })?;
+                    let body = overlay
+                        .body(entry)
+                        .ok_or_else(|| ExportRefusal::MissingBody { path: path.clone() })?;
+                    let object = ExportedObject::<A>::new(GitObjectKind::Blob, body.to_vec());
+                    admit_object(&mut objects, &mut admitted_bytes, &self.limits, object)?;
                 }
-                | OverlayEntry::Symlink {
-                    target: ContentRef::Base { .. },
-                } => reused += 1,
+                OverlayEntry::File {
+                    content: ContentRef::Base { oid, from },
+                    ..
+                } => {
+                    // Carrying a base blob by reference requires read authority
+                    // over `from` AND verification that `from` in the base tree
+                    // actually resolves to a file with the claimed OID, so an
+                    // overlay cannot exfiltrate an undisclosed blob by path or
+                    // by forging an OID under an in-scope source path.
+                    let expected_oid = oid_from_native::<A>(oid)?;
+                    match base.resolve(source, capability, from, now)? {
+                        BaseEntry::File {
+                            oid: actual_oid, ..
+                        } if actual_oid == expected_oid => {
+                            reused += 1;
+                        }
+                        _ => {
+                            return Err(ExportRefusal::Base(format!(
+                                "carried base file at {path} does not match base entry at {from}"
+                            )));
+                        }
+                    }
+                }
+                OverlayEntry::Symlink {
+                    target: ContentRef::Base { oid, from },
+                } => {
+                    capability.check_symlink(path).map_err(|error| {
+                        ExportRefusal::Base(BaseError::Capability(error).to_string())
+                    })?;
+                    let expected_oid = oid_from_native::<A>(oid)?;
+                    match base.resolve(source, capability, from, now)? {
+                        BaseEntry::Symlink { oid: actual_oid } if actual_oid == expected_oid => {
+                            reused += 1;
+                        }
+                        _ => {
+                            return Err(ExportRefusal::Base(format!(
+                                "carried base symlink at {path} does not match base entry at {from}"
+                            )));
+                        }
+                    }
+                }
                 OverlayEntry::Directory
                 | OverlayEntry::Whiteout
                 | OverlayEntry::Submodule { .. } => {}

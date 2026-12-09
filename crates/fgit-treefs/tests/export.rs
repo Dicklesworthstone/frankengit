@@ -1975,6 +1975,135 @@ fn check_narrow_read_export_preserves_undisclosed_siblings<A: fgit_crypto::GitHa
         matches!(refused_readonly, Err(ExportRefusal::Base(ref msg)) if msg.contains("write outside scope")),
         "write outside write scope must be refused; got {refused_readonly:?}"
     );
+
+    // 7. Planted negatives for base-carried cross-scope copy and SymlinkPolicy::Refuse:
+    // (a) Carrying an undisclosed base blob by reference into a writable path
+    // must be refused (read outside scope on `from`).
+    let mut exfil_overlay = Overlay::new();
+    exfil_overlay.put(
+        path(b"docs/agents/exfil.md"),
+        OverlayEntry::File {
+            content: fgit_treefs::overlay::ContentRef::Base {
+                oid: readme.digest_bytes().to_vec(),
+                from: path(b"README.md"),
+            },
+            mode: FileMode::Regular,
+            class: EntryClass::Content,
+        },
+    );
+    let refused_exfil = planner.plan(
+        &view,
+        &source,
+        &mut attack_cap,
+        &exfil_overlay,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_exfil, Err(ExportRefusal::Base(ref msg)) if msg.contains("read outside scope")),
+        "carrying an undisclosed base file by reference must be refused; got {refused_exfil:?}"
+    );
+
+    // (b) Forging an undisclosed OID while naming an in-scope source path must
+    // also be refused, while carrying the true OID of `docs/readme.md` succeeds.
+    let mut forged_oid_overlay = Overlay::new();
+    forged_oid_overlay.put(
+        path(b"docs/agents/forged.md"),
+        OverlayEntry::File {
+            content: fgit_treefs::overlay::ContentRef::Base {
+                oid: readme.digest_bytes().to_vec(),
+                from: path(b"docs/readme.md"),
+            },
+            mode: FileMode::Regular,
+            class: EntryClass::Content,
+        },
+    );
+    let refused_forged = planner.plan(
+        &view,
+        &source,
+        &mut attack_cap,
+        &forged_oid_overlay,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_forged, Err(ExportRefusal::Base(ref msg)) if msg.contains("does not match base entry")),
+        "forging an undisclosed OID under an in-scope source path must be refused; got {refused_forged:?}"
+    );
+
+    let mut legitimate_carry_overlay = Overlay::new();
+    legitimate_carry_overlay.put(
+        path(b"docs/agents/copied-readme.md"),
+        OverlayEntry::File {
+            content: fgit_treefs::overlay::ContentRef::Base {
+                oid: docs_readme.digest_bytes().to_vec(),
+                from: path(b"docs/readme.md"),
+            },
+            mode: FileMode::Regular,
+            class: EntryClass::Content,
+        },
+    );
+    let carried_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut attack_cap,
+            &legitimate_carry_overlay,
+            0,
+            &never_cancelled(),
+        )
+        .expect("carrying an in-scope base file with its true OID must succeed");
+    assert_eq!(carried_plan.reused_base_objects(), 1);
+
+    // (c) Staging a new symlink under SymlinkPolicy::Refuse must be refused,
+    // while the near-identical SymlinkPolicy::DataOnly capability succeeds.
+    let mut symlink_overlay = Overlay::new();
+    let link_target = symlink_overlay.intern(b"../readme.md".to_vec());
+    symlink_overlay.put(
+        path(b"docs/agents/link"),
+        OverlayEntry::Symlink {
+            target: fgit_treefs::overlay::ContentRef::Overlay(link_target),
+        },
+    );
+    let mut refuse_symlink_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4c; 16]),
+        repository_id(),
+        vec![path(b"docs")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::Refuse);
+    let refused_symlink = planner.plan(
+        &view,
+        &source,
+        &mut refuse_symlink_cap,
+        &symlink_overlay,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_symlink, Err(ExportRefusal::Base(ref msg)) if msg.contains("symlink refused")),
+        "staging a symlink under SymlinkPolicy::Refuse must be refused; got {refused_symlink:?}"
+    );
+    let mut allow_symlink_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4d; 16]),
+        repository_id(),
+        vec![path(b"docs")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::DataOnly);
+    assert!(
+        planner
+            .plan(
+                &view,
+                &source,
+                &mut allow_symlink_cap,
+                &symlink_overlay,
+                0,
+                &never_cancelled(),
+            )
+            .is_ok(),
+        "staging the identical symlink under SymlinkPolicy::DataOnly must succeed"
+    );
 }
 
 #[test]
