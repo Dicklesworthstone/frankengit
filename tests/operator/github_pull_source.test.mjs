@@ -101,6 +101,13 @@ test('walks every page independently for discussion, reviews and inline comments
   for(const k of ['discussion','reviews','inline']){assert.equal(r.capture.pulls[0][k].length,101);assert.equal(f.calls.filter(c=>c.kind===k&&c.page===2).length,2);}
   assert.equal(f.calls.length,20);
 });
+test('captures pulls from REST 2026-03-10, which omits merge_commit_sha, in the same canonical shape',async t=>{
+  const reference=await githubPeer(t),expected=await captureGithubPulls(reference.options);
+  const f=await githubPeer(t,{alter:s=>{if(s.kind==='pull'){delete s.value.merge_commit_sha;delete s.value.assignee;}}});
+  const r=await captureGithubPulls(f.options);
+  assert(r.bytes.equals(expected.bytes));assert.equal(r.sha256,expected.sha256);
+  assert.equal(r.capture.pulls[0].pull.merge_commit_sha,null);assert.deepEqual(parseGithubPullCapture(r.bytes),r.capture);
+});
 for(const [name,alter] of [
   ['fork deleted',s=>{if(s.kind==='pull')s.value.head.repo=null;}],
   ['draft',s=>{if(s.kind==='pull')s.value.draft=true;}],
@@ -120,6 +127,7 @@ for(const [name,alter] of [
   ['pending review',s=>{if(s.kind==='reviews')s.value[0].state='PENDING';}],
   ['unknown review state',s=>{if(s.kind==='reviews')s.value[0].state='TRUSTED';}],
   ['wrong Git domain',s=>{if(s.kind==='pull')s.value.head.sha='a'.repeat(64);}],
+  ['empty merge commit',s=>{if(s.kind==='pull')s.value.merge_commit_sha='';}],
   ['unknown review side',s=>{if(s.kind==='inline')s.value[0].side='MIDDLE';}],
   ['omitted comments',s=>{if(s.kind==='discussion')s.value=[];}],
   ['duplicate reviews',s=>{if(s.kind==='reviews')s.value.push(s.value[0]);}],

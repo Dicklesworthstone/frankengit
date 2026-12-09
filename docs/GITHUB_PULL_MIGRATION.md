@@ -50,6 +50,10 @@ count indicates more records. Each probe spends the same request, byte and time
 budgets as the original read. Review IDs, reply IDs and inline comments’ parent
 review IDs retain their exact decimal values through capture and import.
 Source reads use the existing API version and source HTTP/byte/deadline limits.
+That version (`2026-03-10`) omits `merge_commit_sha` from pull objects. Capture
+records an absent field as `null`, so both response shapes yield the same
+canonical capture bytes; a value that is present is still validated as an
+object ID, and an empty string refuses.
 Attachment downloads and fork traversal remain outside capture.
 
 ### Bounded source retries

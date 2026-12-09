@@ -52,6 +52,8 @@ function labels(raw) {
 function coordinate(v) {
   object(v);return {label:v.label===null?null:text(v.label,2048,true),ref:text(v.ref,1024,true),sha:oid(v.sha),repo:v.repo===null?null:source(v.repo)};
 }
+// REST version 2026-03-10 (API_VERSION) no longer returns merge_commit_sha on pull objects. An absent
+// field is recorded as null, so a capture keeps one canonical shape; a present value is still checked.
 function metadata(raw,selected,number) {
   object(raw);const repository=selected.full_name;
   if(raw.number!==number||!['open','closed'].includes(raw.state)||
@@ -69,7 +71,7 @@ function metadata(raw,selected,number) {
   return {id:id(raw.id),number,html_url:link(raw.html_url,repository,number),title:text(raw.title,1024,true),
     body:raw.body===null?null:text(raw.body,256*1024),state:raw.state,draft:raw.draft,merged:raw.merged,locked:raw.locked,
     user:actor(raw.user),merged_by:actor(raw.merged_by),created_at:created,updated_at:updated,closed_at:closed,merged_at:merged,
-    merge_commit_sha:oid(raw.merge_commit_sha,true),base,head,labels:labels(raw.labels),assignees,milestone,
+    merge_commit_sha:Object.hasOwn(raw,'merge_commit_sha')?oid(raw.merge_commit_sha,true):null,base,head,labels:labels(raw.labels),assignees,milestone,
     comments:pullSourceNumber(raw.comments,0,L.records),review_comments:pullSourceNumber(raw.review_comments,0,L.records)};
 }
 function discussion(raw,repository,number) {
