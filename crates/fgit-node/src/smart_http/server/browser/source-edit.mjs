@@ -4,7 +4,7 @@ import { Transport, fail, keys, record, copy, integer, opaque, hex, unhex, utf8,
   binding, pinned, oid, reference, form, branch, format, text, principal } from './pulls-core.mjs';
 import { makeBoundary, digest } from './pulls-candidate.mjs';
 import { recovery, base64, fromBase64, receiptScope, RECEIPT_LIMIT } from './pulls-actions.mjs';
-import { FILE_LIMIT, PATCH_LIMIT, INPUT_LIMIT, EDIT_LIMIT, fileBytes, sourcePath, fullFilePatch, createSourceTextMerger } from './source-edit-patch.mjs';
+import { FILE_LIMIT, PATCH_LIMIT, INPUT_LIMIT, EDIT_LIMIT, fileBytes, fileMode, sourcePath, fullFilePatch, createSourceTextMerger } from './source-edit-patch.mjs';
 import { coordinates, commitMetadata, matchReference, objectHash, sourceUpload, prepared,
   inspected, publication, retryKey, editManifest, PREPARE_LIMIT } from './source-edit-protocol.mjs';
 
@@ -355,18 +355,30 @@ export class SourceEditClient {
     if (this.#busy || !plan || typeof id !== 'string' || id !== plan.id) fail('No matching stable draft refresh preview.');
     this.#check(plan.serial, plan.epoch);
     if (!Array.isArray(resolutions) || resolutions.length > EDIT_LIMIT) fail('Invalid draft conflict choices.');
-    const conflicts = new Set(plan.preview.entries.filter(entry => entry.status === 'conflict').map(entry => entry.key)), choices = new Map();
+    const conflicts = new Map(plan.preview.entries.filter(entry => entry.status === 'conflict').map(entry => [entry.key, entry]));
+    const choices = new Map();
+    let manualBytes = 0;
     for (const resolution of resolutions) {
-      keys(resolution, ['key', 'choice']);
-      if (!conflicts.has(resolution.key) || choices.has(resolution.key) || !['local', 'selected'].includes(resolution.choice)) fail('A conflict choice is duplicate, unknown or unsupported.');
-      choices.set(resolution.key, resolution.choice);
+      keys(resolution, resolution?.choice === 'file' ? ['key', 'choice', 'mode', 'bytes'] : ['key', 'choice']);
+      const entry = conflicts.get(resolution.key);
+      if (!entry || choices.has(resolution.key)) fail('A conflict choice is duplicate or unknown.');
+      if (resolution.choice === 'file') {
+        if (entry.kind !== 'file') fail('A rename conflict requires one whole-move choice.');
+        const mode = fileMode(resolution.mode), bytes = fileBytes(resolution.bytes, true);
+        manualBytes += bytes.length;
+        if (manualBytes > INPUT_LIMIT) fail('Manual resolutions exceed the combined byte budget.');
+        choices.set(entry.key, [{ mode, bytes }]);
+      } else {
+        if (!['local', 'selected'].includes(resolution.choice)) fail('Unsupported draft conflict choice.');
+        choices.set(entry.key, entry.paths.map(path => path[resolution.choice]));
+      }
     }
     if (choices.size !== conflicts.size) fail('Resolve every draft conflict before adopting the refresh.');
     const edits = [], renames = [];
     for (const entry of plan.preview.entries) {
       const effects = [];
       for (const [i, path] of entry.paths.entries()) {
-        const after = entry.status === 'conflict' ? path[choices.get(entry.key)] : entry.results[i].image;
+        const after = entry.status === 'conflict' ? choices.get(entry.key)[i] : entry.results[i].image;
         if (!sameImage(path.selected, after)) effects.push({ path_hex: path.path_hex, before: path.selected, after });
       }
       edits.push(...effects);

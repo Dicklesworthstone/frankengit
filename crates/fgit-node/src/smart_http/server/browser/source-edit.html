@@ -72,7 +72,7 @@
 <section aria-labelledby="refresh-heading"><h2 id="refresh-heading">Refresh a draft after the branch moves</h2>
 <p>Compare the current queued draft or selected saved draft with the latest tip of its same branch. The preview reads current file bytes and verifies absent paths without changing the active draft. Queue unfinished file work first. Saved original images describe your local edits; they do not prove historical repository state or grant write permission.</p>
 <label><input id="refresh-merge-text" type="checkbox"> Merge nonoverlapping text changes with the bounded line merge</label>
-<p>Without this option, differing content changes on both sides require your choice. Text merging preserves exact line bytes and refuses overlapping changes or work beyond its fixed limits. Binary changes and rename conflicts remain explicit choices. A rename is resolved as one complete move, including both endpoints.</p>
+<p>For a file conflict, keep either version, write a combined text result, or upload exact replacement bytes. Review its bytes and file mode before adopting the refreshed draft. For a rename, choose one result for both endpoints.</p>
 <button id="preview-draft-refresh" type="button">Preview refresh of current draft</button>
 <button id="preview-saved-refresh" type="button">Preview refresh of saved draft</button>
 <div id="refresh-preview"></div>

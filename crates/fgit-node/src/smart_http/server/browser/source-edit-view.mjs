@@ -2,7 +2,7 @@
 // text nodes only; credentials and drafts never enter URL or persistent storage.
 import { SourceEditClient, DRAFT_LIMIT } from './source-edit.mjs';
 import { utf8, hex, unhex, decimal, text } from './pulls-core.mjs';
-import { FILE_LIMIT, PATCH_LIMIT, EDIT_LIMIT, sourcePath, fileBytes, fullFilePatch, renameEdits } from './source-edit-patch.mjs';
+import { FILE_LIMIT, PATCH_LIMIT, INPUT_LIMIT, EDIT_LIMIT, sourcePath, fileBytes, fullFilePatch, renameEdits } from './source-edit-patch.mjs';
 import { RECEIPT_LIMIT } from './pulls-actions.mjs';
 import { uploadLfsPointer } from './source-edit-lfs.mjs';
 export function editorBytes(value, original, dirty, endings) {
@@ -61,7 +61,7 @@ export function mountSourceEditor(doc, options = {}) {
     'candidate','stage','confirm-send','send','recover','discard','save-receipt','restore-file','restore-receipt','pending','status'].map(id => [id, byId(id)]));
   let edits = new Map(), renames = new Map(), loaded = null, replacement = null, replacementFile = null, revision = 0, textDirty = false, busy = false, importing = false, viewMode = 'text';
   let refresh = null, refreshSource = null, refreshChoices = new Map(), refreshWidgets = new Map();
-  let refreshing = false, refreshCancelled = false;
+  let refreshing = false, refreshCancelled = false, cancelResolutionRead = null;
   let lfsUpload = null;
   const urls = options.urls ?? globalThis.URL, timers = options.timers ?? globalThis, downloads = new Map();
   function releaseDownloads() {
@@ -158,9 +158,9 @@ export function mountSourceEditor(doc, options = {}) {
     controls['preview-draft-refresh'].disabled = busy || !connected || !!pending || !client.selection;
     controls['preview-saved-refresh'].disabled = busy || !connected || !!pending;
     controls['adopt-draft-refresh'].disabled = busy || !connected || !!pending || !refresh || refreshChoices.size !== refresh.conflicts;
-    controls['discard-draft-refresh'].disabled = !connected || !!pending || (refreshing ? refreshCancelled : busy || !refresh);
-    controls['discard-draft-refresh'].textContent = refreshing ? 'Cancel refresh read' : 'Discard refresh preview';
-    for (const control of refreshWidgets.values()) control.disabled = busy || !connected || !!pending;
+    controls['discard-draft-refresh'].disabled = !connected || !!pending || (refreshing ? refreshCancelled : !cancelResolutionRead && (busy || !refresh));
+    controls['discard-draft-refresh'].textContent = refreshing ? 'Cancel refresh read' : cancelResolutionRead ? 'Cancel resolution read' : 'Discard refresh preview';
+    for (const fieldset of refreshWidgets.values()) fieldset.disabled = busy || !connected || !!pending;
     controls.send.disabled = busy || !connected || !pending;
     controls.recover.disabled = busy || !client.connected || !pending;
     controls.discard.disabled = recovering || busy || !pending || pending.sent || pending.exported;
@@ -222,6 +222,86 @@ export function mountSourceEditor(doc, options = {}) {
     }
     return section;
   }
+  function selectOptions(node, choices) {
+    for (const [value, caption] of choices) {
+      const option = element('option', caption); option.value = value; node.append(option);
+    }
+    node.value = '';
+  }
+  function conflictControls(proposal, unit) {
+    const fieldset = element('fieldset'), select = element('select'), fields = element('div');
+    const labelNode = element('label', 'Conflict result '); labelNode.append(select);
+    fieldset.append(element('legend', 'Resolve ' + label(unit.key)), labelNode, fields);
+    const options = [['', 'Choose a result'], ['local', 'Keep my draft'], ['selected', 'Use current branch']];
+    if (unit.kind === 'file') options.push(['text', 'Write resolved text'], ['upload', 'Upload resolved file bytes']);
+    selectOptions(select, options);
+    refreshWidgets.set(unit.key, fieldset);
+    const current = () => client.connected && !client.recoveryOnly && !client.pending &&
+      refresh?.id === proposal.id && refreshWidgets.get(unit.key) === fieldset;
+    let version = 0;
+    select.addEventListener('change', () => {
+      if (busy || !current()) return;
+      version++; fields.replaceChildren(); refreshChoices.delete(unit.key);
+      const type = select.value;
+      if (type === 'local' || type === 'selected') refreshChoices.set(unit.key, { key: unit.key, choice: type });
+      else if (unit.kind === 'file' && ['text', 'upload'].includes(type)) manualFile(type);
+      else select.value = '';
+      render();
+    });
+    function manualFile(type) {
+      const generation = version, active = () => current() && generation === version && select.value === type;
+      const field = (caption, tag) => {
+        const labelNode = element('label', caption + ' '), node = element(tag);
+        labelNode.append(node); fields.append(labelNode); return node;
+      };
+      const mode = field('Resolved file mode', 'select');
+      selectOptions(mode, [['', 'Choose mode'], ['100644', 'Regular file'], ['100755', 'Executable file']]);
+      const input = field(type === 'text' ? 'Resolved UTF-8 text' : 'Resolved file (up to 256 KiB)', type === 'text' ? 'textarea' : 'input');
+      let endings;
+      if (type === 'text') {
+        const local = unit.paths[0].local;
+        input.maxLength = FILE_LIMIT; input.value = local ? editableText(local.bytes) ?? '' : '';
+        endings = field('Resolved text line endings', 'select');
+        selectOptions(endings, [['', 'Choose line endings'], ['lf', 'LF'], ['crlf', 'CRLF']]);
+      } else input.type = 'file';
+      const review = element('button', 'Review resolved file'), result = element('div');
+      review.type = 'button'; fields.append(review, result);
+      function invalidate() {
+        if (!active()) return;
+        refreshChoices.delete(unit.key); result.replaceChildren(); render();
+      }
+      mode.addEventListener('change', invalidate); endings?.addEventListener('change', invalidate);
+      input.addEventListener(type === 'text' ? 'input' : 'change', invalidate);
+      review.addEventListener('click', () => perform(async () => {
+        if (!active()) return;
+        invalidate();
+        const rawMode = mode.value;
+        if (!['100644', '100755'].includes(rawMode)) throw new Error('Choose the resolved file mode.');
+        let available = INPUT_LIMIT;
+        for (const choice of refreshChoices.values()) available -= choice.bytes?.length ?? 0;
+        let bytes;
+        if (type === 'text') bytes = editorBytes(input.value, null, true, endings.value);
+        else {
+          const file = input.files?.[0]; let cancelled = false;
+          cancelResolutionRead = () => { cancelled = true; cancelResolutionRead = null; render(); };
+          render();
+          try {
+            bytes = await chosenBytes(file, Math.min(FILE_LIMIT, available),
+              () => !cancelled && active() && mode.value === rawMode && input.files?.[0] === file);
+          } catch (error) {
+            if (cancelled) throw new Error('Resolution read cancelled. Choose a file to review again.');
+            throw error;
+          } finally { cancelResolutionRead = null; }
+        }
+        if (bytes.length > available) throw new Error('Manual resolutions exceed the combined byte budget.');
+        const image = { mode: Number.parseInt(rawMode, 8), bytes };
+        result.append(refreshImage('Reviewed file result', image));
+        refreshChoices.set(unit.key, { key: unit.key, choice: 'file', ...image });
+        status('Resolved file ready. Inspect its bytes and mode before adopting the refresh.');
+      }));
+    }
+    return fieldset;
+  }
   function showRefresh(proposal, source) {
     clearRefreshView(); refresh = proposal; refreshSource = source;
     const panel = controls['refresh-preview'];
@@ -247,19 +327,8 @@ export function mountSourceEditor(doc, options = {}) {
       if (unit.status === 'conflict') {
         section.append(element('p', unit.kind === 'rename'
           ? 'Choose one result for the complete move. Keeping your draft applies both endpoints; using the current branch keeps both current paths.'
-          : 'Keep your draft image or deletion, or use the current branch image. Your choice applies only when you adopt this review.'));
-        const labelNode = element('label', 'Conflict result '), select = element('select');
-        for (const [value, caption] of [['', 'Choose a result'], ['local', 'Keep my draft'], ['selected', 'Use current branch']]) {
-          const option = element('option', caption); option.value = value; select.append(option);
-        }
-        select.value = ''; refreshWidgets.set(unit.key, select); labelNode.append(select); section.append(labelNode);
-        select.addEventListener('change', () => {
-          if (busy || !client.connected || client.recoveryOnly || client.pending || refresh?.id !== proposal.id || refreshWidgets.get(unit.key) !== select) return;
-          if (select.value === '') refreshChoices.delete(unit.key);
-          else if (['local','selected'].includes(select.value)) refreshChoices.set(unit.key, select.value);
-          else { select.value = ''; refreshChoices.delete(unit.key); status('Choose an explicit draft or current-branch result.'); }
-          render();
-        });
+          : 'Choose an existing result, write resolved text, or upload exact file bytes. Review a replacement before adopting it.'));
+        section.append(conflictControls(proposal, unit));
       } else {
         for (const result of unit.results ?? []) section.append(refreshImage(`Reviewed result ${label(result.path_hex)}`, result.image));
       }
@@ -607,11 +676,12 @@ export function mountSourceEditor(doc, options = {}) {
     if (!client.connected || client.pending || !refresh) throw new Error('Review a current draft refresh before adopting it.');
     if (refreshChoices.size !== refresh.conflicts) throw new Error('Choose an explicit result for every conflict before adopting the refreshed draft.');
     if (refreshSource === 'saved' && !replaceDraft('Adopting this saved draft refresh', true)) return;
-    const restored = client.acceptDraftRefresh(refresh.id, [...refreshChoices].map(([key, choice]) => ({ key, choice })));
+    const restored = client.acceptDraftRefresh(refresh.id, [...refreshChoices.values()]);
     installDraft(restored);
     status(`Reviewed refresh adopted: ${edits.size} changed paths queued at the displayed current branch base. Review the metadata, then prepare and inspect a fresh native candidate. Nothing was published.`);
   }));
   controls['discard-draft-refresh'].addEventListener('click', () => {
+    if (cancelResolutionRead) { cancelResolutionRead(); status('Cancelling resolution read. Waiting for the file read to finish.'); return; }
     if (refreshing && client.connected && !client.recoveryOnly && !client.pending && !refreshCancelled) {
       refreshCancelled = true; changed();
       status('Cancelling refresh. Your original draft is retained; waiting for the active read to finish.'); render(); return;

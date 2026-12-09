@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SourceEditClient, IMPORT_PAGE } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit.mjs';
-import { fullFilePatch, INPUT_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit-patch.mjs';
+import { fullFilePatch, FILE_LIMIT, INPUT_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit-patch.mjs';
 import { fixture, entry, bytes, hex, pathHex, hash, token, href, crypto } from './source-import-fixtures.mjs';
 import { fixture as publicationFixture, metadata as commitMetadata, decodeUpload } from './source-edit-fixtures.mjs';
 
@@ -161,6 +161,7 @@ for (const [name, source, destination] of [
   assert.equal(preview.entries.length, 1); assert.equal(row.kind, 'rename'); assert.equal(row.status, 'conflict'); assert.equal(preview.conflicts, 1);
   assert.deepEqual(new Set(row.paths.map(path => path.path_hex)), new Set([pathHex('old'), pathHex('new')]));
   const previous = savedState(h.c); assert.throws(() => h.c.acceptDraftRefresh(preview.id, [choice('new', selectedChoice)]));
+  assert.throws(() => h.c.acceptDraftRefresh(preview.id, [{ ...choice('old', 'file'), ...image('one endpoint') }]), /whole-move/);
   assert.deepEqual(savedState(h.c), previous);
   const result = h.c.acceptDraftRefresh(preview.id, [choice('old', selectedChoice)]), expected = [];
   if (selectedChoice === 'local') {
@@ -199,9 +200,36 @@ test('conflict choices cannot grow the complete resulting patch beyond its budge
   const encoded = h.c.exportDraft(draft(originals.map(e => ({ path_hex: e.path_hex, before: image(base), after: image(local) })))); h.useCurrent();
   const preview = await h.c.previewDraftRefresh(encoded), previous = savedState(h.c); assert.equal(preview.conflicts, 6);
   assert.throws(() => h.c.acceptDraftRefresh(preview.id, preview.entries.map(row => ({ key: row.key, choice: 'local' }))), /Encoded patch exceeds 1 MiB/);
+  assert.throws(() => h.c.acceptDraftRefresh(preview.id, preview.entries.map(row =>
+    ({ key: row.key, choice: 'file', ...image(local) }))), /Encoded patch exceeds 1 MiB/);
   assert.deepEqual(savedState(h.c), previous);
   const result = h.c.acceptDraftRefresh(preview.id, preview.entries.map(row => ({ key: row.key, choice: 'selected' })));
   assert.deepEqual(result.edits, []); assert.equal(result.selection.fields.expected_commit, h.next.commit);
+});
+test('manual file resolutions validate bytes and regular modes even if the result converges', async () => {
+  const h = await setup([], [entry('new', 'remote')]);
+  const encoded = h.c.exportDraft(draft([edit('new', null, image('local'))])); h.useCurrent();
+  const preview = await h.c.previewDraftRefresh(encoded), previous = savedState(h.c);
+  const key = pathHex('new'), valid = { key, choice: 'file', ...image('remote') };
+  for (const bad of [{ mode: 0o120000 }, { bytes: [0] }, { bytes: new Uint8Array(FILE_LIMIT + 1) },
+    { path_hex: key }, { key: 'ff' }, { choice: 'selected' }]) {
+    assert.throws(() => h.c.acceptDraftRefresh(preview.id, [{ ...valid, ...bad }]));
+    assert.deepEqual(savedState(h.c), previous);
+  }
+  assert.deepEqual(h.c.acceptDraftRefresh(preview.id, [valid]).edits, []);
+});
+test('manual resolution can recreate a deleted path as an empty executable or replace binary bytes exactly', async () => {
+  const h = await setup([entry('gone', 'old'), entry('bin', 'original')], [entry('bin', Uint8Array.of(0, 255))]);
+  const encoded = h.c.exportDraft(draft([edit('gone', image('old'), image('changed')), edit('bin', image('original'), null)])); h.useCurrent();
+  const preview = await h.c.previewDraftRefresh(encoded);
+  const custom = Uint8Array.of(255, 0, 13, 10, 128);
+  const result = h.c.acceptDraftRefresh(preview.id, [
+    { ...choice('gone', 'file'), ...image('', 0o100755) }, { ...choice('bin', 'file'), mode: 0o100644, bytes: custom },
+  ]);
+  custom.fill(0);
+  assert.deepEqual(result.edits, normalized([edit('gone', null, image('', 0o100755)),
+    edit('bin', image(Uint8Array.of(0, 255)), image(Uint8Array.of(255, 0, 13, 10, 128)))]));
+  assert.equal(result.selection.fields.expected_commit, h.next.commit);
 });
 test('individually bounded clean merges still obey the complete retained-image limit at adoption', async () => {
   const lines = (char, count) => `${char.repeat(127)}\n`.repeat(count);
@@ -338,6 +366,24 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: refreshed edits 
   assert.equal(candidate.fields.expected_commit, h.next.commit); assert.deepEqual(candidate.inspection.parents, [h.next.commit]);
   const pending = await h.c.stageApply(); assert.equal(pending.fields.expected_commit, h.next.commit);
   assert.equal(pending.fields.candidate_commit, candidate.fields.candidate_commit); assert.equal(h.calls.length, 2);
+});
+for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: a manual overlap resolution prepares the reviewed bytes and stages against the new parent`, async () => {
+  const h = await setup([entry('x', 'base')], [entry('x', 'remote')], algorithm);
+  const encoded = h.c.exportDraft(draft([edit('x', image('base'), image('local'))])); h.useCurrent();
+  const preview = await h.c.previewDraftRefresh(encoded, { mergeText: true });
+  const manual = { ...choice('x', 'file'), ...image('local + remote\r\nno final newline', 0o100755) };
+  const result = h.c.acceptDraftRefresh(preview.id, [manual]);
+  assert.deepEqual(result.edits, normalized([edit('x', image('remote'), image('local + remote\r\nno final newline', 0o100755))]));
+  await configurePublisher(h, result.edits, h.next); h.calls.length = 0;
+  const candidate = await h.c.prepareEdits(result.edits, commitMetadata);
+  assert.deepEqual(candidate.inspection.parents, [h.next.commit]);
+  const upload = decodeUpload(h.calls[0].request);
+  assert.equal(upload.command.get('expected_commit'), h.next.commit);
+  assert.deepEqual(upload.payload, fullFilePatch(result.edits, { allowBinary: true }).bytes);
+  const request = await h.c.stageApply();
+  assert.equal(request.fields.candidate_commit, candidate.fields.candidate_commit);
+  assert.equal(request.fields.expected_commit, h.next.commit);
+  assert.deepEqual(h.calls.map(call => call.endpoint), ['source/prepare', 'source/inspect']);
 });
 test('preview and failed reads preserve the original inspected candidate until explicit adoption', async () => {
   const h = await withCandidate(), previous = savedState(h.c); assert(previous.candidate); h.useCurrent();

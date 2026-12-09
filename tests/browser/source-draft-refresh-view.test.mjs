@@ -72,11 +72,60 @@ test('a raw-byte rename conflict resolves both endpoints as one unit and retains
   const s = await setup({ source }); await queued(s, { path: raw, kind: 'rename', destination, content: Uint8Array.of(0, 255) });
   source.move(); await preview(s); assert.equal(selects(s).length, 1, s.el('status').textContent);
   assert.match(s.el('refresh-preview').textContent, /complete move/); assert(s.el('refresh-preview').textContent.includes(raw)); assert(s.el('refresh-preview').textContent.includes(destination));
+  assert(!selects(s)[0].children.some(option => ['text', 'upload'].includes(option.value)));
+  await choose(s, 'upload'); assert(s.el('adopt-draft-refresh').disabled);
   await choose(s); await s.el('adopt-draft-refresh').fire(); assert.equal(s.app.queued.length, 2);
   assert.deepEqual(s.app.queued.find(e => e.path_hex === raw).before.bytes, bytes('upstream'));
   assert.deepEqual(s.app.queued.find(e => e.path_hex === destination).after.bytes, Uint8Array.of(0, 255));
   assert.equal(s.el('edits').children.length, 1); assert.match(s.el('edits').textContent, /Rename/);
   await s.el('edits').children[0].children.at(-1).fire(); assert.equal(s.app.queued.length, 0);
+});
+test('text conflict edits require review of the chosen mode and line endings before adoption', async () => {
+  const s = await conflict(), original = s.app.queued, panel = s.el('refresh-preview');
+  await choose(s, 'text');
+  const [, mode, endings] = selects(s), [input] = descendants(panel, 'textarea'), [review] = descendants(panel, 'button');
+  assert.equal(input.value, 'draft\n'); assert(s.el('adopt-draft-refresh').disabled);
+  await review.fire(); assert.match(s.el('status').textContent, /Choose the resolved file mode/);
+  mode.value = '100755'; await mode.fire('change'); await review.fire(); assert(s.el('adopt-draft-refresh').disabled);
+  endings.value = 'crlf'; await endings.fire('change');
+  input.value = 'local and upstream\nlast'; await input.fire('input'); await review.fire();
+  assert.match(panel.textContent, /Reviewed file result: 24 bytes; mode 100755/);
+  assert(!s.el('adopt-draft-refresh').disabled); assert.deepEqual(s.app.queued, original);
+  input.value += '!'; await input.fire('input'); assert(s.el('adopt-draft-refresh').disabled);
+  assert(!panel.textContent.includes('Reviewed file result')); await review.fire(); await s.el('adopt-draft-refresh').fire();
+  assert.deepEqual(s.app.queued[0].before.bytes, bytes('upstream\n'));
+  assert.deepEqual(s.app.queued[0].after, { bytes: bytes('local and upstream\r\nlast!'), mode: 0o100755 });
+  assert.equal(s.client.selection.fields.expected_commit, s.source.latest.commit); assert.equal(writes(s).length, 0);
+});
+test('uploaded conflict results support binary and empty files and invalidate on reselection', async () => {
+  const s = await conflict({ algorithm: 'sha256', binary: true }), panel = s.el('refresh-preview');
+  await choose(s, 'upload');
+  const [, mode] = selects(s), [input] = descendants(panel, 'input'), [review] = descendants(panel, 'button');
+  mode.value = '100644'; await mode.fire('change');
+  const binary = Uint8Array.of(255, 0, 13, 128), file = upload('manual.bin', binary);
+  input.files = [file]; await input.fire('change'); await review.fire(); assert.equal(file.reads, 1);
+  assert.match(panel.textContent, /ff 00 0d 80/); assert(!s.el('adopt-draft-refresh').disabled);
+  let reads = 0; input.files = [{ size: 256 * 1024 + 1, arrayBuffer() { reads++; } }];
+  await input.fire('change'); assert(s.el('adopt-draft-refresh').disabled);
+  await review.fire(); assert.equal(reads, 0); assert(s.el('adopt-draft-refresh').disabled); assert(!panel.textContent.includes('Reviewed file result'));
+  input.files = [upload('empty', '')]; await input.fire('change'); await review.fire();
+  assert.match(panel.textContent, /Reviewed file result: 0 bytes; mode 100644/);
+  await s.el('adopt-draft-refresh').fire();
+  assert.deepEqual(s.app.queued[0].after, { bytes: new Uint8Array(), mode: 0o100644 });
+  assert.equal(writes(s).length, 0);
+});
+test('a cancelled file review drains its read and preserves the preview for another choice', async () => {
+  const s = await conflict(), old = s.app.queued, base = s.client.selection, panel = s.el('refresh-preview');
+  await choose(s, 'upload'); const [, mode] = selects(s), [input] = descendants(panel, 'input'), [review] = descendants(panel, 'button');
+  mode.value = '100644'; await mode.fire('change');
+  let release; input.files = [{ size: 1, arrayBuffer: () => new Promise(resolve => { release = resolve; }) }];
+  await input.fire('change'); const work = review.fire(); assert(release);
+  assert.equal(s.el('discard-draft-refresh').textContent, 'Cancel resolution read'); await s.el('discard-draft-refresh').fire();
+  assert(s.el('preview-draft-refresh').disabled); release(Uint8Array.of(255).buffer); await work;
+  assert.match(s.el('status').textContent, /Resolution read cancelled/); assert(!panel.textContent.includes('Reviewed file result'));
+  assert.deepEqual(s.app.queued, old); assert.deepEqual(s.client.selection, base); assert(s.el('adopt-draft-refresh').disabled);
+  await choose(s, 'local'); await s.el('adopt-draft-refresh').fire();
+  assert.equal(s.client.selection.fields.expected_commit, s.source.latest.commit); assert.equal(writes(s).length, 0);
 });
 
 test('keeping a rename whose destination now exists creates explicit effects instead of a false absent-destination move', async () => {

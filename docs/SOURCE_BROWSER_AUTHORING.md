@@ -157,6 +157,16 @@ and create an absent destination. A completed move disappears; an already
 deleted source or occupied destination may leave ordinary creation, modification
 or deletion effects after the explicit choice.
 
+For a single-file conflict, **Write resolved text** opens an editor with the
+local text when available. Choose the regular or executable mode and LF or CRLF.
+For binary data, mixed line endings or an exact copy of an external merge,
+choose **Upload resolved file bytes**. **Review resolved file** shows the exact
+result, including an empty file, before adoption. Changing the input, mode or
+line endings requires another review. Cancelling an upload read keeps the
+preview available. Resolved files use the ordinary 256 KiB file limit and
+share a 4 MiB manual-input budget. Adoption still checks the complete queue
+and encoded patch. A result matching the verified current image drops the edit.
+
 Choose a result for every conflict, review the complete result and select
 **Adopt reviewed refresh**. Saved-draft adoption asks before replacing existing
 live work. Adoption sends no publication request. It replaces the base and queue
