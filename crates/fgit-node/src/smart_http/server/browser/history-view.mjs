@@ -51,6 +51,8 @@ export function mountHistory(doc, options = {}) {
     } catch (error) {
       if (revision !== current) return;
       client.cancel(); clear(); if (!client.connected) forgetInputs(); sync(); ui.status.textContent = error.message;
+      // The complete graph is bounded; a long history can exceed it while the first-parent view still pages. Say so; never switch views silently.
+      if (error.status === 413 && ui.mode.value === 'all') ui.status.textContent += ' To page through recent commits, choose the recent first-parent chain under History view and open the reference again.';
     }
   }
   function path(root = false) {
@@ -59,7 +61,7 @@ export function mountHistory(doc, options = {}) {
     return bytePath(ui['path-kind'].value === 'hex' ? ui.path.value : hex(utf8.encode(text(ui.path.value, 4096, 'repository path'))));
   }
   function commitView(commit) {
-    const section = node('article'); section.append(node('h3', commit.id), node('pre', bytePreview(commit.message_hex, 4096)));
+    const section = node('article'); section.className = 'commit'; section.append(node('h3', commit.id), node('pre', bytePreview(commit.message_hex, 4096)));
     const details = node('details'); details.append(node('summary', 'Exact commit body — identities are untrusted claims'), node('pre', bytePreview(commit.body_hex, 8192)));
     section.append(details, button('Browse this commit tree', () => historical('tree', commit.id)));
     return section;

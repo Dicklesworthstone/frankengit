@@ -327,6 +327,8 @@ main > h1 + p, .intro > p, .intro:not(:has(> p)) + p { max-width: 70ch; color: v
 main > h1 + p, .intro { margin-bottom: clamp(1.25rem, 3vw, 2rem); }
 .intro > p + p { margin-top: 0.6rem; }
 main > p:not(.hint, .warning, [role="status"]) { margin-block: 0.9rem; }
+/* Snapshot tokens and object IDs have no break points; break them rather than overflow a column. */
+main :is(p, li) { overflow-wrap: break-word; }
 
 /* Cards: first-level forms, sections and groups. Nested ones become quieter panels. */
 main > :is(form, section, details, fieldset, .query-group),
@@ -544,6 +546,69 @@ td button, li > button, .match button, #pr-list button, [id$="breadcrumbs"] butt
   text-underline-offset: 0.2em;
 }
 
+/* An empty listing renders its column headings and then a sentence saying there is nothing to
+   list. Headings over no rows read as a broken table; the sentence alone is the empty state. */
+table:not(:has(td)):has(+ p) { display: none; }
+table:not(:has(td)) + p {
+  max-width: none;
+  margin: 0;
+  padding: clamp(1.5rem, 4vw, 2.5rem) 1rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+/* ---------- Commit lists ---------- */
+/* A commit reads like a log line: the subject first, its ID beside it, the start of the body
+   below. The message is the same text node, only shortened on screen; the exact commit body,
+   message included, is one click away in the disclosure. */
+article.commit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.6rem 1.5rem;
+  padding-block: 1.1rem;
+}
+article.commit + article.commit { border-top: 1px solid var(--line); }
+article.commit > h3 {
+  grid-column: 2;
+  grid-row: 1;
+  margin: 0;
+  color: var(--muted);
+  font: 500 0.78rem/1.95 var(--mono);
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+article.commit > pre {
+  grid-column: 1;
+  grid-row: 1;
+  max-width: 90ch;
+  max-height: 5.44rem;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  /* The subject (1.6rem), the blank line after it and two body lines (1.28rem each). Absolute
+     stops: a short message is never faded; a long one fades through its last visible line. */
+  mask-image: linear-gradient(#000 4.16rem, transparent 5.44rem);
+}
+article.commit > pre::first-line { color: var(--text); font-family: var(--sans); font-size: 1rem; font-weight: 600; }
+article.commit > details { grid-column: 1; align-self: center; }
+article.commit > details:not([open]) { padding: 0; background: none; border: 0; }
+article.commit > details > summary { color: var(--muted); font-size: 0.85rem; font-weight: 550; }
+article.commit > button { grid-column: 2; grid-row: 2; justify-self: end; align-self: start; padding-block: 0.45rem; font-size: 0.85rem; }
+@media (max-width: 40rem) {
+  article.commit { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
+  article.commit > :is(h3, pre, details, button) { grid-column: 1; grid-row: auto; }
+  article.commit > button { justify-self: stretch; }
+}
+
 /* ---------- Status, hints and warnings ---------- */
 :is([role="status"], #status, [id$="-status"]) {
   display: flex;
@@ -710,7 +775,10 @@ tr.kind-directory > td:first-child > button::before {
   background: linear-gradient(180deg, #ffbe8a, var(--accent));
   clip-path: polygon(0 0, 42% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
 }
-tr.kind-directory > td:first-child > button { color: var(--text); }
+/* Names read as one list: the icon says what an entry is, the accent says what you can open. */
+tr[class^="kind-"] > td:first-child > button { color: var(--text); font-weight: 500; }
+tr.kind-directory > td:first-child > button { font-weight: 600; }
+tr[class^="kind-"] > td:first-child > button:hover:not(:disabled) { color: var(--link); }
 tr.kind-executable > td:first-child > button::before { background: var(--ok); }
 tr.kind-symlink > td:first-child > button::before { background: var(--sky); clip-path: polygon(0 35%, 55% 35%, 55% 5%, 100% 50%, 55% 95%, 55% 65%, 0 65%); }
 tr.kind-gitlink > td:first-child > span::before { background: var(--violet); border-radius: 50%; width: 0.75rem; height: 0.75rem; clip-path: none; }

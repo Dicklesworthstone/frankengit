@@ -62,21 +62,24 @@
       <label>Expected commit (optional, obtained independently)<input id="expected-commit" autocomplete="off" spellcheck="false" maxlength="71" placeholder="Full lowercase SHA-1 or SHA-256 commit ID" aria-describedby="commit-pin-help"></label>
       <button type="submit">Open reference</button><button id="disconnect" type="button">Disconnect</button>
     </form>
-    <p class="hint">The token stays in this page’s memory only. Disconnect or close the page to discard it. Use HTTPS outside a trusted loopback connection.</p>
-    <p id="commit-pin-help" class="hint">A supplied commit pin must match the current reference and is checked locally on every response, including the first. It is never replaced by a server-selected commit or silently cleared on failure. Use commit-chain verification to bind a downloaded file to that commit. This is not a historical-object lookup or independent verification of branch freshness, authors, or authority signatures. Disconnect clears the pin.</p>
     <form id="search" role="search">
       <label>Literal source search<input id="needle" type="search" autocomplete="off" required placeholder="Text to find (up to 256 UTF-8 bytes)"></label>
       <label>Match mode<select id="search-case"><option value="exact">Exact bytes</option><option value="ascii-insensitive">Ignore ASCII case</option></select></label>
       <button type="submit">Search snapshot</button>
     </form>
     <button id="cancel-read" type="button" disabled>Cancel read</button>
-    <p class="hint">Download directory saves the selected directory as source.tar; Download directory as ZIP saves source.zip. Both export up to 128 MiB at this exact snapshot. ZIP supports longer UTF-8 paths; tar preserves raw byte names. The server validates the archive; the browser checks its format, snapshot and complete response length before starting the download. The browser does not cryptographically verify or extract the archive contents. Gitlinks contain no submodule contents.</p>
-    <p class="hint">Files up to 8 MiB can be read completely, verified against their native Git blob ID, and downloaded as inert bytes. Byte-range previews are not full-file verification. No executable permissions or symbolic links are created. Optional path verification also checks every containing directory against the selected root tree, within 128 pages, 12,800 entries and 4 MiB of encoded tree data in total. Commit-chain verification additionally hashes the original selected commit and checks its root-tree header before reading any parent directory. It uses one bounded history query (up to 4,096 commits, 16,384 edges and 4 MiB of metadata on the server); unavailable or over-budget history refuses without fallback. All proof and file reads share one deadline. Authority and author signatures are not verified; noncanonical original tree modes cannot be reconstructed from this API.</p>
     <div id="status" role="status" aria-live="polite">Enter a read-scoped token to begin.</div>
     <section id="snapshot" aria-label="Selected snapshot"></section>
     <nav id="breadcrumbs" aria-label="Repository path"></nav>
     <section id="content" aria-label="Repository contents"></section>
     <div id="paging"></div>
+    <details class="notes">
+      <summary>How reads, downloads and verification work</summary>
+      <p class="hint">The token stays in this page’s memory only. Disconnect or close the page to discard it. Use HTTPS outside a trusted loopback connection.</p>
+      <p id="commit-pin-help" class="hint">A supplied commit pin must match the current reference and is checked locally on every response, including the first. It is never replaced by a server-selected commit or silently cleared on failure. Use commit-chain verification to bind a downloaded file to that commit. This is not a historical-object lookup or independent verification of branch freshness, authors, or authority signatures. Disconnect clears the pin.</p>
+      <p class="hint">Download directory saves the selected directory as source.tar; Download directory as ZIP saves source.zip. Both export up to 128 MiB at this exact snapshot. ZIP supports longer UTF-8 paths; tar preserves raw byte names. The server validates the archive; the browser checks its format, snapshot and complete response length before starting the download. The browser does not cryptographically verify or extract the archive contents. Gitlinks contain no submodule contents.</p>
+      <p class="hint">Files up to 8 MiB can be read completely, verified against their native Git blob ID, and downloaded as inert bytes. Byte-range previews are not full-file verification. No executable permissions or symbolic links are created. Optional path verification also checks every containing directory against the selected root tree, within 128 pages, 12,800 entries and 4 MiB of encoded tree data in total. Commit-chain verification additionally hashes the original selected commit and checks its root-tree header before reading any parent directory. It uses one bounded history query (up to 4,096 commits, 16,384 edges and 4 MiB of metadata on the server); unavailable or over-budget history refuses without fallback. All proof and file reads share one deadline. Authority and author signatures are not verified; noncanonical original tree modes cannot be reconstructed from this API.</p>
+    </details>
   </main>
   <footer>No writes, credential storage, external scripts, or third-party requests.</footer>
 </body>

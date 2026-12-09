@@ -235,3 +235,18 @@ test('large verified blame results use bounded local row pages without widening 
   assert.match(h.get('status').textContent, /Displaying 200–201 of 201/);
   await one(h.get('paging'), 'Previous blame rows').fire('click'); assert.equal(buttons(h.get('content'), 'Verify origin').length, 200);
 });
+test('a complete-graph size refusal names the first-parent view without switching to it', async () => {
+  const f = fixture(), h = harness(f);
+  f.config.respond = call => call.form.get('first_parent') === 'true' ? json(f.log(call.form)) : json({}, 413);
+  await h.connect();
+  assert.match(h.get('status').textContent, /resource limit/);
+  assert.match(h.get('status').textContent, /choose the recent first-parent chain under History view/);
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].form.has('first_parent'), false);
+  assert.equal(h.client.selection, null);
+  h.get('mode').value = 'first-parent'; h.get('token').value = token; await h.get('connect').fire('submit');
+  assert.equal(f.calls.at(-1).form.get('first_parent'), 'true'); assert.equal(h.client.selection.tip, f.tip.object_id);
+  f.config.respond = () => json({}, 413);
+  h.get('token').value = token; await h.get('connect').fire('submit');
+  assert.match(h.get('status').textContent, /resource limit/);
+  assert.doesNotMatch(h.get('status').textContent, /first-parent chain under History view/);
+});
