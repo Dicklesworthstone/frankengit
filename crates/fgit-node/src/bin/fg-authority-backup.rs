@@ -227,25 +227,36 @@ fn quote(text: &str) -> String {
     out.push('"');
     out
 }
-fn regular(path: &Path) -> Result<u64, String> {
+fn regular(path: &Path) -> Result<fs::Metadata, String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect input: {e}"))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(
             "input must be an existing nonempty regular file, not a symlink or device".into(),
         );
     }
-    Ok(metadata.len())
+    Ok(metadata)
 }
 fn read_backup(path: &Path) -> Result<Vec<u8>, String> {
-    if regular(path)? > MAX_BYTES as u64 {
+    let before = regular(path)?;
+    if before.len() > MAX_BYTES as u64 {
         return Err("backup exceeds the 64 MiB input limit".into());
     }
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file = fgit_node::bounded_file::open_readonly(path).map_err(|e| e.to_string())?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() || opened.len() > MAX_BYTES as u64 {
+    if !opened.is_file()
+        || opened.len() > MAX_BYTES as u64
+        || !fgit_node::bounded_file::same_identity(&before, &opened)
+    {
         return Err("backup changed into a non-regular or oversized input".into());
     }
     let mut bytes = Vec::new();
+    let reserve_len = usize::try_from(opened.len())
+        .unwrap_or(MAX_BYTES)
+        .min(MAX_BYTES)
+        .saturating_add(1);
+    bytes
+        .try_reserve(reserve_len)
+        .map_err(|_| "backup allocation refused".to_owned())?;
     file.take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;

@@ -732,14 +732,12 @@ pub(super) fn load_verified_cached_ancestry(
         scope.format,
         authority_head,
     );
-    let metadata = fs::metadata(&path).ok()?;
-    if !metadata.is_file()
-        || usize::try_from(metadata.len()).is_err_and(|_| true)
-        || usize::try_from(metadata.len()).is_ok_and(|len| len > MAX_PERSISTENT_FILE_BYTES)
-    {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
+    let bytes = crate::bounded_file::read_regular_bytes(
+        &path,
+        MAX_PERSISTENT_FILE_BYTES,
+        "persistent ancestry index",
+    )
+    .ok()?;
     let loaded = decode_and_verify_persistent_graph(
         bytes.as_slice(),
         scope,
@@ -1381,48 +1379,51 @@ impl OneNode {
             index_bytes,
             index_sha256,
             invalid_reason,
-        ) = if index_path.is_file() {
-            match fs::read(&index_path) {
-                Ok(bytes) => match decode_and_verify_persistent_graph(
-                    &bytes,
-                    scope,
-                    authority_head,
-                    selected.root(),
-                ) {
-                    Ok(loaded) => (
-                        true,
-                        true,
-                        false,
-                        loaded.index.commit_count(),
-                        loaded.index.edge_count(),
-                        loaded.index.max_generation(),
-                        loaded.file_bytes,
-                        Some(loaded.sha256_hex),
-                        None,
-                    ),
-                    Err(reason) => (
-                        true,
-                        false,
-                        reason.contains("stale"),
-                        0,
-                        0,
-                        0,
-                        bytes.len(),
-                        None,
-                        Some(reason),
-                    ),
-                },
-                Err(err) => (true, false, false, 0, 0, 0, 0, None, Some(err.to_string())),
+        ) = match crate::bounded_file::read_regular_bytes_if_present(
+            &index_path,
+            MAX_PERSISTENT_FILE_BYTES,
+            "persistent ancestry index",
+        ) {
+            Ok(Some(bytes)) => match decode_and_verify_persistent_graph(
+                &bytes,
+                scope,
+                authority_head,
+                selected.root(),
+            ) {
+                Ok(loaded) => (
+                    true,
+                    true,
+                    false,
+                    loaded.index.commit_count(),
+                    loaded.index.edge_count(),
+                    loaded.index.max_generation(),
+                    loaded.file_bytes,
+                    Some(loaded.sha256_hex),
+                    None,
+                ),
+                Err(reason) => (
+                    true,
+                    false,
+                    reason.contains("stale"),
+                    0,
+                    0,
+                    0,
+                    bytes.len(),
+                    None,
+                    Some(reason),
+                ),
+            },
+            Err(err) => (true, false, false, 0, 0, 0, 0, None, Some(err)),
+            Ok(None) => {
+                let any_old = has_any_repo_persistent_index(
+                    &self.storage_root,
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    self.object_format,
+                );
+                (false, false, any_old, 0, 0, 0, 0, None, None)
             }
-        } else {
-            let any_old = has_any_repo_persistent_index(
-                &self.storage_root,
-                self.tenant_id,
-                self.repository_id,
-                self.repository_incarnation_id,
-                self.object_format,
-            );
-            (false, false, any_old, 0, 0, 0, 0, None, None)
         };
 
         Ok(GraphAncestryStatusReport {
@@ -1750,9 +1751,14 @@ impl OneNode {
             self.object_format,
             authority_head,
         );
-        let bytes = fs::read(&index_path).map_err(|err| GraphAncestryRefusal::StorageIo {
+        let bytes = crate::bounded_file::read_regular_bytes(
+            &index_path,
+            MAX_PERSISTENT_FILE_BYTES,
+            "persistent ancestry index",
+        )
+        .map_err(|detail| GraphAncestryRefusal::StorageIo {
             operation: "read_persistent_index",
-            detail: err.to_string(),
+            detail,
         })?;
         let scope = Scope {
             store_root: self.fabric.root(),

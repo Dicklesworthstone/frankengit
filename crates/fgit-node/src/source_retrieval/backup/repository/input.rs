@@ -57,9 +57,17 @@ impl PinnedArchive<File> {
         if regular(path)? > limits.max_archive_bytes {
             return Err("repository backup archive-byte limit exceeded".into());
         }
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        let before = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !before.is_file() || before.len() == 0 || before.len() > limits.max_archive_bytes {
+            return Err("repository backup input changed or exceeds its archive-byte limit".into());
+        }
+        let file = crate::bounded_file::open_readonly(path).map_err(|e| e.to_string())?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limits.max_archive_bytes {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > limits.max_archive_bytes
+            || !crate::bounded_file::same_identity(&before, &metadata)
+        {
             return Err("repository backup input changed or exceeds its archive-byte limit".into());
         }
         Self::new(file, expected, limits, deadline)

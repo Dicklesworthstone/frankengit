@@ -235,7 +235,7 @@ fn parse_generation_pin_filename(name: &str) -> Option<GraphGenerationId> {
         return None;
     }
     let mut digest = [0u8; 32];
-    for (idx, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex_str.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         digest[idx] = (hi << 4) | lo;

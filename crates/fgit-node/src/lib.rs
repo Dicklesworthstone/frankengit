@@ -21,6 +21,7 @@ pub mod agent_credentials;
 pub mod agent_journal;
 pub mod agent_publication;
 pub mod atp_transfer;
+pub mod bounded_file;
 
 /// Guarded, checkpointed lexical and symbol maintenance on an explicitly owned
 /// service lane. Standalone, HTTP and MCP services share this controller.

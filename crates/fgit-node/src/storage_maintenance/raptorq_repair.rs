@@ -53,6 +53,7 @@ use super::{
 use crate::{NodeRequestContext, OneNode};
 
 const MAX_PROTECTED_FILES: usize = 4096;
+const MAX_RAPTORQ_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Parameters for `OneNode::protect_raptorq_microsegments_in`.
 #[derive(Clone, Debug, Default)]
@@ -582,9 +583,14 @@ impl OneNode {
                 {
                     continue;
                 }
-                let bytes = fs::read(&path).map_err(|e| StorageMaintenanceRefusal::Io {
+                let bytes = crate::bounded_file::read_regular_bytes(
+                    &path,
+                    MAX_RAPTORQ_BUNDLE_BYTES,
+                    "raptorq bundle",
+                )
+                .map_err(|detail| StorageMaintenanceRefusal::Io {
                     operation: "read_raptorq_bundle",
-                    detail: e.to_string(),
+                    detail,
                 })?;
                 let protected = unwrap_protected_bundle(&bytes)?;
                 let mut symbols: Vec<ScopedSymbol> = protected.symbols().to_vec();
@@ -752,7 +758,7 @@ pub(crate) fn parse_manifest_id_hex(
         ));
     }
     let mut raw = [0_u8; 32];
-    for (idx, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex_str.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         raw[idx] = (hi << 4) | lo;

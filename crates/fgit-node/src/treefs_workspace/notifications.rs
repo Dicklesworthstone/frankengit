@@ -213,13 +213,21 @@ async fn lock_projection_file(
 
 fn has_valid_sqlite_header_or_empty(path: &Path) -> bool {
     const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return !path.exists();
+    let before = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !before.is_file() {
+        return false;
+    }
+    let Ok(mut file) = crate::bounded_file::open_readonly(path) else {
+        return false;
     };
     let Ok(metadata) = file.metadata() else {
         return false;
     };
-    if !metadata.is_file() {
+    if !metadata.is_file() || !crate::bounded_file::same_identity(&before, &metadata) {
         return false;
     }
     if metadata.len() == 0 {
@@ -704,3 +712,51 @@ impl std::fmt::Display for NotificationReadRefusal {
     }
 }
 impl std::error::Error for NotificationReadRefusal {}
+
+#[cfg(test)]
+mod tests {
+    use super::has_valid_sqlite_header_or_empty;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn sqlite_header_check_accepts_missing_empty_or_valid_and_refuses_corrupt_or_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "fg-notif-header-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("absent.sqlite3");
+        assert!(has_valid_sqlite_header_or_empty(&missing));
+
+        let empty = dir.join("empty.sqlite3");
+        fs::write(&empty, b"").unwrap();
+        assert!(has_valid_sqlite_header_or_empty(&empty));
+
+        let valid = dir.join("valid.sqlite3");
+        fs::write(&valid, b"SQLite format 3\0extra-bytes").unwrap();
+        assert!(has_valid_sqlite_header_or_empty(&valid));
+
+        let corrupt = dir.join("corrupt.sqlite3");
+        fs::write(&corrupt, b"not-a-sqlite-header").unwrap();
+        assert!(!has_valid_sqlite_header_or_empty(&corrupt));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let live_link = dir.join("live.link");
+            symlink(&valid, &live_link).unwrap();
+            assert!(!has_valid_sqlite_header_or_empty(&live_link));
+
+            let dangling_link = dir.join("dangling.link");
+            symlink(dir.join("nonexistent-target"), &dangling_link).unwrap();
+            assert!(!has_valid_sqlite_header_or_empty(&dangling_link));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

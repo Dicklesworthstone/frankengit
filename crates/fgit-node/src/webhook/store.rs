@@ -67,9 +67,21 @@ fn read_records<T, K: Ord>(
     };
     // Refuse oversized/special files before allocating or performing any read.
     check_record_file(&metadata)?;
-    let file = File::open(path).map_err(|error| format!("cannot read webhook store: {error}"))?;
-    check_record_file(&file.metadata().map_err(|error| error.to_string())?)?;
+    let file = crate::bounded_file::open_readonly(path)
+        .map_err(|error| format!("cannot read webhook store: {error}"))?;
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    check_record_file(&opened)?;
+    if !crate::bounded_file::same_identity(&metadata, &opened) {
+        return Err("webhook store identity changed while opening".into());
+    }
     let mut bytes = Vec::new();
+    let reserve_len = usize::try_from(opened.len())
+        .unwrap_or(MAX_STORE_BYTES)
+        .min(MAX_STORE_BYTES)
+        .saturating_add(1);
+    bytes
+        .try_reserve(reserve_len)
+        .map_err(|_| "webhook store allocation refused")?;
     file.take((MAX_STORE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read webhook store: {error}"))?;

@@ -158,27 +158,12 @@ pub(super) fn open_regular_bounded(
         return Err(class.limit_refusal(path, limit, metadata.len()));
     }
 
-    // The path can grow or be replaced after the first metadata check. Read
-    // from one opened handle and stop after the first byte beyond the selected
-    // envelope, so growth beyond the envelope causes a typed refusal rather
-    // than an unbounded `fs::read` allocation.
+    // The path can grow or be replaced after the first metadata check. Open
+    // with O_NOFOLLOW | O_NONBLOCK on Unix for every input class (control files,
+    // loose objects, packs, indexes, refs) and verify (dev, ino) identity so a
+    // swapped symlink or FIFO cannot redirect reads or block waiting for a writer.
     let file = control
-        .run(|| {
-            #[cfg(unix)]
-            if matches!(class, BoundedInputClass::DirectoryControl) {
-                use rustix::fs::{Mode, OFlags};
-                // A control file swapped after lstat cannot redirect the
-                // source or block opening a FIFO before the handle check.
-                return rustix::fs::open(
-                    path,
-                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                    Mode::empty(),
-                )
-                .map(fs::File::from)
-                .map_err(io::Error::from);
-            }
-            fs::File::open(path)
-        })?
+        .run(|| crate::bounded_file::open_readonly(path))?
         .map_err(|error| io_refusal(operation, path.to_path_buf(), error))?;
     let opened_metadata = control
         .run(|| file.metadata())?
@@ -188,6 +173,11 @@ pub(super) fn open_regular_bounded(
             expected,
             path: Box::new(path.to_path_buf()),
         });
+    }
+    if !crate::bounded_file::same_identity(&metadata, &opened_metadata) {
+        return Err(LooseGitImportRefusal::SourceLayoutChanged(Box::new(
+            path.to_path_buf(),
+        )));
     }
     if opened_metadata.len() > limit {
         return Err(class.limit_refusal(path, limit, opened_metadata.len()));
