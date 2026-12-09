@@ -301,7 +301,7 @@ fn every_compressed_member_split_preserves_the_pack_trailer() {
         let body = vec![b'z'; 2 * fgit_pack::STREAM_PACK_CHUNK_BYTES + 97];
         let pack = checksummed_pack(
             format,
-            &[compressed_entry(&body, fgit_deflate::DeflateProfile::DYNAMIC)],
+            &[compressed_entry(&body, fgit_deflate::DeflateProfile::ADAPTIVE)],
         );
         for split in 0..=pack.len() {
             let mut scan = PackBoundaryScanner::new(format, PackLimits::default());
@@ -321,7 +321,7 @@ fn cancellation_inside_compressed_work_is_terminal_and_the_live_twin_finishes() 
         let body = vec![b'x'; 256 * 1024];
         let pack = checksummed_pack(
             format,
-            &[compressed_entry(&body, fgit_deflate::DeflateProfile::DYNAMIC)],
+            &[compressed_entry(&body, fgit_deflate::DeflateProfile::ADAPTIVE)],
         );
         // This member fits in one compressed input fragment but needs many
         // output drains. Merely checking around the whole inflate misses this
@@ -447,7 +447,7 @@ fn corrupt_trailers_and_inflate_budgets_stay_refused_after_output_drains() {
     use fgit_deflate::{DeflateLimits, DeflateProfile, InflateRefusal, Resource, deflate_zlib};
 
     let body = vec![b'q'; 128 * 1024];
-    let valid_member = deflate_zlib(&body, DeflateLimits::GIT_OBJECT, DeflateProfile::DYNAMIC)
+    let valid_member = deflate_zlib(&body, DeflateLimits::GIT_OBJECT, DeflateProfile::ADAPTIVE)
         .expect("bounded compressed fixture");
     let mut corrupt_member = valid_member.clone();
     *corrupt_member.last_mut().unwrap() ^= 1;

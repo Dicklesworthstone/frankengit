@@ -1545,18 +1545,41 @@ impl Inflater {
         }
         self.ensure_output_growth(length)?;
         self.reserve_pending_output(length)?;
-        for _ in 0..length {
-            let index = self.window.len() - distance;
-            let byte = self
-                .window
-                .get(index)
-                .copied()
-                .ok_or(InflateRefusal::DistanceTooFar {
-                    distance,
-                    available: self.window.len(),
-                })?;
-            self.emit_byte_unchecked(byte);
+        let start = self.pending_output.len();
+        // A match starts in the history as it stood before this symbol. Once
+        // the distance has been copied, overlapping matches repeat that seed.
+        let source = self.window.len() - distance;
+        if distance == 1 {
+            self.pending_output
+                .resize(start + length, self.window[source]);
+        } else {
+            let seed = length.min(distance);
+            let (front, back) = self.window.as_slices();
+            let front_count = seed.min(front.len().saturating_sub(source));
+            if front_count != 0 {
+                self.pending_output
+                    .extend_from_slice(&front[source..source + front_count]);
+            }
+            if front_count < seed {
+                let offset = source.saturating_sub(front.len());
+                self.pending_output
+                    .extend_from_slice(&back[offset..offset + seed - front_count]);
+            }
+            let mut copied = seed;
+            while copied < length {
+                let next = copied.min(length - copied);
+                self.pending_output.extend_from_within(start..start + next);
+                copied += next;
+            }
         }
+        let bytes = &self.pending_output[start..];
+        self.adler32.update_slice(bytes);
+        self.emitted_output_bytes += length;
+        // The smallest zlib window is 256 bytes and a match can emit 258.
+        let retained = &bytes[length.saturating_sub(self.window_limit)..];
+        let excess = (self.window.len() + retained.len()).saturating_sub(self.window_limit);
+        self.window.drain(..excess);
+        self.window.extend(retained);
         Ok(())
     }
 
@@ -3058,6 +3081,50 @@ mod tests {
         let mut plain = prefix;
         plain.extend_from_slice(b"ZZZ");
         zlib_member(deflate.finish(), &plain)
+    }
+
+    #[test]
+    fn overlapping_matches_survive_wrapped_and_minimum_windows_after_draining() {
+        for (window, header, far_code, far_extra, extra_bits) in [
+            (256_usize, [0x08, 0x1d], 15, 63, 6),
+            (32_768, [0x78, 0x01], 29, 8191, 13),
+        ] {
+            let mut plain: Vec<u8> = (0..window + 7)
+                .map(|i| ((i * 73 + i / 251) % 251) as u8)
+                .collect();
+            let len = u16::try_from(plain.len()).unwrap();
+            let mut deflate = BitPacker::default();
+            deflate.push_bits(0, 3); // nonfinal stored block
+            deflate.align_to_byte();
+            deflate.push_aligned_slice(&len.to_le_bytes());
+            deflate.push_aligned_slice(&(!len).to_le_bytes());
+            deflate.push_aligned_slice(&plain);
+            begin_fixed_block(&mut deflate, true);
+            for (distance, code, extra, bits) in [
+                (11, 6, 2, 2), // seed spans the two pieces of the history ring
+                (window, far_code, far_extra, extra_bits),
+                (3, 2, 0, 0),
+                (1, 0, 0, 0),
+            ] {
+                push_fixed_literal(&mut deflate, 285); // length 258
+                push_fixed_distance(&mut deflate, code);
+                deflate.push_bits(extra, bits);
+                for _ in 0..258 {
+                    plain.push(plain[plain.len() - distance]);
+                }
+            }
+            push_fixed_literal(&mut deflate, 256);
+            let mut member = zlib_member(deflate.finish(), &plain);
+            member[..2].copy_from_slice(&header);
+            let mut inflater = Inflater::new(limits()).unwrap();
+            let mut output = Vec::new();
+            for chunk in member.chunks(17) {
+                inflater.push(chunk).unwrap();
+                output.extend(inflater.take_output());
+            }
+            inflater.finish().unwrap();
+            assert_eq!(output, plain);
+        }
     }
 
     fn malformed_dynamic_member(code_length_lengths: [u8; 4], body: &[u8]) -> Vec<u8> {
@@ -4576,5 +4643,4 @@ mod tests {
         assert_eq!(inflater.consumed_input_bytes(), encoded.len());
         inflater.finish().unwrap();
     }
-
 }
