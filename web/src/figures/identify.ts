@@ -54,8 +54,15 @@ export default function init(root: HTMLElement) {
     const edited = [...rest];
     if (subject >= 0) {
       const s = edited[subject]!;
-      const at = s.search(/[a-z]/);
-      edited[subject] = s.slice(0, at) + (s[at] === "e" ? "a" : "e") + s.slice(at + 1);
+      const at = s.search(/[a-z]/i);
+      if (at >= 0) {
+        const lower = s[at] === s[at]!.toLowerCase();
+        const swapped = s[at]!.toLowerCase() === "e" ? "a" : "e";
+        edited[subject] = s.slice(0, at) + (lower ? swapped : swapped.toUpperCase()) + s.slice(at + 1);
+      } else {
+        // No letter to change: one added character changes the bytes just the same.
+        edited[subject] = `${s}.`;
+      }
     }
     presets = {
       commit: { kind: "commit", body: r.commit.body },
@@ -127,7 +134,13 @@ export default function init(root: HTMLElement) {
     if (mine !== seq) return;
     stamp(root, reply);
     if (!reply.ok) {
-      verdict("strict", { ok: false, refusal: "Refused", detail: reply.error });
+      // Not a verdict on the object: the engine itself failed, so say so and show no stale ids.
+      sha1.textContent = sha256.textContent = "—";
+      match.textContent = avalanche.textContent = "";
+      for (const key of ["strict", "import"] as const) {
+        verdicts[key]!.classList.remove("no");
+        $(verdicts[key]!, "[data-out]").innerHTML = key === "strict" ? `<p class="id-why">The engine stopped: ${esc(reply.error ?? "unknown error")}</p>` : "";
+      }
       return;
     }
     const target = kind === "tree" ? repo.tree.id : kind === "commit" ? repo.commit.id : "";

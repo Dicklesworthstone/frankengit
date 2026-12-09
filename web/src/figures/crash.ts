@@ -6,7 +6,8 @@ interface View {
   pr: [string, boolean];
   issue: [string, boolean];
   extra?: [string, string, boolean];
-  verdict: [ok: boolean, text: string];
+  /** Whether the state is sound, what it means, and its heading when that is not plain (in)consistency. */
+  verdict: [ok: boolean, text: string, heading?: string];
 }
 
 const before = { main: ["a1f3c09", false], pr: ["open", false], issue: ["open", false] } as const;
@@ -26,10 +27,10 @@ function two(cut: number): View {
     "New objects are on disk, but nothing names them. Harmless.",
     "main contains the merge, but #12 still says open and #7 is open. A retry may merge again or fail with “already up to date”. Someone has to reconcile the database with the repository by hand or by a repair job.",
     "main moved and #12 says merged, but #7 is still open although the merge fixed it.",
-    "The forge is consistent, but the notifications are gone unless something recorded that they were owed.",
+    "main, #12 and #7 agree, but the notifications were never sent, and nothing recorded that they were owed. They are gone.",
     "Everything finished.",
   ][cut]!;
-  v.verdict = [cut <= 2 || cut === 6, text];
+  v.verdict = [cut <= 2 || cut === 6, text, cut === 5 ? "Consistent, with work lost." : undefined];
   return v;
 }
 
@@ -61,7 +62,7 @@ const row = (label: string, [value, changed]: readonly [string, boolean]) =>
 function render(el: HTMLElement, v: View) {
   el.innerHTML = `<ul class="state-rows">${row("refs/heads/main", v.main)}${row("Pull request #12", v.pr)}${row("Issue #7", v.issue)}${
     v.extra ? row(v.extra[0], [v.extra[1], v.extra[2]]) : ""
-  }</ul><p class="verdict-line ${v.verdict[0] ? "ok" : "bad"}"><b>${v.verdict[0] ? "Consistent." : "Inconsistent."}</b> ${v.verdict[1]}</p>`;
+  }</ul><p class="verdict-line ${v.verdict[0] ? "ok" : "bad"}"><b>${v.verdict[2] ?? (v.verdict[0] ? "Consistent." : "Inconsistent.")}</b> ${v.verdict[1]}</p>`;
 }
 
 export default function init(root: HTMLElement) {

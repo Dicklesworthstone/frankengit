@@ -53,34 +53,49 @@ export default async function init(root: HTMLElement) {
   const nums = $(root, "[data-nums]");
   const objs = $(root, "[data-objs]");
   let edits: Edit[] = DEFAULTS.map((e) => ({ ...e }));
+  /** The edits the drawn verdicts belong to; removal goes by these objects, not by position. */
+  let painted: Edit[] = [];
   let busyNow = false;
+  let again = false;
 
+  /** Stages the current edits. A change made during a run starts one more run when it finishes. */
   async function run() {
-    if (busyNow) return;
+    if (busyNow) {
+      again = true;
+      return;
+    }
     busyNow = true;
     busy(root, true);
     try {
-      const r = await call("agents.workspace", {
-        trees: [{ body: repo.tree.body }, { body: repo.docs.body }],
-        root: repo.tree.id,
-        read: repo.names,
-        write: [WRITE],
-        edits,
-      });
-      stamp(root, r);
-      await paint(r);
+      do {
+        again = false;
+        const sent = [...edits];
+        const r = await call("agents.workspace", {
+          trees: [{ body: repo.tree.body }, { body: repo.docs.body }],
+          root: repo.tree.id,
+          read: repo.names,
+          write: [WRITE],
+          edits: sent,
+        });
+        stamp(root, r);
+        await paint(r, sent);
+      } while (again);
+    } catch (error) {
+      // call() never rejects (paint shows its ok:false), so only drawing the result can land here.
+      roots.innerHTML = `<span class="refusal">${esc(`the result couldn’t be drawn (${(error as Error).message ?? error})`)}</span>`;
     } finally {
       busyNow = false;
       busy(root, false);
     }
   }
 
-  async function paint(r: Reply) {
+  async function paint(r: Reply, edits: Edit[]) {
     if (!r.ok) {
       roots.innerHTML = `<span class="refusal">${esc(r.error ?? "refused")}</span>`;
       return;
     }
     const outcomes: { outcome: string; refusal?: string }[] = r.edits ?? [];
+    painted = edits;
     list.innerHTML = edits
       .map((e, k) => {
         const o = outcomes[k];
@@ -133,7 +148,10 @@ export default async function init(root: HTMLElement) {
   list.addEventListener("click", (event) => {
     const drop = (event.target as Element).closest<HTMLElement>("[data-drop]");
     if (!drop) return;
-    edits.splice(Number(drop.dataset.drop), 1);
+    const gone = painted[Number(drop.dataset.drop)];
+    const at = gone ? edits.indexOf(gone) : -1;
+    if (at < 0) return;
+    edits.splice(at, 1);
     void run();
   });
   form.addEventListener("submit", (event) => {

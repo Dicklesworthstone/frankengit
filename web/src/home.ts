@@ -7,7 +7,7 @@ import { renderRust, rust } from "./chapters/rust";
 import { renderVerify, verify } from "./chapters/verify";
 import { code, evidence, refusals, rejections, revision } from "./data";
 import { forgePath, planUrl, repo } from "./layout";
-import { embed, engineBadge, grouped, icon } from "./parts";
+import { engineBadge, grouped, icon } from "./parts";
 import { engineCrates as crates, measured } from "./samples";
 
 import type { Chapter } from "./parts";
@@ -53,7 +53,7 @@ const stats = (): [string, string, string, string][] => [
   [String(measured.proofHashes), "hashes prove an object", `A ${grouped(measured.proofBytes)}-byte answer from the live forge, checked here against the head it names.`, "#verify"],
   [`${evidence.tierA.rows}/${evidence.tierA.rows}`, "Tier A rows passed", `${evidence.tierA.checks} checks against pinned Git ${evidence.tierA.git}, in SHA-1 and SHA-256.`, "#compat"],
   [String(refusals.length + rejections.length), "named refusals", "Every way a request can fail has a name and a code. Nothing fails silently.", "#console"],
-  [`${code.rootsForbidding}/${code.roots}`, "crates forbid unsafe", `${grouped(Math.round(code.lines / 1000))} thousand lines of Rust, with no C Git, libgit2, zlib or OpenSSL.`, "#lockfile"],
+  [`${code.rootsForbidding}/${code.roots}`, "crate roots forbid unsafe", `${grouped(Math.round(code.lines / 1000))} thousand lines of Rust, with no C Git, libgit2, zlib or OpenSSL.`, "#lockfile"],
 ];
 
 const heroProof = () => `
@@ -63,7 +63,7 @@ const heroProof = () => `
 <div class="hp-viz"><svg viewBox="0 0 560 300" data-ladder role="img" aria-label="The proof's path from one object up to the repository head"></svg></div>
 <div class="hp-verdict" data-verdict aria-live="polite"><p class="hp-wait">Asking the live forge, then checking its answer here…</p></div>
 <div class="hp-try" role="group" aria-label="Ask another question">
-<button type="button" data-ask="commit" aria-pressed="true">Latest commit</button><button type="button" data-ask="absent" aria-pressed="false">An id that isn’t there</button><button type="button" data-ask="flip" aria-pressed="false">Flip one byte</button><button type="button" data-ask="pin" aria-pressed="false">Pin a different head</button>
+<button type="button" data-ask="commit" aria-pressed="true">Latest commit</button><button type="button" data-ask="absent" aria-pressed="false">An id that isn’t there</button><button type="button" data-ask="flip" aria-pressed="false">Flip one bit</button><button type="button" data-ask="pin" aria-pressed="false">Pin a different head</button>
 </div>
 </figure>`;
 
@@ -89,7 +89,7 @@ const consoleBlock = () => `
   .join("")}</div></div>
 <div class="console-out" aria-live="polite"><div class="verdict" data-verdict><p class="micro">FrankenGit says</p><p class="verdict-main">Pick an attempt. The engine loads once, then answers each in a few milliseconds.</p></div><div class="record" data-record hidden></div></div>
 <div class="console-log"><p class="micro">Engine calls in this tab</p><ol class="calls" data-calls aria-label="Engine calls"></ol><ul class="tally" aria-label="Outcomes so far"><li><b data-n="accepted">0</b> accepted</li><li><b data-n="refused" class="r">0</b> refused by name</li><li><b data-n="ms" class="y">0 ms</b> engine time</li></ul></div>
-${embed("refusals", Object.fromEntries([...refusals, ...rejections].map((r) => [r.name, r])))}</div>
+</div>
 </div></section>
 <div class="wrap"><ul class="stats">${stats()
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)

@@ -172,7 +172,10 @@ emit(
 emit("robots.txt", `User-agent: *\nAllow: /\nDisallow: /forge/frankengit.git/\nSitemap: ${origin}/sitemap.xml\n`);
 emit(
   "_headers",
-  ["/assets/*", "/fonts/*", "/home.*", "/wasm/*", "/data/*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
+  // Content-hashed names never change meaning. The fonts keep fixed names (site.css and the preload
+  // point at them), so they are cached for a week rather than forever.
+  ["/assets/*", "/home.*", "/wasm/*", "/data/*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join("") +
+    "/fonts/*\n  Cache-Control: public, max-age=604800\n",
 );
 emit("version.json", JSON.stringify({ commit: revision.commit, date: revision.date, client }) + "\n");
 console.log(`Built ${out} at ${revision.commit.slice(0, 12)}; engine ${engineUrl}; client ${client}.`);

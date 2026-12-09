@@ -4,7 +4,7 @@
  * push sent again is recognised as the same transaction; the same key with a different body is
  * rejected before anything is sealed. Every attempt in the log runs against one fresh store.
  */
-import { call, sample } from "../client/engine";
+import { call, sample, type Reply } from "../client/engine";
 import { $, busy, esc, oid, refusal, seen, seg, sleep, stamp, toggle } from "./lib";
 
 interface Command {
@@ -33,6 +33,10 @@ interface Result {
 const hue = (tx: string) => Math.round((parseInt(tx.slice(0, 6), 16) / 0xffffff) * 360);
 const swatch = (tx: string) => `<i class="sw" style="--h:${hue(tx)}" aria-hidden="true"></i>`;
 const digest = (d?: string) => (d ? d.replace(/^alg:\d+:/, "") : "");
+/** Attempts drawn in the log; every attempt is still replayed into the store. */
+const SHOWN = 8;
+/** One store's attempts before the figure asks for a fresh log. */
+const MAX_ATTEMPTS = 64;
 const groups = (hex: string) => hex.match(/.{1,16}/g)!.map((g) => `<span>${g}</span>`).join("");
 
 export default async function init(root: HTMLElement) {
@@ -54,7 +58,10 @@ export default async function init(root: HTMLElement) {
   let target = "head";
   let drop = false;
   let sent: Attempt[] = [];
+  /** Bumped by each preview, so only the newest preview paints. */
   let ticket = 0;
+  /** Bumped by Send, Clear and the story itself: a story step from an older epoch stops. */
+  let epoch = 0;
 
   seg(root, "ref", (v) => {
     ref = v;
@@ -72,12 +79,16 @@ export default async function init(root: HTMLElement) {
     dropped: drop,
   });
 
-  async function seal(list: Attempt[]) {
+  /** Replays every attempt into one fresh store; an engine that fails to load answers { ok: false }. */
+  async function seal(list: Attempt[]): Promise<Reply> {
     busy(root, true);
-    const reply = await call("txn.seal", { attempts: list.map(({ key, commands }) => ({ key, commands })) });
-    busy(root, false);
-    stamp(root, reply, `${list.length} seal${list.length === 1 ? "" : "s"}, one store`);
-    return reply;
+    try {
+      const reply = await call("txn.seal", { attempts: list.map(({ key, commands }) => ({ key, commands })) });
+      stamp(root, reply, `${list.length} seal${list.length === 1 ? "" : "s"}, one store`);
+      return reply;
+    } finally {
+      busy(root, false);
+    }
   }
 
   /** What the push being composed would be: its identity, and how the store would admit it now. */
@@ -106,15 +117,19 @@ export default async function init(root: HTMLElement) {
 <p class="verdict-line">${verdict}<small>${r.seal_bytes ?? "?"}-byte seal body</small></p>`;
   }
 
-  function paint(reply: any) {
+  /** Draws the newest attempts of the list that was actually sealed; numbering stays absolute. */
+  function paint(reply: any, list: Attempt[]) {
     const results: Result[] = reply.attempts;
     const first = new Map<string, number>();
     results.forEach((r, i) => {
       if (r.admission === "Created" && !first.has(r.tx)) first.set(r.tx, i);
     });
+    const from = Math.max(0, results.length - SHOWN);
     log.innerHTML = results
-      .map((r, i) => {
-        const a = sent[i]!;
+      .slice(from)
+      .map((r, j) => {
+        const i = from + j;
+        const a = list[i]!;
         const c = a.commands[0]!;
         const out =
           r.admission === "Created"
@@ -140,37 +155,69 @@ export default async function init(root: HTMLElement) {
     sum.innerHTML = `<div class="big-nums"><div><b>${results.length}</b><span>attempts sent</span></div><div class="good"><b>${count("Created")}</b><span>transactions sealed</span></div><div class="hot"><b>${count("IdenticalRetry")}</b><span>retries recognised</span></div><div class="${count("Rejected") ? "bad" : ""}"><b>${count("Rejected")}</b><span>key reuses rejected</span></div></div>`;
   }
 
-  async function commit(a: Attempt) {
-    sent = [...sent.slice(-7), a];
-    const reply = await seal(sent);
-    if (!reply.ok) {
-      sent = sent.slice(0, -1);
-      return;
-    }
-    paint(reply);
-    await refresh();
+  /**
+   * Sends, the story's steps and Clear run one after another, so each reply belongs to the list
+   * it was sealed from. A job that throws is reported, and the queue stays usable.
+   */
+  let queue = Promise.resolve();
+  function enqueue(job: () => Promise<void>) {
+    queue = queue.then(job).catch((error) => {
+      preview.innerHTML = `<p class="micro">This push</p>${refusal(String((error as Error)?.message ?? error))}`;
+    });
+    return queue;
   }
 
-  async function tell() {
-    const t = ++ticket;
-    sent = [];
-    log.innerHTML = "";
-    keyInput.value = "push-7f3a";
-    const push: Command[] = [{ ref: "refs/heads/main", expect: parent, new: head }];
-    const script: Attempt[] = [
-      { key: "push-7f3a", commands: push, dropped: true },
-      { key: "push-7f3a", commands: push },
-      { key: "push-7f3a", commands: [{ ref: "refs/heads/main", expect: parent, new: older }] },
-    ];
-    for (const a of script) {
-      if (t !== ticket) return;
-      sent = [...sent, a];
-      const reply = await seal(sent);
-      paint(reply);
-      await sleep(650);
-    }
-    ticket++;
-    await refresh();
+  /**
+   * Sends one attempt. The store is replayed from every attempt so far, so a key bound eight sends
+   * ago is still bound.
+   */
+  function commit(a: Attempt) {
+    return enqueue(async () => {
+      if (sent.length >= MAX_ATTEMPTS) {
+        preview.innerHTML = `<p class="micro">This push</p><p>That is ${MAX_ATTEMPTS} attempts against one store. Clear the log to start a new one.</p>`;
+        return;
+      }
+      const list = [...sent, a];
+      const reply = await seal(list);
+      if (!reply.ok) {
+        preview.innerHTML = `<p class="micro">This push</p>${refusal(reply.error ?? "engine error")}`;
+        return;
+      }
+      sent = list;
+      paint(reply, list);
+      await refresh();
+    });
+  }
+
+  /** Plays the three-attempt story into a fresh log; a Send or Clear during it ends it. */
+  function tell() {
+    const e = ++epoch;
+    return enqueue(async () => {
+      if (e !== epoch) return;
+      sent = [];
+      log.innerHTML = "";
+      keyInput.value = "push-7f3a";
+      const push: Command[] = [{ ref: "refs/heads/main", expect: parent, new: head }];
+      const script: Attempt[] = [
+        { key: "push-7f3a", commands: push, dropped: true },
+        { key: "push-7f3a", commands: push },
+        { key: "push-7f3a", commands: [{ ref: "refs/heads/main", expect: parent, new: older }] },
+      ];
+      for (const a of script) {
+        if (e !== epoch) return;
+        const list = [...sent, a];
+        const reply = await seal(list);
+        if (e !== epoch) return;
+        if (!reply.ok) {
+          preview.innerHTML = `<p class="micro">This push</p>${refusal(reply.error ?? "engine error")}`;
+          return;
+        }
+        sent = list;
+        paint(reply, list);
+        await sleep(650);
+      }
+      await refresh();
+    });
   }
 
   let pending = 0;
@@ -179,6 +226,7 @@ export default async function init(root: HTMLElement) {
     pending = window.setTimeout(() => void refresh(), 140);
   });
   send.addEventListener("click", () => {
+    epoch++; // a send ends the story, so its remaining steps don't land in this log
     const a = candidate();
     if (dropToggle.on) {
       dropToggle.on = false;
@@ -189,9 +237,12 @@ export default async function init(root: HTMLElement) {
   });
   story.addEventListener("click", () => void tell());
   root.querySelector("[data-clear]")?.addEventListener("click", async () => {
-    sent = [];
-    log.innerHTML = `<li class="sa idle">No attempts yet. Compose a push and send it.</li>`;
-    sum.innerHTML = "";
+    epoch++;
+    await enqueue(async () => {
+      sent = [];
+      log.innerHTML = `<li class="sa idle">No attempts yet. Compose a push and send it.</li>`;
+      sum.innerHTML = "";
+    });
     await refresh();
   });
 

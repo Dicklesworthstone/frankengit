@@ -387,37 +387,49 @@ export default async function init(root: HTMLElement) {
 
   /* ---------- Running the engine ---------- */
   let running = false;
+  let again = false;
+  /** Answers for the current pair. A pair picked during a run is answered next; a stale reply is dropped. */
   async function query() {
-    if (running) return;
+    if (running) {
+      again = true;
+      return;
+    }
     running = true;
     busy(root, true);
     try {
-      const r = await call("graph.history", { parents: h.parents, left, right });
-      if (!r.ok) {
-        answer.innerHTML = `<p>The engine refused: <span class="refusal">${esc(r.error ?? "unknown")}</span></p>`;
-        return;
-      }
-      const first = !gen.length;
-      reply = r;
-      gen = r.generations;
-      maxGen = r.max_generation;
-      bases = r.merge_base?.bases ?? [];
-      if (first) {
-        crit = new Set(r.longest.path);
-        layout();
-        $(root, '[data-n="gen"]').textContent = grouped(maxGen);
-      }
-      // Centre the detail view on the answer when it fits, and on A otherwise.
-      const gs = [left, right, ...bases].map((i) => gen[i]!);
-      const lo = Math.min(...gs);
-      const hi = Math.max(...gs);
-      center = hi - lo < span() * 0.8 ? (lo + hi) / 2 : gen[left]!;
-      $(root, '[data-n="ms"]').textContent = `${Math.round(r.ms)} ms`;
-      stamp(root, r, `${grouped(n)} commits`);
-      paintSlots();
-      paintAnswer(r);
-      paintReceipts(r);
-      draw();
+      do {
+        again = false;
+        const r = await call("graph.history", { parents: h.parents, left, right });
+        if (again) continue;
+        if (!r.ok) {
+          answer.innerHTML = `<p>The engine stopped: <span class="refusal">${esc(r.error ?? "unknown error")}</span></p>`;
+          continue;
+        }
+        const first = !gen.length;
+        reply = r;
+        gen = r.generations;
+        maxGen = r.max_generation;
+        bases = r.merge_base?.bases ?? [];
+        if (first) {
+          crit = new Set(r.longest.path);
+          layout();
+          $(root, '[data-n="gen"]').textContent = grouped(maxGen);
+        }
+        // Centre the detail view on the answer when it fits, and on A otherwise.
+        const gs = [left, right, ...bases].map((i) => gen[i]!);
+        const lo = Math.min(...gs);
+        const hi = Math.max(...gs);
+        center = hi - lo < span() * 0.8 ? (lo + hi) / 2 : gen[left]!;
+        $(root, '[data-n="ms"]').textContent = `${Math.round(r.ms)} ms`;
+        stamp(root, r, `${grouped(n)} commits`);
+        paintSlots();
+        paintAnswer(r);
+        paintReceipts(r);
+        draw();
+      } while (again);
+    } catch (error) {
+      // call() never rejects, so only drawing the answer can land here.
+      answer.innerHTML = `<p>The answer couldn’t be drawn: <span class="refusal">${esc(String((error as Error).message ?? error))}</span></p>`;
     } finally {
       running = false;
       busy(root, false);
@@ -471,7 +483,7 @@ export default async function init(root: HTMLElement) {
   detail.addEventListener("pointerleave", () => (tip.hidden = true));
   detail.addEventListener("click", (event) => {
     const hit = nearest(event as PointerEvent);
-    if (!hit || running) return;
+    if (!hit) return;
     for (const b of presetButtons) b.setAttribute("aria-pressed", "false");
     if (active === "a") {
       left = hit.i;

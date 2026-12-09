@@ -279,6 +279,11 @@ export default function init(root: HTMLElement) {
     const strict = await call("pack.read", { pack: hex, format: "sha1", verify: true });
     const deep = await call("pack.read", { pack: hex, format: "sha1", verify: false });
     busy(root, false);
+    if (!strict.ok || !deep.ok) {
+      verdictEl.hidden = false;
+      verdictEl.innerHTML = `<p class="pk-say">${refusal((strict.ok ? deep : strict).error ?? "engine error")}</p>`;
+      return;
+    }
     stamp(root, deep, "damaged");
     const from = Math.max(0, offset - 8);
     const to = Math.min(pack.length, from + 16);
@@ -303,8 +308,12 @@ ${lanes([
       busy(root, true);
       const reply = await call("pack.read", { pack: toHex(bytes), format: "sha1", verify: true });
       busy(root, false);
-      stamp(root, reply, "refused");
       verdictEl.hidden = false;
+      if (!reply.ok) {
+        verdictEl.innerHTML = `<p class="pk-say">${refusal(reply.error ?? "engine error")}</p>`;
+        return;
+      }
+      stamp(root, reply, "refused");
       verdictEl.innerHTML = `<div class="pk-vh"><p><b>${kind === "count" ? "A 32-byte pack that claims 4,294,967,295 objects" : `A ${bytes.length}-byte pack whose one blob claims 3 GiB`}</b></p><p class="pk-where">valid trailer, so it reaches the entry checks</p></div>
 <pre class="hexview">${rows(bytes, claim)}</pre>
 ${lanes([["As a push is admitted", "trailer, then the claim, before any allocation", reply, reply.ms]])}<p class="pk-say">${

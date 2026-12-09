@@ -1,33 +1,23 @@
 import { escape } from "./layout";
 
 /** The small tag on a figure: what kind of thing it is, so nothing on the page passes for more than it is. */
-export type Kind = "live" | "model" | "example" | "recorded" | "registry";
+export type Kind = "model" | "example" | "registry";
 const KIND: Record<Kind, string> = {
-  live: "Live",
   model: "Interactive model",
   example: "Worked example",
-  recorded: "Recorded run",
   registry: "From the repository",
 };
 
 /**
- * Where a figure's content comes from. A model runs a small TypeScript model of the rules in
- * the page; recorded and registry figures were read from the real binary or the checked-in
+ * Where the content of a figure that does not run the engine comes from. A model runs a small
+ * TypeScript model of the rules in the page; cargo and code figures were read from the checked-in
  * repository when the site was built.
  */
-export type Source = "model" | "browser" | "fg" | "readme" | "reality" | "docs" | "cargo" | "code" | "registries" | "neg" | "forge";
+export type Source = "model" | "cargo" | "code";
 const SOURCE: Record<Source, [string, string]> = {
   model: ["page model", "an animation of the protocol written for this page, in TypeScript"],
-  browser: ["Web Crypto", "computed by your browser's own SHA-1 and SHA-256, using Git's object framing"],
-  fg: ["fg binary", "recorded from a run of the real fg binary when this site was built"],
-  readme: ["README", "quoted from the README's dated, revision-bound evidence"],
-  reality: ["reality check", "read from docs/REALITY_CHECK_AND_BRIDGE_PLAN.md when this site was built"],
-  docs: ["docs/", "read from the project's documentation when this site was built"],
   cargo: ["Cargo.lock", "read from the workspace Cargo.lock and crate roots when this site was built"],
   code: ["Rust source", "read from the project's Rust source when this site was built"],
-  registries: ["registries/", "read from the project's machine-checked registries when this site was built"],
-  neg: ["negative evidence", "read from registries/negative_evidence.tsv when this site was built"],
-  forge: ["fg serve-http", "served live by FrankenGit's own HTTP server"],
 };
 
 export const icon = (name: keyof typeof ICONS) =>
@@ -140,7 +130,7 @@ export function figure(o: {
  * engine's measured run time into [data-ms] after each call (see `stamp` in figures/lib.ts).
  */
 export const engineBadge = (crate: string) =>
-  `<span class="eng" data-eng title="FrankenGit’s own Rust (${escape(crate)}), compiled to WebAssembly and running in your browser"><i aria-hidden="true"></i><b>${escape(crate)}</b><span>in this tab</span><em data-ms aria-live="polite"></em></span>`;
+  `<span class="eng" data-eng title="FrankenGit’s own Rust (${escape(crate)}), compiled to WebAssembly and running in your browser"><i aria-hidden="true"></i><b>${escape(crate)}</b><span>in this tab</span><em data-ms></em></span>`;
 
 /** A static panel that is not a figure: the same frame, no script. */
 export const panel = (body: string, className = "") => `<div class="panel reveal ${className}">${body}</div>`;
@@ -153,13 +143,6 @@ export const seg = (name: string, label: string, options: [value: string, text: 
 export const toggle = (name: string, label: string, on = false) =>
   `<button type="button" class="toggle" data-toggle="${name}" aria-pressed="${on}"><i></i>${escape(label)}</button>`;
 
-/** Embeds data for a figure's script in its markup, so the figure needs no second request. */
-export const embed = (name: string, data: unknown) =>
-  `<script type="application/json" data-embed="${name}">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>`;
-
-/** A status chip, in the reality check's own vocabulary. */
-export const status = (kind: string, text?: string) => `<span class="status ${escape(kind.toLowerCase().replace(/[^a-z]+/g, "-"))}">${escape(text ?? kind)}</span>`;
-
 /** A code block with a copy button. Lines starting with `#` are comments. */
 export function terminal(label: string, lines: string[]) {
   const body = lines
@@ -169,10 +152,4 @@ export function terminal(label: string, lines: string[]) {
   return `<div class="term"><div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-label">${escape(label)}</span><button type="button" class="copy" data-copy="${escape(text)}" aria-label="Copy commands">${icon("copy")}<span>Copy</span></button></div><pre><code>${body}</code></pre></div>`;
 }
 
-const ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
-const TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
-export function spell(n: number, capital = false) {
-  const s = n < 20 ? ONES[n]! : n < 100 ? `${TENS[Math.floor(n / 10) - 2]}${n % 10 ? `-${ONES[n % 10]}` : ""}` : String(n);
-  return capital ? s[0]!.toUpperCase() + s.slice(1) : s;
-}
 export const grouped = (n: number) => n.toLocaleString("en-US");

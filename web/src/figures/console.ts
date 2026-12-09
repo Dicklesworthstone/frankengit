@@ -158,12 +158,17 @@ const ATTEMPTS: Record<string, Attempt> = {
     op: "authority.race",
     request: () => ({}),
     read: (r) => {
-      const lost = (r.steps ?? []).filter((s: any) => s.outcome === "PredecessorMismatch").length;
+      const steps: any[] = r.steps ?? [];
+      const lost = steps.filter((s) => s.outcome === "PredecessorMismatch").length;
+      // The sentence is the steps the store returned, in order.
+      const events = steps
+        .filter((s) => s.actor !== "forge" && s.outcome !== "Present")
+        .map((s) => (s.outcome === "Committed" ? `${s.actor} publishes generation ${s.generation}` : `${s.actor}’s swap on a stale token is refused`));
       return {
         kind: "resolved",
         name: "PredecessorMismatch",
         title: "Exactly one writer wins each head.",
-        say: `Writers A and B read the same head and both try to replace it. A wins generation 2. B’s compare-and-swap is refused, so it re-reads and publishes generation 3 on top. A’s stale token, arriving late, is refused too.`,
+        say: `Writers A and B read the same head and both try to replace it. Then: ${events.join("; ")}.`,
         rows: [
           ["steps", String(r.steps?.length ?? 0)],
           ["refused swaps", String(lost)],
@@ -308,7 +313,9 @@ export default function init(root: HTMLElement) {
       record.innerHTML = `<dl class="kv">${o.rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
     } catch (error) {
       if (mine !== run) return;
-      verdict.innerHTML = `<p class="micro">FrankenGit says</p><p class="verdict-main">The engine didn’t load (${esc(String((error as Error).message ?? error))}). Reloading the page usually fixes it.</p>`;
+      // The message already says what failed (the engine, or fetching the recorded sample).
+      record.hidden = true;
+      verdict.innerHTML = `<p class="micro">FrankenGit says</p><p class="verdict-main">This attempt didn’t run: ${esc(String((error as Error).message ?? error))}. Reloading the page usually fixes it.</p>`;
     } finally {
       if (mine === run) busy(root, false);
     }

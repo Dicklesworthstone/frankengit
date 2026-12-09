@@ -20,7 +20,7 @@ export default function init(root: HTMLElement) {
   const origin = $(root, "[data-origin]");
   const buttons = $$<HTMLButtonElement>(root, "[data-ask]");
   let snap: Snapshot | undefined;
-  let present: Uint8Array | undefined;
+  let present: { bytes: Uint8Array; head: string; commit: string } | undefined;
   let leaves = 0;
   let run = 0;
 
@@ -31,12 +31,17 @@ export default function init(root: HTMLElement) {
     origin.textContent = snap.live ? "frankengit.com/forge · live" : `recorded ${snap.at?.slice(0, 10)}`;
     return snap;
   }
-  /** The forge's answer for one id; a head that moved since the snapshot is re-pinned once. */
-  async function answer(id: string): Promise<Uint8Array> {
+  /**
+   * The forge's answer for one id (the latest commit when none is given), with the snapshot it was
+   * asked against. A head that moved since the snapshot is re-pinned once, and the answer is then
+   * checked against the new head, never the old one.
+   */
+  async function answer(id?: string): Promise<{ bytes: Uint8Array; s: Snapshot; id: string }> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const s = snap ?? (await fresh());
-      const got = await envelope(id, s);
-      if (got && got.status === 200) return got.bytes;
+      const target = id ?? s.commit;
+      const got = await envelope(target, s);
+      if (got && got.status === 200) return { bytes: got.bytes, s, id: target };
       if (got?.status === 409 && attempt === 0) {
         await fresh();
         continue;
@@ -51,25 +56,34 @@ export default function init(root: HTMLElement) {
     for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.ask === kind));
     busy(root, true);
     try {
-      const s = snap ?? (await fresh());
-      let target = s.commit;
-      let pin = s.head;
+      let target: string;
+      let pin: string;
       let bytes: Uint8Array;
       if (kind === "absent") {
-        target = s.live ? randomId() : (await recorded()).absent.id;
-        q.innerHTML = `Is <code>${esc(target.slice(0, 12))}…</code> in this repository?`;
-        bytes = await answer(target);
+        const s = snap ?? (await fresh());
+        const id = s.live ? randomId() : (await recorded()).absent.id;
+        if (mine !== run) return;
+        q.innerHTML = `Is <code>${esc(id.slice(0, 12))}…</code> in this repository?`;
+        const got = await answer(id);
+        ({ bytes, id: target } = got);
+        pin = got.s.head;
       } else {
-        present ??= await answer(s.commit);
-        bytes = present;
+        // One proof per head: a head that moved replaces it, so no click checks an old answer.
+        if (!present || present.head !== snap?.head) {
+          const got = await answer();
+          present = { bytes: got.bytes, head: got.s.head, commit: got.id };
+        }
+        ({ bytes, commit: target, head: pin } = present);
         if (kind === "flip") {
-          bytes = present.slice();
+          bytes = present.bytes.slice();
           bytes[bytes.length - 40]! ^= 0x01;
         }
-        if (kind === "pin") pin = otherHead(s.head);
+        if (kind === "pin") pin = otherHead(present.head);
+        // A later click owns the question; this one's (cached) proof stays for it to reuse.
+        if (mine !== run) return;
         q.innerHTML =
           kind === "commit"
-            ? `Is commit <code>${esc(s.commit.slice(0, 12))}</code>, the latest on main, really in this repository?`
+            ? `Is commit <code>${esc(target.slice(0, 12))}</code>, the latest on main, really in this repository?`
             : kind === "flip"
               ? `What if one bit of the forge’s answer changed on the way?`
               : `What if the answer is about a different head than the one pinned?`;

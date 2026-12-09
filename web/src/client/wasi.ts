@@ -183,7 +183,12 @@ export async function run(
     (instance.exports._start as () => void)();
   } catch (e) {
     if (e instanceof Exit) code = e.code;
-    else throw e;
+    // A Rust panic aborts the module (panic = "abort") with a trap, after printing its message to
+    // stderr; keep that message rather than losing it with the exception.
+    else if (e instanceof WebAssembly.RuntimeError) {
+      code = 134;
+      err.push(utf8.encode(`${err.length ? "\n" : ""}trap: ${e.message}`));
+    } else throw e;
   }
   const ms = performance.now() - t0;
   const join = (parts: Uint8Array[]) => {

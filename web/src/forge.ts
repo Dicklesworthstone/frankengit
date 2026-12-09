@@ -12,7 +12,7 @@ export const forgeTitle = "Live forge";
 const pages: [path: string, label: string, what: string][] = [
   ["ui/", "Source", "Browse the tree at any branch or tag, read files byte for byte, and download a directory as an archive"],
   ["ui/history/", "History", "Commit log, with blame and diffs"],
-  ["ui/search/", "Search", "Literal, regex, word and symbol search over the indexed tip"],
+  ["ui/search/", "Search", "Find words and symbols in the indexed tip of main"],
   ["ui/branches/", "Branches", "Every branch with its tip"],
   ["ui/tags/", "Tags", "Every tag and its target"],
   ["ui/issues/", "Issues", "The native tracker. Empty: this project tracks work in .beads/ files"],

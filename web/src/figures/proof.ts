@@ -76,6 +76,8 @@ export default async function init(root: HTMLElement) {
       if (tamper) bytes[bytes.length - 40]! ^= 0x01;
       const r = await call("proof.verify", { envelope: toHex(bytes), head: current.head, object: entry.id, format: "sha1" });
       if (mine !== run) return;
+      // ok:false is the engine failing, not a verdict; a refusal arrives as ok:true with verified:false.
+      if (!r.ok) throw Error(`the engine stopped (${r.error ?? "unknown error"})`);
       stamp(root, r);
       const p = r.path ?? {};
       const sibs: string[] = p.siblings ?? [];
@@ -86,7 +88,7 @@ export default async function init(root: HTMLElement) {
         })
         .join("");
       facts.innerHTML = `<dl class="kv">
-<dt>object</dt><dd><b>${esc(entry.name)}</b> · ${entry.kind} <code class="oid" title="${entry.id}">${entry.id.slice(0, 12)}</code></dd>
+<dt>object</dt><dd><b>${esc(entry.name)}</b> · ${esc(entry.kind)} <code class="oid" title="${esc(entry.id)}">${esc(entry.id.slice(0, 12))}</code></dd>
 <dt>leaf</dt><dd>${p.index !== undefined ? `${n(p.index)} of ${n(p.leaves)}` : "—"}</dd>
 <dt>closure root</dt><dd>${esc(String(r.object_closure_root ?? "").replace(/^alg:\d+:/, "").slice(0, 24))}…</dd>
 <dt>decision</dt><dd>#${r.repository_sequence ?? "?"} · head generation ${r.head?.generation ?? "?"}</dd>
@@ -100,10 +102,12 @@ export default async function init(root: HTMLElement) {
       cmd.innerHTML = `<div class="term"><div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-label">Check the same answer offline</span><a class="copy" href="${url}" download="${esc(entry.name.replace(/[^\w.-]/g, "_"))}.proof">Download proof</a></div><pre><code><span class="p">$</span> fg verify-object \\
     --input ${esc(entry.name.replace(/[^\w.-]/g, "_"))}.proof \\
     --trusted-head '${esc(current.head)}' \\
-    --oid 'sha1:${entry.id}'</code></pre></div>`;
+    --oid 'sha1:${esc(entry.id)}'</code></pre></div>`;
     } catch (error) {
       if (mine !== run) return;
-      verdict.innerHTML = `<span class="why">The forge didn’t answer: ${esc(String((error as Error).message ?? error))}</span>`;
+      // Nothing from an earlier object stays on screen beside this failure.
+      path.innerHTML = facts.innerHTML = cmd.innerHTML = "";
+      verdict.innerHTML = `<span class="why">This answer wasn’t checked: ${esc(String((error as Error).message ?? error))}</span>`;
     } finally {
       if (mine === run) busy(root, false);
     }
@@ -133,6 +137,7 @@ export default async function init(root: HTMLElement) {
           const e = list[next++]!;
           const got = await fetchProof(e.id);
           const r = await call("proof.verify", { envelope: toHex(got.bytes), head: got.head, object: e.id, format: "sha1" });
+          if (!r.ok) throw Error(`the engine stopped (${r.error ?? "unknown error"})`);
           if (r.verified && r.present) ok++;
           bytes += got.bytes.length;
           ms += r.ms;
@@ -152,6 +157,6 @@ export default async function init(root: HTMLElement) {
       if (mine === run) busy(root, false);
     }
   });
-  const readme = list.find((e) => e.name === "README.md") ?? list[0]!;
-  await show(readme);
+  const readme = list.find((e) => e.name === "README.md") ?? list[0];
+  if (readme) await show(readme);
 }

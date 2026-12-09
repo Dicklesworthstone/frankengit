@@ -12,17 +12,6 @@ export const $ = <T extends Element = HTMLElement>(root: ParentNode, selector: s
 export const $$ = <T extends Element = HTMLElement>(root: ParentNode, selector: string): T[] => [
   ...root.querySelectorAll<T>(selector),
 ];
-export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-export const mix = (a: number, b: number, t: number) => a + (b - a) * t;
-export const smooth = (t: number) => {
-  const c = clamp(t, 0, 1);
-  return c * c * (3 - 2 * c);
-};
-/** Minus signs and grouping the way the text around the figures sets them. */
-export const fmt = (v: number, digits = 0) =>
-  v
-    .toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })
-    .replace("-", "−");
 
 
 /** mulberry32: the figures that draw lots are repeatable from their seed. */
@@ -121,19 +110,6 @@ export function fit(
     onSize(w, h, ratio);
   };
   new ResizeObserver(apply).observe(canvas);
-  apply();
-}
-
-/** Calls back with the width of an element, so that drawn text keeps its size on a phone. */
-export function onWidth(el: Element, draw: (w: number) => void) {
-  let last = 0;
-  const apply = () => {
-    const w = Math.max(280, Math.round(el.clientWidth));
-    if (w === last) return;
-    last = w;
-    draw(w);
-  };
-  new ResizeObserver(apply).observe(el);
   apply();
 }
 
@@ -246,11 +222,6 @@ export const short = (hex: string, n = 8) => hex.slice(0, n);
 export async function digest(algorithm: "SHA-1" | "SHA-256", bytes: Uint8Array) {
   const buffer = await crypto.subtle.digest(algorithm, bytes as unknown as ArrayBuffer);
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/** Reads data a figure's markup carries (parts.ts `embed`). */
-export function embedded<T>(root: ParentNode, name: string): T {
-  return JSON.parse($(root, `script[data-embed="${name}"]`).textContent!) as T;
 }
 
 /** Escapes text for markup the figures build. */

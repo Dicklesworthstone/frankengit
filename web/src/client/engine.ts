@@ -73,11 +73,25 @@ export const crateOf = (op: string) => {
   return owner[op.split(".")[0]!] ?? "fgit-web";
 };
 
-/** One request to the engine. */
+/**
+ * One request to the engine. It never rejects: an engine that fails to download or compile (a
+ * dropped connection, or a cached page asking for a build that is gone) answers { ok: false },
+ * which every figure already shows, and the next call tries the download again.
+ */
 export async function call(op: string, request: Record<string, unknown> = {}): Promise<Reply> {
-  const module = await load();
   const stdin = JSON.stringify({ op, ...request });
-  const r = await run(module, { stdin });
+  let module: WebAssembly.Module;
+  try {
+    module = await load();
+  } catch (error) {
+    return { ok: false, error: `the engine did not load (${(error as Error).message ?? error})`, ms: 0 };
+  }
+  let r: Awaited<ReturnType<typeof run>>;
+  try {
+    r = await run(module, { stdin });
+  } catch (error) {
+    return { ok: false, error: `the engine did not start (${(error as Error).message ?? error})`, ms: 0 };
+  }
   const text = new TextDecoder().decode(r.stdout);
   let reply: Reply;
   try {
@@ -86,7 +100,8 @@ export async function call(op: string, request: Record<string, unknown> = {}): P
     reply = { ok: false, error: r.stderr || `engine exited ${r.code}`, ms: 0 };
   }
   reply.ms = r.ms;
-  const entry = { op, ok: reply.ok, ms: r.ms, inBytes: stdin.length, outBytes: text.length, at: Date.now() };
+  const inBytes = new TextEncoder().encode(stdin).length;
+  const entry = { op, ok: reply.ok, ms: r.ms, inBytes, outBytes: r.stdout.length, at: Date.now() };
   log.push(entry);
   dispatchEvent(new CustomEvent("fg:call", { detail: entry }));
   return reply;

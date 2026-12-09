@@ -56,12 +56,18 @@ export async function snapshot(): Promise<Snapshot> {
     });
     if (!r.ok) throw Error(`HTTP ${r.status}`);
     const j = await r.json();
-    if (typeof j.snapshot_token !== "string") throw Error("no snapshot token");
+    // Everything below reaches markup, so anything not in its exact form is not used.
+    const sha1 = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+    if (typeof j.snapshot_token !== "string" || !/^alg:\d+:[0-9a-f]+$/.test(j.snapshot_token)) throw Error("no snapshot token");
+    if (!sha1(j.source_commit) || !sha1(j.root_tree)) throw Error("malformed snapshot");
     const name = (hex: string) => new TextDecoder().decode(Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16)));
     const entries = Array.isArray(j.entries)
-      ? j.entries.map((e: { name_hex: string; object_id: string; kind: string }) => ({ name: name(e.name_hex), id: e.object_id, kind: e.kind }))
+      ? j.entries
+          .filter((e: any) => sha1(e?.object_id) && typeof e.name_hex === "string" && /^(?:[0-9a-f]{2})+$/.test(e.name_hex) && typeof e.kind === "string" && /^[a-z]+$/.test(e.kind))
+          .map((e: { name_hex: string; object_id: string; kind: string }) => ({ name: name(e.name_hex), id: e.object_id, kind: e.kind }))
       : undefined;
-    return { head: j.snapshot_token, commit: j.source_commit, tree: j.root_tree, live: true, entries };
+    // An empty list is no list: the caller falls back to the recorded tree instead of showing none.
+    return { head: j.snapshot_token, commit: j.source_commit, tree: j.root_tree, live: true, entries: entries?.length ? entries : undefined };
   } catch {
     const rec = await recorded();
     return { head: rec.head, commit: rec.commit, tree: rec.tree, live: false, at: rec.at };

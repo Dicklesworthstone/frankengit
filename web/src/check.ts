@@ -42,9 +42,8 @@ for (const page of pages) {
     }
   }
   // Claims the project forbids (AGENTS.md §10, README): the licence is not open source, and there
-  // is no standardized "protocol v2 push". The "is not" list may name what FrankenGit is not.
+  // is no standardized "protocol v2 push".
   const prose = markup
-    .replace(/<ul class="isnot">[\s\S]*?<\/ul>/g, "")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
   for (const m of prose.matchAll(/open[- ]source/gi)) {

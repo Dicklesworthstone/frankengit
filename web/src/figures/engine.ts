@@ -4,7 +4,7 @@
  */
 import { call, engineBytes, loadMs, log, sample, toHex, type Logged } from "../client/engine";
 import { recorded } from "../client/forge";
-import { $, $$, busy, esc, stamp } from "./lib";
+import { $, $$, busy, stamp } from "./lib";
 
 /** The crates each op runs: the ones its engine module calls, and the ones doing the work underneath. */
 const USES: Record<string, string[]> = {
@@ -71,10 +71,14 @@ export default function init(root: HTMLElement) {
       ];
       const pack = await call("pack.build", { format: "sha1", objects: [{ kind: "blob", body: toHex(new TextEncoder().encode("hello\n")), path: "a" }] });
       if (pack.pack) steps.push(["pack.read", { pack: pack.pack, format: "sha1", verify: true }]);
-      for (const [op, req] of steps) await call(op, req);
-      stamp(root, { ms: log.slice(-steps.length - 1).reduce((s, x) => s + x.ms, 0) }, `${steps.length + 1} calls`);
+      const replies = [pack];
+      for (const [op, req] of steps) replies.push(await call(op, req));
+      // ok:false is an op or the engine failing; a refusal is still ok:true.
+      const failed = replies.find((r) => !r.ok);
+      if (failed) throw Error(failed.error ?? "an op failed");
+      stamp(root, { ms: replies.reduce((s, r) => s + r.ms, 0) }, `${replies.length} calls`);
     } catch (error) {
-      set("calls", `failed: ${esc(String(error))}`);
+      set("calls", `failed: ${String((error as Error).message ?? error)}`);
     } finally {
       busy(root, false);
       go.disabled = false;

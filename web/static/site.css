@@ -75,6 +75,19 @@ html {
     scroll-behavior: smooth;
   }
 }
+/* Reduced motion: every animation lands on its end state at once and loops stop after one pass.
+   The figures' results are the same; only the movement goes. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+}
 body {
   margin: 0;
   min-height: 100svh;

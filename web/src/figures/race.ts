@@ -100,7 +100,9 @@ export default function init(root: HTMLElement) {
       })
       .join("");
     const committed = heads.length ? heads.length - 1 : 0;
-    tally.innerHTML = `<div class="hot"><b>${heads.at(-1)?.generation ?? 0}</b><span>generation</span></div><div class="good"><b>${committed}</b><span>writes published</span></div><div class="${refused.length ? "bad" : ""}"><b>${refused.length}</b><span>stale writes refused</span></div><div><b>0</b><span>writes lost</span></div>`;
+    // A published write is lost when the next published head did not name it as its predecessor.
+    const lost = heads.slice(1).filter((h, i) => h.predecessor !== heads[i]!.head).length;
+    tally.innerHTML = `<div class="hot"><b>${heads.at(-1)?.generation ?? 0}</b><span>generation</span></div><div class="good"><b>${committed}</b><span>writes published</span></div><div class="${refused.length ? "bad" : ""}"><b>${refused.length}</b><span>stale writes refused</span></div><div class="${lost ? "bad" : ""}"><b>${lost}</b><span>writes lost</span></div>`;
     stepBtn.disabled = shown >= steps.length;
     stepBtn.textContent = shown >= steps.length ? "Done" : shown ? "Next step" : "Step";
   }

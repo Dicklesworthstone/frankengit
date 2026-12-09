@@ -91,6 +91,8 @@ export default function init(root: HTMLElement) {
 
   let pending = false;
   let again = false;
+  /** The queue entries the drawn rows belong to; removal goes by entry, not by position. */
+  let painted: [Op, number][] = [];
   async function run() {
     if (pending) {
       again = true;
@@ -99,14 +101,16 @@ export default function init(root: HTMLElement) {
     pending = true;
     busy(root, true);
     try {
+      const sent = [...queue];
       const r = await call("agents.broker", {
         run: [...allowed.run],
         capability: [...allowed.capability],
         budget,
-        requests: queue.map(([op, cost]) => ({ op, cost })),
+        requests: sent.map(([op, cost]) => ({ op, cost })),
       });
       stamp(root, r);
-      paint(r);
+      painted = sent;
+      paint(r, sent);
     } finally {
       pending = false;
       busy(root, false);
@@ -117,7 +121,7 @@ export default function init(root: HTMLElement) {
     }
   }
 
-  function paint(r: Reply) {
+  function paint(r: Reply, queue: [Op, number][]) {
     if (!r.ok) {
       const why = WHY[r.error ?? ""];
       list.innerHTML = queue
@@ -172,7 +176,9 @@ export default function init(root: HTMLElement) {
     }
     const drop = t.closest<HTMLButtonElement>("[data-drop]");
     if (drop) {
-      queue.splice(Number(drop.dataset.drop), 1);
+      const at = queue.indexOf(painted[Number(drop.dataset.drop)]!);
+      if (at < 0) return;
+      queue.splice(at, 1);
       void run();
       return;
     }
