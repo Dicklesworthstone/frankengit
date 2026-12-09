@@ -278,9 +278,35 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
             self.authorized.clone_from(required);
             return Ok(());
         }
+        // The walk has two phases over one stack. Phase one expands only the
+        // visible roots that are themselves required, such as the old tip of
+        // a fast-forward: a root commit's tree is walked at once, and its
+        // parents are parked in `history`, one group per commit. When that
+        // stack empties, phase two pushes the remaining roots and then the
+        // parked groups, so the first parked group pops first. From then on
+        // commit parents are visited ahead of their trees, which keeps file
+        // bodies out of the usual existing-ancestor branch creation path.
+        // With no required root, phase one is empty and the walk is the
+        // plain parents-first walk.
+        //
+        // An ordinary push reuses objects of the snapshot it extends: the old
+        // tip and the unchanged entries of its new trees. Walking history
+        // first read every commit and nearly every tree ever written before
+        // reaching that snapshot, so the proof's cost grew with the
+        // repository's age until it passed the edge budget and refused every
+        // push. The proof is unchanged: only objects reached from visible
+        // roots count, under the same edge and byte budgets, and a walk that
+        // finds nothing visits the same objects in either order.
         let mut pending = Vec::new();
+        let mut history: Vec<Vec<GitOid>> = Vec::new();
+        let mut snapshots = true;
         let mut requirements = BTreeMap::new();
-        for id in self.validator.visible_roots.iter().rev() {
+        let (wanted_roots, later_roots): (Vec<&GitOid>, Vec<&GitOid>) = self
+            .validator
+            .visible_roots
+            .iter()
+            .partition(|id| wanted.contains(*id));
+        for id in wanted_roots.into_iter().rev() {
             enqueue(
                 *id,
                 None,
@@ -292,7 +318,30 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
         }
         // A root is visited once. Every subsequently discovered kind
         // requirement is nevertheless checked, including after that visit.
-        while let Some(id) = pending.pop() {
+        loop {
+            let Some(id) = pending.pop() else {
+                if !snapshots {
+                    break;
+                }
+                snapshots = false;
+                for id in later_roots.iter().rev() {
+                    enqueue(
+                        **id,
+                        None,
+                        &mut pending,
+                        &mut requirements,
+                        &self.kinds,
+                        deadline,
+                    )?;
+                }
+                for group in history.drain(..).rev() {
+                    pending
+                        .try_reserve(group.len())
+                        .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
+                    pending.extend(group);
+                }
+                continue;
+            };
             checkpoint(deadline)?;
             let expected = requirements.get(&id).copied().flatten();
             if self.validator.reuse_admitted_blobs
@@ -339,18 +388,30 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
             })?;
             check_kind(actual, expected)?;
             wanted.remove(&id);
-            // Stored edges are traversed deterministically. Commit parents are
-            // visited ahead of their trees, avoiding file-body work on the
-            // usual existing-ancestor branch creation path.
+            // Stored edges are traversed deterministically (see the phases
+            // above). While snapshots are expanded, a commit's parents wait.
+            let mut parked = Vec::new();
             for (child, kind) in edges {
+                let stack =
+                    if snapshots && actual == ObjectType::Commit && kind == ObjectType::Commit {
+                        &mut parked
+                    } else {
+                        &mut pending
+                    };
                 enqueue(
                     child,
                     Some(kind),
-                    &mut pending,
+                    stack,
                     &mut requirements,
                     &self.kinds,
                     deadline,
                 )?;
+            }
+            if !parked.is_empty() {
+                history
+                    .try_reserve(1)
+                    .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
+                history.push(parked);
             }
         }
         // An uploaded wrapper commit/tree or a delta program cannot revive

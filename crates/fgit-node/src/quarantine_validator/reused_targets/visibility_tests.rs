@@ -652,3 +652,104 @@ fn production_factory_cannot_republish_disconnected_history_through_an_uploaded_
         node.shutdown().unwrap();
     }
 }
+
+/// A linear history in which commit `i` holds one file, `f`, reading
+/// `<label> <i>`. Returns every object, then the commits and the file blobs,
+/// oldest first.
+fn linear_history(
+    format: GitHashAlgorithm,
+    label: &str,
+    length: usize,
+) -> (Vec<Raw>, Vec<Raw>, Vec<Raw>) {
+    let (mut objects, mut commits, mut blobs) = (Vec::new(), Vec::<Raw>::new(), Vec::new());
+    for i in 0..length {
+        let blob = raw(
+            format,
+            ObjectType::Blob,
+            format!("{label} {i}\n").into_bytes(),
+        );
+        let files = tree(format, &[("f", blob.id)]);
+        let parents: Vec<GitOid> = commits.last().map(|c| c.id).into_iter().collect();
+        let next = commit(format, files.id, &parents, &format!("{label} {i}"));
+        objects.extend([blob.clone(), files, next.clone()]);
+        blobs.push(blob);
+        commits.push(next);
+    }
+    (objects, commits, blobs)
+}
+
+#[test]
+fn a_fast_forward_proves_reuse_from_the_snapshot_it_extends_before_any_history() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = OneNode::init(scratch.config(format)).unwrap().0;
+        let (mut originals, main, main_files) = linear_history(format, "main", 30);
+        let (side_objects, side, _) = linear_history(format, "side", 30);
+        originals.extend(side_objects);
+        put(&node, &originals);
+        let tip = main.last().unwrap().id;
+        // A second visible root with its own deep history: whichever of the two
+        // sorts first, the root that the push extends is expanded first.
+        let v = fixture_validator(
+            &node,
+            &originals,
+            &[tip, side.last().unwrap().id],
+            PackLimits::default(),
+        );
+        let bases = ExternalBases {
+            bases: BTreeMap::new(),
+            read_bytes: 0,
+        };
+        // Extending main reuses its old tip and the unchanged file. The tip
+        // names its tree and parent (2 edges) and the tree names the file (1),
+        // so the proof needs exactly 3 edges however deep history is. Walking
+        // parents first, as before, spent 2 edges per ancestor before reaching
+        // that tree.
+        let reused = BTreeSet::from([tip, main_files.last().unwrap().id]);
+        for (budget, answer) in [(3, Ok(())), (2, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(frontier.authorize(&reused, &mut left, &mut || true), answer);
+            if answer.is_ok() {
+                assert_eq!(left, 0);
+                assert_eq!(
+                    frontier.kind(tip, &mut || true).unwrap(),
+                    ObjectType::Commit
+                );
+            }
+        }
+        // History remains a proof path after the required snapshot: a file
+        // only the first commit had (a revert), together with the old tip.
+        let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+        let mut left = 1000;
+        frontier
+            .authorize(
+                &BTreeSet::from([tip, main_files[0].id]),
+                &mut left,
+                &mut || true,
+            )
+            .unwrap();
+        // With no required root the walk is the plain parents-first one: a
+        // branch created at the first commit costs 2 edges for each of the 29
+        // later commits and reads no tree.
+        let one_root = fixture_validator(&node, &originals, &[tip], PackLimits::default());
+        for (budget, answer) in [(58, Ok(())), (57, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&one_root, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(
+                frontier.authorize(&BTreeSet::from([main[0].id]), &mut left, &mut || true),
+                answer
+            );
+        }
+        // An object no visible root reaches is still refused.
+        let hidden = raw(format, ObjectType::Blob, b"never visible".to_vec());
+        put(&node, std::slice::from_ref(&hidden));
+        let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+        let mut left = 1000;
+        assert_eq!(
+            frontier.authorize(&BTreeSet::from([hidden.id]), &mut left, &mut || true),
+            Err(RefusalCode::ObjectClosureIncomplete)
+        );
+        node.shutdown().unwrap();
+    }
+}
