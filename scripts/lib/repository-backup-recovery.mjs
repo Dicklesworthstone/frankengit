@@ -158,17 +158,17 @@ async function physicalLocalInput(path, live) {
   }
 }
 
-async function physicalPaths(options, live, companionSelected) {
+async function physicalPaths(options, live, acquisitionSelected) {
   const paths = {};
   for (const k of ['witness', 'cacheDirectory', 'destination', 'approvalRecord', 'fg', 'approval', 'trustKey', 'sourceFile', 'lfsSourceFile', 'caFile', 'repairCatalog', 'lfsRepairCatalog']) {
-    if (options[k] === undefined || (k === 'lfsRepairCatalog' && !companionSelected)) continue;
-    live.check();
-    if (k === 'lfsRepairCatalog' || k === 'sourceFile' || k === 'lfsSourceFile' || k === 'caFile') {
-      // These capabilities may have expired and their directories may have
-      // been removed. Cached recovery still checks all surviving path prefixes.
-      paths[k] = await physicalLocalInput(options[k], live);
+    if (options[k] === undefined) continue;
+    if (['sourceFile', 'lfsSourceFile', 'caFile', 'repairCatalog', 'lfsRepairCatalog'].includes(k)) {
+      // Acquisition evidence cannot choose (or suppress) an approved checkpoint.
+      // On cache reuse, entire former acquisition directories may be offline.
+      if (acquisitionSelected) paths[k] = await physicalLocalInput(options[k], live);
       continue;
     }
+    live.check();
     try { paths[k] = await realpath(options[k]); }
     catch (error) {
       if (error.code !== 'ENOENT') throw error;
@@ -177,24 +177,12 @@ async function physicalPaths(options, live, companionSelected) {
       paths[k] = join(await realpath(dirname(options[k])), basename(options[k]));
     }
   }
-  if (options.repairReplicas) {
-    paths.repairReplicas = [];
-    for (const path of options.repairReplicas) {
-      live.check();
-      try { paths.repairReplicas.push(await realpath(path)); }
-      catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-        paths.repairReplicas.push(join(await realpath(dirname(path)), basename(path)));
-      }
+  if (acquisitionSelected) {
+    for (const k of ['repairReplicas', 'lfsRepairReplicas', 'localInputs']) {
+      if (!options[k]) continue;
+      paths[k] = [];
+      for (const path of options[k]) paths[k].push(await physicalLocalInput(path, live));
     }
-  }
-  if (companionSelected && options.lfsRepairReplicas) {
-    paths.lfsRepairReplicas = [];
-    for (const path of options.lfsRepairReplicas) paths.lfsRepairReplicas.push(await physicalLocalInput(path, live));
-  }
-  if (options.localInputs) {
-    paths.localInputs = [];
-    for (const path of options.localInputs) paths.localInputs.push(await physicalLocalInput(path, live));
   }
   if (options.candidates) {
     // Only approvals participate in pre-selection I/O. Losing payload/control
@@ -207,12 +195,12 @@ async function physicalPaths(options, live, companionSelected) {
   // Availability of a local companion cannot discard higher signed evidence.
   // Do not even resolve a companion (or its parents) until selection/observation
   // has retained the winning source. Losing companions remain entirely unopened.
-  if (companionSelected && options.lfsArchive) paths.lfsArchive = await physicalLocalInput(options.lfsArchive, live);
+  if (acquisitionSelected && options.lfsArchive) paths.lfsArchive = await physicalLocalInput(options.lfsArchive, live);
   separated(paths);
   // The only companion inside the writable cache is its exact publisher-owned
   // filename. Do not resolve the leaf: the existing lstat and native no-follow
   // checks must still see replacement symlinks.
-  if (companionSelected && (options.cachedLfsSha256 || options.lfsSourceFile || options.lfsRepairCatalog)) {
+  if (acquisitionSelected && (options.cachedLfsSha256 || options.lfsSourceFile || options.lfsRepairCatalog)) {
     paths.lfsArchive = join(paths.cacheDirectory, backupLfsReplicaName(options.cachedLfsSha256 ?? options.expectedLfsSha256));
   }
   live.check(); return paths;
@@ -264,8 +252,8 @@ export async function recoverRepositoryBackup(raw) {
   // that constrained it. Protect ALL supplied approval paths until native work
   // and cache publication finish, without opening losing payload/control paths.
   const retainedCandidates = options.candidates;
-  let companionSelected = false;
-  const protectedPaths = () => physicalPaths(retainedCandidates ? { ...options, candidates: retainedCandidates } : options, live, companionSelected);
+  let acquisitionSelected = false;
+  const protectedPaths = () => physicalPaths(retainedCandidates ? { ...options, candidates: retainedCandidates } : options, live, acquisitionSelected);
   if (typeof process.getuid !== 'function' || constants.O_NOFOLLOW === undefined || constants.O_DIRECTORY === undefined) fail('backup_unsupported_filesystem');
   let phase = 'validating', checkpoint = null, candidate = null, acquisition = null, native = null, complete = null;
   let reconstruction = null, lfsReconstruction = null, checkpointSelection = null;
@@ -328,7 +316,7 @@ export async function recoverRepositoryBackup(raw) {
         gate();
         if (BigInt(statement.artifact.bytes) > BigInt(live.maximumBytes)) fail('backup_selected_archive_limit');
         if (options.expectedLfsBytes && BigInt(options.expectedLfsBytes) > BigInt(live.maximumBytes)) fail('backup_download_lfs_archive_limit');
-        companionSelected = true;
+        acquisitionSelected = true;
         const paths = await protectedPaths();
         let mayAcquireCompanion = Boolean(options.lfsSourceFile || options.lfsRepairCatalog);
         await checkCompanionPaths(options, paths, live, mayAcquireCompanion);

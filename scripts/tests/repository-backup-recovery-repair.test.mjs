@@ -1,7 +1,7 @@
 // Real fragments, signatures and files. The invoked native-schema peer is NOT fg.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, unlink, readdir, lstat, symlink } from 'node:fs/promises';
+import { writeFile, readFile, unlink, readdir, lstat, symlink, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { recoverRepositoryBackup, repositoryBackupRecoveryOptions } from '../lib/repository-backup-recovery.mjs';
@@ -78,6 +78,31 @@ test('missing explicit replica does not prevent reconstruction from remaining fr
   const r = await recoverRepositoryBackup({ ...f.options, repairReplicas: [join(f.root, '0-absent'), f.a, f.b] });
   assert.equal(r.acquisition.reconstruction.replicas[0].unavailable, 'ENOENT');
   assert.deepEqual(await readFile(f.cached), DATA);
+});
+test('an offline repair volume cannot block surviving donors or a later cache-only retry', async t => {
+  const f = await recoveryFixture(t);
+  const data = Buffer.alloc(32768, 0x42);
+  await f.sign(data);
+  const mounted = join(f.root, 'mounted');
+  await mkdir(mounted, { mode: 0o700 });
+  const catalog = join(mounted, 'catalog'), replica = join(mounted, 'replica');
+  await writeFile(replica, data);
+  await catalogRepositoryBackupChunks({ input: replica, output: catalog, approval: f.approval, trustKey: f.trustKey,
+    policy: f.options.policy, maximumBytes: data.length });
+  await unlink(f.local);
+  const { sourceFile, caFile, ...base } = f.verifyOptions();
+  const missing = join(f.root, 'offline', 'nested', 'replica');
+  const options = { ...base, repairCatalog: catalog, repairReplicas: [missing, replica],
+    maximumBytes: data.length, maximumAcquisitionBytes: 4 * data.length, timeoutMs: 120000 };
+  const first = await recoverRepositoryBackup(options);
+  assert.equal(first.acquisition.reconstruction.replicas.find(row => row.input === missing).unavailable, 'ENOENT');
+  assert.deepEqual(await readFile(first.candidate.input), data);
+  await rm(mounted, { recursive: true });
+  const second = await recoverRepositoryBackup({ ...options, checkpoint: first.checkpoint });
+  assert.equal(second.acquisition.mode, 'cached');
+  assert.deepEqual(second.checkpoint, first.checkpoint);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual((await f.events()).map(event => event.operation), ['verify', 'verify']);
 });
 test('one unrecoverable range refuses before cache approval or native invocation', async t => {
   const f = await fixture(t); await writeFile(f.b, f.first);

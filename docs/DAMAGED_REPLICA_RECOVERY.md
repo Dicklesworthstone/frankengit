@@ -64,8 +64,17 @@ SIGTERM drains owned work; SIGKILL can leave quarantine and a blocking witness
 lease. No lock stealing, reset or deletion of another process's scratch occurs.
 
 An authenticated cache hit skips repair and network reads. The fragment/catalog
-arguments can be omitted on explicit offline continuation. Native `--resume`
-still requires the original checkpoint equality pins, destination, policy and
+arguments can be omitted on explicit offline continuation. You can also repeat
+the original repair arguments after a donor volume has been unmounted. Recovery
+uses the verified cache, or reads intact chunks from the surviving named donors
+if the cache is empty. A missing donor contributes no bytes.
+
+After authenticating the approval, recovery records its signed generation in
+the witness before inspecting the selected acquisition paths. An unreadable
+donor, URL list or TLS CA file can stop this attempt, but the recorded generation
+still constrains a later attempt with an older backup.
+
+Native `--resume` still requires the original checkpoint equality pins, destination, policy and
 version-2 approval record. Exit 4 remains reserved for observed native completion
 followed by local cleanup/output failure; other refusals/uncertainty use exit 1.
 
