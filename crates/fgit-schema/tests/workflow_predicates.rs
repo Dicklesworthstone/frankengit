@@ -187,7 +187,7 @@ fn unsupported_operators_and_expression_syntax_refuse_at_if_span() {
 }
 
 #[test]
-fn dependency_references_require_declared_direct_nonmatrix_sources_and_exports() {
+fn dependency_references_require_direct_sources_and_nonmatrix_exports() {
     for expression in [
         "needs.unknown.result == 'success'",
         "needs.unknown.outputs.flag == 'yes'",
@@ -217,10 +217,14 @@ fn dependency_references_require_declared_direct_nonmatrix_sources_and_exports()
         "  build:\n    strategy:\n      matrix:\n        platform: [one, two]\n",
     );
     refuse(&matrix);
-    refuse(&matrix.replace(
-        "needs.build.outputs.flag == 'yes'",
-        "needs.build.result == 'success'",
-    ));
+    assert!(
+        graph(&matrix.replace(
+            "needs.build.outputs.flag == 'yes'",
+            "needs.build.result == 'success'",
+        ))
+        .canonical_bytes()
+        .starts_with("fgit-workflow/v16\n")
+    );
     refuse(
         &matrix
             .replace("    needs: build\n", "    needs: build__matrix_000\n")

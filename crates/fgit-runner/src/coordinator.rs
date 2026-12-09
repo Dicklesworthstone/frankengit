@@ -15,7 +15,7 @@ use fgit_resource::kinds::NetworkPolicy;
 use fgit_schema::workflow::{Condition, OutputValues, WorkflowGraph, WorkflowRefusal};
 use fgit_types::{GitOid, RepositoryId, TenantId};
 
-use crate::workflow::conditions::job_condition;
+use crate::workflow::conditions::{extend_matrix_results, job_condition};
 use crate::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, StepObservation, WorkflowError};
 use crate::{
     BuildCommand, BuildInputCapsule, CheckOutcome, CheckReceipt, Commitment, ContainmentSubstrate,
@@ -1065,13 +1065,16 @@ fn validate_graph(graph: &WorkflowGraph) -> Result<(), CoordinatorRefusal> {
     Ok(())
 }
 fn completed_jobs(run: &ActiveRun) -> BTreeMap<&str, JobOutcome> {
-    run.job_statuses
+    let mut completed = run
+        .job_statuses
         .iter()
         .filter_map(|(id, status)| match status {
             JobStatus::Terminal(outcome) => Some((id.as_str(), *outcome)),
             _ => None,
         })
-        .collect()
+        .collect();
+    extend_matrix_results(&run.graph.jobs, &mut completed);
+    completed
 }
 #[cfg(test)]
 mod scheduling_tests;

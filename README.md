@@ -346,6 +346,10 @@ outcomes or conclusions, and captured output values. For example,
 an ordinary command failure. Comparisons are exact, bounded, and graph-bound;
 an unavailable value refuses before the consumer runs. The trusted coordinator
 shares the evaluator and preserves the decisions in recoverable check evidence.
+Result conditions can also name a complete matrix dependency: for example,
+`if: failure() && needs.build.result == 'failure'` selects diagnostics after
+every build variant settles, including fail-fast skips. Each variant retains
+its own execution evidence; cancelled or refused members still block consumers.
 See [native workflow conditions](docs/NATIVE_WORKFLOW_CONDITIONS.md) for the
 accepted syntax, default success gate, empty-value behavior, and recovery rules.
 

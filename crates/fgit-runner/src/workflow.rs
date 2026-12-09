@@ -676,6 +676,7 @@ impl WorkflowPlan {
                 }
             }
             completed.insert(job.id.as_str(), result.outcome);
+            conditions::extend_matrix_results(&self.graph.jobs, &mut completed);
             executor.observe_job(&result);
             report.jobs.push(result);
         }

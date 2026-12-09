@@ -3,9 +3,45 @@
 use super::{JobOutcome, JobReport, StepOutcome, WorkerFailure, output_values};
 use fgit_schema::workflow::matrix::MatrixBinding;
 use fgit_schema::workflow::{
-    Comparison, Condition, ConditionPredicate, ConditionReference, OutputValues, StatusGate,
+    Comparison, Condition, ConditionPredicate, ConditionReference, Job, OutputValues, StatusGate,
 };
 use std::collections::BTreeMap;
+
+/// Extend only the private predicate context with complete matrix results.
+/// Membership comes from the immutable compiled bindings, never ID spelling.
+/// Callers retain the individual observations in reports, status and check facts;
+/// these derived values do not represent additional executions or green checks.
+pub(crate) fn extend_matrix_results<'a>(
+    jobs: &'a [Job],
+    completed: &mut BTreeMap<&'a str, JobOutcome>,
+) {
+    let mut groups = BTreeMap::new();
+    for job in jobs {
+        let Some(binding) = &job.matrix else { continue };
+        let result = groups
+            .entry(binding.source_job())
+            .or_insert(Some(JobOutcome::Succeeded));
+        *result = matrix_result_pair(*result, completed.get(job.id.as_str()).copied());
+    }
+    for (group, result) in groups {
+        if let Some(result) = result {
+            completed.insert(group, result);
+        } else {
+            completed.remove(group);
+        }
+    }
+}
+
+fn matrix_result_pair(left: Option<JobOutcome>, right: Option<JobOutcome>) -> Option<JobOutcome> {
+    use JobOutcome::{Cancelled, Failed, OutputLimit, Refused, Skipped, Succeeded, TimedOut};
+    match (left?, right?) {
+        (Refused, _) | (_, Refused) => None,
+        (Failed | TimedOut | OutputLimit, _) | (_, Failed | TimedOut | OutputLimit) => Some(Failed),
+        (Cancelled, _) | (_, Cancelled) => Some(Cancelled),
+        (Skipped, _) | (_, Skipped) => Some(Skipped),
+        (Succeeded, Succeeded) => Some(Succeeded),
+    }
+}
 
 /// Shared with the coordinator's independent admission check. Both consumers
 /// see only final job outcomes and exports retained after workspace/log close.
@@ -146,4 +182,67 @@ fn compare(predicate: &ConditionPredicate, actual: Option<&str>) -> Result<bool,
         Comparison::Eq => actual == predicate.value.as_str(),
         Comparison::Ne => actual != predicate.value.as_str(),
     })
+}
+
+#[cfg(test)]
+mod matrix_result_tests {
+    use super::*;
+
+    #[test]
+    fn complete_results_follow_the_declared_precedence_for_every_outcome_pair() {
+        use JobOutcome::{
+            Cancelled as C, Failed as F, OutputLimit as O, Refused as R, Skipped as K,
+            Succeeded as S, TimedOut as T,
+        };
+        let outcomes = [S, F, T, O, C, K, R];
+        let expected = [
+            [Some(S), Some(F), Some(F), Some(F), Some(C), Some(K), None],
+            [Some(F), Some(F), Some(F), Some(F), Some(F), Some(F), None],
+            [Some(F), Some(F), Some(F), Some(F), Some(F), Some(F), None],
+            [Some(F), Some(F), Some(F), Some(F), Some(F), Some(F), None],
+            [Some(C), Some(F), Some(F), Some(F), Some(C), Some(C), None],
+            [Some(K), Some(F), Some(F), Some(F), Some(C), Some(K), None],
+            [None, None, None, None, None, None, None],
+        ];
+        for (i, left) in outcomes.into_iter().enumerate() {
+            for (j, right) in outcomes.into_iter().enumerate() {
+                assert_eq!(
+                    matrix_result_pair(Some(left), Some(right)),
+                    expected[i][j],
+                    "{left:?}, {right:?}"
+                );
+            }
+            assert_eq!(matrix_result_pair(None, Some(left)), None);
+            assert_eq!(matrix_result_pair(Some(left), None), None);
+        }
+        assert_eq!(matrix_result_pair(None, None), None);
+    }
+
+    #[test]
+    fn group_context_requires_all_exact_members_and_does_not_replace_observations() {
+        let graph = fgit_schema::workflow::compile(
+            "name: groups\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    strategy:\n      matrix:\n        target: [one, two]\n    steps:\n      - run: true\n  build__matrix_decoy:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: true\n",
+            &fgit_schema::workflow::Limits::default(),
+        ).unwrap();
+        let mut completed = BTreeMap::from([
+            ("build__matrix_000", JobOutcome::Succeeded),
+            ("build__matrix_decoy", JobOutcome::Failed),
+        ]);
+        extend_matrix_results(&graph.jobs, &mut completed);
+        assert!(!completed.contains_key("build"));
+        completed.insert("build__matrix_001", JobOutcome::TimedOut);
+        extend_matrix_results(&graph.jobs, &mut completed);
+        assert_eq!(completed["build"], JobOutcome::Failed);
+        assert_eq!(completed["build__matrix_001"], JobOutcome::TimedOut);
+        assert_eq!(completed["build__matrix_decoy"], JobOutcome::Failed);
+        completed.insert("build__matrix_001", JobOutcome::Succeeded);
+        extend_matrix_results(&graph.jobs, &mut completed);
+        assert_eq!(completed["build"], JobOutcome::Succeeded);
+        completed.remove("build__matrix_000");
+        extend_matrix_results(&graph.jobs, &mut completed);
+        assert!(!completed.contains_key("build"));
+        completed.insert("build__matrix_000", JobOutcome::Refused);
+        extend_matrix_results(&graph.jobs, &mut completed);
+        assert!(!completed.contains_key("build"));
+    }
 }

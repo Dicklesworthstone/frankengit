@@ -68,7 +68,7 @@ Backslashes and shell-looking text remain data. An empty literal is `''`.
 | Reference | Where it is allowed | Required producer |
 | --- | --- | --- |
 | `matrix.NAME` | Step condition in a matrix job | The named value in every selected row |
-| `needs.JOB.result` | Job or step condition | Declared direct, nonmatrix dependency |
+| `needs.JOB.result` | Job or step condition | Declared direct dependency, including its complete matrix group |
 | `needs.JOB.outputs.NAME` | Job or step condition | Declared output of that direct, nonmatrix dependency |
 | `steps.ID.outcome` | Step condition | Earlier explicitly named step in the same job |
 | `steps.ID.conclusion` | Step condition | Earlier explicitly named step in the same job |
@@ -76,7 +76,7 @@ Backslashes and shell-looking text remain data. An empty literal is `''`.
 
 Job conditions cannot refer to their own steps. A display `name` does not create
 a step ID. Self references, forward references, unrelated jobs, undeclared
-dependency exports, and ambiguous matrix producers refuse during compilation.
+dependency exports, and ambiguous matrix output selection refuse during compilation.
 Validation occurs both before and after matrix expansion. A generated matrix
 job name cannot bypass the original source's dependency rules. Local step
 references work independently within each expanded matrix instance.
@@ -115,6 +115,77 @@ from the compiled variant. The ordinary status gate still applies, and matrix
 comparisons can be combined with earlier step outcomes or direct dependency
 outputs. For example, `failure() && matrix.target == 'service'` selects the
 service variant’s diagnostics after a failed command.
+
+### Selecting work after an entire matrix
+
+Use the original matrix job name to inspect the result of all its selected
+variants. Every member must settle before the result is available. The same
+reference works in a downstream job condition or a step condition, including
+when that downstream job is itself a matrix.
+
+```yaml
+name: build and diagnose targets
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: fgit-trusted-local
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [desktop, service]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - run: ./build-target.sh "$TARGET"
+  package:
+    runs-on: fgit-trusted-local
+    needs: build
+    if: needs.build.result == 'success'
+    steps:
+      - run: ./package-targets.sh
+  diagnose:
+    runs-on: fgit-trusted-local
+    needs: build
+    if: failure() && needs.build.result == 'failure'
+    steps:
+      - run: ./report-build-failure.sh
+```
+
+The commands above are repository-owned scripts supplied by the workflow
+author. Matrix inputs enter their literal environment; the runner does not
+interpolate them into shell source.
+
+The native group reduction is explicit and independent of completion order:
+
+| Settled members, considered in this order | Group result |
+| --- | --- |
+| Any member is missing or refused | Unavailable |
+| Any member failed, timed out, or exhausted output limits | `failure` |
+| Otherwise, any member was cancelled | `cancelled` |
+| Otherwise, any member was skipped | `skipped` |
+| Every member succeeded | `success` |
+
+A fail-fast failure followed by skipped siblings therefore remains `failure`.
+A successful member beside a skipped member does not establish complete
+success. A skipped **step** does not by itself make its enclosing job skipped;
+the group's input is each job's final outcome after its workspace closes.
+Tolerated ordinary command failures retain their raw evidence and contribute
+the final job outcome under the existing `continue-on-error` rules.
+
+The ordinary gates still apply. In particular, a cancelled or refused direct
+member prevents downstream execution even if another member makes the reduced
+value `failure`; `always()` cannot override cancellation or lost containment.
+Use an explicit failure or always gate to select work after ordinary failure
+or skips. A bare result comparison retains the default success gate.
+
+The compiler binds membership through each variant's original source job and
+requires every member in the consumer's direct dependencies. A generated row
+name cannot select only one variant or impersonate a group. Single-row and
+include-selected matrices follow the same rules and existing expansion limits.
+`needs.JOB.outputs.NAME` still requires a nonmatrix producer: this feature does
+not choose one variant's output or merge ambiguous exports. Group values exist
+only in the private predicate context; no extra job, execution, receipt or
+canonical check is manufactured for the original matrix name.
 
 ### Combining results and outputs
 
@@ -225,6 +296,11 @@ from a well-defined comparison whose result is false, which simply skips work.
 
 ## Identity, recovery, and execution profiles
 
+A result reference to a matrix source group selects `fgit-workflow/v16`. The
+graph commits the original group bindings, every selected variant, complete
+dependency edges and the predicates. Graphs without this new reference retain
+their previous version and bytes.
+
 A step condition that reads a matrix value selects `fgit-workflow/v15`, binding
 the predicate and each variant’s matrix inputs. For comparisons using only
 needs or step observations, a single term selects `fgit-workflow/v13`. Multiple
@@ -260,6 +336,6 @@ the familiar shape documented in the GitHub
 [contexts reference](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 and [expressions reference](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions).
 This is a bounded native profile. In particular, exact case-sensitive comparison,
-missing-output refusal, bounded comparison lists, direct nonmatrix dependency
-selection, and the existing containment gates are explicit native rules. This
+missing-output refusal, bounded comparison lists, complete direct matrix result
+selection, nonmatrix output selection, and the existing containment gates are explicit native rules. This
 implementation does not claim general GitHub expression compatibility.

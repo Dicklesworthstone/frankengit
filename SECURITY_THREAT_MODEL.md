@@ -649,6 +649,14 @@ never script interpolation or recursively evaluated expressions. Captures are
 immutable observations: later changes to an old output file cannot replace the
 value used by a consumer or retained in check evidence.
 
+Native matrix result conditions use only complete groups bound by the compiled
+source identities. Every selected member must have a terminal observation;
+generated-name prefixes and partial member sets cannot substitute. The same
+reducer feeds execution and coordinator admission. Failure dominates skips,
+but cancelled or refused dependencies still block downstream execution under
+every status gate. Derived group values never create check facts or replace
+the individual execution evidence, and matrix output aggregation remains refused.
+
 The Unix [durable build-output store](docs/DURABLE_BUILD_OUTPUT_STORE.md)
 reconstructs exact capsules and original receipt evidence, then replays reuse
 operations within a caller-selected tenant/repository/store scope. It retains

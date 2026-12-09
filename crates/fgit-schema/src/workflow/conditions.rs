@@ -475,13 +475,15 @@ fn validate_source_condition(
             };
             let producer = sources.get(need).filter(|_| direct).ok_or_else(|| {
                 invalid(
-                    "a condition reference to a declared direct nonmatrix dependency",
+                    "a condition reference to a declared direct dependency",
                     node.span(),
                 )
             })?;
-            if producer.get("strategy").is_some() {
+            if producer.get("strategy").is_some()
+                && !matches!(predicate.reference, ConditionReference::NeedsResult { .. })
+            {
                 return Err(invalid(
-                    "a condition reference to a declared direct nonmatrix dependency",
+                    "a condition output from a declared direct nonmatrix dependency",
                     node.span(),
                 ));
             }
@@ -504,11 +506,34 @@ fn validate_source_condition(
 /// Check lowered identities again after the matrix expansion rewrites edges.
 pub(super) fn validate_dependencies(jobs: &[Job]) -> Result<(), WorkflowRefusal> {
     let by_name: BTreeMap<_, _> = jobs.iter().map(|job| (job.id.as_str(), job)).collect();
+    let mut matrix_groups = BTreeMap::<&str, Vec<&str>>::new();
+    for job in jobs {
+        if let Some(binding) = &job.matrix {
+            matrix_groups
+                .entry(binding.source_job())
+                .or_default()
+                .push(job.id.as_str());
+        }
+    }
     for job in jobs {
         let mut earlier = BTreeSet::new();
-        validate_condition(&job.condition, job.span, job, &by_name, None)?;
+        validate_condition(
+            &job.condition,
+            job.span,
+            job,
+            &by_name,
+            &matrix_groups,
+            None,
+        )?;
         for step in &job.steps {
-            validate_condition(&step.condition, step.span, job, &by_name, Some(&earlier))?;
+            validate_condition(
+                &step.condition,
+                step.span,
+                job,
+                &by_name,
+                &matrix_groups,
+                Some(&earlier),
+            )?;
             if let Some(id) = &step.id {
                 earlier.insert(id.as_str());
             }
@@ -522,6 +547,7 @@ fn validate_condition(
     span: Span,
     job: &Job,
     by_name: &BTreeMap<&str, &Job>,
+    matrix_groups: &BTreeMap<&str, Vec<&str>>,
     earlier: Option<&BTreeSet<&str>>,
 ) -> Result<(), WorkflowRefusal> {
     for predicate in condition.predicates() {
@@ -546,6 +572,19 @@ fn validate_condition(
             ));
         }
         if let Some(need) = predicate.reference.dependency() {
+            if matches!(predicate.reference, ConditionReference::NeedsResult { .. })
+                && !by_name.contains_key(need)
+                && matrix_groups.get(need).is_some_and(|members| {
+                    // A source group is meaningful only as the entire direct
+                    // dependency. Generated names never imply membership.
+                    !members.is_empty()
+                        && members
+                            .iter()
+                            .all(|member| job.needs.iter().any(|id| id.as_str() == *member))
+                })
+            {
+                continue;
+            }
             let producer = by_name
                 .get(need)
                 .filter(|producer| {
@@ -553,7 +592,7 @@ fn validate_condition(
                 })
                 .ok_or_else(|| {
                     invalid(
-                        "a condition reference to a declared direct nonmatrix dependency",
+                        "a condition reference to a direct dependency or complete matrix result group",
                         span,
                     )
                 })?;
@@ -572,4 +611,41 @@ fn validate_condition(
 
 const fn invalid(expected: &'static str, span: Span) -> WorkflowRefusal {
     WorkflowRefusal::Malformed { expected, span }
+}
+
+#[cfg(test)]
+mod matrix_result_tests {
+    use super::*;
+
+    #[test]
+    fn lowered_binding_validation_requires_the_complete_direct_group() {
+        let source = "name: results\non: push\njobs:\n  build:\n    runs-on: local\n    strategy:\n      matrix:\n        target: [one, two]\n    steps:\n      - run: build\n  report:\n    runs-on: local\n    needs: build\n    if: needs.build.result == 'success'\n    steps:\n      - if: needs.build.result != 'failure'\n        run: report\n";
+        let graph = crate::workflow::compile(source, &crate::workflow::Limits::default()).unwrap();
+        validate_dependencies(&graph.jobs).unwrap();
+        for needs in [
+            vec![],
+            vec!["build__matrix_000".into()],
+            vec!["build__matrix_001".into()],
+            vec!["build".into()],
+        ] {
+            let mut jobs = graph.jobs.clone();
+            jobs[2].needs = needs;
+            assert!(validate_dependencies(&jobs).is_err());
+            // Step validation must independently enforce the same binding.
+            jobs[2].condition = Condition::Success;
+            assert!(validate_dependencies(&jobs).is_err());
+        }
+        let mut jobs = graph.jobs.clone();
+        if let Condition::Predicate(predicate) = &mut jobs[2].condition {
+            predicate.reference = ConditionReference::NeedsResult {
+                job: "build__matrix_000".into(),
+            };
+        }
+        assert!(validate_dependencies(&jobs).is_err());
+        // A generated spelling without a binding is not a matrix group.
+        let mut jobs = graph.jobs;
+        jobs[0].matrix = None;
+        jobs[1].matrix = None;
+        assert!(validate_dependencies(&jobs).is_err());
+    }
 }

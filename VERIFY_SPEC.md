@@ -737,6 +737,11 @@ No approximate filter or local Git GC result may independently authorize deletio
 ### 20.3 Runner/workflow
 
 - workflow lowering/conformance for declared subset;
+- complete matrix result conditions: source and lowered dependency binding,
+  canonical v16 identity with prior graph bytes preserved, all-member settlement,
+  failure/skip reduction, cancellation/refusal gates, coordinator admission and
+  actual process/workspace closure (`fgit-schema` and `fgit-runner`
+  `workflow_matrix_results` targets, plus their condition and scheduling units);
 - immutable BuildInputCapsule;
 - VM/sandbox, egress, secrets, process/resource bounds;
 - fork secret policy;

@@ -69,6 +69,8 @@ pub const CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v13";
 pub const COMPOUND_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v14";
 /// Step predicates over the immutable values selected for this matrix job.
 pub const MATRIX_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v15";
+/// Result predicates over every settled member of a direct matrix dependency.
+pub const MATRIX_RESULT_CANONICAL_VERSION: &str = "fgit-workflow/v16";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -172,12 +174,28 @@ impl WorkflowGraph {
         let version = if self
             .conditions()
             .flat_map(Condition::predicates)
+            .any(|term| match &term.reference {
+                conditions::ConditionReference::NeedsResult { job } => {
+                    self.jobs.iter().any(|member| {
+                        member
+                            .matrix
+                            .as_ref()
+                            .is_some_and(|binding| binding.source_job() == job)
+                    })
+                }
+                _ => false,
+            }) {
+            MATRIX_RESULT_CANONICAL_VERSION
+        } else if self
+            .conditions()
+            .flat_map(Condition::predicates)
             .any(|term| {
                 matches!(
                     term.reference,
                     conditions::ConditionReference::MatrixValue { .. }
                 )
-            }) {
+            })
+        {
             MATRIX_CONDITION_CANONICAL_VERSION
         } else if self
             .conditions()
