@@ -1266,6 +1266,22 @@ impl UploadUnavailable {
     }
 }
 
+fn format_upload_error(
+    operation: Operation,
+    started: bool,
+    error: &NodeSmartHttpRefusal,
+) -> String {
+    let phase = match operation {
+        Operation::Discover(_) => "discovery",
+        Operation::Rpc(_) => "fetch",
+    };
+    if started {
+        format!("Smart HTTP upload {phase} failed after starting response: {error}")
+    } else {
+        format!("Smart HTTP upload {phase} refused before response: {error}")
+    }
+}
+
 fn write_error(
     writer: &mut impl Write,
     version: HttpVersion,
@@ -2107,6 +2123,16 @@ fn serve_connection_with_routes(
                         // typed cause, which separates contention from a fault.
                         eprintln!("Smart HTTP receive ended without a reported outcome: {error}");
                     }
+                } else if let Err(error) = &git_result
+                    && request.operation.service() == Service::UploadPack
+                {
+                    // The client sees only a generic 503 status; log the typed
+                    // cause so operators can distinguish budget, pack ceiling,
+                    // cancellation, and storage refusals (frankengit-s1sk).
+                    eprintln!(
+                        "{}",
+                        format_upload_error(request.operation, writer.started, error)
+                    );
                 }
                 git_result.map_err(|error| {
                     if upload_unavailable.is_some() {

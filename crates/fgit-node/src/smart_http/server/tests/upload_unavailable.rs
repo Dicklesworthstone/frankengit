@@ -111,3 +111,38 @@ fn only_the_typed_upload_session_deadline_gives_the_operator_flag() {
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, expected);
     }
 }
+
+#[test]
+fn upload_refusal_operator_log_retains_phase_response_boundary_and_typed_cause() {
+    let transfer_deadline = NodeSmartHttpRefusal::from(crate::NodeGitDaemonServeRefusal::from(
+        crate::NodePackMaterializationRefusal::BudgetClassExhausted {
+            class: fgit_runtime::BudgetClass::Transfer,
+            dimension: fgit_runtime::Exhaustion::Deadline,
+            operation: "materialize selected git pack",
+        },
+    ));
+    let before_fetch = format_upload_error(
+        Operation::Rpc(Service::UploadPack),
+        false,
+        &transfer_deadline,
+    );
+    assert!(before_fetch.starts_with("Smart HTTP upload fetch refused before response: "));
+    assert!(before_fetch.contains("materialize selected git pack"));
+    assert!(before_fetch.contains("transfer"));
+    assert!(before_fetch.contains("deadline"));
+
+    let mid_stream = format_upload_error(
+        Operation::Rpc(Service::UploadPack),
+        true,
+        &transfer_deadline,
+    );
+    assert!(mid_stream.starts_with("Smart HTTP upload fetch failed after starting response: "));
+    assert!(mid_stream.contains("materialize selected git pack"));
+
+    let discovery = format_upload_error(
+        Operation::Discover(Service::UploadPack),
+        false,
+        &transfer_deadline,
+    );
+    assert!(discovery.starts_with("Smart HTTP upload discovery refused before response: "));
+}
