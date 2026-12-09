@@ -31,6 +31,12 @@
 <label>New file content <textarea id="file-text" rows="14" spellcheck="false" maxlength="262144"></textarea></label></div>
 <div id="hex-editor" hidden><label>Complete file bytes (hexadecimal) <textarea id="file-hex" rows="14" spellcheck="false" maxlength="786432"></textarea></label><p>Two hex digits per byte; ASCII spaces, tabs, and line breaks are ignored. Hex edits do not convert line endings. An empty value is an empty file, not a deletion.</p></div>
 <label>Or exact replacement file <input id="replacement" type="file"></label>
+<details><summary>Store a file with Git LFS</summary>
+<p>Select a path and choose Create or Edit. Uploading stores the payload in this repository and places its verified pointer in the editor. Queue the pointer and publish it with the other edits. For automatic checkout with Git LFS, the path must match an LFS rule in <code>.gitattributes</code>.</p>
+<label>LFS payload (up to 64 MiB) <input id="lfs-file" type="file"></label>
+<label>LFS write token <input id="lfs-token" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>
+<button id="lfs-upload" type="button">Upload payload and use verified pointer</button>
+<button id="lfs-cancel" type="button" disabled>Cancel LFS upload</button></details>
 <button id="save-file" type="button">Download exact draft bytes</button>
 <button id="queue-file" type="button">Queue this edit</button><button id="clear-edits" type="button">Clear queued edits</button><ol id="edits"></ol></section>
 <section aria-labelledby="import-heading"><h2 id="import-heading">Import files into this branch</h2>

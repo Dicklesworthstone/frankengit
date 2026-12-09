@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { SourceEditClient } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit.mjs';
 import { mountSourceEditor, editorBytes, chosenBytes } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit-view.mjs';
 import { FILE_LIMIT } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit-patch.mjs';
@@ -26,11 +27,12 @@ function documentFixture() {
   for (const [id, value] of Object.entries({ 'path-kind': 'utf8', 'change-kind': 'modify', 'file-mode': '100644', 'line-endings': 'lf' })) nodes.get(id).value = value;
   return { nodes, getElementById: id => nodes.get(id), createElement: tag => new Element(tag) };
 }
-async function setup() {
-  const f = await fixture(), doc = documentFixture(), client = new SourceEditClient({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto });
+async function setup({ source, lfsFetch } = {}) {
+  const f = source ?? await fixture(), doc = documentFixture(), client = new SourceEditClient({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto });
+  doc.getElementById('format').value = f.algorithm;
   const events = { callbacks: new Map(), addEventListener(kind, fn) { this.callbacks.set(kind, fn); } };
   let saved;
-  const app = mountSourceEditor(doc, { client, events, saveReceipt: value => { saved = value; } });
+  const app = mountSourceEditor(doc, { client, events, href, fetchImpl: lfsFetch, cryptoImpl: crypto, saveReceipt: value => { saved = value; } });
   const el = id => doc.getElementById(id);
   el('token').value = token; await el('connect').fire(); await el('select-base').fire();
   for (const [id, value] of Object.entries(metadata)) el(id).value = String(value);
@@ -105,4 +107,45 @@ test('file reader binds declared size and cancellation on both sides of an async
   const file = { size: 3, async arrayBuffer() { reads += 1; return utf8.encode('ab').buffer; } };
   await assert.rejects(chosenBytes(file, FILE_LIMIT)); assert.equal(reads, 1);
   await assert.rejects(chosenBytes(file, FILE_LIMIT, () => false)); assert.equal(reads, 1);
+});
+
+const lfsMedia = 'application/vnd.git-lfs+json';
+function lfsReply(content) {
+  return new Response(content, { headers: { 'Content-Type': lfsMedia, 'Content-Length': String(content?.length ?? 0), 'Cache-Control': 'no-store' } });
+}
+for (const format of ['sha1', 'sha256']) test(format + ': an LFS upload supplies only the verified pointer to normal candidate publication', async () => {
+  const payload = new Uint8Array(FILE_LIMIT + 9).fill(0xff), oid = createHash('sha256').update(payload).digest('hex');
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${payload.length}\n`;
+  const edit = { path_hex: '6d6f64656c2e62696e', before: null, after: { mode: 0o100644, bytes: utf8.encode(pointer) } };
+  const source = await fixture(format, [edit]), calls = [], credential = 'b'.repeat(64);
+  const s = await setup({ source, lfsFetch: async (url, init) => {
+    calls.push(init.method);
+    assert.equal(init.headers.Authorization, 'Bearer ' + credential);
+    assert.equal(init.redirect, 'error'); assert.equal(init.credentials, 'omit');
+    const endpoint = `http://127.0.0.1:9418/repo.git/info/lfs/objects/${oid}/${payload.length}`;
+    if (init.method === 'PUT') {
+      assert.equal(url, endpoint); assert.deepEqual(new Uint8Array(init.body), payload);
+      return lfsReply(null);
+    }
+    assert.equal(url, endpoint + '/verify'); assert.deepEqual(JSON.parse(init.body), { oid, size: payload.length });
+    return lfsReply('{}');
+  } });
+  s.el('change-kind').value = 'create'; s.el('path').value = 'model.bin'; await s.el('path').fire('input');
+  s.el('lfs-file').files = [new Blob([payload])]; s.el('lfs-token').value = credential; await s.el('lfs-upload').fire();
+  assert.deepEqual(calls, ['PUT','POST']); assert.equal(s.el('lfs-token').value, '');
+  assert.equal(s.el('file-text').value, pointer); assert.equal(s.app.queued.length, 0);
+  await s.el('queue-file').fire(); assert.deepEqual(s.app.queued[0].after.bytes, utf8.encode(pointer));
+  await s.el('prepare-edits').fire(); assert.equal(s.client.candidate.fields.candidate_commit, source.candidate);
+  await s.el('stage').fire(); assert(!source.calls.some(c => c.endpoint === 'source/apply'));
+  s.el('confirm-send').checked = true; await s.el('send').fire(); assert.equal(source.calls.at(-1).endpoint, 'source/apply');
+  assert(source.calls.every(c => c.headers.authorization === 'Bearer ' + token)); assert.equal(s.client.pending, null);
+});
+test('LFS verification failure preserves the prior draft and never queues a pointer', async () => {
+  let calls = 0;
+  const s = await setup({ lfsFetch: async () => ++calls === 1 ? lfsReply('') : new Response('', { status: 403 }) });
+  s.el('path').value = 'file.txt'; await s.el('path').fire('input'); await s.el('load-file').fire();
+  s.el('file-text').value = 'prior draft'; await s.el('file-text').fire('input');
+  s.el('lfs-file').files = [new Blob(['payload'])]; s.el('lfs-token').value = 'b'.repeat(64); await s.el('lfs-upload').fire();
+  assert.equal(calls, 2); assert.equal(s.el('lfs-token').value, ''); assert.equal(s.el('file-text').value, 'prior draft');
+  assert.equal(s.app.queued.length, 0); assert.match(s.el('status').textContent, /requires an lfs-write credential/);
 });

@@ -134,6 +134,30 @@ the boundary; no directory rename or new publication endpoint is introduced.
 
 ### Binary uploads, hex editing and exact downloads
 
+#### Store a payload with Git LFS
+
+On the source authoring page, select the branch base, enter the destination path
+and choose **Create absent file** or **Edit existing file**. For an edit, load
+the existing Git file first. Open **Store a file with Git LFS**, select a local
+file up to 64 MiB and enter a token with this repository's `lfs-write` grant.
+**Upload payload and use verified pointer** hashes the selected bytes with
+SHA-256, uploads them to the native repository's LFS object endpoint, and asks
+that endpoint to verify the stored object. After both requests succeed, the
+editor displays the canonical three-line pointer.
+
+Review the pointer, queue the edit and publish it through the ordinary candidate
+inspection and confirmation flow. The payload may already be stored even if
+verification is interrupted or you discard the Git draft. Selecting the same
+payload again uses its original object identity. The repository token and the
+separate LFS write token are scoped to their respective requests.
+
+Git LFS clients use `.gitattributes` to decide which paths to materialize on
+checkout. If the path is new to LFS, include the appropriate tracking rule in
+the same candidate. For example, `*.bin filter=lfs diff=lfs merge=lfs -text`
+tracks files ending in `.bin`. See the [server setup and grant details](GIT_LFS_BASIC_TRANSFER.md).
+
+#### Edit regular Git blob bytes
+
 The same existing source page can load, create, replace, delete or change the
 executable bit of a binary file. No additional endpoint or privilege is needed.
 NUL, invalid UTF-8, non-text controls and directional display controls select

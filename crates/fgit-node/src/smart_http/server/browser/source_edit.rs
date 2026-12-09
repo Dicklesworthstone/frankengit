@@ -23,6 +23,10 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("source-edit-view.mjs"),
         )),
+        b"/ui/source/source-edit-lfs.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("source-edit-lfs.mjs"),
+        )),
         // Byte-identical helpers, not an implicit PR enablement or permission.
         b"/ui/source/pulls-core.mjs" => Some((
             "text/javascript; charset=utf-8",
@@ -117,6 +121,7 @@ mod tests {
             "source-edit-patch.mjs",
             "source-edit-protocol.mjs",
             "source-edit-view.mjs",
+            "source-edit-lfs.mjs",
             "pulls-core.mjs",
             "pulls-candidate.mjs",
             "pulls-actions.mjs",
