@@ -1,154 +1,143 @@
-/** Two writers race to replace one authority head; the loser revalidates and retries the same sealed request. */
-import { $, C, onWidth, reduced, seg, sleep, svg, toggle } from "./lib";
+/**
+ * Two writers race to replace one authority head, in fgit-authority's reference store running in this
+ * tab. Every step below is the store's own answer: the version tokens it minted, the head identities,
+ * and the conditional write that refuses the loser until it has read the new head.
+ */
+import { call } from "../client/engine";
+import { $, busy, esc, reduced, seen, sleep, stamp, toggle } from "./lib";
 
-type Touch = "other" | "same" | "guarded";
-const targets: Record<Touch, [a: string, b: string]> = {
-  other: ["refs/heads/docs", "refs/heads/release"],
-  same: ["refs/heads/main", "refs/heads/main"],
-  guarded: ["refs/heads/release/2.0", "refs/heads/release/2.1"],
-};
+interface Step {
+  actor: "forge" | "A" | "B";
+  action: string;
+  outcome: string;
+  generation: number;
+  head: string;
+  token: string;
+  predecessor?: string;
+  expected?: string;
+  body_bytes?: number;
+}
+
+/** A version token is the store instance and a write counter; the counter is the part that moves. */
+const counter = (token: string) => BigInt(`0x${token.slice(16) || "0"}`).toString();
+const tok = (token: string) => `<code class="tok" title="Version token ${esc(token)}: store instance ${BigInt(`0x${token.slice(0, 16) || "0"}`)}, write ${counter(token)}">v${counter(token)}</code>`;
+const hid = (hex: string) => `<code class="oid" title="Head identity ${esc(hex)}">${esc(hex.slice(0, 8))}</code>`;
+
+function row(s: Step, i: number) {
+  const side = s.actor === "B" ? "b" : s.actor === "A" ? "a" : "h";
+  const read = s.action.includes("read");
+  const won = s.outcome === "Committed" || s.outcome === "Created";
+  const lost = s.outcome === "PredecessorMismatch";
+  // What travels on the arrow, and what the head says back.
+  const label = read ? `read ${tok(s.token)}` : s.action === "create head" ? "" : `CAS on ${tok(s.expected ?? s.token)}`;
+  const at = read
+    ? `<span class="h-read">gen ${s.generation} ${hid(s.head)}</span>`
+    : won
+      ? `<span class="h-ok">gen ${s.generation} ${hid(s.head)} ${tok(s.token)}</span>`
+      : `<span class="h-no">Predecessor<wbr>Mismatch</span>`;
+  const detail =
+    s.action === "create head"
+      ? `The forge creates the head: generation 1, version ${tok(s.token)}.`
+      : read
+        ? `${s.actor} reads the head: generation ${s.generation}, version ${tok(s.token)}. It prepares its change against exactly that.`
+        : won
+          ? `${s.actor} proposes generation ${s.generation} (${hid(s.head)}, ${s.body_bytes ?? "?"} bytes) naming ${hid(s.predecessor ?? "")} as its predecessor. The token still matches, so the head is replaced and the store mints ${tok(s.token)}.`
+          : `${s.actor} proposes ${hid(s.head)} on ${tok(s.expected ?? s.token)}, but the head has moved on. Refused; nothing changes.`;
+  return `<li class="rs ${side}${read ? " read" : ""}${won ? " won" : ""}${lost ? " lost" : ""}" style="--i:${i}">
+<span class="rs-n">${i + 1}</span>
+<span class="rs-a">${s.actor === "A" ? '<i class="actor">A</i>' : ""}</span>
+<span class="rs-w l">${s.actor === "A" ? `<span class="arrow ${read ? "in" : "out"}${lost ? " bounce" : ""}"></span><span class="rs-lbl">${label}</span>` : ""}</span>
+<span class="rs-h">${at}</span>
+<span class="rs-w r">${s.actor === "B" ? `<span class="arrow ${read ? "in" : "out"}${lost ? " bounce" : ""}"></span><span class="rs-lbl">${label}</span>` : ""}</span>
+<span class="rs-b">${s.actor === "B" ? '<i class="actor">B</i>' : ""}</span>
+<p class="rs-d">${detail}</p></li>`;
+}
 
 export default function init(root: HTMLElement) {
-  const layer = $<SVGGElement>(root, "[data-layer]");
-  const log = $(root, "[data-log]");
-  const go = $<HTMLButtonElement>(root, "[data-race]");
-  let touch: Touch = "other";
+  const rows = $(root, "[data-rows]");
+  const chain = $(root, "[data-chain]");
+  const tally = $(root, "[data-tally]");
+  const now = $(root, "[data-now]");
+  const replay = $<HTMLButtonElement>(root, "[data-replay]");
+  const stepBtn = $<HTMLButtonElement>(root, "[data-step]");
   let slow = false;
-  let busy = false;
-  seg(root, "touch", (v) => {
-    touch = v as Touch;
-    if (!busy) setup();
-  });
   toggle(root, "slow", (on) => (slow = on));
-  const wait = (ms: number) => sleep(ms * (slow ? 2.2 : 1));
 
-  let token: { a: SVGGElement; b: SVGGElement };
-  let heads: SVGGElement[] = [];
+  let steps: Step[] = [];
+  let shown = 0;
+  let run = 0;
 
-  // Two arrangements of the same drawing: side by side when there is room, stacked on a phone so
-  // the text stays readable instead of shrinking with the whole picture.
-  interface Layout {
-    view: string;
-    HX: number[];
-    HY: number;
-    label: [number, number];
-    writers: [x: number, y: number, w: number][];
-  }
-  const WIDE: Layout = { view: "0 0 640 300", HX: [420, 500, 580], HY: 150, label: [500, 96], writers: [[18, 40, 210], [18, 196, 210]] };
-  const TALL: Layout = { view: "0 0 360 330", HX: [100, 180, 260], HY: 270, label: [180, 222], writers: [[12, 14, 336], [12, 96, 336]] };
-  let L = WIDE;
-  const home = (i: number) => {
-    const [x, y, w] = L.writers[i]!;
-    return [L === WIDE ? x + w : x + w - 22, y + 32] as const;
-  };
-  const HX = (i: number) => L.HX[i]!;
-
-  function writer(i: number, name: string, ref: string, colour: string) {
-    const [x, y, w] = L.writers[i]!;
-    const g = svg("g", { class: "writer" });
-    g.append(
-      svg("rect", { x, y, width: w, height: 64, rx: 12, fill: C.panel, stroke: colour, "stroke-opacity": 0.55 }),
-      svg("text", { x: x + 16, y: y + 26, class: "w-name", fill: colour }, name),
-      svg("text", { x: x + 16, y: y + 47, class: "w-ref" }, ref),
-    );
-    return g;
-  }
-  function head(i: number, n: number, colour: string, visible: boolean) {
-    const g = svg("g", { class: `hnode${visible ? " on" : ""}`, transform: `translate(${HX(i)} ${L.HY})` });
-    g.append(svg("circle", { r: 18, fill: C.ink, stroke: colour, "stroke-width": 2 }), svg("text", { y: 5, "text-anchor": "middle", class: "h-n" }, String(n)));
-    return g;
-  }
-  function tok(i: number, colour: string) {
-    const [x, y] = home(i);
-    const g = svg("g", { class: "tok", transform: `translate(${x} ${y})` });
-    g.append(svg("circle", { r: 8, fill: colour }));
-    return g;
-  }
-
-  function setup() {
-    layer.ownerSVGElement!.setAttribute("viewBox", L.view);
-    layer.replaceChildren();
-    log.innerHTML = `<li class="idle">Both pushes are sealed and prepared against head 42. Press Race.</li>`;
-    const [ra, rb] = targets[touch];
-    layer.append(
-      svg("path", { d: `M${HX(0)} ${L.HY}H${HX(2)}`, class: "rail" }),
-      svg("text", { x: L.label[0], y: L.label[1], "text-anchor": "middle", class: "lbl" }, "authority head"),
-      writer(0, "Push A", ra, C.sky),
-      writer(1, "Push B", rb, C.agent),
-    );
-    heads = [head(0, 42, C.head, true), head(1, 43, C.ok, false), head(2, 44, C.ok, false)];
-    layer.append(...heads);
-    token = { a: tok(0, C.sky), b: tok(1, C.agent) };
-    layer.append(token.a, token.b);
-    heads[0]!.classList.add("is-head");
-  }
-
-  const move = (g: SVGGElement, x: number, y: number, ms: number) => {
-    const from = g.getAttribute("transform")!;
-    const to = `translate(${x} ${y})`;
-    g.setAttribute("transform", to);
-    if (!reduced) g.animate([{ transform: from.replace(/translate\(([-\d.]+) ([-\d.]+)\)/, "translate($1px, $2px)") }, { transform: `translate(${x}px, ${y}px)` }], { duration: ms * (slow ? 2.2 : 1), easing: "cubic-bezier(.65,0,.35,1)" });
-  };
-  const say = (text: string, cls = "") => {
-    log.querySelector(".idle")?.remove();
-    const li = document.createElement("li");
-    li.className = cls;
-    li.innerHTML = text;
-    log.append(li);
-  };
-  const promote = (i: number) => {
-    for (const h of heads) h.classList.remove("is-head");
-    heads[i]!.classList.add("on", "is-head");
-  };
-
-  async function race() {
-    if (busy) return;
-    busy = true;
-    go.disabled = true;
-    setup();
-    log.innerHTML = "";
-    say("A and B each send <code>compare_exchange(head, 42, …)</code>.");
-    move(token.a, HX(0) - 24, L.HY - 6, 900);
-    move(token.b, HX(0) - 34, L.HY + 18, 1150);
-    await wait(950);
-    promote(1);
-    move(token.a, HX(1), L.HY - 32, 380);
-    say("A’s write lands first: the head was still 42, so it becomes <b>43</b>.", "ok");
-    await wait(320);
-    say("B’s write fails: head 42 is no longer current. B keeps its sealed request and its prepared work.", "warn");
-    await wait(700);
-    if (touch === "same") {
-      move(token.b, ...home(1), 700);
-      await wait(600);
-      say("B revalidates against 43. Its push expected <code>refs/heads/main</code> at the old tip, and A moved it.", "warn");
-      await wait(500);
-      say("B is refused: <b>ExpectedOldRefMismatch</b>. The refusal is recorded once; B fetches and pushes again as a new request.", "no");
-    } else if (touch === "guarded") {
-      say("B revalidates against 43. The refs differ, but both fall under the <code>release/*</code> protection rule that A’s decision read, so B’s witness is too coarse to skip.", "warn");
-      await wait(900);
-      say("B refines it: rechecks the rule at head 43, still allowed. It retries the same sealed request.", "warn");
-      await wait(500);
-      move(token.b, HX(2), L.HY - 32, 800);
-      await wait(800);
-      promote(2);
-      say("B lands as <b>44</b>. Different ref names alone were not proof of independence.", "ok");
-    } else {
-      say("B revalidates against 43: A touched nothing B depends on.", "warn");
-      await wait(500);
-      move(token.b, HX(2), L.HY - 32, 800);
-      await wait(800);
-      promote(2);
-      say("B retries the same sealed request and lands as <b>44</b>.", "ok");
+  async function load() {
+    busy(root, true);
+    const reply = await call("authority.race");
+    busy(root, false);
+    stamp(root, reply, `${reply.steps?.length ?? 0} store operations`);
+    if (!reply.ok) {
+      now.innerHTML = `<span class="refusal">${esc(reply.error ?? "engine error")}</span>`;
+      return false;
     }
-    busy = false;
-    go.disabled = false;
+    steps = reply.steps;
+    return true;
   }
 
-  go.addEventListener("click", () => void race());
-  onWidth(root, (w) => {
-    const next = w < 560 ? TALL : WIDE;
-    if (next === L && layer.childElementCount) return;
-    L = next;
-    if (!busy) setup();
+  function paint() {
+    // Only the new step enters, so the rows already on screen don't animate again.
+    if (rows.children.length > shown) rows.innerHTML = "";
+    for (let i = rows.children.length; i < shown; i++) rows.insertAdjacentHTML("beforeend", row(steps[i]!, i));
+    const last = steps[shown - 1];
+    now.textContent = last ? `Step ${shown} of ${steps.length}` : "";
+    // The chain: committed heads newest first, refused proposals hanging off the head they named.
+    const heads = steps.slice(0, shown).filter((s) => s.outcome === "Committed" || s.outcome === "Created");
+    const refused = steps.slice(0, shown).filter((s) => s.outcome === "PredecessorMismatch");
+    chain.innerHTML = [...heads]
+      .reverse()
+      .map((h, i) => {
+        const ghosts = refused
+          .filter((r) => r.predecessor === h.head)
+          .map((r) => `<li class="hc-ghost"><span>${r.actor} refused</span>${hid(r.head)}<small>on ${tok(r.expected ?? r.token)}</small></li>`)
+          .join("");
+        return `<li class="hc${i === 0 ? " is-head" : ""}"><span class="hc-g">gen ${h.generation}</span>${hid(h.head)}<span class="hc-by">${h.actor === "forge" ? "created" : `by ${h.actor}`}</span>${tok(h.token)}${i === 0 ? '<b class="hc-tag">HEAD</b>' : ""}${ghosts ? `<ul class="hc-ghosts">${ghosts}</ul>` : ""}</li>`;
+      })
+      .join("");
+    const committed = heads.length ? heads.length - 1 : 0;
+    tally.innerHTML = `<div class="hot"><b>${heads.at(-1)?.generation ?? 0}</b><span>generation</span></div><div class="good"><b>${committed}</b><span>writes published</span></div><div class="${refused.length ? "bad" : ""}"><b>${refused.length}</b><span>stale writes refused</span></div><div><b>0</b><span>writes lost</span></div>`;
+    stepBtn.disabled = shown >= steps.length;
+    stepBtn.textContent = shown >= steps.length ? "Done" : shown ? "Next step" : "Step";
+  }
+
+  async function play() {
+    const ticket = ++run;
+    if (!steps.length && !(await load())) return;
+    shown = 0;
+    paint();
+    for (let i = 0; i < steps.length; i++) {
+      await sleep(i ? (slow ? 1700 : 820) : 120);
+      if (ticket !== run) return;
+      shown = i + 1;
+      paint();
+    }
+  }
+
+  replay.addEventListener("click", async () => {
+    // Each run asks a fresh store, so the tokens and identities are minted again.
+    steps = [];
+    await play();
+  });
+  stepBtn.addEventListener("click", async () => {
+    run++;
+    if (!steps.length && !(await load())) return;
+    if (shown >= steps.length) shown = 0;
+    shown++;
+    paint();
+  });
+
+  seen(root, () => {
+    if (reduced) {
+      void load().then((ok) => {
+        if (!ok) return;
+        shown = steps.length;
+        paint();
+      });
+    } else void play();
   });
 }

@@ -69,6 +69,9 @@ async function check(page: Page, path: string, viewport: string) {
     const status = response?.status() ?? 0;
     // The forge lobby answers 503 while the forge is down; that is its designed offline state.
     if (status >= 400 && !(path === "/forge/" && status === 503)) failures.push(`${where}: HTTP ${status}`);
+    // A chapter's page holds its chapter in view until the reader scrolls; a small wheel releases
+    // that hold the way a reader would, so the scripted scrolling below isn't pulled back.
+    await page.mouse.wheel(0, 1);
     // Scroll through the page so every lazily mounted figure starts.
     const figures = await page.$$("[data-fig]");
     for (const figure of figures) {

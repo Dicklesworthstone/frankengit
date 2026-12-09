@@ -1,6 +1,6 @@
 import { refusals, rejections } from "../data";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, copy, figure, panel, section, seg, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, panel, section, seg, toggle, type Chapter } from "../parts";
 
 /** A refusal named in the copy, checked against the vocabulary so a rename breaks the build. */
 const known = (name: string) => {
@@ -17,9 +17,9 @@ export const retry: Chapter = {
   colour: "#ffc857",
   title: "A retry gets the *original answer*.",
   thesis:
-    "A network attempt and a change are different things. FrankenGit seals each request under a stable transaction identity before it does any work, and from then on the transaction has exactly one terminal outcome: a committed record or a named refusal. A dropped connection proves nothing either way, so a client asks for the outcome by identity, and a retry returns that outcome instead of applying the change twice.",
+    "A network attempt and a change are different things. FrankenGit seals each request under a stable transaction identity before doing any work, and from then on the transaction has exactly one outcome: a committed record or a named refusal. A dropped connection can’t lose that outcome or duplicate it. The client asks again, and gets the same answer.",
   sections: [
-    ["drop", "Drop the connection"],
+    ["seal", "Drop the connection, ask again"],
     ["refusals", "Every failure has a name"],
     ["quarantine", "Nothing is visible until it is checked"],
   ],
@@ -47,30 +47,50 @@ const catalog = () =>
 export const renderRetry = () =>
   chapterOpen(retry) +
   section({
-    id: "drop",
+    id: "seal",
     eyebrow: "Stable identity",
     title: "Drop the connection. *Ask again.*",
     kicker:
-      "Pick the moment a merge request loses its connection, then retry it. Whatever happened on the server, the retry finds the same sealed transaction and gets its one outcome back.",
+      "Every push gets a transaction id derived from who sent it, its idempotency key and a digest of the canonical request. Send the same push twice and the store recognises it; reuse the key for a different push and it is rejected before anything is sealed. Edit the push and watch the id.",
     more: ["Transaction identity in the contract", blob("docs/NORMATIVE_PROTOCOL_CONTRACTS.md")],
     body: figure({
-      name: "drop",
-      todo: "Choose where the connection drops, send the request, then retry it the same way or with a changed body.",
-      kind: "model",
-      source: ["model"],
-      room: [720, 540, 500],
-      note:
-        "`IdempotencyKeyReuse` is a rejection: it happens before a seal exists and leaves no trace. Once a transaction is sealed, cancelling it leaves it undecided and retryable. There is deliberately no `Cancelled` refusal in the vocabulary.",
-      body: `<div class="drop-ctl">${seg("cut", "Where the connection drops", [["none", "It doesn’t"], ["before", "Before the seal"], ["sealed", "After the seal"], ["after", "After publication"]], "after")}<div class="drop-acts"><button type="button" class="btn sm go" data-send>Send the merge</button><button type="button" class="btn sm" data-retry disabled>Retry, same body</button><button type="button" class="btn sm" data-change disabled>Retry, changed body</button></div></div>
-<div class="drop-grid"><div class="wire" aria-hidden="true"><svg viewBox="0 0 640 170"><g class="lanes"><path d="M0 34H640"/><path d="M0 140H640"/><text x="632" y="24" text-anchor="end">CLIENT</text><text x="632" y="130" text-anchor="end">SERVER</text></g><g data-wire></g></svg></div>
-<ol class="drop-log" aria-live="polite" data-log><li class="idle">Nothing sent yet. The repository head is at <b>41</b>.</li></ol></div>`,
+      name: "seal",
+      engine: "fgit-authority",
+      todo: "Change the key, the branch or the commit, then send it. Every attempt is sealed in your browser against one store.",
+      room: [1240, 760, 640],
+      note: "A rejection happens before a seal exists and leaves no trace. Once sealed, a transaction can be retried and asked about, but never applied twice and never silently dropped.",
+      body: `<div class="seal-grid"><div class="seal-compose"><p class="micro">Compose a push</p>
+<label class="sfield"><span>Idempotency key</span><input type="text" data-key value="push-7f3a" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+<div class="sfield"><span>Branch</span>${seg(
+        "ref",
+        "Branch",
+        [
+          ["refs/heads/main", "main"],
+          ["refs/heads/release", "release"],
+          ["refs/heads/pack-reader", "pack-reader"],
+        ],
+        "refs/heads/main",
+      )}</div>
+<div class="sfield"><span>New commit</span>${seg(
+        "new",
+        "New commit",
+        [
+          ["head", "this revision"],
+          ["parent", "its parent"],
+          ["older", "forge main"],
+        ],
+        "head",
+      )}</div>
+<div class="seal-id" data-preview aria-live="polite"></div>
+<div class="acts"><button type="button" class="btn sm go" data-send>Send this push</button>${toggle("drop", "Lose the reply")}</div></div>
+<div class="seal-log"><div class="seal-lanes" aria-hidden="true"><span>Client</span><span>Server</span></div><ol class="sas" data-attempts aria-live="polite"></ol><div class="seal-sum" data-sum></div><div class="acts"><button type="button" class="btn sm" data-story>Replay the story</button><button type="button" class="btn sm" data-clear>Clear the log</button></div></div></div>`,
     }),
   }) +
   section({
     id: "refusals",
     eyebrow: "Typed refusal",
     title: "Every failure has *a name*.",
-    kicker: `A refusal is part of repository history: it gets a decision position, so an audit or a retry can find it. FrankenGit has ${refusals.length} of them, each with a fixed code point, and ${rejections.length} rejections for requests that never got as far as a seal. Unsupported behaviour is refused by name; it never falls back to something else.`,
+    kicker: `A refusal is part of repository history: it gets a decision position, so an audit or a retry can find it. FrankenGit names ${refusals.length} of them, each with a fixed code point, plus ${rejections.length} rejections for requests that never reach a seal. Unsupported behaviour is refused by name, never quietly handled some other way.`,
     more: ["The vocabulary in fgit-types", blob("crates/fgit-types/src/vocabulary.rs")],
     body: figure({
       name: "refusals",
@@ -86,7 +106,7 @@ export const renderRetry = () =>
     eyebrow: "Bounded admission",
     title: "Nothing is visible until *it is checked*.",
     kicker:
-      "An incoming pack lands in quarantine. Its framing, object headers, tree ordering, delta chains and expanded size are checked against budgets fixed before the work starts, and every object’s ID is computed again. Only a complete, valid closure can be named by a decision. Resource limits are part of the compatibility contract: a refusal says which limit was hit, and when `fg import` stops at its byte budget it names the flag and the value that would admit the history.",
+      "An incoming pack lands in quarantine. Framing, object headers, tree order, delta chains and expanded size are checked against budgets fixed before the work starts, and every object’s id is computed again. Only a complete, valid closure can be named by a decision, and a refusal names the limit it hit.",
     layout: "split",
     more: ["Import limits and profiles", blob("docs/LOCAL_SOURCE_IMPORT_PROFILES.md")],
     body:

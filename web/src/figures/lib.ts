@@ -1,4 +1,5 @@
 /** Small shared pieces for the figures: a frame loop that sleeps off screen, canvases that fit, controls, and the page's palette. */
+import type { Reply } from "../client/engine";
 
 // The figures are also imported by tests and by the stills script, where there is no window.
 export const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -257,3 +258,28 @@ export const esc = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, reduced ? 0 : ms));
+
+/* ---------- Engine figures ---------- */
+
+/** Writes the engine's measured run time into the figure's badge, and pulses it. */
+export function stamp(root: Element, reply: Pick<Reply, "ms">, extra = "") {
+  const badge = root.querySelector<HTMLElement>("[data-eng]");
+  const out = badge?.querySelector<HTMLElement>("[data-ms]");
+  if (!badge || !out) return;
+  const t = reply.ms < 1 ? `${reply.ms.toFixed(2)} ms` : reply.ms < 10 ? `${reply.ms.toFixed(1)} ms` : `${Math.round(reply.ms)} ms`;
+  out.textContent = extra ? `${t} · ${extra}` : t;
+  badge.classList.remove("ran");
+  void badge.offsetWidth;
+  badge.classList.add("ran");
+}
+/** Marks a figure busy while the engine loads or runs, so its controls don't double-fire. */
+export function busy(root: Element, on: boolean) {
+  root.classList.toggle("is-busy", on);
+  root.querySelector<HTMLElement>("[data-eng]")?.classList.toggle("loading", on);
+}
+/** An object id, shortened, with the whole id on hover and for screen readers. */
+export const oid = (hex: string, n = 8) => `<code class="oid" title="${esc(hex)}">${esc(hex.slice(0, n))}</code>`;
+/** A refusal's name, as the engine gave it (nested names joined with ›). */
+export const refusal = (name: string) => `<span class="refusal">${esc(name)}</span>`;
+/** An accepted outcome. */
+export const accepted = (text: string) => `<span class="accepted">${esc(text)}</span>`;

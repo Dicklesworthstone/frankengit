@@ -8,7 +8,8 @@
 # lanes red for every contributor. The checker skips symlinks, so node_modules and out
 # are symlinks into a private directory outside the tree.
 #
-# Usage: web/scripts/site.sh setup|build|serve|dev|smoke|share|test|deploy
+# Usage: web/scripts/site.sh setup|engine|build|serve|dev|smoke|share|test|deploy
+#   engine       compiles the in-page engine (web/engine/build.sh); build does this when it is missing
 #   smoke [url]  browser checks against a running copy (default http://127.0.0.1:8788)
 #   share        renders the link-preview images in media/share/ (--replace to update them)
 #   test         typechecks src/
@@ -57,6 +58,7 @@ ensure() {
 # deletes or overwrites an earlier one. Old builds can be removed from $home/builds.
 build() {
   ensure
+  [ -f "$web/engine/dist/fgit-web.wasm" ] || bash "$web/engine/build.sh"
   local dir
   dir="$home/builds/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   OUT_DIR="$dir" bun src/build.ts
@@ -68,12 +70,13 @@ build() {
 cd "$web"
 case "$cmd" in
   setup) setup ;;
+  engine) bash "$web/engine/build.sh" ;;
   build) build ;;
   serve) ensure && bun src/serve.ts ;;
   dev) build && bun src/serve.ts ;;
   smoke) ensure && bun src/smoke.ts "${@:2}" ;;
   share) ensure && bun src/share.ts "${@:2}" ;;
   test) ensure && ./node_modules/.bin/tsc ;;
-  deploy) build && ./node_modules/.bin/wrangler deploy ;;
-  *) fail "unknown command '$cmd' (setup|build|serve|dev|smoke|share|test|deploy)" 2 ;;
+  deploy) bash "$web/engine/build.sh" && build && ./node_modules/.bin/wrangler deploy ;;
+  *) fail "unknown command '$cmd' (setup|engine|build|serve|dev|smoke|share|test|deploy)" 2 ;;
 esac

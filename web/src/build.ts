@@ -9,6 +9,7 @@ import { forgeBody, forgeTitle } from "./forge";
 import { chapters, home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
+import { engineBytes, samples } from "./samples";
 
 const root = resolve(import.meta.dir, "..");
 const out = resolve(root, process.env.OUT_DIR ?? "out");
@@ -42,6 +43,17 @@ function asset(file: string) {
   return versions.get(file)!;
 }
 
+/* ---------- The engine and its inputs ---------- */
+// FrankenGit's crates as WebAssembly (web/engine), and the real inputs its figures start from
+// (src/samples.ts). Content-hashed, so a deploy never mixes two versions.
+const engineUrl = `/wasm/fgit-web.${hash(engineBytes)}.wasm`;
+emit(engineUrl, engineBytes);
+const sampleUrls: Record<string, string> = {};
+for (const [name, { data, ext }] of Object.entries(samples)) {
+  sampleUrls[name] = `/data/${name}.${hash(data)}.${ext}`;
+  emit(sampleUrls[name]!, data);
+}
+
 /* ---------- Scripts ---------- */
 // Every module in src/figures/ draws the figure of the same name, except lib.ts and files starting with "_".
 const figureDir = join(root, "src/figures");
@@ -67,6 +79,11 @@ const bundle = await Bun.build({
   format: "esm",
   splitting: true,
   minify: true,
+  define: {
+    FG_WEB_WASM: JSON.stringify(engineUrl),
+    FG_WEB_BYTES: String(engineBytes.length),
+    FG_SAMPLES: JSON.stringify(sampleUrls),
+  },
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
@@ -155,7 +172,7 @@ emit(
 emit("robots.txt", `User-agent: *\nAllow: /\nDisallow: /forge/frankengit.git/\nSitemap: ${origin}/sitemap.xml\n`);
 emit(
   "_headers",
-  ["/assets/*", "/fonts/*", "/home.*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
+  ["/assets/*", "/fonts/*", "/home.*", "/wasm/*", "/data/*"].map((p) => `${p}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
 );
 emit("version.json", JSON.stringify({ commit: revision.commit, date: revision.date, client }) + "\n");
-console.log(`Built ${out} at ${revision.commit.slice(0, 12)}; client ${client}.`);
+console.log(`Built ${out} at ${revision.commit.slice(0, 12)}; engine ${engineUrl}; client ${client}.`);

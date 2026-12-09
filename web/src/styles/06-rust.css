@@ -109,3 +109,126 @@
 .borrowed span {
   color: var(--muted);
 }
+
+/* ---------- The engine in this page ---------- */
+.eng-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(15rem, 19rem);
+  gap: clamp(1rem, 2.4vw, 2rem);
+  align-items: start;
+}
+.crates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr));
+  gap: 0.45rem;
+}
+.crates li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.15rem 0.6rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.018);
+  transition:
+    border-color 0.4s,
+    background 0.4s;
+}
+.crates code {
+  font: 700 0.8rem var(--mono);
+  color: var(--soft);
+}
+.crates span {
+  grid-row: 2;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--faint);
+}
+.crates b {
+  grid-row: 1 / 3;
+  grid-column: 2;
+  align-self: center;
+  min-width: 1.6rem;
+  font: 700 0.78rem var(--mono);
+  text-align: right;
+  color: var(--faint);
+}
+.crates li.used {
+  border-color: rgb(62 224 176 / 0.32);
+  background: rgb(62 224 176 / 0.05);
+}
+.crates li.used code {
+  color: #fff;
+}
+.crates li.used b {
+  color: var(--ok);
+}
+.crates li.hit::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1px solid var(--ok);
+  box-shadow: 0 0 18px rgb(62 224 176 / 0.45);
+  animation: crate-hit 1.1s var(--ease) both;
+  pointer-events: none;
+}
+@keyframes crate-hit {
+  to {
+    opacity: 0;
+  }
+}
+.eng-side {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem 1.1rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+}
+.eng-stats {
+  display: grid;
+  gap: 0.55rem;
+}
+.eng-stats > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+.eng-stats dt {
+  font: 600 0.68rem/1.8 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.eng-stats dd {
+  font: 700 0.92rem var(--mono);
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.eng-how {
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+@media (max-width: 900px) {
+  .eng-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 520px) {
+  .crates {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.crates code {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.eng-how code {
+  white-space: nowrap;
+}

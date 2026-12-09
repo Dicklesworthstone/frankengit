@@ -1,0 +1,262 @@
+/* Shared pieces of the figures that run FrankenGit in the page: the crate badge, ids, outcomes,
+ * result tables and byte views. Chapter stylesheets build on these. */
+
+/* ---------- The crate badge ---------- */
+.eng {
+  --eng: var(--ok);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 1.9rem;
+  padding: 0.28rem 0.8rem 0.28rem 0.62rem;
+  border: 1px solid color-mix(in srgb, var(--eng) 34%, transparent);
+  border-radius: 99rem;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--eng) 13%, transparent), color-mix(in srgb, var(--eng) 4%, transparent));
+  font: 600 0.74rem/1 var(--mono);
+  color: color-mix(in srgb, var(--eng) 30%, #fff);
+  white-space: nowrap;
+  cursor: help;
+}
+.eng i {
+  position: relative;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--eng);
+  box-shadow: 0 0 10px var(--eng);
+}
+.eng b {
+  font-weight: 750;
+  color: #fff;
+}
+.eng span {
+  color: color-mix(in srgb, var(--eng) 45%, var(--muted));
+  font-weight: 500;
+}
+.eng em {
+  font-style: normal;
+  color: var(--eng);
+  font-variant-numeric: tabular-nums;
+}
+.eng em:empty {
+  display: none;
+}
+.eng em::before {
+  content: "· ";
+  color: var(--faint);
+}
+.eng.loading i {
+  animation: eng-wait 0.9s ease-in-out infinite;
+}
+.eng.ran i::after {
+  content: "";
+  position: absolute;
+  inset: -0.35rem;
+  border-radius: 50%;
+  border: 1px solid var(--eng);
+  animation: eng-ping 0.9s var(--ease) both;
+}
+@keyframes eng-wait {
+  50% {
+    opacity: 0.25;
+    box-shadow: none;
+  }
+}
+@keyframes eng-ping {
+  from {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  to {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}
+.fig.runs .fig-head {
+  align-items: flex-start;
+}
+.fig.is-busy .fig-body button {
+  cursor: progress;
+}
+
+/* ---------- Ids and outcomes ---------- */
+code.oid {
+  padding: 0.12em 0.42em;
+  border: 1px solid var(--line-2);
+  border-radius: 0.4rem;
+  background: rgb(255 255 255 / 0.035);
+  font: 600 0.86em var(--mono);
+  color: var(--sky);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.refusal,
+.accepted {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.24rem 0.7rem 0.24rem 0.55rem;
+  border-radius: 0.5rem;
+  font: 700 0.8rem/1.25 var(--mono);
+  overflow-wrap: anywhere;
+}
+.refusal {
+  border: 1px solid color-mix(in srgb, var(--refuse) 45%, transparent);
+  background: color-mix(in srgb, var(--refuse) 11%, transparent);
+  color: color-mix(in srgb, var(--refuse) 55%, #fff);
+}
+.refusal::before,
+.accepted::before {
+  content: "";
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 0.12rem;
+  background: var(--refuse);
+  transform: rotate(45deg);
+}
+.accepted {
+  border: 1px solid color-mix(in srgb, var(--ok) 42%, transparent);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+  color: color-mix(in srgb, var(--ok) 50%, #fff);
+}
+.accepted::before {
+  border-radius: 50%;
+  background: var(--ok);
+  transform: none;
+}
+
+/* ---------- Key/value readouts ---------- */
+.kv {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.42rem 1rem;
+  font-size: 0.86rem;
+}
+.kv dt {
+  font: 600 0.68rem/1.9 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.kv dd {
+  min-width: 0;
+  font-family: var(--mono);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.kv dd b {
+  color: #fff;
+}
+
+/* ---------- Numbers with a label underneath ---------- */
+.big-nums {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.6rem;
+}
+.big-nums > div {
+  padding: 0.85rem 1rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgb(255 255 255 / 0.02);
+}
+.big-nums b {
+  display: block;
+  font-size: clamp(1.35rem, 2.4vw, 1.75rem);
+  font-weight: 750;
+  letter-spacing: -0.035em;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.big-nums span {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+.big-nums .good b {
+  color: var(--ok);
+}
+.big-nums .bad b {
+  color: var(--refuse);
+}
+.big-nums .hot b {
+  color: var(--chapter);
+}
+
+/* ---------- Bytes ---------- */
+.hexview {
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.32);
+  font: 500 0.78rem/1.7 var(--mono);
+  color: var(--faint);
+  overflow-x: auto;
+  white-space: pre;
+  scrollbar-width: thin;
+}
+.hexview .hit {
+  border-radius: 0.2rem;
+  background: color-mix(in srgb, var(--refuse) 30%, transparent);
+  color: #fff;
+  box-shadow: 0 0 0 1px var(--refuse);
+}
+.hexview .mark {
+  color: var(--soft);
+}
+
+/* ---------- Where an answer came from ---------- */
+.origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font: 600 0.72rem var(--mono);
+  color: var(--muted);
+}
+.origin::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.origin.live::before {
+  background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+}
+
+/* ---------- A row of actions under a figure's controls ---------- */
+.acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+@media (max-width: 639px) {
+  .eng span {
+    display: none;
+  }
+  .kv {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.1rem;
+  }
+  .kv dd + dt {
+    margin-top: 0.55rem;
+  }
+}
+
+/* A long stamp wraps on narrow screens instead of being clipped. */
+@media (max-width: 600px) {
+  .eng {
+    flex-wrap: wrap;
+    max-width: 100%;
+    row-gap: 0.2rem;
+    border-radius: 0.9rem;
+    white-space: normal;
+    line-height: 1.3;
+  }
+}

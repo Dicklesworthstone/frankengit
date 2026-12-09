@@ -1,115 +1,145 @@
-/* Merkle proof */
-.pick {
+/* Prove anything in this repository */
+.pv-files {
   display: flex;
   flex-wrap: wrap;
   gap: 0.35rem;
+  margin-bottom: 1.2rem;
 }
-.pick button {
-  min-height: 2.3rem;
-  padding: 0.3rem 0.65rem;
-  border: 1px solid var(--line-2);
-  border-radius: 0.6rem;
-  background: none;
-}
-.pick button code {
-  padding: 0;
-  border: 0;
-  background: none;
-  font-size: 0.8rem;
-}
-.pick button[aria-pressed="true"] {
-  border-color: var(--chapter);
-  background: color-mix(in srgb, var(--chapter) 12%, transparent);
-}
-.tree-wrap {
+.pv-files button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.1rem;
+  padding: 0.3rem 0.7rem;
   border: 1px solid var(--line);
-  border-radius: 1rem;
-  background: rgb(0 0 0 / 0.22);
-  overflow-x: auto;
+  border-radius: 0.55rem;
+  background: rgb(255 255 255 / 0.02);
+  font: 600 0.78rem var(--mono);
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    background 0.2s,
+    color 0.2s;
 }
-.tree {
-  display: block;
-  width: 100%;
-  max-width: 860px;
-  min-width: 560px;
-  height: auto;
-  margin-inline: auto;
+.pv-files button i {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 0.15rem;
+  background: var(--sky);
+  opacity: 0.7;
 }
-.tree .edge {
-  stroke: var(--line-2);
-  stroke-width: 1.4;
+.pv-files button.tree i {
+  border-radius: 50%;
+  background: var(--gold);
 }
-.tree .edge.on {
-  stroke: var(--chapter);
-  stroke-width: 2.2;
+.pv-files button:hover {
+  border-color: var(--line-3);
+  color: #fff;
 }
-.tree .node rect {
-  fill: #0b1018;
-  stroke: var(--line-2);
+.pv-files button[aria-pressed="true"] {
+  border-color: rgb(62 224 176 / 0.55);
+  background: rgb(62 224 176 / 0.1);
+  color: #fff;
 }
-.tree .node text {
-  font: 600 11px var(--mono);
-  fill: var(--muted);
+.pv-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: clamp(1rem, 2.4vw, 2rem);
+  align-items: start;
 }
-.tree .node.path rect {
-  stroke: var(--chapter);
-  fill: rgb(62 224 176 / 0.1);
+.pv-path {
+  display: grid;
+  gap: 0.22rem;
+  counter-reset: none;
 }
-.tree .node.path text {
-  fill: var(--text);
+.pv-path li {
+  display: grid;
+  grid-template-columns: 1.6rem 4.4rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.26rem 0.55rem;
+  border-radius: 0.45rem;
+  background: rgb(255 255 255 / 0.022);
+  animation: pv-in 0.4s var(--ease) both;
+  animation-delay: var(--d, 0ms);
 }
-.tree .node.sib rect {
-  stroke: var(--gold);
-  stroke-dasharray: 3 3;
+@keyframes pv-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
 }
-.tree .node.sib text {
-  fill: var(--gold);
+.pv-path .lv {
+  font: 700 0.68rem var(--mono);
+  color: var(--faint);
+  text-align: right;
 }
-.tree .leaf-name {
-  font: 500 10px var(--mono);
-  fill: var(--faint);
+.pv-path .side {
+  font: 600 0.66rem var(--mono);
+  color: var(--ok);
+  white-space: nowrap;
 }
-.tree .leaf-name.on {
-  fill: var(--chapter);
+.pv-path code {
+  overflow: hidden;
+  font: 500 0.74rem var(--mono);
+  color: var(--soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.proof-acts {
+.pv-path li:last-child {
+  outline: 1px solid rgb(62 224 176 / 0.3);
+}
+.pv-verdict {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  align-items: center;
+  gap: 0.5rem 0.8rem;
+  min-height: 2.2rem;
+  margin-bottom: 0.9rem;
 }
-.proof-acts [aria-pressed="true"] {
-  border-color: var(--refuse);
-  color: var(--refuse);
-}
-.steps-out {
-  display: grid;
-  gap: 0.25rem;
-  font-size: 0.84rem;
-  color: var(--muted);
-}
-.steps-out code {
-  font-size: 0.78rem;
-}
-.result {
-  margin-top: 0.8rem;
-  padding: 0.8rem 1rem;
-  border-radius: 0.8rem;
-  font-size: 0.93rem;
+.pv-verdict .why {
+  font-size: 0.88rem;
   line-height: 1.5;
+  color: var(--soft);
 }
-.result.ok {
-  border: 1px solid rgb(62 224 176 / 0.4);
-  background: rgb(62 224 176 / 0.07);
+.pv-right .acts {
+  margin-top: 1.1rem;
+  align-items: center;
 }
-.result.ok b {
-  color: var(--ok);
+.pv-bar {
+  position: relative;
+  min-width: 7rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 99rem;
+  background: linear-gradient(90deg, rgb(62 224 176 / 0.25) var(--p, 0%), transparent var(--p, 0%)), rgb(255 255 255 / 0.03);
+  font: 600 0.72rem var(--mono);
+  color: var(--soft);
+  text-align: center;
 }
-.result.no {
-  border: 1px solid rgb(255 93 115 / 0.4);
-  background: rgb(255 93 115 / 0.07);
+.pv-bar:empty {
+  display: none;
 }
-.result.no b {
-  color: var(--refuse);
+[data-fig="proof"] [data-cmd] {
+  margin-top: 1.3rem;
+}
+[data-fig="proof"] [data-cmd] pre {
+  overflow-x: auto;
+}
+@media (max-width: 860px) {
+  .pv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pv-right {
+    order: -1;
+  }
+}
+@media (max-width: 520px) {
+  .pv-path li {
+    grid-template-columns: 1.3rem minmax(0, 1fr);
+  }
+  .pv-path .side {
+    display: none;
+  }
 }
 
 /* Time travel */

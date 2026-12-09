@@ -17,7 +17,7 @@ const KIND: Record<Kind, string> = {
  */
 export type Source = "model" | "browser" | "fg" | "readme" | "reality" | "docs" | "cargo" | "code" | "registries" | "neg" | "forge";
 const SOURCE: Record<Source, [string, string]> = {
-  model: ["page model", "a small TypeScript model of the admission rules, running in this tab; it is not the Rust engine"],
+  model: ["page model", "an animation of the protocol written for this page, in TypeScript"],
   browser: ["Web Crypto", "computed by your browser's own SHA-1 and SHA-256, using Git's object framing"],
   fg: ["fg binary", "recorded from a run of the real fg binary when this site was built"],
   readme: ["README", "quoted from the README's dated, revision-bound evidence"],
@@ -114,6 +114,8 @@ export function section(o: {
 export function figure(o: {
   name: string;
   todo: string;
+  /** The FrankenGit crate(s) this figure runs in the reader's browser, compiled to WebAssembly. */
+  engine?: string;
   kind?: Kind;
   source?: Source[];
   note?: string;
@@ -126,11 +128,19 @@ export function figure(o: {
   const sources = (o.source ?? [])
     .map((s) => `<span class="src" title="${escape(SOURCE[s][1])}"><i></i>${escape(SOURCE[s][0])}</span>`)
     .join("");
-  return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
-<header class="fig-head"><p class="todo">${copy(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
+  const engine = o.engine ? engineBadge(o.engine) : "";
+  return `<figure class="fig reveal ${o.engine ? "runs" : ""} ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
+<header class="fig-head"><p class="todo">${copy(o.todo)}</p><div class="fig-tags">${sources}${engine}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
 <div class="fig-body"${room}>${o.body}</div>${o.note ? `
 <figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
+
+/**
+ * Names the crate a figure is running, in the reader's browser. The figure's script writes the
+ * engine's measured run time into [data-ms] after each call (see `stamp` in figures/lib.ts).
+ */
+export const engineBadge = (crate: string) =>
+  `<span class="eng" data-eng title="FrankenGit’s own Rust (${escape(crate)}), compiled to WebAssembly and running in your browser"><i aria-hidden="true"></i><b>${escape(crate)}</b><span>in this tab</span><em data-ms aria-live="polite"></em></span>`;
 
 /** A static panel that is not a figure: the same frame, no script. */
 export const panel = (body: string, className = "") => `<div class="panel reveal ${className}">${body}</div>`;

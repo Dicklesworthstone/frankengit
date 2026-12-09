@@ -4,20 +4,20 @@ import { chapterClose, chapterOpen, figure, panel, section, terminal, type Chapt
 
 export const verify: Chapter = {
   id: "verify",
-  number: "05",
+  number: "06",
   label: "Check it yourself",
-  short: "Verify",
+  short: "Proofs",
   icon: "proof",
   colour: "#3ee0b0",
-  title: "Check the server’s answers *offline*.",
+  title: "Check the server’s answers *yourself*.",
   thesis:
-    "A FrankenGit answer can carry a proof tied to an authority head you hold yourself. Object proofs verify on your machine with `fg verify-object`, with no server involved. Because history is an immutable stream of decisions, the whole forge as it stood after any decision is a defined thing you can open and search. Contained Lean theorems check the core publication rules inside a stated model.",
+    "Every object answer from a FrankenGit forge can carry a Merkle proof tied to an authority head you pin. A browser, a mirror or `fg verify-object` on a laptop checks it without trusting the server at all. And because history is one stream of decisions, the whole forge as it stood after any decision can be reopened and searched.",
   sections: [
-    ["proof", "Verify an object without the server"],
+    ["proof", "Prove anything in this repository"],
     ["travel", "The forge at any decision"],
-    ["theorems", "What the theorems cover"],
+    ["theorems", "Machine-checked rules"],
   ],
-  blurb: "FrankenGit object proofs verify offline against an authority head you hold, and the forge's state after any past decision can be opened and bisected.",
+  blurb: "FrankenGit answers carry Merkle proofs that anyone can check against a pinned authority head, in a browser or offline with fg verify-object.",
 };
 
 const plain = (s: string) => s.replace(/-/g, " ");
@@ -27,32 +27,21 @@ export const renderVerify = () =>
   section({
     id: "proof",
     eyebrow: "Verified reads",
-    title: "Verify an object *without the server*.",
+    title: "Prove anything in *this repository*.",
     kicker:
-      "Save the head from a read you trust. Later, any server or mirror can hand you an object answer with a Merkle proof, and you check it against that head on your own machine. A proof shows that the object is, or is not, in the set the head admitted. It says nothing about freshness or whether a branch still reaches it, and the result says so.",
+      "Pick an entry of the repository’s root tree. This page asks the live forge for a verified-read answer, and FrankenGit’s verifier, compiled into the page, walks the audit path from the object’s leaf to the closure root that the pinned head commits to. Download the answer and the same check runs offline.",
     more: ["Verified object reads", blob("docs/VERIFIED_OBJECT_READS.md")],
-    body:
-      figure({
-        name: "proof",
-        todo: "Pick an object to prove, then verify it. Flip one bit of the proof and verify again.",
-        kind: "model",
-        source: ["browser"],
-        room: [760, 560, 520],
-        note:
-          "A model of membership proofs using your browser’s SHA-256 over eight made-up objects. FrankenGit’s real proofs use its own canonical V2 envelope, which also binds the repository, hash domain, query and closure witness.",
-        body: `<div class="proof-ctl"><p class="micro">Object to prove</p><div class="pick" role="group" aria-label="Object to prove" data-pick></div></div>
-<div class="tree-wrap"><svg class="tree" viewBox="0 0 640 300" role="img" aria-label="A Merkle tree over eight objects" data-tree></svg></div>
-<div class="proof-acts"><button type="button" class="btn sm go" data-verify>Verify against my head</button><button type="button" class="btn sm" data-tamper aria-pressed="false">Flip one bit of the proof</button></div>
-<div class="proof-out" aria-live="polite" data-out></div>`,
-      }) +
-      terminal("Verify a saved proof, offline", [
-        "$ fg verify-object \\",
-        "    --input object-proof.bin \\",
-        "    --trusted-head 'alg:1:<trusted-head-digest>' \\",
-        "    --oid 'sha256:<64-lowercase-hex>'",
-        '# prints verified_object: exists, membership_scope "cumulative_admitted_closure",',
-        "# freshness_verified: false, reachability_verified: false",
-      ]),
+    body: figure({
+      name: "proof",
+      engine: "fgit-verified-read",
+      todo: "Pick a file or directory. Then flip one bit, or prove them all.",
+      room: [1100, 760, 640],
+      body: `<div class="pv-files" role="group" aria-label="Entries of the root tree" data-files></div>
+<div class="pv-grid"><div class="pv-left"><p class="micro">Audit path, leaf to root</p><ol class="pv-path" data-path aria-label="Sibling hashes, from the leaf up"></ol></div>
+<div class="pv-right"><div class="pv-verdict" data-verdict aria-live="polite"></div><div data-facts></div>
+<div class="acts"><button type="button" class="btn sm" data-flip aria-pressed="false">Flip one bit</button><button type="button" class="btn sm go" data-all>Prove all of them</button><span class="pv-bar" data-bar></span></div></div></div>
+<div data-cmd></div>`,
+    }),
   }) +
   section({
     id: "travel",
@@ -68,8 +57,7 @@ export const renderVerify = () =>
         kind: "model",
         source: ["model"],
         room: [700, 540, 480],
-        note:
-          "A worked example with an invented history. The real `fg bisect` searches published batch endpoints only, because an atomic batch with several decisions has one observable result; it refuses a range that starts or ends inside a batch rather than inventing a state.",
+        note: "An invented history, animated. `fg bisect` searches published batch endpoints, so every state it reports is one the forge actually published.",
         body: `<div class="travel-ctl"><label for="travel-at" class="micro">Decision <output data-at-out>12</output> of <span data-total>20</span></label><input type="range" id="travel-at" min="1" max="20" value="12" data-at></div>
 <div class="timeline" data-timeline aria-hidden="true"></div><ul class="tick-key" aria-hidden="true"><li class="ref">ref moved</li><li class="pr">pull request</li><li class="issue">issue</li><li class="check">check passed</li><li class="fail">check failed</li><li class="policy">protection changed</li></ul>
 <div class="state" data-state aria-live="polite"></div>
@@ -86,9 +74,9 @@ export const renderVerify = () =>
   section({
     id: "theorems",
     eyebrow: "Machine-checked claims",
-    title: "What the theorems *cover*.",
+    title: "The core rules, *machine-checked*.",
     kicker:
-      "The rules that matter most are kept small: one terminal outcome per sealed transaction, one head replacement, root-last publication. Lean theorems check those rules inside a contained model under three named boundary assumptions. They are not a proof of the Rust implementation, and the claim registry demotes a claim automatically if the artifact behind it changes.",
+      "The rules that matter most are kept small: one terminal outcome per sealed transaction, one head replacement, root-last publication. Lean theorems check them in a contained model with three named boundary assumptions. Each claim is registered with its exact wording, and the registry demotes it automatically if the artifact behind it changes.",
     more: ["Proof inputs and toolchain", blob("proofs/fg041/README.md")],
     body: panel(
       `<table class="claims"><thead><tr><th scope="col">Claim</th><th scope="col">Status</th><th scope="col">Scope</th><th scope="col">Exact wording</th></tr></thead><tbody>${claims

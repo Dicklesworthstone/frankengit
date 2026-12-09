@@ -1,0 +1,45 @@
+[package]
+name = "fgit-web"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The website's in-browser engine: FrankenGit crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It exists to run the real code on frankengit.com; it is not part of the product."
+
+# A workspace of its own: the engine is not a member of the product workspace, its gates or its
+# release, and builds only for wasm32-wasip1 (engine/build.sh). Its Cargo.lock is seeded from the
+# repository's on every build.
+[workspace]
+
+[[bin]]
+name = "fgit-web"
+path = "src/main.rs"
+
+[dependencies]
+fgit-types = { path = "../../crates/fgit-types" }
+fgit-crypto = { path = "../../crates/fgit-crypto" }
+fgit-codec = { path = "../../crates/fgit-codec" }
+fgit-resource = { path = "../../crates/fgit-resource" }
+fgit-deflate = { path = "../../crates/fgit-deflate" }
+fgit-git-object = { path = "../../crates/fgit-git-object" }
+fgit-pack = { path = "../../crates/fgit-pack" }
+fgit-wire = { path = "../../crates/fgit-wire" }
+fgit-reference = { path = "../../crates/fgit-reference" }
+fgit-txn = { path = "../../crates/fgit-txn" }
+fgit-authority = { path = "../../crates/fgit-authority" }
+fgit-verified-read = { path = "../../crates/fgit-verified-read" }
+fgit-graph = { path = "../../crates/fgit-graph" }
+fgit-diff = { path = "../../crates/fgit-diff" }
+fgit-treefs = { path = "../../crates/fgit-treefs" }
+fgit-policy = { path = "../../crates/fgit-policy" }
+fgit-agent = { path = "../../crates/fgit-agent" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

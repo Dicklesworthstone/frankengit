@@ -1,0 +1,360 @@
+/* History: the whole commit graph, its merge bases, and the witnesses of the graph engine. */
+.hx {
+  display: grid;
+  gap: 1.1rem;
+}
+.hx-over {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background:
+    radial-gradient(120% 140% at 85% 0%, rgb(45 212 191 / 0.09), transparent 60%),
+    rgb(0 0 0 / 0.28);
+  overflow: hidden;
+}
+.hx-over canvas {
+  display: block;
+  width: 100%;
+  height: 7.4rem;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.hx-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem 1rem;
+}
+.hx-slots {
+  display: flex;
+  gap: 0.45rem;
+}
+.hx-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.9rem;
+  padding: 0.35rem 0.85rem 0.35rem 0.4rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.25);
+  text-align: left;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+.hx-slot i {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.6rem;
+  font: 800 0.85rem var(--mono);
+  font-style: normal;
+  color: var(--ink);
+  background: var(--head);
+}
+.hx-slot.b i {
+  background: var(--sky);
+}
+.hx-slot span {
+  display: grid;
+  line-height: 1.25;
+}
+.hx-slot code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: 700 0.86rem var(--mono);
+  color: #fff;
+}
+.hx-slot small {
+  font-size: 0.72rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.hx-slot[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--head) 70%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--head) 18%, transparent);
+}
+.hx-slot.b[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--sky) 70%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sky) 18%, transparent);
+}
+.hx-detail {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background:
+    linear-gradient(180deg, transparent 49.6%, rgb(45 212 191 / 0.07) 50%, transparent 50.4%),
+    radial-gradient(90% 120% at 50% 50%, rgb(45 212 191 / 0.05), transparent 70%),
+    rgb(0 0 0 / 0.3);
+}
+.hx-detail canvas {
+  display: block;
+  width: 100%;
+  height: 17rem;
+}
+.hx-pan {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0.45rem;
+  display: flex;
+  gap: 0.3rem;
+}
+.hx-pan .btn {
+  min-height: 2rem;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.78rem;
+  background: rgb(5 7 11 / 0.7);
+  backdrop-filter: blur(6px);
+}
+.hx-tip {
+  position: absolute;
+  z-index: 2;
+  max-width: 18rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--line-3);
+  border-radius: 0.6rem;
+  background: rgb(9 13 20 / 0.96);
+  box-shadow: 0 0.8rem 2rem -0.6rem rgb(0 0 0 / 0.7);
+  font: 500 0.74rem/1.45 var(--mono);
+  color: var(--muted);
+  pointer-events: none;
+}
+.hx-tip b {
+  color: #fff;
+}
+.hx-tip span {
+  display: block;
+  margin-top: 0.25rem;
+  font-family: var(--sans);
+  font-size: 0.8rem;
+  color: var(--soft);
+}
+.hx-answer {
+  display: grid;
+  gap: 1rem;
+  min-height: 9rem;
+}
+@media (min-width: 900px) {
+  .hx-answer {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 1.6rem;
+  }
+}
+.hx-bases,
+.hx-work {
+  display: grid;
+  align-content: start;
+  gap: 0.55rem;
+}
+.hx-base {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.55rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--gold) 38%, transparent);
+  border-radius: 0.7rem;
+  background: color-mix(in srgb, var(--gold) 7%, transparent);
+  font-size: 0.9rem;
+}
+.hx-base code.oid {
+  color: var(--gold);
+}
+.hx-when {
+  font: 600 0.76rem var(--mono);
+  color: var(--muted);
+}
+.hx-subj {
+  flex-basis: 100%;
+  color: var(--soft);
+  font-size: 0.86rem;
+}
+.hx-verdict {
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.hx-verdict b {
+  color: #fff;
+}
+.hx-meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: baseline;
+  gap: 0.15rem 0.5rem;
+  font-size: 0.86rem;
+  color: var(--soft);
+}
+.hx-meter b {
+  font-size: 1.15rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.hx-meter i {
+  font-style: normal;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.hx-meter .hx-bar {
+  grid-column: 1 / -1;
+  height: 0.4rem;
+  border-radius: 99rem;
+  background: rgb(255 255 255 / 0.07);
+  overflow: hidden;
+}
+.hx-meter .hx-bar s {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--chapter), color-mix(in srgb, var(--chapter) 55%, #fff));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--chapter) 60%, transparent);
+  transition: width 0.7s var(--ease);
+}
+
+/* Witnesses, set as receipts */
+.hx-receipts {
+  display: grid;
+  gap: 0.8rem;
+}
+@media (min-width: 900px) {
+  .hx-receipts {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+/* Room for the first answer, so the page below doesn't jump when it arrives. */
+.hx-answer:empty {
+  min-height: 24rem;
+}
+.hx-receipts:empty {
+  min-height: 47rem;
+}
+@media (min-width: 640px) {
+  .hx-answer:empty {
+    min-height: 21.5rem;
+  }
+  .hx-receipts:empty {
+    min-height: 46rem;
+  }
+}
+@media (min-width: 900px) {
+  .hx-answer:empty {
+    min-height: 10.75rem;
+  }
+  .hx-receipts:empty {
+    min-height: 17rem;
+  }
+}
+.hx-shared {
+  grid-column: 1 / -1;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.hx-shared b {
+  color: var(--text);
+}
+.hx-shared code {
+  font-size: 0.78rem;
+}
+.hx-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
+}
+.hx-chain i {
+  font-style: normal;
+  color: var(--faint);
+}
+.hx-receipt {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 0.7rem;
+  padding: 1rem 1.05rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background:
+    linear-gradient(180deg, rgb(45 212 191 / 0.06), transparent 6rem),
+    rgb(255 255 255 / 0.015);
+}
+.hx-receipt header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding-bottom: 0.7rem;
+  border-bottom: 1px dashed var(--line-2);
+}
+.hx-receipt header code {
+  padding: 0.1rem 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 40%, transparent);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+  font: 700 0.7rem var(--mono);
+  color: color-mix(in srgb, var(--chapter) 55%, #fff);
+}
+.hx-result {
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.hx-result b {
+  color: #fff;
+}
+.hx-result code {
+  font-size: 0.8rem;
+}
+.hx-receipt dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.3rem 0.8rem;
+  font-size: 0.78rem;
+}
+.hx-receipt dl > div {
+  display: contents;
+}
+.hx-receipt dt {
+  font: 600 0.64rem/1.9 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.hx-receipt dd {
+  min-width: 0;
+  font-family: var(--mono);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 639px) {
+  .hx-over canvas {
+    height: 6rem;
+  }
+  .hx-detail canvas {
+    height: 15rem;
+  }
+  .hx-ctl .seg {
+    width: 100%;
+  }
+  .hx-ctl .seg button {
+    flex: 1 1 auto;
+  }
+  .hx-slots {
+    width: 100%;
+  }
+  .hx-slot {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .hx-slot small {
+    white-space: normal;
+  }
+}
