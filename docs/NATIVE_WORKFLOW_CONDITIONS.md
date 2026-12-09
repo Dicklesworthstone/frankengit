@@ -1,7 +1,7 @@
 # Native workflow conditions
 
 Trusted native workflows can select jobs and steps from settled job results,
-earlier step outcomes, and captured output values. The compiler accepts a small,
+earlier step outcomes, captured output values and the current job’s matrix values. The compiler accepts a small,
 typed comparison language. The native workflow executor and trusted coordinator
 use the same evaluator, and the complete condition is bound into workflow
 identity before execution.
@@ -67,6 +67,7 @@ Backslashes and shell-looking text remain data. An empty literal is `''`.
 
 | Reference | Where it is allowed | Required producer |
 | --- | --- | --- |
+| `matrix.NAME` | Step condition in a matrix job | The named value in every selected row |
 | `needs.JOB.result` | Job or step condition | Declared direct, nonmatrix dependency |
 | `needs.JOB.outputs.NAME` | Job or step condition | Declared output of that direct, nonmatrix dependency |
 | `steps.ID.outcome` | Step condition | Earlier explicitly named step in the same job |
@@ -84,6 +85,36 @@ The condition parser caps an expression at 16 KiB and a decoded literal at
 8,192 bytes. The YAML parser's configured scalar bound also applies; its default
 8 KiB scalar cap can be the tighter expression limit. These are byte bounds,
 including UTF-8 multibyte characters. NUL in a literal refuses.
+
+### Selecting steps within a matrix
+
+Each selected job variant can run its own build or test steps. Compare the
+variant’s bound matrix values to literals, including values added by
+`strategy.matrix.include`. For example, this workflow runs the desktop and
+service checks in their respective variants.
+
+```yaml
+name: test each target
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: fgit-trusted-local
+    strategy:
+      matrix:
+        target: [desktop, service]
+    steps:
+      - if: matrix.target == 'desktop'
+        run: ./test-desktop.sh
+      - if: matrix.target == 'service'
+        run: ./test-service.sh
+```
+
+The compiler checks every referenced matrix name in every selected row, even
+inside an alternative that could short-circuit. The runner reads the value
+from the compiled variant. The ordinary status gate still applies, and matrix
+comparisons can be combined with earlier step outcomes or direct dependency
+outputs. For example, `failure() && matrix.target == 'service'` selects the
+service variant’s diagnostics after a failed command.
 
 ### Combining results and outputs
 
@@ -194,9 +225,10 @@ from a well-defined comparison whose result is false, which simply skips work.
 
 ## Identity, recovery, and execution profiles
 
-A workflow with a single comparison per condition selects `fgit-workflow/v13`.
-A condition containing two or more comparisons selects `fgit-workflow/v14` and
-commits their order, grouping and operators. Its canonical graph
+A step condition that reads a matrix value selects `fgit-workflow/v15`, binding
+the predicate and each variant’s matrix inputs. For comparisons using only
+needs or step observations, a single term selects `fgit-workflow/v13`. Multiple
+terms select `fgit-workflow/v14` and commit their order, grouping and operators. Its canonical graph
 includes the gate, reference, comparison operator, and exact literal, with
 record delimiters escaped. Changing a selected output, result, literal, or
 operator changes the graph commitment. Status-only conditions and workflows

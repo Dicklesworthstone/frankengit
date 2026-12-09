@@ -312,6 +312,7 @@ impl WorkflowPlan {
                             match conditions::step_condition(
                                 &step.condition,
                                 ordinary_failed,
+                                job.matrix.as_ref(),
                                 &completed,
                                 &exported,
                                 &step_states,

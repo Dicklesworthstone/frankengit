@@ -423,3 +423,50 @@ fn compound_selection_resolves_only_needed_terms_in_source_order() {
         assert_eq!((selected, seen.as_str()), (result, visited));
     }
 }
+
+#[test]
+fn matrix_step_conditions_bind_the_selected_values_and_all_predicate_terms() {
+    let matrix = "name: targeted tests\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    strategy:\n      matrix:\n        include:\n          - target: desktop\n            mode: debug\n          - target: server\n            mode: release\n    steps:\n      - if: matrix.mode == 'release' && matrix.target != 'Desktop'\n        run: release\n";
+    let compiled = graph(matrix);
+    assert!(
+        compiled
+            .canonical_bytes()
+            .starts_with("fgit-workflow/v15\n")
+    );
+    assert_eq!(compiled.jobs.len(), 2);
+    for job in &compiled.jobs {
+        let terms = job.steps[0].condition.predicates().collect::<Vec<_>>();
+        assert!(
+            matches!(&terms[0].reference, ConditionReference::MatrixValue { name } if name == "mode")
+        );
+        assert_eq!(terms[1].reference.token(), "matrix.target");
+    }
+    assert_eq!(
+        compiled.canonical_bytes(),
+        graph(&matrix.replace(
+            "if: matrix.mode == 'release' && matrix.target != 'Desktop'",
+            "if: ${{ success() && (matrix.mode == 'release' && matrix.target != 'Desktop') }}"
+        ))
+        .canonical_bytes()
+    );
+    for change in [
+        matrix.replace("mode: release", "mode: Release"),
+        matrix.replace("matrix.mode ==", "matrix.target =="),
+        matrix.replace("!= 'Desktop'", "== 'Desktop'"),
+    ] {
+        assert_ne!(compiled.canonical_bytes(), graph(&change).canonical_bytes());
+    }
+    for invalid in [
+        matrix.replace("            mode: release\n", ""),
+        matrix.replace("&& matrix.target", "|| matrix.missing"),
+        matrix.replace(
+            "    strategy:",
+            "    if: matrix.mode == 'release'\n    strategy:",
+        ),
+        matrix.replace("matrix.mode", "matrix.mode.extra"),
+        matrix.replace("matrix.mode", "matrix.9arg"),
+        source("success()", "matrix.mode == 'release'"),
+    ] {
+        assert!(compile(&invalid, &Limits::default()).is_err(), "{invalid}");
+    }
+}

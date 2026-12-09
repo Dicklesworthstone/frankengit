@@ -52,11 +52,13 @@ pub enum ConditionReference {
     StepOutcome { step: String },
     StepConclusion { step: String },
     StepOutput(StepOutputReference),
+    MatrixValue { name: String },
 }
 impl ConditionReference {
     #[must_use]
     pub fn token(&self) -> String {
         match self {
+            Self::MatrixValue { name } => format!("matrix.{name}"),
             Self::NeedsResult { job } => format!("needs.{job}.result"),
             Self::NeedsOutput(reference) => format!(
                 "needs.{}.outputs.{}",
@@ -234,7 +236,7 @@ pub(super) fn lower(
             if construct == "job.if" {
                 "a status gate with bounded needs comparisons (job.if)"
             } else {
-                "a status gate with bounded needs/steps comparisons (step.if)"
+                "a status gate with bounded matrix/needs/steps comparisons (step.if)"
             },
             span,
         )
@@ -339,6 +341,13 @@ fn reference(text: &str) -> Option<ConditionReference> {
     let mut fields = text.split('.');
     let scope = fields.next()?;
     let id = fields.next()?;
+    if scope == "matrix" {
+        return (outputs::valid_output_identifier(id) && fields.next().is_none()).then(|| {
+            ConditionReference::MatrixValue {
+                name: id.to_owned(),
+            }
+        });
+    }
     let kind = fields.next()?;
     match (scope, kind) {
         ("needs", "result") if valid_job_identifier(id) && fields.next().is_none() => {
@@ -440,6 +449,14 @@ fn validate_source_condition(
     let Some(node) = node else { return Ok(()) };
     let condition = lower(Some(node), construct, node.span())?;
     for predicate in condition.predicates() {
+        if matches!(&predicate.reference, ConditionReference::MatrixValue { .. })
+            && (earlier.is_none() || job.get("strategy").is_none())
+        {
+            return Err(invalid(
+                "a matrix value in a step of a matrix job",
+                node.span(),
+            ));
+        }
         if let Some(step) = predicate.reference.step()
             && earlier.is_none_or(|ids| !ids.contains(step))
         {
@@ -508,6 +525,18 @@ fn validate_condition(
     earlier: Option<&BTreeSet<&str>>,
 ) -> Result<(), WorkflowRefusal> {
     for predicate in condition.predicates() {
+        if let ConditionReference::MatrixValue { name } = &predicate.reference
+            && (earlier.is_none()
+                || !job
+                    .matrix
+                    .as_ref()
+                    .is_some_and(|m| m.values().contains_key(name)))
+        {
+            return Err(invalid(
+                "a step condition matrix value present in every selected row",
+                span,
+            ));
+        }
         if let Some(step) = predicate.reference.step()
             && earlier.is_none_or(|ids| !ids.contains(step))
         {

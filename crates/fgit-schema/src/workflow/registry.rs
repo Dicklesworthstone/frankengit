@@ -153,7 +153,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.if",
         status: ConstructStatus::Normalized,
-        reason: "one status gate and up to 16 short-circuited ==/!= comparisons over direct nonmatrix needs or earlier step outcomes/conclusions/outputs; selected missing values refuse",
+        reason: "one status gate and up to 16 short-circuited ==/!= comparisons over selected matrix values, direct nonmatrix needs, or earlier step outcomes/conclusions/outputs; every matrix row must bind referenced names and selected missing outputs refuse",
     },
     Construct {
         key: "step.name",

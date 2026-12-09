@@ -1,6 +1,7 @@
 //! Typed predicates over settled observations. Values remain literal data;
 //! missing producers never become empty strings or successful inequalities.
 use super::{JobOutcome, JobReport, StepOutcome, WorkerFailure, output_values};
+use fgit_schema::workflow::matrix::MatrixBinding;
 use fgit_schema::workflow::{
     Comparison, Condition, ConditionPredicate, ConditionReference, OutputValues, StatusGate,
 };
@@ -76,6 +77,7 @@ impl<'a> StepStates<'a> {
 pub(super) fn step_condition(
     condition: &Condition,
     ordinary_failed: bool,
+    matrix: Option<&MatrixBinding>,
     completed: &BTreeMap<&str, JobOutcome>,
     exported: &BTreeMap<String, OutputValues>,
     states: &StepStates<'_>,
@@ -91,6 +93,9 @@ pub(super) fn step_condition(
     }
     condition.evaluate_predicates(|predicate| {
         let actual = match &predicate.reference {
+            ConditionReference::MatrixValue { name } => matrix
+                .and_then(|m| m.values().get(name))
+                .map(String::as_str),
             ConditionReference::StepOutcome { step } => {
                 states.states.get(step.as_str()).map(|state| state.0)
             }

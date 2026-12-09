@@ -67,6 +67,8 @@ pub const STEP_OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v12";
 pub const CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v13";
 /// Multiple comparisons with ordered short-circuit selection.
 pub const COMPOUND_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v14";
+/// Step predicates over the immutable values selected for this matrix job.
+pub const MATRIX_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v15";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,6 +170,16 @@ impl WorkflowGraph {
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
         let version = if self
+            .conditions()
+            .flat_map(Condition::predicates)
+            .any(|term| {
+                matches!(
+                    term.reference,
+                    conditions::ConditionReference::MatrixValue { .. }
+                )
+            }) {
+            MATRIX_CONDITION_CANONICAL_VERSION
+        } else if self
             .conditions()
             .any(|condition| matches!(condition, Condition::Compound(_)))
         {
