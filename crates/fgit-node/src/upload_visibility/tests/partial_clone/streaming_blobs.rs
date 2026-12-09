@@ -193,17 +193,22 @@ fn a_blob_above_32_mib_uses_verified_file_chunks_and_never_enters_buffered_loadi
         config,
         ancestor,
         ..
-    } = fixture_with_public_blob(GitHashAlgorithm::Sha256, |node| {
-        let (id, path) = sparse_sha256_blob(node, LENGTH);
-        *stored.borrow_mut() = Some((id, path));
-        id
-    });
+    } = fixture_with_configured_public_blob(
+        GitHashAlgorithm::Sha256,
+        |node| {
+            let (id, path) = sparse_sha256_blob(node, LENGTH);
+            *stored.borrow_mut() = Some((id, path));
+            id
+        },
+        |config| {
+            config
+                .with_selected_pack_blob_limit(LENGTH)
+                .with_selected_pack_byte_envelope(LENGTH + 16 * 1024)
+        },
+    );
     node.shutdown().unwrap();
     let (id, path) = stored.into_inner().unwrap();
-    let configured = config
-        .with_selected_pack_blob_limit(LENGTH)
-        .with_selected_pack_byte_envelope(LENGTH + 16 * 1024);
-    let mut node = OneNode::open_existing(configured).unwrap();
+    let mut node = OneNode::open_existing(config).unwrap();
     node.bring_into_service(HeadGeneration::FIRST).unwrap();
     let request = node.request_context();
     let materialized = node
