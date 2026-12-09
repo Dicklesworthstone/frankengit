@@ -5,6 +5,7 @@ import { open, lstat, realpath, link, unlink } from 'node:fs/promises';
 import { resolve, dirname, basename, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl, exact } from './repository-backup-io.mjs';
+import { replicaLfsPin } from './repository-backup-selection.mjs';
 import { backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 
 export const BACKUP_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -12,7 +13,7 @@ export const MAX_REPAIR_REPLICAS = 64;
 const BUFFER_BYTES = 65536, HEADER_BYTES = 56, DIGEST_BYTES = 32;
 export const MAX_BACKUP_CHUNK_CATALOG_BYTES = HEADER_BYTES + DIGEST_BYTES
   + (BACKUP_LIMITS.maximumArchiveBytes / BACKUP_CHUNK_BYTES) * DIGEST_BYTES;
-const MAGIC = Buffer.from('FGCHNK01');
+const SOURCE_MAGIC = Buffer.from('FGCHNK01'), LFS_MAGIC = Buffer.from('FGLFCH01');
 const fields = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const unchanged = (a, b) => fields.every(k => a[k] === b[k]);
@@ -28,9 +29,10 @@ function supported() {
 function privateOwner(stat) {
   if (stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n)) fail('backup_chunk_private_parent_required');
 }
-function optionsFor(raw, operation) {
+function optionsFor(raw, operation, companion = false) {
   const allowed = ['input', 'replicas', 'catalog', 'output', 'approval', 'trustKey', 'policy',
     'maximumBytes', 'maximumReadBytes', 'timeoutMs', 'signal', 'now', 'onProgress', 'checkpoint'];
+  if (companion) allowed.push('expectedLfsBytes', 'expectedLfsSha256');
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('backup_invalid_options');
   supported();
   const live = backupLifetime(Object.fromEntries(['maximumBytes', 'timeoutMs', 'signal', 'now', 'onProgress'].map(k => [k, raw[k]])));
@@ -40,6 +42,11 @@ function optionsFor(raw, operation) {
   const path = name => { const value = resolve(backupPath(raw[name])); backupPath(value); return value; };
   const result = { operation, live, maximumReadBytes, output: path('output'), approval: path('approval'),
     trustKey: path('trustKey'), policy: backupPolicy(raw.policy), now: raw.now };
+  if (companion) {
+    result.lfs = replicaLfsPin(raw);
+    if (!result.lfs) fail('backup_lfs_pair_required');
+    if (Number(result.lfs.bytes) > live.maximumBytes) fail('backup_lfs_archive_size_or_type');
+  }
   if (raw.checkpoint !== undefined) {
     const pin = raw.checkpoint;
     if (!exact(pin, ['approval_sha256', 'trusted_key_id'])
@@ -138,19 +145,19 @@ async function readCatalog(path, check) {
     await opened.verify(); check(); return bytes;
   } finally { await opened.file.close(); }
 }
-function catalogFor(statement) {
-  const size = Number(statement.artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
+function catalogFor(artifact, magic) {
+  const size = Number(artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
   const bytes = Buffer.alloc(HEADER_BYTES + count * DIGEST_BYTES + DIGEST_BYTES);
-  MAGIC.copy(bytes); bytes.writeBigUInt64BE(BigInt(size), 8);
-  Buffer.from(statement.artifact.sha256, 'hex').copy(bytes, 16);
+  magic.copy(bytes); bytes.writeBigUInt64BE(BigInt(size), 8);
+  Buffer.from(artifact.sha256, 'hex').copy(bytes, 16);
   bytes.writeUInt32BE(BACKUP_CHUNK_BYTES, 48); bytes.writeUInt32BE(count, 52);
   return bytes;
 }
-function parseCatalog(bytes, statement) {
-  const size = Number(statement.artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
+function parseCatalog(bytes, artifact, magic) {
+  const size = Number(artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
   if (bytes.length !== HEADER_BYTES + count * DIGEST_BYTES + DIGEST_BYTES
-    || !bytes.subarray(0, 8).equals(MAGIC) || bytes.readBigUInt64BE(8) !== BigInt(size)
-    || bytes.subarray(16, 48).toString('hex') !== statement.artifact.sha256
+    || !bytes.subarray(0, 8).equals(magic) || bytes.readBigUInt64BE(8) !== BigInt(size)
+    || bytes.subarray(16, 48).toString('hex') !== artifact.sha256
     || bytes.readUInt32BE(48) !== BACKUP_CHUNK_BYTES || bytes.readUInt32BE(52) !== count
     || !sha(bytes.subarray(0, -DIGEST_BYTES)).equals(bytes.subarray(-DIGEST_BYTES))) fail('backup_chunk_catalog_mismatch');
   return { size, count, digests: bytes.subarray(HEADER_BYTES, -DIGEST_BYTES) };
@@ -229,11 +236,19 @@ async function publish(options, rt, build) {
  * available. The original archive digest, NOT the hints, authenticates output.
  */
 export async function catalogRepositoryBackupChunks(raw) {
-  const options = optionsFor(raw, 'catalog'), { verified } = await authenticated(options);
+  return catalogChunks(optionsFor(raw, 'catalog'));
+}
+
+export async function catalogRepositoryBackupLfsChunks(raw) {
+  return catalogChunks(optionsFor(raw, 'catalog', true));
+}
+async function catalogChunks(options) {
+  const { verified } = await authenticated(options);
   const rt = runtime(options, verified), statement = verified.authentication.statement;
-  const size = Number(statement.artifact.bytes); rt.requireBytes(size);
+  const artifact = options.lfs ?? statement.artifact;
+  const size = Number(artifact.bytes); rt.requireBytes(size);
   return publish(options, rt, async output => {
-    const input = await source(options.input, size, rt.check), bytes = catalogFor(statement);
+    const input = await source(options.input, size, rt.check), bytes = catalogFor(artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
     const whole = createHash('sha256'), buffer = Buffer.alloc(BUFFER_BYTES);
     try {
       if (input.stat.size !== BigInt(size)) fail('backup_artifact_mismatch');
@@ -248,12 +263,14 @@ export async function catalogRepositoryBackupChunks(raw) {
         digest.digest().copy(bytes, HEADER_BYTES + chunk * DIGEST_BYTES);
       }
       await input.verify();
-      if (whole.digest('hex') !== statement.artifact.sha256) fail('backup_artifact_mismatch');
+      if (whole.digest('hex') !== artifact.sha256) fail('backup_artifact_mismatch');
       sha(bytes.subarray(0, -DIGEST_BYTES)).copy(bytes, bytes.length - DIGEST_BYTES);
       await writeAll(output, bytes, 0);
-      return { type: 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
-        archive: statement.artifact, chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
-        original_archive_authenticated: true, catalog_is_authority: false, native_content_verified: false };
+      return { type: options.lfs ? 'repository_backup_lfs_chunk_catalog' : 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
+        ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
+          lfs_payloads_verified: false, companion_pin_matched: true } : { archive: artifact, original_archive_authenticated: true }),
+        chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
+        catalog_is_authority: false, native_content_verified: false };
     } finally { buffer.fill(0); await input.file.close(); }
   });
 }
@@ -264,9 +281,17 @@ export async function catalogRepositoryBackupChunks(raw) {
  * signature before publication. No source repair, resigning or native restore.
  */
 export async function reconstructRepositoryBackup(raw) {
-  const options = optionsFor(raw, 'repair'), { verified } = await authenticated(options);
+  return reconstructChunks(optionsFor(raw, 'repair'));
+}
+
+export async function reconstructRepositoryBackupLfs(raw) {
+  return reconstructChunks(optionsFor(raw, 'repair', true));
+}
+async function reconstructChunks(options) {
+  const { verified } = await authenticated(options);
   const rt = runtime(options, verified), statement = verified.authentication.statement;
-  const catalog = parseCatalog(await readCatalog(options.catalog, rt.check), statement);
+  const artifact = options.lfs ?? statement.artifact;
+  const catalog = parseCatalog(await readCatalog(options.catalog, rt.check), artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
   rt.requireBytes(2 * catalog.size); // At least one source pass plus full readback.
   return publish(options, rt, async output => {
     const sources = [], buffer = Buffer.alloc(BUFFER_BYTES);
@@ -321,9 +346,11 @@ export async function reconstructRepositoryBackup(raw) {
           error.replicas = counts; throw error;
         }
       }
-      return { type: 'repository_backup_reconstructed', bytes: catalog.size, sha256: statement.artifact.sha256,
+      return { type: options.lfs ? 'repository_backup_lfs_reconstructed' : 'repository_backup_reconstructed', bytes: catalog.size, sha256: artifact.sha256,
         chunks: catalog.count, chunk_bytes: BACKUP_CHUNK_BYTES, replicas: counts,
-        authentication: verified.authentication, original_archive_authenticated: true,
+        authentication: verified.authentication,
+        ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
+          lfs_payloads_verified: false, companion_pin_matched: true } : { original_archive_authenticated: true }),
         catalog_is_authority: false, native_content_verified: false, repository_changed: false,
         complete_capsule_restored: false, newest_checkpoint_verified: false };
     } catch (error) { primary = error; throw error; }
