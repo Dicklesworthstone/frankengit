@@ -35,8 +35,12 @@
 <p>Select a path and choose Create or Edit. Uploading stores the payload in this repository and places its verified pointer in the editor. Queue the pointer and publish it with the other edits. For automatic checkout with Git LFS, the path must match an LFS rule in <code>.gitattributes</code>.</p>
 <label>LFS payload (up to 64 MiB) <input id="lfs-file" type="file"></label>
 <label>LFS write token <input id="lfs-token" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>
+<label><input id="lfs-resumable" type="checkbox"> Use resumable upload</label>
+<p>Resumable uploads send bounded chunks and reuse bytes already stored for this file and your principal. After a cancellation, lost connection or page reload, select the same payload, enter an LFS write token and explicitly upload again. Each attempt rehashes the file and checks the server’s durable offset. Cancelling leaves stored bytes available for a later attempt; it does not queue a pointer.</p>
 <button id="lfs-upload" type="button">Upload payload and use verified pointer</button>
-<button id="lfs-cancel" type="button" disabled>Cancel LFS upload</button></details>
+<button id="lfs-cancel" type="button" disabled>Cancel LFS upload</button>
+<progress id="lfs-progress" aria-label="Acknowledged LFS payload bytes" hidden></progress>
+<p id="lfs-progress-status" role="status" aria-live="polite"></p></details>
 <button id="save-file" type="button">Download exact draft bytes</button>
 <button id="queue-file" type="button">Queue this edit</button><button id="clear-edits" type="button">Clear queued edits</button><ol id="edits"></ol></section>
 <section aria-labelledby="import-heading"><h2 id="import-heading">Import files into this branch</h2>

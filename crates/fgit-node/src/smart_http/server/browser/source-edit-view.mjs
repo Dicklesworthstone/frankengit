@@ -56,13 +56,13 @@ export function mountSourceEditor(doc, options = {}) {
   const byId = id => { const element = doc.getElementById(id); if (!element) throw new Error(`Missing source editor control ${id}`); return element; };
   const controls = Object.fromEntries(['token','connect','disconnect','recovery-only','original-principal','connection-mode','branch','format','select-base','base','path','path-kind','load-file',
     'change-kind','rename-options','rename-path','rename-path-kind','file-mode','file-text','file-hex','content-mode','text-editor','hex-editor','file-info','save-file','line-endings','replacement','queue-file','edits','clear-edits','author','committer','timestamp','message',
-    'lfs-file','lfs-token','lfs-upload','lfs-cancel','batch-files','directory-files','import-prefix','import-prefix-kind','import-mode','import-files','import-directory','cancel-import','import-report',
+    'lfs-file','lfs-token','lfs-resumable','lfs-upload','lfs-cancel','lfs-progress','lfs-progress-status','batch-files','directory-files','import-prefix','import-prefix-kind','import-mode','import-files','import-directory','cancel-import','import-report',
     'prepare-edits','patch','prepare-patch','save-draft','draft-file','restore-draft','refresh-merge-text','preview-draft-refresh','preview-saved-refresh','refresh-preview','adopt-draft-refresh','discard-draft-refresh',
     'candidate','stage','confirm-send','send','recover','discard','save-receipt','restore-file','restore-receipt','pending','status'].map(id => [id, byId(id)]));
   let edits = new Map(), renames = new Map(), loaded = null, replacement = null, replacementFile = null, revision = 0, textDirty = false, busy = false, importing = false, viewMode = 'text';
   let refresh = null, refreshSource = null, refreshChoices = new Map(), refreshWidgets = new Map();
   let refreshing = false, refreshCancelled = false, cancelResolutionRead = null;
-  let lfsUpload = null;
+  let lfsUpload = null, lfsProgress = null;
   const urls = options.urls ?? globalThis.URL, timers = options.timers ?? globalThis, downloads = new Map();
   function releaseDownloads() {
     for (const [url, timer] of downloads) { timers.clearTimeout(timer); urls.revokeObjectURL(url); }
@@ -101,7 +101,7 @@ export function mountSourceEditor(doc, options = {}) {
   }
   function clearDraft() {
     clearRefreshView();
-    lfsUpload?.abort(); controls['lfs-token'].value = ''; controls['lfs-file'].value = '';
+    lfsUpload?.abort(); lfsProgress = null; controls['lfs-token'].value = ''; controls['lfs-file'].value = '';
     edits.clear(); renames.clear(); controls['rename-path'].value = ''; loaded = null; replacement = null; replacementFile = null; textDirty = false; viewMode = 'text';
     controls['content-mode'].value = viewMode; controls['file-hex'].value = ''; controls['file-info'].textContent = 'No file bytes loaded.'; releaseDownloads();
     controls['file-text'].value = ''; controls.replacement.value = ''; controls.patch.value = '';
@@ -111,6 +111,7 @@ export function mountSourceEditor(doc, options = {}) {
   }
   function changed() {
     if (client.recoveryOnly) return;
+    if (lfsUpload && lfsProgress) lfsProgress = { ...lfsProgress, stopped: true };
     lfsUpload?.abort();
     revision += 1; client.invalidateCandidate(); clearRefreshView(); controls.candidate.replaceChildren(); controls['import-report'].replaceChildren(); controls['confirm-send'].checked = false; render();
   }
@@ -125,6 +126,21 @@ export function mountSourceEditor(doc, options = {}) {
     if (!client.connected || client.recoveryOnly || client.pending || !client.selection || !matchingBase()) {
       throw new Error('Select a branch base matching the displayed branch and format before editing. Save the retained draft before replacing its base.');
     }
+  }
+  function renderLfsProgress() {
+    const bar = controls['lfs-progress'], report = controls['lfs-progress-status'];
+    bar.hidden = !lfsProgress;
+    if (!lfsProgress) { report.textContent = ''; return; }
+    const { phase, oid, size, offset, resumedBytes, transfer, stopped } = lfsProgress;
+    bar.max = Math.max(1, size); bar.value = size === 0 && phase === 'complete' ? 1 : offset;
+    const phases = { hashing: 'Reading and hashing the selected file.', negotiating: 'Negotiating this exact payload with the repository.',
+      'checking-offset': 'Reading the server’s durable upload offset.', uploading: transfer === 'tus' ? 'Uploading resumable chunks.' : 'Uploading the complete payload.',
+      verifying: 'Checking the stored payload’s SHA-256 and length.', complete: 'Payload verified. Queue the pointer and publish it explicitly.' };
+    const measured = ['uploading', 'verifying', 'complete'].includes(phase);
+    const count = measured ? `${offset} of ${size} bytes acknowledged${transfer === 'tus' ? `; ${resumedBytes} bytes reused from server custody` : ''}.`
+      : `${size} bytes selected; no offset confirmed in this attempt.`;
+    report.textContent = `${stopped ? 'Upload stopped.' : phases[phase]} ${count}${oid ? ` SHA-256 ${oid}.` : ''}${stopped
+      ? ' The server may have retained additional bytes. An explicit resumable retry rehashes the file and checks its current durable offset.' : ''}`;
   }
   function render() {
     const pending = client.pending, candidate = client.candidate, recovering = client.recoveryOnly, connected = client.connected && !recovering;
@@ -149,8 +165,10 @@ export function mountSourceEditor(doc, options = {}) {
     for (const id of ['batch-files','directory-files','import-prefix','import-prefix-kind','import-mode','import-files','import-directory']) controls[id].disabled = busy || !editing || !!pending || !client.selection;
     controls['cancel-import'].disabled = !importing || !connected || !!pending;
     const canUpload = editing && !pending && client.selection && ['create', 'modify'].includes(controls['change-kind'].value);
-    for (const id of ['lfs-token','lfs-file','lfs-upload']) controls[id].disabled = busy || !canUpload;
+    for (const id of ['lfs-token','lfs-file','lfs-resumable','lfs-upload']) controls[id].disabled = busy || !canUpload;
     controls['lfs-cancel'].disabled = !lfsUpload;
+    controls['lfs-upload'].textContent = controls['lfs-resumable'].checked ? 'Upload / resume and use verified pointer' : 'Upload payload and use verified pointer';
+    renderLfsProgress();
     controls.stage.disabled = busy || !editing || !!pending || !candidate || !!refresh;
     controls['save-draft'].disabled = busy || !connected || !!pending || !client.selection;
     for (const id of ['draft-file','restore-draft']) controls[id].disabled = busy || !connected || !!pending;
@@ -451,7 +469,7 @@ export function mountSourceEditor(doc, options = {}) {
   }));
   for (const id of ['path','path-kind','change-kind']) controls[id].addEventListener('input', () => {
     if (client.recoveryOnly) return;
-    controls['lfs-file'].value = ''; controls['lfs-token'].value = '';
+    controls['lfs-file'].value = ''; controls['lfs-token'].value = ''; lfsProgress = null;
     loaded = null; replacement = null; replacementFile = null; controls.replacement.value = ''; controls['file-text'].value = ''; controls['file-hex'].value = ''; controls['file-info'].textContent = 'No file bytes loaded.'; textDirty = false; changed();
   });
   for (const id of ['file-text','file-hex','line-endings']) controls[id].addEventListener('input', () => {
@@ -505,28 +523,35 @@ export function mountSourceEditor(doc, options = {}) {
     });
   });
   controls['lfs-cancel'].addEventListener('click', () => lfsUpload?.abort());
-  controls['lfs-file'].addEventListener('change', () => { lfsUpload?.abort(); if (!client.recoveryOnly && !client.pending) changed(); });
+  for (const id of ['lfs-file', 'lfs-resumable']) controls[id].addEventListener('change', () => {
+    lfsUpload?.abort(); lfsProgress = null;
+    if (!client.recoveryOnly && !client.pending) changed(); else renderLfsProgress();
+  });
   controls['lfs-upload'].addEventListener('click', () => perform(async () => {
     editableBase();
     const token = controls['lfs-token'].value; controls['lfs-token'].value = '';
     const selected = path(), kind = controls['change-kind'].value, file = controls['lfs-file'].files?.[0];
+    const transfer = controls['lfs-resumable'].checked ? 'tus' : 'basic';
     if (!client.connected || !client.selection || client.pending || !['modify','create'].includes(kind)) throw new Error('Select an editable branch base and a create or edit action first.');
     if (kind === 'modify' && loaded?.path_hex !== selected) throw new Error('Load the existing file at this base first.');
     const started = revision, controller = new AbortController();
-    lfsUpload = controller; render(); status('Uploading payload and checking its stored SHA-256 and size.');
+    lfsUpload = controller; lfsProgress = null; render(); status('Uploading payload and checking its stored SHA-256 and size.');
     try {
-      const pointer = await uploadLfsPointer({ href: options.href ?? globalThis.location.href, file, token,
+      const pointer = await uploadLfsPointer({ href: options.href ?? globalThis.location.href, file, token, transfer,
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]),
         fetchImpl: options.fetchImpl, cryptoImpl: options.cryptoImpl,
         checkpoint() {
-          if (revision !== started || !client.connected || client.pending || !client.selection || file !== controls['lfs-file'].files?.[0]) throw new Error('Source or LFS file selection changed.');
+          if (revision !== started || !client.connected || client.pending || !client.selection || file !== controls['lfs-file'].files?.[0] ||
+              transfer !== (controls['lfs-resumable'].checked ? 'tus' : 'basic')) throw new Error('Source or LFS file selection changed.');
         },
+        onProgress(progress) { lfsProgress = { ...progress, transfer }; renderLfsProgress(); },
         checkPointer: bytes => uploadBudget({ size: bytes.length }) });
       replacement = pointer; replacementFile = null; textDirty = false;
       controls.replacement.value = ''; controls['lfs-file'].value = ''; showBytes(pointer, 'text');
       lfsUpload = null;
       changed(); status('LFS payload verified. Review the pointer and queue this edit to include it in the commit.');
     } catch (error) {
+      if (lfsProgress && revision === started) { lfsProgress = { ...lfsProgress, stopped: true }; renderLfsProgress(); }
       if (revision === started && client.connected) status(`LFS pointer was not applied. ${controller.signal.aborted ? 'Upload cancelled.' : error.message} Retry the same file to verify its custody.`);
     } finally { lfsUpload = null; }
   }));

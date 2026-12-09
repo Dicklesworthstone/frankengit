@@ -289,6 +289,24 @@ SHA-256, uploads them to the native repository's LFS object endpoint, and asks
 that endpoint to verify the stored object. After both requests succeed, the
 editor displays the canonical three-line pointer.
 
+For an interrupted or larger transfer, select **Use resumable upload** before
+choosing **Upload / resume and use verified pointer**. The browser rehashes the
+complete selected file, negotiates native Tus custody, reads the server's durable
+offset, and sends the remaining bytes in chunks of at most 4 MiB. Progress shows
+the exact payload identity, acknowledged bytes and bytes reused from custody.
+The same 64 MiB browser limit applies. Final native SHA-256 and length
+verification must succeed before the pointer enters the editor.
+
+**Cancel LFS upload** leaves the current editor and queued changes intact. The
+server may retain a prefix beyond the last acknowledgement the browser received.
+Enter an LFS write token and explicitly upload the same payload again to resume;
+after a page reload, also reselect the local file and resumable option. Each
+attempt reads and hashes the file again and obtains a fresh server offset. No
+credential, local filename or saved browser counter authorizes a resume. There
+is no automatic retry or fallback to a whole-file upload. See
+[resumable browser uploads](BROWSER_RESUMABLE_LFS_UPLOADS.md) for the precise
+custody, cancellation and test boundaries.
+
 Review the pointer, queue the edit and publish it through the ordinary candidate
 inspection and confirmation flow. The payload may already be stored even if
 verification is interrupted or you discard the Git draft. Selecting the same
