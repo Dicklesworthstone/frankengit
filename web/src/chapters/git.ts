@@ -80,8 +80,9 @@ export const renderGit = () =>
       `<div class="compat reveal"><div class="tier"><p class="micro">Tier A · <code>${evidence.tierA.binary}</code></p><p class="tier-n"><b>${evidence.tierA.rows}<small>/${evidence.tierA.rows}</small></b><span>rows</span></p><p class="tier-n"><b>${evidence.tierA.checks}<small>/${evidence.tierA.checks}</small></b><span>checks</span></p><p class="tier-n"><b>2</b><span>hash formats</span></p><p class="receipt">Stock Git ${evidence.tierA.git} over <code>git://</code>, ${evidence.tierA.histories} histories</p><p class="receipt">Receipt SHA-256 <code>f6bfd526…63f1a7b5</code></p></div>
 <ul class="witnessed"><li><b>Push into a pull request.</b> A stock Git push refreshed an existing pull request, and a protected fast-forward required a successful check at the exact new tip. Two Linux machines ran it in both hash formats.</li><li><b>Mirror the whole project.</b> Stock Git mirrored this project’s ${evidence.mirror.gb} GB history over raw Git, smart HTTP and SSH. Every mirror returned all ${evidence.mirror.objects} object IDs and passed strict <code>fsck</code>.</li><li><b>Restore from a signed backup.</b> A signed repository backup restored the original Git files and issue history on a second machine.</li></ul></div>` +
       terminal("Clone from the live forge, or run Tier A yourself", [
-        "# The live forge serves this repository read-only over smart HTTP",
-        `$ git clone https://frankengit.com${forgeRepo}`,
+        "# The live forge serves this repository read-only over smart HTTP.",
+        "# Full history is over its 300 s pack budget for now; take the tip.",
+        `$ git clone --depth 1 https://frankengit.com${forgeRepo}`,
         "# Tier A builds the executable and writes tier_a_receipt.json",
         "$ export CARGO_TARGET_DIR=/data/frankengit-targets/my-pane",
         "$ ./scripts/verify.sh tier-a",

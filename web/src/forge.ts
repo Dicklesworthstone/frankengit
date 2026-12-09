@@ -30,8 +30,8 @@ export function forgeBody() {
     .join("")}</ul>
 </div></section>
 <section class="forge-more"><div class="wrap forge-grid">
-<div><h2 class="d3">Clone it with <em class="g">stock Git</em>.</h2><p class="kicker">The same server speaks smart HTTP. Your Git client talks to FrankenGit’s own pack writer, and the clone it gets is checked by your Git like any other.</p>${terminal("Clone from the live forge", [
-    `$ git clone https://frankengit.com${forgeRepo}`,
+<div><h2 class="d3">Clone it with <em class="g">stock Git</em>.</h2><p class="kicker">The same server speaks smart HTTP. Your Git client talks to FrankenGit’s own pack writer and checks what it receives like any other clone. Ask for the latest commit: one pack of the whole history takes this server longer than its fixed 300-second transfer budget, so it refuses that request rather than run over.</p>${terminal("Clone from the live forge", [
+    `$ git clone --depth 1 https://frankengit.com${forgeRepo}`,
     "$ cd frankengit && git fsck --strict",
   ])}</div>
 <div><h2 class="d3">What is running.</h2><dl class="built"><div><dt>Server</dt><dd><code>fg serve-http</code>, built from this repository. The status line above reads its branches and tags live</dd></div><div><dt>Access</dt><dd>Each page asks for a token. This site fills the field with a placeholder and hides it; its Worker replaces the credential on every request with one that can only read</dd></div><div><dt>Limits</dt><dd>16 requests at a time, the most <code>--max-in-flight</code> allows; pushes are refused because the token only reads</dd></div><div><dt>This page built at</dt><dd><code>${revision.commit.slice(0, 12)}</code></dd></div></dl>
