@@ -3,27 +3,29 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_LIMITS, backupError } from './lib/repository-backup-io.mjs';
 import { backupDecimal } from './lib/repository-backup-approval.mjs';
-import { MAX_REPAIR_REPLICAS, catalogRepositoryBackupLfsChunks, reconstructRepositoryBackupLfs } from './lib/repository-backup-chunks.mjs';
+import { MAX_REPAIR_REPLICAS, catalogRepositoryBackupPair, catalogRepositoryBackupLfsChunks, reconstructRepositoryBackupLfs } from './lib/repository-backup-chunks.mjs';
 
 const usage = `Usage: node scripts/repair_repository_backup_lfs.mjs catalog --input COMPANION --output NEW_CATALOG [OPTIONS]
+       node scripts/repair_repository_backup_lfs.mjs catalog-pair --input SOURCE --output NEW_SOURCE_CATALOG --lfs-input COMPANION --lfs-output NEW_LFS_CATALOG [OPTIONS]
        node scripts/repair_repository_backup_lfs.mjs reconstruct --catalog CATALOG --replica COMPANION_COPY ... --output NEW_COMPANION [OPTIONS]
 
-Both commands require --approval SOURCE_APPROVAL --trust-key PUBLIC_KEY,
+All commands require --approval SOURCE_APPROVAL --trust-key PUBLIC_KEY,
 --tenant-id HEX --repository-id HEX --incarnation-id HEX --object-format sha1|sha256
 --minimum-head-generation N --expected-lfs-bytes N --expected-lfs-sha256 HEX.
+catalog-pair scans both originals before publishing either catalog. Both scans share one read budget and deadline.
 Supply the original independently retained companion size and digest. The approval signs the source archive.
 Optional bounds are --max-archive-bytes N, --max-read-bytes N and --timeout-secs N.
 Optional --checkpoint APPROVAL_SHA256 TRUSTED_KEY_ID pins the original approval and signing key.
 Every output uses a new name in a private directory. Supply the reconstructed companion to native paired verification or restore.
 `;
-const fields = { '--input': 'input', '--output': 'output', '--catalog': 'catalog', '--approval': 'approval',
+const fields = { '--lfs-input': 'lfsInput', '--lfs-output': 'lfsOutput', '--input': 'input', '--output': 'output', '--catalog': 'catalog', '--approval': 'approval',
   '--trust-key': 'trustKey', '--expected-lfs-bytes': 'expectedLfsBytes', '--expected-lfs-sha256': 'expectedLfsSha256' };
 const policyFlags = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
 
 export async function runLfsChunkCommand(args, signal) {
   const [operation] = args;
-  if (!['catalog', 'reconstruct'].includes(operation) || args.length > 2 * MAX_REPAIR_REPLICAS + 32) throw backupError('backup_chunk_operation');
+  if (!['catalog', 'catalog-pair', 'reconstruct'].includes(operation) || args.length > 2 * MAX_REPAIR_REPLICAS + 32) throw backupError('backup_chunk_operation');
   const options = { policy: {}, signal }, seen = new Set();
   function value(i) {
     if (!args[i] || args[i].startsWith('--') || args[i].length > 4096) throw backupError('backup_invalid_option');
@@ -43,6 +45,7 @@ export async function runLfsChunkCommand(args, signal) {
     else if (flag === '--timeout-secs') options.timeoutMs = 1000 * Number(backupDecimal(arg, 3600n));
     else throw backupError('backup_unknown_option');
   }
+  if (operation === 'catalog-pair') return catalogRepositoryBackupPair(options);
   return operation === 'catalog' ? catalogRepositoryBackupLfsChunks(options) : reconstructRepositoryBackupLfs(options);
 }
 
@@ -62,6 +65,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1;
     process.stderr.write(JSON.stringify({ type: 'repository_backup_lfs_chunk_error', code: error.code ?? 'backup_chunk_failed',
       publication_state: error.publication_state ?? null, chunk_index: error.chunk_index ?? null, replicas: error.replicas ?? null,
-      retained_staging: error.staging_path ?? null, cleanup_error: error.cleanup_error ?? null, completed_result: error.completed_result ?? null }) + '\n');
+      retained_staging: error.staging_path ?? null, cleanup_error: error.cleanup_error ?? null, completed_result: error.completed_result ?? null, source_catalog: error.source_catalog ?? null }) + '\n');
   } finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
 }

@@ -91,6 +91,30 @@ verified inputs. The signed statement covers the source archive. See
 [native backup attestation](SIGNED_REPOSITORY_BACKUPS.md) for the full command.
 Offline `sign` and signature-only `check` operate on the source approval alone.
 
+## Prepare repair catalogs while both originals are healthy
+
+Use the original source approval, an independent public key and the retained
+companion length and SHA-256 to create both chunk catalogs in one pass over
+each artifact. Keep the catalogs apart from the replicas they will help repair.
+
+```sh
+node scripts/repair_repository_backup_lfs.mjs catalog-pair \
+  --input /private/backup/source.fgit --output /private/hints/source.chunks \
+  --lfs-input /private/backup/source.lfs --lfs-output /private/hints/companion.chunks \
+  --approval /private/backup/source.approval --trust-key /independent/backup-public.pem \
+  --tenant-id "$TENANT" --repository-id "$REPOSITORY" --incarnation-id "$INCARNATION" \
+  --object-format sha256 --minimum-head-generation "$INDEPENDENT_FLOOR" \
+  --expected-lfs-bytes "$LFS_BYTES" --expected-lfs-sha256 "$LFS_SHA256"
+```
+
+Both whole-file digests must match before the first catalog is linked into place.
+The scans share one deadline and `--max-read-bytes` allowance. Allow at least the
+sum of the two input lengths. Each output uses its original catalog format and
+can be supplied independently to reconstruction. The two output links publish
+sequentially. If publication of the companion catalog fails, the error receipt
+includes the completed source catalog. Preserve that output and inspect the
+companion publication state before choosing a new output name.
+
 ## Verify and restore an approved pair
 
 The public key, exact identity, minimum head generation and companion digest are

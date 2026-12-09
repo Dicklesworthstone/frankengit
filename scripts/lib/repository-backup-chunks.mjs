@@ -245,34 +245,90 @@ export async function catalogRepositoryBackupLfsChunks(raw) {
 async function catalogChunks(options) {
   const { verified } = await authenticated(options);
   const rt = runtime(options, verified), statement = verified.authentication.statement;
+  return publish(options, rt, async output => {
+    const catalog = await scanCatalog(options, rt, statement);
+    await writeAll(output, catalog.bytes, 0);
+    return catalog.receipt;
+  });
+}
+
+async function scanCatalog(options, rt, statement) {
   const artifact = options.lfs ?? statement.artifact;
   const size = Number(artifact.bytes); rt.requireBytes(size);
-  return publish(options, rt, async output => {
-    const input = await source(options.input, size, rt.check), bytes = catalogFor(artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
-    const whole = createHash('sha256'), buffer = Buffer.alloc(BUFFER_BYTES);
-    try {
-      if (input.stat.size !== BigInt(size)) fail('backup_artifact_mismatch');
-      for (let at = 0, chunk = 0; at < size; chunk++) {
-        const end = Math.min(size, at + BACKUP_CHUNK_BYTES), digest = createHash('sha256');
-        while (at < end) {
-          const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, end - at), at);
-          if (!got) fail('backup_chunk_short_source');
-          digest.update(buffer.subarray(0, got)); whole.update(buffer.subarray(0, got)); at += got;
-          await rt.progress({ phase: 'catalog_scan', bytes_read: at, total_bytes: size });
-        }
-        digest.digest().copy(bytes, HEADER_BYTES + chunk * DIGEST_BYTES);
+  const input = await source(options.input, size, rt.check), bytes = catalogFor(artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
+  const whole = createHash('sha256'), buffer = Buffer.alloc(BUFFER_BYTES);
+  try {
+    if (input.stat.size !== BigInt(size)) fail('backup_artifact_mismatch');
+    for (let at = 0, chunk = 0; at < size; chunk++) {
+      const end = Math.min(size, at + BACKUP_CHUNK_BYTES), digest = createHash('sha256');
+      while (at < end) {
+        const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, end - at), at);
+        if (!got) fail('backup_chunk_short_source');
+        digest.update(buffer.subarray(0, got)); whole.update(buffer.subarray(0, got)); at += got;
+        await rt.progress({ phase: 'catalog_scan', bytes_read: at, total_bytes: size });
       }
-      await input.verify();
-      if (whole.digest('hex') !== artifact.sha256) fail('backup_artifact_mismatch');
-      sha(bytes.subarray(0, -DIGEST_BYTES)).copy(bytes, bytes.length - DIGEST_BYTES);
-      await writeAll(output, bytes, 0);
-      return { type: options.lfs ? 'repository_backup_lfs_chunk_catalog' : 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
-        ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
-          lfs_payloads_verified: false, companion_pin_matched: true } : { archive: artifact, original_archive_authenticated: true }),
-        chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
-        catalog_is_authority: false, native_content_verified: false };
-    } finally { buffer.fill(0); await input.file.close(); }
+      digest.digest().copy(bytes, HEADER_BYTES + chunk * DIGEST_BYTES);
+    }
+    await input.verify();
+    if (whole.digest('hex') !== artifact.sha256) fail('backup_artifact_mismatch');
+    sha(bytes.subarray(0, -DIGEST_BYTES)).copy(bytes, bytes.length - DIGEST_BYTES);
+    const receipt = { type: options.lfs ? 'repository_backup_lfs_chunk_catalog' : 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
+      ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
+        lfs_payloads_verified: false, companion_pin_matched: true } : { archive: artifact, original_archive_authenticated: true }),
+      chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
+      catalog_is_authority: false, native_content_verified: false };
+    return { bytes, receipt };
+  } finally { buffer.fill(0); await input.file.close(); }
+}
+
+// Validate the complete pair before publishing the first catalog. The signed
+// source and independently pinned companion use distinct catalog formats.
+export async function catalogRepositoryBackupPair(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('backup_invalid_options');
+  const { lfsInput, lfsOutput, expectedLfsBytes, expectedLfsSha256, ...common } = raw;
+  const sourceOptions = optionsFor(common, 'catalog');
+  const companionOptions = optionsFor({ ...common, input: lfsInput, output: lfsOutput,
+    expectedLfsBytes, expectedLfsSha256 }, 'catalog', true);
+  const { verified } = await authenticated(sourceOptions);
+  const rt = runtime(sourceOptions, verified), statement = verified.authentication.statement;
+  rt.requireBytes(Number(statement.artifact.bytes) + Number(companionOptions.lfs.bytes));
+  const inputs = await Promise.all([sourceOptions.input, companionOptions.input, sourceOptions.approval,
+    sourceOptions.trustKey].map(path => realpath(path)));
+  // Separate source, companion and trust inputs, including hard-link aliases.
+  const identities = await Promise.all(inputs.map(path => lstat(path, { bigint: true })));
+  if (identities.some((value, i) => identities.slice(0, i).some(other => same(value, other)))) {
+    fail('backup_chunk_separate_inputs_required');
+  }
+  const outputs = [];
+  for (const options of [sourceOptions, companionOptions]) {
+    rt.check();
+    const parent = await realpath(dirname(options.output));
+    const stat = await lstat(parent, { bigint: true });
+    if (!stat.isDirectory()) fail('backup_chunk_private_parent_required');
+    privateOwner(stat);
+    const destination = join(parent, basename(options.output));
+    if (inputs.includes(destination) || outputs.includes(destination)) fail('backup_chunk_separate_output_required');
+    try { await lstat(destination); fail('backup_chunk_output_exists'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    outputs.push(destination);
+    options.output = destination;
+  }
+  const sourceCatalog = await scanCatalog(sourceOptions, rt, statement);
+  const companionCatalog = await scanCatalog(companionOptions, rt, statement);
+  const publishCatalog = (options, catalog) => publish(options, rt, async file => {
+    await writeAll(file, catalog.bytes, 0);
+    return catalog.receipt;
   });
+  const source = await publishCatalog(sourceOptions, sourceCatalog);
+  try {
+    const lfs = await publishCatalog(companionOptions, companionCatalog);
+    return { type: 'repository_backup_pair_chunk_catalogs', source_catalog: source, lfs_catalog: lfs,
+      streaming: rt.counters(), source_archive_authenticated: true, companion_pin_matched: true,
+      lfs_companion_signed: false, native_content_verified: false, catalog_is_authority: false };
+  } catch (error) {
+    error.source_catalog = source;
+    throw error;
+  }
 }
 
 /** Recover one explicitly approved artifact when no complete replica is usable.
