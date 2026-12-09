@@ -9,6 +9,7 @@ use fgit_node::workflow_watch::{
 use fgit_types::{PrincipalId, RepositoryAuthorityHeadId};
 use std::time::Duration;
 
+#[path = "automatic_landing/rebase.rs"]
 mod rebase;
 
 fn automatic(

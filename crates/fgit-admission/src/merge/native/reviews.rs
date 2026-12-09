@@ -1,5 +1,6 @@
 //! Durable reviewer streams share the existing PR frontier, forge/outbox fold
 //! and authority CAS. An approval is not a cached boolean or a second database.
+#[path = "reviews/dismissal.rs"]
 pub mod dismissal;
 #[path = "review_gate.rs"]
 pub mod gate;

@@ -87,6 +87,8 @@ pub(super) fn render(
         page.metadata_bytes,
         page.tree_entries,
         page.cached_bytes,
+        header = header,
+        cursor = cursor,
     );
     append(&mut out, &entries)?;
     out.push('}');

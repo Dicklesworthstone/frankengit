@@ -111,28 +111,38 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for RacingProjection<'_> {
         self.attempts.lock().unwrap().push(basis.id());
         if !self.fired.swap(true, Ordering::SeqCst) {
             let node = self.inner.node;
-            let request = node.request_context();
-            let result = match &self.competing {
-                CompetingPublication::RevokeAdministrator(command) => node
-                    .admit_review_protection_durable_in(
-                        &request,
-                        &session(9, "race-revoke-administrator"),
-                        command,
-                        AdmissionLimits::default(),
-                    )
-                    .await
-                    .unwrap(),
-                CompetingPublication::OtherReview(command, bundle) => node
-                    .admit_candidate_review_durable_in(
-                        &request,
-                        &session(4, "race-other-review"),
-                        command,
-                        Some(bundle),
-                        AdmissionLimits::default(),
-                    )
-                    .await
-                    .unwrap(),
-            };
+            let competing = &self.competing;
+            let result = std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let request = node.request_context();
+                        node.runtime().block_on(async {
+                            match competing {
+                                CompetingPublication::RevokeAdministrator(command) => node
+                                    .admit_review_protection_durable_in(
+                                        &request,
+                                        &session(9, "race-revoke-administrator"),
+                                        command,
+                                        AdmissionLimits::default(),
+                                    )
+                                    .await
+                                    .unwrap(),
+                                CompetingPublication::OtherReview(command, bundle) => node
+                                    .admit_candidate_review_durable_in(
+                                        &request,
+                                        &session(4, "race-other-review"),
+                                        command,
+                                        Some(bundle),
+                                        AdmissionLimits::default(),
+                                    )
+                                    .await
+                                    .unwrap(),
+                            }
+                        })
+                    })
+                    .join()
+                    .expect("the competing publication thread finishes")
+            });
             committed(&result);
             *self.winner.lock().unwrap() = Some(result);
         }

@@ -142,7 +142,7 @@ fn refresh_flags_in_literal_workflow_metadata_never_authorize_a_pr_update() {
         let parsed = options(&input).unwrap();
         assert!(parsed.queue_refresh_principal.is_none());
         assert_eq!(
-            parsed.merge_candidate.unwrap().metadata.message,
+            parsed.merge_candidate.unwrap().metadata().unwrap().message,
             literal.as_bytes()
         );
     }

@@ -5,7 +5,9 @@ use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_schema::json::{self, Value};
 use fgit_types::cell::{CellState, CellTransitionCause};
 
+#[path = "rebase/preparation.rs"]
 mod preparation;
+#[path = "rebase/recovery.rs"]
 mod recovery;
 
 fn replay(f: &Fixture) -> PullRequestMergeWatchConfig {

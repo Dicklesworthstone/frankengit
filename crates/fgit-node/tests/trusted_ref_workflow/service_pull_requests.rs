@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::Instant;
 
+#[path = "service_pull_requests/ordered.rs"]
 mod ordered;
 
 fn target() -> RefName {

@@ -186,7 +186,13 @@ fn dismissal_requires_installed_current_administration_and_exact_active_predeces
             "epoch" => changed.policy_epoch = old.policy_epoch,
             "version" => changed.expected_version = AggregateVersion::try_new(2).unwrap(),
             "reviewer" => changed.reviewer = actor(4),
-            "subject" => changed.subject.source_tip = changed.subject.target_tip,
+            // A different, well-formed subject: the recorded review names another tip.
+            "subject" => {
+                let tip = changed.subject.source_tip;
+                changed.subject.source_tip =
+                    GitOid::from_hex(tip.algorithm(), &"7".repeat(tip.as_bytes().len() * 2))
+                        .unwrap();
+            }
             "candidate" => changed.candidate = None,
             _ => unreachable!(),
         }
@@ -199,6 +205,26 @@ fn dismissal_requires_installed_current_administration_and_exact_active_predeces
             AggregateVersion::FIRST
         );
     }
+    // A subject whose source tip equals its target is malformed rather than stale: the
+    // command is rejected before admission and the review is untouched.
+    let mut malformed = exact.clone();
+    malformed.subject.source_tip = malformed.subject.target_tip;
+    let rejected = dismiss(&f.node, &malformed, 1, "malformed-subject");
+    assert!(
+        matches!(
+            &rejected,
+            Err(NodeReceiveTransportRefusal::Admission(error))
+                if matches!(
+                    error.as_ref(),
+                    AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid)
+                )
+        ),
+        "{rejected:?}",
+    );
+    assert_eq!(
+        page(&f.node, None, 100, None).unwrap().reviews[0].version,
+        AggregateVersion::FIRST
+    );
     committed(&dismiss(&f.node, &exact, 1, "exact-admin").unwrap());
     exact.expected_version = AggregateVersion::try_new(2).unwrap();
     refused(

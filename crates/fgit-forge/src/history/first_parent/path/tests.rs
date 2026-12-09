@@ -111,7 +111,7 @@ fn sparse_pages_count_evaluated_positions_and_preserve_mode_deletion_recreation(
                 .borrow()
                 .iter()
                 .map(|id| source.commits[id].1.len())
-                .sum()
+                .sum::<usize>()
         );
         // Skipped commits still consume the same per-call budget.
         query.limits.max_commits = 5;

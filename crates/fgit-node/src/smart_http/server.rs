@@ -2454,7 +2454,7 @@ mod tests {
         let mut decoder = BodyDecoder::new(request.body, limits)?;
         let mut reader = Cursor::new(initial).chain(reader);
         BodyInput::Reader(&mut reader)
-            .consume(&mut || true, |bytes, _| {
+            .consume(&mut || true, |bytes, _| -> Result<_, RpcError> {
                 let mut consumed = 0;
                 while consumed < bytes.len() && !decoder.is_complete() {
                     consumed += decoder.push(&bytes[consumed..])?.consumed;

@@ -4,7 +4,7 @@ fn selection() -> Value {
     object([
         ("reference", text("refs/heads/main")),
         ("terms", Value::Array(vec![text("retry")])),
-        ("path_prefixes", Value::Array(vec![text("src/")])),
+        ("path_prefixes", Value::Array(vec![text("src")])),
     ])
 }
 fn parse(value: Value) -> Result<Spec, String> {
@@ -30,7 +30,7 @@ fn operator_selection_binds_run_identity_without_changing_resource_profile() {
         field(
             selection(),
             "path_prefixes",
-            Value::Array(vec![text("tests/")]),
+            Value::Array(vec![text("tests")]),
         ),
         field(
             selection(),

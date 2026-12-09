@@ -89,6 +89,7 @@ macro_rules! pr_report {
     }};
 }
 
+#[path = "pull_requests/ordered.rs"]
 mod ordered;
 
 #[test]
