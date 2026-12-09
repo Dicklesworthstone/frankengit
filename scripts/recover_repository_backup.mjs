@@ -21,8 +21,10 @@ export const RECOVERY_USAGE = `Usage: node scripts/recover_repository_backup.mjs
   --input FILE                    Repeat for 1..64 local copies of the approved archive
   --sources PRIVATE_JSON           1..16 explicit HTTPS URLs; needed only on a cache miss
   --ca-file FILE                   Independent TLS CA; needed only for remote acquisition
-  --repair-catalog FILE            Derived chunk hints for explicit local reconstruction
+  --repair-catalog FILE            Retained chunk catalog for source reconstruction
   --repair-replica FILE            Repeat for 1..64 damaged/truncated local copies
+  --repair-sources PRIVATE_JSON    1..16 HTTPS replicas supporting byte ranges
+  --lfs-repair-sources PRIVATE_JSON 1..16 HTTPS range replicas for the companion
   --lfs-repair-catalog FILE        Catalog of the independently pinned companion
   --lfs-repair-replica FILE        Repeat for 1..64 local damaged LFS copies
   --lfs-archive FILE               Separate retained local LFS companion for this candidate
@@ -33,7 +35,7 @@ export const RECOVERY_USAGE = `Usage: node scripts/recover_repository_backup.mjs
   --max-objects N                  Git and LFS object count per inventory (verify/restore, max 1,000,000)
   --max-blob-bytes N               Per Git blob ceiling (verify/restore, max 1 TiB)
   --max-archive-bytes N            Individual archive bound (default 1 GiB, max 1 TiB)
-  --max-acquisition-bytes N        Cache/download/publication payload work (default 4 x archive bound, 7 x for a paired download, 8 x with LFS reconstruction)
+  --max-acquisition-bytes N        Cache/download/publication payload work (default 4 x archive bound, 5 x with HTTPS source repair, 7 x for a paired download, 8 x with LFS reconstruction)
   --timeout-secs N                 One cooperative operation lifetime, 1..3600
   --progress-json                  Bounded redacted checkpoints on stderr
 Restore additionally requires:
@@ -44,7 +46,7 @@ Restore additionally requires:
 
 Use --approval for one checkpoint, or --candidate to begin each candidate group.
 In grouped mode, following --sources, --ca-file, --repair-catalog, --lfs-archive,
---lfs-sources, --lfs-repair-catalog, --expected-lfs-bytes, --expected-lfs-sha256,
+--repair-sources, --lfs-sources, --lfs-repair-catalog, --lfs-repair-sources, --expected-lfs-bytes, --expected-lfs-sha256,
 --cached-lfs-sha256 and repeated --input/--repair-replica/--lfs-repair-replica options belong to that
 candidate until the next --candidate.
 All other options are global; singleton acquisition options cannot be mixed in.
@@ -61,11 +63,10 @@ checkpoint, native destination and approval record; it is not a different restor
 A verified cache works without reading expired/missing source URLs or connecting.
 A corrupt cache refuses rather than being overwritten or silently replaced.
 Local --input copies use the existing signed replica selector and publisher on a
-cache miss; no URL or chunk catalog is needed. Local inputs cannot mix with HTTPS
-or repair options. Missing/corrupt copies may yield only to another local copy of
+cache miss; no URL or chunk catalog is needed. Each source archive uses a single acquisition method. Missing/corrupt copies may yield only to another local copy of
 the SAME approved archive. Originals are never overwritten or removed.
-Repair options select local reconstruction instead of HTTPS on a cache miss.
-Both catalog and replicas are required; --sources/--ca-file cannot be combined.
+Each repair catalog takes either local replicas or a private JSON array of HTTPS
+replica URLs. Use --ca-file for an independently retained TLS CA when needed.
 Surviving chunks must reconstruct the ORIGINAL signed archive, then pass native
 preflight. Damaged inputs and conflicting cache files are never overwritten.
 A verified cache skips both HTTPS and repair; repair inputs may be omitted on resume.
@@ -86,7 +87,7 @@ Acquisition accounting excludes native engine reads, which retain native limits.
 const FIELDS = { '--cache-directory': 'cacheDirectory', '--sources': 'sourceFile', '--approval': 'approval',
   '--trust-key': 'trustKey', '--witness': 'witness', '--fg': 'fg', '--verification-instance': 'verificationInstance',
   '--destination': 'destination', '--destination-instance': 'destinationInstance', '--approval-record': 'approvalRecord', '--ca-file': 'caFile', '--repair-catalog': 'repairCatalog',
-  '--lfs-repair-catalog': 'lfsRepairCatalog', '--lfs-sources': 'lfsSourceFile', '--expected-lfs-bytes': 'expectedLfsBytes', '--lfs-archive': 'lfsArchive', '--expected-lfs-sha256': 'expectedLfsSha256', '--cached-lfs-sha256': 'cachedLfsSha256' };
+  '--repair-sources': 'repairSourceFile', '--lfs-repair-sources': 'lfsRepairSourceFile', '--lfs-repair-catalog': 'lfsRepairCatalog', '--lfs-sources': 'lfsSourceFile', '--expected-lfs-bytes': 'expectedLfsBytes', '--lfs-archive': 'lfsArchive', '--expected-lfs-sha256': 'expectedLfsSha256', '--cached-lfs-sha256': 'cachedLfsSha256' };
 const POLICY = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
 const fail = code => { throw backupError(code); };
@@ -105,7 +106,7 @@ export function recoveryArguments(args) {
       candidate = { approval: next(++at) }; result.candidates.push(candidate); candidateSeen = new Set();
       continue;
     }
-    const grouped = ['--input', '--sources', '--ca-file', '--repair-catalog', '--repair-replica', '--lfs-repair-catalog', '--lfs-repair-replica', '--lfs-sources', '--expected-lfs-bytes', '--lfs-archive', '--expected-lfs-sha256', '--cached-lfs-sha256'].includes(flag);
+    const grouped = ['--input', '--repair-sources', '--lfs-repair-sources', '--sources', '--ca-file', '--repair-catalog', '--repair-replica', '--lfs-repair-catalog', '--lfs-repair-replica', '--lfs-sources', '--expected-lfs-bytes', '--lfs-archive', '--expected-lfs-sha256', '--cached-lfs-sha256'].includes(flag);
     const target = grouped && candidate ? candidate : result;
     if (flag === '--input') {
       target.localInputs ??= [];

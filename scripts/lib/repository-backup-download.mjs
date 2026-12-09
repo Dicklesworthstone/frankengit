@@ -1,62 +1,32 @@
 // Trusted-local acquisition of ONE independently approved checkpoint over HTTPS.
 // Remote names, headers and TLS authenticate neither repository state nor a capsule.
 // Byte publication is delegated to the existing create-only replica publisher.
-import { Agent, request } from 'node:https';
 import { constants } from 'node:fs';
 import { open, lstat, realpath, unlink, mkdtemp, rmdir } from 'node:fs/promises';
 import { resolve, join, dirname, isAbsolute, sep } from 'node:path';
-import { createHash, randomBytes, X509Certificate } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, readBackupControl } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
 import { backupLfsSha256 } from './repository-backup-lfs.mjs';
 
-export const MAX_DOWNLOAD_SOURCES = 16;
+import { MAX_DOWNLOAD_SOURCES, backupHttpsSources, isUnavailableBackupSource,
+  readBackupDownloadCa, transferBackupBody } from './repository-backup-https-read.mjs';
+
+export { MAX_DOWNLOAD_SOURCES };
 export const MAX_PAIRED_DOWNLOAD_REQUESTS = MAX_DOWNLOAD_SOURCES * 2;
-const CHUNK = 65536, MAX_HEADERS = 16384;
+const CHUNK = 65536;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw backupError(code); };
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
-// These errors are created only inside network ownership. Observer/disk errors
-// never become eligible for mirror failover just by copying an error code.
-const unavailable = new WeakSet();
-function remoteError(code, retry = false, status) {
-  const error = backupError(code);
-  if (retry) unavailable.add(error);
-  if (status !== undefined) error.http_status = status;
-  return error;
-}
-const NETWORK = new Set(['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ETIMEDOUT']);
-const TLS = new Set(['DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'ERR_TLS_CERT_ALTNAME_INVALID']);
-function networkFailure(error) {
-  // Never retain a native Error.cause/request/socket: it can contain signed URLs.
-  if (TLS.has(error?.code) || String(error?.code).startsWith('ERR_SSL')) return remoteError('backup_download_tls');
-  return remoteError('backup_download_transport', NETWORK.has(error?.code));
-}
 export function repositoryBackupDownloadOptions(raw) {
   const allowed = ['sources', 'approval', 'trustKey', 'policy', 'destination', 'caFile', 'checkpoint',
     'maximumBytes', 'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'now', 'onProgress',
     'lfsSources', 'expectedLfsSha256', 'expectedLfsBytes', 'fg', 'verificationInstance', 'trustedLocal', 'maximumRequests'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
     || Object.keys(raw).some(k => !allowed.includes(k))) fail('backup_invalid_download_options');
-  // Caller order is the explicit mirror preference. Snapshot every URL before await.
-  // URLs may contain bearer capabilities: no URL, hostname, query or credentials
-  // enter reports, errors or progress. A digest identifies an attempted location.
-  const urls = values => {
-    if (!Array.isArray(values) || !values.length || values.length > MAX_DOWNLOAD_SOURCES) fail('backup_download_source_limit');
-    const seen = new Set(); let size = 0;
-    return Array.from(values, value => {
-      if (typeof value !== 'string' || !value || value.length > 8192 || /[\s\u0000-\u001f\u007f]/u.test(value)) fail('backup_download_invalid_url');
-      let url; try { url = new URL(value); } catch { fail('backup_download_invalid_url'); }
-      if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) fail('backup_download_invalid_url');
-      size += Buffer.byteLength(url.href);
-      if (size > 65536 || seen.has(url.href)) fail('backup_download_source_limit');
-      seen.add(url.href); return Object.freeze({ url: url.href, source_sha256: hash(url.href) });
-    });
-  };
   checkBackupInventoryLimits(raw);
-  const sources = urls(raw.sources);
+  const sources = backupHttpsSources(raw.sources);
   const pairFields = ['lfsSources', 'expectedLfsSha256', 'expectedLfsBytes', 'fg', 'verificationInstance', 'trustedLocal'];
   const paired = pairFields.some(name => raw[name] !== undefined);
   let companion;
@@ -65,7 +35,7 @@ export function repositoryBackupDownloadOptions(raw) {
     if (raw.trustedLocal !== true) fail('backup_explicit_local_operation_required');
     const fg = backupPath(raw.fg);
     if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
-    const lfsSources = urls(raw.lfsSources);
+    const lfsSources = backupHttpsSources(raw.lfsSources);
     const maximumRequests = raw.maximumRequests ?? sources.length + lfsSources.length;
     if (!Number.isSafeInteger(maximumRequests) || maximumRequests < 1 || maximumRequests > MAX_PAIRED_DOWNLOAD_REQUESTS) fail('backup_download_request_limit');
     companion = { maximumObjects: raw.maximumObjects, maximumBlobBytes: raw.maximumBlobBytes,
@@ -85,103 +55,6 @@ export function repositoryBackupDownloadOptions(raw) {
     || maximumTotalBytes > (companion ? MAX_PAIRED_DOWNLOAD_REQUESTS + 5 : MAX_DOWNLOAD_SOURCES + 3) * BACKUP_LIMITS.maximumArchiveBytes) fail('backup_download_read_limit');
   return Object.freeze({ ...paths, policy, checkpoint, sources: Object.freeze(sources), maximumTotalBytes,
     maximumBytes: live.maximumBytes, timeoutMs: raw.timeoutMs, signal: live.signal, now: raw.now, onProgress: live.onProgress, ...companion });
-}
-
-async function take(response, length) {
-  for (;;) {
-    if (response.errored) throw networkFailure(response.errored);
-    // Read what is available, not an unsatisfied full chunk: reattaching
-    // readable while smaller buffered data remains otherwise spins the loop.
-    const bytes = response.read(Math.max(1, Math.min(length, response.readableLength)));
-    if (bytes !== null) return bytes;
-    if (response.readableEnded) return null;
-    if (response.destroyed) throw remoteError('backup_download_truncated', true);
-    await new Promise((resolve, reject) => {
-      const done = () => { clean(); resolve(); };
-      const failed = error => { clean(); reject(networkFailure(error)); };
-      const clean = () => {
-        for (const event of ['readable', 'end', 'close']) response.removeListener(event, done);
-        response.removeListener('error', failed);
-      };
-      for (const event of ['readable', 'end', 'close']) response.once(event, done);
-      response.once('error', failed);
-    });
-  }
-}
-
-// One fresh agent per attempt; never use shared cookies, proxies or pooled TLS
-// sessions. Destroy and await the owned request/socket before failover/return.
-async function transfer(source, ca, expected, file, gate, live, consume, progress) {
-  const agent = new Agent({ keepAlive: false, maxSockets: 1, maxCachedSessions: 0 });
-  let req, response, socket, socketClosed = Promise.resolve(), requestClosed = Promise.resolve(), stopReason;
-  const stop = error => { stopReason ??= error; response?.destroy(); req?.destroy(); socket?.destroy(); };
-  const cancelled = () => stop(backupError('backup_cancelled'));
-  let timer;
-  try {
-    gate();
-    const incoming = new Promise((resolve, reject) => {
-      try { req = request(source.url, { agent, method: 'GET', rejectUnauthorized: true, minVersion: 'TLSv1.2',
-        ...(ca === undefined ? {} : { ca }), maxHeaderSize: MAX_HEADERS, highWaterMark: CHUNK,
-        headers: { accept: 'application/octet-stream', 'accept-encoding': 'identity', connection: 'close',
-          'user-agent': 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)' } }); }
-      catch (error) { reject(networkFailure(error)); return; }
-      requestClosed = new Promise(resolve => req.once('close', resolve));
-      req.once('socket', owned => {
-        socket = owned; socketClosed = new Promise(resolve => owned.once('close', resolve));
-        if (stopReason) owned.destroy();
-      });
-      req.on('error', error => reject(stopReason ?? networkFailure(error)));
-      req.once('close', () => { if (!response) reject(stopReason ?? remoteError('backup_download_truncated', true)); });
-      let information = 0;
-      req.on('information', () => { if (++information > 8) stop(remoteError('backup_download_headers')); });
-      req.on('upgrade', (_, upgraded) => { upgraded.destroy(); stop(remoteError('backup_download_upgrade')); reject(stopReason); });
-      req.once('response', value => {
-        response = value;
-        // A reset can arrive during an awaited file write or trusted observer,
-        // not just during take(). Keep it observed; take() checks .errored.
-        value.on('error', () => {}); resolve(value);
-      });
-      req.end();
-    });
-    timer = setTimeout(() => stop(backupError('backup_deadline')), live.remaining());
-    live.signal?.addEventListener('abort', cancelled, { once: true });
-    if (live.signal?.aborted) cancelled();
-    const res = await incoming;
-    gate();
-    if (res.statusCode >= 300 && res.statusCode < 400) throw remoteError('backup_download_redirect_refused');
-    if (res.statusCode !== 200) throw remoteError('backup_download_http_status',
-      [404, 410, 429, 500, 502, 503, 504].includes(res.statusCode), res.statusCode);
-    if (res.rawHeaders.length > 128) throw remoteError('backup_download_headers');
-    if (res.headers['content-encoding'] !== undefined && res.headers['content-encoding'] !== 'identity') throw remoteError('backup_download_encoding');
-    if (res.headers['transfer-encoding'] !== undefined && res.headers['transfer-encoding'] !== 'chunked') throw remoteError('backup_download_encoding');
-    if (res.headers['content-range'] !== undefined) throw remoteError('backup_download_partial_response');
-    if (res.headers['content-length'] !== undefined && res.headers['content-length'] !== expected.bytes) throw remoteError('backup_download_length', true);
-    const digest = createHash('sha256'); let offset = 0;
-    while (offset < Number(expected.bytes)) {
-      gate(); const bytes = await take(res, Math.min(CHUNK, Number(expected.bytes) - offset));
-      gate(); if (!bytes) throw remoteError('backup_download_truncated', true);
-      consume(bytes.length); digest.update(bytes);
-      let at = 0;
-      while (at < bytes.length) {
-        gate(); const { bytesWritten } = await file.write(bytes, at, bytes.length - at, offset + at);
-        if (!bytesWritten) fail('backup_download_write'); at += bytesWritten;
-      }
-      offset += bytes.length; await progress(offset); gate();
-    }
-    // A single bounded EOF probe per attempt is separate from payload accounting.
-    if (await take(res, 1)) throw remoteError('backup_download_length', true);
-    if (!res.complete) throw remoteError('backup_download_truncated', true);
-    if (res.rawTrailers.length) throw remoteError('backup_download_trailers');
-    gate();
-    if (digest.digest('hex') !== expected.sha256) throw remoteError('backup_download_digest', true);
-    await file.sync(); gate();
-  } catch (error) {
-    throw stopReason ?? error;
-  } finally {
-    clearTimeout(timer); live.signal?.removeEventListener('abort', cancelled);
-    response?.destroy(); req?.destroy(); socket?.destroy(); agent.destroy();
-    await requestClosed; await socketClosed;
-  }
 }
 
 /** URLs are explicit operator inputs, never learned from candidate/remote data.
@@ -229,17 +102,7 @@ export async function downloadRepositoryBackup(raw) {
     if (options.checkpoint && (checkpoint.approval_sha256 !== options.checkpoint.approval_sha256
       || checkpoint.trusted_key_id !== options.checkpoint.trusted_key_id)) fail('backup_download_checkpoint_mismatch');
     const artifact = approved.authentication.statement.artifact, length = Number(artifact.bytes);
-    let ca;
-    if (options.caFile) {
-      ca = await readBackupControl(options.caFile, BACKUP_LIMITS.envelopeBytes, live);
-      // One explicitly chosen trust anchor; no remote learning or insecure mode.
-      try {
-        const parsed = new X509Certificate(ca);
-        if (!parsed.ca || ca.some(byte => byte > 127)
-          || ca.toString('ascii').replace(/\r\n/g, '\n').trim() !== parsed.toString().trim()) fail('backup_download_invalid_ca');
-      }
-      catch { fail('backup_download_invalid_ca'); }
-    }
+    const ca = await readBackupDownloadCa(options.caFile, live);
     privateDirectory(await lstat(options.destination, { bigint: true }));
     canonical = await realpath(options.destination);
     parent = await open(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -257,14 +120,14 @@ export async function downloadRepositoryBackup(raw) {
       await file.truncate(0); let bytes = 0;
       await progress('source_started', { source_index: index + 1, source_sha256: active }); await checkTemporary(); gate();
       try {
-        await transfer(source, ca, artifact, file, gate, live,
+        await transferBackupBody(source, ca, artifact, file, gate, live,
           count => { budget(count); total += count; network += count; bytes += count; },
           offset => progress('download', { source_index: index + 1, source_sha256: active, bytes_read: offset }));
         await checkTemporary(); gate();
         attempts.push(Object.freeze({ source_sha256: active, outcome: 'authenticated', bytes_read: String(bytes) })); found = true; break;
       } catch (error) {
         // Trusted callbacks and local writes never qualify for remote failover.
-        if (!unavailable.has(error)) throw error;
+        if (!isUnavailableBackupSource(error)) throw error;
         gate(); attempts.push(Object.freeze({ source_sha256: active, outcome: 'unavailable', code: error.code, bytes_read: String(bytes),
           ...(error.http_status === undefined ? {} : { http_status: error.http_status }) }));
         await progress('source_unavailable', { source_index: index + 1, source_sha256: active, code: error.code });
@@ -383,14 +246,14 @@ async function downloadRepositoryBackupPair(options, live) {
       await progress('source_started', { component: kind, source_index: index + 1, source_sha256: active });
       requests++;
       try {
-        await transfer(source, ca, expected, entry.file, gate, live,
+        await transferBackupBody(source, ca, expected, entry.file, gate, live,
           count => { budget(count); total += count; network += count; bytes += count; },
           offset => progress('download', { component: kind, source_index: index + 1, source_sha256: active, bytes_read: offset }));
         entry.sealed = await entry.file.stat({ bigint: true }); await checkStages(); gate();
         attempts.push(Object.freeze({ source_sha256: active, outcome: 'authenticated', bytes_read: String(bytes) }));
         await progress('component_verified', { component: kind }); return;
       } catch (error) {
-        if (!unavailable.has(error)) throw error;
+        if (!isUnavailableBackupSource(error)) throw error;
         gate(); attempts.push(Object.freeze({ source_sha256: active, outcome: 'unavailable', code: error.code, bytes_read: String(bytes),
           ...(error.http_status === undefined ? {} : { http_status: error.http_status }) }));
         await progress('source_unavailable', { component: kind, source_index: index + 1, source_sha256: active, code: error.code });
@@ -413,15 +276,7 @@ async function downloadRepositoryBackupPair(options, live) {
     const lfs = Object.freeze({ sha256: options.expectedLfsSha256, bytes: options.expectedLfsBytes });
     const sourceBytes = Number(artifact.bytes), lfsBytes = Number(lfs.bytes);
     if (lfsBytes > live.maximumBytes) fail('backup_download_lfs_archive_limit');
-    let ca;
-    if (options.caFile) {
-      ca = await readBackupControl(options.caFile, BACKUP_LIMITS.envelopeBytes, live);
-      try {
-        const parsed = new X509Certificate(ca);
-        if (!parsed.ca || ca.some(byte => byte > 127)
-          || ca.toString('ascii').replace(/\r\n/g, '\n').trim() !== parsed.toString().trim()) fail('backup_download_invalid_ca');
-      } catch { fail('backup_download_invalid_ca'); }
-    }
+    const ca = await readBackupDownloadCa(options.caFile, live);
     privateDirectory(await lstat(options.destination, { bigint: true }));
     canonical = await realpath(options.destination);
     destination = await open(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);

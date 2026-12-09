@@ -2,7 +2,7 @@
 
 Related bead: `frankengit-root-doctrine-x2mv.4.21` remains partial.
 This extends [offsite/native recovery](OFFSITE_NATIVE_RECOVERY.md) with explicit
-local reconstruction under the same retained checkpoint witness and native trust
+local and HTTPS reconstruction under the same retained checkpoint witness and native trust
 boundary. It does not implement another Git engine, archive parser or authority.
 
 ## Select reconstruction explicitly
@@ -30,7 +30,34 @@ For `restore`, additionally supply the explicit destination, destination instanc
 and separate approval record described in the linked recovery guide. Native
 preflight always precedes restore. Neither native failure nor missing repair
 material triggers an automatic network fallback or another checkpoint selection.
-`--sources` and `--ca-file` cannot be combined with the repair options.
+Use `--sources` for whole-file downloads. Use `--repair-sources` when the
+source archive must be assembled from ranges.
+
+## Recover from damaged HTTPS replicas
+
+With a retained catalog and copies in remote object storage, replace the repeated
+`--repair-replica` flags in the command above with
+`--repair-sources /private/source-mirrors.json`. The file is an owner-private
+JSON array of 1 to 16 HTTPS URLs in preference order. Supply `--ca-file`
+when the endpoints use an independent private CA. Keep signed URL query strings
+in the private file. Receipts identify each endpoint by a digest.
+
+For each catalog chunk, recovery requests the exact inclusive byte range. The
+server must return HTTP 206, one matching `Content-Range`, and the exact `Content-Length` with identity
+encoding. A truncated mirror can supply complete chunks inside its reported
+length. When a requested chunk extends past its end, recovery tries the next
+listed mirror. Recovery
+can take the first chunk from one damaged copy and the next chunk from another.
+Each chunk must match its catalog digest, then the assembled archive must match
+the digest and length in the signed checkpoint. Bytes read from unsuccessful
+attempts count against the same acquisition allowance. HTTPS source repair alone
+defaults to five times the individual archive bound.
+
+For a damaged offsite LFS companion, supply `--lfs-repair-catalog`,
+`--lfs-repair-sources /private/companion-mirrors.json`, `--expected-lfs-bytes`
+and `--expected-lfs-sha256`. The two artifacts can use different mirrors or one
+can use local copies. A successful paired restore can resume with the same
+checkpoint after both endpoint lists go offline.
 
 ## Original commitments and bounded work
 
@@ -82,6 +109,7 @@ followed by local cleanup/output failure; other refusals/uncertainty use exit 1.
 
 ```sh
 node --test --test-concurrency=1 \
+  scripts/tests/repository-backup-recovery-range.test.mjs \
   scripts/tests/repository-backup-recovery-repair.test.mjs \
   scripts/tests/repository-backup-recovery-repair-cli.test.mjs \
   scripts/tests/repository-backup-recovery.test.mjs \
