@@ -106,7 +106,84 @@ a write nor resumes a potentially submitted request.
 Changing branch-selector text retains current work until an explicit selection
 is confirmed. Selecting another base asks before replacing local work. Restoration
 refuses a moved branch tip; it does not silently refresh or merge saved edits onto
-new history. Explicit three-way reconciliation remains a separate operation.
+new history. Use the explicit refresh preview below to reconcile those edits.
+
+### Refresh a draft after the branch moves
+
+**Preview refresh of current draft** compares the complete queued draft with the
+current tip of its original branch. Queue all current file changes first, using
+the same completeness checks as checkpoint saving. To resume a checkpoint whose
+branch has advanced, choose it in **Saved editable draft** and use **Preview
+refresh of saved draft**. This reads the checkpoint as editing input without
+first requiring exact-base restoration. Both operations keep the active base,
+queue and inspected candidate intact while the preview is being prepared.
+
+The preview shows the saved and current branch commits and root trees, then each
+path's saved original image, intended local image and verified current image,
+including exact bytes and modes. All current images and absences come from one
+pinned native snapshot with complete directory and blob checks. Saved originals
+are local draft assertions; the checkpoint is not authenticated historical proof.
+Refresh does not prove that the old commit is an ancestor of the current tip or
+that a clean textual result is semantically correct. Repository identity, origin,
+route, hash format and the original branch reference remain fixed.
+
+The default comparison preserves a local change when the current source still
+matches the saved original, and drops an edit when local and current results
+already agree. It reconciles file content and executable mode independently, so
+a local content change can survive a current-source chmod, and a local chmod can
+survive a current-source content change. This exact byte comparison also applies
+to binary files. Different changes to the same content, differing simultaneous
+creations, and deletion against a content or mode change remain visible conflicts.
+
+Opt into **Merge nonoverlapping text changes with the bounded line merge** to
+combine disjoint changes within a file. All three content images must be valid
+UTF-8 suitable for the editor's text view. NUL, other non-text control bytes and
+directional display controls remain conflicts. TAB, LF, CR, BOM and missing-final-
+newline bytes are preserved exactly. Identical edits occur once. Different
+insertions at one boundary, insertions touching a replacement boundary, and
+overlapping changes remain conflicts. It never normalizes whitespace, adds
+conflict markers or calls Git. Work and input-line allowances are shared across
+the complete refresh; unsupported bytes or exhausted limits remain conflicts.
+The preview reports the selected profile and its work witness.
+
+Each explicit rename remains one two-endpoint unit. If either current endpoint
+differs from its saved original, the move conflicts unless both intended effects
+have already converged. This prevents an independently reconciled source deletion
+from discarding an upstream source change. A rename conflict takes one whole-pair
+choice: **Keep my draft** applies both intended endpoint results, while **Use
+current branch** retains both current endpoints. The refreshed queue retains a
+rename group only when its remaining effects still delete an existing source
+and create an absent destination. A completed move disappears; an already
+deleted source or occupied destination may leave ordinary creation, modification
+or deletion effects after the explicit choice.
+
+Choose a result for every conflict, review the complete result and select
+**Adopt reviewed refresh**. Saved-draft adoption asks before replacing existing
+live work. Adoption sends no publication request. It replaces the base and queue
+only after every choice and the combined result validate, retains commit metadata,
+and invalidates the earlier inspected candidate. Empty results are allowed when
+all intended changes have converged or all conflicts select the current branch.
+After adoption, prepare and inspect a new candidate, then separately prepare and
+confirm its exact publication request. That request pins the reviewed new commit;
+another branch movement must be handled through native refusal and a new explicit
+refresh, never an automatic replacement of its precondition or idempotency key.
+
+**Discard refresh preview** leaves the active draft untouched. During reads the
+control becomes **Cancel refresh read**; cancellation drains outstanding work
+before unlocking the editor. Read failures, incomplete data, structural path
+collisions and cancellation do not adopt a successful prefix. Editing files,
+queue entries, metadata, the selected checkpoint or the merge option invalidates
+the preview and requires another review. A preview identifier cannot be reused
+after adoption, replacement, disconnect or explicit invalidation, and caller
+changes to a displayed preview cannot rewrite the retained byte plan. Pending
+publication and recovery-only sessions cannot preview or adopt refreshed drafts.
+
+The preview limits saved original, local and current images to 8 MiB together,
+with the same 64-path, 256 KiB/file and bounded native inventory rules. Adoption
+rechecks the ordinary 4 MiB retained-image, 65,536-line and 1 MiB generated-patch
+limits after all merges and choices. Individually valid results can exceed a
+combined limit; that refusal preserves the prior draft and the reviewed preview,
+so a different complete set of conflict choices can be evaluated safely.
 
 ### Import local files or a directory into existing history
 
@@ -429,3 +506,24 @@ this interface increment; they are preserved rather than replaced by the local
 native draft. This increment adds no native code or Rust tests. Rust/Cargo is
 unavailable: native compilation, live HTTP/browser interoperability, full workspace
 and release acceptance remain unverified.
+
+## Draft checkpoint and refresh checks
+
+```sh
+node --test tests/browser/source-draft.test.mjs \
+  tests/browser/source-draft-view.test.mjs \
+  tests/browser/source-draft-merge.test.mjs \
+  tests/browser/source-draft-refresh.test.mjs \
+  tests/browser/source-draft-refresh-view.test.mjs
+```
+
+These suites exercise the production client, byte merger and UI handlers.
+Source fixtures independently construct real SHA-1/SHA-256 blob/tree/commit
+identities while HTTP, DOM and browser file objects remain explicit test doubles.
+The client cases cover complete checkpoint revalidation, pair-level rename
+choices, binary/mode/deletion reconciliation, aggregate result limits, stale
+previews, cancellation and original publication ownership. A refreshed draft
+also traverses the real client preparation/inspection logic, checking the new
+parent, exact patch and staged request before any write is sent. This establishes
+client behavior against the supplied protocol fixtures; it does not execute or
+qualify native authorization, source admission, CAS or a real browser.

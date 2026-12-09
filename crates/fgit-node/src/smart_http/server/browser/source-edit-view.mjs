@@ -57,8 +57,11 @@ export function mountSourceEditor(doc, options = {}) {
   const controls = Object.fromEntries(['token','connect','disconnect','recovery-only','original-principal','connection-mode','branch','format','select-base','base','path','path-kind','load-file',
     'change-kind','rename-options','rename-path','rename-path-kind','file-mode','file-text','file-hex','content-mode','text-editor','hex-editor','file-info','save-file','line-endings','replacement','queue-file','edits','clear-edits','author','committer','timestamp','message',
     'lfs-file','lfs-token','lfs-upload','lfs-cancel','batch-files','directory-files','import-prefix','import-prefix-kind','import-mode','import-files','import-directory','cancel-import','import-report',
-    'prepare-edits','patch','prepare-patch','save-draft','draft-file','restore-draft','candidate','stage','confirm-send','send','recover','discard','save-receipt','restore-file','restore-receipt','pending','status'].map(id => [id, byId(id)]));
+    'prepare-edits','patch','prepare-patch','save-draft','draft-file','restore-draft','refresh-merge-text','preview-draft-refresh','preview-saved-refresh','refresh-preview','adopt-draft-refresh','discard-draft-refresh',
+    'candidate','stage','confirm-send','send','recover','discard','save-receipt','restore-file','restore-receipt','pending','status'].map(id => [id, byId(id)]));
   let edits = new Map(), renames = new Map(), loaded = null, replacement = null, replacementFile = null, revision = 0, textDirty = false, busy = false, importing = false, viewMode = 'text';
+  let refresh = null, refreshSource = null, refreshChoices = new Map(), refreshWidgets = new Map();
+  let refreshing = false, refreshCancelled = false;
   let lfsUpload = null;
   const urls = options.urls ?? globalThis.URL, timers = options.timers ?? globalThis, downloads = new Map();
   function releaseDownloads() {
@@ -97,6 +100,7 @@ export function mountSourceEditor(doc, options = {}) {
     else edits.delete(key);
   }
   function clearDraft() {
+    clearRefreshView();
     lfsUpload?.abort(); controls['lfs-token'].value = ''; controls['lfs-file'].value = '';
     edits.clear(); renames.clear(); controls['rename-path'].value = ''; loaded = null; replacement = null; replacementFile = null; textDirty = false; viewMode = 'text';
     controls['content-mode'].value = viewMode; controls['file-hex'].value = ''; controls['file-info'].textContent = 'No file bytes loaded.'; releaseDownloads();
@@ -108,7 +112,10 @@ export function mountSourceEditor(doc, options = {}) {
   function changed() {
     if (client.recoveryOnly) return;
     lfsUpload?.abort();
-    revision += 1; client.invalidateCandidate(); controls.candidate.replaceChildren(); controls['import-report'].replaceChildren(); controls['confirm-send'].checked = false; render();
+    revision += 1; client.invalidateCandidate(); clearRefreshView(); controls.candidate.replaceChildren(); controls['import-report'].replaceChildren(); controls['confirm-send'].checked = false; render();
+  }
+  function clearRefreshView() {
+    refresh = null; refreshSource = null; refreshChoices.clear(); refreshWidgets.clear(); controls['refresh-preview'].replaceChildren();
   }
   function matchingBase() {
     const selected = client.selection;
@@ -138,14 +145,22 @@ export function mountSourceEditor(doc, options = {}) {
     controls['save-file'].disabled = busy || !connected || !!pending || !client.selection;
     controls.connect.disabled = busy; controls['select-base'].disabled = busy || !connected || !!pending;
     for (const id of ['load-file','queue-file','clear-edits','prepare-edits','prepare-patch']) controls[id].disabled = busy || !editing || !!pending || !client.selection;
+    for (const id of ['prepare-edits','prepare-patch']) controls[id].disabled ||= !!refresh;
     for (const id of ['batch-files','directory-files','import-prefix','import-prefix-kind','import-mode','import-files','import-directory']) controls[id].disabled = busy || !editing || !!pending || !client.selection;
     controls['cancel-import'].disabled = !importing || !connected || !!pending;
     const canUpload = editing && !pending && client.selection && ['create', 'modify'].includes(controls['change-kind'].value);
     for (const id of ['lfs-token','lfs-file','lfs-upload']) controls[id].disabled = busy || !canUpload;
     controls['lfs-cancel'].disabled = !lfsUpload;
-    controls.stage.disabled = busy || !editing || !!pending || !candidate;
+    controls.stage.disabled = busy || !editing || !!pending || !candidate || !!refresh;
     controls['save-draft'].disabled = busy || !connected || !!pending || !client.selection;
     for (const id of ['draft-file','restore-draft']) controls[id].disabled = busy || !connected || !!pending;
+    controls['refresh-merge-text'].disabled = busy || !connected || !!pending;
+    controls['preview-draft-refresh'].disabled = busy || !connected || !!pending || !client.selection;
+    controls['preview-saved-refresh'].disabled = busy || !connected || !!pending;
+    controls['adopt-draft-refresh'].disabled = busy || !connected || !!pending || !refresh || refreshChoices.size !== refresh.conflicts;
+    controls['discard-draft-refresh'].disabled = !connected || !!pending || (refreshing ? refreshCancelled : busy || !refresh);
+    controls['discard-draft-refresh'].textContent = refreshing ? 'Cancel refresh read' : 'Discard refresh preview';
+    for (const control of refreshWidgets.values()) control.disabled = busy || !connected || !!pending;
     controls.send.disabled = busy || !connected || !pending;
     controls.recover.disabled = busy || !client.connected || !pending;
     controls.discard.disabled = recovering || busy || !pending || pending.sent || pending.exported;
@@ -194,6 +209,73 @@ export function mountSourceEditor(doc, options = {}) {
       } else section.append(element('p', `${entry.content.type}: ${entry.content.type === 'binary' ? 'binary contents are not included' : 'no text content was read for this entry'}.`));
       controls.candidate.append(section);
     }
+  }
+  function refreshImage(title, image) {
+    const section = element('details');
+    section.append(element('summary', image === null ? `${title}: absent`
+      : `${title}: ${image.bytes.length} bytes; mode ${image.mode.toString(8)}`));
+    if (image !== null) {
+      const value = editableText(image.bytes);
+      if (value !== null) section.append(element('pre', value));
+      const raw = element('details'); raw.append(element('summary', 'Exact bytes (hex)'), element('pre', formatHexBytes(image.bytes)));
+      section.append(raw);
+    }
+    return section;
+  }
+  function showRefresh(proposal, source) {
+    clearRefreshView(); refresh = proposal; refreshSource = source;
+    const panel = controls['refresh-preview'];
+    panel.append(element('h3', 'Review this draft against the current branch tip'));
+    panel.append(element('pre', JSON.stringify({ branch: proposal.from.fields.ref,
+      saved_commit: proposal.from.fields.expected_commit, saved_tree: proposal.from.tree,
+      current_commit: proposal.selection.fields.expected_commit, current_tree: proposal.selection.tree,
+      object_format: proposal.selection.fields.object_format, conflicts: proposal.conflicts,
+      merge_text: proposal.mergeText, scanned_pages: proposal.scannedPages, source_bytes: proposal.sourceBytes }, null, 2)));
+    panel.append(element('p', 'Saved original images describe the editable draft; they are not a historical authorization record. Current file bytes and absence were freshly checked at the displayed branch tip. Your active draft remains unchanged until you adopt this review.'));
+    if (proposal.mergeWitness) {
+      const witness = element('details'); witness.append(element('summary', 'Bounded text merge details'), element('pre', JSON.stringify(proposal.mergeWitness, null, 2))); panel.append(witness);
+    }
+    for (const unit of proposal.entries) {
+      const section = element('section');
+      section.append(element('h4', `${unit.kind === 'rename' ? 'Rename' : 'File'} ${label(unit.key)} — ${unit.status}`));
+      if (unit.reason !== null) section.append(element('p', unit.reason));
+      for (const path of unit.paths) {
+        const detail = element('details'); detail.append(element('summary', label(path.path_hex)),
+          refreshImage('Saved original', path.before), refreshImage('Your draft', path.local), refreshImage('Current branch', path.selected));
+        section.append(detail);
+      }
+      if (unit.status === 'conflict') {
+        section.append(element('p', unit.kind === 'rename'
+          ? 'Choose one result for the complete move. Keeping your draft applies both endpoints; using the current branch keeps both current paths.'
+          : 'Keep your draft image or deletion, or use the current branch image. Your choice applies only when you adopt this review.'));
+        const labelNode = element('label', 'Conflict result '), select = element('select');
+        for (const [value, caption] of [['', 'Choose a result'], ['local', 'Keep my draft'], ['selected', 'Use current branch']]) {
+          const option = element('option', caption); option.value = value; select.append(option);
+        }
+        select.value = ''; refreshWidgets.set(unit.key, select); labelNode.append(select); section.append(labelNode);
+        select.addEventListener('change', () => {
+          if (busy || !client.connected || client.recoveryOnly || client.pending || refresh?.id !== proposal.id || refreshWidgets.get(unit.key) !== select) return;
+          if (select.value === '') refreshChoices.delete(unit.key);
+          else if (['local','selected'].includes(select.value)) refreshChoices.set(unit.key, select.value);
+          else { select.value = ''; refreshChoices.delete(unit.key); status('Choose an explicit draft or current-branch result.'); }
+          render();
+        });
+      } else {
+        for (const result of unit.results ?? []) section.append(refreshImage(`Reviewed result ${label(result.path_hex)}`, result.image));
+      }
+      panel.append(section);
+    }
+  }
+  function installDraft(restored) {
+    clearDraft();
+    edits = new Map(restored.edits.map(edit => [edit.path_hex, edit]));
+    renames = new Map(restored.renames.map(move => [move.source_hex, move.destination_hex]));
+    for (const [id, value] of Object.entries(restored.metadata)) controls[id].value = value;
+    controls.branch.value = restored.selection.fields.ref; controls.format.value = restored.selection.fields.object_format;
+    controls.path.value = ''; controls['path-kind'].value = 'utf8'; controls['change-kind'].value = 'modify';
+    controls['rename-path-kind'].value = 'utf8'; controls['file-mode'].value = '100644';
+    controls['draft-file'].value = ''; controls.base.textContent = JSON.stringify(restored.selection, null, 2);
+    changed();
   }
   function draftBytes() {
     if (replacementFile && replacement === null) throw new Error('The selected replacement has not completed validation; choose it again or edit explicitly.');
@@ -245,6 +327,13 @@ export function mountSourceEditor(doc, options = {}) {
     const message = `${action} will replace your current editable draft. Save its queued changes first, and queue or download any unqueued file bytes. Continue and discard the current draft?`;
     if ((options.confirmDiscard ?? globalThis.confirm)?.(message) === true) return true;
     status('Current draft kept. Save or finish your work before explicitly replacing it.'); return false;
+  }
+  function encodeQueuedDraft() {
+    if (!client.connected || client.recoveryOnly || client.pending || !client.selection) throw new Error('Connect for ordinary work at a selected base before saving or refreshing an editable draft. Keep the original-request receipt for any outstanding publication.');
+    if (unqueuedFileWork()) throw new Error('Queue this file first. The current file action, bytes or mode are not fully represented in the queued draft. Nothing was omitted.');
+    if (unappliedFiles()) throw new Error('Import or clear selected files and queue any LFS pointer first. An uploaded patch must use candidate publication and its original-request receipt; editable drafts contain queued file effects.');
+    return client.exportDraft({ edits: [...edits.values()],
+      renames: [...renames].map(([source_hex, destination_hex]) => ({ source_hex, destination_hex })), metadata: draftMetadata() });
   }
   function showBytes(bytes, requested = null) {
     const value = editableText(bytes);
@@ -324,6 +413,7 @@ export function mountSourceEditor(doc, options = {}) {
   controls['load-file'].addEventListener('click', () => perform(async () => {
     editableBase();
     const selectedPath = path(), started = ++revision; client.invalidateCandidate(); loaded = null; replacement = null; replacementFile = null;
+    clearRefreshView();
     controls.replacement.value = ''; controls['file-text'].value = ''; controls['file-hex'].value = '';
     controls['file-info'].textContent = 'Loading the complete native blob.';
     const file = await client.loadFile(selectedPath); if (started !== revision) throw new Error('Source selection changed while loading.');
@@ -346,7 +436,7 @@ export function mountSourceEditor(doc, options = {}) {
     });
   });
   controls['lfs-cancel'].addEventListener('click', () => lfsUpload?.abort());
-  controls['lfs-file'].addEventListener('change', () => lfsUpload?.abort());
+  controls['lfs-file'].addEventListener('change', () => { lfsUpload?.abort(); if (!client.recoveryOnly && !client.pending) changed(); });
   controls['lfs-upload'].addEventListener('click', () => perform(async () => {
     editableBase();
     const token = controls['lfs-token'].value; controls['lfs-token'].value = '';
@@ -449,12 +539,14 @@ export function mountSourceEditor(doc, options = {}) {
   });
   controls['prepare-edits'].addEventListener('click', () => perform(async () => {
     editableBase();
+    if (refresh) throw new Error('Adopt or discard the displayed refresh review before preparing a native candidate.');
     const prepared = await client.prepareEdits([...edits.values()], metadata()); inspectView(prepared);
     status('Native preparation and inspection completed. Inspect every changed path before preparing publication.');
   }));
   controls.patch.addEventListener('change', changed);
   controls['prepare-patch'].addEventListener('click', () => perform(async () => {
     editableBase();
+    if (refresh) throw new Error('Adopt or discard the displayed refresh review before preparing a native candidate.');
     changed(); const started = revision, commit = metadata();
     const bytes = await chosenBytes(controls.patch.files?.[0], PATCH_LIMIT, () => started === revision && client.connected);
     const prepared = await client.preparePatch(bytes, commit); inspectView(prepared);
@@ -462,11 +554,8 @@ export function mountSourceEditor(doc, options = {}) {
   }));
   controls['save-draft'].addEventListener('click', () => {
     try {
-      if (busy || !client.connected || client.recoveryOnly || client.pending || !client.selection) throw new Error('Connect for ordinary work at a selected base before saving an editable draft. Keep the original-request receipt for any outstanding publication.');
-      if (unqueuedFileWork()) throw new Error('Queue this file first. The current file action, bytes or mode are not fully represented in the queued draft. Nothing was omitted or saved.');
-      if (unappliedFiles()) throw new Error('Import or clear selected files and queue any LFS pointer first. An uploaded patch must use candidate publication and its original-request receipt; editable drafts contain queued file effects.');
-      const value = client.exportDraft({ edits: [...edits.values()],
-        renames: [...renames].map(([source_hex, destination_hex]) => ({ source_hex, destination_hex })), metadata: draftMetadata() });
+      if (busy) throw new Error('Wait for the active source operation before saving an editable draft.');
+      const value = encodeQueuedDraft();
       if (options.saveDraft) options.saveDraft(value);
       else download(value, 'application/json', 'frankengit-source-draft.json');
       status(`Editable draft saved: ${edits.size} queued paths and unfinished commit metadata at the exact selected base. The file contains repository bytes and no token. Nothing was prepared or published.`);
@@ -483,19 +572,58 @@ export function mountSourceEditor(doc, options = {}) {
     status('Checking the saved branch base and every original file before replacing the current draft.');
     const restored = await client.restoreDraft(encoded);
     if (started !== revision || !client.connected) throw new Error('Draft restoration cancelled; no late source bytes were restored.');
-    clearDraft();
-    edits = new Map(restored.edits.map(edit => [edit.path_hex, edit]));
-    renames = new Map(restored.renames.map(move => [move.source_hex, move.destination_hex]));
-    for (const [id, value] of Object.entries(restored.metadata)) controls[id].value = value;
-    controls.branch.value = restored.selection.fields.ref; controls.format.value = restored.selection.fields.object_format;
-    controls.path.value = ''; controls['path-kind'].value = 'utf8'; controls['change-kind'].value = 'modify';
-    controls['rename-path-kind'].value = 'utf8'; controls['file-mode'].value = '100644';
-    controls['draft-file'].value = ''; controls.base.textContent = JSON.stringify(restored.selection, null, 2);
-    changed();
+    installDraft(restored);
     status(`Editable draft restored: ${edits.size} queued paths at the verified saved base. Review the queue and metadata, then prepare and inspect a fresh native candidate. Nothing was published.`);
   }));
+  for (const id of ['draft-file','refresh-merge-text']) controls[id].addEventListener('change', () => {
+    if (client.connected && !client.recoveryOnly && !client.pending) changed();
+  });
+  async function previewRefresh(saved) {
+    if (!client.connected || client.recoveryOnly || client.pending) throw new Error('Connect for ordinary work and resolve any outstanding publication before reviewing a draft refresh.');
+    refreshing = true; refreshCancelled = false; render();
+    try {
+      let encoded;
+      const mergeText = controls['refresh-merge-text'].checked, started = ++revision;
+      if (refresh) { client.discardDraftRefresh(refresh.id); clearRefreshView(); }
+      if (saved) {
+        const file = controls['draft-file'].files?.[0];
+        const bytes = await chosenBytes(file, DRAFT_LIMIT, () => started === revision && client.connected && controls['draft-file'].files?.[0] === file);
+        encoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } else encoded = encodeQueuedDraft();
+      status('Reading the current tip of the saved branch and checking every affected file. Your active draft is unchanged.');
+      const proposal = await client.previewDraftRefresh(encoded, { mergeText });
+      if (started !== revision || !client.connected) throw new Error('Draft refresh cancelled; the active draft was not replaced.');
+      showRefresh(proposal, saved ? 'saved' : 'current');
+      status(proposal.conflicts ? `Refresh review ready with ${proposal.conflicts} conflict(s). Choose one result for each, then adopt the reviewed draft explicitly.`
+        : 'Refresh review ready. Inspect the old and current bases and every result, then adopt the reviewed draft explicitly. Nothing was published.');
+    } catch (error) {
+      if (refreshCancelled) throw new Error('Refresh cancelled. Your original draft and selected base were not replaced.');
+      throw error;
+    } finally { refreshing = false; refreshCancelled = false; }
+  }
+  controls['preview-draft-refresh'].addEventListener('click', () => perform(() => previewRefresh(false)));
+  controls['preview-saved-refresh'].addEventListener('click', () => perform(() => previewRefresh(true)));
+  controls['adopt-draft-refresh'].addEventListener('click', () => perform(async () => {
+    if (!client.connected || client.pending || !refresh) throw new Error('Review a current draft refresh before adopting it.');
+    if (refreshChoices.size !== refresh.conflicts) throw new Error('Choose an explicit result for every conflict before adopting the refreshed draft.');
+    if (refreshSource === 'saved' && !replaceDraft('Adopting this saved draft refresh', true)) return;
+    const restored = client.acceptDraftRefresh(refresh.id, [...refreshChoices].map(([key, choice]) => ({ key, choice })));
+    installDraft(restored);
+    status(`Reviewed refresh adopted: ${edits.size} changed paths queued at the displayed current branch base. Review the metadata, then prepare and inspect a fresh native candidate. Nothing was published.`);
+  }));
+  controls['discard-draft-refresh'].addEventListener('click', () => {
+    if (refreshing && client.connected && !client.recoveryOnly && !client.pending && !refreshCancelled) {
+      refreshCancelled = true; changed();
+      status('Cancelling refresh. Your original draft is retained; waiting for the active read to finish.'); render(); return;
+    }
+    return perform(async () => {
+      if (!client.connected || client.pending || !refresh) return;
+      client.discardDraftRefresh(refresh.id); clearRefreshView(); status('Refresh review discarded. Your original draft and selected base are unchanged.');
+    });
+  });
   controls.stage.addEventListener('click', () => perform(async () => {
     editableBase();
+    if (refresh) throw new Error('Adopt or discard the displayed refresh review before preparing a publication request.');
     await client.stageApply(); controls['confirm-send'].checked = false;
     status('Publication prepared locally. Verify its branch, parent, candidate, and key, then separately confirm Send.');
   }));

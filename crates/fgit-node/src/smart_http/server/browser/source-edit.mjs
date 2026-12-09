@@ -4,7 +4,7 @@ import { Transport, fail, keys, record, copy, integer, opaque, hex, unhex, utf8,
   binding, pinned, oid, reference, form, branch, format, text, principal } from './pulls-core.mjs';
 import { makeBoundary, digest } from './pulls-candidate.mjs';
 import { recovery, base64, fromBase64, receiptScope, RECEIPT_LIMIT } from './pulls-actions.mjs';
-import { FILE_LIMIT, PATCH_LIMIT, INPUT_LIMIT, EDIT_LIMIT, fileBytes, sourcePath, fullFilePatch } from './source-edit-patch.mjs';
+import { FILE_LIMIT, PATCH_LIMIT, INPUT_LIMIT, EDIT_LIMIT, fileBytes, sourcePath, fullFilePatch, createSourceTextMerger } from './source-edit-patch.mjs';
 import { coordinates, commitMetadata, matchReference, objectHash, sourceUpload, prepared,
   inspected, publication, retryKey, editManifest, PREPARE_LIMIT } from './source-edit-protocol.mjs';
 
@@ -74,6 +74,56 @@ function decodeDraft(encoded, root) {
     return out;
   });
   return { base: { fields, scope, tree }, ...draftContent({ edits, renames: value.renames, metadata: value.metadata }) };
+}
+function refreshFile(before, local, selected, merger) {
+  const done = (status, image) => ({ status, reason: null, image });
+  const conflict = reason => ({ status: 'conflict', reason });
+  if (sameImage(local, selected)) return done('converged', selected);
+  if (sameImage(before, selected)) return done('kept', local);
+  if (sameImage(before, local)) return done('converged', selected);
+  if (before === null) return conflict('both_created');
+  if (local === null) return conflict('local_delete_source_change');
+  if (selected === null) return conflict('local_change_source_delete');
+  // Content and executable mode are separate intent dimensions. A chmod on
+  // one side does not conflict with an independent byte edit on the other.
+  const sameBytes = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+  let bytes;
+  if (sameBytes(local.bytes, selected.bytes)) bytes = local.bytes;
+  else if (sameBytes(before.bytes, local.bytes)) bytes = selected.bytes;
+  else if (sameBytes(before.bytes, selected.bytes)) bytes = local.bytes;
+  else if (merger) {
+    const merged = merger.merge(before.bytes, local.bytes, selected.bytes);
+    if (merged.status !== 'merged') return conflict(merged.reason);
+    bytes = merged.bytes;
+  } else return conflict('both_modified');
+  const mode = local.mode === selected.mode ? local.mode : local.mode === before.mode ? selected.mode
+    : selected.mode === before.mode ? local.mode : null;
+  if (mode === null) return conflict('mode_conflict');
+  const image = { bytes, mode };
+  return done(sameImage(image, selected) ? 'converged' : 'merged', image);
+}
+function refreshEntries(draft, files, merger) {
+  const edits = new Map(draft.edits.map(edit => [edit.path_hex, edit]));
+  const selected = new Map(files.map(file => [file.path_hex, file.before])), paired = new Set(), entries = [];
+  const path = edit => ({ path_hex: edit.path_hex, before: edit.before, local: edit.after, selected: selected.get(edit.path_hex) });
+  for (const pair of draft.renames) {
+    paired.add(pair.source_hex); paired.add(pair.destination_hex);
+    const paths = [path(edits.get(pair.source_hex)), path(edits.get(pair.destination_hex))];
+    // Both endpoints are one choice. In particular, an upstream source edit
+    // must never disappear through an independently accepted source deletion.
+    const converged = paths.every(value => sameImage(value.local, value.selected));
+    const unchanged = paths.every(value => sameImage(value.before, value.selected));
+    const status = converged ? 'converged' : unchanged ? 'kept' : 'conflict';
+    entries.push({ key: pair.source_hex, kind: 'rename', status, reason: status === 'conflict' ? 'rename_endpoints_changed' : null,
+      paths, results: status === 'conflict' ? null : paths.map(value => ({ path_hex: value.path_hex, image: converged ? value.selected : value.local })) });
+  }
+  for (const edit of draft.edits) {
+    if (paired.has(edit.path_hex)) continue;
+    const value = path(edit), result = refreshFile(value.before, value.local, value.selected, merger);
+    entries.push({ key: edit.path_hex, kind: 'file', status: result.status, reason: result.reason, paths: [value],
+      results: result.status === 'conflict' ? null : [{ path_hex: edit.path_hex, image: result.image }] });
+  }
+  return entries.sort((a, b) => a.key < b.key ? -1 : 1);
 }
 
 function disjointPaths(paths) {
@@ -147,7 +197,7 @@ function importTreePage(reply, selection, path, tree, after) {
 }
 
 export class SourceEditClient {
-  #transport; #recoveryPrincipal = null; #scope = null; #selection = null; #artifact = null; #pending = null; #busy = false; #serial = 0; #importTimeout;
+  #transport; #recoveryPrincipal = null; #scope = null; #selection = null; #artifact = null; #pending = null; #refresh = null; #busy = false; #serial = 0; #importTimeout;
   constructor(options) {
     this.#transport = new Transport({ ...options, pageSuffix: '/ui/source/' });
     this.#importTimeout = integer(options.importTimeoutMs ?? IMPORT_TIMEOUT_MS, 'project import timeout', 1, 300_000);
@@ -186,11 +236,11 @@ export class SourceEditClient {
   }
   disconnect() {
     this.#recoveryPrincipal = null; this.#serial += 1; this.#transport.disconnect(); this.#selection = null;
-    this.#artifact = null; this.#scope = null;
+    this.#artifact = null; this.#scope = null; this.#refresh = null;
     // A request that may have reached admission survives loss of credentials.
   }
   invalidateCandidate() {
-    this.#serial += 1; this.#transport.cancelReads(); this.#artifact = null;
+    this.#serial += 1; this.#transport.cancelReads(); this.#artifact = null; this.#refresh = null;
   }
   clearSelection() { this.invalidateCandidate(); this.#selection = null; }
   #check(serial, epoch) {
@@ -252,6 +302,7 @@ export class SourceEditClient {
       if (this.#scope && Object.keys(draft.base.scope).some(key => this.#scope[key] !== draft.base.scope[key])) fail('Saved draft repository identity or incarnation changed.');
       const serial = this.#serial, epoch = this.#transport.epoch, check = () => this.#check(serial, epoch);
       const selected = await this.#readSelection(draft.base.fields, draft.base.scope, check);
+      check();
       if (selected.tree !== draft.base.tree) fail('Saved draft root tree does not match its native base.');
       const retained = draft.edits.reduce((n, edit) => n + (edit.after?.bytes.length ?? 0), 0);
       return this.#withSourceFiles(selected, draft.edits.map(edit => edit.path_hex), retained, INPUT_LIMIT, (files, _stats, checked) => {
@@ -263,6 +314,76 @@ export class SourceEditClient {
         return { selection: this.selection, edits: copy(draft.edits), renames: copy(draft.renames), metadata: copy(draft.metadata) };
       });
     });
+  }
+  async previewDraftRefresh(encoded, options = {}) {
+    return this.#exclusive(async () => {
+      this.#noPending(); keys(options, ['mergeText']);
+      const mergeText = options.mergeText === undefined ? false : options.mergeText;
+      if (typeof mergeText !== 'boolean') fail('Choose an explicit text reconciliation profile.');
+      const draft = decodeDraft(encoded, this.#transport.root);
+      if (this.#scope && Object.keys(draft.base.scope).some(key => this.#scope[key] !== draft.base.scope[key])) fail('Saved draft repository identity or incarnation changed.');
+      // Replacing a preview invalidates its identifier even if this new read
+      // fails. The live draft, selection and inspected candidate stay intact.
+      this.#refresh = null;
+      const serial = this.#serial, epoch = this.#transport.epoch, check = () => this.#check(serial, epoch);
+      const selected = await this.#readSelection({ ref: draft.base.fields.ref, object_format: draft.base.fields.object_format }, draft.base.scope, check);
+      check();
+      if (selected.fields.expected_commit === draft.base.fields.expected_commit && selected.tree !== draft.base.tree) fail('Saved draft root tree disagrees with the same selected commit.');
+      const retained = draft.edits.reduce((n, edit) => n + (edit.before?.bytes.length ?? 0) + (edit.after?.bytes.length ?? 0), 0);
+      // Preview retains old/local/current images, so its shared image budget is
+      // 8 MiB. Acceptance still has the ordinary 4 MiB queue/1 MiB patch limit.
+      return this.#withSourceFiles(selected, draft.edits.map(edit => edit.path_hex), retained, 2 * INPUT_LIMIT, (files, stats, checked) => {
+        checked(); check();
+        const merger = mergeText ? createSourceTextMerger() : null;
+        const entries = refreshEntries(draft, files, merger);
+        checked(); check();
+        const id = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16)));
+        const preview = { id, from: draft.base, selection: selected, mergeText, entries,
+          conflicts: entries.filter(entry => entry.status === 'conflict').length,
+          mergeWitness: merger?.witness() ?? null, ...stats };
+        // Caller mutations of returned images/choices cannot rewrite the plan.
+        // The saved old images are LOCAL INTENT, not verified old history. All
+        // current before images and absences are native-verified above.
+        this.#refresh = { id, serial, epoch, draft, preview };
+        return copy(preview);
+      });
+    });
+  }
+  acceptDraftRefresh(id, resolutions = []) {
+    this.#ordinary(); this.#noPending();
+    const plan = this.#refresh;
+    if (this.#busy || !plan || typeof id !== 'string' || id !== plan.id) fail('No matching stable draft refresh preview.');
+    this.#check(plan.serial, plan.epoch);
+    if (!Array.isArray(resolutions) || resolutions.length > EDIT_LIMIT) fail('Invalid draft conflict choices.');
+    const conflicts = new Set(plan.preview.entries.filter(entry => entry.status === 'conflict').map(entry => entry.key)), choices = new Map();
+    for (const resolution of resolutions) {
+      keys(resolution, ['key', 'choice']);
+      if (!conflicts.has(resolution.key) || choices.has(resolution.key) || !['local', 'selected'].includes(resolution.choice)) fail('A conflict choice is duplicate, unknown or unsupported.');
+      choices.set(resolution.key, resolution.choice);
+    }
+    if (choices.size !== conflicts.size) fail('Resolve every draft conflict before adopting the refresh.');
+    const edits = [], renames = [];
+    for (const entry of plan.preview.entries) {
+      const effects = [];
+      for (const [i, path] of entry.paths.entries()) {
+        const after = entry.status === 'conflict' ? path[choices.get(entry.key)] : entry.results[i].image;
+        if (!sameImage(path.selected, after)) effects.push({ path_hex: path.path_hex, before: path.selected, after });
+      }
+      edits.push(...effects);
+      if (entry.kind === 'rename' && effects.length === 2 && effects[0].before !== null && effects[0].after === null &&
+          effects[1].before === null && effects[1].after !== null) renames.push({ source_hex: effects[0].path_hex, destination_hex: effects[1].path_hex });
+    }
+    // An individually valid choice can overflow the combined queue or patch.
+    // Validate everything before releasing the old selection/candidate/plan.
+    const content = draftContent({ edits, renames, metadata: plan.draft.metadata });
+    this.#check(plan.serial, plan.epoch);
+    this.invalidateCandidate(); this.#selection = copy(plan.preview.selection); this.#scope = copy(plan.preview.selection.scope);
+    return { selection: this.selection, ...content };
+  }
+  discardDraftRefresh(id) {
+    this.#ordinary(); this.#noPending();
+    if (this.#busy || !this.#refresh || id !== this.#refresh.id) fail('No matching stable draft refresh preview.');
+    this.#refresh = null;
   }
   async loadFile(pathHex) {
     return this.#exclusive(async () => {
@@ -447,6 +568,7 @@ export class SourceEditClient {
       const requestSha256 = await digest(upload.bytes, crypto); this.#check(serial, epoch);
       this.#pending = { fields, scope, bundle, nonce, fingerprint, key, ...upload, requestSha256,
         sent: false, exported: false, observedTx: null, observedPrincipal: null };
+      this.#refresh = null;
       return this.pending;
     });
   }
@@ -458,7 +580,7 @@ export class SourceEditClient {
   #settle(result, pending) {
     if (this.#pending !== pending) fail('Saved request changed while resolving its outcome.');
     if (result.terminal) {
-      this.#pending = null; this.#artifact = null; this.#selection = null; this.#serial += 1;
+      this.#pending = null; this.#artifact = null; this.#selection = null; this.#refresh = null; this.#serial += 1;
     } else {
       if (result.tx) pending.observedTx = result.tx;
       if (result.principal) pending.observedPrincipal = result.principal;
