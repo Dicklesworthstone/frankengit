@@ -25,7 +25,7 @@ const repos: [slug: (typeof generatedRepos)[number], name: string, what: string,
     "frankengit",
     "Dicklesworthstone/frankengit",
     "This project: a Git-compatible, agent-native, repairable, self-hostable code forge.",
-    "Updated from main as it is pushed",
+    "Regenerated from the forge’s main about every 15 minutes",
   ],
 ];
 
