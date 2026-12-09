@@ -1,0 +1,182 @@
+/* Drop the connection */
+.drop-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem 1rem;
+}
+.drop-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.drop-grid {
+  display: grid;
+  gap: 1rem;
+}
+@media (min-width: 1000px) {
+  .drop-grid {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    align-items: start;
+  }
+}
+.wire {
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+  overflow: hidden;
+}
+.wire svg {
+  display: block;
+  width: 100%;
+  max-width: 760px;
+  height: auto;
+  margin-inline: auto;
+}
+.wire .lanes path {
+  stroke: var(--line-2);
+  stroke-width: 1;
+}
+.wire .lanes text {
+  font: 700 9px var(--mono);
+  letter-spacing: 0.14em;
+  fill: var(--faint);
+}
+.wire .x {
+  font: 700 16px var(--sans);
+}
+.wire .m-lbl {
+  font: 600 11px var(--mono);
+  fill: var(--soft);
+}
+/* On a phone the timeline keeps a readable scale and scrolls sideways to follow the newest message. */
+@media (max-width: 640px) {
+  .wire {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  .wire svg {
+    min-width: 600px;
+  }
+}
+.drop-log {
+  max-height: 19rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* The vocabulary */
+.find {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  max-width: 34rem;
+}
+.find .count {
+  flex: none;
+  font: 600 0.82rem var(--mono);
+  color: var(--muted);
+}
+.catalog {
+  display: grid;
+  gap: 1.4rem;
+  max-height: 34rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 0.4rem;
+}
+.codes h4 {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0.4rem 0;
+  background: rgb(8 12 19);
+  font: 700 0.74rem var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--chapter);
+}
+.codes h4 span {
+  color: var(--faint);
+}
+.codes ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 0.4rem;
+}
+.codes li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-content: start;
+  gap: 0.1rem 0.7rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: rgb(255 255 255 / 0.02);
+}
+.codes li[hidden],
+.codes[hidden] {
+  display: none;
+}
+.codes .pt {
+  grid-row: span 2;
+  align-self: start;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.72rem;
+  color: var(--faint);
+}
+.codes li b {
+  font: 650 0.84rem var(--mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.codes li span {
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Quarantine gates */
+.gates {
+  display: grid;
+  gap: 0.45rem;
+  counter-reset: g;
+}
+.gates li {
+  counter-increment: g;
+  display: grid;
+  grid-template-columns: 2rem 7rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.02);
+  font-size: 0.9rem;
+}
+.gates li::before {
+  content: counter(g);
+  display: grid;
+  place-items: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--chapter) 50%, transparent);
+  font: 700 0.75rem var(--mono);
+  color: var(--chapter);
+}
+.gates span {
+  color: var(--muted);
+}
+.gates code {
+  font-size: 0.74rem;
+}
+@media (max-width: 720px) {
+  .gates li {
+    grid-template-columns: 2rem minmax(0, 1fr);
+  }
+  .gates li span,
+  .gates li code {
+    grid-column: 2;
+  }
+}

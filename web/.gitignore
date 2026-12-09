@@ -1,0 +1,8 @@
+# Installed and built outside the checkout by scripts/site.sh; see README.md.
+# No trailing slash: both are symlinks, and a pattern ending in / matches only directories.
+node_modules
+/out
+/out-*
+.wrangler/
+.dev.vars
+.DS_Store

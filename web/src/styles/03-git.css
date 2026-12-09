@@ -1,0 +1,209 @@
+/* Tier A */
+.compat {
+  display: grid;
+  gap: 1.2rem;
+}
+@media (min-width: 900px) {
+  .compat {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+}
+.tier {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  align-content: start;
+  padding: 1.4rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  border-radius: 1.3rem;
+  background: radial-gradient(30rem 14rem at 0% 0%, color-mix(in srgb, var(--chapter) 12%, transparent), transparent 70%), rgb(8 12 19 / 0.86);
+}
+.tier {
+  grid-template-rows: auto auto 1fr auto;
+}
+.tier .micro,
+.tier .receipt {
+  grid-column: 1 / -1;
+}
+.tier .receipt:nth-last-child(2) {
+  align-self: end;
+}
+.tier-n b {
+  display: block;
+  font: 800 clamp(2rem, 4vw, 2.9rem) / 1 var(--sans);
+  letter-spacing: -0.05em;
+  color: #fff;
+}
+.tier-n small {
+  font-size: 0.5em;
+  color: var(--faint);
+}
+.tier-n span {
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+.receipt {
+  font-size: 0.8rem;
+  color: var(--faint);
+}
+.witnessed {
+  display: grid;
+  gap: 0.6rem;
+}
+.witnessed li {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 0.02);
+  font-size: 0.93rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.witnessed b {
+  color: var(--text);
+}
+
+/* Object IDs */
+#fig-oid textarea {
+  font: 500 1rem/1.5 var(--mono);
+  resize: vertical;
+  min-height: 5.5rem;
+}
+.frame {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px dashed var(--line-3);
+  border-radius: 0.8rem;
+  font: 500 0.88rem var(--mono);
+  overflow-wrap: anywhere;
+}
+.frame .hdr {
+  color: var(--chapter);
+}
+.frame .nul {
+  padding: 0 0.25rem;
+  border-radius: 0.3rem;
+  background: rgb(92 200 255 / 0.15);
+  color: var(--chapter);
+}
+.frame .body {
+  color: var(--soft);
+}
+.ids {
+  display: grid;
+  gap: 0.6rem;
+}
+.ids > div {
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgb(0 0 0 / 0.25);
+}
+.ids dt {
+  font-weight: 700;
+}
+.ids dt span {
+  margin-left: 0.6rem;
+  font: 500 0.76rem var(--mono);
+  color: var(--faint);
+}
+.ids dd {
+  margin: 0.3rem 0 0;
+  font-size: clamp(0.78rem, 1.5vw, 0.95rem);
+  overflow-wrap: anywhere;
+}
+.ids dd code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+}
+.ids .sha1 dt {
+  color: var(--sky);
+}
+.ids .sha256 dt {
+  color: var(--ok);
+}
+.cmp {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  font: 500 0.86rem var(--mono);
+  color: var(--muted);
+}
+.cmp .no {
+  color: var(--refuse);
+}
+
+/* Clone cost */
+.cost-ctl {
+  margin-bottom: 0.4rem;
+}
+.cost {
+  display: grid;
+  gap: 1.2rem;
+}
+.cost .g-title {
+  margin-bottom: 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+.cost ol {
+  display: grid;
+  gap: 0.3rem;
+}
+.cost li:not(.group) {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.8rem;
+}
+.cost .who {
+  font: 500 0.8rem var(--mono);
+  color: var(--muted);
+}
+.cost .track {
+  position: relative;
+  height: 1.6rem;
+}
+.cost .cbar {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+}
+.cost[data-metric="wall"] .m-wall,
+.cost[data-metric="cpu"] .m-cpu,
+.cost[data-metric="rss"] .m-rss {
+  display: flex;
+}
+.cost .cbar i {
+  height: 100%;
+  width: var(--w);
+  border-radius: 0.35rem;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--chapter) 55%, transparent), var(--chapter));
+  transform-origin: left;
+  animation: grow 0.8s var(--ease) both;
+}
+.cost .stock .cbar i {
+  background: linear-gradient(90deg, rgb(62 224 176 / 0.5), var(--ok));
+}
+.cost .cbar b {
+  margin-left: 0.6rem;
+  font: 600 0.8rem var(--mono);
+  white-space: nowrap;
+}
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cost .cbar i {
+    animation: none;
+  }
+}

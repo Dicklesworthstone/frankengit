@@ -1,0 +1,280 @@
+/* Merkle proof */
+.pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.pick button {
+  min-height: 2.3rem;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.6rem;
+  background: none;
+}
+.pick button code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.8rem;
+}
+.pick button[aria-pressed="true"] {
+  border-color: var(--chapter);
+  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+}
+.tree-wrap {
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+  overflow-x: auto;
+}
+.tree {
+  display: block;
+  width: 100%;
+  max-width: 860px;
+  min-width: 560px;
+  height: auto;
+  margin-inline: auto;
+}
+.tree .edge {
+  stroke: var(--line-2);
+  stroke-width: 1.4;
+}
+.tree .edge.on {
+  stroke: var(--chapter);
+  stroke-width: 2.2;
+}
+.tree .node rect {
+  fill: #0b1018;
+  stroke: var(--line-2);
+}
+.tree .node text {
+  font: 600 11px var(--mono);
+  fill: var(--muted);
+}
+.tree .node.path rect {
+  stroke: var(--chapter);
+  fill: rgb(62 224 176 / 0.1);
+}
+.tree .node.path text {
+  fill: var(--text);
+}
+.tree .node.sib rect {
+  stroke: var(--gold);
+  stroke-dasharray: 3 3;
+}
+.tree .node.sib text {
+  fill: var(--gold);
+}
+.tree .leaf-name {
+  font: 500 10px var(--mono);
+  fill: var(--faint);
+}
+.tree .leaf-name.on {
+  fill: var(--chapter);
+}
+.proof-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.proof-acts [aria-pressed="true"] {
+  border-color: var(--refuse);
+  color: var(--refuse);
+}
+.steps-out {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.steps-out code {
+  font-size: 0.78rem;
+}
+.result {
+  margin-top: 0.8rem;
+  padding: 0.8rem 1rem;
+  border-radius: 0.8rem;
+  font-size: 0.93rem;
+  line-height: 1.5;
+}
+.result.ok {
+  border: 1px solid rgb(62 224 176 / 0.4);
+  background: rgb(62 224 176 / 0.07);
+}
+.result.ok b {
+  color: var(--ok);
+}
+.result.no {
+  border: 1px solid rgb(255 93 115 / 0.4);
+  background: rgb(255 93 115 / 0.07);
+}
+.result.no b {
+  color: var(--refuse);
+}
+
+/* Time travel */
+.travel-ctl {
+  display: grid;
+  gap: 0.2rem;
+}
+.travel-ctl output {
+  color: var(--chapter);
+  font-family: var(--mono);
+}
+.timeline {
+  display: grid;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  gap: 0.25rem;
+}
+.tick {
+  height: 1.6rem;
+  border-radius: 0.3rem;
+  background: rgb(255 255 255 / 0.05);
+  transition: background 0.2s;
+}
+.tick.past.ref {
+  background: rgb(255 138 61 / 0.45);
+}
+.tick.past.pr {
+  background: rgb(167 139 250 / 0.5);
+}
+.tick.past.issue {
+  background: rgb(92 200 255 / 0.45);
+}
+.tick.past.check {
+  background: rgb(62 224 176 / 0.45);
+}
+.tick.past.check.fail {
+  background: rgb(255 93 115 / 0.7);
+}
+.tick.past.policy {
+  background: rgb(255 200 87 / 0.55);
+}
+.tick.now {
+  outline: 2px solid #fff;
+  outline-offset: 1px;
+}
+.tick.probed {
+  box-shadow: inset 0 -3px 0 #fff;
+}
+.tick-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1.1rem;
+  margin-top: 0.6rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.tick-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.tick-key li::before {
+  content: "";
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 0.2rem;
+}
+.tick-key .ref::before {
+  background: rgb(255 138 61 / 0.6);
+}
+.tick-key .pr::before {
+  background: rgb(167 139 250 / 0.65);
+}
+.tick-key .issue::before {
+  background: rgb(92 200 255 / 0.6);
+}
+.tick-key .check::before {
+  background: rgb(62 224 176 / 0.6);
+}
+.tick-key .fail::before {
+  background: rgb(255 93 115 / 0.8);
+}
+.tick-key .policy::before {
+  background: rgb(255 200 87 / 0.7);
+}
+.probes li.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding-left: 0.75rem;
+  background: none;
+}
+.probes li.row::before {
+  display: none;
+}
+.probes .chip {
+  padding: 0.2rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 500 0.78rem var(--mono);
+  color: var(--muted);
+}
+.probes .chip.yes {
+  border-color: rgb(255 200 87 / 0.5);
+  color: var(--gold);
+}
+.state .last {
+  margin-bottom: 0.6rem;
+  font-size: 0.92rem;
+  color: var(--soft);
+}
+.ck.success {
+  color: var(--ok);
+}
+.ck.failure {
+  color: var(--refuse);
+}
+.ck.pending {
+  color: var(--gold);
+}
+.bisect {
+  display: grid;
+  gap: 0.8rem;
+}
+.bisect .btn {
+  justify-self: start;
+}
+.probes .hit {
+  color: var(--text);
+}
+.probes .hit-soft::before {
+  background: var(--gold);
+}
+
+/* Claims */
+.claims-panel {
+  overflow-x: auto;
+}
+.claims {
+  width: 100%;
+  min-width: 42rem;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+.claims th,
+.claims td {
+  padding: 0.65rem 0.7rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.45;
+}
+.claims thead th {
+  font: 700 0.7rem var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.claims td:nth-child(4) {
+  color: var(--muted);
+}
+.claims-note {
+  margin-top: 0.9rem;
+  font-size: 0.82rem;
+  color: var(--faint);
+}
+.claims td:first-child code {
+  white-space: nowrap;
+}

@@ -1,0 +1,215 @@
+/* Credential builder */
+.grant-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem 1.2rem;
+}
+.expiry {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.expiry select {
+  width: auto;
+}
+.grant-grid {
+  display: grid;
+  gap: 1.2rem;
+}
+@media (min-width: 1000px) {
+  .grant-grid {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    align-items: start;
+  }
+  .grant-out {
+    position: sticky;
+    top: 6.5rem;
+  }
+}
+.ops {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 15.5rem), 1fr));
+  gap: 0.4rem;
+}
+.op {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  align-content: start;
+  gap: 0.2rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: rgb(255 255 255 / 0.02);
+  text-align: left;
+  transition:
+    border-color 0.2s,
+    background 0.2s;
+}
+.op:hover {
+  border-color: var(--line-3);
+}
+.op[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+  background: color-mix(in srgb, var(--chapter) 11%, transparent);
+}
+.op-name {
+  font: 650 0.84rem var(--mono);
+  color: var(--text);
+}
+.op[aria-pressed="true"] .op-name::before {
+  content: "✓ ";
+  color: var(--chapter);
+}
+.op-what {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.grant-out {
+  padding: 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.3);
+}
+.grant-sum p {
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.grant-sum p + p {
+  margin-top: 0.4rem;
+}
+.grant-sum b {
+  color: var(--chapter);
+}
+.grant-sum .warn {
+  color: var(--gold);
+}
+.grant-sum .dim {
+  color: var(--muted);
+}
+.cmd {
+  margin-top: 0.9rem;
+  padding: 0.8rem;
+  border-radius: 0.7rem;
+  background: #04060a;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: var(--soft);
+  /* Wrapped for reading only: the copy button copies the exact command. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.grant-out .copy {
+  margin-top: 0.6rem;
+}
+
+/* Context packet */
+.packet {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.3rem;
+}
+.packet > div {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.7rem 0.85rem;
+  border-left: 2px solid color-mix(in srgb, var(--chapter) 55%, transparent);
+  background: rgb(255 255 255 / 0.02);
+  border-radius: 0 0.6rem 0.6rem 0;
+}
+.packet dd {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.packet > div:last-child {
+  border-left-color: var(--refuse);
+}
+
+/* MCP tools */
+.mcp-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1rem;
+}
+.mcp-ctl input {
+  flex: 1 1 14rem;
+  width: auto;
+}
+.mcp-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  max-height: 24rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.mcp-tools li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.28rem 0.35rem 0.28rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: rgb(255 255 255 / 0.02);
+  cursor: help;
+}
+.mcp-tools li[hidden] {
+  display: none;
+}
+.mcp-tools code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.78rem;
+  color: var(--soft);
+}
+.mcp-tools .k {
+  padding: 0.05rem 0.4rem;
+  border-radius: 0.35rem;
+  background: rgb(255 255 255 / 0.06);
+  font: 700 0.62rem var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.mcp-tools .k.m {
+  background: color-mix(in srgb, var(--chapter) 18%, transparent);
+  color: var(--chapter);
+}
+.mcp-tools .k.r {
+  background: rgb(255 200 87 / 0.14);
+  color: var(--gold);
+}
+.mcp-tools .k.x {
+  background: rgb(255 93 115 / 0.15);
+  color: var(--refuse);
+}
+.mcp-areas {
+  display: none;
+}
+.refusers {
+  display: grid;
+  gap: 0.4rem;
+}
+.refusers p {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid rgb(255 93 115 / 0.25);
+  border-radius: 0.7rem;
+  background: rgb(255 93 115 / 0.05);
+  font-size: 0.86rem;
+  color: var(--soft);
+}
+.refusers code {
+  margin-right: 0.4rem;
+}

@@ -1,0 +1,44 @@
+/* The strip worker.js adds above FrankenGit's own interface on frankengit.com. */
+.fg-site {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem 0.9rem;
+  flex-wrap: wrap;
+  padding: 0.45rem max(clamp(1rem, 4vw, 2.5rem), env(safe-area-inset-left));
+  color: var(--muted, #97a5ba);
+  font: 500 0.8125rem/1.45 var(--sans, system-ui, sans-serif);
+  background: #020306;
+  border-bottom: 1px solid rgb(255 138 61 / 0.22);
+}
+.fg-site a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: #ffb37a;
+  font-weight: 650;
+  text-decoration: none;
+}
+.fg-site a::before {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  border-left: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.fg-site a:hover {
+  color: #ff8a3d;
+}
+/* The site supplies the credential, so the field that would hold it is not shown. */
+.fg-filled {
+  display: none !important;
+}
+@media (max-width: 720px) {
+  .fg-site span {
+    display: none;
+  }
+  .fg-site::after {
+    content: "Live forge, read-only";
+    margin-left: auto;
+  }
+}

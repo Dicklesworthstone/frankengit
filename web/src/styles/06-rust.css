@@ -1,0 +1,111 @@
+.absent {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr));
+  gap: 0.4rem;
+}
+.absent li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.02);
+}
+.absent code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.9rem;
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--chapter) 70%, transparent);
+  text-decoration-thickness: 2px;
+}
+.absent span {
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+@media (min-width: 1200px) {
+  .absent {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+  }
+}
+.absent li.present span {
+  color: var(--refuse);
+}
+.forbid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.6rem;
+}
+.forbid p {
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 30%, transparent);
+  border-radius: 1rem;
+  background: color-mix(in srgb, var(--chapter) 6%, transparent);
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.forbid b {
+  display: block;
+  font: 800 clamp(1.6rem, 3vw, 2.2rem) / 1.1 var(--sans);
+  letter-spacing: -0.04em;
+  color: #fff;
+}
+.forbid small {
+  font-size: 0.55em;
+  color: var(--faint);
+}
+.owned,
+.borrowed {
+  display: grid;
+  gap: 0.45rem;
+}
+.owned li {
+  display: grid;
+  grid-template-columns: 9.5rem minmax(0, 1fr);
+  gap: 0.15rem 1rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.02);
+}
+.owned b {
+  font-size: 0.93rem;
+}
+.owned a {
+  justify-self: start;
+  text-decoration: none;
+}
+.owned span {
+  grid-column: 2;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+@media (max-width: 560px) {
+  .owned li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .owned span {
+    grid-column: 1;
+  }
+}
+.borrowed-h {
+  margin-top: 1.5rem;
+  margin-bottom: 0.6rem;
+}
+.borrowed li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+  padding: 0.55rem 0.85rem;
+  border: 1px dashed var(--line-2);
+  border-radius: 0.8rem;
+  font-size: 0.9rem;
+}
+.borrowed span {
+  color: var(--muted);
+}
