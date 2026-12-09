@@ -14,13 +14,15 @@ export const MAX_REPLENISHMENT_READ_BYTES = BACKUP_LIMITS.maximumArchiveBytes
   * (MAX_BACKUP_CANDIDATES + 4 * MAX_REPLENISHMENT_DESTINATIONS);
 export const MAX_PAIRED_REPLENISHMENT_READ_BYTES = BACKUP_LIMITS.maximumArchiveBytes
   * (MAX_BACKUP_CANDIDATES + 7 * MAX_REPLENISHMENT_DESTINATIONS);
+export const MAX_CANDIDATE_PAIRED_REPLENISHMENT_READ_BYTES = BACKUP_LIMITS.maximumArchiveBytes
+  * (2 * MAX_BACKUP_CANDIDATES + 7 * MAX_REPLENISHMENT_DESTINATIONS);
 const fail = code => { throw backupError(code); };
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const overlaps = (a, b) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
 
 export function repositoryBackupReplenishmentOptions(value) {
   const keys = ['candidates', 'destinations', 'trustKey', 'policy', 'checkpoint',
-    'expectedLfsSha256', 'lfsArchive', 'fg', 'trustedLocal', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes',
+    'expectedLfsSha256', 'expectedLfsBytes', 'lfsArchive', 'fg', 'trustedLocal', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes',
     'maximumBytes', 'maximumTotalBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'sourceHandoff'];
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replenishment_options');
@@ -34,11 +36,14 @@ export function repositoryBackupReplenishmentOptions(value) {
   if (destinations.some((path, i) => destinations.slice(0, i).some(other => overlaps(path, other)))) fail('backup_replenishment_destination_overlap');
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs,
     signal: value.signal, onProgress: value.onProgress, now: value.now });
-  const companion = repositoryBackupReplicaCompanion(value);
+  const companion = repositoryBackupReplicaCompanion(value, { allowCandidateCompanion: true });
   const passes = companion ? 7 : 4;
-  const maximumTotalBytes = value.maximumTotalBytes ?? live.maximumBytes * (1 + passes * destinations.length);
+  const selectionPasses = companion?.expectedLfsBytes ? 2 : 1;
+  const maximumTotalBytes = value.maximumTotalBytes ?? live.maximumBytes * (selectionPasses + passes * destinations.length);
+  let ceiling = MAX_REPLENISHMENT_READ_BYTES;
+  if (companion) ceiling = companion.expectedLfsBytes ? MAX_CANDIDATE_PAIRED_REPLENISHMENT_READ_BYTES : MAX_PAIRED_REPLENISHMENT_READ_BYTES;
   if (!Number.isSafeInteger(maximumTotalBytes) || maximumTotalBytes < 1
-    || maximumTotalBytes > (companion ? MAX_PAIRED_REPLENISHMENT_READ_BYTES : MAX_REPLENISHMENT_READ_BYTES)) fail('backup_replenishment_read_limit');
+    || maximumTotalBytes > ceiling) fail('backup_replenishment_read_limit');
   return Object.freeze({ candidates, destinations: Object.freeze(destinations), policy, checkpoint, sourceHandoff: value.sourceHandoff === true,
     trustKey, maximumBytes: live.maximumBytes, maximumTotalBytes, timeoutMs: value.timeoutMs,
     signal: live.signal, onProgress: live.onProgress, now: value.now, ...companion });
@@ -57,6 +62,9 @@ export async function replenishRepositoryBackups(raw, witness = null) {
   const live = backupLifetime({ maximumBytes: options.maximumBytes, timeoutMs: options.timeoutMs,
     signal: options.signal, now: options.now });
   const targets = [], replicas = [];
+  const paired = options.expectedLfsSha256 !== undefined;
+  const candidatePin = options.expectedLfsBytes === undefined ? undefined
+    : Object.freeze({ sha256: options.expectedLfsSha256, bytes: options.expectedLfsBytes });
   let selected, checkpoint = options.checkpoint ?? null, totalBytes = 0, active = null;
   let state = 'not_started', finalScrub = null, completed = null, problem, source, companionInput = options.lfsArchive, companionPin;
   const remaining = () => options.maximumTotalBytes - totalBytes;
@@ -65,15 +73,16 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     state, checkpoint, destinations: options.destinations, active_destination: active,
     completed_replicas: Object.freeze(replicas.slice()), final_scrub: finalScrub,
     source_selection: selected?.report ?? null,
-    ...(options.lfsArchive ? { expected_lfs_sha256: options.expectedLfsSha256, lfs_companion: companionPin ?? null,
+    ...(paired ? { expected_lfs_sha256: options.expectedLfsSha256,
+      ...(candidatePin ? { expected_lfs_bytes: candidatePin.bytes } : {}), lfs_companion: companionPin ?? null,
       all_pairs_verified: state === 'complete', lfs_companion_signed: false } : {}),
     ...(witness ? { recovery_witness: witness.snapshot(), highest_retained_generation_enforced: true } : {}),
     all_destinations_verified: state === 'complete', atomic_publication: false,
-    native_content_verified: Boolean(options.lfsArchive) && state === 'complete', newest_checkpoint_verified: false, complete_capsule_verified: false,
+    native_content_verified: paired && state === 'complete', newest_checkpoint_verified: false, complete_capsule_verified: false,
     failure_domain_independence_verified: false, simultaneous_availability_verified: false,
     streaming: Object.freeze({ total_payload_bytes_read: String(totalBytes),
       total_payload_byte_budget: String(options.maximumTotalBytes),
-      ...(options.lfsArchive ? { byte_budget_scope: 'selection_replica_publication_and_final_scrub',
+      ...(paired ? { byte_budget_scope: 'selection_replica_publication_and_final_scrub',
         native_preflight_metered: false, native_preflight_maximum_archive_bytes: String(live.maximumBytes) } : {}) }) });
   function privateDirectory(stat) {
     if (typeof process.getuid !== 'function' || !stat.isDirectory()
@@ -110,25 +119,28 @@ export async function replenishRepositoryBackups(raw, witness = null) {
   }
   // Select/scrub expose per-copy progress; reset only at their explicit boundary.
   // Every child also has a hard remaining-byte limit independent of observers.
-  async function evaluate(method, candidates, stage) {
+  async function evaluate(method, candidates, stage, pin) {
     gate();
     if (remaining() < 1) fail('backup_replenishment_read_budget');
-    const base = totalBytes; let offset = 0;
+    const base = totalBytes; let offset = 0, artifact;
     try {
-      return await method(candidates, options.trustKey, options.policy, {
+      const result = await method(candidates, options.trustKey, options.policy, {
         maximumBytes: live.maximumBytes,
         maximumReplicaBytes: Math.min(remaining(), BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES
-          * (stage === 'verification' && companionPin ? 2 : 1)),
-        ...(stage === 'verification' && companionPin ? {
-          expectedLfsSha256: companionPin.sha256, expectedLfsBytes: companionPin.bytes } : {}),
+          * (pin ? 2 : 1)),
+        ...(pin ? { expectedLfsSha256: pin.sha256, expectedLfsBytes: pin.bytes } : {}),
         timeoutMs: live.remaining(), signal: live.signal, now: options.now,
         async onProgress(event) {
+          // Selection can finish Git and begin LFS without an intervening per-copy event.
+          if (event.artifact !== artifact) { artifact = event.artifact; offset = 0; }
           if (typeof event.bytes_read === 'number') {
             totalBytes += event.bytes_read - offset; offset = event.bytes_read;
           } else if (event.phase === 'replica_unavailable' || event.phase === 'replica_scrubbed') offset = 0;
           await progress(stage, event);
         },
       }, witness);
+      totalBytes = base + Number(result.report.streaming.total_payload_bytes_read);
+      return result;
     } catch (error) {
       // The scanner may fail between a completed read and a progress callback.
       if (error.replica_bytes_read !== undefined) totalBytes = base + Number(error.replica_bytes_read);
@@ -148,7 +160,7 @@ export async function replenishRepositoryBackups(raw, witness = null) {
       if (witness && overlaps(path, witness.snapshot().directory)) fail('backup_witness_separate_path_required');
     }
     await checkTargets(); await checkWitnessInputs();
-    selected = await evaluate(selectRepositoryBackup, options.candidates, 'selection');
+    selected = await evaluate(selectRepositoryBackup, options.candidates, 'selection', candidatePin);
     if (checkpoint && (checkpoint.approval_sha256 !== selected.report.checkpoint.approval_sha256
       || checkpoint.trusted_key_id !== selected.report.checkpoint.trusted_key_id)) fail('backup_replication_checkpoint_mismatch');
     checkpoint = selected.report.checkpoint;
@@ -156,7 +168,11 @@ export async function replenishRepositoryBackups(raw, witness = null) {
     // Reserve fresh-copy worst case for ALL destinations plus the final scrub.
     // Known insufficient work refuses before any target is staged, even on retry.
     let lfsBytes = 0;
-    if (companionInput) {
+    if (candidatePin) {
+      companionInput = selected.report.lfs_companion.input;
+      companionPin = candidatePin;
+      lfsBytes = Number(candidatePin.bytes);
+    } else if (companionInput) {
       const stat = await lstat(companionInput, { bigint: true });
       if (!stat.isFile() || stat.size < 1n || stat.size > BigInt(live.maximumBytes)) fail('backup_lfs_archive_size_or_type');
       lfsBytes = Number(stat.size);
@@ -199,7 +215,7 @@ export async function replenishRepositoryBackups(raw, witness = null) {
       await progress('replenishment', { phase: 'replica_complete', candidate: replicas.at(-1).receipt.candidate });
     }
     active = null; state = 'verifying';
-    const scrubbed = await evaluate(scrubRepositoryBackups, replicas.map(row => row.receipt.candidate), 'verification');
+    const scrubbed = await evaluate(scrubRepositoryBackups, replicas.map(row => row.receipt.candidate), 'verification', companionPin);
     finalScrub = scrubbed.report;
     scrubbed.checkCurrent(); gate(); await checkTargets();
     if (!finalScrub.all_replicas_authenticated || finalScrub.distinct_authenticated_files !== targets.length

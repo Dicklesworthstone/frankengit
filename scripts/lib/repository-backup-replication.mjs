@@ -29,16 +29,19 @@ export function repositoryBackupReplicationCheckpoint(value) {
   return Object.freeze({ approval_sha256: value.approval_sha256, trusted_key_id: value.trusted_key_id });
 }
 
-export function repositoryBackupReplicaCompanion(value) {
+export function repositoryBackupReplicaCompanion(value, { allowCandidateCompanion = false } = {}) {
   checkBackupInventoryLimits(value);
-  if ((value.lfsArchive !== undefined) !== (value.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
+  const fromCandidates = allowCandidateCompanion && value.expectedLfsBytes !== undefined;
+  if (fromCandidates && value.lfsArchive !== undefined) fail('backup_lfs_mixed_sources');
+  if ((fromCandidates || value.lfsArchive !== undefined) !== (value.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
   let companion;
-  if (value.lfsArchive !== undefined) {
+  if (fromCandidates || value.lfsArchive !== undefined) {
     if (value.trustedLocal !== true) fail('backup_explicit_local_operation_required');
     const fg = backupPath(value.fg);
     if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
     companion = { maximumObjects: value.maximumObjects, maximumBlobBytes: value.maximumBlobBytes,
-      lfsArchive: resolve(backupPath(value.lfsArchive)),
+      ...(fromCandidates ? { expectedLfsBytes: backupDecimal(value.expectedLfsBytes, BigInt(BACKUP_LIMITS.maximumArchiveBytes)) }
+        : { lfsArchive: resolve(backupPath(value.lfsArchive)) }),
       expectedLfsSha256: backupLfsSha256(value.expectedLfsSha256), fg,
       verificationInstance: backupDecimal(value.verificationInstance, 9223372036854775807n), trustedLocal: true };
   } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(key => value[key] !== undefined)) {

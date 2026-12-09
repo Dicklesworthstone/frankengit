@@ -62,6 +62,25 @@ its independently retained SHA-256 to the same command:
 --fg "$ABSOLUTE_FG" --verification-instance 42 --trusted-local
 ```
 
+If the original companion export is gone, supply its independently retained
+length and SHA-256 and nominate the surviving replica locations as candidates.
+Use either this pair of flags or the explicit companion path above.
+
+```sh
+--candidate /vault/a/source.fgbackup /vault/a/checkpoint.approval \
+--candidate /vault/b/source.fgbackup /vault/b/checkpoint.approval \
+--expected-lfs-bytes "$LFS_BYTES" --expected-lfs-sha256 "$LFS_SHA256" \
+--fg "$ABSOLUTE_FG" --verification-instance 42 --trusted-local
+```
+
+The selector authenticates each candidate's approval, chooses the highest unique
+signed checkpoint, and looks for `lfs-sha256-<digest>.fglf` beside the archives
+with that same signed statement. It can use the Git body from one vault and the
+LFS body from the other, even when neither vault holds a complete pair. The
+selection report records both donor paths. If every eligible companion is
+missing or corrupt, replenishment stops before publishing. An older signed
+checkpoint cannot supply the companion.
+
 Each publisher verifies the signed Git checkpoint and its exact LFS snapshot
 through the native verifier before it makes either file visible. Optional
 `--max-objects` and `--max-blob-bytes` set the native inventory limits.
@@ -73,8 +92,14 @@ per-file observations. A conflict leaves existing files available for inspection
 
 For S source bytes, L companion bytes and D fresh destinations, a clean run
 charges `S + D × (4S + 3L)` payload bytes for source selection, publication,
-readback and final scrubbing. The paired default is `(1 + 7D) × archive ceiling`
-and the maximum is 176 TiB. Native preflight reads for each destination have
+readback and final scrubbing when the operator supplies an explicit LFS path.
+When selecting both donors, the clean cost is `S + L + D × (4S + 3L)`.
+Corrupt donor reads count against the same budget. Once both donors are
+selected, the full publication and final-scrub reservation must fit before
+work starts at any destination. With an explicit path, the default budget is
+`(1 + 7D) × archive ceiling` and the maximum is 176 TiB. With candidate
+companions the default is `(2 + 7D) × archive ceiling` and the maximum is
+240 TiB. Native preflight reads for each destination have
 their own archive, inventory and deadline limits and are outside this meter.
 Sealed v1 jobs retain their source-only intent.
 
