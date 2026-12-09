@@ -83,3 +83,41 @@ Tests use real files, Ed25519 signatures, subprocesses and signals, but their
 native executable is explicitly a schema fixture, not Rust `fg`. Opaque payloads
 are not native archives. These tests do not establish native authority/forge
 restoration, Rust compilation, full-workspace acceptance or power-loss survival.
+
+## Restore when every Git LFS companion copy is damaged
+
+Retain the independently recorded LFS byte count and SHA-256 with the original
+signed Git checkpoint. Before damage, use the [companion catalog command](BACKUP_CHUNK_RECONSTRUCTION.md#recover-a-damaged-git-lfs-companion)
+to catalog a healthy companion. Add these options to the normal witnessed
+`recover_repository_backup.mjs verify` or `restore` command.
+
+```bash
+--lfs-repair-catalog /private/lfs.catalog \
+--lfs-repair-replica /disk-a/checkpoint.fglf \
+--lfs-repair-replica /disk-b/checkpoint.fglf \
+--expected-lfs-bytes "$LFS_BYTES" --expected-lfs-sha256 "$LFS_SHA256"
+```
+
+The signed Git archive can come from the cache, whole local copies, HTTPS, or
+its own chunk reconstruction. A candidate's LFS inputs belong to that candidate.
+Once the witness has retained the highest signed checkpoint, the operator
+acquires the selected source and assembles the companion's surviving 4 MiB
+ranges on a cache miss. It checks the full output against both independent
+pins before durable publication under its content-addressed cache name.
+Native preflight then checks the recovered LFS payloads against the signed Git
+source. Restore uses the same checked pair.
+
+One deadline and one acquisition byte allowance cover both artifacts. On an LFS
+cache miss, the operator reserves at least two companion lengths for incoming
+chunks and the final disk readback. Reads of corrupt chunks and all source
+acquisition passes also count. `--max-acquisition-bytes` defaults to eight times
+the individual archive bound when a companion repair plan is present. The receipt
+reports the combined payload bytes read, the source acquisition mode and
+`lfs_mode` (`reconstructed` or `cached`). Native preflight and restore have
+their own archive and inventory limits.
+
+A failed companion reconstruction can leave an already authenticated source
+archive in the cache. On explicit retry the operator authenticates that cached
+source again. A successful companion can be reused after the original damaged
+copies or catalog disappear. A conflicting file at the expected cache name
+causes refusal. Resume still requires the original checkpoint and destination.
