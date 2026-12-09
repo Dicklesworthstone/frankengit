@@ -28,7 +28,11 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             Some(("text/css; charset=utf-8", include_str!("browser.css")))
         }
         b"/ui/pulls/" => Some(("text/html; charset=utf-8", include_str!("pulls.html"))),
-        b"/ui/pulls.css" => Some(("text/css; charset=utf-8", include_str!("pulls.css"))),
+        // The shared stylesheet comes first; pulls.css only lays out this page.
+        b"/ui/pulls.css" => Some((
+            "text/css; charset=utf-8",
+            concat!(include_str!("browser.css"), include_str!("pulls.css")),
+        )),
         b"/ui/pulls-view.mjs" => Some((script, include_str!("pulls-view.mjs"))),
         b"/ui/markdown.mjs" => Some((script, include_str!("markdown.mjs"))),
         b"/ui/pulls.mjs" => Some((script, include_str!("pulls.mjs"))),

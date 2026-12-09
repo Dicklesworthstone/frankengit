@@ -481,6 +481,7 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
   const node = (tag, text = '') => { const element = document.createElement(tag); element.textContent = text; return element; };
   const button = (text, action) => { const view = generation, element = node('button', text); element.type = 'button'; element.addEventListener('click', () => { if (view === generation) action(); }); return element; };
   const status = text => { byId('status').textContent = text; };
+  const download = element => { element.className = 'download'; return element; };
   function disconnect() {
     generation += 1;
     controller?.abort(); controller = null;
@@ -684,7 +685,7 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
         previousName = entry.name_hex;
         const child = pathJoin(path, entry.name_hex);
         const expected = { id: commitHex(entry.object_id, selection.format), kind: entry.kind };
-        const row = node('tr'); const name = node('td');
+        const row = node('tr'); const name = node('td'); row.className = `kind-${entry.kind}`;
         const action = entry.kind === 'directory' ? () => tree(child)
           : ['file', 'executable', 'symlink'].includes(entry.kind) ? () => blob(child, 0, expected) : null;
         name.append(action ? button(displayBytes(entry.name_hex), action) : node('span', displayBytes(entry.name_hex)));
@@ -698,8 +699,8 @@ export function mount(document, location, fetcher = globalThis.fetch, options = 
         byId('paging').append(button('Next directory page', () => tree(path, reply.next_after_hex)));
       }
       breadcrumbs(path);
-      byId('breadcrumbs').append(button('Download directory', () => archive(path, selectedTree)));
-      byId('breadcrumbs').append(button('Download directory as ZIP', () => archive(path, selectedTree, 'zip')));
+      byId('breadcrumbs').append(download(button('Download directory', () => archive(path, selectedTree))));
+      byId('breadcrumbs').append(download(button('Download directory as ZIP', () => archive(path, selectedTree, 'zip'))));
       byId('content').append(table);
       if (!reply.entries.length) byId('content').append(node('p', 'This directory is empty.'));
     });

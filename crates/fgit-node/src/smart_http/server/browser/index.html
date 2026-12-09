@@ -8,7 +8,50 @@
   <script type="module" src="./browser.mjs"></script>
 </head>
 <body>
-  <header><strong>FrankenGit</strong><span>Repository source</span><a href="/ui/">Repositories</a><span class="badge">Read only</span><a href="./branches/">Branches</a><a href="./protection/">Review protection</a><a href="./queues/">Merge queues</a><a href="./history/">History and blame</a><a href="./search/">Code search</a><a href="./milestones/">Milestones</a><a href="./transfers/">Git transfers</a><a href="./transfers/verify/">Verify exports</a><a href="./tags/">Tags</a><a href="./replay/">Cherry-pick and revert</a><a href="./rebase/">Rebase</a><a href="./artifacts/">Workflow artifacts</a></header>
+  <header class="bar">
+    <div class="id"><a class="brand" href="./">FrankenGit</a><span class="where">Source</span><span class="badge">Read only</span></div>
+    <nav aria-label="Repository">
+      <div class="tabs">
+        <a href="./" aria-current="page">Source</a>
+        <a href="./history/">History</a>
+        <a href="./search/">Search</a>
+        <a href="./branches/">Branches</a>
+        <a href="./tags/">Tags</a>
+        <a href="./issues/">Issues</a>
+        <a href="./pulls/">Pull requests</a>
+        <a href="./discussions/">Discussions</a>
+      </div>
+      <details class="more">
+        <summary>More</summary>
+        <div class="menu">
+          <div role="group" aria-label="Plan and review"><span>Plan and review</span>
+          <a href="./milestones/">Milestones</a>
+          <a href="./queues/">Merge queues</a>
+          <a href="./protection/">Review protection</a>
+          <a href="./activity/">Activity</a>
+          </div>
+          <div role="group" aria-label="Inboxes"><span>Inboxes</span>
+          <a href="./notifications/">Issue inbox</a>
+          <a href="./pull-notifications/">Pull request inbox</a>
+          <a href="./discussion-notifications/">Discussion inbox</a>
+          </div>
+          <div role="group" aria-label="Change history"><span>Change history</span>
+          <a href="./source/">Edit files</a>
+          <a href="./initial/">Create initial history</a>
+          <a href="./default-branch/">Default branch</a>
+          <a href="./replay/">Cherry-pick and revert</a>
+          <a href="./rebase/">Rebase</a>
+          </div>
+          <div role="group" aria-label="Move data"><span>Move data</span>
+          <a href="./transfers/">Git transfers</a>
+          <a href="./transfers/verify/">Verify exports</a>
+          <a href="./artifacts/">Workflow artifacts</a>
+          </div>
+          <a class="all" href="/ui/">All repositories</a>
+        </div>
+      </details>
+    </nav>
+  </header>
   <main>
     <h1>Explore this repository</h1>
     <p>Browse an authorized, snapshot-pinned view. File names and source are displayed as data, never executed.</p>

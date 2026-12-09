@@ -3,8 +3,53 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FrankenGit — branches</title><link rel="stylesheet" href="../browser.css">
 <script type="module" src="branches-view.mjs"></script></head>
-<body><main>
-<header><h1>Branches and references</h1><p><a href="../">Browse source</a> · <a href="../source/">Edit files</a> · <a href="../initial/">Create initial history</a> · <a href="../default-branch/">Default branch</a> · <a href="../pulls/">Pull requests</a></p></header>
+<body>
+  <header class="bar">
+    <div class="id"><a class="brand" href="../">FrankenGit</a><span class="where">Branches</span></div>
+    <nav aria-label="Repository">
+      <div class="tabs">
+        <a href="../">Source</a>
+        <a href="../history/">History</a>
+        <a href="../search/">Search</a>
+        <a href="../branches/" aria-current="page">Branches</a>
+        <a href="../tags/">Tags</a>
+        <a href="../issues/">Issues</a>
+        <a href="../pulls/">Pull requests</a>
+        <a href="../discussions/">Discussions</a>
+      </div>
+      <details class="more">
+        <summary>More</summary>
+        <div class="menu">
+          <div role="group" aria-label="Plan and review"><span>Plan and review</span>
+          <a href="../milestones/">Milestones</a>
+          <a href="../queues/">Merge queues</a>
+          <a href="../protection/">Review protection</a>
+          <a href="../activity/">Activity</a>
+          </div>
+          <div role="group" aria-label="Inboxes"><span>Inboxes</span>
+          <a href="../notifications/">Issue inbox</a>
+          <a href="../pull-notifications/">Pull request inbox</a>
+          <a href="../discussion-notifications/">Discussion inbox</a>
+          </div>
+          <div role="group" aria-label="Change history"><span>Change history</span>
+          <a href="../source/">Edit files</a>
+          <a href="../initial/">Create initial history</a>
+          <a href="../default-branch/">Default branch</a>
+          <a href="../replay/">Cherry-pick and revert</a>
+          <a href="../rebase/">Rebase</a>
+          </div>
+          <div role="group" aria-label="Move data"><span>Move data</span>
+          <a href="../transfers/">Git transfers</a>
+          <a href="../transfers/verify/">Verify exports</a>
+          <a href="../artifacts/">Workflow artifacts</a>
+          </div>
+          <a class="all" href="/ui/">All repositories</a>
+        </div>
+      </details>
+    </nav>
+  </header>
+<main>
+    <header class="intro"><h1>Branches and references</h1></header>
 <p>Create a feature branch before editing, advance an existing branch to a selected tip, rename a branch, or submit several creates, updates and deletions as one atomic transaction. Native permissions and policy still apply.</p>
 <section><h2>Connect</h2><label>Repository token <input id="token" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>
 <button id="connect" type="button">Connect</button> <button id="disconnect" type="button">Disconnect and clear views</button>

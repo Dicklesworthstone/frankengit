@@ -54,7 +54,11 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("pulls-core.mjs"),
         )),
-        b"/ui/search/search.css" => Some(("text/css; charset=utf-8", include_str!("search.css"))),
+        // The shared stylesheet comes first; search.css only lays out this page.
+        b"/ui/search/search.css" => Some((
+            "text/css; charset=utf-8",
+            concat!(include_str!("browser.css"), include_str!("search.css")),
+        )),
         _ => None,
     }
 }
