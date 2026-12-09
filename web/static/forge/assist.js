@@ -6,10 +6,12 @@
 // it, opens the page's read view, and adds a one-line strip saying where you are. It reads and
 // changes no repository data itself.
 //
-// Two choices are made for this repository. History opens on the recent first-parent chain,
+// Three choices are made for this repository. History opens on the recent first-parent chain,
 // because the complete graph (about 6,000 commits) is more than one bounded all-parents read
-// allows; the view selector still offers all parents. Branches and Tags connect and then list
-// references in a second step, so here that step follows the connection.
+// allows; the view selector still offers all parents. Search opens on indexed content words,
+// because a literal or regex scan of the whole snapshot exceeds its work limit here while the
+// index answers in seconds; the other modes stay in the selector. Branches and Tags connect and
+// then list references in a second step, so here that step follows the connection.
 const PLACEHOLDER = "0".repeat(64);
 
 function strip() {
@@ -30,11 +32,19 @@ function connectButton(input) {
   return [...(scope?.querySelectorAll("button") ?? [])].find((b) => /^connect\b/i.test(b.textContent.trim()) && !b.disabled);
 }
 
+function choose(id, value, page) {
+  const select = document.getElementById(id);
+  if (!page.test(location.pathname) || !select?.querySelector(`option[value="${value}"]`)) return;
+  select.value = value;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
 function firstParentHistory() {
-  const mode = document.getElementById("history-mode");
-  if (!mode?.querySelector('option[value="first-parent"]')) return;
-  mode.value = "first-parent";
-  mode.dispatchEvent(new Event("change", { bubbles: true }));
+  choose("history-mode", "first-parent", /\/ui\/history\/$/);
+}
+
+function indexedSearch() {
+  choose("mode", "indexed-content", /\/ui\/search\/$/);
 }
 
 // The list button is enabled once the connection is made; click it then, once.
@@ -55,6 +65,7 @@ function listReferences() {
 
 function fill() {
   firstParentHistory();
+  indexedSearch();
   let opened = false;
   for (const input of document.querySelectorAll('input[type="password"]')) {
     if (input.value || input.disabled) continue;
