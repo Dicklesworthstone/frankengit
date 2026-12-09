@@ -321,7 +321,9 @@ main > h1, .intro > h1 {
   background-clip: text;
   -webkit-text-fill-color: transparent;
 }
-main > h1 + p, .intro > p { max-width: 70ch; color: var(--soft); font-size: 1.0625rem; line-height: 1.6; }
+main > h1 + p, .intro > p, .intro:not(:has(> p)) + p { max-width: 70ch; color: var(--soft); font-size: 1.0625rem; line-height: 1.6; }
+.intro:not(:has(> p)) { margin-bottom: 0.65rem; }
+.intro:not(:has(> p)) + p { margin-bottom: clamp(1.25rem, 3vw, 2rem); }
 main > h1 + p, .intro { margin-bottom: clamp(1.25rem, 3vw, 2rem); }
 .intro > p + p { margin-top: 0.6rem; }
 main > p:not(.hint, .warning, [role="status"]) { margin-block: 0.9rem; }
@@ -359,6 +361,8 @@ form, section, fieldset, .controls, .actions, .issue-actions, .fields-row {
 }
 :is(form, section, fieldset) > * { flex: 1 1 100%; min-width: 0; }
 :is(form, section, fieldset, .controls) > label:has(> :is(input, select, textarea)) { flex: 1 1 15rem; }
+/* Free text gets the whole row; a tall box beside short fields leaves holes in the grid. */
+:is(form, section, fieldset, .controls) > label:has(> textarea) { flex-basis: 100%; }
 :is(form, section, fieldset, .controls, .actions, .issue-actions) > :is(button, a[download]) { flex: 0 1 auto; max-width: 100%; }
 :is(form, section, fieldset, .controls) > label:has(> input:is([type="checkbox"], [type="radio"])) { flex: 0 1 auto; }
 :is(form, section, fieldset) > :is(h2, h3) + :is(p, .hint) { margin-top: -0.35rem; }
@@ -422,8 +426,9 @@ select {
   background-image:
     linear-gradient(45deg, transparent 50%, var(--muted) 50%),
     linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-  background-position: calc(100% - 1.15rem) 52%, calc(100% - 0.82rem) 52%;
-  background-size: 0.34rem 0.34rem;
+  /* Whole pixels, measured from one edge: both halves share a subpixel phase and meet exactly. */
+  background-position: right 19px center, right 14px center;
+  background-size: 5px 5px;
   background-repeat: no-repeat;
 }
 select[multiple] { background-image: none; padding-right: 0.8rem; }
@@ -478,20 +483,20 @@ button:hover:not(:disabled) { background: var(--btn-hover); border-color: var(--
 button:active:not(:disabled) { transform: translateY(1px); }
 button:disabled { opacity: 0.42; cursor: not-allowed; box-shadow: none; }
 /* The action a form exists for. */
-button[type="submit"], form button:not([type]), a[download] {
+button[type="submit"], form button:not([type]), button#connect, a[download] {
   color: var(--accent-ink);
   background: linear-gradient(180deg, #ffa264, var(--accent));
   border-color: transparent;
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), 0 8px 22px -10px rgb(255 138 61 / 0.75);
 }
-button[type="submit"]:hover:not(:disabled), form button:not([type]):hover:not(:disabled), a[download]:hover {
+button[type="submit"]:hover:not(:disabled), form button:not([type]):hover:not(:disabled), button#connect:hover:not(:disabled), a[download]:hover {
   color: var(--accent-ink);
   background: linear-gradient(180deg, #ffb27c, #ff9550);
   border-color: transparent;
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.4), 0 10px 28px -10px rgb(255 138 61 / 0.9);
 }
 /* A disabled action is plainly unavailable, whatever its usual weight. */
-:is(button, button[type="submit"], form button:not([type])):disabled {
+:is(button, button[type="submit"], form button:not([type]), button#connect):disabled {
   color: var(--faint);
   background: var(--btn);
   border-color: var(--line);
@@ -546,6 +551,7 @@ td button, li > button, .match button, #pr-list button, [id$="breadcrumbs"] butt
   border: 1px solid var(--line-2);
   border-radius: 0.75rem;
   overflow-wrap: anywhere;
+  max-width: none;
 }
 :is([role="status"], #status, [id$="-status"])::before {
   content: "";
@@ -621,6 +627,17 @@ pre {
   border-radius: 50%;
   background: var(--ok);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 16%, transparent), 0 0 10px var(--ok);
+}
+/* Nothing pinned yet: say so quietly instead of in the live green. */
+[id$="snapshot"].idle {
+  color: var(--muted);
+  font-family: var(--sans);
+  background: var(--panel-2);
+  border-color: var(--line);
+}
+[id$="snapshot"].idle::before {
+  background: var(--faint);
+  box-shadow: none;
 }
 table {
   width: 100%;
@@ -783,6 +800,9 @@ body > footer::before {
 }
 @media (pointer: coarse) {
   td button, li > button, .match button, [id$="breadcrumbs"] button:not(.download) { min-height: 2.25rem; }
+  /* Fingers need the whole row: file pickers and nested disclosures get full-height targets. */
+  input[type="file"]::file-selector-button { min-height: 2.75rem; padding-block: 0.7rem; }
+  details:not(.more) > summary { min-height: 2.75rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }

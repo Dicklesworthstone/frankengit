@@ -37,6 +37,7 @@ export function mountBranches(doc, options = {}) {
       el.refs.append(li);
     }
     el.snapshot.textContent = page ? `Snapshot ${page.snapshot_token}\nSource head ${page.source_head}\nRepository incarnation ${page.repository_incarnation}` : 'No selected reference snapshot.';
+    el.snapshot.className = page ? '' : 'idle';
     el['page-state'].textContent = page ? `${page.refs.length} refs in this page; ${refs.length} retained in this bounded session. ${page.next_after === null ? 'End of this namespace listing at this snapshot.' : 'More references remain at this snapshot.'}` : '';
     const chosen = branches.find(row => choiceValue(row) === el.selected.value), target = branches.find(row => choiceValue(row) === el.target.value);
     el.selection.textContent = chosen ? `Selected ${chosen.ref === null ? 'byte-only name' : display(chosen.ref)} [${chosen.ref_hex}]\nExact tip ${chosen.object_id}${target ? `\nNew tip source ${target.ref === null ? `[${target.ref_hex}]` : display(target.ref)} → ${target.object_id}` : ''}` : 'Select an existing branch from the pinned listing.';

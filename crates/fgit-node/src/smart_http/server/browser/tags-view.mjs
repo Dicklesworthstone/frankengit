@@ -33,6 +33,7 @@ export function mountTags(document, window, client = new TagClient({ href: windo
     const p = client.pending, page = client.page, rows = client.refs, active = client.connected && !busy;
     options('source', rows); options('tag', rows.filter(row => row.ref_hex.startsWith(tagPrefix)));
     el('snapshot').textContent = page ? `${page.snapshot_token} · ${rows.length} references loaded${page.next_after === null ? ' · end of listing' : ' · more references remain'}` : 'No selected reference snapshot.';
+    el('snapshot').className = page ? '' : 'idle';
     for (const id of ['load', 'prepare', 'inspect']) el(id).disabled = !active || Boolean(p) || (id !== 'load' && !page);
     el('next').disabled = !active || Boolean(p) || !page || page.next_after === null;
     el('send').disabled = !active || !p || !el('confirm').checked;
