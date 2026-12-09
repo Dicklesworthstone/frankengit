@@ -9,6 +9,7 @@ import { ResolutionEditor } from './pulls-resolution-view.mjs';
 import { appendChecksPanel } from './pulls-checks.mjs';
 import { appendCheckEvidenceAccess } from './pulls-check-evidence.mjs';
 import { sourceCommentHunk, SOURCE_COMMENT_LIMITS } from './pulls-comments.mjs';
+import { mountReviewDismissal } from './pulls-dismissal-view.mjs';
 
 export const DISPLAY_BYTES = 512 * 1024;
 const DISPLAY_HUNKS = 256;
@@ -1187,4 +1188,5 @@ export function mountProtection(doc, { href = doc.defaultView.location.href, fet
 if (typeof document !== 'undefined' && document.getElementById('pr-collaboration')) {
   mountPulls(document);
   mountProtection(document);
+  mountReviewDismissal(document);
 }

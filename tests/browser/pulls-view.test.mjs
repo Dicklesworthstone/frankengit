@@ -271,7 +271,7 @@ test('large text display is explicitly clipped while the full validated report r
 });
 test('asset module imports and HTML resources resolve within the declared PR static allowlist', () => {
   const rust = readFileSync(new URL(`${root}pulls.rs`, import.meta.url), 'utf8');
-  for (const file of ['pulls.mjs', 'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'pulls-view.mjs', 'pulls-resolution.mjs', 'pulls-resolution-view.mjs', 'pulls.css']) {
+  for (const file of ['pulls.mjs', 'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'pulls-view.mjs', 'pulls-dismissal-view.mjs', 'pulls-resolution.mjs', 'pulls-resolution-view.mjs', 'pulls.css']) {
     assert.ok(rust.includes(`b"/ui/${file}"`));
     if (file.endsWith('.mjs')) {
       const source = readFileSync(new URL(`${root}${file}`, import.meta.url), 'utf8');

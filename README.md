@@ -630,7 +630,10 @@ reason and current authorization epoch separately. A lost publication race
 rechecks administrator membership, and an original-key retry cannot dismiss a
 later replacement approval. HTTP exposes `/api/v1/pulls/N/reviews/dismiss` under
 `protection-write`; the separate MCP protection-administration profile exposes
-`frankengit_pull_review_dismiss`. See [administrator review dismissal](docs/ADMINISTRATOR_REVIEW_DISMISSAL.md)
+`frankengit_pull_review_dismiss`. The browser PR page includes a separate
+administrator panel for selecting a review from one policy/review snapshot,
+previewing the exact dismissal and retaining its request for retry or recovery
+after credential rotation. See [administrator review dismissal](docs/ADMINISTRATOR_REVIEW_DISMISSAL.md)
 for exact commands, permission boundaries and recovery semantics.
 
 ### Native merge queues

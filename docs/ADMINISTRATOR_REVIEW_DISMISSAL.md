@@ -31,6 +31,40 @@ cannot be dismissed again. A stale decision can be dismissed after PR closure,
 retarget, branch deletion or policy change. The reason is required, nonblank,
 NUL-free UTF-8, bounded to 16 KiB.
 
+## Browser
+
+The pull-request page at the repository route's `/ui/pulls/` includes a separate
+administrator dismissal panel. It keeps its credential and pending request
+independent from ordinary reviewing and protection-policy replacement.
+
+1. Connect the dismissal panel with the administrator principal and a Bearer
+   token granted `protection-read`, `reviews-read` and `protection-write`.
+   Add `outcomes-read` to recover a request whose response was lost. These grants
+   remain independent; protection administration does not grant review access.
+2. Load the current policy and the selected PR's reviews. Review pages are pinned
+   to the policy's repository head. Select the exact active review to dismiss;
+   withdrawn and dismissed rows cannot be selected for another dismissal.
+3. Enter the reason and prepare the request. The preview shows the selected
+   reviewer and review version, original PR/ref/tip/candidate coordinates,
+   administrator and current authorization epoch. The panel copies the epoch
+   from the loaded policy without asking the administrator to transcribe it.
+4. Confirm the preview and send. The native node rechecks administrator membership
+   and the exact predecessor at publication, including after a lost head CAS.
+
+Preparing a request freezes its body and idempotency key. A retry sends those
+same bytes; refreshing policy or reviewing a newer decision cannot retarget
+the pending dismissal. Export the request receipt before leaving a request
+whose outcome is unknown. Receipts contain the exact command and credential
+fingerprint, never the Bearer token, and are bound to the repository incarnation
+and original administrator.
+
+After token rotation, reconnect for outcome lookup with a current credential for
+the same principal and restore the original receipt. Recovery mode can look up
+the original outcome but cannot resend the dismissal or prepare a new mutation.
+An absent or undecided outcome retains the pending request; it is not evidence
+that the original operation did not commit. A receipt from protection-policy
+replacement cannot be imported as a dismissal, or conversely.
+
 ## Local CLI
 
 For a candidate-bound old review:

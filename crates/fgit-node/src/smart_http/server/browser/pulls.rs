@@ -46,6 +46,7 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             Some((script, include_str!("pulls-resolution-view.mjs")))
         }
         b"/ui/pulls-actions.mjs" => Some((script, include_str!("pulls-actions.mjs"))),
+        b"/ui/pulls-dismissal-view.mjs" => Some((script, include_str!("pulls-dismissal-view.mjs"))),
         _ => None,
     }
 }
@@ -149,6 +150,7 @@ mod tests {
             "/ui/pulls-rebase.mjs",
             "/ui/pulls-rebase-resolution.mjs",
             "/ui/pulls-actions.mjs",
+            "/ui/pulls-dismissal-view.mjs",
             "/ui/pulls-resolution.mjs",
             "/ui/pulls-resolution-view.mjs",
             "/ui/pull-notifications/",
