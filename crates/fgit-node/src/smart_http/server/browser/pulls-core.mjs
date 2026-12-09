@@ -289,7 +289,7 @@ export function matchSubject(raw, expected, number, algorithm, numberField = 'nu
     }
   }
 }
-const FRESHNESS = ['current', 'withdrawn', 'pull_request_unavailable', 'pull_request_closed', 'pull_request_changed', 'source_moved', 'target_moved', 'policy_changed'];
+const FRESHNESS = ['current', 'withdrawn', 'dismissed', 'pull_request_unavailable', 'pull_request_closed', 'pull_request_changed', 'source_moved', 'target_moved', 'policy_changed'];
 export function reviewsReply(reply, number, { after = null, limit = 20, head = null, scope = null } = {}) {
   binding(reply, scope);
   if (reply.type !== 'review_page' || reply.number !== number || typeof reply.found !== 'boolean' || reply.merge_authorized !== false ||
@@ -306,10 +306,16 @@ export function reviewsReply(reply, number, { after = null, limit = 20, head = n
     if (previous !== null && row.reviewer <= previous) fail('Invalid reviewer ordering.'); previous = row.reviewer;
     matchSubject(row.subject, null, number, selected.binding.format);
     if (row.candidate !== null) { record(row.candidate); oid(row.candidate.merge_base, selected.binding.format); oid(row.candidate.candidate_commit, selected.binding.format); }
-    if (!['approve', 'request-changes', 'withdraw'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
+    if (!['approve', 'request-changes', 'withdraw', 'dismiss'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
         ![true, false, null].includes(row.reviewer_is_opener)) fail('Unsupported review state.');
+    if (row.decision === 'dismiss') {
+      principal(row.actor); integer(row.dismissal_policy_epoch, 'dismissal policy epoch', 1);
+      if (row.freshness !== 'dismissed') fail('Inconsistent dismissed review.');
+    } else if (row.freshness === 'dismissed' ||
+        (Object.hasOwn(row, 'actor') && row.actor !== row.reviewer) ||
+        (Object.hasOwn(row, 'dismissal_policy_epoch') && row.dismissal_policy_epoch !== null)) fail('Inconsistent review actor.');
     text(row.reason, 64 * 1024, 'review reason');
-    if (row.freshness === 'current' && (row.subject.pull_request_version !== reply.pull_request_version || row.subject.policy_epoch !== reply.policy_epoch || row.decision === 'withdraw')) fail('Inconsistent review freshness.');
+    if (row.freshness === 'current' && (row.subject.pull_request_version !== reply.pull_request_version || row.subject.policy_epoch !== reply.policy_epoch || ['withdraw', 'dismiss'].includes(row.decision))) fail('Inconsistent review freshness.');
   }
   if (reply.next_after !== null && (reply.reviews.length !== limit || reply.reviews.at(-1).reviewer !== reply.next_after)) fail('Invalid review continuation.');
   return { ...selected, reply };

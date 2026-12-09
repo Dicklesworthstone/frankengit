@@ -621,6 +621,18 @@ Merge and squash preparation, queues, HTTP/MCP, workflow watch and browser
 review expose the profile. See [compact merge preparation](docs/NATIVE_COMPACT_MERGE.md)
 for selection, deterministic refinement rules and bounded regression coverage.
 
+### Administrator review dismissal
+
+`fg pr dismiss-review` lets a current canonical protection administrator retract
+another reviewer's exact active decision. The original reviewer, subject and
+candidate remain in immutable history; the dismissal records its administrator,
+reason and current authorization epoch separately. A lost publication race
+rechecks administrator membership, and an original-key retry cannot dismiss a
+later replacement approval. HTTP exposes `/api/v1/pulls/N/reviews/dismiss` under
+`protection-write`; the separate MCP protection-administration profile exposes
+`frankengit_pull_review_dismiss`. See [administrator review dismissal](docs/ADMINISTRATOR_REVIEW_DISMISSAL.md)
+for exact commands, permission boundaries and recovery semantics.
+
 ### Native merge queues
 
 `fg queue enqueue|dequeue|reorder|show|list` manages durable queue membership and

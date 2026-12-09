@@ -193,6 +193,59 @@ fn retarget_replays_exact_historical_withdrawal_and_preserves_its_disclosure_ref
 }
 
 #[test]
+fn dismissal_activity_belongs_to_the_administrator_and_preserves_historical_disclosure() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut f = Fixture::new();
+        let approval = review(format, 3, 1, 1);
+        let mut retarget = lifecycle(format, 2, 1, PullRequestAction::Retarget);
+        let release = RefName::try_new(b"refs/heads/release").unwrap();
+        let ForgeEventPayload::PullRequestChangedNative(change) = &mut retarget.payload else {
+            unreachable!();
+        };
+        change.data.target_ref = release.clone();
+        let ForgeEventPayload::PullRequestReviewedNative(vote) = &approval.payload else {
+            unreachable!();
+        };
+        let dismissed = fgit_forge::event::review::DismissReviewCommand {
+            expected_version: AggregateVersion::FIRST,
+            reviewer: vote.reviewer,
+            subject: vote.subject.clone(),
+            candidate: vote.candidate,
+            policy_epoch: PolicyEpoch::try_new(2).unwrap(),
+            reason: "Administrator dismissed the historical target review".into(),
+        }
+        .proposed_event(actor(4), format)
+        .unwrap();
+        for (event, who) in [
+            (lifecycle(format, 1, 1, PullRequestAction::Open), 1),
+            (approval, 3),
+            (retarget, 1),
+            (dismissed, 4),
+        ] {
+            f.append(vec![event], who);
+        }
+        let reviewer = f.source(3).unwrap().remove(0);
+        let administrator = f.source(4).unwrap().remove(0);
+        let opener = f.source(1).unwrap().remove(0);
+        assert_eq!(reviewer.subject.version(), version(4));
+        assert_eq!(reviewer.latest_other_version, Some(version(4)));
+        assert!(reviewer.participated);
+        assert_eq!(administrator.latest_other_version, Some(version(3)));
+        assert!(administrator.participated);
+        assert_eq!(opener.latest_other_version, Some(version(4)));
+        assert_eq!(pull(&reviewer).unwrap().data.target_ref, release);
+        for hidden in [data(format).source_ref, data(format).target_ref, release] {
+            assert!(
+                !reviewer
+                    .subject
+                    .permits_disclosure(|reference| reference != &hidden)
+            );
+        }
+        assert!(reviewer.subject.permits_disclosure(|_| true));
+    }
+}
+
+#[test]
 fn retarget_does_not_relax_exact_withdrawal_subject_candidate_or_reviewer_predecessor() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for mismatch in ["target", "candidate", "no-predecessor", "already-withdrawn"] {

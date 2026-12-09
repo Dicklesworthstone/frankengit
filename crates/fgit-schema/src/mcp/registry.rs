@@ -24,6 +24,7 @@ mod pull_search;
 mod queues;
 mod rebase;
 mod related;
+mod review_dismissal;
 mod tags;
 mod verified_blob;
 mod verified_object;

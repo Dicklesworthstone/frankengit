@@ -171,6 +171,7 @@ pub(super) const fn decision_name(decision: ReviewDecision) -> &'static str {
         ReviewDecision::Approve => "approve",
         ReviewDecision::RequestChanges => "request-changes",
         ReviewDecision::Withdraw => "withdraw",
+        ReviewDecision::Dismiss { .. } => "dismiss",
     }
 }
 pub(super) fn subject_fields(subject: &ReviewSubject, candidate: CandidateBinding) -> Object {

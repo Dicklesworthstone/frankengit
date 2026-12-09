@@ -1721,6 +1721,60 @@ quorum. Workflow check requirements remain independently mandatory. Review
 protection continues to deny ordinary direct ref changes. Previously recorded
 terminal decisions retain their original outcomes under their original keys.
 
+### 20.3.1 Administrator dismissal of exact native reviews
+
+An installed review-protection policy's current administrators may dismiss an
+exact active reviewer decision. The authenticated administrator is the actor;
+the original reviewer remains the owner of its `PullRequestReview` aggregate.
+The command seals the target reviewer, positive predecessor review version,
+complete original `ReviewSubject`, original optional `CandidateBinding`, current
+authorization policy epoch and a nonblank, NUL-free UTF-8 reason of at most
+16 KiB. The old subject's policy epoch is not the authorization epoch and MUST
+NOT be refreshed. Caller text cannot supply the acting principal.
+
+Required native review payload kind **7** gains additive inner profile **3**,
+named `administrator-review-dismissal-v1`. Existing profiles **1** and **2**
+retain their bytes. Profile 3 writes the existing common reviewer and subject
+fields through the old subject policy epoch, decision `u32 = 4`, the existing
+length-prefixed reason, a length-prefixed administrator ID of exactly 16 bytes,
+the current authorization policy epoch as `u64`, and a candidate-present `u32`
+of **0** or **1**. A present candidate uses the existing candidate-binding
+encoding. Other presence values refuse. Profile 3 accepts only dismissal;
+profiles 1 and 2 cannot encode dismissal. Old readers must be upgraded before
+the profile is used; no previous event, identity or request seal is rewritten.
+
+Dismissal appends exactly one successor event to the target reviewer's stream.
+The authenticated predecessor MUST be an active `Approve` or `RequestChanges`
+with identical subject and optional candidate. Missing stream, wrong version,
+changed coordinates and an already withdrawn or dismissed decision refuse.
+It never deletes or rewrites the original event. An ordinary reviewer may
+subsequently record a new decision at the next stream version under the normal
+current-subject and candidate-validation rules. The ordinary review command
+profiles MUST NOT publish a dismissal.
+
+The native metadata CAS driver checks current hidden-ref policy, authenticates
+the exact predecessor and reads the installed canonical administrator set and
+authorization epoch at every selected publication basis. An absent policy does
+not grant bootstrap dismissal authority. Sponsored credentials and canonically
+declared agents cannot acquire this operation through another transport or an
+administrator list. Any lost head CAS repeats these checks without changing the
+sealed command. Dismissal changes no Git ref and consumes no Git object or
+candidate bundle; an exact historical decision may be dismissed after PR
+closure, retarget, branch deletion or policy advancement. Terminal recovery
+precedes fresh authorization, so an original completed result survives later
+administrator rotation without publishing another dismissal.
+
+The latest dismissed decision contributes zero approvals to named-reviewer,
+quorum and path-review gates. It is not an independent veto over sufficient
+other approvals. Read surfaces preserve reviewer, original subject/candidate,
+administrator actor, authorization epoch and reason, with `dismissed` freshness
+even when the old subject is stale. Notification activity belongs to the
+administrator; the historical branch disclosure set remains required. Retained
+snapshot pages retain their original pre-dismissal contents and cannot authorize
+a current merge. HTTP requires both native-pulls and explicit protection-admin
+deployment opt-ins and independent `protection-write` scope; trusted-local MCP exposes the operation only through
+the separate protection-administration write grant.
+
 ### 20.4 Native queue-required branch protection
 
 Each exact native protected branch may set `require_merge_queue: bool`. The

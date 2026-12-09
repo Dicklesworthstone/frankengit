@@ -2291,6 +2291,7 @@ pub static REGISTRY: &[McpToolEntry] = &[
         cli_command: "fg pr review",
         rest_api_path: "POST /repos/{id}/pulls/{number}/reviews",
     },
+    super::review_dismissal::ENTRY,
     // 30. frankengit_pull_reviews
     McpToolEntry {
         name: "frankengit_pull_reviews",
@@ -5060,7 +5061,7 @@ mod tests {
 
     #[test]
     fn exact_tool_count_and_ordering() {
-        assert_eq!(REGISTRY.len(), 47);
+        assert_eq!(REGISTRY.len(), 48);
         for pair in REGISTRY.windows(2) {
             assert!(
                 (pair[0].name, pair[0].version) < (pair[1].name, pair[1].version),

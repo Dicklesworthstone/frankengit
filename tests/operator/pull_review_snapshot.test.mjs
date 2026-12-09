@@ -76,6 +76,28 @@ test('capture native labels at the pinned review snapshot and retain historical 
   Object.assign(historical.pull.pull_request, { labels: [], labels_version: '0', labels_actor: null });
   assert.deepEqual(validateReviewCapture(historical), historical);
 });
+for (const format of ['sha1', 'sha256']) test(`${format}: administrative dismissal retains actor, old subject and lossless authorization epoch`, async t => {
+  const p = await peer(t, { format });
+  Object.assign(p.native.reviews[0], { decision: 'dismiss', freshness: 'dismissed', actor: person(77),
+    dismissal_policy_epoch: EPOCH, reason: 'x'.repeat(16384) });
+  p.native.reviews[0].subject.policy_epoch = '1';
+  Object.assign(p.native.reviews[1], { actor: p.native.reviews[1].reviewer, dismissal_policy_epoch: null });
+  const capture = await capturePullReviews(p.selected, TOKEN, { pageLimit: 2 });
+  const observed = capture.review_pages[0].reviews[0];
+  assert.equal(observed.actor, person(77)); assert.equal(observed.reviewer, person(10));
+  assert.equal(observed.dismissal_policy_epoch, EPOCH); assert.equal(observed.subject.policy_epoch, '1');
+  assert.equal(observed.reason.length, 16384); assert.equal(capture.merge_authorized, false);
+  assert.deepEqual(validateReviewCapture(parseReviewJson(Buffer.from(reviewCanonical(capture)))), capture);
+  for (const edit of [row => { delete row.actor; }, row => { delete row.dismissal_policy_epoch; },
+    row => { row.actor = 'admin'; }, row => { row.dismissal_policy_epoch = '18446744073709551616'; },
+    row => { row.dismissal_policy_epoch = '0'; }, row => { row.reason = ' '; },
+    row => { row.freshness = 'current'; }, row => { row.decision = 'approve'; }]) {
+    const bad = structuredClone(capture); edit(bad.review_pages[0].reviews[0]);
+    assert.throws(() => validateReviewCapture(bad));
+  }
+  const forged = structuredClone(capture); forged.review_pages[0].reviews[1].actor = person(77);
+  assert.throws(() => validateReviewCapture(forged), { code: 'invalid_review_actor' });
+});
 for (const state of ['open', 'closed', 'merged']) test(`inspect ${state} PR without inferring permission`, async t => {
   const p = await peer(t, { state }); const result = await capturePullReviews(p.selected, TOKEN);
   assert.equal(result.pull.pull_request.state, state); assert.equal(result.merge_authorized, false);

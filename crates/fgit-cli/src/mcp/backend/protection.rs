@@ -1,5 +1,6 @@
 //! Separate operator policy profile, not an additional grant on a code agent.
 //! Native admission owns authorization, retry identity and canonical publication.
+mod dismissal;
 mod write;
 
 use std::collections::BTreeMap;
@@ -24,7 +25,8 @@ version and epoch, using the original client key unchanged across retries.
 Existing canonical administrators authorize replacement, not the new list.
 An explicit operator write grant may install the first policy; its administrator
 set must include the launch principal. Empty branches disable requirements while
-retaining administrators. No code, issue, PR or review tools are exposed.
+retaining administrators. The write grant also permits exact administrator review
+dismissal; ordinary code, issue, PR and reviewer-vote tools are not exposed.
 This is operator-authorized local access, not remote IAM. Never proxy this
 process to untrusted clients. Policy text cannot expand its launch grant.
 MCP framing, serial execution, native request budgets and explicit node shutdown
@@ -326,8 +328,8 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
 }
 
 /// Every tool this profile can serve, for the registry parity check.
-pub(super) fn registered_tools() -> [Tool; 2] {
-    [tool(), write::tool()]
+pub(super) fn registered_tools() -> [Tool; 3] {
+    [tool(), write::tool(), dismissal::tool()]
 }
 
 pub(super) fn tool() -> Tool {
@@ -358,6 +360,7 @@ impl ReadTools for ProtectionTools {
         }
         if self.write {
             tools.push(write::tool());
+            tools.push(dismissal::tool());
         }
         if self.backend.options.outcomes {
             tools.extend(outcomes::tools());
@@ -365,7 +368,7 @@ impl ReadTools for ProtectionTools {
         tools
     }
     fn is_mutation(&self, name: &str) -> bool {
-        self.write && name == write::NAME
+        self.write && matches!(name, write::NAME | dismissal::NAME)
     }
     fn result_is_error(&self, name: &str, value: &Value) -> bool {
         self.is_mutation(name)
@@ -381,6 +384,9 @@ impl ReadTools for ProtectionTools {
         }
         if self.write && name == write::NAME {
             return write::call(&self.backend, args);
+        }
+        if self.write && name == dismissal::NAME {
+            return dismissal::call(self, args);
         }
         if self.backend.options.outcomes && name == outcomes::NAME {
             return outcomes::call(&self.backend, args);

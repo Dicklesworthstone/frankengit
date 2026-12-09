@@ -629,6 +629,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
           const section = element(doc, 'section'); nodes.reviews.append(section);
           item(doc, section, 'h3', `${row.reviewer} · version ${row.version} · ${row.decision}`);
           item(doc, section, 'p', `Freshness: ${row.freshness}; opener: ${row.reviewer_is_opener ?? 'unknown'}`);
+          if (row.decision === 'dismiss') item(doc, section, 'p', `Dismissed by administrator ${row.actor} at policy epoch ${row.dismissal_policy_epoch}.`);
           item(doc, section, 'pre', `PR v${row.subject.pull_request_version}; policy ${row.subject.policy_epoch}\n` +
             `Source ${row.subject.source_tip}\nTarget ${row.subject.target_tip}\nCandidate ${row.candidate?.candidate_commit ?? '(no candidate binding)'}`);
           item(doc, section, 'pre', row.reason);

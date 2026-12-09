@@ -7,7 +7,8 @@ mod tests;
 use super::*;
 use fgit_forge::PullRequestNumber;
 use fgit_forge::event::review::{
-    CANDIDATE_REVIEW_PROFILE, NativeReviewEvent, REVIEW_PROFILE, ReviewDecision,
+    CANDIDATE_REVIEW_PROFILE, DISMISS_REVIEW_PROFILE, NativeReviewEvent, REVIEW_PROFILE,
+    ReviewDecision,
 };
 use fgit_types::PrincipalId;
 
@@ -212,22 +213,37 @@ fn review(event: &NativeReviewEvent) -> Object {
     let subject = &event.subject;
     object_fields([
         ("reviewer", text(event.reviewer.to_string())),
+        ("actor", text(event.actor().to_string())),
+        (
+            "dismissal_policy_epoch",
+            match event.decision {
+                ReviewDecision::Dismiss { policy_epoch, .. } => {
+                    text(policy_epoch.get().to_string())
+                }
+                _ => Value::Null,
+            },
+        ),
         (
             "decision",
             text(match event.decision {
                 ReviewDecision::Approve => "approve",
                 ReviewDecision::RequestChanges => "request-changes",
                 ReviewDecision::Withdraw => "withdraw",
+                ReviewDecision::Dismiss { .. } => "dismiss",
             }),
         ),
         ("reason", text(event.reason.clone())),
         (
             "profile",
-            text(if event.candidate.is_some() {
-                CANDIDATE_REVIEW_PROFILE
-            } else {
-                REVIEW_PROFILE
-            }),
+            text(
+                if matches!(event.decision, ReviewDecision::Dismiss { .. }) {
+                    DISMISS_REVIEW_PROFILE
+                } else if event.candidate.is_some() {
+                    CANDIDATE_REVIEW_PROFILE
+                } else {
+                    REVIEW_PROFILE
+                },
+            ),
         ),
         (
             "subject_pull_request_version",

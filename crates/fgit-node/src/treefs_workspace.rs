@@ -32,6 +32,7 @@ mod publication;
 mod pull_request;
 mod queue;
 mod read_refusal;
+mod review_dismissal;
 pub use discussions::DiscussionReadRefusal;
 pub use events::{ForgeEventDisclosureProfile, ForgeEventReadGrants};
 pub use issues::IssueReadRefusal;

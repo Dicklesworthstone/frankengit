@@ -171,10 +171,7 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             }
         };
     }
-    if arguments
-        .first()
-        .is_some_and(|argument| argument == "gc")
-    {
+    if arguments.first().is_some_and(|argument| argument == "gc") {
         return match maintenance::run_gc(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
@@ -696,6 +693,7 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         arguments.get(1).map(String::as_str),
     ) {
         (Some("pr"), Some("review")) => Some(review_commands::Mode::Review),
+        (Some("pr"), Some("dismiss-review")) => Some(review_commands::Mode::Dismiss),
         (Some("pr"), Some("reviews")) => Some(review_commands::Mode::Reviews),
         (Some("merge"), Some("apply-reviewed")) => Some(review_commands::Mode::Apply),
         _ => None,

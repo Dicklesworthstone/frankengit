@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 114,
-  "active_count": 110,
+  "total_count": 115,
+  "active_count": 111,
   "unsupported_count": 4,
   "tools": [
     {
@@ -2022,6 +2022,34 @@
       "refusal_codes": ["pull_not_found", "version_mismatch", "candidate_tip_mismatch", "idempotency_key_reused"],
       "cli_command": "fg pr review",
       "rest_api_path": "POST /repos/{id}/pulls/{number}/reviews"
+    },
+    {
+      "name": "frankengit_pull_review_dismiss",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "forge",
+      "support_profile": "active",
+      "description": "Dismiss one exact prior review only through the separate protection-administrator profile's write grant. The authenticated launch principal must be a current canonical administrator at expected_policy_epoch. Preserve the targeted reviewer, review version, old PR/ref/tip/policy subject and optional candidate exactly; supply a nonempty reason. Retry only the original command and key. No bundle, approval or ref publication.",
+      "read_mutation": "mutation",
+      "capability": "mutate_forge_entity",
+      "principal": "operator_bound",
+      "idempotency": "required_durable_key",
+      "authority_root": "exact_predecessor_version",
+      "budget": {
+        "max_input_bytes": 65536,
+        "max_output_bytes": 32768,
+        "max_depth": 16,
+        "max_items": 64,
+        "max_fan_out": 4,
+        "max_duration_ms": 60000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "canonical_decision_digest",
+      "cancellation": "non_preemptive_terminal_commit",
+      "refusal_codes": ["tool_not_granted", "principal_not_bound", "required_argument_missing", "expected_string", "unknown_argument", "invalid_decimal_string", "positive_pull_number_required", "positive_version_required", "invalid_idempotency_key", "invalid_policy_epoch", "invalid_principal_id", "exactly_one_branch_encoding_required", "full_branch_required", "invalid_branch", "invalid_native_oid", "complete_prior_candidate_required", "invalid_candidate_binding", "reason_required", "invalid_bounded_text", "review_version_exhausted", "invalid_review_dismissal", "mutation_outcome_unknown"],
+      "cli_command": "fg pr dismiss-review",
+      "rest_api_path": "POST /{repository}/api/v1/pulls/{number}/reviews/dismiss"
     },
     {
       "name": "frankengit_pull_reviews",

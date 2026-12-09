@@ -67,12 +67,14 @@ const fn decision(value: ReviewDecision) -> &'static str {
         ReviewDecision::Approve => "approve",
         ReviewDecision::RequestChanges => "request-changes",
         ReviewDecision::Withdraw => "withdraw",
+        ReviewDecision::Dismiss { .. } => "dismiss",
     }
 }
 const fn freshness(value: ReviewFreshness) -> &'static str {
     match value {
         ReviewFreshness::Current => "current",
         ReviewFreshness::Withdrawn => "withdrawn",
+        ReviewFreshness::Dismissed => "dismissed",
         ReviewFreshness::PullRequestUnavailable => "pull_request_unavailable",
         ReviewFreshness::PullRequestClosed => "pull_request_closed",
         ReviewFreshness::PullRequestChanged => "pull_request_changed",
@@ -168,11 +170,17 @@ pub(super) fn page(
                 &mut out,
                 &format!(
                     concat!(
-                        "{}{{\"reviewer\":{},\"version\":{},\"subject\":{},",
+                        "{}{{\"reviewer\":{},\"actor\":{},\"dismissal_policy_epoch\":{},\"version\":{},\"subject\":{},",
                         "\"candidate\":{},\"decision\":{},\"reason\":{}{},\"freshness\":{},\"reviewer_is_opener\":{}}}"
                     ),
                     if index == 0 { "" } else { "," },
                     quote(&event.reviewer.to_string()),
+                    quote(&event.actor().to_string()),
+                    match event.decision {
+                        ReviewDecision::Dismiss { policy_epoch, .. } =>
+                            policy_epoch.get().to_string(),
+                        _ => "null".into(),
+                    },
                     row.version.get(),
                     subject(&event.subject),
                     candidate,
@@ -207,6 +215,20 @@ pub(super) fn mutation(
 ) -> String {
     let rebase_review = matches!(command, Command::RebaseReview(_));
     let (family, action, version, submitted, binding, reviewers, method_field) = match command {
+        Command::Dismiss(command) => (
+            "review_dismissal_publication",
+            "dismiss",
+            command.expected_version.get().to_string(),
+            &command.subject,
+            command.candidate,
+            "null".to_owned(),
+            format!(
+                ",\"reviewer\":{},\"dismissal_policy_epoch\":{},\"reason\":{}",
+                quote(&command.reviewer.to_string()),
+                command.policy_epoch.get(),
+                quote(&command.reason)
+            ),
+        ),
         Command::Review(command) | Command::RebaseReview(command) => (
             "candidate_review_publication",
             decision(command.review.decision),
@@ -215,7 +237,7 @@ pub(super) fn mutation(
                 ExpectedVersion::Exactly(version) => version.get().to_string(),
             },
             &command.review.subject,
-            command.candidate,
+            Some(command.candidate),
             "null".to_owned(),
             if rebase_review {
                 ",\"method\":\"rebase\"".to_owned()
@@ -233,7 +255,7 @@ pub(super) fn mutation(
             "merge",
             "null".into(),
             subject,
-            *candidate,
+            Some(*candidate),
             format!(
                 "[{}]",
                 required
@@ -289,8 +311,14 @@ pub(super) fn mutation(
         method_field,
         version,
         subject(submitted),
-        quote(&binding.merge_base.to_string()),
-        quote(&binding.commit.to_string()),
+        binding.map_or_else(
+            || "null".into(),
+            |binding| quote(&binding.merge_base.to_string())
+        ),
+        binding.map_or_else(
+            || "null".into(),
+            |binding| quote(&binding.commit.to_string())
+        ),
         reviewers,
         quote(&tx.to_string()),
         quote(outcome),

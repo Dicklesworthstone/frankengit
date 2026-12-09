@@ -13,7 +13,7 @@ use fgit_chronicle::PublicationBasis;
 use fgit_codec::{CanonicalForgePositionState, DecodeLimits, ForgePositionStateEntry};
 use fgit_forge::event::notification::apply_event;
 use fgit_forge::event::pull_request::{PullRequestAction, validate_transition};
-use fgit_forge::event::review::{ReviewDecision, validate_review_transition};
+use fgit_forge::event::review::validate_review_transition;
 use fgit_forge::{AggregateId, AggregateVersion, ForgeEvent, ForgeEventPayload, PullRequestNumber};
 use fgit_types::{Digest, PrincipalId, PrincipalSnapshotId, RefusalCode, RepositoryId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,15 +309,17 @@ where
                     .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
                 let subject = pull(thread)?;
                 if review.subject.source_ref != subject.data.source_ref
-                    || (review.decision != ReviewDecision::Withdraw
+                    || (!review.decision.is_retraction()
                         && review.subject.target_ref != subject.data.target_ref)
                     || review.subject.pull_request_version > subject.lifecycle_version
                 {
                     return Err(unavailable(RefusalCode::EvidenceInvalid));
                 }
-                activity(thread, review.reviewer, principal, true)?;
-                // Withdrawal was checked against its exact prior reviewer
+                activity(thread, review.actor(), principal, true)?;
+                // Retraction was checked against its exact prior reviewer
                 // event above, so it may retain a target preceding a retarget.
+                // A dismissal is activity by its administrator, never an
+                // impersonated action by the reviewer whose vote was removed.
                 reviews.insert(item.event.aggregate, item.event);
             }
             (

@@ -70,6 +70,22 @@ test('review pages retain candidate identity, freshness and explicit non-authori
     reviews({ reviews: [reviewRow({ subject: { ...reviewRow().subject, number: 2 } })] }), reviews({ next_after: reviewRow().reviewer })]) assert.throws(() => reviewsReply(bad, 1));
   assert.equal(reviewsReply(reviews({ reviews: [reviewRow({ freshness: 'source_moved' })] }), 1).reply.reviews[0].freshness, 'source_moved');
 });
+test('dismissed reviews preserve the old subject and distinct administrator identity', () => {
+  const old = reviewRow({ subject: { ...reviewRow().subject, policy_epoch: 1 }, decision: 'dismiss', freshness: 'dismissed',
+    actor: '7'.repeat(32), dismissal_policy_epoch: 2, reason: 'Administrative supersession' });
+  const checked = reviewsReply(reviews({ policy_epoch: 3, reviews: [old] }), 1);
+  assert.equal(checked.reply.reviews[0].subject.policy_epoch, 1);
+  assert.equal(checked.reply.reviews[0].dismissal_policy_epoch, 2);
+  assert.notEqual(checked.reply.reviews[0].actor, checked.reply.reviews[0].reviewer);
+  for (const edit of [row => { delete row.actor; }, row => { delete row.dismissal_policy_epoch; },
+    row => { row.actor = 'not-an-id'; }, row => { row.dismissal_policy_epoch = 0; },
+    row => { row.freshness = 'current'; }, row => { row.decision = 'approve'; }]) {
+    const bad = structuredClone(old); edit(bad);
+    assert.throws(() => reviewsReply(reviews({ reviews: [bad] }), 1));
+  }
+  assert.doesNotThrow(() => reviewsReply(reviews({ reviews: [reviewRow({ actor: reviewRow().reviewer, dismissal_policy_epoch: null })] }), 1));
+  assert.throws(() => reviewsReply(reviews({ reviews: [reviewRow({ actor: old.actor, dismissal_policy_epoch: null })] }), 1));
+});
 test('same-origin requests use no ambient credentials and carry no mutation key for reads', async () => {
   const calls = []; const client = new PullClient(options((url, opts) => { calls.push({ url: String(url), ...opts }); return json(page()); }));
   await client.connect(token); await client.list();

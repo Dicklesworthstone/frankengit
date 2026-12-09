@@ -1,5 +1,6 @@
 //! Exact client-selected review subjects and merge requirements. No current
-//! version/tip refresh, caller-supplied reviewer identity or inferred hash domain.
+//! version/tip refresh, caller-supplied actor identity or inferred hash domain.
+//! Administrator dismissal separately names the original review stream owner.
 
 use super::super::super::issues::{Rendering, parse_decimal, parse_form, parse_snapshot};
 use super::super::subject::reference;
@@ -7,7 +8,8 @@ use super::{ApiError, multipart};
 use fgit_admission::merge::native::NativeMergeMethod;
 use fgit_admission::merge::native::pull_request::reviews::gate::ReviewRequirements;
 use fgit_forge::event::review::{
-    CandidateBinding, CandidateReviewCommand, ReviewCommand, ReviewDecision, ReviewSubject,
+    CandidateBinding, CandidateReviewCommand, DismissReviewCommand, ReviewCommand, ReviewDecision,
+    ReviewSubject,
 };
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber};
 use fgit_types::{GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RepositoryAuthorityHeadId};
@@ -27,6 +29,7 @@ pub struct Page {
 pub enum Operation {
     List(Page),
     Review(ReviewDecision),
+    Dismiss,
     Merge,
 }
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +101,7 @@ impl<'a> Request<'a> {
                     "reviews/approve" => Operation::Review(ReviewDecision::Approve),
                     "reviews/request-changes" => Operation::Review(ReviewDecision::RequestChanges),
                     "reviews/withdraw" => Operation::Review(ReviewDecision::Withdraw),
+                    "reviews/dismiss" => Operation::Dismiss,
                     "merge" => Operation::Merge,
                     _ => return Err(ApiError::not_found()),
                 }
@@ -113,7 +117,10 @@ impl<'a> Request<'a> {
             {
                 Encoding::Form
             } else {
-                if matches!(operation, Operation::Review(ReviewDecision::Withdraw)) {
+                if matches!(
+                    operation,
+                    Operation::Review(ReviewDecision::Withdraw) | Operation::Dismiss
+                ) {
                     return Err(ApiError::media());
                 }
                 Encoding::Multipart(
@@ -169,7 +176,12 @@ impl<'a> Request<'a> {
                 let review = matches!(self.operation, Operation::Review(_))
                     && matches!(name.as_str(), "expected_version" | "reason" | "method");
                 let merge = matches!(self.operation, Operation::Merge) && name == "method";
-                if !common && !review && !merge {
+                let dismiss = matches!(self.operation, Operation::Dismiss)
+                    && matches!(
+                        name.as_str(),
+                        "reviewer" | "review_version" | "expected_policy_epoch" | "reason"
+                    );
+                if !common && !review && !merge && !dismiss {
                     return Err(ApiError::bad("unknown_or_inapplicable_field"));
                 }
                 if fields.insert(name, value).is_some() {
@@ -183,9 +195,11 @@ impl<'a> Request<'a> {
         let version =
             AggregateVersion::try_new(parse_decimal(&take(&mut fields, "pull_request_version")?)?)
                 .ok_or_else(|| ApiError::bad("invalid_pull_request_version"))?;
-        version
-            .next()
-            .map_err(|_| ApiError::bad("version_exhausted"))?;
+        if !matches!(self.operation, Operation::Dismiss) {
+            version
+                .next()
+                .map_err(|_| ApiError::bad("version_exhausted"))?;
+        }
         let subject = ReviewSubject {
             pull_request: self.number,
             pull_request_version: version,
@@ -196,6 +210,39 @@ impl<'a> Request<'a> {
             source_tip: oid(&take(&mut fields, "source_tip")?, format)?,
             target_tip: oid(&take(&mut fields, "target_tip")?, format)?,
         };
+        if matches!(self.operation, Operation::Dismiss) {
+            let candidate = match (
+                fields.remove("merge_base"),
+                fields.remove("candidate_commit"),
+            ) {
+                (None, None) => None,
+                (Some(base), Some(commit)) => Some(CandidateBinding {
+                    merge_base: oid(&base, format)?,
+                    commit: oid(&commit, format)?,
+                }),
+                _ => return Err(ApiError::bad("complete_prior_candidate_required")),
+            };
+            let command = DismissReviewCommand {
+                subject,
+                candidate,
+                expected_version: AggregateVersion::try_new(parse_decimal(&take(
+                    &mut fields,
+                    "review_version",
+                )?)?)
+                .ok_or_else(|| ApiError::bad("positive_review_version_required"))?,
+                reviewer: principal_id(&take(&mut fields, "reviewer")?)?,
+                policy_epoch: PolicyEpoch::try_new(parse_decimal(&take(
+                    &mut fields,
+                    "expected_policy_epoch",
+                )?)?)
+                .map_err(|_| ApiError::bad("invalid_expected_policy_epoch"))?,
+                reason: take(&mut fields, "reason")?,
+            };
+            command
+                .proposed_event(principal, format)
+                .map_err(|_| ApiError::bad("invalid_review_dismissal"))?;
+            return Ok(Command::Dismiss(command));
+        }
         let candidate = CandidateBinding {
             merge_base: oid(&take(&mut fields, "merge_base")?, format)?,
             commit: oid(&take(&mut fields, "candidate_commit")?, format)?,
@@ -258,12 +305,13 @@ impl<'a> Request<'a> {
                     method,
                 })
             }
-            Operation::List(_) => Err(ApiError::bad("not_a_mutation")),
+            Operation::List(_) | Operation::Dismiss => Err(ApiError::bad("not_a_mutation")),
         }
     }
 }
 
 pub(super) enum Command {
+    Dismiss(DismissReviewCommand),
     Review(CandidateReviewCommand),
     RebaseReview(CandidateReviewCommand),
     Merge {
@@ -339,6 +387,108 @@ fn page(query: Option<&str>) -> Result<Page, ApiError> {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+    #[test]
+    fn dismissal_preserves_old_subject_and_requires_current_epoch_and_reviewer() {
+        let actor = PrincipalId::from_bytes([3; 16]);
+        let reviewer = PrincipalId::from_bytes([4; 16]);
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let body = format!(
+                "{}&reviewer={reviewer}&review_version=2&expected_policy_epoch=4&reason=Superseded",
+                hex_fields(format, b"refs/heads/topic-\xff", b"refs/heads/main")
+            );
+            let Command::Dismiss(command) = request(Operation::Dismiss)
+                .command(body.as_bytes(), format, actor)
+                .unwrap()
+            else {
+                panic!("dismissal")
+            };
+            assert_eq!(command.reviewer, reviewer);
+            assert_eq!(command.expected_version.get(), 2);
+            assert_eq!(command.subject.policy_epoch.get(), 1);
+            assert_eq!(command.policy_epoch.get(), 4);
+            assert!(command.candidate.is_some());
+            let source_only = body
+                .split('&')
+                .filter(|part| {
+                    !part.starts_with("merge_base=") && !part.starts_with("candidate_commit=")
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            let Command::Dismiss(command) = request(Operation::Dismiss)
+                .command(source_only.as_bytes(), format, actor)
+                .unwrap()
+            else {
+                panic!("dismissal")
+            };
+            assert!(command.candidate.is_none());
+            for field in [
+                "reviewer",
+                "review_version",
+                "expected_policy_epoch",
+                "reason",
+                "candidate_commit",
+            ] {
+                let bad = body
+                    .split('&')
+                    .filter(|part| !part.starts_with(&format!("{field}=")))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                assert!(
+                    request(Operation::Dismiss)
+                        .command(bad.as_bytes(), format, actor)
+                        .is_err(),
+                    "missing {field}"
+                );
+            }
+            for suffix in [
+                "&actor=injected",
+                "&principal=injected",
+                "&method=rebase",
+                "&expected_version=2",
+                "&bundle=bad",
+                "&reviewer=duplicate",
+            ] {
+                assert!(
+                    request(Operation::Dismiss)
+                        .command((body.clone() + suffix).as_bytes(), format, actor)
+                        .is_err()
+                );
+            }
+            assert!(
+                request(Operation::Dismiss)
+                    .command(
+                        body.replace("review_version=2", "review_version=0")
+                            .as_bytes(),
+                        format,
+                        actor
+                    )
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn dismissal_route_is_post_form_only_and_never_accepts_candidate_upload() {
+        for (method, content_type, allowed) in [
+            ("POST", "application/x-www-form-urlencoded", true),
+            ("POST", "multipart/form-data; boundary=test", false),
+            ("GET", "application/x-www-form-urlencoded", false),
+        ] {
+            let raw = format!(
+                "{method} /repo.git/api/v1/pulls/1/reviews/dismiss HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\nContent-Type: {content_type}\r\n\r\n"
+            );
+            let envelope = fgit_wire::smart_http::head::parse(raw.as_bytes(), Default::default())
+                .unwrap()
+                .unwrap();
+            let parsed = Request::parse(&envelope);
+            assert_eq!(parsed.is_ok(), allowed);
+            if allowed {
+                assert!(matches!(
+                    parsed.unwrap().unwrap().operation,
+                    Operation::Dismiss
+                ));
+            }
+        }
+    }
     fn fields() -> String {
         format!(
             "object_format=sha1&pull_request_version=1&policy_epoch=1&source_ref=refs%2Fheads%2Ftopic&target_ref=refs%2Fheads%2Fmain&source_tip={}&target_tip={}&merge_base={}&candidate_commit={}",

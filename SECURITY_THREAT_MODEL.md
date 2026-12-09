@@ -497,6 +497,16 @@ object envelopes (`VERIFY_SPEC.md` §12).
   themselves. The separate trusted-local MCP administration profile explicitly
   identifies its principal as operator asserted. Original-key terminal recovery
   preserves historical decisions without granting new publication authority.
+- administrator review dismissal retains the original reviewer and exact old
+  decision while recording the authenticated administrator separately. Current
+  canonical administrator membership and the submitted authorization epoch are
+  checked on every metadata publication attempt; a competing revocation forces
+  revalidation. No installed policy means no dismissal authority. Ordinary
+  reviewer grants and sponsored/canonically declared agents cannot publish the
+  administrator profile. Exact predecessor checks prevent dismissal of a newer
+  replacement vote; terminal recovery cannot retract a later approval. Inbox
+  activity is attributed to the administrator and retains all historical branch
+  disclosure requirements ([contract](docs/NORMATIVE_PROTOCOL_CONTRACTS.md#2031-administrator-dismissal-of-exact-native-reviews)).
 
 ### 7.5a Account takeover and interactive authentication lifecycle
 

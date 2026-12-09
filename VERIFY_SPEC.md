@@ -615,6 +615,16 @@ Event aggregates, projections, APIs, and merge queue test:
   restart, and authenticated HTTP/CLI/MCP adapters. Assigning an existing
   read-only principal must leave its mutation permission denied;
 - PR head/base/review/check invalidation;
+- administrator review dismissal preserves literal historical review codecs,
+  rejects malformed/new-stream/inactive predecessors and ordinary-command
+  bypasses, and binds old subject separately from current authorization epoch.
+  Exercise actual canonical administrator refusal and permitted twin, losing
+  CAS after administrator rotation and unrelated-publication retry, cancellation,
+  restart and original-key recovery, approval loss and later renewal, quorum
+  independence, stale/closed/deleted-source handling, retained snapshots and
+  administrator notification attribution. Transport parsers must reject actor
+  injection and ordinary review credentials. Prepared fixtures are not execution
+  evidence; report exact source and which native tests actually ran;
 - source-spanned review anchor exact/remapped/ambiguous/outdated behavior;
 - branch protection/CODEOWNERS/status/override basis;
 - merge queue synthetic head and target races;

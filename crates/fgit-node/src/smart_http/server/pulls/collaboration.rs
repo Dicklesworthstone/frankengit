@@ -70,9 +70,14 @@ pub(super) fn authenticate(
     raw_head: &[u8],
     profile: &Profile,
 ) -> Result<LoopbackReceiveSession, ApiError> {
+    let authorization = if matches!(request.operation, Operation::Dismiss) {
+        super::super::bearer_only(envelope.authorization())
+    } else {
+        envelope.authorization()
+    };
     let grant = profile
         .credentials
-        .authenticate(envelope.authorization())
+        .authenticate(authorization)
         .map_err(|error| ApiError::from_status(Status::from(error), false))?;
     if request.repository_route.as_bytes() != profile.route {
         return Err(ApiError::not_found());
@@ -80,6 +85,9 @@ pub(super) fn authenticate(
     let permitted = match request.operation {
         Operation::List(_) => grant.permits_reviews(false) || grant.permits_pull_feedback_read(),
         Operation::Review(_) => grant.permits_reviews(true),
+        Operation::Dismiss => {
+            profile.config.http_protection_admin_enabled() && grant.permits_protection(true)
+        }
         Operation::Merge => grant.permits_reviewed_merge(),
     };
     if !profile.allow_pulls() || !permitted {
@@ -189,6 +197,13 @@ pub(super) fn execute(
         super::super::require_ref_writes(authenticated, [&subject.target_ref])?;
     }
     let (tx, terminal) = match &command {
+        Command::Dismiss(command) => drive_request_while(
+            node,
+            &context,
+            node.admit_review_dismissal_durable_in(&context, session, command, Default::default()),
+            &mut live,
+        )
+        .map_err(admission_error)?,
         Command::RebaseReview(command) => drive_request_while(
             node,
             &context,

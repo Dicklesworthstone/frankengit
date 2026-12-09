@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Actual TCP requests, native candidate bundles and embedded authority. Review
 //! snapshots cannot bypass current votes or canonical mandatory protection.
+#[path = "review_merge_http/dismissal.rs"]
+mod dismissal;
 #[path = "review_merge_http/support.rs"]
 mod support;
 use support::*;
