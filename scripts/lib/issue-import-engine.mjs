@@ -3,6 +3,7 @@
 import { constants } from 'node:fs';
 import { open, lstat, mkdir, realpath, unlink } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { IssueClient, mutationRequest, natural, MAX_RECEIPT_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/issues.mjs';
 import { MilestoneClient, milestoneMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/milestones.mjs';
 import { DiscussionClient, discussionMutationRequest } from '../../crates/fgit-node/src/smart_http/server/browser/discussions.mjs';
@@ -40,7 +41,7 @@ const exact = (value, names) => value && typeof value === 'object' && !Array.isA
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 function options(raw, preparing) {
   const allowed = ['workdir', 'href', 'tenant', 'repository', 'tokenFile', 'timeoutMs', 'signal', 'onProgress',
-    ...(preparing ? ['captureFile', 'offset', 'maxRequestBytes'] : ['operation', 'confirm', 'retryUnresolved', 'maxMutations'])];
+    ...(preparing ? ['captureFile', 'offset', 'maxRequestBytes'] : ['operation', 'confirm', 'retryUnresolved', 'maxMutations', 'quotaPauseMs'])];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('destination_options');
   const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 }, discussion ? 'discussion' : 'issue');
   o.workdir = operatorPath(raw.workdir);
@@ -53,8 +54,24 @@ function options(raw, preparing) {
     o.retryUnresolved = raw.retryUnresolved ?? false;
     if (typeof o.retryUnresolved !== 'boolean' || (o.operation === 'status' && o.retryUnresolved)) fail('explicit_retry_only');
     o.maxMutations = natural(raw.maxMutations ?? 100, 'mutation limit', 1, 2200);
+    o.quotaPauseMs = natural(raw.quotaPauseMs ?? QUOTA_PAUSE_MS, 'quota pause', 1, QUOTA_PAUSE_MS);
   }
   return o;
+}
+// serve-http refuses a request over the principal's per-minute quota before admission, with
+// 429 and `Retry-After: 60`. Every step's status query counts, so once a resumed batch has
+// more committed steps than one window allows, failing on that 429 would end every run before
+// its first new step. A refusal that reached no mutation (a status query, or the outcome lookup
+// that opens a retry: operator state other than `submitted_unknown`) is therefore asked again
+// after one window, within this run's lifetime. A refused send is never repeated here.
+const QUOTA_PAUSE_MS = 60000;
+async function patiently(attempt, o, life) {
+  for (;;) {
+    try { return await attempt(); } catch (error) {
+      if (error?.status !== 429 || error.operator_state === 'submitted_unknown') throw error;
+      await sleep(o.quotaPauseMs, undefined, { signal: life.signal });
+    }
+  }
 }
 function lifetime(o) {
   const stop = new AbortController(), signal = o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal;
@@ -259,7 +276,7 @@ async function run(raw) {
       const retained = known ? decisionRecord(known, selected, index, requestDigest) : null;
       const invoke = selectedOperation => operation({ operation: selectedOperation, href: o.href, tenant: o.tenant,
         repository: o.repository, tokenFile: o.tokenFile, record, signal: life.signal, timeoutMs: o.timeoutMs });
-      let result = await invoke('status');
+      let result = await patiently(() => invoke('status'), o, life);
       if (retained && (result.state !== 'terminal_observed' || !encode(terminal(result.result)).equals(encode(retained.result)))) fail('terminal_observation_regressed');
       if (result.state !== 'terminal_observed') {
         if (o.operation === 'status' || (start && !o.retryUnresolved)) {
@@ -272,7 +289,7 @@ async function run(raw) {
         // to query once more and, only if still undecided, send those bytes.
         if (!start) await saveOperatorRecord(started, expectedStart, life.check);
         summary.mutation_calls++;
-        result = await invoke('retry');
+        result = await patiently(() => invoke('retry'), o, life);
       }
       if (result.state !== 'terminal_observed') { summary.stop_reason = 'unresolved_original_request'; break; }
       observedTerminal = { index, ...terminal(result.result) };

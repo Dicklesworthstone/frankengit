@@ -249,6 +249,17 @@ An original already attempted locally whose outcome remains unknown stops at
 that step by default. A transient lookup failure before any local dispatch
 marker does not strand the job: its exact presealed request remains available.
 
+Because every step's outcome is looked up again, a resumed batch spends one
+request per committed step before its first new one, and `serve-http` allows a
+principal 120 requests a minute. A 429 quota refusal is returned before
+admission with `Retry-After: 60`. When it answers an outcome lookup (a status
+query, or the lookup that opens a send), `run` waits one quota window and asks
+again, within its `--timeout-ms` lifetime. Without that, a plan with more than
+120 committed steps could never resume: each run would exhaust the window on
+lookups and stop before reaching new work. A 429 that answers the send itself
+is not repeated: that step stops as an attempted original, like any other
+unknown outcome, and needs `--retry-unresolved`.
+
 ```sh
 # Observe only; may retain validated local terminal observations, never sends.
 node scripts/import_github_issues.mjs status \

@@ -89,6 +89,47 @@ test('unobserved original requires explicit exact retry and retains its first ke
   assert.deepEqual(await readFile(f.file(0, 'request')), original); assert.equal(calls.length, 8);
 });
 
+test('a quota refusal of an outcome query waits one window and the batch continues', async t => {
+  // Outcome query 1 is step 0's status; 2 is the lookup that opens its send. Both only read.
+  let queries = 0; const refused = [];
+  const f = await fixture(t, { before: async (call, { send }) => {
+    if (!call.url.pathname.endsWith('/outcomes')) return false;
+    queries++;
+    if (queries === 1 || queries === 2 || queries === 4) {
+      refused.push(queries); send(call.reply, { error: 'quota' }, 429); return true;
+    }
+    return false;
+  } });
+  const result = await f.run({ quotaPauseMs: 5 });
+  assert.deepEqual(refused, [1, 2, 4]); assert.equal(result.complete, true); assert.equal(result.mutation_calls, 7);
+  const calls = mutations(f); assert.equal(calls.length, 7); assert.equal(new Set(calls.map(c => c.key)).size, 7);
+});
+
+test('a quota refusal of the send itself is never repeated without an explicit retry', async t => {
+  let refuse = true;
+  const f = await fixture(t, { before: async (call, { send }) => {
+    if (refuse && call.url.pathname.endsWith('/open')) { refuse = false; send(call.reply, { error: 'quota' }, 429); return true; }
+    return false;
+  } });
+  await assert.rejects(f.run({ quotaPauseMs: 5 }), error => error.status === 429);
+  assert.equal(mutations(f).length, 1);
+  const status = await f.run({ quotaPauseMs: 5 }); assert.equal(status.stop_reason, 'unresolved_original_request');
+  assert.equal(mutations(f).length, 1);
+  const retried = await f.run({ retryUnresolved: true, quotaPauseMs: 5 }); assert.equal(retried.complete, true);
+  const calls = mutations(f); assert.equal(calls[0].key, calls[1].key); assert.equal(calls[0].body, calls[1].body);
+});
+
+test('a quota pause is bounded by the run lifetime and the option is range-checked', async t => {
+  const f = await fixture(t, { before: async (call, { send }) => {
+    if (call.url.pathname.endsWith('/outcomes')) { send(call.reply, { error: 'quota' }, 429); return true; }
+    return false;
+  } });
+  const started = performance.now();
+  await assert.rejects(f.run({ quotaPauseMs: 60000, timeoutMs: 200 }));
+  assert.ok(performance.now() - started < 5000); assert.equal(mutations(f).length, 0);
+  await assert.rejects(f.run({ quotaPauseMs: 0 })); await assert.rejects(f.run({ quotaPauseMs: 60001 }));
+});
+
 test('canonical refusal halts the batch and remains refused after restart', async t => {
   let raced = false;
   const f = await fixture(t, { before: async (call, { rows }) => {
