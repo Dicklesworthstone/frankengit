@@ -6,7 +6,6 @@ node_modules
 .wrangler/
 .dev.vars
 .DS_Store
-# The site engine: its lock is seeded from the repository Cargo.lock by engine/build.sh,
-# and its output is built, not checked in.
-engine/Cargo.lock
+# The site engine's output is built by engine/build.sh, not checked in. (It builds in a staged
+# copy under its target directory, so no second Cargo.lock is ever written here.)
 engine/dist/
