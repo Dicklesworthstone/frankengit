@@ -3,6 +3,7 @@
 // routes, which carry no request quota). Every read uses a read-only credential, and every
 // page of a listing is pinned to the snapshot token of its first page, so one generation never
 // mixes two forge heads.
+import { createHash } from "node:crypto";
 
 export interface Forge {
   /** http://127.0.0.1:8092/<repository id>.git */
@@ -214,10 +215,13 @@ export interface Imported {
   body: string;
 }
 
+/** A GitHub issue, pull request or comment URL: the only imported text that becomes a link. */
+export const githubLink = (s: unknown): s is string =>
+  typeof s === "string" && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+(?:#[A-Za-z0-9_-]+)?$/.test(s);
+
 export function imported(body: string): Imported | undefined {
   const m = body.match(/^Imported GitHub snapshot: (\S+)\n[^\n]*\n\n(~{3,})json\n([\s\S]*?)\n\2[ \t]*(?:\n|$)\n?([\s\S]*)$/);
-  // The source is a GitHub issue, pull request or comment URL, and nothing else becomes a link.
-  if (!m || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+(?:#[A-Za-z0-9_-]+)?$/.test(m[1]!)) return undefined;
+  if (!m || !githubLink(m[1])) return undefined;
   let meta: Record<string, any> = {};
   try {
     meta = JSON.parse(m[3]!);
@@ -232,4 +236,84 @@ export function imported(body: string): Imported | undefined {
     stateReason: typeof meta.state_reason === "string" ? meta.state_reason : undefined,
     body: m[4] ?? "",
   };
+}
+
+/**
+ * What the GitHub pull request import records about each pull request, as comments on it
+ * (scripts/lib/github-pull-import-plan.mjs): the pull request itself, then its discussion
+ * comments, reviews and inline review comments. Each GitHub record is its JSON cut into parts of
+ * at most 32 KiB, one comment per part, under a header with the part number and the SHA-256 of
+ * the whole JSON. Like the issue block this is historical attribution text: a GitHub review is
+ * never a forge approval, and no record says anything about forge accounts.
+ */
+export type ObservationKind = "pull-metadata" | "discussion-comment" | "review" | "inline-review-comment";
+const KINDS: ReadonlySet<string> = new Set<ObservationKind>(["pull-metadata", "discussion-comment", "review", "inline-review-comment"]);
+
+export interface Observation {
+  kind: ObservationKind;
+  record: Record<string, unknown>;
+}
+
+const OBSERVATION = /^Imported GitHub ([a-z-]+)\. Historical attribution only; not native approval, authority or audit history\.\n([^\n]*)\n\n/;
+
+interface Part {
+  kind: ObservationKind;
+  id: string;
+  sha256: string;
+  part: number;
+  parts: number;
+  payload: string;
+}
+
+function observationPart(body: string): Part | undefined {
+  const m = OBSERVATION.exec(body);
+  if (!m || !KINDS.has(m[1]!)) return undefined;
+  let h: Record<string, unknown>;
+  try {
+    h = JSON.parse(m[2]!);
+  } catch {
+    return undefined;
+  }
+  if (h === null || typeof h !== "object") return undefined;
+  const { schema, kind, encoding, part, parts, sha256, source_id } = h;
+  if (schema !== "frankengit-imported-github-observation-v1" || kind !== m[1] || encoding !== "utf8-json-fragment") return undefined;
+  if (typeof part !== "number" || typeof parts !== "number" || !Number.isSafeInteger(part) || !Number.isSafeInteger(parts) || part < 1 || part > parts) return undefined;
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return undefined;
+  return { kind: kind as ObservationKind, id: String(source_id), sha256, part, parts, payload: body.slice(m[0].length) };
+}
+
+/**
+ * The import's records among one pull request's comments, by comment position: a record at the
+ * position of its first part, `null` at each later part, `undefined` at every other comment.
+ * Only comments by the importing principal count, and only a whole record whose JSON matches its
+ * SHA-256; a lone, partial or altered part stays an ordinary comment.
+ */
+export function observations(comments: readonly { actor: string; body: string }[], importer: string | undefined): (Observation | null | undefined)[] {
+  const out: (Observation | null | undefined)[] = comments.map(() => undefined);
+  if (!importer) return out;
+  const partAt = (i: number) => (comments[i]!.actor === importer ? observationPart(comments[i]!.body) : undefined);
+  for (let i = 0; i < comments.length; i++) {
+    const first = partAt(i);
+    if (!first || first.part !== 1 || first.parts > comments.length - i) continue;
+    const payloads = [first.payload];
+    for (let k = 2; k <= first.parts; k++) {
+      const p = partAt(i + k - 1);
+      if (!p || p.part !== k || p.parts !== first.parts || p.kind !== first.kind || p.id !== first.id || p.sha256 !== first.sha256) break;
+      payloads.push(p.payload);
+    }
+    if (payloads.length !== first.parts) continue;
+    const json = payloads.join("");
+    if (createHash("sha256").update(json, "utf8").digest("hex") !== first.sha256) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(json);
+    } catch {
+      continue;
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) continue;
+    out[i] = { kind: first.kind, record: record as Record<string, unknown> };
+    for (let k = 1; k < first.parts; k++) out[i + k] = null;
+    i += first.parts - 1;
+  }
+  return out;
 }

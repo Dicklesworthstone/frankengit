@@ -1,8 +1,13 @@
 // Unit tests for the generated-page viewer: record splitting with its size bound, abbreviated-id
-// resolution and linking, import provenance, and the bounded diff section. Run: bun test src/viewer
+// resolution and linking, import provenance (issue blocks and the pull import's records), and the
+// bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { observations, type PullComment, type PullHistory } from "./forge";
 import { type Commit, splitOn } from "./git";
-import { commitPage, diffSection, provenance, type Repo, resolveCommit } from "./pages";
+import { commitPage, diffSection, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
 import type { FileDiff } from "./render";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
@@ -116,6 +121,118 @@ describe("provenance", () => {
   test("a source that is not a GitHub issue or pull request URL is refused", () => {
     expect(provenance(repo([A], "importer"), "importer", block("javascript:alert(1)"))).toBeUndefined();
     expect(provenance(repo([A], "importer"), "importer", block("https://evil.example/o/demo/issues/7"))).toBeUndefined();
+  });
+});
+
+// The pull request import's encoding of one GitHub record as comments, as
+// scripts/lib/github-pull-import-plan.mjs writes it (parts() and observation()).
+const LEAD = "Historical attribution only; not native approval, authority or audit history.";
+function recordComments(kind: string, record: Record<string, unknown>, actor = "importer"): PullComment[] {
+  const json = JSON.stringify(record);
+  const bytes = Buffer.from(json);
+  const parts: string[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    let end = Math.min(at + 32 * 1024, bytes.length);
+    while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+    parts.push(bytes.subarray(at, end).toString("utf8"));
+    at = end;
+  }
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  return parts.map((payload, i) => {
+    const header = { schema: "frankengit-imported-github-observation-v1", capture_sha256: "0".repeat(64), repository: { id: "1", full_name: "o/demo" }, source_number: 9, kind, source_id: String(record.id), encoding: "utf8-json-fragment", sha256, part: i + 1, parts: parts.length };
+    return { version: i, actor, body: `Imported GitHub ${kind}. ${LEAD}\n${JSON.stringify(header)}\n\n${payload}` };
+  });
+}
+
+const META = {
+  id: "900",
+  number: 9,
+  html_url: "https://github.com/o/demo/pull/9",
+  user: { id: "1", login: "octo" },
+  created_at: "2026-03-04T05:06:07Z",
+  closed_at: "2026-03-05T05:06:07Z",
+  merged: false,
+  base: { ref: "main", sha: A },
+  head: { label: "octo:fix/thing", ref: "fix/thing", sha: B },
+};
+const remark = (id: string, login: string, created: string, body: string) => ({ id, html_url: `https://github.com/o/demo/pull/9#issuecomment-${id}`, user: { id: "2", login }, created_at: created, body });
+
+function pull(comments: PullComment[], openedBy = "importer"): PullHistory {
+  return {
+    pull: {
+      number: 9,
+      version: comments.length + 2,
+      state: "closed",
+      data: { source_ref: "refs/heads/import/github/pr-9/head", target_ref: "refs/heads/import/github/pr-9/base", source_tip: B, target_tip: A, title: "Fix the thing", body: "Original description" },
+      opened_by: openedBy,
+      merge: null,
+      labels: [],
+    },
+    comments: comments.map((c, i) => ({ ...c, version: i })),
+  };
+}
+
+describe("imported pull request records", () => {
+  test("a whole record by the importer is read, and its later parts are taken", () => {
+    // Over 32 KiB of multi-byte text, so parts end at a character boundary.
+    const long = remark("5", "reviewer", "2026-03-04T06:00:00Z", "é".repeat(40_000));
+    const comments = [...recordComments("pull-metadata", META), ...recordComments("discussion-comment", long)];
+    expect(comments.length).toBe(4);
+    const seen = observations(comments, "importer");
+    expect(seen[0]).toEqual({ kind: "pull-metadata", record: META });
+    expect(seen[1]).toEqual({ kind: "discussion-comment", record: long });
+    expect(seen.slice(2)).toEqual([null, null]);
+  });
+  test("someone else's copy, an altered part, a missing part and an unknown kind stay ordinary comments", () => {
+    expect(observations(recordComments("pull-metadata", META, "someone-else"), "importer")).toEqual([undefined]);
+    expect(observations(recordComments("pull-metadata", META), undefined)).toEqual([undefined]);
+    const altered = recordComments("pull-metadata", META);
+    altered[0]!.body = altered[0]!.body.replace('"octo"', '"admin"');
+    expect(observations(altered, "importer")).toEqual([undefined]);
+    const split = recordComments("discussion-comment", remark("5", "reviewer", "2026-03-04T06:00:00Z", "x".repeat(70_000)));
+    expect(split.length).toBe(3);
+    expect(observations([split[0]!, split[2]!], "importer")).toEqual([undefined, undefined]);
+    expect(observations(split.slice(0, 2), "importer")).toEqual([undefined, undefined]);
+    expect(observations(recordComments("issue-event", META), "importer")).toEqual([undefined]);
+  });
+  test("the viewer reads what the importer writes", () => {
+    const source = readFileSync(resolve(import.meta.dir, "../../../scripts/lib/github-pull-import-plan.mjs"), "utf8");
+    expect(source).toContain("const body=`Imported GitHub ${kind}. " + LEAD + "\\n${JSON.stringify(header)}\\n\\n${payload}`;");
+    expect(source).toContain("schema:'frankengit-imported-github-observation-v1'");
+    expect(source).toContain("encoding:'utf8-json-fragment'");
+    expect(source).toContain("Math.min(at+32*1024,bytes.length)");
+  });
+});
+
+describe("pullPage", () => {
+  const r = repo([A, B], "importer");
+  const comments = [
+    ...recordComments("pull-metadata", META),
+    ...recordComments("discussion-comment", remark("6", "reviewer", "2026-03-04T08:00:00Z", "Second remark")),
+    ...recordComments("discussion-comment", remark("5", "octo", "2026-03-04T07:00:00Z", "First remark")),
+    ...recordComments("review", { id: "7", html_url: "https://github.com/o/demo/pull/9#pullrequestreview-7", user: { login: "maintainer" }, state: "CHANGES_REQUESTED", submitted_at: "2026-03-04T07:30:00Z", body: "" }),
+    { version: 0, actor: "forge-user", body: "A note written on the forge after the import" },
+  ];
+  test("an imported pull request shows its GitHub authors, branches and comments in order, and no import JSON", () => {
+    const html = pullPage(r, pull(comments), [], undefined).html;
+    expect(html).toContain(`<span class="who">octo</span> wants to merge into <code>main</code> from <code>octo:fix/thing</code>`);
+    expect(html).not.toContain("principal importe");
+    expect(html).not.toContain("frankengit-imported-github-observation-v1");
+    const order = ["Original description", "First remark", "reviewed on GitHub: changes requested", "Second remark", "A note written on the forge"].map((s) => html.indexOf(s));
+    expect(order.every((at) => at >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(html).toContain(`href="https://github.com/o/demo/pull/9#issuecomment-5"`);
+    expect(html).toContain("the forge branch <code>import/github/pr-9/head</code>, based on <code>import/github/pr-9/base</code>");
+    expect(pullCommentCount(r, pull(comments))).toBe(4);
+    expect(pullImport(r, pull(comments))?.prov).toMatchObject({ login: "octo", createdAt: META.created_at, closedAt: META.closed_at, body: "Original description" });
+  });
+  test("on a pull request someone else opened, the importer's records are not attribution", () => {
+    const h = pull(comments, "someone-else");
+    expect(pullImport(r, h)).toBeUndefined();
+    expect(pullCommentCount(r, h)).toBe(comments.length);
+    const html = pullPage(r, h, [], undefined).html;
+    expect(html).toContain("principal someone-");
+    expect(html).not.toContain("wants to merge into <code>main</code>");
   });
 });
 
