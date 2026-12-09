@@ -2,9 +2,15 @@
 use super::{MAX_JOB_BYTES, ObservationRefusal, checkpoint, commitment, valid_job};
 use crate::Commitment;
 use crate::workflow::{
-    JobOutcome, JobReport, MAX_JOBS, MAX_STEPS, StepObservation, StepOutcome, StepReport,
-    StepShell, WorkerFailure, WorkflowLimits, WorkflowReport, shell_fields,
+    JobOutcome, JobReport, MAX_JOBS, MAX_STEPS, StepObservation, StepOutcome,
+    StepOutputObservation, StepReport, StepShell, WorkerFailure, WorkflowLimits, WorkflowReport,
+    shell_fields,
 };
+use fgit_schema::workflow::outputs::{
+    MAX_OUTPUT_BYTES, MAX_OUTPUT_ENTRIES, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUT_VALUE_BYTES,
+    OutputValues, valid_output_identifier,
+};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, ObservationRefusal>;
@@ -23,6 +29,7 @@ pub(super) fn report(
         live,
         per_step_shells: false,
         step_failure_policy: false,
+        output_values: false,
     };
     input.literal(br#"{"schema_version":"#)?;
     match input.number()? {
@@ -31,6 +38,11 @@ pub(super) fn report(
         3 => {
             input.per_step_shells = true;
             input.step_failure_policy = true;
+        }
+        4 => {
+            input.per_step_shells = true;
+            input.step_failure_policy = true;
+            input.output_values = true;
         }
         _ => return Err(BAD),
     }
@@ -94,8 +106,11 @@ pub(super) fn report(
     };
     if input.position != bytes.len()
         || report.succeeded() != succeeded
-        || report.has_continue_on_error() != input.step_failure_policy
-        || (!input.step_failure_policy && report.has_step_shells() != input.per_step_shells)
+        || report.has_output_values() != input.output_values
+        || (!input.output_values
+            && (report.has_continue_on_error() != input.step_failure_policy
+                || (!input.step_failure_policy
+                    && report.has_step_shells() != input.per_step_shells)))
     {
         return Err(BAD);
     }
@@ -108,6 +123,7 @@ struct Json<'a> {
     live: &'a dyn Fn() -> bool,
     per_step_shells: bool,
     step_failure_policy: bool,
+    output_values: bool,
 }
 impl Json<'_> {
     fn peek(&self) -> Option<u8> {
@@ -305,6 +321,7 @@ impl Json<'_> {
         };
         self.literal(b",\"steps\":[")?;
         let mut steps: Vec<StepReport> = Vec::new();
+        let mut step_ids = BTreeSet::new();
         if self.peek() != Some(b']') {
             loop {
                 checkpoint(self.live)?;
@@ -313,6 +330,11 @@ impl Json<'_> {
                 }
                 *steps_left -= 1;
                 let step = self.step(limits, remaining)?;
+                if let Some(id) = &step.id
+                    && !step_ids.insert(id.clone())
+                {
+                    return Err(BAD);
+                }
                 if steps
                     .last()
                     .is_some_and(|previous| previous.index >= step.index)
@@ -344,6 +366,22 @@ impl Json<'_> {
                 retain_workspace,
             })
         };
+        let output_values = if self.output_values {
+            self.literal(b",\"output_values\":")?;
+            if self.peek() == Some(b'n') {
+                self.literal(b"null")?;
+                None
+            } else {
+                let values = self.values(*remaining)?;
+                *remaining = remaining.checked_sub(values.decoded_bytes()).ok_or(BAD)?;
+                if outcome != JobOutcome::Succeeded && !values.is_empty() {
+                    return Err(BAD);
+                }
+                Some(values)
+            }
+        } else {
+            None
+        };
         self.literal(b"}")?;
         if outcome == JobOutcome::Succeeded
             && (failure.is_some()
@@ -358,6 +396,7 @@ impl Json<'_> {
             outcome,
             steps,
             failure,
+            output_values,
         })
     }
     fn step(&mut self, limits: WorkflowLimits, remaining: &mut usize) -> Result<StepReport> {
@@ -405,6 +444,41 @@ impl Json<'_> {
         let output_complete = self.boolean()?;
         self.literal(b",\"workspace_retained\":")?;
         let retain_workspace = self.boolean()?;
+        let (id, outputs) = if self.output_values {
+            self.literal(b",\"step_id\":")?;
+            let id = self.optional_text(MAX_OUTPUT_NAME_BYTES)?;
+            if id.as_deref().is_some_and(|id| !valid_output_identifier(id)) {
+                return Err(BAD);
+            }
+            self.literal(b",\"output_values\":")?;
+            let outputs = if self.peek() == Some(b'n') {
+                self.literal(b"null")?;
+                None
+            } else {
+                self.literal(b"{\"captured_bytes\":")?;
+                let captured_bytes = self.size()?;
+                if captured_bytes > MAX_OUTPUT_BYTES || captured_bytes > *remaining {
+                    return Err(BAD);
+                }
+                self.literal(b",\"values\":")?;
+                let values = self.values(captured_bytes)?;
+                self.literal(b"}")?;
+                if outcome != StepOutcome::Succeeded && !values.is_empty() {
+                    return Err(BAD);
+                }
+                *remaining -= captured_bytes;
+                Some(StepOutputObservation {
+                    values,
+                    captured_bytes,
+                })
+            };
+            if id.is_some() != outputs.is_some() {
+                return Err(BAD);
+            }
+            (id, outputs)
+        } else {
+            (None, None)
+        };
         self.literal(b"}")?;
         if outcome == StepOutcome::Succeeded
             && (exit_code != Some(0) || !output_complete || retain_workspace)
@@ -412,6 +486,8 @@ impl Json<'_> {
             return Err(BAD);
         }
         let step = StepReport {
+            id,
+            outputs,
             index,
             name,
             script,
@@ -434,6 +510,47 @@ impl Json<'_> {
             return Err(BAD);
         }
         Ok(step)
+    }
+
+    /// Values are literal UTF-8 carried as canonical lowercase hex. Charge the
+    /// local map budget before growth; callers separately charge raw capture or
+    /// exported copies to the same cumulative run-output allowance as logs.
+    fn values(&mut self, maximum: usize) -> Result<OutputValues> {
+        self.literal(b"[")?;
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut remaining = maximum.min(MAX_OUTPUT_BYTES);
+        if self.peek() != Some(b']') {
+            loop {
+                checkpoint(self.live)?;
+                if entries.len() == MAX_OUTPUT_ENTRIES {
+                    return Err(BAD);
+                }
+                self.literal(b"{\"name\":")?;
+                let name = self.text(MAX_OUTPUT_NAME_BYTES)?;
+                if !valid_output_identifier(&name)
+                    || entries
+                        .last()
+                        .is_some_and(|(previous, _)| previous >= &name)
+                {
+                    return Err(BAD);
+                }
+                remaining = remaining.checked_sub(name.len()).ok_or(BAD)?;
+                self.literal(b",\"value_hex\":")?;
+                let value = String::from_utf8(self.output(MAX_OUTPUT_VALUE_BYTES, &mut remaining)?)
+                    .map_err(|_| BAD)?;
+                self.literal(b"}")?;
+                entries
+                    .try_reserve(1)
+                    .map_err(|_| ObservationRefusal::AllocationFailed)?;
+                entries.push((name, value));
+                if self.peek() == Some(b']') {
+                    break;
+                }
+                self.literal(b",")?;
+            }
+        }
+        self.literal(b"]")?;
+        OutputValues::new(entries).map_err(|_| BAD)
     }
 
     fn shell(&mut self) -> Result<Option<StepShell>> {

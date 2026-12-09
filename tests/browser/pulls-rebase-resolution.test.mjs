@@ -19,8 +19,8 @@ const hash = (algorithm, kind, bytes) => createHash(algorithm).update(`${kind} $
 const nativeBlob = (algorithm, bytes, mode = 0o100644) => ({ mode, oid: hash(algorithm, 'blob', bytes) });
 const binary = new Uint8Array([0, 255, 13, 10, 60, 115, 99, 114, 105, 112, 116, 62]);
 
-function resolutionSample(algorithm = 'sha1') {
-  const value = sample(algorithm), original = value.metadata.steps[0].original;
+function resolutionSample(algorithm = 'sha1', mergeProfile = undefined) {
+  const value = sample(algorithm, mergeProfile), original = value.metadata.steps[0].original;
   const row = (path_hex, kind = 'content') => ({ path_hex, kind, base: null,
     ours: nativeBlob(algorithm, Buffer.from('target conflict\n')),
     theirs: nativeBlob(algorithm, Buffer.from('original conflict\n')) });
@@ -99,7 +99,7 @@ async function connected(value, dispatch = null, cryptoImpl = webcrypto) {
     throw new Error(`Unexpected browser request ${url}`);
   }), cryptoImpl });
   await client.connect(token); await client.list();
-  await client.prepareRebaseAndInspect(1, value.selected, { ...metadata, upstream: value.fields.merge_base });
+  await client.prepareRebaseAndInspect(1, value.selected, { ...metadata, upstream: value.fields.merge_base, merge_profile: value.command.merge_profile });
   return { client, calls };
 }
 async function noAuthority(client) {
@@ -108,8 +108,38 @@ async function noAuthority(client) {
   await assert.rejects(client.stageMerge([reviewer]));
 }
 
-for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: successive conflicts retain original recipes and head until complete inspection permits explicit review and merge`, async () => {
-  const value = resolutionSample(algorithm), inspection = deferred(); let inspecting = false;
+test('a conflict or resolved response cannot silently switch the requested file matching profile', async () => {
+  for (const phase of ['conflict', 'resolution']) {
+    const value = resolutionSample('sha1', 'exact-renames-v1');
+    if (phase === 'conflict') {
+      delete value.first.merge_profile;
+      await assert.rejects(connected(value), /explicit inputs/);
+    } else {
+      const { client, calls } = await connected(value);
+      value.second.merge_profile = 'path-merge-v1';
+      await assert.rejects(client.resolveAndInspect(value.initialChoices), /explicit inputs/);
+      await noAuthority(client);
+      assert.equal(calls.some(call => call.path.endsWith('/inspect-rebase')), false);
+      client.disconnect();
+    }
+  }
+});
+
+test('changing rebase file matching discards accumulated conflict recipes while preserving the selected PR', async () => {
+  const value = resolutionSample(), h = await mounted(value);
+  select(h.controls()[0], 'theirs'); h.submit('resolution');
+  await until(() => h.client.conflict?.stopped_commit === value.fields.source_tip && !h.node('resolve-candidate').disabled);
+  const source = h.node('source-tip').value, target = h.node('target-tip').value;
+  select(h.node('rebase-merge-profile'), 'exact-renames-v1');
+  assert.equal(h.client.conflict, null); assert.equal(h.client.candidate, null);
+  assert.equal(h.node('resolution-paths').textContent, '');
+  assert.equal(h.node('source-tip').value, source); assert.equal(h.node('target-tip').value, target);
+  assert.equal(h.node('prepare-candidate').disabled, false);
+  h.disconnect();
+});
+
+for (const algorithm of ['sha1', 'sha256']) for (const mergeProfile of [undefined, 'path-merge-v1', 'exact-renames-v1']) test(`${algorithm}/${mergeProfile ?? 'legacy'}: successive conflicts retain original recipes and head until complete inspection permits explicit review and merge`, async () => {
+  const value = resolutionSample(algorithm, mergeProfile), inspection = deferred(); let inspecting = false;
   const { client, calls } = await connected(value, call => {
     if (call.path.endsWith('/inspect-rebase') && !inspecting) { inspecting = true; return inspection.promise; }
     return null;
@@ -122,6 +152,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: successive confl
   assert.equal(firstRequest.form.get('expected_head'), value.first.snapshot_token);
   assert.deepEqual(firstRequest.form.getAll('resolution'), [`${value.first.stopped_commit}:${value.initialChoices[0].path_hex}:theirs`]);
   assert.equal(firstRequest.form.get('profile'), 'path-v1'); assert.equal(firstRequest.form.get('upstream'), value.fields.merge_base);
+  assert.equal(firstRequest.form.get('merge_profile'), mergeProfile ?? null);
   for (const forbidden of ['method', 'author', 'message', 'principal']) assert.equal(firstRequest.form.has(forbidden), false);
 
   const completing = client.resolveAndInspect(value.finalChoices);
@@ -130,6 +161,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: successive confl
   const request = await decoded(calls.filter(call => call.path.endsWith('/resolve-rebase')).at(-1));
   assert.equal(request.form.get('expected_head'), value.first.snapshot_token);
   assert.equal(request.form.get('pull_request_version'), '1'); assert.equal(request.form.get('source_tip'), value.fields.source_tip);
+  assert.equal(request.form.get('merge_profile'), mergeProfile ?? null);
   assert.deepEqual(request.form.getAll('resolution'), [
     `${value.first.stopped_commit}:${value.initialChoices[0].path_hex}:theirs`,
     `${value.fields.source_tip}:${hex('empty')}:file:100644:file_0`, `${value.fields.source_tip}:ff:file:100755:file_1`,
@@ -138,6 +170,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: successive confl
   assert.deepEqual(request.parts.get('file_1'), binary);
   assert.equal([...request.parts.keys()].length, 3);
   assert.ok(calls.every(call => !call.headers['Idempotency-Key']));
+  assert.equal((await calls.find(call => call.path.endsWith('/inspect-rebase')).body.text()).includes('merge_profile'), false);
   inspection.resolve(json(value.inspection)); const result = await completing;
   assert.equal(result.inspection.commit_count, 2); assert.equal(client.conflict, null);
   assert.equal(client.candidate.method, 'rebase'); assert.equal(client.pending, null);
@@ -151,7 +184,10 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: successive confl
   assert.equal((await client.send()).outcome, 'committed');
   const writes = calls.filter(call => call.headers['Idempotency-Key']);
   assert.equal(writes.length, 2);
-  for (const call of writes) assert.match(await call.body.text(), /method=rebase/);
+  for (const call of writes) {
+    const body = await call.body.text(); assert.match(body, /method=rebase/);
+    assert.equal(body.includes('merge_profile'), false);
+  }
   client.disconnect();
 });
 
@@ -379,12 +415,13 @@ async function mounted(value, dispatch = null) {
   await ui.client.connect(token); await ui.loadPr(1);
   select(node('candidate-method'), 'rebase'); node('policy-epoch').value = '1'; node('committer').value = metadata.committer;
   node('timestamp').value = String(metadata.timestamp); node('rebase-upstream').value = value.fields.merge_base;
+  if (value.command.merge_profile !== undefined) select(node('rebase-merge-profile'), value.command.merge_profile);
   submit('prepare'); await until(() => ui.client.conflict && !node('resolve-candidate').disabled);
   return { ...ui, doc, node, submit, calls, controls: () => widgets(node('resolution-paths')) };
 }
 
-for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: page renders original and accumulated parent labels and retains recipes between successive conflict editors`, async () => {
-  const value = resolutionSample(algorithm), h = await mounted(value);
+for (const algorithm of ['sha1', 'sha256']) for (const mergeProfile of [undefined, 'exact-renames-v1']) test(`${algorithm}/${mergeProfile ?? 'legacy'}: page renders original and accumulated parent labels and retains recipes between successive conflict editors`, async () => {
+  const value = resolutionSample(algorithm, mergeProfile), h = await mounted(value);
   assert.equal(h.node('resolution').hidden, false);
   assert.match(h.node('candidate').textContent, new RegExp('Stopped at original commit ' + value.first.stopped_commit));
   for (const label of ['Original parent', 'Current rebased parent', 'Original commit']) assert.ok(h.node('resolution-paths').textContent.includes(label));
@@ -406,10 +443,13 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: page renders ori
   assert.equal(h.node('merge-heading').textContent, 'Reviewed rebase');
   assert.equal(h.calls.filter(call => call.path.endsWith('/resolve-rebase')).length, 2);
   assert.equal(h.calls.filter(call => call.path.endsWith('/inspect-rebase')).length, 1);
+  for (const call of h.calls.filter(call => /\/(?:prepare|resolve)-rebase$/.test(call.path))) {
+    assert.equal((await decoded(call)).form.get('merge_profile'), mergeProfile ?? null);
+  }
   assert.ok(h.calls.every(call => !call.headers['Idempotency-Key'])); h.disconnect();
 });
 
-for (const change of ['editor', 'file', 'metadata', 'disconnect']) test(`${change} changes during an asynchronous file read cannot submit stale PR rebase choices`, async () => {
+for (const change of ['editor', 'file', 'metadata', 'profile', 'disconnect']) test(`${change} changes during an asynchronous file read cannot submit stale PR rebase choices`, async () => {
   const value = resolutionSample(), h = await mounted(value), waiting = deferred(); let reading = false;
   const [choice, mode, source, content, upload] = h.controls();
   select(choice, 'file'); select(mode, '100755'); select(source, 'upload');
@@ -418,13 +458,14 @@ for (const change of ['editor', 'file', 'metadata', 'disconnect']) test(`${chang
   if (change === 'editor') { content.value = 'changed'; content.dispatchEvent(new Event('input')); }
   if (change === 'file') { upload.files = [bytesFile(new Uint8Array([7]))]; upload.dispatchEvent(new Event('change')); }
   if (change === 'metadata') { h.node('timestamp').value = '99'; h.node('prepare').dispatchEvent(new Event('input')); }
+  if (change === 'profile') select(h.node('rebase-merge-profile'), 'exact-renames-v1');
   if (change === 'disconnect') h.disconnect();
   waiting.resolve(binary.slice().buffer);
   await until(() => change === 'disconnect' ? !h.client.connected : /changed|superseded/i.test(h.node('status').textContent));
   await new Promise(setImmediate);
   assert.equal(h.calls.some(call => call.path.endsWith('/resolve-rebase')), false);
   assert.equal(h.client.candidate, null); assert.equal(h.client.pending, null);
-  if (change === 'metadata' || change === 'disconnect') assert.equal(h.client.conflict, null);
+  if (change === 'metadata' || change === 'profile' || change === 'disconnect') assert.equal(h.client.conflict, null);
   if (change === 'disconnect') assert.equal(h.node('resolution-paths').textContent, ''); h.disconnect();
 });
 

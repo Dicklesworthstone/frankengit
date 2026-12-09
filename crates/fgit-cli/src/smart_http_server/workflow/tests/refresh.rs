@@ -174,7 +174,12 @@ fn refresh_switches_in_literal_merge_metadata_grant_no_metadata_authority() {
         let config = parse_server(&arguments).unwrap().workflow_service.unwrap();
         assert!(config.queue_refresh_principal().is_none());
         assert_eq!(
-            config.merge_candidate().unwrap().metadata().message,
+            config
+                .merge_candidate()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             literal.as_bytes()
         );
     }

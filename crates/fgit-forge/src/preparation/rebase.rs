@@ -7,6 +7,7 @@ use super::{
 };
 
 pub mod resolutions;
+use super::replay::ReplayProfile;
 use resolutions::{RebaseResolvedStep, ResolvedRebasePreparation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,8 +143,31 @@ pub fn prepare_rebase<S: RebaseObjectSource>(
     committer: &RebaseCommitter,
     limits: PreparationLimits,
 ) -> Result<RebasePreparation, RebaseError> {
-    resolutions::prepare_resolved_rebase(source, format, request, committer, limits, &[])
-        .map(|resolved| resolved.preparation)
+    prepare_rebase_with_profile(
+        source,
+        format,
+        request,
+        committer,
+        limits,
+        ReplayProfile::PathMergeV1,
+    )
+}
+
+/// Replay the complete linear suffix with one explicitly selected merge
+/// profile. Exact moves and generated parent dependencies are tracked at every
+/// step, within the same cumulative tree/content/output work budget.
+pub fn prepare_rebase_with_profile<S: RebaseObjectSource>(
+    source: &S,
+    format: GitHashAlgorithm,
+    request: RebaseRequest,
+    committer: &RebaseCommitter,
+    limits: PreparationLimits,
+    profile: ReplayProfile,
+) -> Result<RebasePreparation, RebaseError> {
+    resolutions::prepare_resolved_rebase_with_profile(
+        source, format, request, committer, limits, &[], profile,
+    )
+    .map(|resolved| resolved.preparation)
 }
 
 fn prepare_rebase_inner<S: RebaseObjectSource>(
@@ -153,6 +177,7 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
     committer: &RebaseCommitter,
     limits: PreparationLimits,
     mut choices: BTreeMap<GitOid, &[resolution::ConflictResolution]>,
+    profile: ReplayProfile,
 ) -> Result<ResolvedRebasePreparation, RebaseError> {
     limits.validate()?;
     committer.validate()?;
@@ -213,7 +238,22 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
     for (original, input) in suffix.into_iter().rev() {
         source.checkpoint()?;
         let parent_tree = history.read(input.parents[0])?.tree;
-        let result = planner.directory(Some(parent_tree), tree, input.tree, &[], 0, false)?;
+        // Earlier objects remain dependencies of rewritten parent commits,
+        // even when the next step no longer uses their old paths or bytes.
+        let mut retained = BTreeSet::new();
+        if profile == ReplayProfile::ExactRenamesV1 {
+            for id in planner.objects.keys() {
+                source.checkpoint()?;
+                retained.insert(*id);
+            }
+        }
+        let result = profile.merge_trees(
+            &mut planner,
+            Some(parent_tree),
+            tree,
+            input.tree,
+            &retained,
+        )?;
         source.checkpoint()?;
         let merged = if planner.conflicts.is_empty() {
             if choices.remove(&original).is_some() {
@@ -222,16 +262,11 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
                     error: resolution::ResolutionError::NoConflicts,
                 });
             }
-            result.ok_or(PreparationError::InvalidTree)?
+            result.tree.ok_or(PreparationError::InvalidTree)?
         } else if let Some(resolutions) = choices.remove(&original) {
-            let (resolved_tree, paths) = resolution::resolve_discovered_conflicts(
-                &mut planner,
-                Some(parent_tree),
-                tree,
-                input.tree,
-                resolutions,
-            )
-            .map_err(|error| RebaseError::Resolution { original, error })?;
+            let (resolved_tree, paths) = result
+                .resolve(&mut planner, resolutions, &retained)
+                .map_err(|error| RebaseError::Resolution { original, error })?;
             resolved_steps.push(RebaseResolvedStep { original, paths });
             resolved_tree
         } else {

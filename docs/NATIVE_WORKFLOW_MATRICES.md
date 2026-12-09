@@ -82,6 +82,14 @@ that join. Existing success, failure and always conditions consume the complete
 set of terminal dependency outcomes. Ordinary matrix failure remains failure;
 cancellation and unresolved containment retain their existing stop rules.
 
+## Selecting steps for a variant
+
+Use `if: matrix.mode == 'release'` on a step to run it only in variants whose
+`mode` value is exactly `release`. A static axis or an included value can be
+compared in this way. Every selected row must bind the referenced name. The
+[workflow conditions](NATIVE_WORKFLOW_CONDITIONS.md#selecting-steps-within-a-matrix)
+guide shows the full syntax and how to combine it with status checks.
+
 ## Literal inputs, not executable interpolation
 
 Only a complete scalar `${{ matrix.name }}` in job or step `env` values, step

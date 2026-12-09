@@ -7,6 +7,7 @@
 //! There is no cross-directory reservation or distributed scheduling claim.
 
 mod codec;
+mod context;
 mod control;
 mod definition;
 mod recovery;
@@ -35,6 +36,10 @@ use crate::{AuthorityBoundTaskProjectionSnapshot, LogicalTime};
 pub const PROFILE: &str = "native-single-task-journal-v1";
 pub const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
+/// Aggregate native context transport, including lineage evidence and excerpts.
+pub const MAX_CLAIM_CONTEXT_BYTES: usize = 64 * 1024;
+/// Maximum retained packets in one original native request.
+pub const MAX_CLAIM_CONTEXT_PACKETS: usize = 8;
 pub const MAX_JOURNAL_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_JOURNAL_ENTRIES: u64 = 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 32 * 1024;

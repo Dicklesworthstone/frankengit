@@ -3,7 +3,9 @@
 //! the existing native watcher. No remote request can configure this service.
 
 use super::super::super::validate_inputs;
-pub use super::pull_request_merge::PullRequestMergeWatchConfig;
+pub use super::pull_request_merge::{
+    PullRequestMergeWatchConfig, PullRequestRebaseWatchPreparation,
+};
 pub use super::queue_landing::TrustedQueueLanding;
 pub use super::queue_refresh::{QueueRefreshMode, TrustedQueueRefresh};
 use super::{
@@ -125,8 +127,10 @@ impl WorkflowWatchConfig {
         self
     }
 
-    /// Use the settled branch events to resume ordered execution on a plain
-    /// branch. Check publication remains current-tip unless the operator also
+    /// Use settled branch events to resume ordered execution on a plain
+    /// branch, one explicit PR source head, or an automatic PR collection.
+    /// Check publication remains
+    /// current-tip unless the operator also
     /// selects [`Self::with_ancestor_checks`].
     #[must_use]
     pub const fn with_ordered_branch_updates(mut self) -> Self {
@@ -138,7 +142,7 @@ impl WorkflowWatchConfig {
     /// branch advances. Each check must prove the executed commit is still an
     /// ancestor at admission. The first publisher binds this source policy to
     /// the custody scope permanently; existing exact-tip scopes cannot switch.
-    /// [`Self::validate`] requires ordered plain-branch mode and a publisher.
+    /// [`Self::validate`] requires ordered branch/PR source mode and a publisher.
     #[must_use]
     pub const fn with_ancestor_checks(mut self) -> Self {
         self.ancestor_checks = true;
@@ -201,7 +205,7 @@ impl WorkflowWatchConfig {
     }
 
     /// Follow the current head of one canonical queue bound to `reference`,
-    /// which is the fixed target branch in this mode. A two-parent candidate
+    /// which is the fixed target branch in this mode. An explicit candidate
     /// configuration is mandatory before this service can start. Queue changes
     /// do not change its permanent custody scope or grant target publication.
     pub fn with_merge_queue(mut self, number: u64) -> io::Result<Self> {
@@ -212,13 +216,6 @@ impl WorkflowWatchConfig {
         {
             return Err(invalid(
                 "workflow service requires a branch and positive queue number and excludes a PR selector",
-            ));
-        }
-        if self.merge_candidate.as_ref().is_some_and(|merge| {
-            merge.style() != fgit_forge::preparation::MergeCommitStyle::TwoParent
-        }) {
-            return Err(invalid(
-                "queue workflow service requires two-parent candidates",
             ));
         }
         self.merge_queue = Some(number);
@@ -275,6 +272,16 @@ impl WorkflowWatchConfig {
     /// acquiring custody or admitting execution. Call after composing operator
     /// options; this final check also guards infallible publisher selection.
     pub fn validate(&self) -> io::Result<()> {
+        if self
+            .merge_candidate
+            .as_ref()
+            .and_then(PullRequestMergeWatchConfig::rebase)
+            .is_some_and(|rebase| rebase.upstream.algorithm() != self.format)
+        {
+            return Err(invalid(
+                "rebase upstream uses a different repository object format",
+            ));
+        }
         if self.ancestor_checks && (!self.ordered_branch_updates || self.publisher.is_none()) {
             return Err(invalid(
                 "ancestor check publication requires ordered branch updates and a check publisher",
@@ -282,12 +289,12 @@ impl WorkflowWatchConfig {
         }
         if self.ordered_branch_updates
             && (!self.reference.as_bytes().starts_with(b"refs/heads/")
-                || self.pull_request.is_some()
-                || self.pull_requests.is_some()
                 || self.merge_queue.is_some()
                 || self.merge_candidate.is_some())
         {
-            return Err(invalid("ordered workflow service requires a plain branch"));
+            return Err(invalid(
+                "ordered workflow service requires branch or PR source-head execution",
+            ));
         }
         if self.pull_requests.is_some()
             && let Some(merge) = &self.merge_candidate
@@ -376,6 +383,12 @@ impl WorkflowWatchConfig {
     #[must_use]
     pub const fn attempt_timeout(&self) -> Duration {
         self.attempt_timeout.duration()
+    }
+    /// Native execution caps. The enclosing attempt deadline and cancellation
+    /// remain independent and can stop a run before these ceilings are reached.
+    #[must_use]
+    pub const fn limits(&self) -> WorkflowLimits {
+        self.limits
     }
     #[must_use]
     pub const fn publisher(&self) -> Option<PrincipalId> {
@@ -849,15 +862,18 @@ fn attempt(
                     .await
                 }
                 (Some(number), None, None) => {
-                    node.poll_trusted_pull_request_workflows_in(
+                    node.poll_selected_workflows_in(
                         request,
                         &config.reference,
-                        number,
                         &config.directory,
                         &config.run_parent,
                         &config.inputs,
                         config.limits,
                         config.artifacts.as_ref(),
+                        Some(number),
+                        None,
+                        None,
+                        config.ordered_branch_updates,
                     )
                     .await
                 }
@@ -1219,6 +1235,9 @@ impl Custody {
             config.merge_candidate.as_ref(),
         )
         .map_err(custody)?;
+        if let Some(merge) = &config.merge_candidate {
+            merge.validate_for_node(node).map_err(custody)?;
+        }
         check_directory(&config.run_parent).map_err(custody)?;
         let parent_metadata = fs::symlink_metadata(&config.run_parent)
             .map_err(|error| WorkflowWatchError::Custody(error.to_string()))?;

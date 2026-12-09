@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 
 use asupersync::Outcome;
@@ -25,7 +24,7 @@ use fgit_object_fabric::fabric::{
     StoreRefusal,
 };
 use fgit_object_fabric::{
-    CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
+    CryptoDigest, FabricError, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
 };
 use fgit_raptorq::{
     MicrosegmentRaptorProfile, ProtectedMicrosegment, RaptorRefusal, RepairPlacementAuthority,
@@ -52,8 +51,20 @@ use super::{
 };
 use crate::{NodeRequestContext, OneNode};
 
-const MAX_PROTECTED_FILES: usize = 4096;
-const MAX_RAPTORQ_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+mod cursor;
+mod custody;
+#[cfg(all(test, unix))]
+mod publication_tests;
+mod targets;
+
+use custody::ProtectedInventory;
+use targets::SelectedTarget;
+
+pub use cursor::{MAX_NODE_REPAIR_CURSOR_BYTES, NodeRepairCursor, NodeRepairCursorRefusal};
+
+/// Maximum explicit page budget in one repair call. The inventory has the same
+/// finite target ceiling, so a larger budget cannot add coverage.
+pub const MAX_NODE_REPAIR_PAGES: u32 = 65_536;
 
 /// Parameters for `OneNode::protect_raptorq_microsegments_in`.
 #[derive(Clone, Debug, Default)]
@@ -92,8 +103,15 @@ pub struct NodeRepairOptions {
     pub apply: bool,
     /// Optional expected head comparison; refuses stale-authority repair when moved.
     pub expected_head: Option<RepositoryAuthorityHeadId>,
-    /// Maximum microsegment targets walked per scrub page.
+    /// Maximum microsegment targets walked per scrub page. The source also
+    /// bounds each page to 512 targets and 8 MiB of decoded target storage.
     pub max_targets: u16,
+    /// Optional maximum worker pages in this call; `None` walks the selected
+    /// suffix completely. Every call still performs full inventory preflight.
+    pub max_pages: Option<u32>,
+    /// Untrusted continuation selector, rebound to current authority and the
+    /// complete validated inventory before any worker effects.
+    pub cursor: Option<NodeRepairCursor>,
     /// Destructive drill knob: drop this many systematic source symbols before
     /// passing symbols to `RaptorQ` so repair symbols must reconstruct the bytes.
     pub drop_source_symbols_for_drill: usize,
@@ -105,6 +123,8 @@ impl Default for NodeRepairOptions {
             apply: false,
             expected_head: None,
             max_targets: 512,
+            max_pages: None,
+            cursor: None,
             drop_source_symbols_for_drill: 0,
         }
     }
@@ -117,29 +137,58 @@ pub struct NodeRepairReport {
     pub generation: u64,
     pub apply: bool,
     pub targets_loaded: usize,
+    /// Content digest of the complete owned inventory and selected bundles.
+    pub inventory_digest: [u8; 32],
+    /// Targets preceding the caller-selected suffix. This is not work credit.
+    pub skipped_before_cursor: usize,
+    /// Selected targets after the last page processed by this call.
+    pub remaining_targets: usize,
+    /// Whether the selected suffix was exhausted, not whether every target was
+    /// repaired or any caller-selected earlier prefix was inspected.
+    pub inventory_complete: bool,
+    /// Present only after a successful bounded window with targets remaining.
+    pub next_cursor: Option<NodeRepairCursor>,
+    /// All directory entries examined, including names not owned by RaptorQ.
+    pub inventory_entries: usize,
+    /// Allocated inventory slots/names and compact selected-target descriptors.
+    /// This excludes allocator and kernel overhead; it is not an RSS measure.
+    pub inventory_metadata_bytes: usize,
+    /// Largest number of decoded targets retained together in a worker page.
+    pub peak_loaded_targets: usize,
+    /// Encoded bundle bytes represented by the largest loaded worker page.
+    pub peak_loaded_bundle_bytes: usize,
+    /// Largest logical decoded page allocation, including manifest and symbols.
+    pub peak_loaded_target_bytes: usize,
     pub objects_repaired: usize,
     pub dry_run_repairable_targets: usize,
     pub scrub_pages: Vec<ScrubReport>,
     pub health: DurabilityHealthMetrics,
 }
 
-struct FileDurabilityHealthLedger {
+struct FileDurabilityHealthLedger<'a> {
+    storage_root: PathBuf,
     log_path: PathBuf,
-    records: RefCell<Vec<HealthRecord>>,
+    health: RefCell<DurabilityHealth>,
     apply: bool,
+    live: &'a dyn Fn() -> bool,
 }
 
-impl DurabilityHealthLedger for FileDurabilityHealthLedger {
+impl DurabilityHealthLedger for FileDurabilityHealthLedger<'_> {
     fn append(&self, record: HealthRecord) -> Result<(), ScrubRefusal> {
+        if !(self.live)() {
+            return Err(ScrubRefusal::HealthLedgerAppendFailed);
+        }
+        let mut next = self.health.borrow().clone();
+        next.apply(&record)?;
         if self.apply {
             let line = format!(
                 "{{\"schema\":\"frankengit.durability_health.v1\",\"sequence\":{},\"record\":\"{record:?}\"}}",
                 record.sequence()
             );
-            append_line_synced(&self.log_path, &line)
+            append_line_synced(&self.storage_root, &self.log_path, &line)
                 .map_err(|_| ScrubRefusal::HealthLedgerAppendFailed)?;
         }
-        self.records.borrow_mut().push(record);
+        *self.health.borrow_mut() = next;
         Ok(())
     }
 }
@@ -147,12 +196,59 @@ impl DurabilityHealthLedger for FileDurabilityHealthLedger {
 struct NodeScrubSource<'a, F: FnMut()> {
     node: &'a OneNode,
     request: &'a NodeRequestContext,
-    targets: Vec<AuthenticatedScrubTarget>,
+    inventory: Option<ProtectedInventory>,
+    selected: Vec<SelectedTarget>,
+    drop_source_symbols_for_drill: usize,
+    page_error: RefCell<Option<StorageMaintenanceRefusal>>,
+    peak_loaded_targets: Cell<usize>,
+    peak_loaded_bundle_bytes: Cell<usize>,
+    peak_loaded_target_bytes: Cell<usize>,
     schedule_sequence: u64,
     apply: bool,
     objects_repaired: Cell<usize>,
     dry_run_repairable: Cell<usize>,
     before_revalidate_hook: RefCell<Option<F>>,
+    retained: &'a BTreeSet<GitOid>,
+    authority_basis: RepositoryAuthorityHeadId,
+    live: &'a dyn Fn() -> bool,
+}
+
+impl<F: FnMut()> NodeScrubSource<'_, F> {
+    fn current_authority(
+        &self,
+        manifest: &SegmentManifest,
+        authority_basis: RepositoryAuthorityHeadId,
+    ) -> AuthorityRevalidation {
+        if !(self.live)() || authority_basis != self.authority_basis {
+            return AuthorityRevalidation::HeadMoved;
+        }
+        let Ok(authenticated) = self
+            .node
+            .runtime()
+            .block_on(self.node.authenticate_authority_head_in(self.request))
+        else {
+            return AuthorityRevalidation::HeadMoved;
+        };
+        let Ok(current) = authenticated.body() else {
+            return AuthorityRevalidation::HeadMoved;
+        };
+        if !(self.live)()
+            || fgit_authority::authority_head_identity(&current).ok() != Some(authority_basis)
+        {
+            return AuthorityRevalidation::HeadMoved;
+        }
+        // Initial selection authenticated the complete admitted membership.
+        // Exact-head equality keeps that proof valid during restoration;
+        // an inventory entry cannot independently grant repair authority.
+        if manifest
+            .entries()
+            .iter()
+            .any(|entry| !self.retained.contains(&entry.object_identity()))
+        {
+            return AuthorityRevalidation::RetentionExpired;
+        }
+        AuthorityRevalidation::StillCurrent
+    }
 }
 
 impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
@@ -164,33 +260,18 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
         if let Some(mut hook) = self.before_revalidate_hook.borrow_mut().take() {
             hook();
         }
-        let Ok(current) = self
-            .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-        else {
-            return AuthorityRevalidation::HeadMoved;
-        };
-        if current.basis().id() != authority_basis {
-            return AuthorityRevalidation::HeadMoved;
-        }
-        let retained = current.selected_closure().closure().objects();
-        if manifest
-            .entries()
-            .iter()
-            .any(|entry| !retained.contains(&entry.object_identity()))
-        {
-            return AuthorityRevalidation::RetentionExpired;
-        }
-        AuthorityRevalidation::StillCurrent
+        self.current_authority(manifest, authority_basis)
     }
 
     fn publish_verified(
         &self,
         candidate: &VerifiedMicrosegment,
         manifest: &SegmentManifest,
-        _authority_basis: RepositoryAuthorityHeadId,
+        authority_basis: RepositoryAuthorityHeadId,
     ) -> Result<(), RaptorRefusal> {
+        if !(self.live)() {
+            return Err(RaptorRefusal::PlacementPublicationRefused);
+        }
         let seg_limits = microsegment_limits(self.node);
         let reader = MicrosegmentReader::open(candidate.bytes(), &CryptoDigest, &seg_limits)
             .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
@@ -202,6 +283,9 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
         // native Git SHA-1/SHA-256 identity, length, and payload commitment!).
         let mut rebuilt_objects = Vec::with_capacity(reader.len());
         for idx in 0..reader.len() {
+            if !(self.live)() {
+                return Err(RaptorRefusal::PlacementPublicationRefused);
+            }
             let record = reader
                 .record(idx)
                 .ok_or(RaptorRefusal::CandidateStructureMismatch)?;
@@ -220,6 +304,23 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
             rebuilt_objects.push(rebuilt);
         }
 
+        // The earlier repair-protocol revalidation is only a preflight. Hold
+        // exclusive native publication/GC custody across the final exact-head
+        // check and every physical replacement. A publisher or another repair
+        // already holding the fence makes this attempt refuse, never race.
+        let _lease = self
+            .node
+            .try_object_gc_lease()
+            .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
+        match self.current_authority(manifest, authority_basis) {
+            AuthorityRevalidation::StillCurrent => {}
+            AuthorityRevalidation::HeadMoved => return Err(RaptorRefusal::AuthorityHeadMoved),
+            AuthorityRevalidation::RetentionExpired => return Err(RaptorRefusal::RetentionExpired),
+        }
+        if !(self.live)() {
+            return Err(RaptorRefusal::PlacementPublicationRefused);
+        }
+
         if !self.apply {
             // Dry-run proved in-quarantine decode + commitment + authority revalidation
             // without modifying a single byte on disk.
@@ -228,23 +329,32 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
             return Err(RaptorRefusal::PlacementPublicationRefused);
         }
 
-        let mut restored = 0_usize;
         for object in &rebuilt_objects {
+            if !(self.live)() {
+                return Err(RaptorRefusal::PlacementPublicationRefused);
+            }
             if self
                 .node
                 .fabric
-                .read_whole_bounded(object.identity(), self.node.max_object_bytes)
+                .read_whole_bounded(
+                    object.identity(),
+                    self.node
+                        .max_object_bytes
+                        .min(object.payload().len() as u64),
+                )
                 .is_err()
             {
+                if !(self.live)() {
+                    return Err(RaptorRefusal::PlacementPublicationRefused);
+                }
                 self.node
                     .fabric
                     .repair_corrupt_or_missing_object(object)
                     .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
-                restored = restored.saturating_add(1);
+                self.objects_repaired
+                    .set(self.objects_repaired.get().saturating_add(1));
             }
         }
-        self.objects_repaired
-            .set(self.objects_repaired.get().saturating_add(restored));
         Ok(())
     }
 }
@@ -255,38 +365,36 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
         after: Option<SegmentManifestId>,
         limit: u16,
     ) -> Result<AuthenticatedScrubBatch, ScrubRefusal> {
-        let filtered: Vec<AuthenticatedScrubTarget> = self
-            .targets
-            .iter()
-            .filter(|target| after.is_none_or(|cursor| target.identity() > cursor))
-            .cloned()
-            .collect();
-        let take = filtered.len().min(usize::from(limit));
-        let remaining = u32::try_from(filtered.len().saturating_sub(take)).unwrap_or(u32::MAX);
-        let basis = filtered
-            .first()
-            .map(AuthenticatedScrubTarget::authority_basis)
-            .ok_or(ScrubRefusal::ManifestIdentityUnavailable)?;
-        AuthenticatedScrubBatch::new(
-            basis,
-            self.schedule_sequence,
-            remaining,
-            filtered[..take].to_vec(),
-        )
+        match self.load_page(after, limit) {
+            Ok(batch) => Ok(batch),
+            Err(error) => {
+                // The shared worker has a narrow source-error vocabulary.
+                // Preserve the original node refusal for the outer caller.
+                *self.page_error.borrow_mut() = Some(error);
+                Err(ScrubRefusal::ManifestIdentityUnavailable)
+            }
+        }
     }
 
     fn probe(&self, target: &AuthenticatedScrubTarget) -> Result<ScrubObservation, ScrubRefusal> {
+        if !(self.live)() {
+            return Err(ScrubRefusal::ManifestIdentityUnavailable);
+        }
         // Read manifest from fabric and independently verify every Git object in it.
-        let Ok(manifest) = self.node.fabric.read_manifest(target.identity()) else {
+        let Ok(manifest) = targets::read_manifest(self.node, target.identity()) else {
             return Ok(ScrubObservation::Missing);
         };
         let mut saw_missing = false;
         for entry in manifest.entries() {
-            match self
-                .node
-                .fabric
-                .read_whole_bounded(entry.object_identity(), self.node.max_object_bytes)
-            {
+            if !(self.live)() {
+                return Err(ScrubRefusal::ManifestIdentityUnavailable);
+            }
+            match self.node.fabric.read_whole_bounded(
+                entry.object_identity(),
+                self.node
+                    .max_object_bytes
+                    .min(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u64),
+            ) {
                 Ok(whole) => {
                     let Ok(kind) = native_object_type(whole.object.envelope().object_kind()) else {
                         return Ok(ScrubObservation::Corrupt);
@@ -328,12 +436,27 @@ impl OneNode {
         request: &NodeRequestContext,
         options: RaptorProtectOptions,
     ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
+        self.protect_raptorq_microsegments_controlled_in(request, options, &mut || true)
+            .await
+    }
+
+    /// Protects eligible objects with liveness checks between bounded reads,
+    /// encodes, and durable bundle publications. Cancellation may leave an
+    /// already completed immutable prefix; a retry reconstructs the same bytes.
+    pub async fn protect_raptorq_microsegments_controlled_in<F: FnMut() -> bool>(
+        &self,
+        request: &NodeRequestContext,
+        options: RaptorProtectOptions,
+        caller_live: &mut F,
+    ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(StorageMaintenanceRefusal::Cell)?;
+        ensure_live(request, caller_live)?;
         let materialized = self
             .materialize_admission_in(request)
             .await
             .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        ensure_live(request, caller_live)?;
         let authority_head = materialized.basis().id();
         if let Some(expected) = options.expected_head
             && expected != authority_head
@@ -344,13 +467,7 @@ impl OneNode {
             });
         }
 
-        let closure_ids: Vec<GitOid> = materialized
-            .selected_closure()
-            .closure()
-            .objects()
-            .iter()
-            .copied()
-            .collect();
+        let closure_ids = materialized.selected_closure().closure().objects();
         let seg_limits = microsegment_limits(self);
         let security = raptorq_security_context(self);
         let rq_dir = self.maintenance_root().join("raptorq");
@@ -371,15 +488,18 @@ impl OneNode {
                              manifest_ids: &mut Vec<SegmentManifestId>,
                              microsegment_bytes: &mut u64,
                              raptorq_symbol_bytes: &mut u64,
-                             persisted_bundle_bytes: &mut u64|
+                             persisted_bundle_bytes: &mut u64,
+                             caller_live: &mut F|
          -> Result<(), StorageMaintenanceRefusal> {
             if batch.is_empty() {
                 return Ok(());
             }
+            ensure_live(request, caller_live)?;
             let segment = builder.build()?;
             let seg_bytes = segment.as_bytes();
             let reader = MicrosegmentReader::open(seg_bytes, &CryptoDigest, &seg_limits)?;
             let protected = protect_microsegment(seg_bytes, &seg_limits, &security)?;
+            ensure_live(request, caller_live)?;
             let locator = OpaqueHandle::new(&segment.segment_digest())
                 .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
             let failure_domain = OpaqueHandle::new(b"local-node-raptorq-v1")
@@ -397,13 +517,19 @@ impl OneNode {
                 vec![placement],
                 &ManifestLimits::default(),
             )?;
+            ensure_live(request, caller_live)?;
             let manifest_id = self.fabric.write_manifest(&manifest)?;
             let wire = wrap_protected_bundle(&protected)?;
             let file_name = format!(
                 "{}.rq",
                 hex_encode(manifest_id.as_internal_object_id().digest().as_bytes())
             );
-            atomic_write_synced(&rq_dir.join(file_name), &wire)?;
+            atomic_write_synced(
+                &self.storage_root,
+                &rq_dir.join(file_name),
+                &wire,
+                &mut || caller_live() && request.is_live(),
+            )?;
 
             *microsegment_bytes = microsegment_bytes.saturating_add(seg_bytes.len() as u64);
             let sym_bytes: u64 = protected
@@ -418,10 +544,38 @@ impl OneNode {
             Ok(())
         };
 
-        for oid in &closure_ids {
+        let maximum_segment_body = u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
+            .expect("microsegment profile fits u64");
+        for oid in closure_ids {
+            ensure_live(request, caller_live)?;
+            // Header metadata can exclude bodies which cannot fit the coding
+            // profile. It grants no integrity/protection credit. Every included
+            // body still takes the verified read below, under the smaller bound
+            // even if the file changes after this metadata read.
+            let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
+            ensure_live(request, caller_live)?;
+            if header.payload_length > maximum_segment_body {
+                // Preserve the existing identity-ordered segment boundaries:
+                // an oversized record ends the preceding non-empty segment.
+                if !current_batch.is_empty() {
+                    flush_segment(
+                        builder,
+                        &mut current_batch,
+                        &mut manifest_ids,
+                        &mut microsegment_bytes,
+                        &mut raptorq_symbol_bytes,
+                        &mut persisted_bundle_bytes,
+                        caller_live,
+                    )?;
+                    builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                }
+                objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                continue;
+            }
             let whole = self
                 .fabric
-                .read_whole_bounded(*oid, self.max_object_bytes)?;
+                .read_whole_bounded(*oid, self.max_object_bytes.min(maximum_segment_body))?;
+            ensure_live(request, caller_live)?;
             let record = SegmentRecordInput {
                 envelope: whole.object.envelope().clone(),
                 payload: whole.object.payload().to_vec(),
@@ -433,7 +587,11 @@ impl OneNode {
                     objects_protected = objects_protected.saturating_add(1);
                     current_batch.push(record);
                 }
-                Err(_) if !current_batch.is_empty() => {
+                Err(
+                    FabricError::SegmentTooLarge
+                    | FabricError::RecordTooLarge
+                    | FabricError::TooManyRecords,
+                ) if !current_batch.is_empty() => {
                     flush_segment(
                         builder,
                         &mut current_batch,
@@ -441,21 +599,27 @@ impl OneNode {
                         &mut microsegment_bytes,
                         &mut raptorq_symbol_bytes,
                         &mut persisted_bundle_bytes,
+                        caller_live,
                     )?;
                     builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
-                    if builder.push(record.clone()).is_ok() {
-                        raw_object_bytes =
-                            raw_object_bytes.saturating_add(record.payload.len() as u64);
-                        objects_protected = objects_protected.saturating_add(1);
-                        current_batch.push(record);
-                    } else {
-                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                    match builder.push(record.clone()) {
+                        Ok(()) => {
+                            raw_object_bytes =
+                                raw_object_bytes.saturating_add(record.payload.len() as u64);
+                            objects_protected = objects_protected.saturating_add(1);
+                            current_batch.push(record);
+                        }
+                        Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
+                            objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        }
+                        Err(refusal) => return Err(refusal.into()),
                     }
                 }
-                Err(_) => {
+                Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
                     // Single object exceeds the 8 KiB microsegment_v1 profile ceiling.
                     objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
                 }
+                Err(refusal) => return Err(refusal.into()),
             }
         }
         flush_segment(
@@ -465,7 +629,9 @@ impl OneNode {
             &mut microsegment_bytes,
             &mut raptorq_symbol_bytes,
             &mut persisted_bundle_bytes,
+            caller_live,
         )?;
+        ensure_live(request, caller_live)?;
         manifest_ids.sort();
 
         let triple_replica_bytes = raw_object_bytes.saturating_mul(3);
@@ -534,8 +700,34 @@ impl OneNode {
     ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(StorageMaintenanceRefusal::Cell)?;
-        if !caller_live() || !request.is_live() {
+        let caller_live = RefCell::new(caller_live);
+        let live_state = Cell::new(true);
+        let mut live = || {
+            let current = live_state.get() && (caller_live.borrow_mut())() && request.is_live();
+            live_state.set(current);
+            current
+        };
+        if !live() {
             return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        if options.max_targets == 0 {
+            return Err(ScrubRefusal::ZeroTargetLimit.into());
+        }
+        if options
+            .max_pages
+            .is_some_and(|pages| pages == 0 || pages > MAX_NODE_REPAIR_PAGES)
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "repair page budget must be 1..=65536",
+            ));
+        }
+        if let Some(cursor) = &options.cursor
+            && (cursor.apply() != options.apply
+                || cursor.drop_source_symbols_for_drill() != options.drop_source_symbols_for_drill)
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "repair cursor settings differ from this request",
+            ));
         }
         let materialized = self
             .materialize_admission_in(request)
@@ -543,6 +735,14 @@ impl OneNode {
             .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
         let authority_head = materialized.basis().id();
         let generation = materialized.basis().generation().get();
+        if let Some(cursor) = &options.cursor
+            && cursor.authority_head() != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected: cursor.authority_head(),
+                current: authority_head,
+            });
+        }
         if let Some(expected) = options.expected_head
             && expected != authority_head
         {
@@ -555,76 +755,59 @@ impl OneNode {
         let retained: BTreeSet<GitOid> =
             materialized.selected_closure().closure().objects().clone();
         let rq_dir = self.maintenance_root().join("raptorq");
-        let mut targets = Vec::new();
-        if let Ok(entries) = fs::read_dir(&rq_dir) {
-            for entry in entries.flatten().take(MAX_PROTECTED_FILES) {
-                if !caller_live() || !request.is_live() {
-                    return Err(StorageMaintenanceRefusal::Cancelled);
-                }
-                let path = entry.path();
-                let Some(stem) = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|s| s.strip_suffix(".rq"))
-                else {
-                    continue;
-                };
-                let Ok(manifest_id) = parse_manifest_id_hex(stem) else {
-                    continue;
-                };
-                let Ok(manifest) = self.fabric.read_manifest(manifest_id) else {
-                    continue;
-                };
-                // Only scrub/repair targets whose objects are retained by CURRENT authority!
-                if manifest
-                    .entries()
-                    .iter()
-                    .any(|e| !retained.contains(&e.object_identity()))
-                {
-                    continue;
-                }
-                let bytes = crate::bounded_file::read_regular_bytes(
-                    &path,
-                    MAX_RAPTORQ_BUNDLE_BYTES,
-                    "raptorq bundle",
-                )
-                .map_err(|detail| StorageMaintenanceRefusal::Io {
-                    operation: "read_raptorq_bundle",
-                    detail,
-                })?;
-                let protected = unwrap_protected_bundle(&bytes)?;
-                let mut symbols: Vec<ScopedSymbol> = protected.symbols().to_vec();
-                if options.drop_source_symbols_for_drill > 0 {
-                    let mut dropped = 0_usize;
-                    symbols.retain(|s| {
-                        if s.symbol().kind().is_source()
-                            && dropped < options.drop_source_symbols_for_drill
-                        {
-                            dropped += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                let target = AuthenticatedScrubTarget::new(
-                    protected.scope().clone(),
-                    manifest,
-                    authority_head,
-                    symbols,
-                )?;
-                targets.push(target);
-            }
-        }
-        targets.sort_by_key(AuthenticatedScrubTarget::identity);
-        let targets_loaded = targets.len();
+        let inventory = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut live)?;
+        let selected = match inventory.as_ref() {
+            Some(inventory) => targets::preflight(
+                self,
+                inventory,
+                &retained,
+                authority_head,
+                options.drop_source_symbols_for_drill,
+                &mut live,
+            )?,
+            None => Vec::new(),
+        };
+        ensure_live(request, &mut live)?;
+        let targets_loaded = selected.len();
+        let inventory_digest = targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
+        let skipped_before_cursor = targets::resume_position(
+            inventory.as_ref(),
+            &selected,
+            inventory_digest,
+            options.cursor.as_ref(),
+        )?;
+        let inventory_entries = inventory
+            .as_ref()
+            .map_or(0, ProtectedInventory::scanned_entries);
+        let inventory_metadata_bytes = inventory
+            .as_ref()
+            .map_or(0, ProtectedInventory::metadata_bytes)
+            + targets::selection_bytes(&selected);
 
         if targets_loaded == 0 {
+            let _final_lease = self.try_object_gc_lease().map_err(|error| {
+                StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
+            })?;
+            self.require_repair_head_current(request, authority_head, &mut live)
+                .await?;
+            if let Some(inventory) = &inventory {
+                inventory.verify_unchanged(&mut live)?;
+            }
             return Ok(NodeRepairReport {
                 authority_head,
                 generation,
                 apply: options.apply,
                 targets_loaded: 0,
+                inventory_digest,
+                skipped_before_cursor,
+                remaining_targets: 0,
+                inventory_complete: true,
+                next_cursor: None,
+                inventory_entries,
+                inventory_metadata_bytes,
+                peak_loaded_targets: 0,
+                peak_loaded_bundle_bytes: 0,
+                peak_loaded_target_bytes: 0,
                 objects_repaired: 0,
                 dry_run_repairable_targets: 0,
                 scrub_pages: Vec::new(),
@@ -661,43 +844,68 @@ impl OneNode {
         let worker = ScrubWorker::new(profile, microsegment_limits(self));
         let security = raptorq_security_context(self);
         let health_ledger = FileDurabilityHealthLedger {
+            storage_root: self.storage_root.clone(),
             log_path: self.maintenance_root().join("health.log"),
-            records: RefCell::new(Vec::new()),
+            health: RefCell::new(DurabilityHealth::default()),
             apply: options.apply,
+            live: &live,
         };
         let source = NodeScrubSource {
             node: self,
             request,
-            targets,
+            inventory,
+            selected,
+            drop_source_symbols_for_drill: options.drop_source_symbols_for_drill,
+            page_error: RefCell::new(None),
+            peak_loaded_targets: Cell::new(0),
+            peak_loaded_bundle_bytes: Cell::new(0),
+            peak_loaded_target_bytes: Cell::new(0),
             schedule_sequence: generation,
             apply: options.apply,
             objects_repaired: Cell::new(0),
             dry_run_repairable: Cell::new(0),
             before_revalidate_hook: RefCell::new(before_revalidate),
+            retained: &retained,
+            authority_basis: authority_head,
+            live: &live,
         };
 
         let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
             self.runtime
                 .request_cx(fgit_runtime::BudgetClass::BackgroundController)
         });
-        let mut after = None;
+        let mut after = options.cursor.as_ref().map(NodeRepairCursor::after);
         let mut scrub_pages = Vec::new();
         let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
-            if !caller_live() || !request.is_live() {
+            if !live() {
                 break Err(StorageMaintenanceRefusal::Cancelled);
             }
             let outcome = worker.walk(&cx, &source, &ledger, &health_ledger, &security, after);
             let report = match outcome {
                 Outcome::Ok(report) => report,
-                Outcome::Err(refusal) => break Err(StorageMaintenanceRefusal::Scrub(refusal)),
+                Outcome::Err(_) if !live() => break Err(StorageMaintenanceRefusal::Cancelled),
+                Outcome::Err(refusal) => {
+                    break Err(source
+                        .page_error
+                        .borrow_mut()
+                        .take()
+                        .unwrap_or(StorageMaintenanceRefusal::Scrub(refusal)));
+                }
                 Outcome::Cancelled(_) | Outcome::Panicked(_) => {
                     break Err(StorageMaintenanceRefusal::Cancelled);
                 }
             };
             let remaining = report.remaining_targets;
+            if report.resume_after <= after && remaining != 0 {
+                break Err(ScrubRefusal::NonCanonicalTargetOrder.into());
+            }
             after = report.resume_after;
             scrub_pages.push(report);
-            if remaining == 0 || after.is_none() {
+            if remaining == 0
+                || options
+                    .max_pages
+                    .is_some_and(|limit| scrub_pages.len() >= limit as usize)
+            {
                 break Ok(());
             }
         };
@@ -708,19 +916,91 @@ impl OneNode {
             ));
         }
         walk_result?;
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
 
-        let replayed = DurabilityHealth::replay(&health_ledger.records.borrow())?;
+        let _final_lease = self.try_object_gc_lease().map_err(|error| {
+            StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
+        })?;
+        self.require_repair_head_current(request, authority_head, &mut || live())
+            .await?;
+        source.verify_custody()?;
+        let health = health_ledger.health.borrow().metrics();
+        let remaining_targets = health.remaining_targets as usize;
+        let next_cursor = if remaining_targets == 0 {
+            None
+        } else {
+            Some(NodeRepairCursor::new(
+                authority_head,
+                inventory_digest,
+                after.ok_or(StorageMaintenanceRefusal::InvalidQuery(
+                    "repair window made no progress",
+                ))?,
+                targets_loaded - remaining_targets,
+                options.apply,
+                options.drop_source_symbols_for_drill,
+            )?)
+        };
         Ok(NodeRepairReport {
             authority_head,
             generation,
             apply: options.apply,
             targets_loaded,
+            inventory_digest,
+            skipped_before_cursor,
+            remaining_targets,
+            inventory_complete: remaining_targets == 0,
+            next_cursor,
+            inventory_entries,
+            inventory_metadata_bytes,
+            peak_loaded_targets: source.peak_loaded_targets.get(),
+            peak_loaded_bundle_bytes: source.peak_loaded_bundle_bytes.get(),
+            peak_loaded_target_bytes: source.peak_loaded_target_bytes.get(),
             objects_repaired: source.objects_repaired.get(),
             dry_run_repairable_targets: source.dry_run_repairable.get(),
             scrub_pages,
-            health: replayed.metrics(),
+            health,
         })
     }
+
+    async fn require_repair_head_current(
+        &self,
+        request: &NodeRequestContext,
+        expected: RepositoryAuthorityHeadId,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        ensure_live(request, live)?;
+        let authenticated = self
+            .authenticate_authority_head_in(request)
+            .await
+            .map_err(|error| StorageMaintenanceRefusal::Node(Box::new(error)))?;
+        let body = authenticated.body().map_err(|error| {
+            StorageMaintenanceRefusal::Authority(Box::new(
+                crate::AdmissionMaterializationRefusal::HeadBody(error),
+            ))
+        })?;
+        let current = fgit_authority::authority_head_identity(&body).map_err(|error| {
+            StorageMaintenanceRefusal::Authority(Box::new(
+                crate::AdmissionMaterializationRefusal::DecisionHistory(Box::new(error)),
+            ))
+        })?;
+        ensure_live(request, live)?;
+        if current != expected {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis { expected, current });
+        }
+        Ok(())
+    }
+}
+
+fn ensure_live(
+    request: &NodeRequestContext,
+    caller_live: &mut impl FnMut() -> bool,
+) -> Result<(), StorageMaintenanceRefusal> {
+    if !caller_live() || !request.is_live() {
+        return Err(StorageMaintenanceRefusal::Cancelled);
+    }
+    Ok(())
 }
 
 fn wrap_protected_bundle(

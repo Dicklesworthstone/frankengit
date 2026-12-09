@@ -219,6 +219,9 @@ fn candidate_landing_shares_only_the_independent_landing_ceiling() {
                 assert_eq!(permitted(grants, false, LAND_SQUASH), land);
                 assert_eq!(is_mutation(grants, false, LAND_SQUASH), land);
                 assert_eq!(discovered.iter().any(|tool| tool.name == LAND_SQUASH), land);
+                assert_eq!(permitted(grants, false, LAND_REBASE), land);
+                assert_eq!(is_mutation(grants, false, LAND_REBASE), land);
+                assert_eq!(discovered.iter().any(|tool| tool.name == LAND_REBASE), land);
             }
         }
     }
@@ -242,6 +245,125 @@ fn candidate_landing_shares_only_the_independent_landing_ceiling() {
         schema::for_tool(LAND_SQUASH),
         schema::for_tool(LAND_CANDIDATE)
     );
+    assert_eq!(
+        schema::for_tool(LAND_REBASE),
+        schema::for_tool(LAND_CANDIDATE)
+    );
+}
+
+#[test]
+fn rebase_requires_exact_coordinates_and_a_closed_bounded_upload() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let original = args(LAND_REBASE, format);
+        let (
+            _,
+            Command::RebaseLanding {
+                command: expected, ..
+            },
+        ) = input::parse(LAND_REBASE, &original, format, incarnation()).unwrap()
+        else {
+            panic!("rebase must select its own typed native command")
+        };
+        assert_eq!(expected.number.get(), 1);
+        assert_eq!(expected.pull_request.get(), 7);
+        assert_eq!(expected.expected_version.get(), 2);
+        assert_eq!(expected.expected_pull_request_version.get(), 3);
+        assert_eq!(expected.expected_policy_epoch.get(), 4);
+        for field in original
+            .keys()
+            .filter(|field| field.as_str() != "bundle_hex_chunks")
+        {
+            let mut missing = original.clone();
+            missing.remove(field);
+            assert!(
+                input::parse(LAND_REBASE, &missing, format, incarnation()).is_err(),
+                "missing {field}"
+            );
+        }
+        for forbidden in [
+            "actor",
+            "principal",
+            "method",
+            "force",
+            "checks",
+            "successful_checks",
+            "required_reviewers",
+            "refresh",
+            "upstream",
+        ] {
+            let mut invalid = original.clone();
+            invalid.insert(forbidden.into(), text("untrusted"));
+            assert_eq!(
+                input::parse(LAND_REBASE, &invalid, format, incarnation())
+                    .unwrap_err()
+                    .code,
+                "unknown_argument"
+            );
+        }
+        for chunks in [None, Some(Value::Array(Vec::new()))] {
+            let mut recovery = original.clone();
+            recovery.remove("bundle_hex_chunks");
+            if let Some(chunks) = chunks {
+                recovery.insert("bundle_hex_chunks".into(), chunks);
+            }
+            let (_, Command::RebaseLanding { command, bundle }) =
+                input::parse(LAND_REBASE, &recovery, format, incarnation()).unwrap()
+            else {
+                panic!("recovery must keep the original rebase command")
+            };
+            assert_eq!(command, expected);
+            assert!(bundle.is_empty());
+        }
+        let mut maximum = original.clone();
+        maximum.insert(
+            "bundle_hex_chunks".into(),
+            Value::Array(vec![text("ab".repeat(8192)); 3]),
+        );
+        let (_, Command::RebaseLanding { bundle, .. }) =
+            input::parse(LAND_REBASE, &maximum, format, incarnation()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(bundle, vec![0xab; 24 * 1024]);
+        for chunks in [
+            Value::Array(vec![text("ab"); 4]),
+            Value::Array(vec![text("ab".repeat(8193))]),
+            Value::Array(vec![text("aB")]),
+            Value::Array(vec![text("")]),
+            Value::Array(vec![text("a")]),
+            Value::Null,
+        ] {
+            let mut invalid = original.clone();
+            invalid.insert("bundle_hex_chunks".into(), chunks);
+            assert!(
+                input::parse(LAND_REBASE, &invalid, format, incarnation())
+                    .unwrap_err()
+                    .invalid
+            );
+        }
+        for field in ["expected_source", "expected_target", "merge_base"] {
+            let mut invalid = original.clone();
+            invalid.insert("candidate_commit".into(), original[field].clone());
+            assert!(
+                input::parse(LAND_REBASE, &invalid, format, incarnation()).is_err(),
+                "{field}"
+            );
+        }
+        let mut raw = original;
+        raw.remove("source_reference");
+        raw.insert(
+            "source_reference_hex".into(),
+            text("726566732f68656164732fff"),
+        );
+        let (_, Command::RebaseLanding { command, .. }) =
+            input::parse(LAND_REBASE, &raw, format, incarnation()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(command.merge.source_ref.as_bytes(), b"refs/heads/\xff");
+        raw.insert("source_reference".into(), text("refs/heads/topic"));
+        assert!(input::parse(LAND_REBASE, &raw, format, incarnation()).is_err());
+    }
 }
 
 #[test]

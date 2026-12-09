@@ -433,3 +433,38 @@ fn quarantine_verdicts_release_the_writer_before_raw_and_http_delivery() {
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn disconnected_http_peer_wakes_and_drains_a_parked_authority_request() {
+    use std::cell::Cell;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (node, _scratch) = node(GitHashAlgorithm::Sha1);
+    let request = node.request_context();
+    let polled = Cell::new(false);
+    // A watchdog bounds this regression if periodic observation is removed.
+    // The authority future itself never schedules an early wake.
+    let mut watchdog = std::pin::pin!(asupersync::time::sleep(
+        node.runtime().now(),
+        Duration::from_secs(10),
+    ));
+    let operation = poll_fn(|context| {
+        if watchdog.as_mut().poll(context).is_ready() {
+            return Poll::Ready(false);
+        }
+        polled.set(true);
+        if request.authority().is_cancel_requested() {
+            Poll::Ready(true)
+        } else {
+            Poll::Pending
+        }
+    });
+    assert!(super::drive_request_while(
+        &node,
+        &request,
+        operation,
+        &mut || !polled.get()
+    ));
+    node.shutdown().unwrap();
+}

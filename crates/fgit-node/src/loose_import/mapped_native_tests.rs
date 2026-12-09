@@ -10,6 +10,7 @@ use fgit_types::{
     DecisionOutcome, DigestAlgorithmId, DigestBytes, HeadGeneration, PrincipalId, RefusalCode,
     RepositoryId, TenantId, TxId,
 };
+mod prune;
 mod rewrites;
 mod support;
 use support::*;
@@ -461,17 +462,15 @@ fn complete_source_snapshot_revalidation_detects_unselected_ref_and_head_changes
         let mut live = || true;
         let control = ImportControl::new(&mut live);
         let layout = layout::SourceLayout::resolve(&source.root, &control).unwrap();
-        let original = CanonicalRefState::new_with_head_target(
-            layout.read_refs(format, MAX_IMPORT_REFS, &control).unwrap(),
-            layout.read_head(&control).unwrap(),
-        )
-        .unwrap();
+        let original = layout
+            .read_snapshot(format, MAX_IMPORT_REFS, &control)
+            .unwrap();
         let maps = [mapping(
             b"refs/heads/main",
             b"refs/remotes/origin/main",
             None,
         )];
-        let selected = fetch::select(original.refs(), &maps, format, 1, &mut || true).unwrap();
+        let selected = fetch::select(&original.refs, &maps, format, 1, &mut || true).unwrap();
         assert_eq!(selected.refs.len(), 1);
         layout
             .revalidate(format, MAX_IMPORT_REFS, &original, &control)
@@ -485,6 +484,22 @@ fn complete_source_snapshot_revalidation_detects_unselected_ref_and_head_changes
         layout
             .revalidate(format, MAX_IMPORT_REFS, &original, &control)
             .unwrap();
+        let head = RefName::try_new_one_level(b"HEAD").unwrap();
+        assert_eq!(original.lookup(&head), Some(source.base));
+        fs::write(source.root.join("HEAD"), format!("{}\n", source.base)).unwrap();
+        let detached = layout
+            .read_snapshot(format, MAX_IMPORT_REFS, &control)
+            .unwrap();
+        assert_eq!(detached.lookup(&head), original.lookup(&head));
+        assert!(matches!(
+            layout.revalidate(format, MAX_IMPORT_REFS, &original, &control),
+            Err(LooseGitImportRefusal::SourceLayoutChanged(_))
+        ));
+        fs::write(source.root.join("HEAD"), format!("{other}\n")).unwrap();
+        assert!(matches!(
+            layout.revalidate(format, MAX_IMPORT_REFS, &detached, &control),
+            Err(LooseGitImportRefusal::SourceLayoutChanged(_))
+        ));
         fs::write(source.root.join("HEAD"), b"ref: refs/heads/other\n").unwrap();
         assert!(matches!(
             layout.revalidate(format, MAX_IMPORT_REFS, &original, &control),

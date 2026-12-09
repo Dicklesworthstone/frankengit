@@ -218,6 +218,13 @@ impl ProtectedMicrosegment {
         &self.symbols
     }
 
+    /// Transfers the protected scope and symbols without cloning their payloads.
+    /// The moved symbols retain the same authentication and scope requirements.
+    #[must_use]
+    pub fn into_parts(self) -> (MicrosegmentScope, Vec<ScopedSymbol>) {
+        (self.scope, self.symbols)
+    }
+
     /// Canonical, bounded binary encoding for durable symbol-store persistence.
     ///
     /// Persisted symbols remain untrusted repair material until decoded through

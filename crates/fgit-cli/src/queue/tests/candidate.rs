@@ -485,3 +485,108 @@ fn preparation_receipts_name_the_selected_method_and_refuse_substitution() {
         assert!(output.is_empty());
     }
 }
+
+#[test]
+fn rebase_landing_has_a_distinct_command_and_requires_every_guard() {
+    for (format, width) in [("sha1", 20), ("sha256", 32)] {
+        let mut args = candidate_args("land-rebase");
+        args.extend(["--object-format", format].map(str::to_owned));
+        for (flag, byte) in [
+            ("--expected-source-tip", "aa"),
+            ("--expected-target-tip", "bb"),
+            ("--merge-base", "cc"),
+            ("--expected-commit", "dd"),
+        ] {
+            replace(&mut args, flag, &byte.repeat(width));
+        }
+        let parsed = options::parse(&args).unwrap();
+        let Operation::LandRebase { command, .. } = parsed.operation else {
+            panic!("rebase command must not become another merge method")
+        };
+        assert_eq!(command.merge.merge_commit.to_string(), "dd".repeat(width));
+        assert_eq!(command.merge.merge_commit.algorithm(), parsed.format);
+        assert_eq!(command.number.get(), 7);
+        assert_eq!(command.expected_version.get(), 2);
+        assert_eq!(command.expected_pull_request_version.get(), 3);
+        assert_eq!(command.expected_policy_epoch.get(), 1);
+        let mut recovery = args.clone();
+        remove(&mut recovery, "--bundle");
+        let Operation::LandRebase {
+            command: recovered_command,
+            bundle: recovered_bundle,
+            ..
+        } = options::parse(&recovery).unwrap().operation
+        else {
+            panic!("bundle omission must preserve the rebase operation");
+        };
+        assert_eq!(recovered_command, command);
+        assert!(recovered_bundle.is_none());
+        let mut empty_bundle = args.clone();
+        replace(&mut empty_bundle, "--bundle", "");
+        assert!(options::parse(&empty_bundle).is_err());
+        for flag in [
+            "--trusted-local",
+            "--principal",
+            "--expected-incarnation",
+            "--idempotency-key",
+            "--expected-version",
+            "--expected-policy-epoch",
+            "--pull-request",
+            "--expected-pull-version",
+            "--source-ref",
+            "--target-ref",
+            "--expected-source-tip",
+            "--expected-target-tip",
+            "--merge-base",
+            "--expected-commit",
+        ] {
+            let mut missing = args.clone();
+            remove(&mut missing, flag);
+            assert!(options::parse(&missing).is_err(), "missing {flag}");
+        }
+        for flag in [
+            "--expected-source-tip",
+            "--expected-target-tip",
+            "--merge-base",
+        ] {
+            let mut alias = args.clone();
+            let at = alias.iter().position(|value| value == flag).unwrap();
+            let id = alias[at + 1].clone();
+            replace(&mut alias, "--expected-commit", &id);
+            assert!(options::parse(&alias).is_err(), "aliased {flag}");
+        }
+        for (flag, value) in [
+            ("--method", "merge-commit"),
+            ("--force", "true"),
+            ("--profile", "path-v1"),
+            ("--passed-check", "yes"),
+        ] {
+            let mut widened = args.clone();
+            widened.extend([flag, value].map(str::to_owned));
+            assert!(options::parse(&widened).is_err(), "accepted {flag}");
+        }
+    }
+}
+
+#[test]
+fn rebase_receipts_preserve_method_and_original_terminal_outcome() {
+    let options = options::parse(&candidate_args("land-rebase")).unwrap();
+    for committed in [false, true] {
+        let (tx, terminal) = terminal(committed);
+        let report = output::publication(&options, incarnation(), tx, &terminal, None).unwrap();
+        assert!(report.contains("\"name\":\"land-rebase\""));
+        assert!(report.contains("\"method\":\"rebase\""));
+        assert!(!report.contains("\"method\":\"merge-commit\""));
+        assert!(report.contains(&format!("\"candidate_commit\":\"{}\"", "dd".repeat(20))));
+        assert!(report.contains(&format!("\"refs_changed\":{committed}")));
+        assert!(!report.contains("private-stable-queue-key"));
+        assert!(!report.contains("reviewed-queue-candidate.bundle"));
+        let mut failing = BrokenOutput;
+        let error = finish(&mut failing, &options, incarnation(), tx, &terminal, None).unwrap_err();
+        assert!(error.contains(if committed {
+            "is committed"
+        } else {
+            "canonical refusal"
+        }));
+    }
+}

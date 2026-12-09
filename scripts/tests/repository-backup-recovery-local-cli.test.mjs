@@ -50,6 +50,17 @@ for (const format of ['sha1', 'sha256']) test(`${format}: local CLI restore and 
   assert.equal(next.acquisition.mode, 'cached'); assert.equal(next.native.native.already_published, true);
   assert.equal((await lstat(next.candidate.input)).ino, inode); assert.deepEqual(f.requests, []);
 });
+test('grouped recovery CLI applies global inventory limits to verification and restore after acquisition', async t => {
+  const f = await recoveryFixture(t);
+  const args = [...common(f, 'restore'), '--candidate', f.approval, '--input', f.local];
+  const bad = await launch(t, [...args, '--max-objects', '1000001']).done;
+  assert.equal(bad.code, 1); assert.deepEqual(await f.events(), []);
+  const result = await launch(t, [...args, '--max-objects', '200000', '--max-blob-bytes', '67108864']).done;
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual((await f.events()).map(({ operation, maxObjects, maxBlobBytes }) => [operation, maxObjects, maxBlobBytes]),
+    [['verify', '200000', '67108864'], ['restore', '200000', '67108864']]);
+});
+
 test('grouped local and unavailable HTTPS candidates retain highest-checkpoint semantics', async t => {
   const f = await recoveryFixture(t), low = join(f.root, 'low.approval');
   await writeFile(low, (await f.sign(DATA, { head_generation: '1' })).envelope);

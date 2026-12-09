@@ -233,7 +233,7 @@ fn cross_head_transfer_persists_in_journal_requires_receiver_plan_and_recovers_h
         )
         .unwrap();
     let encoded_req = receiver_req.encode().unwrap();
-    assert_eq!(&encoded_req[..8], b"FGTREQ02");
+    assert_eq!(&encoded_req[..8], b"FGTREQ03");
     assert_eq!(
         NativeTaskClaimRequest::decode(&encoded_req).unwrap(),
         receiver_req

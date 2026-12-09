@@ -24,9 +24,9 @@ function harness(f = fixture()) {
     const node = new Element(match[1]); node.value = /\bvalue="([^"]*)"/.exec(match[0])?.[1] ?? ''; return [match[2], node];
   }));
   const get = name => { const value = elements.get(`history-${name}`); assert.ok(value, `missing ${name}`); return value; };
-  get('format').value = f.algorithm; get('path-kind').value = 'text'; get('ref').value = f.ref; get('mode').value = 'all';
+  get('format').value = f.algorithm; get('path-kind').value = 'text'; get('message-kind').value = 'text'; get('ref').value = f.ref; get('mode').value = 'all';
   const events = new Element('window'), downloads = [], doc = { body: new Element('body'), createElement: tag => new Element(tag), getElementById: id => elements.get(id) };
-  const view = mountHistory(doc, { href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, events, download: data => downloads.push(data) });
+  const view = mountHistory(doc, { href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, events, download: data => downloads.push(data), downloadFile: (name, bytes) => downloads.push({ name, bytes }) });
   return { ...view, get, f, downloads, events, elements,
     async connect() { get('token').value = token; await get('connect').fire('submit'); },
     async blame() { get('path-kind').value = 'hex'; get('path').value = f.path; await get('blame').fire('click'); },
@@ -82,6 +82,63 @@ test('history continuation retains the applied path, limit and snapshot after fo
   assert.equal(form.get('expected_head'), h.f.head); assert.equal(form.get('ref'), h.f.ref);
   assert.match(h.get('content').textContent, /Exact path history: file/);
 });
+test('message search form finds older commits and continuations retain the applied bytes after edits', async () => {
+  const h = harness(); await h.connect();
+  h.get('message').value = 'root'; await h.get('query').fire('submit');
+  assert.match(h.get('content').textContent, /1 matching-message commits/);
+  assert.ok(h.get('content').textContent.includes(h.f.base.object_id));
+  assert.equal(h.f.calls.at(-1).form.get('message_contains_hex'), hex(bytes('root')));
+  h.get('message-kind').value = 'hex'; h.get('message').value = '0a'; h.get('limit').value = '1';
+  await h.get('query').fire('submit');
+  h.get('message').value = 'invalid-hex'; h.get('message-kind').value = 'unknown'; h.get('path').value = 'other'; h.get('limit').value = '100';
+  await one(h.get('paging'), 'Next history page').fire('click');
+  const form = h.f.calls.at(-1).form;
+  assert.equal(form.get('message_contains_hex'), '0a'); assert.equal(form.has('path_hex'), false);
+  assert.equal(form.get('limit'), '1'); assert.equal(form.get('after'), '1'); assert.equal(form.get('expected_head'), h.f.head);
+  assert.match(h.get('content').textContent, /2 matching-message commits/);
+  await one(h.get('paging'), 'Previous history page').fire('click');
+  assert.equal(h.f.calls.at(-1).form.get('message_contains_hex'), '0a');
+  assert.equal(h.f.calls.at(-1).form.get('after'), '0');
+});
+test('message search profile conflicts refuse without requests and clearing the query restores history', async () => {
+  const h = harness(); await h.connect(); h.get('message').value = 'root'; const before = h.f.calls.length;
+  h.get('mode').value = 'first-parent'; h.get('path').value = 'file'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /Clear the message search/);
+  h.get('mode').value = 'all'; h.get('path').value = 'file'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /either exact path history or commit message search/);
+  await h.get('blame').fire('click'); assert.equal(h.f.calls.length, before);
+  assert.match(h.get('status').textContent, /Clear the message search/);
+  h.get('message').value = ''; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, before + 1); assert.equal(h.f.calls.at(-1).form.has('message_contains_hex'), false);
+});
+for (const algorithm of ['sha1', 'sha256']) test(algorithm + ': open and continue a sparse message search after form edits', async () => {
+  const h = harness(fixture(algorithm)); h.get('mode').value = 'first-parent';
+  h.get('message').value = 'root'; h.get('scan-limit').value = '1'; await h.connect();
+  assert.equal(h.f.calls.length, 1);
+  assert.equal(h.f.calls[0].form.get('message_contains_hex'), hex(bytes('root')));
+  assert.match(h.get('content').textContent, /Found 0 matches on this page/);
+  assert.match(h.get('status').textContent, /Older commits remain to search/);
+  h.get('mode').value = 'all'; h.get('ref').value = 'refs/heads/changed'; h.get('message').value = 'other'; h.get('scan-limit').value = '8';
+  await one(h.get('paging'), 'Search older commits').fire('click');
+  const form = h.f.calls.at(-1).form;
+  assert.equal(form.get('scan_limit'), '1'); assert.equal(form.get('expected_head'), h.f.head);
+  assert.equal(form.get('ref'), h.f.ref); assert.equal(form.get('expected_commit'), h.f.tip.object_id);
+  assert.equal(form.get('message_contains_hex'), hex(bytes('root')));
+  assert.ok(h.get('content').textContent.includes(h.f.base.object_id));
+  assert.match(h.get('status').textContent, /Reached the first-parent root/);
+  assert.equal(buttons(h.get('paging'), 'Search older commits').length, 0);
+  await one(h.get('paging'), 'Restart message search').fire('click');
+  assert.equal(h.f.calls.at(-1).form.has('cursor'), false);
+});
+test('an empty message result is explicit and the query clears on disconnect', async () => {
+  const h = harness(); await h.connect(); h.get('message').value = '<img src=x onerror=alert(1)>\u202e';
+  await h.get('query').fire('submit');
+  assert.match(h.get('content').textContent, /0 matching-message commits/);
+  assert.match(h.get('content').textContent, /No matching commits/);
+  assert.ok(h.get('content').textContent.includes('\\u{202e}'));
+  assert.ok(!descendants(h.get('content')).some(node => node.tagName === 'img'));
+  await h.events.fire('pagehide'); assert.equal(h.get('message').value, ''); assert.equal(h.get('content').textContent, '');
+});
 test('first-parent history opens directly and retains its profile and cursor after form edits', async () => {
   const h = harness(); h.get('mode').value = 'first-parent'; await h.connect();
   assert.equal(h.f.calls[0].form.get('first_parent'), 'true');
@@ -104,15 +161,62 @@ test('first-parent history opens directly and retains its profile and cursor aft
   await one(h.get('paging'), 'Restart first-parent pages').fire('click');
   assert.equal(h.f.calls.at(-1).form.has('cursor'), false); assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
 });
-test('first-parent path conflicts refuse before network; choosing all parents restores exact-path history', async () => {
+test('first-parent accepts exact-path history and all parents retains its original profile', async () => {
   const h = harness(); h.get('mode').value = 'first-parent'; await h.connect();
   h.get('path').value = 'file'; const before = h.f.calls.length; await h.get('query').fire('submit');
-  assert.equal(h.f.calls.length, before); assert.match(h.get('status').textContent, /Clear the path filter/);
-  assert.equal(h.get('content').textContent, '');
+  assert.equal(h.f.calls.length, before + 1); assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
+  assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
+  assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
   h.get('mode').value = 'all'; await h.get('query').fire('submit');
   assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
   assert.equal(h.f.calls.at(-1).form.has('first_parent'), false);
   assert.match(h.get('content').textContent, /Exact path history/);
+});
+for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: connect opens the selected raw path directly and paging preserves applied values after edits`, async () => {
+    const h = harness(fixture(algorithm, '6469722fff'));
+    h.get('mode').value = 'first-parent'; h.get('path-kind').value = 'hex'; h.get('path').value = h.f.path; h.get('limit').value = '1';
+    await h.connect();
+    assert.equal(h.f.calls.length, 1);
+    assert.equal(h.f.calls[0].form.get('first_parent'), 'true');
+    assert.equal(h.f.calls[0].form.get('path_hex'), h.f.path);
+    assert.equal(h.f.calls[0].form.get('limit'), '1');
+    assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
+    assert.match(h.get('content').textContent, /comparison lookahead/);
+    assert.match(h.get('content').textContent, /Older positions remain unevaluated/);
+    const next = one(h.get('paging'), 'Next first-parent path page');
+    h.get('mode').value = 'all'; h.get('path-kind').value = 'invalid'; h.get('path').value = 'elsewhere';
+    h.get('ref').value = 'refs/heads/other'; h.get('limit').value = '100'; h.get('message').value = 'ignored';
+    await next.fire('click');
+    const form = h.f.calls.at(-1).form;
+    assert.equal(form.get('first_parent'), 'true'); assert.equal(form.get('path_hex'), h.f.path);
+    assert.equal(form.get('limit'), '1'); assert.equal(form.get('ref'), h.f.ref);
+    assert.equal(form.get('expected_head'), h.f.head); assert.equal(form.get('expected_commit'), h.f.tip.object_id);
+    assert.match(form.get('cursor'), /^fgfpp1\//); assert.equal(form.has('after'), false);
+    assert.match(h.get('content').textContent, /root was evaluated/);
+    assert.equal(buttons(h.get('paging'), 'Next first-parent path page').length, 0);
+    await one(h.get('paging'), 'Restart first-parent path pages').fire('click');
+    assert.equal(h.f.calls.at(-1).form.get('path_hex'), h.f.path);
+    assert.equal(h.f.calls.at(-1).form.get('limit'), '1'); assert.equal(h.f.calls.at(-1).form.has('cursor'), false);
+    assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
+    h.get('mode').value = 'first-parent'; h.get('path-kind').value = 'text'; h.get('path').value = 'absent'; h.get('message').value = '';
+    await h.get('query').fire('submit');
+    assert.match(h.get('content').textContent, /No matching commits remain/);
+    assert.match(h.get('content').textContent, /root was evaluated/);
+  });
+}
+test('first-parent path errors refuse before networking and failed reads clear previous path output', async () => {
+  const h = harness(); h.get('mode').value = 'first-parent'; h.get('path').value = '../bad';
+  await h.connect(); assert.equal(h.f.calls.length, 0); assert.equal(h.get('content').textContent, '');
+  h.get('path').value = 'file'; await h.get('open').fire('click'); assert.equal(h.f.calls.length, 1);
+  assert.match(h.get('content').textContent, /Recent first-parent file\/directory history/);
+  h.get('message').value = 'conflict'; await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, 1); assert.match(h.get('status').textContent, /Clear the message search/);
+  assert.equal(h.get('content').textContent, '');
+  h.get('message').value = ''; h.f.config.respond = () => json({}, 413); await h.get('query').fire('submit');
+  assert.equal(h.f.calls.length, 2); assert.equal(h.get('content').textContent, '');
+  assert.match(h.get('status').textContent, /resource limit/);
+  assert.equal(buttons(h.get('paging'), 'Next first-parent path page').length, 0);
 });
 test('narrow blame ranges do not claim complete-file verification', async () => {
   const h = harness(); await h.connect(); h.get('first').value = '1'; h.get('end').value = '2'; await h.blame();
@@ -249,4 +353,62 @@ test('a complete-graph size refusal names the first-parent view without switchin
   h.get('token').value = token; await h.get('connect').fire('submit');
   assert.match(h.get('status').textContent, /resource limit/);
   assert.doesNotMatch(h.get('status').textContent, /first-parent chain under History view/);
+});
+
+for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: a sponsored history credential opens the snapshot and follows blame in the mounted browser`, async () => {
+    const h = harness(fixture(algorithm));
+    const credential = 'fgagent_' + 'b'.repeat(64);
+    const input = html.match(/<input\b[^>]*\bid="history-token"[^>]*>/)[0];
+    assert.ok(Number(input.match(/maxlength="([0-9]+)"/)[1]) >= credential.length);
+    h.get('token').value = credential;
+    await h.get('connect').fire('submit');
+    await h.blame();
+    await one(h.get('content'), `Verify origin ${h.f.base.object_id.slice(0, 12)}:1`).fire('click');
+    assert.equal(h.get('token').value, '');
+    assert.match(h.get('status').textContent, /Exact attributed origin bytes checked/);
+    assert.deepEqual(h.f.calls.map(call => call.endpoint), ['log', 'blame', 'historical-blob']);
+    for (const { options } of h.f.calls) {
+      assert.equal(options.headers.Authorization, `Bearer ${credential}`);
+      assert.equal(options.body.includes(credential), false);
+    }
+    for (const malformed of [credential.toUpperCase(), credential.slice(1), credential + '0']) {
+      h.get('token').value = malformed;
+      await h.get('connect').fire('submit');
+      assert.equal(h.f.calls.length, 3);
+      assert.equal(h.client.connected, false);
+    }
+  });
+}
+
+test('open changed paths and both historical versions of a modified file', async () => {
+  const h = harness(); await h.connect();
+  await buttons(h.get('content'), 'Show changed paths')[0].fire('click');
+  assert.match(h.get('content').textContent, /Changed paths in commit/);
+  assert.match(h.get('content').textContent, /Modified/);
+  await one(h.get('content'), 'Open before').fire('click');
+  assert.match(h.get('content').textContent, /one/);
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  await one(h.get('content'), 'Open after').fire('click');
+  assert.match(h.get('content').textContent, /ONE/);
+  assert.equal(h.f.calls.at(-1).form.get('at_commit'), h.f.tip.object_id);
+});
+
+test('changed file opens an inert unified diff, downloads its exact patch, and returns to the list', async () => {
+  const h = harness(); await h.connect();
+  await buttons(h.get('content'), 'Show changed paths')[0].fire('click');
+  await one(h.get('content'), 'Show unified diff').fire('click');
+  assert.match(h.get('content').textContent, /Unified diff:/);
+  assert.match(h.get('content').textContent, /@@ -1,2 \+1,2 @@/);
+  await one(h.get('content'), 'Download exact patch').fire('click');
+  assert.equal(h.downloads[0].name, `frankengit-${h.f.tip.object_id}.patch`);
+  assert.ok(Buffer.from(h.downloads[0].bytes).includes(Buffer.from('-one\r\n+ONE\r\n')));
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  assert.equal(buttons(h.get('content'), 'Open before').length, 1);
+  h.f.config.mutate = r => { r.source.kind = 'executable'; };
+  await one(h.get('content'), 'Show unified diff').fire('click');
+  assert.match(h.get('status').textContent, /differs from the checked changed-path entry/);
+  assert.equal(buttons(h.get('content'), 'Download exact patch').length, 0);
+  await one(h.get('breadcrumbs'), 'Back to changed paths').fire('click');
+  assert.equal(buttons(h.get('content'), 'Show unified diff').length, 1);
 });

@@ -42,6 +42,22 @@ fn exact_pins_and_native_raw_names_survive_text_and_hex_parsing() {
 }
 
 #[test]
+fn head_is_a_byte_exact_source_in_both_mapping_forms() {
+    for hexadecimal in [false, true] {
+        let destination = "refs/remotes/ci/checkout";
+        let args = if hexadecimal {
+            fields("48454144", &hex(destination.as_bytes()), "absent")
+        } else {
+            fields("HEAD", destination, "absent")
+        };
+        let mut maps = Vec::new();
+        push(&mut maps, &args, hexadecimal).unwrap();
+        assert_eq!(maps[0].source.as_bytes(), b"HEAD");
+        assert_eq!(maps[0].destination.as_bytes(), destination.as_bytes());
+    }
+}
+
+#[test]
 fn textual_and_hex_aliases_cannot_repeat_a_destination_but_source_fanout_can() {
     let mut maps = Vec::new();
     push(
@@ -65,7 +81,8 @@ fn textual_and_hex_aliases_cannot_repeat_a_destination_but_source_fanout_can() {
 #[test]
 fn hostile_ambiguous_or_widening_inputs_refuse_before_any_mapping_is_added() {
     for args in [
-        fields("HEAD", "refs/heads/main", "absent"),
+        fields("FETCH_HEAD", "refs/heads/main", "absent"),
+        fields("refs/heads/main", "HEAD", "absent"),
         fields("refs/heads/*", "refs/remotes/origin/main", "absent"),
         fields("refs/heads/main", "refs/notes/commits", "absent"),
         fields("refs/heads/main", "refs/heads/a/../b", "absent"),

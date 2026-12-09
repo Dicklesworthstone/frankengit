@@ -77,40 +77,22 @@ pub(super) fn execute(
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
         let admission = if !options.mappings.is_empty() {
-            if options.force {
-                node.runtime()
-                    .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
-                        request,
-                        &options.source,
-                        options.principal,
-                        &options.key,
-                        &options.mappings,
-                        LocalGitFetchUpdatePolicy::AllowRewrites,
-                        options.maximum_bytes,
-                    ))
-            } else {
-                match options.maximum_bytes {
-                    None => node
-                        .runtime()
-                        .block_on(node.fetch_loose_git_directory_durable_in(
-                            request,
-                            &options.source,
-                            options.principal,
-                            &options.key,
-                            &options.mappings,
-                        )),
-                    Some(maximum) => node.runtime().block_on(
-                        node.fetch_loose_git_directory_with_byte_limit_durable_in(
-                            request,
-                            &options.source,
-                            options.principal,
-                            &options.key,
-                            &options.mappings,
-                            maximum,
-                        ),
-                    ),
-                }
-            }
+            let policy = match (options.force, options.prune) {
+                (false, false) => LocalGitFetchUpdatePolicy::FastForwardOnly,
+                (true, false) => LocalGitFetchUpdatePolicy::AllowRewrites,
+                (false, true) => LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs,
+                (true, true) => LocalGitFetchUpdatePolicy::AllowRewritesAndPrune,
+            };
+            node.runtime()
+                .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
+                    request,
+                    &options.source,
+                    options.principal,
+                    &options.key,
+                    &options.mappings,
+                    policy,
+                    options.maximum_bytes,
+                ))
         } else {
             match options.maximum_bytes {
                 None => node

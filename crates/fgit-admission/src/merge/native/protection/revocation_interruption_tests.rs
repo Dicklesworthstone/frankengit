@@ -174,7 +174,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(format: GitHashAlgorithm) -> Self {
+    fn new(format: GitHashAlgorithm, root_layout: RootLayoutVersion) -> Self {
         let store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(0x7151));
         let incarnation = RepositoryIncarnationId::from_bytes([0x73; 16]);
         let root = |label: &[u8]| storage::legacy_genesis_root(REPOSITORY, label);
@@ -196,7 +196,7 @@ impl Fixture {
             fgit_authority::stage_revocation_aware_repository_incarnation_configuration(
                 &store,
                 &RepositoryIncarnationConfigurationBodyV2_2 {
-                    root_layout: RootLayoutVersion::LegacyWholeBody,
+                    root_layout,
                     object_format: format,
                     repository_incarnation_id: incarnation,
                     policy_root: None,
@@ -300,7 +300,7 @@ fn hidden_policy_generation_io_keeps_interruption_and_retry_semantics() {
             ),
         ] {
             for write in [false, true] {
-                let fixture = Fixture::new(format);
+                let fixture = Fixture::new(format, RootLayoutVersion::LegacyWholeBody);
                 let fault = Fault::new(write, 0, Failure::Interrupted(reason));
                 let error = fixture
                     .publish(Some(&fault))
@@ -329,7 +329,7 @@ fn hidden_policy_generation_io_keeps_interruption_and_retry_semantics() {
 #[test]
 fn hidden_policy_replay_preserves_generation_failures_without_claiming_corruption() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let fixture = Fixture::new(format);
+        let fixture = Fixture::new(format, RootLayoutVersion::LegacyWholeBody);
         fixture.publish(None).unwrap();
         let head = fixture.current();
         for ordinal in 0..2 {
@@ -367,6 +367,48 @@ fn hidden_policy_replay_preserves_generation_failures_without_claiming_corruptio
                     .replay(None)
                     .expect("the exact unchanged transition remains valid");
             }
+        }
+    }
+}
+
+#[test]
+fn hidden_policy_replay_requires_the_selected_layouts_exact_closure_commitment() {
+    let legacy = RootLayoutVersion::LegacyWholeBody;
+    let merkle = RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2;
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for (layout, wrong_layout) in [(legacy, merkle), (merkle, legacy)] {
+            let fixture = Fixture::new(format, layout);
+            fixture.publish(None).unwrap();
+            fixture
+                .replay(None)
+                .expect("the first policy decision replays");
+            let after = fixture.current();
+            let mut batch = fgit_authority::read_decision_batch_body(
+                &fixture.store,
+                after.decision_tail_id.unwrap(),
+            )
+            .unwrap();
+            let wrong_root =
+                crate::object_closure_root(wrong_layout, &PermittedObjectClosure::default())
+                    .unwrap();
+            assert_ne!(batch.committed_rcrs[0].object_closure_root, wrong_root);
+            batch.committed_rcrs[0].object_closure_root = wrong_root;
+            let error = ready(verify_epoch_advance_at(
+                &Store {
+                    backend: &fixture.store,
+                    fault: None,
+                },
+                &(),
+                &fixture.before,
+                &after,
+                &batch,
+                &|| false,
+            ))
+            .expect_err("even an empty closure must use the authenticated layout");
+            assert_eq!(
+                error.into_projection_unavailable(RefusalCode::EvidenceInvalid),
+                ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid)
+            );
         }
     }
 }

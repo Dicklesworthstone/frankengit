@@ -109,9 +109,31 @@ pub(super) fn merge_retaining<S: MergeObjectSource>(
     theirs: GitOid,
     retained: &BTreeSet<GitOid>,
 ) -> Result<Option<GitOid>, PreparationError> {
+    merge_retaining_with_comparison(planner, base, ours, theirs, retained)
+        .map(|result| result.tree)
+}
+
+/// The exact comparison that discovered a conflict. Resolution must replay
+/// these immutable trees, rather than applying its choices to the original
+/// paths after rename alignment. Clean results keep the existing pruning path.
+pub(super) struct RenameMerge {
+    pub(super) tree: Option<GitOid>,
+    pub(super) comparison: Option<[GitOid; 3]>,
+}
+
+pub(super) fn merge_retaining_with_comparison<S: MergeObjectSource>(
+    planner: &mut Planner<'_, S>,
+    base: GitOid,
+    ours: GitOid,
+    theirs: GitOid,
+    retained: &BTreeSet<GitOid>,
+) -> Result<RenameMerge, PreparationError> {
     // Trivial equality needs no inferred correspondence or extra inventory.
     if ours == theirs || base == ours || base == theirs {
-        return planner.directory(Some(base), ours, theirs, &[], 0, false);
+        return Ok(RenameMerge {
+            tree: planner.directory(Some(base), ours, theirs, &[], 0, false)?,
+            comparison: None,
+        });
     }
     let mut budget = PathBudget {
         used: 0,
@@ -151,7 +173,10 @@ pub(super) fn merge_retaining<S: MergeObjectSource>(
     let left = detect(planner, &b, &o, RenameSide::Target, &mut budget)?;
     let right = detect(planner, &b, &t, RenameSide::Source, &mut budget)?;
     if left.is_empty() && right.is_empty() {
-        return planner.directory(Some(base), ours, theirs, &[], 0, false);
+        return Ok(RenameMerge {
+            tree: planner.directory(Some(base), ours, theirs, &[], 0, false)?,
+            comparison: None,
+        });
     }
     let moves = join(planner, &b, &o, &t, &left, &right, &mut budget)?;
     // Complete preflight before rewriting any comparison tree. The maps below
@@ -170,7 +195,10 @@ pub(super) fn merge_retaining<S: MergeObjectSource>(
         retain_candidate_objects(planner, root, retained)?;
     }
     planner.source.checkpoint()?;
-    Ok(tree)
+    Ok(RenameMerge {
+        tree,
+        comparison: Some([b, o, t]),
+    })
 }
 
 fn flatten<S: MergeObjectSource>(

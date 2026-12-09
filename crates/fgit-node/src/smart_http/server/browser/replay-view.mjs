@@ -61,7 +61,7 @@ export async function collectResolutions(rows, current = () => true) {
 export function mountReplay(doc, options = {}) {
   const client = options.client ?? new ReplayClient({ href: options.href ?? globalThis.location.href });
   const ids = ['token', 'connect', 'disconnect', 'recovery-only', 'original-principal', 'connection-mode', 'cancel', 'target', 'source', 'format', 'select', 'selection',
-    'direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message', 'prepare', 'report',
+    'direction', 'merge-profile', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message', 'prepare', 'report',
     'conflicts', 'resolve', 'candidate', 'stage', 'confirm', 'send', 'recover', 'discard', 'pending',
     'save-receipt', 'receipt-file', 'restore', 'status'];
   const controls = Object.fromEntries(ids.map(id => {
@@ -85,7 +85,7 @@ export function mountReplay(doc, options = {}) {
   function clearPrivate(clearPrincipal = true) {
     clearViews(); revoke(); controls.token.value = ''; controls['receipt-file'].value = '';
     if (clearPrincipal) controls['original-principal'].value = '';
-    for (const id of ['commit', 'author', 'committer', 'timestamp', 'message', 'mainline']) controls[id].value = '';
+    for (const id of ['commit', 'author', 'committer', 'timestamp', 'message', 'mainline', 'merge-profile']) controls[id].value = '';
   }
   function render() {
     const connected = client.connected, pending = client.pending, recoveryOnly = client.recoveryOnly;
@@ -96,7 +96,7 @@ export function mountReplay(doc, options = {}) {
     controls['connection-mode'].textContent = !connected ? 'Disconnected.' : recoveryOnly
       ? `RECOVERY ONLY. Expected original principal: ${client.recoveryPrincipal}. Sending, retrying and authoring remain disabled.`
       : 'Ordinary connection. Native grants still govern every operation.';
-    for (const id of ['target', 'source', 'format', 'direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) controls[id].disabled = busy || !authoring || !!pending;
+    for (const id of ['target', 'source', 'format', 'direction', 'merge-profile', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) controls[id].disabled = busy || !authoring || !!pending;
     controls.connect.disabled = busy; controls.token.disabled = busy;
     controls.select.disabled = busy || !authoring || !!pending;
     controls.prepare.disabled = busy || !authoring || !!pending || !client.selection;
@@ -138,7 +138,8 @@ export function mountReplay(doc, options = {}) {
     controls.selection.textContent = client.selection ? displayText(JSON.stringify(client.selection, null, 2)) : '';
     const report = client.report; controls.report.textContent = report ? displayText(JSON.stringify({ direction: report.direction, state: report.state,
       target: report.expected_target, source: report.expected_source, selected_commit: report.selected_commit,
-      selected_parent: report.selected_parent, mainline: report.selected_mainline, snapshot: report.snapshot_token }, null, 2)) : '';
+      selected_parent: report.selected_parent, mainline: report.selected_mainline,
+      merge_profile: report.merge_profile ?? 'path-merge-v1', snapshot: report.snapshot_token }, null, 2)) : '';
     controls.conflicts.replaceChildren(); controls.candidate.replaceChildren(); rows = [];
     if (report?.state === 'conflicted') {
       const names = report.direction === 'revert' ? { base: 'Base: selected commit', theirs: 'Theirs: selected parent (undo side)' }
@@ -202,7 +203,7 @@ export function mountReplay(doc, options = {}) {
   for (const event of ['input', 'change']) controls['original-principal'].addEventListener(event, connectionChanged);
   controls.cancel.addEventListener('click', () => { revision++; client.cancel(); clearViews(); render(); status('Read work cancelled. Any pending publication remains recoverable.'); });
   for (const id of ['target', 'source', 'format']) for (const event of ['input', 'change']) controls[id].addEventListener(event, () => changed(true));
-  for (const id of ['direction', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) for (const event of ['input', 'change']) controls[id].addEventListener(event, () => changed());
+  for (const id of ['direction', 'merge-profile', 'commit', 'mainline', 'author', 'committer', 'timestamp', 'message']) for (const event of ['input', 'change']) controls[id].addEventListener(event, () => changed());
   controls.select.addEventListener('click', () => perform(async () => {
     ordinary(); revision++; clearViews(); const s = await client.select(controls.target.value, controls.source.value, controls.format.value);
     controls.selection.textContent = displayText(JSON.stringify(s, null, 2)); status('Both branch tips are pinned. Choose the exact commit to replay.');
@@ -211,6 +212,7 @@ export function mountReplay(doc, options = {}) {
     ordinary(); const input = { commit: controls.commit.value, author: controls.author.value, committer: controls.committer.value,
       timestamp: decimal(controls.timestamp.value, 'timestamp'), message: controls.message.value };
     if (controls.mainline.value !== '') input.mainline = decimal(controls.mainline.value, 'mainline', 1);
+    if (controls['merge-profile'].value !== '') input.merge_profile = controls['merge-profile'].value;
     revision++; clearViews(); await client.prepare(controls.direction.value, input); resultView();
     status(client.report.state === 'conflicted' ? 'Conflicts require explicit per-path choices. Nothing was published.' : client.report.state === 'no_change' ? 'Native replay produced no tree change. No candidate or transaction was created.' : 'Candidate prepared and inspected. Review every path before preparing publication.');
   }));

@@ -289,7 +289,7 @@ export function matchSubject(raw, expected, number, algorithm, numberField = 'nu
     }
   }
 }
-const FRESHNESS = ['current', 'withdrawn', 'pull_request_unavailable', 'pull_request_closed', 'pull_request_changed', 'source_moved', 'target_moved', 'policy_changed'];
+const FRESHNESS = ['current', 'withdrawn', 'dismissed', 'pull_request_unavailable', 'pull_request_closed', 'pull_request_changed', 'source_moved', 'target_moved', 'policy_changed'];
 export function reviewsReply(reply, number, { after = null, limit = 20, head = null, scope = null } = {}) {
   binding(reply, scope);
   if (reply.type !== 'review_page' || reply.number !== number || typeof reply.found !== 'boolean' || reply.merge_authorized !== false ||
@@ -306,10 +306,16 @@ export function reviewsReply(reply, number, { after = null, limit = 20, head = n
     if (previous !== null && row.reviewer <= previous) fail('Invalid reviewer ordering.'); previous = row.reviewer;
     matchSubject(row.subject, null, number, selected.binding.format);
     if (row.candidate !== null) { record(row.candidate); oid(row.candidate.merge_base, selected.binding.format); oid(row.candidate.candidate_commit, selected.binding.format); }
-    if (!['approve', 'request-changes', 'withdraw'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
+    if (!['approve', 'request-changes', 'withdraw', 'dismiss'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
         ![true, false, null].includes(row.reviewer_is_opener)) fail('Unsupported review state.');
+    if (row.decision === 'dismiss') {
+      principal(row.actor); integer(row.dismissal_policy_epoch, 'dismissal policy epoch', 1);
+      if (row.freshness !== 'dismissed') fail('Inconsistent dismissed review.');
+    } else if (row.freshness === 'dismissed' ||
+        (Object.hasOwn(row, 'actor') && row.actor !== row.reviewer) ||
+        (Object.hasOwn(row, 'dismissal_policy_epoch') && row.dismissal_policy_epoch !== null)) fail('Inconsistent review actor.');
     text(row.reason, 64 * 1024, 'review reason');
-    if (row.freshness === 'current' && (row.subject.pull_request_version !== reply.pull_request_version || row.subject.policy_epoch !== reply.policy_epoch || row.decision === 'withdraw')) fail('Inconsistent review freshness.');
+    if (row.freshness === 'current' && (row.subject.pull_request_version !== reply.pull_request_version || row.subject.policy_epoch !== reply.policy_epoch || ['withdraw', 'dismiss'].includes(row.decision))) fail('Inconsistent review freshness.');
   }
   if (reply.next_after !== null && (reply.reviews.length !== limit || reply.reviews.at(-1).reviewer !== reply.next_after)) fail('Invalid review continuation.');
   return { ...selected, reply };
@@ -456,7 +462,7 @@ export function apiError(status) {
 function requirePublicationEnvelope(path, method, body, key, read) {
   const route = path.split('?', 1)[0];
   const publication = /^pulls\/[1-9][0-9]*\/(?:open|update|close|reopen|retarget|merge|fast-forward|reviews\/(?:approve|request-changes|withdraw))$/.test(route) ||
-    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|land|land-candidate|land-squash)$/.test(route) ||
+    /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land|land-candidate|land-squash|land-rebase)$/.test(route) ||
     (method !== 'GET' && /^pulls\/[1-9][0-9]*\/(?:comments(?:\/append)?|labels(?:\/add)?)$/.test(route)) ||
     /^source\/(?:apply|initial\/apply|rebase\/apply|branches\/(?:create|update|delete|rename|transaction)|bundle\/(?:import|fetch)|tags\/(?:lightweight|annotated|delete))$/.test(route);
   const recovery = route === 'outcomes';
@@ -612,13 +618,14 @@ export class Transport {
     if (this.#queues) {
       const list = /^queues(?:\?[^#]*)?$/.test(path);
       const selected = /^(?:queues|pulls)\/[1-9][0-9]*(?:\?[^#]*)?$/.test(path);
-      const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash)$/.test(path);
-      const prepare = /^queues\/[1-9][0-9]*\/prepare$/.test(path);
-      const inspect = /^pulls\/[1-9][0-9]*\/inspect$/.test(path);
-      const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|land)$/.test(path);
+      const candidate = /^queues\/[1-9][0-9]*\/(?:land-candidate|land-squash|land-rebase)$/.test(path);
+      const prepare = /^queues\/[1-9][0-9]*\/prepare(?:-prefix|-rebase)?$/.test(path) || /^pulls\/[1-9][0-9]*\/prepare-rebase$/.test(path);
+      const inspect = /^pulls\/[1-9][0-9]*\/inspect(?:-rebase)?$/.test(path);
+      const targetTree = path === 'source/tree';
+      const publication = candidate || /^queues\/[1-9][0-9]*\/(?:enqueue|dequeue|reorder|refresh|land)$/.test(path);
       const outcome = path === 'outcomes';
       const multipart = /^multipart\/form-data; boundary=[A-Za-z0-9-_.]{1,70}$/.test(contentType);
-      if (headerNames.length || !(list || selected || publication || outcome || prepare || inspect) ||
+      if (headerNames.length || !(list || selected || publication || outcome || prepare || inspect || targetTree) ||
           binary !== prepare || ((candidate || inspect) ? !multipart : contentType !== 'application/x-www-form-urlencoded')) fail('Invalid queue-profile route.');
       if (list || selected) {
         if (method !== 'GET' || body !== undefined || key !== undefined || !read ||
@@ -632,6 +639,10 @@ export class Transport {
         }
         if (Number(url.searchParams.get('after') ?? 0) > 0 && !seen.has('expected_head')) fail('Queue continuation requires its original snapshot.');
         integer(maximum, 'queue response limit', 1, REPLY_LIMIT);
+      } else if (targetTree) {
+        if (method !== 'POST' || !read || key !== undefined || statuses.length !== 1 || statuses[0] !== 200 ||
+            typeof body !== 'string' || utf8.encode(body).length > FORM_LIMIT) fail('Queue target observations require a bounded read-only request.');
+        integer(maximum, 'target observation response limit', 1, REPLY_LIMIT);
       } else if (prepare || inspect) {
         const bodyLimit = prepare ? FORM_LIMIT : 16 * 1024 * 1024 + FORM_LIMIT + 4096;
         if (method !== 'POST' || !read || key !== undefined ||
@@ -640,7 +651,7 @@ export class Transport {
               (typeof Blob !== 'undefined' && body instanceof Blob && body.size <= bodyLimit))) fail('Queue candidate preparation and inspection are bounded read-only requests.');
         integer(maximum, 'queue candidate response limit', 1, prepare ? 18 * 1024 * 1024 + 16 * 1024 : REPLY_LIMIT);
       } else {
-        const bodyLimit = candidate ? 16 * 1024 * 1024 + FORM_LIMIT + 4096 : 64 * 1024;
+        const bodyLimit = candidate ? 16 * 1024 * 1024 + FORM_LIMIT + 4096 : path.endsWith('/refresh') ? FORM_LIMIT : 64 * 1024;
         if (method !== 'POST' || read || typeof key !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(key) ||
             statuses.length !== (outcome ? 1 : 2) || statuses[0] !== 200 || (publication && statuses[1] !== 409) ||
             (outcome ? body !== undefined : !((typeof body === 'string' && utf8.encode(body).length <= bodyLimit) ||
@@ -720,12 +731,16 @@ export class Transport {
           (typeof Blob !== 'undefined' && body instanceof Blob && body.size <= bodyLimit))) fail('PR rebase input exceeds its bounded envelope.');
       integer(maximum, 'PR rebase response limit', 1, preparing ? 18 * 1024 * 1024 + 16 * 1024 : REPLY_LIMIT);
     }
+    const commentSourceRead = (path === 'source/tree' || path === 'source/historical-blob') &&
+      method === 'POST' && read === true && key === undefined && !binary && !headerNames.length &&
+      contentType === 'application/x-www-form-urlencoded' && typeof body === 'string' && utf8.encode(body).length <= FORM_LIMIT &&
+      statuses.length === 1 && statuses[0] === 200 && Number.isSafeInteger(maximum) && maximum > 0 && maximum <= REPLY_LIMIT;
     const allowed = this.#defaultBranch
       ? /^(?:default-branch(?:\?[^#]+)?|source\/refs|outcomes)$/.test(path)
       : this.#artifacts
       ? /^artifacts\/[0-9a-f]{64}(?:\/content)?$/.test(path)
       : this.#queues
-      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|land|prepare|land-candidate|land-squash))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/inspect)?(?:\?[^#]*)?|outcomes)$/.test(path)
+      ? /^(?:queues(?:\/[1-9][0-9]*(?:\/(?:enqueue|dequeue|reorder|refresh|land|prepare|prepare-prefix|prepare-rebase|land-candidate|land-squash|land-rebase))?)?(?:\?[^#]*)?|pulls\/[1-9][0-9]*(?:\/(?:inspect|prepare-rebase|inspect-rebase))?(?:\?[^#]*)?|source\/tree|outcomes)$/.test(path)
       : this.#checkEvidence
       ? /^pulls\/[1-9][0-9]*\/checks\/evidence\?[^#]+$/.test(path)
       : this.#pullReadOnly
@@ -746,7 +761,7 @@ export class Transport {
       ? /^(?:source\/initial\/(?:prepare|apply)|outcomes)$/.test(path)
       : this.#source
       ? /^(?:source\/(?:tree|blob|prepare|inspect|apply)|outcomes)$/.test(path)
-      : /^(pulls(?:\/search|\/[1-9][0-9]*(?:\/(?:open|update|close|reopen|retarget|diff|checks|labels(?:\/add)?|comments(?:\/append)?|prepare|prepare-rebase|resolve|resolve-rebase|inspect|inspect-rebase|merge|fast-forward|reviews(?:\/(?:approve|request-changes|withdraw))?))?)?(?:\?[^#]*)?|outcomes)$/.test(path);
+      : commentSourceRead || /^(pulls(?:\/search|\/[1-9][0-9]*(?:\/(?:open|update|close|reopen|retarget|diff|checks|labels(?:\/add)?|comments(?:\/append)?|prepare|prepare-rebase|resolve|resolve-rebase|inspect|inspect-rebase|merge|fast-forward|reviews(?:\/(?:approve|request-changes|withdraw))?))?)?(?:\?[^#]*)?|outcomes)$/.test(path);
     if (!allowed || url.origin !== this.root.origin || !url.pathname.startsWith(`${this.root.route}/api/v1/`)) fail('Invalid API route.');
     requirePublicationEnvelope(path, method, body, key, read);
     const epoch = this.#epoch, controller = new AbortController(); this.#all.add(controller); if (read) this.#reads.add(controller);

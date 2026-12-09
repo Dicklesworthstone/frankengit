@@ -4,8 +4,8 @@
   "title": "FrankenGit workflow construct registry",
   "description": "Per-construct status for the GitHub-Actions subset. ADR-0008 D12: a measured registry, not a blanket compatibility claim. A construct marked unsupported or ambiguous is REFUSED at validation, never ignored.",
   "count_accepted": 18,
-  "count_normalized": 18,
-  "count_unsupported": 16,
+  "count_normalized": 20,
+  "count_unsupported": 15,
   "count_ambiguous": 0,
   "constructs": [
     {
@@ -30,7 +30,7 @@
       "key": "job.env",
       "status": "normalized",
       "refuses": false,
-      "reason": "validated literal job values override workflow defaults and lower into each effective step environment; whole-value matrix inputs are resolved before validation and inherited copies are bounded"
+      "reason": "validated job values override workflow defaults; literal matrix inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation"
     },
     {
       "key": "job.environment",
@@ -42,7 +42,7 @@
       "key": "job.if",
       "status": "normalized",
       "refuses": false,
-      "reason": "only the closed native predicates success(), failure(), and always() are accepted; all other expressions refuse"
+      "reason": "one status gate and up to 16 short-circuited ==/!= comparisons over direct needs results (including complete matrix groups) or declared nonmatrix outputs; && binds before ||; bare comparisons imply success()"
     },
     {
       "key": "job.needs",
@@ -52,9 +52,9 @@
     },
     {
       "key": "job.outputs",
-      "status": "unsupported",
-      "refuses": true,
-      "reason": "output values come from expressions, and expressions are not evaluated by this lowering"
+      "status": "normalized",
+      "refuses": false,
+      "reason": "1..64 named exports bind whole-value steps.ID.outputs.NAME references to unique named steps; only successful contained observations supply bounded literal values and missing exports prevent success"
     },
     {
       "key": "job.permissions",
@@ -102,13 +102,19 @@
       "key": "step.env",
       "status": "normalized",
       "refuses": false,
-      "reason": "validated step values override job and workflow defaults; effective literals are sorted and graph-bound; whole-value matrix inputs are supported, but secret imports, general expressions and reserved variables refuse"
+      "reason": "validated step values override job and workflow defaults; literals and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse"
+    },
+    {
+      "key": "step.id",
+      "status": "normalized",
+      "refuses": false,
+      "reason": "unique 1..64-byte ASCII identifiers name bounded native output producers within one job; identifiers grant no capability or success"
     },
     {
       "key": "step.if",
       "status": "normalized",
       "refuses": false,
-      "reason": "only success(), failure(), and always() are accepted; conditions observe native terminal outcomes and grant no authority"
+      "reason": "one status gate and up to 16 short-circuited ==/!= comparisons over selected matrix values, direct needs results including complete matrix groups, nonmatrix dependency outputs, or earlier step observations; every matrix row must bind referenced names and selected missing outputs refuse"
     },
     {
       "key": "step.name",

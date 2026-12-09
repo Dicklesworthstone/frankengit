@@ -1241,6 +1241,123 @@ fn maintain_repository(
 }
 
 #[test]
+fn checkpoint_activations_respect_exclusive_repair_custody_in_both_formats() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = ScratchDirectory::new();
+        let config = test_config(scratch.path().to_path_buf())
+            .with_object_format(format)
+            .with_worker_threads(2);
+        let (node, _) = OneNode::init(config).unwrap();
+        let (commit, objects) = branch_objects(&node, "checkpoint-custody");
+        let imported = import_ref(
+            &node,
+            "checkpoint-custody-import",
+            "refs/heads/main",
+            zero(&node),
+            commit,
+            &objects,
+        );
+        assert!(matches!(
+            imported.terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let before = selected(&node);
+        let outcome_limits = OutcomeCheckpointLimits {
+            expected_head: Some(before.basis().id()),
+            ..OutcomeCheckpointLimits::default()
+        };
+
+        // A repair holding its final authority fence excludes even maintenance
+        // head changes. Staging a capsule must not make activation observable.
+        let exclusive = node.try_object_gc_lease().unwrap();
+        assert!(matches!(
+            maintain(&node, outcome_limits),
+            Err(OutcomeCheckpointRefusal::PublicationCustodyUnavailable(_))
+        ));
+        assert_eq!(
+            selected(&node).authenticated().receipt(),
+            before.authenticated().receipt()
+        );
+        drop(exclusive);
+
+        // The same exact-head attempt succeeds after repair releases custody.
+        let outcome = maintain(&node, outcome_limits).unwrap();
+        let after_outcome = selected(&node);
+        assert_only_checkpoint_changed(&before, &after_outcome, &outcome);
+
+        // Successful activation releases its shared lease. Verifying an already
+        // selected checkpoint needs no publication lease and stays available.
+        let exclusive = node.try_object_gc_lease().unwrap();
+        let repeated = maintain(
+            &node,
+            OutcomeCheckpointLimits {
+                expected_head: Some(outcome.published_head),
+                ..OutcomeCheckpointLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(!repeated.published);
+        assert_eq!(repeated.published_head, outcome.published_head);
+        assert_eq!(repeated.generation, outcome.generation);
+        assert_eq!(repeated.capsule_id, outcome.capsule_id);
+        assert_eq!(repeated.checkpoint_root, outcome.checkpoint_root);
+
+        // Upgrading that same capsule to full repository coverage does publish
+        // a new head, so it must observe the identical exclusive fence.
+        let repository_limits = RepositoryCheckpointLimits {
+            expected_head: Some(outcome.published_head),
+            expected_generation: Some(outcome.generation),
+            ..RepositoryCheckpointLimits::default()
+        };
+        assert!(matches!(
+            maintain_repository(&node, repository_limits),
+            Err(OutcomeCheckpointRefusal::PublicationCustodyUnavailable(_))
+        ));
+        assert_eq!(
+            selected(&node).authenticated().receipt(),
+            after_outcome.authenticated().receipt()
+        );
+        drop(exclusive);
+
+        let repository = maintain_repository(&node, repository_limits).unwrap();
+        let after_repository = selected(&node);
+        assert!(repository.published);
+        assert_eq!(repository.source_head, outcome.published_head);
+        assert_eq!(repository.published_head, after_repository.basis().id());
+        assert_eq!(repository.generation.get(), outcome.generation.get() + 1);
+        assert_eq!(
+            repository.backup_profile,
+            BackupProfile::FullClosure.as_str()
+        );
+        assert_eq!(repository.checkpoint_root, outcome.checkpoint_root);
+        assert_eq!(after_repository.snapshot(), after_outcome.snapshot());
+
+        let exclusive = node.try_object_gc_lease().unwrap();
+        let repeated = maintain_repository(
+            &node,
+            RepositoryCheckpointLimits {
+                expected_head: Some(repository.published_head),
+                expected_generation: Some(repository.generation),
+                ..RepositoryCheckpointLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(!repeated.published);
+        assert_eq!(repeated.published_head, repository.published_head);
+        assert_eq!(repeated.generation, repository.generation);
+        assert_eq!(repeated.capsule_id, repository.capsule_id);
+        assert_eq!(repeated.checkpoint_root, repository.checkpoint_root);
+        assert_eq!(repeated.object_closure_root, repository.object_closure_root);
+        assert_eq!(
+            selected(&node).authenticated().receipt(),
+            after_repository.authenticated().receipt()
+        );
+        drop(exclusive);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn repository_checkpoint_verifies_full_closure_upgrades_outcomes_and_repeats_idempotently() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = ScratchDirectory::new();

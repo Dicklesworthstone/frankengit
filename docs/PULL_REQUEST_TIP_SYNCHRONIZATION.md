@@ -84,11 +84,14 @@ server-authority proof. `show` requires neither credentials nor network access.
 ## Bounded discovery
 
 One discovery has a 120-second default total budget, adjustable to 300 seconds.
-It reads at most 4,096 PR rows, selects at most 128 open PRs, and consumes at most
+With `--all-open`, discovery examines up to 4,096 PR rows. It consumes at most
 256 total native pages and 16 MiB response bytes. Every page has 50 entries and
 all continuations retain the first authority snapshot. A moved snapshot refuses
 rather than mixing pages or refreshing implicitly. Unchanged PRs remain visible
-in the report. A plan is bounded by 20 MiB; an over-budget plan is not saved.
+in the report without using a write slot. A saved plan holds up to 128 changes.
+If more PRs need updates, inspect the inventory and select explicit PR numbers
+for a plan, or run the [watch service](PR_TIP_SYNC_SERVICE.md) across successive polls.
+A plan is bounded by 20 MiB; an over-budget plan is not saved.
 
 Branch discovery requests hex cursors on every page. It compares exact native
 ref bytes and checks the continuation against the last returned name. A branch

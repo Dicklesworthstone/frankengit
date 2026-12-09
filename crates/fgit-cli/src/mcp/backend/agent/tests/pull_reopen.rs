@@ -71,7 +71,26 @@ fn sponsored_reopen_needs_both_the_pull_write_scope_and_launch_ceiling_and_recov
         writer_options.writes.issues = false;
         writer_options.writes.discussions = false;
         let mut writer = NodeTools::open(writer_options).unwrap();
-        assert_eq!(writer.tools().len(), 8);
+        // Name the pull-write surface exactly, so a new tool is a deliberate
+        // change here rather than a silently stale count.
+        assert_eq!(
+            writer
+                .tools()
+                .iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>(),
+            [
+                "frankengit_pull_open",
+                "frankengit_pull_update",
+                "frankengit_pull_close",
+                "frankengit_pull_reopen",
+                "frankengit_pull_retarget",
+                "frankengit_pull_comment",
+                "frankengit_pull_append_comment",
+                "frankengit_pull_set_labels",
+                "frankengit_pull_add_labels",
+            ]
+        );
         assert!(
             writer
                 .tools()

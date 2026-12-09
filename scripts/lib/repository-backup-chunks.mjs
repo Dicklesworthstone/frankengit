@@ -5,6 +5,8 @@ import { open, lstat, realpath, link, unlink } from 'node:fs/promises';
 import { resolve, dirname, basename, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl, exact } from './repository-backup-io.mjs';
+import { backupHttpsSources, isUnavailableBackupSource, readBackupDownloadCa, transferBackupBody } from './repository-backup-https-read.mjs';
+import { replicaLfsPin } from './repository-backup-selection.mjs';
 import { backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 
 export const BACKUP_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -12,7 +14,7 @@ export const MAX_REPAIR_REPLICAS = 64;
 const BUFFER_BYTES = 65536, HEADER_BYTES = 56, DIGEST_BYTES = 32;
 export const MAX_BACKUP_CHUNK_CATALOG_BYTES = HEADER_BYTES + DIGEST_BYTES
   + (BACKUP_LIMITS.maximumArchiveBytes / BACKUP_CHUNK_BYTES) * DIGEST_BYTES;
-const MAGIC = Buffer.from('FGCHNK01');
+const SOURCE_MAGIC = Buffer.from('FGCHNK01'), LFS_MAGIC = Buffer.from('FGLFCH01');
 const fields = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const unchanged = (a, b) => fields.every(k => a[k] === b[k]);
@@ -28,9 +30,11 @@ function supported() {
 function privateOwner(stat) {
   if (stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n)) fail('backup_chunk_private_parent_required');
 }
-function optionsFor(raw, operation) {
+function optionsFor(raw, operation, companion = false) {
   const allowed = ['input', 'replicas', 'catalog', 'output', 'approval', 'trustKey', 'policy',
     'maximumBytes', 'maximumReadBytes', 'timeoutMs', 'signal', 'now', 'onProgress', 'checkpoint'];
+  if (operation === 'repair') allowed.push('sources', 'caFile');
+  if (companion) allowed.push('expectedLfsBytes', 'expectedLfsSha256');
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.includes(k))) fail('backup_invalid_options');
   supported();
   const live = backupLifetime(Object.fromEntries(['maximumBytes', 'timeoutMs', 'signal', 'now', 'onProgress'].map(k => [k, raw[k]])));
@@ -40,6 +44,11 @@ function optionsFor(raw, operation) {
   const path = name => { const value = resolve(backupPath(raw[name])); backupPath(value); return value; };
   const result = { operation, live, maximumReadBytes, output: path('output'), approval: path('approval'),
     trustKey: path('trustKey'), policy: backupPolicy(raw.policy), now: raw.now };
+  if (companion) {
+    result.lfs = replicaLfsPin(raw);
+    if (!result.lfs) fail('backup_lfs_pair_required');
+    if (Number(result.lfs.bytes) > live.maximumBytes) fail('backup_lfs_archive_size_or_type');
+  }
   if (raw.checkpoint !== undefined) {
     const pin = raw.checkpoint;
     if (!exact(pin, ['approval_sha256', 'trusted_key_id'])
@@ -50,7 +59,14 @@ function optionsFor(raw, operation) {
   if (operation === 'catalog') {
     if (raw.replicas !== undefined || raw.catalog !== undefined) fail('backup_chunk_inapplicable_option');
     result.input = path('input'); result.replicas = [result.input];
+  } else if (raw.sources !== undefined) {
+    if (raw.input !== undefined || raw.replicas !== undefined) fail('backup_chunk_mixed_sources');
+    result.sources = backupHttpsSources(raw.sources);
+    result.replicas = [];
+    result.catalog = path('catalog');
+    if (raw.caFile !== undefined) result.caFile = path('caFile');
   } else {
+    if (raw.caFile !== undefined) fail('backup_chunk_inapplicable_option');
     if (raw.input !== undefined || !Array.isArray(raw.replicas) || !raw.replicas.length
       || raw.replicas.length > MAX_REPAIR_REPLICAS) fail('backup_chunk_replica_limit');
     result.catalog = path('catalog');
@@ -58,7 +74,7 @@ function optionsFor(raw, operation) {
     if (new Set(result.replicas).size !== result.replicas.length
       || result.replicas.reduce((n, p) => n + Buffer.byteLength(p), 0) > 256 * 1024) fail('backup_chunk_replica_limit');
   }
-  if ([result.approval, result.trustKey, result.catalog, ...result.replicas].includes(result.output)) fail('backup_chunk_separate_output_required');
+  if ([result.approval, result.trustKey, result.catalog, result.caFile, ...result.replicas].includes(result.output)) fail('backup_chunk_separate_output_required');
   return result;
 }
 // Operator adapters may validate a complete grammar before acquiring a witness.
@@ -82,7 +98,7 @@ async function authenticated(options) {
   return { encoded, key, verified };
 }
 function runtime(options, verified) {
-  let bytes = 0, reads = 0;
+  let bytes = 0, reads = 0, networkBytes = 0, requests = 0;
   const check = () => { options.live.check(); verified.checkCurrent(); };
   const requireBytes = count => { check(); if (count > options.maximumReadBytes - bytes) fail('backup_chunk_read_budget'); };
   const progress = async event => {
@@ -92,13 +108,19 @@ function runtime(options, verified) {
     check();
   };
   return { check, requireBytes, progress,
+    startRange() { check(); requests++; },
+    consumeRange(count) {
+      // Each request reserves its whole range before opening a connection.
+      bytes += count; networkBytes += count; reads++;
+    },
     async read(file, buffer, offset, length, position) {
       requireBytes(length);
       const result = await file.read(buffer, offset, length, position);
       bytes += result.bytesRead; reads++; check(); return result.bytesRead;
     },
     counters: () => ({ payload_bytes_read: String(bytes), payload_read_calls: reads,
-      maximum_read_bytes: BUFFER_BYTES, payload_read_budget: String(options.maximumReadBytes) }),
+      maximum_read_bytes: BUFFER_BYTES, payload_read_budget: String(options.maximumReadBytes),
+      ...(options.sources ? { network_payload_bytes_read: String(networkBytes), range_requests: requests } : {}) }),
   };
 }
 async function source(path, maximum, check) {
@@ -138,19 +160,19 @@ async function readCatalog(path, check) {
     await opened.verify(); check(); return bytes;
   } finally { await opened.file.close(); }
 }
-function catalogFor(statement) {
-  const size = Number(statement.artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
+function catalogFor(artifact, magic) {
+  const size = Number(artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
   const bytes = Buffer.alloc(HEADER_BYTES + count * DIGEST_BYTES + DIGEST_BYTES);
-  MAGIC.copy(bytes); bytes.writeBigUInt64BE(BigInt(size), 8);
-  Buffer.from(statement.artifact.sha256, 'hex').copy(bytes, 16);
+  magic.copy(bytes); bytes.writeBigUInt64BE(BigInt(size), 8);
+  Buffer.from(artifact.sha256, 'hex').copy(bytes, 16);
   bytes.writeUInt32BE(BACKUP_CHUNK_BYTES, 48); bytes.writeUInt32BE(count, 52);
   return bytes;
 }
-function parseCatalog(bytes, statement) {
-  const size = Number(statement.artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
+function parseCatalog(bytes, artifact, magic) {
+  const size = Number(artifact.bytes), count = Math.ceil(size / BACKUP_CHUNK_BYTES);
   if (bytes.length !== HEADER_BYTES + count * DIGEST_BYTES + DIGEST_BYTES
-    || !bytes.subarray(0, 8).equals(MAGIC) || bytes.readBigUInt64BE(8) !== BigInt(size)
-    || bytes.subarray(16, 48).toString('hex') !== statement.artifact.sha256
+    || !bytes.subarray(0, 8).equals(magic) || bytes.readBigUInt64BE(8) !== BigInt(size)
+    || bytes.subarray(16, 48).toString('hex') !== artifact.sha256
     || bytes.readUInt32BE(48) !== BACKUP_CHUNK_BYTES || bytes.readUInt32BE(52) !== count
     || !sha(bytes.subarray(0, -DIGEST_BYTES)).equals(bytes.subarray(-DIGEST_BYTES))) fail('backup_chunk_catalog_mismatch');
   return { size, count, digests: bytes.subarray(HEADER_BYTES, -DIGEST_BYTES) };
@@ -212,6 +234,7 @@ async function publish(options, rt, build) {
   } catch (caught) {
     problem = caught instanceof Error ? caught : backupError('backup_chunk_failed');
     problem.publication_state = state;
+    if (options.sources) problem.streaming = rt.counters();
     try { await retire(); } catch (error) { problem.cleanup_error = error.code ?? 'backup_chunk_cleanup_failed'; problem.staging_path = temporary; }
   } finally {
     for (const handle of [file, directory]) {
@@ -229,33 +252,99 @@ async function publish(options, rt, build) {
  * available. The original archive digest, NOT the hints, authenticates output.
  */
 export async function catalogRepositoryBackupChunks(raw) {
-  const options = optionsFor(raw, 'catalog'), { verified } = await authenticated(options);
+  return catalogChunks(optionsFor(raw, 'catalog'));
+}
+
+export async function catalogRepositoryBackupLfsChunks(raw) {
+  return catalogChunks(optionsFor(raw, 'catalog', true));
+}
+async function catalogChunks(options) {
+  const { verified } = await authenticated(options);
   const rt = runtime(options, verified), statement = verified.authentication.statement;
-  const size = Number(statement.artifact.bytes); rt.requireBytes(size);
   return publish(options, rt, async output => {
-    const input = await source(options.input, size, rt.check), bytes = catalogFor(statement);
-    const whole = createHash('sha256'), buffer = Buffer.alloc(BUFFER_BYTES);
-    try {
-      if (input.stat.size !== BigInt(size)) fail('backup_artifact_mismatch');
-      for (let at = 0, chunk = 0; at < size; chunk++) {
-        const end = Math.min(size, at + BACKUP_CHUNK_BYTES), digest = createHash('sha256');
-        while (at < end) {
-          const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, end - at), at);
-          if (!got) fail('backup_chunk_short_source');
-          digest.update(buffer.subarray(0, got)); whole.update(buffer.subarray(0, got)); at += got;
-          await rt.progress({ phase: 'catalog_scan', bytes_read: at, total_bytes: size });
-        }
-        digest.digest().copy(bytes, HEADER_BYTES + chunk * DIGEST_BYTES);
-      }
-      await input.verify();
-      if (whole.digest('hex') !== statement.artifact.sha256) fail('backup_artifact_mismatch');
-      sha(bytes.subarray(0, -DIGEST_BYTES)).copy(bytes, bytes.length - DIGEST_BYTES);
-      await writeAll(output, bytes, 0);
-      return { type: 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
-        archive: statement.artifact, chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
-        original_archive_authenticated: true, catalog_is_authority: false, native_content_verified: false };
-    } finally { buffer.fill(0); await input.file.close(); }
+    const catalog = await scanCatalog(options, rt, statement);
+    await writeAll(output, catalog.bytes, 0);
+    return catalog.receipt;
   });
+}
+
+async function scanCatalog(options, rt, statement) {
+  const artifact = options.lfs ?? statement.artifact;
+  const size = Number(artifact.bytes); rt.requireBytes(size);
+  const input = await source(options.input, size, rt.check), bytes = catalogFor(artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
+  const whole = createHash('sha256'), buffer = Buffer.alloc(BUFFER_BYTES);
+  try {
+    if (input.stat.size !== BigInt(size)) fail('backup_artifact_mismatch');
+    for (let at = 0, chunk = 0; at < size; chunk++) {
+      const end = Math.min(size, at + BACKUP_CHUNK_BYTES), digest = createHash('sha256');
+      while (at < end) {
+        const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, end - at), at);
+        if (!got) fail('backup_chunk_short_source');
+        digest.update(buffer.subarray(0, got)); whole.update(buffer.subarray(0, got)); at += got;
+        await rt.progress({ phase: 'catalog_scan', bytes_read: at, total_bytes: size });
+      }
+      digest.digest().copy(bytes, HEADER_BYTES + chunk * DIGEST_BYTES);
+    }
+    await input.verify();
+    if (whole.digest('hex') !== artifact.sha256) fail('backup_artifact_mismatch');
+    sha(bytes.subarray(0, -DIGEST_BYTES)).copy(bytes, bytes.length - DIGEST_BYTES);
+    const receipt = { type: options.lfs ? 'repository_backup_lfs_chunk_catalog' : 'repository_backup_chunk_catalog', bytes: bytes.length, sha256: sha(bytes).toString('hex'),
+      ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
+        lfs_payloads_verified: false, companion_pin_matched: true } : { archive: artifact, original_archive_authenticated: true }),
+      chunks: Math.ceil(size / BACKUP_CHUNK_BYTES), chunk_bytes: BACKUP_CHUNK_BYTES,
+      catalog_is_authority: false, native_content_verified: false };
+    return { bytes, receipt };
+  } finally { buffer.fill(0); await input.file.close(); }
+}
+
+// Validate the complete pair before publishing the first catalog. The signed
+// source and independently pinned companion use distinct catalog formats.
+export async function catalogRepositoryBackupPair(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('backup_invalid_options');
+  const { lfsInput, lfsOutput, expectedLfsBytes, expectedLfsSha256, ...common } = raw;
+  const sourceOptions = optionsFor(common, 'catalog');
+  const companionOptions = optionsFor({ ...common, input: lfsInput, output: lfsOutput,
+    expectedLfsBytes, expectedLfsSha256 }, 'catalog', true);
+  const { verified } = await authenticated(sourceOptions);
+  const rt = runtime(sourceOptions, verified), statement = verified.authentication.statement;
+  rt.requireBytes(Number(statement.artifact.bytes) + Number(companionOptions.lfs.bytes));
+  const inputs = await Promise.all([sourceOptions.input, companionOptions.input, sourceOptions.approval,
+    sourceOptions.trustKey].map(path => realpath(path)));
+  // Separate source, companion and trust inputs, including hard-link aliases.
+  const identities = await Promise.all(inputs.map(path => lstat(path, { bigint: true })));
+  if (identities.some((value, i) => identities.slice(0, i).some(other => same(value, other)))) {
+    fail('backup_chunk_separate_inputs_required');
+  }
+  const outputs = [];
+  for (const options of [sourceOptions, companionOptions]) {
+    rt.check();
+    const parent = await realpath(dirname(options.output));
+    const stat = await lstat(parent, { bigint: true });
+    if (!stat.isDirectory()) fail('backup_chunk_private_parent_required');
+    privateOwner(stat);
+    const destination = join(parent, basename(options.output));
+    if (inputs.includes(destination) || outputs.includes(destination)) fail('backup_chunk_separate_output_required');
+    try { await lstat(destination); fail('backup_chunk_output_exists'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    outputs.push(destination);
+    options.output = destination;
+  }
+  const sourceCatalog = await scanCatalog(sourceOptions, rt, statement);
+  const companionCatalog = await scanCatalog(companionOptions, rt, statement);
+  const publishCatalog = (options, catalog) => publish(options, rt, async file => {
+    await writeAll(file, catalog.bytes, 0);
+    return catalog.receipt;
+  });
+  const source = await publishCatalog(sourceOptions, sourceCatalog);
+  try {
+    const lfs = await publishCatalog(companionOptions, companionCatalog);
+    return { type: 'repository_backup_pair_chunk_catalogs', source_catalog: source, lfs_catalog: lfs,
+      streaming: rt.counters(), source_archive_authenticated: true, companion_pin_matched: true,
+      lfs_companion_signed: false, native_content_verified: false, catalog_is_authority: false };
+  } catch (error) {
+    error.source_catalog = source;
+    throw error;
+  }
 }
 
 /** Recover one explicitly approved artifact when no complete replica is usable.
@@ -264,13 +353,40 @@ export async function catalogRepositoryBackupChunks(raw) {
  * signature before publication. No source repair, resigning or native restore.
  */
 export async function reconstructRepositoryBackup(raw) {
-  const options = optionsFor(raw, 'repair'), { verified } = await authenticated(options);
+  return reconstructChunks(optionsFor(raw, 'repair'));
+}
+
+export async function reconstructRepositoryBackupLfs(raw) {
+  return reconstructChunks(optionsFor(raw, 'repair', true));
+}
+
+async function copyLocalChunk(input, output, buffer, start, length, expected, rt, progress) {
+  const end = start + length, digest = createHash('sha256');
+  await fromReplica(() => input.verify());
+  for (let at = start; at < end;) {
+    const got = await fromReplica(async () => {
+      const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, end - at), at);
+      if (!got) fail('backup_chunk_short_source'); return got;
+    });
+    digest.update(buffer.subarray(0, got)); await writeAll(output, buffer.subarray(0, got), at);
+    at += got; await progress();
+  }
+  await fromReplica(() => input.verify());
+  return digest.digest().equals(expected);
+}
+
+async function reconstructChunks(options) {
+  const { verified } = await authenticated(options);
   const rt = runtime(options, verified), statement = verified.authentication.statement;
-  const catalog = parseCatalog(await readCatalog(options.catalog, rt.check), statement);
+  const artifact = options.lfs ?? statement.artifact;
+  const catalog = parseCatalog(await readCatalog(options.catalog, rt.check), artifact, options.lfs ? LFS_MAGIC : SOURCE_MAGIC);
   rt.requireBytes(2 * catalog.size); // At least one source pass plus full readback.
+  const ca = await readBackupDownloadCa(options.caFile, options.live);
   return publish(options, rt, async output => {
     const sources = [], buffer = Buffer.alloc(BUFFER_BYTES);
-    const counts = options.replicas.map(input => ({ input, chunks_used: 0, chunks_rejected: 0, unavailable: null }));
+    const counts = options.sources
+      ? options.sources.map(({ source_sha256 }) => ({ source_sha256, chunks_used: 0, chunks_rejected: 0, unavailable: null }))
+      : options.replicas.map(input => ({ input, chunks_used: 0, chunks_rejected: 0, unavailable: null }));
     let primary;
     try {
       for (const path of options.replicas) {
@@ -282,37 +398,46 @@ export async function reconstructRepositoryBackup(raw) {
       }
       for (let chunk = 0; chunk < catalog.count; chunk++) {
         const start = chunk * BACKUP_CHUNK_BYTES, length = Math.min(BACKUP_CHUNK_BYTES, catalog.size - start);
+        const expected = catalog.digests.subarray(chunk * DIGEST_BYTES, (chunk + 1) * DIGEST_BYTES);
         let found = false;
-        for (let index = 0; index < sources.length; index++) {
-          const input = sources[index]; if (!input) continue;
+        // One attempt per explicit replica per chunk. No response can add a
+        // source, schedule more seeks or expand the verified catalog extent.
+        for (let index = 0; index < counts.length; index++) {
+          const count = counts[index];
+          if (count.unavailable) continue;
+          const remote = options.sources?.[index], input = sources[index];
           rt.check();
-          if (input.stat.size < BigInt(start + length)) { counts[index].chunks_rejected++; continue; }
-          // Reserve enough for this attempt, remaining successful chunks and
-          // mandatory final readback. Unsuccessful attempts consume real work.
+          if (input && input.stat.size < BigInt(start + length)) { count.chunks_rejected++; continue; }
+          // Reserve this attempt plus all still-needed chunks and final readback.
           rt.requireBytes(2 * catalog.size - start);
-          let at = start; const digest = createHash('sha256');
-          try {
-            await fromReplica(() => input.verify());
-            while (at < start + length) {
-              const got = await fromReplica(async () => {
-                const got = await rt.read(input.file, buffer, 0, Math.min(buffer.length, start + length - at), at);
-                if (!got) fail('backup_chunk_short_source'); return got;
-              });
-              digest.update(buffer.subarray(0, got)); await writeAll(output, buffer.subarray(0, got), at); at += got;
-              await rt.progress({ phase: 'repair_read', chunk_index: chunk, replica_index: index,
-                ...rt.counters() });
+          const progress = () => rt.progress({ phase: 'repair_read', chunk_index: chunk, replica_index: index,
+            ...rt.counters() });
+          let matched;
+          if (remote) {
+            rt.startRange();
+            try {
+              await transferBackupBody(remote, ca, { bytes: String(length), sha256: expected.toString('hex') },
+                output, rt.check, options.live, rt.consumeRange, progress, { start, total: catalog.size });
+              matched = true;
+            } catch (error) {
+              if (!isUnavailableBackupSource(error)) throw error;
+              rt.check();
+              // A missing resource cannot supply later ranges. Corrupt bytes
+              // here say nothing about a different range at the same location.
+              if (error.http_status === 404 || error.http_status === 410) count.unavailable = error.code;
+              count.last_rejection = error.code;
             }
-            await fromReplica(() => input.verify());
-          } catch (error) {
-            if (error.code !== 'backup_chunk_replica_unavailable') throw error;
-            counts[index].unavailable = error.cause.code; counts[index].chunks_rejected++;
-            // An input that changed is never reconsidered later in this run.
-            await input.file.close(); sources[index] = null; continue;
+          } else {
+            try {
+              matched = await copyLocalChunk(input, output, buffer, start, length, expected, rt, progress);
+            } catch (error) {
+              if (error.code !== 'backup_chunk_replica_unavailable') throw error;
+              count.unavailable = error.cause.code;
+              await input.file.close(); sources[index] = null;
+            }
           }
-          if (!digest.digest().equals(catalog.digests.subarray(chunk * DIGEST_BYTES, (chunk + 1) * DIGEST_BYTES))) {
-            counts[index].chunks_rejected++; continue;
-          }
-          counts[index].chunks_used++; found = true;
+          if (!matched) { count.chunks_rejected++; continue; }
+          count.chunks_used++; found = true;
           await rt.progress({ phase: 'chunk_reconstructed', chunk_index: chunk, chunks: catalog.count, replica_index: index });
           break;
         }
@@ -321,9 +446,11 @@ export async function reconstructRepositoryBackup(raw) {
           error.replicas = counts; throw error;
         }
       }
-      return { type: 'repository_backup_reconstructed', bytes: catalog.size, sha256: statement.artifact.sha256,
+      return { type: options.lfs ? 'repository_backup_lfs_reconstructed' : 'repository_backup_reconstructed', bytes: catalog.size, sha256: artifact.sha256,
         chunks: catalog.count, chunk_bytes: BACKUP_CHUNK_BYTES, replicas: counts,
-        authentication: verified.authentication, original_archive_authenticated: true,
+        authentication: verified.authentication,
+        ...(options.lfs ? { lfs_companion: artifact, source_archive: statement.artifact, lfs_companion_signed: false,
+          lfs_payloads_verified: false, companion_pin_matched: true } : { original_archive_authenticated: true }),
         catalog_is_authority: false, native_content_verified: false, repository_changed: false,
         complete_capsule_restored: false, newest_checkpoint_verified: false };
     } catch (error) { primary = error; throw error; }

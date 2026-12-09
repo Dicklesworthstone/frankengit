@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Durable private custody, explicit resume, and independently supplied trust.
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl } from './lib/repository-backup-io.mjs';
 import { backupDecimal, backupPolicy } from './lib/repository-backup-approval.mjs';
-import { MAX_BACKUP_UPLOAD_TARGETS, MAX_BACKUP_UPLOAD_TOTAL_BYTES, repositoryBackupUploadJobOptions,
+import { backupLfsSha256 } from './lib/repository-backup-lfs.mjs';
+import { MAX_BACKUP_UPLOAD_TARGETS, MAX_BACKUP_UPLOAD_TOTAL_BYTES, MAX_PAIRED_BACKUP_UPLOAD_TOTAL_BYTES, repositoryBackupUploadJobOptions,
   sealRepositoryBackupUploadJob, runRepositoryBackupUploadJob } from './lib/repository-backup-upload-job.mjs';
 
 export const UPLOAD_JOB_USAGE = `Usage: node scripts/repository_backup_upload_job.mjs seal|run [OPTIONS]
@@ -14,21 +15,27 @@ Both operations require:
   --tenant-id HEX --repository-id HEX --incarnation-id HEX --object-format sha1|sha256
   --minimum-head-generation N     Independent floor, never weaker than sealed policy
   --target PRIVATE_JSON          Repeat for 1..16 HTTPS archive/approval destinations
+Paired Git and LFS jobs require on both operations:
+  --expected-lfs-sha256 HEX       Independently retained companion digest
+  --fg ABSOLUTE_BINARY --verification-instance N   Native signed pair verification
+  --max-objects N --max-blob-bytes N                Optional native verification limits
 Seal additionally requires:
   --job-directory DIRECTORY       Existing private directory for durable custody
   --input ARCHIVE --approval DSSE  Original signed archive and detached approval
+  --lfs-archive COMPANION          Original companion for paired jobs
 Run additionally requires:
   --intent JOB_JSON               Exact upload-job-sha256-<digest>.json from seal
 Optional:
   --ca-file CERTIFICATE_PEM        Independent TLS CA for all selected destinations
   --max-archive-bytes N            Archive ceiling, default 1 GiB, maximum 1 TiB
-  --max-total-bytes N              Per-attempt aggregate archive payload allowance
+  --max-total-bytes N              Per-attempt aggregate Git and LFS payload allowance
   --timeout-secs N                 One deadline including controls, 1..3600
   --progress-json                  Redacted milestones on stderr; result on stdout
 
 Each target file is private, single-link JSON with this shape:
   {"archive":{"get":"https://...","put":"https://..."},
    "approval":{"get":"https://...","put":"https://..."}}
+Paired targets also include "lfs" with its own GET and PUT URLs.
 GET and PUT must name the same logical object; signed query capabilities may
 differ. Seal preserves the exact authenticated archive and approval locally,
 then synchronizes an immutable intent before any remote publication is possible.
@@ -42,12 +49,12 @@ must implement If-None-Match:* and 100-continue. There is no automatic retry of
 an uncertain PUT, overwrite or delete. Keep the job after interruption or lost
 stdout; completed targets and ambiguous publication are reported separately.
 Original source and approval paths are not needed after a successful seal.
-This is signed offsite publication, not native archive verification, a freshness
-witness, physical-durability proof or proof of independent failure domains.
+Paired jobs verify the Git archive and LFS companion together with fg. Offsite
+receipts record HTTPS readback of the files at each selected destination.
 `;
 const fail = code => { throw backupError(code); };
 const PATHS = { '--input': 'input', '--approval': 'approval', '--trust-key': 'trustKey',
-  '--job-directory': 'jobDirectory', '--intent': 'intent', '--ca-file': 'caFile' };
+  '--job-directory': 'jobDirectory', '--intent': 'intent', '--ca-file': 'caFile', '--lfs-archive': 'lfsArchive' };
 const POLICY = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
 
@@ -58,7 +65,7 @@ export function uploadJobArguments(args) {
     || args.reduce((n, value) => n + Buffer.byteLength(value), 0) > 128 * 1024) fail('backup_upload_job_argument_limit');
   const operation = args[0];
   if (!['seal', 'run'].includes(operation)) fail('backup_upload_job_operation');
-  const parameters = { policy: {} }, targetFiles = [], seen = new Set(); let progressJson = false;
+  const parameters = { policy: {} }, targetFiles = [], seen = new Set(); let progressJson = false, totalBytes;
   const next = at => { if (!args[at] || args[at].startsWith('--')) fail('backup_upload_job_missing_value'); return args[at]; };
   for (let at = 1; at < args.length; at++) {
     const flag = args[at];
@@ -71,8 +78,15 @@ export function uploadJobArguments(args) {
     if (flag === '--progress-json') { progressJson = true; continue; }
     if (Object.hasOwn(PATHS, flag)) parameters[PATHS[flag]] = resolve(backupPath(next(++at)));
     else if (Object.hasOwn(POLICY, flag)) parameters.policy[POLICY[flag]] = next(++at);
+    else if (flag === '--fg') {
+      parameters.fg = backupPath(next(++at));
+      if (!isAbsolute(parameters.fg)) fail('backup_absolute_fg_required');
+    } else if (flag === '--expected-lfs-sha256') parameters.expectedLfsSha256 = backupLfsSha256(next(++at));
+    else if (flag === '--verification-instance') parameters.verificationInstance = backupDecimal(next(++at), 9223372036854775807n);
+    else if (flag === '--max-objects') parameters.maximumObjects = Number(backupDecimal(next(++at), BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') parameters.maximumBlobBytes = Number(backupDecimal(next(++at), BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--max-archive-bytes') parameters.maximumBytes = Number(backupDecimal(next(++at), BigInt(BACKUP_LIMITS.maximumArchiveBytes)));
-    else if (flag === '--max-total-bytes') parameters.maximumTotalBytes = Number(backupDecimal(next(++at), BigInt(MAX_BACKUP_UPLOAD_TOTAL_BYTES)));
+    else if (flag === '--max-total-bytes') totalBytes = next(++at);
     else if (flag === '--timeout-secs') parameters.timeoutMs = Number(backupDecimal(next(++at), 3600n)) * 1000;
     else fail('backup_upload_job_unknown_option');
   }
@@ -83,9 +97,16 @@ export function uploadJobArguments(args) {
     if (parameters.intent !== undefined) fail('backup_upload_job_inapplicable_option');
     for (const field of ['jobDirectory', 'input', 'approval']) backupPath(parameters[field]);
   } else {
-    if (['jobDirectory', 'input', 'approval'].some(field => parameters[field] !== undefined)) fail('backup_upload_job_inapplicable_option');
+    if (['jobDirectory', 'input', 'approval', 'lfsArchive'].some(field => parameters[field] !== undefined)) fail('backup_upload_job_inapplicable_option');
     backupPath(parameters.intent);
   }
+  const paired = parameters.expectedLfsSha256 !== undefined;
+  if (operation === 'seal' && paired !== (parameters.lfsArchive !== undefined)) fail('backup_lfs_pair_required');
+  if (paired) {
+    if (parameters.fg === undefined || parameters.verificationInstance === undefined) fail('backup_lfs_pair_required');
+  } else if (['fg', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes'].some(field => parameters[field] !== undefined)) fail('backup_lfs_pair_required');
+  if (totalBytes !== undefined) parameters.maximumTotalBytes = Number(backupDecimal(totalBytes,
+    BigInt(paired ? MAX_PAIRED_BACKUP_UPLOAD_TOTAL_BYTES : MAX_BACKUP_UPLOAD_TOTAL_BYTES)));
   backupLifetime({ maximumBytes: parameters.maximumBytes, timeoutMs: parameters.timeoutMs });
   const { caFile, ...options } = parameters;
   return Object.freeze({ operation, parameters: Object.freeze(options), targetFiles: Object.freeze(targetFiles), caFile, progressJson });

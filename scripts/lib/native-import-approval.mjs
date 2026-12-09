@@ -27,22 +27,41 @@ export function validateApprovalBinding(value) {
 }
 async function authorization(encoded, key, policy, live, maximumBytes) {
   live.check();
-  await verifySourceAttestation(encoded, key, policy, { signal: live.signal, maximumBytes }); live.check();
+  const initial = await verifySourceAttestation(encoded, key, policy, { signal: live.signal, maximumBytes });
+  live.check();
+  const { bytes, sha256 } = initial.statement.artifact;
+
+  async function match(bytes, sha256) {
+    const current = await verifySourceAttestation(encoded, key, policy, { signal: live.signal, maximumBytes });
+    live.check();
+    if (bytes !== current.statement.artifact.bytes || sha256 !== current.statement.artifact.sha256) {
+      throw importError('attestation_artifact_mismatch');
+    }
+    return current;
+  }
+
   return {
-    binding: { profile: 'dsse-ed25519-source-v1', envelope_sha256: hash(encoded), public_key_sha256: hash(key), policy },
-    files: [[APPROVAL_FILES[0], encoded], [APPROVAL_FILES[1], key]],
+    // A signed expectation for preflight. Only the importer's stream can
+    // establish what was actually read or copied into private custody.
+    artifact: Object.freeze({ bytes, sha256 }),
+    binding: { profile: 'dsse-ed25519-source-v1', envelope_sha256: hash(encoded), public_key_sha256: hash(key), policy: { ...policy } },
+    files: [[APPROVAL_FILES[0], Buffer.from(encoded)], [APPROVAL_FILES[1], Buffer.from(key)]],
     async check(bytes) {
       live.check();
-      // The importer owns these bytes. Match that exact custody to the signed
-      // statement, checking current signature policy after hashing too.
       if (bytes.length > maximumBytes) throw importError('attestation_bundle_byte_limit');
       const digest = await artifactHash(bytes, live.signal);
-      const matched = await verifySourceAttestation(encoded, key, policy, { signal: live.signal, maximumBytes });
+      return match(bytes.length, digest);
+    },
+    // The file-backed importer supplies observations from its own stream and
+    // readback. This comparison by itself cannot verify a file or Git closure.
+    async checkArtifact(measured) {
       live.check();
-      if (bytes.length !== matched.statement.artifact.bytes || digest !== matched.statement.artifact.sha256) {
-        throw importError('attestation_artifact_mismatch');
-      }
-      return matched;
+      if (!exact(measured, ['bytes', 'sha256'])) throw importError('invalid_attestation_artifact');
+      const { bytes, sha256 } = measured;
+      if (!Number.isSafeInteger(bytes) || bytes < 1 || typeof sha256 !== 'string'
+        || sha256.length !== 64 || !/^[0-9a-f]{64}$/.test(sha256)) throw importError('invalid_attestation_artifact');
+      if (bytes > maximumBytes) throw importError('attestation_bundle_byte_limit');
+      return match(bytes, sha256);
     },
   };
 }

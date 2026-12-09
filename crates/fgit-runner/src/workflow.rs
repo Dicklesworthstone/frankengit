@@ -6,8 +6,9 @@
 //! This is not a hostile-code sandbox or an authoritative green-check issuer.
 
 use crate::Commitment;
+use fgit_schema::workflow::OutputValues;
 pub use fgit_schema::workflow::triggers::TriggerSelectionError;
-use fgit_schema::workflow::{self, Condition, Job, WorkflowGraph};
+use fgit_schema::workflow::{self, Job, WorkflowGraph};
 pub use fgit_schema::workflow::{Job as WorkflowJob, StepContext, StepShell};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,9 +19,12 @@ use std::time::{Duration, Instant};
 mod process;
 #[cfg(target_os = "linux")]
 pub use process::{
-    TrustedCommandObservation, TrustedCommandOutcome, run_trusted_command, run_trusted_step,
-    run_trusted_step_with_context,
+    TrustedCommandObservation, TrustedCommandOutcome, TrustedStepOutputFile, run_trusted_command,
+    run_trusted_step, run_trusted_step_with_context, run_trusted_step_with_output_values,
 };
+mod output_values;
+pub use output_values::{StepExecution, StepOutputCapture, StepOutputObservation};
+pub(crate) mod conditions;
 
 pub const TRUSTED_RUNNER_LABEL: &str = "fgit-trusted-local";
 pub const PROFILE: &str = "trusted-local-foreground-v1";
@@ -88,6 +92,7 @@ pub enum WorkflowError {
     InvalidScript,
     UnsupportedStepContext,
     UnsupportedStepShell,
+    UnsupportedOutputValues,
     UnsupportedRunner(String),
     ExecutionLimit,
 }
@@ -177,6 +182,10 @@ impl WorkflowPlan {
         elapsed: &dyn Fn() -> Duration,
     ) -> Result<WorkflowReport, WorkflowError> {
         limits.validate()?;
+        let output_values = self.graph.has_output_values();
+        if output_values && !executor.supports_output_values() {
+            return Err(WorkflowError::UnsupportedOutputValues);
+        }
         if self.graph.has_explicit_shells() && !executor.supports_step_shell() {
             return Err(WorkflowError::UnsupportedStepShell);
         }
@@ -190,10 +199,11 @@ impl WorkflowPlan {
             return Err(WorkflowError::UnsupportedStepContext);
         }
         let deadlines = self.graph.has_deadlines();
+        let predicates = self.graph.has_conditional_predicates();
         let caller_cancelled = Cell::new(false);
         let caller_live = || {
             let allowed = live();
-            if deadlines && !allowed {
+            if (deadlines || output_values || predicates) && !allowed {
                 caller_cancelled.set(true);
             }
             allowed && !caller_cancelled.get()
@@ -213,6 +223,7 @@ impl WorkflowPlan {
             jobs: Vec::new(),
         };
         let mut completed = BTreeMap::new();
+        let mut exported = BTreeMap::<String, OutputValues>::new();
         let mut remaining = limits.total_output_bytes;
         let mut log_finalization_left = LOG_FINALIZATION_TIMEOUT;
         let mut containment_lost = false;
@@ -227,21 +238,37 @@ impl WorkflowPlan {
                 outcome: JobOutcome::Succeeded,
                 steps: Vec::new(),
                 failure: None,
+                output_values: output_values.then(OutputValues::default),
             };
-            if containment_lost || cancelled || !run_live() {
+            let run_job = if containment_lost || cancelled || !run_live() {
                 result.outcome = if containment_lost || cancelled {
                     JobOutcome::Cancelled
                 } else {
                     stopped()
                 };
+                false
             } else if job
                 .matrix
                 .as_ref()
                 .is_some_and(|binding| stopped_matrices.contains(binding.source_job()))
-                || !job_condition(job.condition, &job.needs, &completed)
             {
                 result.outcome = JobOutcome::Skipped;
+                false
             } else {
+                match conditions::job_condition(&job.condition, &job.needs, &completed, &exported) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        result.outcome = JobOutcome::Skipped;
+                        false
+                    }
+                    Err(failure) => {
+                        result.outcome = JobOutcome::Refused;
+                        result.failure = Some(failure);
+                        false
+                    }
+                }
+            };
+            if run_job {
                 // Workspace/custody startup consumes the same absolute job
                 // budget as its steps and output capture. It never resets.
                 let job_started = elapsed();
@@ -276,13 +303,31 @@ impl WorkflowPlan {
                     }
                     Ok(()) => {
                         let mut ordinary_failed = false;
+                        let mut step_states = conditions::StepStates::default();
                         for (step_index, step) in job.steps.iter().enumerate() {
                             if !job_live() {
                                 result.outcome = job_stopped();
                                 break;
                             }
-                            if !step_condition(step.condition, ordinary_failed) {
-                                continue;
+                            match conditions::step_condition(
+                                &step.condition,
+                                ordinary_failed,
+                                job.matrix.as_ref(),
+                                &completed,
+                                &exported,
+                                &step_states,
+                                &result,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    step_states.skipped(step.id.as_deref());
+                                    continue;
+                                }
+                                Err(failure) => {
+                                    result.outcome = JobOutcome::Refused;
+                                    result.failure = Some(failure);
+                                    break;
+                                }
                             }
                             if remaining < 2 {
                                 result.outcome = JobOutcome::OutputLimit;
@@ -300,9 +345,19 @@ impl WorkflowPlan {
                                 result.outcome = job_stopped();
                                 break;
                             }
+                            // Reserve capture and both streams from the same
+                            // finite run allowance. Failed jobs cannot replenish it.
+                            let capture = step.id.as_deref().map(|step_id| StepOutputCapture {
+                                step_id,
+                                max_bytes: (remaining / 3)
+                                    .min(fgit_schema::workflow::outputs::MAX_OUTPUT_BYTES),
+                            });
+                            let capture_bytes = capture.map_or(0, |capture| capture.max_bytes);
                             let budget = StepLimits {
                                 timeout,
-                                stream_bytes: limits.stream_bytes.min(remaining / 2),
+                                stream_bytes: limits
+                                    .stream_bytes
+                                    .min((remaining - capture_bytes) / 2),
                             };
                             let capped = job_timeout.is_some() || step.timeout_minutes.is_some();
                             let step_expired = || elapsed().saturating_sub(step_started) >= timeout;
@@ -314,15 +369,41 @@ impl WorkflowPlan {
                                 }
                                 allowed
                             };
-                            let observed = executor.execute_step_with_context(
-                                step_index,
-                                &step.run,
-                                &step.context,
-                                budget,
-                                &step_live,
-                            );
+                            let context = if step.context.needs_environment().is_empty() {
+                                Ok(step.context.clone())
+                            } else {
+                                step.context.resolve_outputs(|reference| {
+                                    exported
+                                        .get(reference.job_id())?
+                                        .get(reference.output_name())
+                                })
+                            }
+                            .and_then(|context| {
+                                output_values::resolve_step_environment(context, &result)
+                            });
+                            let observed = context.map_err(|error| WorkerFailure::new(
+                                if error == workflow::ContextRefusal::MissingStepOutput {
+                                    "required earlier step output has no successful observed producer value"
+                                } else {
+                                    "required dependency output is missing or exceeds the step environment bounds"
+                                }, false,
+                            )).and_then(|context| {
+                                if output_values {
+                                    executor.execute_step_with_output_values(
+                                        step_index, &step.run, &context, budget, capture, &step_live,
+                                    )
+                                } else {
+                                    executor.execute_step_with_context(
+                                        step_index, &step.run, &context, budget, &step_live,
+                                    ).map(|observation| StepExecution { observation, outputs: None })
+                                }
+                            });
                             match observed {
                                 Err(failure) => {
+                                    // A malformed capture may have consumed its
+                                    // entire reservation before refusing. No next
+                                    // job can reclaim those unobserved bytes.
+                                    remaining -= capture_bytes;
                                     containment_lost |= failure.retain_workspace;
                                     result.outcome =
                                         if !failure.retain_workspace && capped && !step_live() {
@@ -340,7 +421,10 @@ impl WorkflowPlan {
                                     ));
                                     break;
                                 }
-                                Ok(mut observed) => {
+                                Ok(StepExecution {
+                                    observation: mut observed,
+                                    mut outputs,
+                                }) => {
                                     // Normalize safety outcomes BEFORE clamping output.
                                     // A second metadata defect must never conceal loss of
                                     // containment or turn cancellation into an output error.
@@ -357,8 +441,10 @@ impl WorkflowPlan {
                                         observed.retain_workspace = true;
                                         containment_lost = true;
                                     }
-                                    let output_exceeded = observed.stdout.len()
-                                        > budget.stream_bytes
+                                    let invalid_values =
+                                        output_values::normalize_capture(capture, &mut outputs);
+                                    let output_exceeded = invalid_values
+                                        || observed.stdout.len() > budget.stream_bytes
                                         || observed.stderr.len() > budget.stream_bytes;
                                     if output_exceeded {
                                         observed.stdout.truncate(budget.stream_bytes);
@@ -389,9 +475,21 @@ impl WorkflowPlan {
                                         observed.outcome = StepOutcome::OutputLimit;
                                     }
                                     remaining -= observed.stdout.len() + observed.stderr.len();
+                                    remaining -=
+                                        outputs.as_ref().map_or(0, |output| output.captured_bytes);
+                                    if observed.outcome != StepOutcome::Succeeded
+                                        || !observed.output_complete
+                                        || observed.retain_workspace
+                                    {
+                                        if let Some(output) = &mut outputs {
+                                            output.values = OutputValues::default();
+                                        }
+                                    }
                                     let outcome = observed.outcome;
                                     let mut step_report = StepReport {
                                         index: step_index,
+                                        id: step.id.clone(),
+                                        outputs,
                                         name: step.name.clone(),
                                         script: Commitment::of_bytes(step.run.as_bytes()),
                                         shell: step.context.shell(),
@@ -402,6 +500,7 @@ impl WorkflowPlan {
                                     let tolerated =
                                         !containment_lost && step_report.can_tolerate_failure();
                                     step_report.outcome_tolerated = tolerated;
+                                    step_states.observed(step.id.as_deref(), outcome, tolerated);
                                     result.steps.push(step_report);
                                     if tolerated {
                                         // Preserve the actual failed observation. Only this
@@ -432,6 +531,19 @@ impl WorkflowPlan {
                         // into a green result, but still run non-cancellable close.
                         if result.outcome == JobOutcome::Succeeded && !job_live() {
                             result.outcome = job_stopped();
+                        }
+                        if output_values && result.outcome == JobOutcome::Succeeded {
+                            match output_values::export_job(job, &result) {
+                                Ok(values) if values.decoded_bytes() <= remaining => {
+                                    remaining -= values.decoded_bytes();
+                                    result.output_values = Some(values);
+                                }
+                                Ok(_) => result.outcome = JobOutcome::OutputLimit,
+                                Err(failure) => {
+                                    result.outcome = JobOutcome::Refused;
+                                    result.failure = Some(failure);
+                                }
+                            }
                         }
                         // Persist required outputs before the quiescent working
                         // copy closes and before durable terminal observation.
@@ -556,49 +668,19 @@ impl WorkflowPlan {
                 stopped_matrices.insert(binding.source_job());
             }
             cancelled |= result.outcome == JobOutcome::Cancelled;
+            if let Some(values) = &mut result.output_values {
+                if result.outcome == JobOutcome::Succeeded {
+                    exported.insert(job.id.clone(), values.clone());
+                } else {
+                    *values = OutputValues::default();
+                }
+            }
             completed.insert(job.id.as_str(), result.outcome);
+            conditions::extend_matrix_results(&self.graph.jobs, &mut completed);
             executor.observe_job(&result);
             report.jobs.push(result);
         }
         Ok(report)
-    }
-}
-
-fn job_condition(
-    condition: Condition,
-    needs: &[String],
-    completed: &BTreeMap<&str, JobOutcome>,
-) -> bool {
-    let states = needs
-        .iter()
-        .filter_map(|need| completed.get(need.as_str()).copied())
-        .collect::<Vec<_>>();
-    if states.len() != needs.len() {
-        return false;
-    }
-    let unsafe_terminal = states
-        .iter()
-        .any(|state| matches!(state, JobOutcome::Cancelled | JobOutcome::Refused));
-    match condition {
-        Condition::Success => states.iter().all(|state| *state == JobOutcome::Succeeded),
-        Condition::Failure => {
-            !unsafe_terminal
-                && states.iter().any(|state| {
-                    matches!(
-                        state,
-                        JobOutcome::Failed | JobOutcome::TimedOut | JobOutcome::OutputLimit
-                    )
-                })
-        }
-        Condition::Always => !unsafe_terminal,
-    }
-}
-
-const fn step_condition(condition: Condition, ordinary_failed: bool) -> bool {
-    match condition {
-        Condition::Success => !ordinary_failed,
-        Condition::Failure => ordinary_failed,
-        Condition::Always => true,
     }
 }
 
@@ -634,6 +716,36 @@ pub trait WorkflowExecutor {
     /// selection while still claiming to support the original step context.
     fn supports_step_shell(&self) -> bool {
         false
+    }
+
+    /// Opt in only when named steps receive bounded, owned output-file capture.
+    fn supports_output_values(&self) -> bool {
+        false
+    }
+
+    /// Output-aware execution receives an already resolved literal context.
+    /// Older adapters refuse named capture instead of silently dropping data.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_step_with_output_values(
+        &mut self,
+        index: usize,
+        script: &str,
+        context: &StepContext,
+        limits: StepLimits,
+        capture: Option<StepOutputCapture<'_>>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<StepExecution, WorkerFailure> {
+        if capture.is_some() {
+            return Err(WorkerFailure::new(
+                "executor does not support step output capture",
+                false,
+            ));
+        }
+        self.execute_step_with_context(index, script, context, limits, live)
+            .map(|observation| StepExecution {
+                observation,
+                outputs: None,
+            })
     }
 
     /// Default adapters refuse new inputs rather than ignoring them.
@@ -797,6 +909,9 @@ pub struct StepObservation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StepReport {
     pub index: usize,
+    /// Explicit source identifier; never synthesized from display names.
+    pub id: Option<String>,
+    pub outputs: Option<StepOutputObservation>,
     pub name: Option<String>,
     pub script: Commitment,
     /// Exact selected native shell; `None` retains the legacy sh -eu profile.
@@ -827,6 +942,8 @@ pub struct JobReport {
     pub outcome: JobOutcome,
     pub steps: Vec<StepReport>,
     pub failure: Option<WorkerFailure>,
+    /// Some(empty) records the output-aware grammar even for skipped jobs.
+    pub output_values: Option<OutputValues>,
 }
 impl JobReport {
     /// Whether the owning executor reported unresolved containment. An absent
@@ -851,6 +968,16 @@ pub struct WorkflowReport {
     pub jobs: Vec<JobReport>,
 }
 impl WorkflowReport {
+    #[must_use]
+    pub fn has_output_values(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            job.output_values.is_some()
+                || job
+                    .steps
+                    .iter()
+                    .any(|step| step.id.is_some() || step.outputs.is_some())
+        })
+    }
     /// Whether observed steps require explicit optional-failure evidence.
     #[must_use]
     pub fn has_continue_on_error(&self) -> bool {
@@ -879,7 +1006,8 @@ impl WorkflowReport {
     /// forge event or an independently authorized required-check result.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let optional_failures = self.has_continue_on_error();
+        let output_values = self.has_output_values();
+        let optional_failures = self.has_continue_on_error() || output_values;
         let per_step_shells = self.has_step_shells() || optional_failures;
         let jobs = self.jobs.iter().map(|job| {
             let steps = job.steps.iter().map(|step| {
@@ -888,16 +1016,20 @@ impl WorkflowReport {
                 let tolerance = if optional_failures {
                     format!(",\"continue_on_error\":{},\"outcome_tolerated\":{}", step.continue_on_error, step.outcome_tolerated)
                 } else { String::new() };
-                format!("{{\"index\":{},\"name\":{},\"script\":\"{}\"{shell}{tolerance},\"outcome\":\"{}\",\"exit_code\":{},\"stdout_hex\":\"{}\",\"stderr_hex\":\"{}\",\"elapsed_millis\":{},\"output_complete\":{},\"workspace_retained\":{}}}",
+                let values = if output_values { output_values::step_fields(step) } else { String::new() };
+                format!("{{\"index\":{},\"name\":{},\"script\":\"{}\"{shell}{tolerance},\"outcome\":\"{}\",\"exit_code\":{},\"stdout_hex\":\"{}\",\"stderr_hex\":\"{}\",\"elapsed_millis\":{},\"output_complete\":{},\"workspace_retained\":{}{values}}}",
                     step.index, step.name.as_ref().map_or_else(|| "null".to_owned(), |name| quote(name)),
                     step.script, o.outcome.token(), o.exit_code.map_or_else(|| "null".to_owned(), |code| code.to_string()),
                     hex(&o.stdout), hex(&o.stderr), o.elapsed_millis, o.output_complete, o.retain_workspace)
             }).collect::<Vec<_>>().join(",");
             let failure = job.failure.as_ref().map_or_else(|| "null".to_owned(), |failure|
                 format!("{{\"detail\":{},\"workspace_retained\":{}}}", quote(&failure.detail), failure.retain_workspace));
-            format!("{{\"id\":{},\"outcome\":\"{}\",\"steps\":[{steps}],\"failure\":{failure}}}", quote(&job.id), job.outcome.token())
+            let values = if output_values { format!(",\"output_values\":{}", job.output_values.as_ref().map_or_else(|| "null".into(), output_values::values_json)) } else { String::new() };
+            format!("{{\"id\":{},\"outcome\":\"{}\",\"steps\":[{steps}],\"failure\":{failure}{values}}}", quote(&job.id), job.outcome.token())
         }).collect::<Vec<_>>().join(",");
-        let (version, shell) = if optional_failures {
+        let (version, shell) = if output_values {
+            (4, ",\"shell\":null,\"shell_flags\":null".to_owned())
+        } else if optional_failures {
             (3, ",\"shell\":null,\"shell_flags\":null".to_owned())
         } else if per_step_shells {
             (2, ",\"shell\":null,\"shell_flags\":null".to_owned())

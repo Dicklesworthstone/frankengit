@@ -12,6 +12,8 @@ use fgit_forge::{AggregateVersion, PullRequestNumber, QueueNumber};
 use fgit_schema::json::{self, Object, Value};
 use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, PolicyEpoch};
 
+mod rebase;
+
 pub(super) fn reconstruct(
     node: &OneNode,
     reference: &RefName,
@@ -22,6 +24,7 @@ pub(super) fn reconstruct(
     intent: Intent,
     live: &dyn Fn() -> bool,
 ) -> Result<Pending, TrustedWorkflowFailure> {
+    config.validate_for_node(node)?;
     checkpoint(live)?;
     let bytes = reporting::read_private(&path.join("event.json"), 192 * 1024)?;
     if sha256_digest(&bytes) != intent.event_sha256 {
@@ -148,13 +151,42 @@ pub(super) fn reconstruct(
         ("bundle_sha256", hex(&intent.bundle_sha256)),
         ("method", config.style_name().to_owned()),
         ("profile", config.profile_name().to_owned()),
-        ("author_hex", hex(config.metadata().author.as_bytes())),
-        ("committer_hex", hex(config.metadata().committer.as_bytes())),
-        ("timestamp", config.metadata().timestamp.to_string()),
-        ("message_hex", hex(&config.metadata().message)),
     ] {
         equal(candidate, field, &value)?;
     }
+    let candidate_commit = native(node, text(candidate, "commit")?)?;
+    let candidate_base = native(node, text(candidate, "base")?)?;
+    let candidate_tree = native(node, text(candidate, "tree")?)?;
+    let rebase_commits = if let Some(metadata) = config.metadata() {
+        for (field, value) in [
+            ("author_hex", hex(metadata.author.as_bytes())),
+            ("committer_hex", hex(metadata.committer.as_bytes())),
+            ("timestamp", metadata.timestamp.to_string()),
+            ("message_hex", hex(&metadata.message)),
+        ] {
+            equal(candidate, field, &value)?;
+        }
+        if ["upstream", "empty", "series"]
+            .iter()
+            .any(|field| candidate.contains_key(*field))
+        {
+            return Err(invalid("merge candidate contains rebase metadata"));
+        }
+        None
+    } else {
+        if !queue_mode {
+            return Err(invalid("rebase custody requires an exact queue head"));
+        }
+        Some(rebase::reconstruct(
+            node,
+            candidate,
+            config,
+            &subject,
+            candidate_base,
+            candidate_commit,
+            candidate_tree,
+        )?)
+    };
     let publication_key = commitment(&[
         b"frankengit/watched-merge-ref-publication/v1",
         &intent.event,
@@ -162,13 +194,23 @@ pub(super) fn reconstruct(
     ]);
     equal(candidate, "publication_key", &hex(&publication_key))?;
     let parents = match config.style() {
-        fgit_forge::preparation::MergeCommitStyle::TwoParent => {
+        Some(fgit_forge::preparation::MergeCommitStyle::TwoParent) => {
             vec![
                 subject.target_tip.to_string(),
                 subject.source_tip.to_string(),
             ]
         }
-        fgit_forge::preparation::MergeCommitStyle::Squash => vec![subject.target_tip.to_string()],
+        Some(fgit_forge::preparation::MergeCommitStyle::Squash) => {
+            vec![subject.target_tip.to_string()]
+        }
+        None => vec![
+            rebase_commits
+                .as_ref()
+                .and_then(|commits| commits.last())
+                .ok_or_else(|| invalid("prestart rebase series missing"))?
+                .parent
+                .to_string(),
+        ],
     };
     let parents = Value::Array(parents.into_iter().map(Value::String).collect());
     if candidate.get("parents") != Some(&parents) {
@@ -190,15 +232,16 @@ pub(super) fn reconstruct(
         _ => return Err(invalid("invalid prestart old CI lease")),
     };
     let prepared = Prepared {
-        commit: native(node, text(candidate, "commit")?)?,
+        commit: candidate_commit,
         bundle: Vec::new(),
         subject,
         source_head: selected.head,
-        base: native(node, text(candidate, "base")?)?,
-        tree: native(node, text(candidate, "tree")?)?,
+        base: candidate_base,
+        tree: candidate_tree,
         expected_old,
         publication_key,
         queue: selected.queue.clone(),
+        rebase_commits,
     };
     publication(node, path, config, &prepared, live)?;
     checkpoint(live)?;
@@ -241,8 +284,8 @@ fn parse(bytes: &[u8], maximum: usize) -> Result<Value, TrustedWorkflowFailure> 
         json::Limits {
             input: maximum,
             depth: 8,
-            nodes: 256,
-            items: 64,
+            nodes: 2048,
+            items: 256,
             string: 128 * 1024,
         },
     )

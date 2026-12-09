@@ -421,6 +421,7 @@ fn cancelled_outcome_collection_never_returns_a_checkpoint_or_fallback_witness()
             ))
             .is_err()
     );
+    drop(projection);
     assert_eq!(reads(&node), before);
     assert_eq!(authenticated(&node).receipt(), head.receipt());
     node.shutdown().unwrap();

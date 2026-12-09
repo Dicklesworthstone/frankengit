@@ -67,6 +67,35 @@ approval record and original control files. The recovery command does not downlo
 reconstruct, publish into the cache or remove this companion. The existing paired
 acquisition tools can prepare it separately before recovery.
 
+To download and restore both artifacts in one command, place these options beside
+the selected approval or inside its `--candidate` group.
+
+```sh
+--sources /private/archive-urls.json --lfs-sources /private/lfs-urls.json \
+--expected-lfs-sha256 "$ORIGINAL_LFS_SHA256" --expected-lfs-bytes "$ORIGINAL_LFS_BYTES"
+```
+
+Supply the companion checksum and exact byte length retained at export. Each
+owner-private URL file lists that component's approved HTTPS mirrors. Recovery
+selects the witnessed checkpoint first. If either body is absent from the cache,
+the paired downloader stages both artifacts in quarantine, verifies them together
+against the selected source with `fg backup verify`, and publishes by content
+address before the normal signed restore preflight. Existing conflicting files
+cause refusal and retain their contents. With both cached artifacts present,
+the same command can resume using the original checkpoint after the URL files
+and private CA expire or disappear. The native verification and restore inventory
+limits also apply during paired publication.
+
+For a paired cache produced by `download_repository_backup.mjs` or
+`replicate_repository_backup_native.mjs`, use only
+`--cached-lfs-sha256 HEX` on the selected candidate. Supply the independently
+retained companion digest. Recovery opens the exact `lfs-sha256-HEX.fglf`
+entry in `--cache-directory`, checks the bytes under the normal archive limit,
+and passes them to the same signed native preflight and restore. An intact cache
+supports offline recovery after the remote URL capabilities expire. Supply the
+same digest for a resumed restore. A missing, corrupt or mismatched companion
+stops recovery at the selected checkpoint.
+
 The checksum is an independent equality constraint, not authority to add arbitrary
 LFS objects. The existing signed approval authenticates the source archive. Native
 preflight derives that source's exact LFS inventory and verifies the complete
@@ -186,7 +215,7 @@ not proof that remote work or a separately grouped native child has stopped.
 ## Bounds and verification scope
 
 The per-archive limit (default 1 GiB, maximum 1 TiB) remains distinct from the
-acquisition payload limit (default four times the archive limit, maximum 19 TiB).
+acquisition payload limit (default four times the archive limit, or seven times when paired HTTPS acquisition is enabled, maximum 19 TiB).
 The per-archive limit applies independently to the source and local LFS companion.
 The acquisition limit covers the existing downloader/publisher or cache publisher only. For
 a healthy N-byte source, fresh acquisition uses 4N payload work; verified cached

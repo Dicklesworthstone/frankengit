@@ -16,6 +16,7 @@ use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebaseError, RebasePreparation, RebaseRequest, RebaseStep,
     RebaseStepKind, RebaseStop,
 };
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::resolution::ResolutionError;
 use fgit_forge::preparation::{MergeSourceError, PreparationError, PreparationLimits};
 use fgit_types::RepositoryAuthorityHeadId;
@@ -50,7 +51,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         backend
             .node
             .runtime()
-            .block_on(backend.node.prepare_resolved_rebase_bundle_in(
+            .block_on(backend.node.prepare_resolved_rebase_bundle_with_profile_in(
                 &request,
                 &input.selection.reference,
                 &input.selection.onto_reference,
@@ -60,12 +61,13 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 &input.committer,
                 input.limits,
                 choices,
+                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ))
     } else {
         backend
             .node
             .runtime()
-            .block_on(backend.node.prepare_rebase_bundle_in(
+            .block_on(backend.node.prepare_rebase_bundle_with_profile_in(
                 &request,
                 &input.selection.reference,
                 &input.selection.onto_reference,
@@ -74,6 +76,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 input.selection.head,
                 &input.committer,
                 input.limits,
+                input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ))
             .map(|artifact| (artifact, Vec::new()))
     };

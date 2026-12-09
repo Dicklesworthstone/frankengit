@@ -40,6 +40,50 @@ fn collection_selects_a_fixed_target_without_enabling_network_or_check_writes() 
 }
 
 #[test]
+fn ordered_collection_keeps_execution_and_publication_authority_separate() {
+    let mut arguments = collection_arguments();
+    arguments.push("--workflow-ordered-branch-updates".into());
+    let config = parse_server(&arguments).unwrap().workflow_service.unwrap();
+    assert_eq!(config.pull_requests(), Some(64));
+    assert!(config.publisher().is_none());
+    assert!(!config.allows_ancestor_checks());
+
+    arguments.push("--workflow-allow-ancestor-checks".into());
+    assert!(parse_server(&arguments).is_err());
+    arguments.extend([
+        "--workflow-publish-checks".into(),
+        "--workflow-principal".into(),
+        "77".repeat(16),
+    ]);
+    let options = parse_server(&arguments).unwrap();
+    assert!(!options.allow_receive);
+    assert!(!options.allow_pulls);
+    assert!(!options.allow_queue_landings);
+    let config = options.workflow_service.unwrap();
+    assert!(config.allows_ancestor_checks());
+    assert_eq!(
+        config.publisher(),
+        Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
+    );
+
+    for flag in [
+        "--workflow-ordered-branch-updates",
+        "--workflow-publish-checks",
+    ] {
+        let mut invalid = arguments.clone();
+        let at = invalid
+            .iter()
+            .position(|argument| argument == flag)
+            .unwrap();
+        invalid.remove(at);
+        assert!(parse_server(&invalid).is_err(), "{flag}");
+    }
+    let mut candidates = candidate_arguments();
+    candidates.push("--workflow-ordered-branch-updates".into());
+    assert!(parse_server(&candidates).is_err());
+}
+
+#[test]
 fn collection_capacity_and_attempt_budget_are_explicit_and_bounded() {
     for capacity in ["1", "17", "64"] {
         let mut arguments = collection_arguments();
@@ -198,9 +242,12 @@ fn collection_merge_candidates_require_their_own_explicit_namespace_authority() 
         let template = config.merge_candidate().unwrap();
         assert_eq!(template.reference().as_bytes(), b"refs/heads/ci/collection");
         assert_eq!(template.principal(), PrincipalId::from_bytes([0x33; 16]));
-        assert_eq!(template.metadata().message, b"Check discovered PRs");
         assert_eq!(
-            template.style(),
+            template.metadata().unwrap().message,
+            b"Check discovered PRs"
+        );
+        assert_eq!(
+            template.style().unwrap(),
             if method == "squash" {
                 fgit_forge::preparation::MergeCommitStyle::Squash
             } else {

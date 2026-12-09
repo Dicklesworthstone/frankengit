@@ -376,16 +376,10 @@ impl OneNode {
         let prerequisite_closure_root = permitted_object_closure_root(&original_closure)
             .map_err(|_| StreamBundleImportRefusal::InvalidQuery("original closure"))?;
         rewind(input, live)?;
-        let scratch_name = format!(
-            ".fg-bundle-incremental-{:08x}-{:032x}",
-            std::process::id(),
+        let scratch = self.fabric.root().join("staging").join(format!(
+            ".fg-bundle-incremental-{:032x}",
             std::random::random::<u128>(..),
-        );
-        let staging_dir = self.fabric.root().join("staging");
-        let _staging_lease =
-            crate::storage_maintenance::StagingLease::acquire(&staging_dir, &scratch_name)
-                .map_err(|_| StreamBundleImportRefusal::InvalidQuery("staging lease"))?;
-        let scratch = staging_dir.join(&scratch_name);
+        ));
         let mut plan = match intake {
             IncrementalIntake::Synchronize(_) => prepare_incremental_bundle_reader_capturing(
                 input,

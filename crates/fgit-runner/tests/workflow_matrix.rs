@@ -424,3 +424,47 @@ fn script_interpolation_and_invalid_context_in_any_variant_fail_preflight() {
     assert!(WorkflowPlan::compile(&source).is_err());
     assert!(WorkflowPlan::compile(SOURCE).is_ok());
 }
+
+#[test]
+fn real_matrix_step_conditions_select_variant_commands_and_preserve_failures() {
+    let source = r#"name: targeted matrix steps
+on: workflow_dispatch
+jobs:
+  prepare:
+    runs-on: fgit-trusted-local
+    steps:
+      - run: printf prepared
+  build:
+    needs: prepare
+    runs-on: fgit-trusted-local
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [desktop, server]
+    steps:
+      - if: matrix.target == 'server'
+        run: printf 'server probe'; exit 7
+      - if: matrix.target == 'desktop' && needs.prepare.result == 'success'
+        run: printf 'desktop tests'
+      - if: failure() && (matrix.target == 'server' && needs.prepare.result == 'success')
+        run: printf 'server diagnostic'
+      - if: matrix.target != 'desktop'
+        run: exit 99
+"#;
+    let plan = WorkflowPlan::compile(source).unwrap();
+    let mut worker = Worker::new();
+    let report = plan
+        .execute(WorkflowLimits::default(), &mut worker, &|| true)
+        .unwrap();
+    let desktop = &report.jobs[1];
+    assert_eq!(desktop.outcome, JobOutcome::Succeeded);
+    assert_eq!(desktop.steps.len(), 1);
+    assert_eq!(desktop.steps[0].observation.stdout, b"desktop tests");
+    let server = &report.jobs[2];
+    assert_eq!(server.outcome, JobOutcome::Failed);
+    assert_eq!(server.steps.len(), 2);
+    assert_eq!(server.steps[0].observation.exit_code, Some(7));
+    assert_eq!(server.steps[0].observation.stdout, b"server probe");
+    assert_eq!(server.steps[1].observation.stdout, b"server diagnostic");
+    assert_eq!(worker.finished, 3);
+}

@@ -65,6 +65,8 @@
 <p>For a revert on the same branch, use that branch for both fields. Credentials remain in page memory; HTTPS is required outside loopback. A known object ID alone does not grant access to its history.</p></section>
 <section><h2>Choose the exact change</h2>
 <label>Operation<select id="direction"><option value="cherry-pick">Cherry-pick (apply)</option><option value="revert">Revert (undo)</option></select></label>
+<label>File matching<select id="merge-profile"><option value="">Match paths (default)</option><option value="exact-renames-v1">Follow exact file renames</option></select></label>
+<p>Exact rename matching can carry an edit to a file moved on the destination branch, or carry a move over destination edits. It recognizes unchanged file identities; ambiguous moves and overlapping destinations refuse.</p>
 <label>Full commit object ID<input id="commit" maxlength="64" spellcheck="false" autocomplete="off"></label>
 <label>Mainline parent for a merge commit (blank for ordinary commits)<input id="mainline" inputmode="numeric" maxlength="5" autocomplete="off"></label>
 <label>Author (Name &lt;email&gt;)<input id="author" maxlength="1024" autocomplete="off"></label>

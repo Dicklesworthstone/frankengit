@@ -73,6 +73,19 @@ for (const format of ['sha1', 'sha256']) test(`selected ${format} checkpoint use
   assert.equal(record.statement.head_generation, '10'); assert.equal(record.policy.minimum_head_generation, '1');
 });
 
+test('selected restore forwards explicit native volume limits after choosing its checkpoint', async t => {
+  const f = await fixture(t), row = await f.candidate('winner', '2');
+  const limits = ['--max-objects', '200000', '--max-blob-bytes', '67108864'];
+  assert.throws(() => selectionArguments([...f.args('select', [row]), ...limits]), code('backup_inapplicable_selection_option'));
+  const options = selectionArguments([...f.args('restore', [row]), ...limits]);
+  await runSelectedRepositoryBackup(options);
+  const calls = await f.calls(); assert.deepEqual(calls.map(c => c.args[1]), ['verify', 'restore']);
+  for (const { args } of calls) {
+    assert.equal(args[args.indexOf('--max-objects') + 1], '200000');
+    assert.equal(args[args.indexOf('--max-blob-bytes') + 1], '67108864');
+  }
+});
+
 test('full-width selected generations also survive the native receipt boundary', async t => {
   const f = await fixture(t), a = await f.candidate('a', '18446744073709551614'), b = await f.candidate('b', '18446744073709551615');
   const report = await f.run([a, b], { ...f.restore, policy: { ...f.native.policy, minimum_head_generation: '18446744073709551615' } });

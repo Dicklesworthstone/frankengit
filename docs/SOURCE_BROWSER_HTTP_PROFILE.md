@@ -20,6 +20,24 @@ are not followed. Binary or split UTF-8 ranges use hex. Literal search supports
 exact bytes or ASCII-insensitive matching; match-limit results are visibly
 partial, and a result opens the corresponding file range.
 
+### Download a file stored with Git LFS
+
+Open the file under the selected reference. When its complete Git blob verifies
+and contains a canonical v1 LFS pointer, the page shows the payload SHA-256 and
+byte length. Enter a credential with the repository's `lfs-read` scope beside
+the file and select **Fetch and verify LFS payload**. **Save verified LFS payload**
+becomes available once the browser checks the exact length and SHA-256. It saves
+the binary bytes as `lfs-<sha256>.bin`. The complete-file and path verification
+controls still operate on the Git pointer itself.
+
+The page sends that credential in a single GET to the selected repository's
+native LFS object endpoint. The source credential is used only for source reads.
+The server must have LFS enabled. This client supports whole payloads up to
+64 MiB, including empty files. Larger objects display their identity and size
+for use with a Git LFS client. Navigation, cancellation or disconnect discards
+pending transfers and clears the credential field. See the
+[Git LFS transfer guide](GIT_LFS_BASIC_TRANSFER.md) for server setup and scopes.
+
 **Download directory** requests the complete currently selected directory through
 the [authenticated archive endpoint](SOURCE_TREE_ARCHIVES.md#authenticated-http-downloads),
 including entries beyond the visible listing page. It carries the current

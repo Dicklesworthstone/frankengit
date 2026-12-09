@@ -5,7 +5,7 @@ import { fixture } from './pulls-candidate-fixtures.mjs';
 import { rebasePreparationCommand } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-rebase.mjs';
 
 export const metadata = { committer: 'Maintainer <maintainer@example.invalid>', timestamp: 7, empty: 'stop' };
-export function sample(algorithm = 'sha1') {
+export function sample(algorithm = 'sha1', mergeProfile = undefined) {
   const old = fixture(algorithm), width = algorithm === 'sha1' ? 40 : 64;
   const hash = (kind, bytes) => createHash(algorithm).update(`${kind} ${bytes.length}\0`).update(bytes).digest('hex');
   const firstTree = '8'.repeat(width), lastTree = '9'.repeat(width), initialTree = '7'.repeat(width);
@@ -22,9 +22,10 @@ export function sample(algorithm = 'sha1') {
   const comparison = (before, after, before_tree, after_tree, entries) => ({ mode: 'direct', before, after, before_tree, after_tree, entry_count: entries.length, entries });
   const bundle = new Uint8Array(Buffer.concat([Buffer.from(`rebase-fixture:${algorithm}:${last}\n`), Buffer.from([0, 255, 13, 10])]));
   const sha256 = createHash('sha256').update(bundle).digest('hex');
-  const fields = { ...old.fields, candidate_commit: last }, command = rebasePreparationCommand(old.selected, { ...metadata, upstream: fields.merge_base });
+  const selection = mergeProfile === undefined ? {} : { merge_profile: mergeProfile };
+  const fields = { ...old.fields, candidate_commit: last }, command = rebasePreparationCommand(old.selected, { ...metadata, upstream: fields.merge_base, ...selection });
   const preparation = { ...old.metadata, type: 'pull_request_rebase_preparation', profile: 'path-v1', method: 'rebase',
-    candidate_commit: last, root_tree: lastTree, merge_base: fields.merge_base, committer: metadata.committer, timestamp: metadata.timestamp,
+    ...selection, candidate_commit: last, root_tree: lastTree, merge_base: fields.merge_base, committer: metadata.committer, timestamp: metadata.timestamp,
     empty_policy: metadata.empty, stopped_commit: null, step_count: 2, series_complete: true, provisional_steps: false,
     steps: [{ original: '6'.repeat(width), rewritten: first, tree: firstTree, kind: 'replayed' },
       { original: fields.source_tip, rewritten: last, tree: lastTree, kind: 'replayed' }], bundle: { bytes: bundle.length, sha256 } };

@@ -298,10 +298,12 @@ pub(in super::super) fn verification_receipt<R: Read + Seek>(
             approval.is_some(),
             approval_receipt_fields(approval),
             super::super::checkpoint::receipt(header.checkpoint.as_ref()),
-            verified.lfs.map_or_else(String::new, |receipt| format!(
-                "{},\"lfs_payloads_verified\":true",
-                receipt.fields()
-            )),
+            verified
+                .lfs_receipt()
+                .map_or_else(String::new, |receipt| format!(
+                    "{},\"lfs_payloads_verified\":true",
+                    receipt.fields()
+                )),
         ),
     }
 }
@@ -312,7 +314,7 @@ pub(in super::super) fn verification_receipt<R: Read + Seek>(
 pub(in super::super) struct VerifiedSourceArchive<R = File> {
     archive: PinnedArchive<R>,
     graph: GraphReport,
-    lfs: Option<super::super::lfs::Receipt>,
+    lfs: Option<super::super::lfs::Companion>,
 }
 
 impl<R: Read + Seek> VerifiedSourceArchive<R> {
@@ -326,6 +328,10 @@ impl<R: Read + Seek> VerifiedSourceArchive<R> {
 
     pub(in super::super) const fn graph(&self) -> GraphReport {
         self.graph
+    }
+
+    pub(in super::super) fn lfs_receipt(&self) -> Option<super::super::lfs::Receipt> {
+        self.lfs.as_ref().map(|companion| companion.receipt())
     }
 
     /// A composition may stream only from this already verified archive and
@@ -356,7 +362,11 @@ impl<R: Read + Seek> VerifiedSourceArchive<R> {
                     return deadline.check();
                 }
             }
-        })
+        })?;
+        if let Some(companion) = &mut self.lfs {
+            companion.verify_archive(deadline)?;
+        }
+        deadline.check()
     }
 }
 
@@ -364,6 +374,7 @@ impl<R: Read + Seek> VerifiedSourceArchive<R> {
 /// without parsing a receipt or spawning another command. No input is reopened.
 pub(in super::super) fn verify_pinned_in<R: Read + Seek>(
     archive: PinnedArchive<R>,
+    lfs: Option<super::super::LfsInput>,
     scratch: &Path,
     instance: StoreInstanceId,
     profile: Profile,
@@ -377,7 +388,7 @@ pub(in super::super) fn verify_pinned_in<R: Read + Seek>(
         profile,
         resume: false,
         approval: None,
-        lfs: None,
+        lfs,
     };
     verify_pinned_with_checkpoints(archive, &options, None, deadline, |_| Ok(()))
 }
@@ -452,7 +463,7 @@ fn verify_pinned_with_checkpoints<R: Read + Seek>(
     Ok(VerifiedSourceArchive {
         archive,
         graph,
-        lfs: lfs.map(|companion| companion.receipt()),
+        lfs,
     })
 }
 

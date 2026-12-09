@@ -10,6 +10,10 @@ use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
 use std::collections::BTreeSet;
 
 mod cursor;
+/// Literal message matches along the authenticated first-parent prefix.
+pub mod message;
+/// Exact-path changes along the bounded, authenticated first-parent prefix.
+pub mod path;
 
 /// A selection precondition, not an authentication credential. The node must
 /// check all bindings and traverse from its authenticated visible reference.
@@ -103,18 +107,25 @@ pub fn first_parent_history(
     tip: GitOid,
     options: LogOptions,
 ) -> Result<FirstParentPage, HistoryError> {
+    walk_first_parent(source, format, tip, options, None, |_| Ok(true))
+}
+
+fn walk_first_parent(
+    source: &impl HistorySource,
+    format: GitHashAlgorithm,
+    tip: GitOid,
+    options: LogOptions,
+    stop_after: Option<usize>,
+    include: impl Fn(&[u8]) -> Result<bool, HistoryError>,
+) -> Result<FirstParentPage, HistoryError> {
     options.validate()?;
     check_oid(format, tip)?;
-    let end = options
-        .after
-        .checked_add(options.limit)
-        .ok_or(HistoryError::InvalidOptions)?;
     let mut current = Some(tip);
     let mut seen = BTreeSet::new();
     let mut commits = Vec::with_capacity(options.limit);
     let mut edges = 0;
     let mut bytes = 0;
-    while seen.len() < end {
+    while commits.len() < options.limit && stop_after != Some(seen.len()) {
         source.checkpoint()?;
         let Some(id) = current else {
             if seen.len() < options.after {
@@ -157,7 +168,7 @@ pub fn first_parent_history(
             check_oid(format, *parent)?;
         }
         current = commit.parents.first().copied();
-        if seen.len() >= options.after {
+        if seen.len() >= options.after && include(&body)? {
             commits.push(HistoryCommit {
                 id,
                 tree: commit.tree,

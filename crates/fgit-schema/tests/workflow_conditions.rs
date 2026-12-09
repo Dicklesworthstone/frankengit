@@ -33,8 +33,8 @@ fn unsupported_expressions_refuse_at_the_condition_span() {
     for bad in [
         "cancelled()",
         "true",
-        "needs.build.result == 'failure'",
-        "${{ always() }}",
+        "needs.build.result == 'unknown'",
+        "${{ cancelled() }}",
         "always() || success()",
     ] {
         let input = source(bad, "success()");
@@ -42,12 +42,33 @@ fn unsupported_expressions_refuse_at_the_condition_span() {
         assert!(matches!(
             error,
             WorkflowRefusal::Malformed {
-                expected: "one of success(), failure(), or always() (job.if)",
+                expected: "a status gate with bounded needs comparisons (job.if)",
                 ..
             }
         ));
         assert!(error.span().line >= 9);
     }
+}
+
+#[test]
+fn wrappers_normalize_status_gates_and_result_comparisons_are_explicit() {
+    for gate in ["success()", "failure()", "always()"] {
+        let plain = compile(&source(gate, gate), &Limits::default()).unwrap();
+        let wrapped = format!("${{{{ {gate} }}}}");
+        let wrapped = compile(&source(&wrapped, &wrapped), &Limits::default()).unwrap();
+        assert_eq!(plain.canonical_bytes(), wrapped.canonical_bytes());
+    }
+    let predicate = compile(
+        &source("always() && needs.build.result == 'failure'", "success()"),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(predicate.has_conditional_predicates());
+    assert!(
+        predicate
+            .canonical_bytes()
+            .starts_with("fgit-workflow/v13\n")
+    );
 }
 
 #[test]

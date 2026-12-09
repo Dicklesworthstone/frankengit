@@ -158,6 +158,28 @@ test('input profiles are bounded and cannot be replaced on retry', async t => {
   }
   assert.equal((await f.calls()).length, calls);
 });
+test('file-backed import accepts independent limits in any order and binds them at the initial command', () => {
+  const limits = ['--max-input-mib', '16384', '--max-expanded-mib', '6144', '--max-blob-mib', '256'];
+  for (const args of [['--file-backed', ...limits], [...limits, '--file-backed']]) {
+    assert.deepEqual(parseImportArguments(['import', 'source.bundle', ...args]).options,
+      { fileBacked: true, maxInputMiB: 16384, maxExpandedMiB: 6144, maxBlobMiB: 256, expected: {} });
+  }
+  for (const flag of ['--max-input-mib', '--max-expanded-mib', '--max-blob-mib']) {
+    for (const value of ['0', '16385', '01', '1.5', '1e2']) {
+      assert.throws(() => parseImportArguments(['import', 'source.bundle', '--file-backed', flag, value]));
+    }
+    assert.throws(() => parseImportArguments(['import', 'source.bundle', '--file-backed', flag, '256', flag, '16']));
+  }
+  for (const flag of ['--max-expanded-mib', '--max-blob-mib']) {
+    assert.throws(() => parseImportArguments(['import', 'source.bundle', flag, '8']));
+  }
+  for (const action of ['retry', 'status']) {
+    assert.throws(() => parseImportArguments([action, 'saved', '--file-backed']));
+    for (const flag of ['--max-input-mib', '--max-expanded-mib', '--max-blob-mib']) {
+      assert.throws(() => parseImportArguments([action, 'saved', flag, '64']));
+    }
+  }
+});
 for (const format of ['sha1', 'sha256']) for (const count of [65, 1024, 4096]) {
   test('operator imports ' + count + ' direct refs with exact pins (' + format + ')', async t => {
     const f = await fixture(t, { format, referenceCount: count });
@@ -541,16 +563,19 @@ test('actual native fg verifies, imports and recovers one and 4096 refs in both 
   skip: !process.env.FG_NATIVE_BIN && 'FG_NATIVE_BIN not supplied: no native admission execution claimed', timeout: 300000,
 }, async t => {
   const fg = resolve(process.env.FG_NATIVE_BIN);
-  for (const format of ['sha1', 'sha256']) for (const count of [1, 4096]) {
+  for (const format of ['sha1', 'sha256']) for (const [count, fileBacked] of [[1, false], [4096, false], [1, true]]) {
     const f = await fixture(t, { format });
     // The node itself creates the storage root through its explicit init command.
     await rm(f.storage, { recursive: true });
     const initialized = spawnSync(fg, ['init', f.storage, TENANT, REPO, format], { encoding: 'utf8', timeout: 30000 });
     assert.equal(initialized.status, 0, initialized.stderr);
     await chmod(f.storage, 0o700); await writeFile(f.source, realBundle(format, count));
-    const result = await importNativeSource(f.source, { ...f.config, fg, timeoutMs: 60000 });
+    const profile = fileBacked ? { fileBacked: true, maxInputMiB: 256, maxExpandedMiB: 512, maxBlobMiB: 64 } : {};
+    const result = await importNativeSource(f.source, { ...f.config, ...profile, fg, timeoutMs: 60000 });
     assert.equal(result.outcome, 'committed');
-    assert.equal((await manifest(f)).content.declared_refs, count);
+    const intent = await manifest(f);
+    assert.equal(intent.content.declared_refs, count);
+    assert.equal(intent.schema_version, fileBacked ? 4 : 1);
     await rm(f.source); await rm(join(f.config.recovery, 'source.bundle'));
     const status = await readNativeImportOutcome(f.config.recovery, { ...f.recovery, fg, timeoutMs: 30000 });
     assert.equal(status.transaction_id, result.transaction_id); assert.deepEqual(status.terminal, result.terminal);

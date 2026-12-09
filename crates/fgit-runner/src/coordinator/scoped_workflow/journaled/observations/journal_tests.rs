@@ -1,4 +1,5 @@
 //! Actual private-file reopen/read tests, not power-loss or hostile-host proofs.
+use super::output_tests::{LITERAL, produce_outputs};
 use super::tests::{produce, rebind_hash, selected};
 use super::*;
 use crate::coordinator::delivery::journal::{
@@ -103,6 +104,58 @@ fn delivered_job_evidence_reopens_without_source_scheduler_or_execution() {
             batch.facts()[index].receipt_commitment.unwrap()
         );
         assert_eq!(reopened.pending_batches(), 0);
+        assert_eq!(reopened.pin(), pin);
+        drop(reopened);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn named_output_evidence_reopens_with_exact_values_without_execution() {
+    for format in [false, true] {
+        let temp = Temp::new();
+        let path = temp.file();
+        let (batch, receipt) = produce_outputs(format, StepOutcome::Succeeded);
+        let expected = receipt.report().clone();
+        let scope = scope(&batch);
+        let mut journal =
+            FileCheckJournal::create(&path, scope, CheckJournalLimits::default()).unwrap();
+        store(&mut journal, &batch, &receipt);
+        let pin = journal.pin();
+        drop(receipt);
+        drop(journal);
+        let before = fs::read(&path).unwrap();
+        let mut reopened = FileCheckJournal::open(
+            &path,
+            scope,
+            CheckJournalLimits::default(),
+            Some(pin),
+            &|| true,
+        )
+        .unwrap();
+        for (index, fact) in batch.facts().iter().enumerate() {
+            if fact.status != CheckRunStatus::Completed {
+                continue;
+            }
+            let actual = reopened
+                .read_trusted_job(pin, batch.id(), index, MAX_OBSERVATION_BYTES, &|| true)
+                .unwrap();
+            assert_eq!(
+                actual.report().jobs[0],
+                *expected
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == fact.job_id)
+                    .unwrap()
+            );
+            assert!(actual.report_json().starts_with("{\"schema_version\":4,"));
+            if fact.job_id == "build" {
+                let values = actual.report().jobs[0].output_values.as_ref().unwrap();
+                assert_eq!(values.get("release"), Some(LITERAL));
+                assert_eq!(values.get("nothing"), Some(""));
+            }
+        }
+        assert_eq!(reopened.pending_batches(), 1);
         assert_eq!(reopened.pin(), pin);
         drop(reopened);
         assert_eq!(fs::read(&path).unwrap(), before);

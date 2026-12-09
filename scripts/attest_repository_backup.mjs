@@ -26,6 +26,9 @@ export const BACKUP_APPROVAL_HELP = `Usage:
 
 All operations accept --max-archive-bytes N (default 1 GiB, at most 1 TiB)
 and --timeout-secs N (default 300, at most 3600). Use -- before literal paths.
+Export-sign and verify-sign accept --max-objects N (default 100,000, max 1,000,000)
+and --max-blob-bytes N (default 32 MiB per Git blob, max 1 TiB).
+The count ceiling applies separately to Git and companion inventories.
 Export-sign may add --lfs-root EXISTING_CUSTODY --lfs-output NEW_COMPANION.
 Export-sign may recover selected Git bytes with all four donor options:
   --donor-backup ARCHIVE --donor-sha256 INDEPENDENT_SHA256
@@ -66,7 +69,7 @@ export function approvalArguments(args) {
   const isNative = ['verify-sign', 'export-sign'].includes(op);
   const allowed = new Set(['--tenant-id', '--repository-id', '--incarnation-id', '--object-format',
     '--max-archive-bytes', '--timeout-secs', ...(op !== 'check' ? ['--private-key', '--head-generation', '--expires-at'] : ['--trust-key', '--minimum-head-generation']),
-    ...(isNative ? ['--fg', '--verification-instance', '--trusted-local'] : []),
+    ...(isNative ? ['--fg', '--verification-instance', '--trusted-local', '--max-objects', '--max-blob-bytes'] : []),
     ...(op === 'export-sign' ? ['--lfs-root', '--lfs-output', '--donor-backup', '--donor-sha256',
       '--donor-scratch', '--donor-verification-instance', '--donor-max-ancestry-hops'] : []),
     ...(op === 'verify-sign' ? ['--lfs-archive', '--expected-lfs-sha256'] : [])]);
@@ -91,6 +94,8 @@ export function approvalArguments(args) {
   const declarations = op !== 'check' ? repositoryBackupDeclarations({ ...shared, head_generation: generation,
     ...(flags.has('--expires-at') ? { expires_at: flags.get('--expires-at') } : {}) }) : null;
   const native = isNative ? { fg: backupPath(required('--fg')),
+    maximumObjects: flags.has('--max-objects') ? Number(backupDecimal(flags.get('--max-objects'), BigInt(BACKUP_LIMITS.maximumObjects))) : undefined,
+    maximumBlobBytes: flags.has('--max-blob-bytes') ? Number(backupDecimal(flags.get('--max-blob-bytes'), BigInt(BACKUP_LIMITS.maximumBlobBytes))) : undefined,
     verificationInstance: backupDecimal(required('--verification-instance'), 9223372036854775807n),
     trustedLocal: required('--trusted-local') === true } : {};
   let lfs = {};
@@ -114,6 +119,7 @@ export async function runApprovalCommand(args, signal) {
     fg: options.fg, source: options.paths[0], archive: options.paths[1], output: options.paths[2], privateKey: options.keyPath,
     declarations: options.declarations, verificationInstance: options.verificationInstance, trustedLocal: options.trustedLocal,
     maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal,
+    maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
     lfsRoot: options.lfsRoot, lfsOutput: options.lfsOutput,
     donorBackup: options.donorBackup, donorSha256: options.donorSha256, donorScratch: options.donorScratch,
     donorVerificationInstance: options.donorVerificationInstance, donorMaxAncestryHops: options.donorMaxAncestryHops,
@@ -122,6 +128,7 @@ export async function runApprovalCommand(args, signal) {
     fg: options.fg, input: options.paths[0], output: options.paths[1], privateKey: options.keyPath,
     declarations: options.declarations, verificationInstance: options.verificationInstance, trustedLocal: options.trustedLocal,
     maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal,
+    maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
     lfsArchive: options.lfsArchive, expectedLfsSha256: options.expectedLfsSha256,
   })) + '\n';
   const key = await readBackupControl(options.keyPath, BACKUP_LIMITS.keyBytes, live, options.op === 'sign');

@@ -226,6 +226,9 @@ pub(super) fn render(
         live,
     )?;
     let mut fields = backend.header(report.head);
+    if let Some(profile) = input.merge_profile {
+        fields.insert("merge_profile".into(), text(profile.as_str()));
+    }
     fields.extend(binding(backend));
     fields.extend([
         ("type".into(), text("source_rebase_candidate")),

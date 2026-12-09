@@ -5,7 +5,8 @@ import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { BACKUP_LIMITS, backupError, backupPath, backupLifetime } from './lib/repository-backup-io.mjs';
 import { backupDecimal, backupPolicy } from './lib/repository-backup-approval.mjs';
-import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, scrubRepositoryBackups } from './lib/repository-backup-selection.mjs';
+import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, scrubRepositoryBackups, replicaLfsPin } from './lib/repository-backup-selection.mjs';
+import { backupLfsReplicaName } from './lib/repository-backup-lfs.mjs';
 import { withRepositoryBackupWitness } from './lib/repository-backup-witness.mjs';
 
 export const SCRUB_USAGE = `Usage: node scripts/scrub_repository_backups.mjs [OPTIONS]
@@ -14,8 +15,9 @@ export const SCRUB_USAGE = `Usage: node scripts/scrub_repository_backups.mjs [OP
   --tenant-id HEX --repository-id HEX --incarnation-id HEX --object-format sha1|sha256
   --minimum-head-generation N     Independently retained checkpoint floor
   --minimum-distinct-files N      Required verified device/inode pairs (default 1)
+  --expected-lfs-sha256 HEX --expected-lfs-bytes N   Scrub each adjacent published companion
   --max-archive-bytes N           Independent per-archive ceiling (default 1 GiB)
-  --max-replica-bytes N           Aggregate payload reads (default archive ceiling)
+  --max-replica-bytes N           Aggregate payload reads (default one archive ceiling per selected artifact type)
   --timeout-secs N                Whole operation, 1..3600
   --witness DIRECTORY            EXISTING independently retained recovery witness
 
@@ -40,27 +42,36 @@ A scrub is NOT native archive validation, full recovery, or newest-head proof.
 `;
 const fail = code => { throw backupError(code); };
 const overlap = (a, b) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
-const fields = { '--trust-key': 'trustKey', '--witness': 'witness' };
+const fields = { '--expected-lfs-sha256': 'expectedLfsSha256', '--expected-lfs-bytes': 'expectedLfsBytes', '--trust-key': 'trustKey', '--witness': 'witness' };
 const policyFields = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
 const numbers = { '--minimum-distinct-files': ['minimumDistinctFiles', 64n, 1],
   '--max-archive-bytes': ['maximumBytes', BigInt(BACKUP_LIMITS.maximumArchiveBytes), 1],
-  '--max-replica-bytes': ['maximumReplicaBytes', BigInt(BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES), 1],
+  '--max-replica-bytes': ['maximumReplicaBytes', BigInt(BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * 2), 1],
   '--timeout-secs': ['timeoutMs', 3600n, 1000] };
 
+function scrubInputPaths(options) {
+  const paths = [options.trustKey];
+  for (const row of options.candidates) {
+    paths.push(row.input, row.approval);
+    if (options.expectedLfsSha256 !== undefined) paths.push(join(dirname(row.input), backupLfsReplicaName(options.expectedLfsSha256)));
+  }
+  return paths;
+}
 export function scrubOptions(value) {
-  const allowed = ['candidates', 'trustKey', 'policy', 'witness', 'minimumDistinctFiles', 'maximumBytes', 'maximumReplicaBytes', 'timeoutMs', 'signal', 'now', 'onProgress'];
+  const allowed = ['candidates', 'trustKey', 'policy', 'witness', 'expectedLfsSha256', 'expectedLfsBytes', 'minimumDistinctFiles', 'maximumBytes', 'maximumReplicaBytes', 'timeoutMs', 'signal', 'now', 'onProgress'];
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) fail('backup_invalid_scrub_options');
   const options = { ...value, candidates: repositoryBackupCandidates(value.candidates), policy: backupPolicy(value.policy),
     trustKey: resolve(backupPath(value.trustKey)), minimumDistinctFiles: value.minimumDistinctFiles ?? 1 };
   backupPath(options.trustKey);
   if (!Number.isSafeInteger(options.minimumDistinctFiles) || options.minimumDistinctFiles < 1 || options.minimumDistinctFiles > 64) fail('backup_invalid_scrub_options');
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs, signal: value.signal, now: value.now, onProgress: value.onProgress });
-  const budget = options.maximumReplicaBytes ?? live.maximumBytes;
-  if (!Number.isSafeInteger(budget) || budget < 1 || budget > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES) fail('backup_invalid_scrub_options');
+  const lfs = replicaLfsPin(options), payloads = lfs ? 2 : 1;
+  const budget = options.maximumReplicaBytes ?? live.maximumBytes * payloads;
+  if (!Number.isSafeInteger(budget) || budget < 1 || budget > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * payloads) fail('backup_invalid_scrub_options');
   if (value.witness !== undefined) {
     options.witness = resolve(backupPath(value.witness)); backupPath(options.witness);
-    if ([options.trustKey, ...options.candidates.flatMap(r => [r.input, r.approval])].some(p => overlap(p, options.witness))) fail('backup_witness_separate_path_required');
+    if (scrubInputPaths(options).some(p => overlap(p, options.witness))) fail('backup_witness_separate_path_required');
   }
   return Object.freeze(options);
 }
@@ -106,20 +117,23 @@ export async function runRepositoryBackupScrub(raw) {
     const separated = async () => {
       if (!witness) return;
       const directory = witness.snapshot().directory;
-      for (const path of [options.trustKey, ...options.candidates.flatMap(r => [r.input, r.approval])]) {
+      for (const path of scrubInputPaths(options)) {
         if (overlap(await physicalPath(path, live), directory)) fail('backup_witness_separate_path_required');
       }
       live.check();
     };
     await separated();
     const result = await scrubRepositoryBackups(options.candidates, options.trustKey, options.policy, {
+      expectedLfsSha256: options.expectedLfsSha256, expectedLfsBytes: options.expectedLfsBytes,
       maximumBytes: live.maximumBytes, maximumReplicaBytes: options.maximumReplicaBytes,
       timeoutMs: live.remaining(), signal: live.signal, ...(options.now === undefined ? {} : { now: options.now }),
       async onProgress(event) { await live.onProgress(event); live.check(); if (event.phase) await separated(); },
     }, witness);
     await separated(); result.checkCurrent();
     return Object.freeze({ ...result.report, minimum_distinct_files: options.minimumDistinctFiles,
-      healthy: result.report.all_replicas_authenticated && result.report.distinct_authenticated_files >= options.minimumDistinctFiles });
+      healthy: result.report.all_replicas_authenticated && result.report.distinct_authenticated_files >= options.minimumDistinctFiles
+        && (!result.report.lfs_companion || (result.report.all_pairs_authenticated
+          && result.report.lfs_companion.distinct_authenticated_files >= options.minimumDistinctFiles)) });
   };
   if (!options.witness) return perform(null);
   return withRepositoryBackupWitness(options.witness, options.trustKey, options.policy,
@@ -147,7 +161,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1;
     process.stderr.write(JSON.stringify({ type: 'repository_backup_scrub_error', code: error.code ?? 'backup_scrub_failed',
       scrub_complete: false, selected_head_generation: error.selected_head_generation ?? null,
-      replica_attempts: error.replica_attempts ?? [], replica_bytes_read: error.replica_bytes_read ?? null,
+      replica_attempts: error.replica_attempts ?? [], ...(error.lfs_replica_attempts ? { lfs_replica_attempts: error.lfs_replica_attempts } : {}), replica_bytes_read: error.replica_bytes_read ?? null,
       active_replica: error.active_replica ?? null, witness: error.witness ?? null,
       witness_lock_retained: error.witness_lock_retained ?? false, witness_cleanup_error: error.witness_cleanup_error ?? null,
       witness_publication_state: error.witness_publication_state ?? null, completed_result: error.completed_result ?? null }) + '\n');

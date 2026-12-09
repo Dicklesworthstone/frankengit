@@ -99,7 +99,6 @@ fn profile_conflicts_noncanonical_tokens_and_substituted_selection_refuse() {
             "&first_parent=true&first_parent=true",
             "&first_parent=true&after=0",
             "&first_parent=true&after=1",
-            "&first_parent=true&path_hex=61",
             "&first_parent=true&max_tree_entries=1",
             "&first_parent=true&max_cached_bytes=1",
             "&first_parent=true&cursor=",

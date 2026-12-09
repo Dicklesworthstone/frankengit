@@ -492,8 +492,7 @@ fn validate_lifecycle(
 
 fn validate_review(event: &ForgeEvent, review: &NativeReviewEvent) -> Result<(), CodecRefusal> {
     if event.aggregate != review.aggregate()
-        || (review.decision == review::ReviewDecision::Withdraw
-            && event.version == AggregateVersion::FIRST)
+        || (review.decision.is_retraction() && event.version == AggregateVersion::FIRST)
     {
         return Err(invalid_native("review.aggregate_version"));
     }

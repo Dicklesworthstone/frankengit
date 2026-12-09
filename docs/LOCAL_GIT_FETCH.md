@@ -68,10 +68,38 @@ the full ref-name bytes. It shares the same destination uniqueness rules as
 bounded to 1,024 bytes and must satisfy the native Git ref-name rules. This flag
 changes name encoding only; `OLD` is still `absent` or a native object ID.
 
-All source names must be complete `refs/` names. Destinations are restricted to
-`refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact: wildcard,
-prune and delete forms are not supported. Destination HEAD and all
-unmapped destination refs remain unchanged.
+A source can be a complete `refs/` name or the selected worktree's `HEAD`.
+For example, `--map HEAD refs/remotes/build/checkout absent` selects the
+checked-out commit even when a CI checkout has a detached HEAD. For an
+attached HEAD, fetch resolves its branch from the same ref snapshot as the
+other mappings. An unborn HEAD refuses the entire request if selected.
+A separate named ref can still be fetched. Mapping HEAD to a tag also requires
+a commit at HEAD.
+
+Destinations are restricted to
+`refs/heads/`, `refs/remotes/` and `refs/tags/`. Mappings are exact. Destination HEAD and unmapped refs retain their values.
+
+### Prune a deleted upstream branch
+
+When an upstream branch disappears, pass `--prune` with the same explicit
+mapping and the independently observed tracking tip:
+
+```sh
+fg import "$storage" "$tenant" "$repository" "$principal" fetch-prune-topic "$source" \
+  --map refs/heads/topic refs/remotes/origin/topic "$old_topic_tip" --prune --json
+```
+
+Pruning applies only to absent `refs/heads/` sources mapped to
+`refs/remotes/` with an exact old ID. The importer rechecks the source
+inventory after verifying the selected objects. A present source follows the
+ordinary fast-forward rules. Include additional mappings to publish their
+updates and the deletion in one transaction. A stale destination tip refuses
+the whole transaction. Initial import and mapped fetch without `--prune`
+retain all tracking refs. Use `--force --prune` when a single upstream refresh includes both a
+rewritten branch and a deleted branch. Supply explicit mappings and the old
+destination ID for each existing ref. The rewrite and deletion commit in the
+same transaction. Only present source mappings request force. A missing branch
+can still delete only its explicitly mapped tracking ref at the leased old ID.
 
 ## Ancestry and publication
 
@@ -94,17 +122,18 @@ fg import "$storage" "$tenant" "$repository" "$principal" fetch-origin-rewrite "
   --map refs/heads/main refs/remotes/origin/main "$old_tip" --force --json
 ```
 
-This permits non-fast-forward branch updates and tag replacement for every
-mapping in the request. It still requires the complete selected object graph,
+This permits non-fast-forward branch updates and tag replacement for each
+present source mapping. It still requires the complete selected object graph,
 commit targets for branch destinations, exact old IDs, current hidden-ref
 authorization and protected-branch policy. A stale old ID refuses the entire
 atomic request, including companion mappings. Force never refreshes an old ID
 or grants a policy exception. `--force` without a mapping is invalid.
 
-The force flag is part of the canonical request identity even when every ref
-command would also be valid without it. Retain the same flag when retrying an
-operation. Switching it under an already sealed key is a different request and
-is refused; use a new key only after resolving the original operation.
+The force bit on each present source mapping is part of canonical request
+identity even when that update would also be valid without it. A prune-only
+batch has ordinary delete commands under either flag combination. Retain the
+same flags when retrying. Changing a sealed update’s force bit under the
+original key is refused.
 
 ### Verification and admission
 
@@ -138,7 +167,10 @@ The default native-body ceiling remains 512 MiB.
 `--max-expanded-mib 1..16384` selects the existing bounded import profile.
 Packed-input, per-object, graph and ref limits remain independent. A single
 ancestry work allowance covers every mapping, so adding a mapping cannot
-renew the proof budget. A local or leading global `--timeout-secs` covers the
+renew the proof budget. Branch and tracking mappings with identical new and
+expected-old tips share a verified ancestry walk within that fetch. Each
+destination still consumes one work unit and carries its own expected-old check
+through admission. A local or leading global `--timeout-secs` covers the
 whole operation; when both are supplied the smaller ceiling wins. Source reads,
 proofs, private custody, admission and cooperative signal cancellation share
 the caller's original request context.

@@ -451,18 +451,10 @@ impl OneNode {
         rewind(input, live)?;
         // This new name is never inferred from a previous process or reused.
         // It is ordinary private scratch, never a fabric/authority object key.
-        // Acquire a staging lease so concurrent GC sweeps never reclaim this
-        // active import directory.
-        let scratch_name = format!(
-            ".fg-bundle-import-{:08x}-{:032x}",
-            std::process::id(),
+        let scratch = self.fabric.root().join("staging").join(format!(
+            ".fg-bundle-import-{:032x}",
             std::random::random::<u128>(..),
-        );
-        let staging_dir = self.fabric.root().join("staging");
-        let _staging_lease =
-            crate::storage_maintenance::StagingLease::acquire(&staging_dir, &scratch_name)
-                .map_err(|_| StreamBundleImportRefusal::InvalidQuery("staging lease"))?;
-        let scratch = staging_dir.join(&scratch_name);
+        ));
         let mut plan = if let Some(mappings) = mappings {
             let sources: Vec<_> = mappings
                 .iter()

@@ -497,6 +497,16 @@ object envelopes (`VERIFY_SPEC.md` §12).
   themselves. The separate trusted-local MCP administration profile explicitly
   identifies its principal as operator asserted. Original-key terminal recovery
   preserves historical decisions without granting new publication authority.
+- administrator review dismissal retains the original reviewer and exact old
+  decision while recording the authenticated administrator separately. Current
+  canonical administrator membership and the submitted authorization epoch are
+  checked on every metadata publication attempt; a competing revocation forces
+  revalidation. No installed policy means no dismissal authority. Ordinary
+  reviewer grants and sponsored/canonically declared agents cannot publish the
+  administrator profile. Exact predecessor checks prevent dismissal of a newer
+  replacement vote; terminal recovery cannot retract a later approval. Inbox
+  activity is attributed to the administrator and retains all historical branch
+  disclosure requirements ([contract](docs/NORMATIVE_PROTOCOL_CONTRACTS.md#2031-administrator-dismissal-of-exact-native-reviews)).
 
 ### 7.5a Account takeover and interactive authentication lifecycle
 
@@ -627,6 +637,25 @@ This read path grants no durable agent credential, effect or publication right.
 - check/artifact receipts with source/toolchain/host/output/resource identity;
 - cancellation/reaping/containment campaign;
 - artifact/provenance/signature policy before canonical check/publication.
+
+Native workflow output bindings consume only successful, complete and settled
+observations. A step-level `steps.ID.outputs.NAME` environment reference must
+name an earlier step in the same job; self, forward and unrelated references
+refuse during compilation. Matrix instances cannot consume sibling captures.
+Missing or failed producer values refuse before consumer execution, including
+an otherwise eligible `always()` step. Resolved values share the existing
+environment byte and name limits and enter only as literal environment data,
+never script interpolation or recursively evaluated expressions. Captures are
+immutable observations: later changes to an old output file cannot replace the
+value used by a consumer or retained in check evidence.
+
+Native matrix result conditions use only complete groups bound by the compiled
+source identities. Every selected member must have a terminal observation;
+generated-name prefixes and partial member sets cannot substitute. The same
+reducer feeds execution and coordinator admission. Failure dominates skips,
+but cancelled or refused dependencies still block downstream execution under
+every status gate. Derived group values never create check facts or replace
+the individual execution evidence, and matrix output aggregation remains refused.
 
 The Unix [durable build-output store](docs/DURABLE_BUILD_OUTPUT_STORE.md)
 reconstructs exact capsules and original receipt evidence, then replays reuse

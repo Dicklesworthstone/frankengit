@@ -6,7 +6,8 @@
 //! theirs means the original commit being replayed, and base its sole parent.
 use super::{
     BTreeSet, GitHashAlgorithm, GitOid, PreparationError, PreparationLimits, RebaseCommitter,
-    RebaseError, RebaseObjectSource, RebasePreparation, RebaseRequest, prepare_rebase_inner,
+    RebaseError, RebaseObjectSource, RebasePreparation, RebaseRequest, ReplayProfile,
+    prepare_rebase_inner,
 };
 use crate::preparation::resolution::{
     ConflictResolution, ResolutionChoice, ResolutionError, ResolvedPath, validate_resolutions,
@@ -100,10 +101,33 @@ pub fn prepare_resolved_rebase<S: RebaseObjectSource>(
     limits: PreparationLimits,
     resolutions: &[RebaseCommitResolution],
 ) -> Result<ResolvedRebasePreparation, RebaseError> {
+    prepare_resolved_rebase_with_profile(
+        source,
+        format,
+        request,
+        committer,
+        limits,
+        resolutions,
+        ReplayProfile::PathMergeV1,
+    )
+}
+
+/// Reconstruct the whole suffix under the explicitly selected replay profile.
+/// Choices retain original-commit bindings and resolve only conflicts found by
+/// that profile; no profile fallback or successful-prefix publication occurs.
+pub fn prepare_resolved_rebase_with_profile<S: RebaseObjectSource>(
+    source: &S,
+    format: GitHashAlgorithm,
+    request: RebaseRequest,
+    committer: &RebaseCommitter,
+    limits: PreparationLimits,
+    resolutions: &[RebaseCommitResolution],
+    profile: ReplayProfile,
+) -> Result<ResolvedRebasePreparation, RebaseError> {
     validate_rebase_resolutions(format, limits, resolutions)?;
     let choices = resolutions
         .iter()
         .map(|r| (r.original, r.paths.as_slice()))
         .collect();
-    prepare_rebase_inner(source, format, request, committer, limits, choices)
+    prepare_rebase_inner(source, format, request, committer, limits, choices, profile)
 }

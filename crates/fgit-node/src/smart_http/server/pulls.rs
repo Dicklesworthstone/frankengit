@@ -19,7 +19,7 @@ use super::ref_field as subject;
 // read-error mapping. Queue selection and its independent grants remain local.
 pub(super) use preparation::{
     Reply as PreparationReply, append_recursive_base, build_queue as queue_preparation_reply,
-    preparation_error as candidate_preparation_error,
+    preparation_error as candidate_preparation_error, prepare_queue_rebase,
 };
 
 // Source editing shares the established ingress/MIME implementation, not PR

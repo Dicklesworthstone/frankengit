@@ -14,6 +14,7 @@ pub(super) const SELECTION_FIELDS: &[&str] = &[
     "expected_head",
 ];
 const PREPARATION_FIELDS: &[&str] = &[
+    "merge_profile",
     "upstream",
     "empty",
     "committer",
@@ -44,6 +45,7 @@ pub(super) struct Input {
     pub request: RebaseRequest,
     pub committer: RebaseCommitter,
     pub limits: PreparationLimits,
+    pub merge_profile: Option<ReplayProfile>,
     pub resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {
@@ -113,6 +115,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
         fields.push("resolutions");
     }
     require_fields(args, &fields)?;
+    let merge_profile = super::super::replay::input::parse_merge_profile(args)?;
     let selection = selection(args, format)?;
     if resolving && selection.head.is_none() {
         return Err(ToolError::invalid("resolution_snapshot_required"));
@@ -167,6 +170,7 @@ pub(super) fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, To
         request,
         committer,
         limits,
+        merge_profile,
         resolutions,
     })
 }
@@ -191,6 +195,7 @@ pub(super) fn closed_schema(properties: Object, required: &[&str]) -> Value {
 pub(super) fn schema(operation: &str) -> Value {
     let resolving = operation == RESOLVE;
     let mut properties = properties(operation);
+    properties.insert("merge_profile".into(), super::super::replay::input::merge_profile_schema());
     properties.insert("upstream".into(), oid_schema());
     properties.insert("committer".into(), text_schema(1024));
     properties.insert("timestamp".into(), super::super::super::decimal_schema());

@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use fgit_crypto::{Digest, DigestAlgorithm, DigestBytes, sha256_digest};
 use fgit_resource::kinds::{NetworkPolicy, WorkspaceAbortReason};
 use fgit_resource::{ObligationLedger, OpaqueHandle, QuiescenceReceipt};
-use fgit_schema::workflow::{Condition, WorkflowGraph, WorkflowRefusal};
+use fgit_schema::workflow::{Condition, OutputValues, WorkflowGraph, WorkflowRefusal};
 use fgit_types::{GitOid, RepositoryId, TenantId};
 
+use crate::workflow::conditions::{extend_matrix_results, job_condition};
 use crate::workflow::{JobOutcome, MAX_JOBS, MAX_STEPS, StepObservation, WorkflowError};
 use crate::{
     BuildCommand, BuildInputCapsule, CheckOutcome, CheckReceipt, Commitment, ContainmentSubstrate,
@@ -470,6 +471,10 @@ pub struct ActiveRun {
     pub job_attempts: BTreeMap<String, u32>,
     pub job_receipts: BTreeMap<String, CheckReceipt>,
     pub job_outputs: BTreeMap<String, Vec<StepObservation>>,
+    /// Literal exports retained only after a trusted job has fully settled.
+    /// The scheduler and native executor evaluate dependency predicates over
+    /// the same data, never over a still-live workspace or provisional capture.
+    pub job_output_values: BTreeMap<String, OutputValues>,
     pub concurrency_group: Option<String>,
     pub execution_profile: CoordinatorExecutionProfile,
 }
@@ -702,6 +707,7 @@ impl WorkflowCoordinator {
                 job_attempts,
                 job_receipts: BTreeMap::new(),
                 job_outputs: BTreeMap::new(),
+                job_output_values: BTreeMap::new(),
                 concurrency_group,
                 execution_profile,
             },
@@ -747,7 +753,15 @@ impl WorkflowCoordinator {
             .iter()
             .filter(|job| {
                 matches!(run.job_statuses.get(&job.id), Some(JobStatus::Queued))
-                    && job_condition(job.condition, &job.needs, &completed)
+                    && matches!(
+                        job_condition(
+                            &job.condition,
+                            &job.needs,
+                            &completed,
+                            &run.job_output_values,
+                        ),
+                        Ok(true)
+                    )
             })
             .map(|job| job.id.clone())
             .collect::<Vec<_>>();
@@ -820,7 +834,15 @@ impl WorkflowCoordinator {
                     .needs
                     .iter()
                     .all(|need| completed.contains_key(need.as_str()))
-                    && !job_condition(job.condition, &job.needs, &completed)
+                    && matches!(
+                        job_condition(
+                            &job.condition,
+                            &job.needs,
+                            &completed,
+                            &run.job_output_values,
+                        ),
+                        Ok(false)
+                    )
                 {
                     run.job_statuses
                         .insert(job.id.clone(), JobStatus::Terminal(JobOutcome::Skipped));
@@ -1122,44 +1144,17 @@ fn validate_graph(graph: &WorkflowGraph) -> Result<(), CoordinatorRefusal> {
     Ok(())
 }
 fn completed_jobs(run: &ActiveRun) -> BTreeMap<&str, JobOutcome> {
-    run.job_statuses
+    let mut completed = run
+        .job_statuses
         .iter()
         .filter_map(|(id, status)| match status {
             JobStatus::Terminal(outcome) => Some((id.as_str(), *outcome)),
             _ => None,
         })
-        .collect()
+        .collect();
+    extend_matrix_results(&run.graph.jobs, &mut completed);
+    completed
 }
-fn job_condition(
-    condition: Condition,
-    needs: &[String],
-    completed: &BTreeMap<&str, JobOutcome>,
-) -> bool {
-    let states = needs
-        .iter()
-        .filter_map(|need| completed.get(need.as_str()).copied())
-        .collect::<Vec<_>>();
-    if states.len() != needs.len() {
-        return false;
-    }
-    let unsafe_terminal = states
-        .iter()
-        .any(|state| matches!(state, JobOutcome::Cancelled | JobOutcome::Refused));
-    match condition {
-        Condition::Success => states.iter().all(|state| *state == JobOutcome::Succeeded),
-        Condition::Failure => {
-            !unsafe_terminal
-                && states.iter().any(|state| {
-                    matches!(
-                        state,
-                        JobOutcome::Failed | JobOutcome::TimedOut | JobOutcome::OutputLimit
-                    )
-                })
-        }
-        Condition::Always => !unsafe_terminal,
-    }
-}
-
 #[cfg(test)]
 mod scheduling_tests;
 

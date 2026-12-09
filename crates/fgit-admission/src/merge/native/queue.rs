@@ -1,7 +1,7 @@
 //! Queue management through the ordinary sealed metadata admission protocol.
 //! Management commands record candidate intent. The separate immediate landing
 //! profiles execute one exact queue head as an existing fast-forward tip or an
-//! explicitly reviewed two-parent or squash candidate. Native validation publishes
+//! explicitly reviewed two-parent, squash or rebase candidate. Native validation publishes
 //! its ref, PR and queue changes in one transaction.
 use super::{NativeMergeProjection, PreparationFailure, delivery, metadata, storage, unavailable};
 use crate::{
@@ -34,11 +34,15 @@ pub use landing::{
 };
 mod candidate;
 pub use candidate::{
-    QueueCandidateLandingCommand, QueueSquashLandingCommand, admit_candidate_landing_async,
-    admit_squash_landing_async, candidate_landing_proposal, squash_landing_proposal,
+    QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
+    admit_candidate_landing_async, admit_rebase_landing_async, admit_squash_landing_async,
+    candidate_landing_proposal, rebase_landing_proposal, squash_landing_proposal,
 };
 mod readiness;
-pub use readiness::{CandidateLandingReadiness, inspect_candidate_landing_async};
+pub use readiness::{
+    CandidateLandingReadiness, inspect_candidate_landing_async, inspect_rebase_landing_async,
+    inspect_squash_landing_async,
+};
 mod execution;
 pub(in crate::merge) use execution::{Landing, validate_publication_shape};
 

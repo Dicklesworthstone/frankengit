@@ -25,6 +25,10 @@ pub(super) enum Command {
         command: QueueSquashLandingCommand,
         bundle: Vec<u8>,
     },
+    RebaseLanding {
+        command: QueueRebaseLandingCommand,
+        bundle: Vec<u8>,
+    },
 }
 
 pub(super) const COMMON: &[&str] = &[
@@ -53,14 +57,14 @@ pub(super) fn parse(
 ) -> Result<(IdempotencyKey, Command), ToolError> {
     let mut allowed = COMMON.to_vec();
     match name {
-        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH => {
+        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE | REFRESH => {
             allowed.extend(CANDIDATE);
             allowed.push(if name == ENQUEUE {
                 "priority"
             } else {
                 "expected_policy_epoch"
             });
-            if matches!(name, LAND_CANDIDATE | LAND_SQUASH) {
+            if matches!(name, LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE) {
                 allowed.extend(["merge_base", "candidate_commit", "bundle_hex_chunks"]);
             }
             if name == REFRESH {
@@ -102,7 +106,7 @@ pub(super) fn parse(
     };
     let target_ref = branch(args, "target_reference", "target_reference_hex")?;
     let command = match name {
-        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH => {
+        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE | REFRESH => {
             let pull_request = pull_number(common::required(args, "pull_request")?)?;
             let expected_pull_request_version =
                 AggregateVersion::try_new(common::number(args, "expected_pull_request_version")?)
@@ -150,7 +154,7 @@ pub(super) fn parse(
                         data,
                     },
                 })
-            } else if matches!(name, LAND | LAND_CANDIDATE | LAND_SQUASH) {
+            } else if matches!(name, LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE) {
                 if head_tip == expected_target_tip {
                     return Err(ToolError::invalid("invalid_queue_command"));
                 }
@@ -167,7 +171,7 @@ pub(super) fn parse(
                 let expected_policy_epoch =
                     PolicyEpoch::try_new(common::number(args, "expected_policy_epoch")?)
                         .map_err(|_| ToolError::invalid("positive_policy_epoch_required"))?;
-                if matches!(name, LAND_CANDIDATE | LAND_SQUASH) {
+                if matches!(name, LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE) {
                     let merge = NativeMerge {
                         source_ref,
                         source_tip: head_tip,
@@ -192,7 +196,19 @@ pub(super) fn parse(
                         Some(Value::Array(chunks)) if chunks.is_empty() => Vec::new(),
                         _ => review_writes::bundle(args)?,
                     };
-                    if name == LAND_SQUASH {
+                    if name == LAND_REBASE {
+                        Command::RebaseLanding {
+                            command: QueueRebaseLandingCommand {
+                                number,
+                                expected_version,
+                                expected_policy_epoch,
+                                pull_request,
+                                expected_pull_request_version,
+                                merge,
+                            },
+                            bundle,
+                        }
+                    } else if name == LAND_SQUASH {
                         Command::SquashLanding {
                             command: QueueSquashLandingCommand {
                                 number,

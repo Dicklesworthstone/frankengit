@@ -7,8 +7,11 @@ use super::{
     commitment, hex, invalid, invalid_owned, io, merge_queue, pull_request, reporting,
     sha256_digest, workspace_request_live, write_new,
 };
+use fgit_admission::merge::native::NativeMergeMethod;
 use fgit_authority::IdempotencyKey;
 use fgit_forge::event::review::ReviewSubject;
+use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter};
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::{
     MergeCommitStyle, MergeMetadata, MergePreparation, MergeProfile, PreparationLimits,
 };
@@ -18,6 +21,28 @@ use fgit_pack::full_bundle::retarget::RetargetedBundle;
 use fgit_types::{DecisionOutcome, PrincipalId};
 use fgit_wire::visibility::RefVisibility;
 
+mod rebase;
+
+/// Explicit replay inputs for a queue watcher. Original author, encoding and
+/// message bytes come from each verified source commit, never merge metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PullRequestRebaseWatchPreparation {
+    pub upstream: GitOid,
+    pub committer: RebaseCommitter,
+    pub profile: ReplayProfile,
+    pub empty_policy: EmptyCommitPolicy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreparationConfig {
+    Merge {
+        metadata: MergeMetadata,
+        profile: MergeProfile,
+        style: MergeCommitStyle,
+    },
+    Rebase(PullRequestRebaseWatchPreparation),
+}
+
 /// Explicit trusted-operator permission to replace one fixed CI branch under
 /// an exact old-tip lease. It never permits moving either PR branch, bypassing
 /// branch protection, or running a conflicted/stale candidate. Metadata is
@@ -26,9 +51,7 @@ use fgit_wire::visibility::RefVisibility;
 pub struct PullRequestMergeWatchConfig {
     reference: RefName,
     principal: PrincipalId,
-    metadata: MergeMetadata,
-    profile: MergeProfile,
-    style: MergeCommitStyle,
+    preparation: PreparationConfig,
 }
 impl PullRequestMergeWatchConfig {
     pub fn try_new(
@@ -49,9 +72,43 @@ impl PullRequestMergeWatchConfig {
         Ok(Self {
             reference,
             principal,
-            metadata,
-            profile,
-            style,
+            preparation: PreparationConfig::Merge {
+                metadata,
+                profile,
+                style,
+            },
+        })
+    }
+    /// Prepare a bounded linear replay for one exact queue head. The upstream
+    /// remains fixed across events and must be an ancestor of source and target.
+    pub fn try_new_rebase(
+        reference: RefName,
+        principal: PrincipalId,
+        upstream: GitOid,
+        committer: RebaseCommitter,
+        profile: ReplayProfile,
+        empty_policy: EmptyCommitPolicy,
+    ) -> std::io::Result<Self> {
+        if !reference.as_bytes().starts_with(b"refs/heads/")
+            || reference.as_bytes().len() > 4096
+            || upstream.is_zero()
+        {
+            return Err(std::io::Error::other(
+                "rebase candidate requires a bounded CI branch and nonzero upstream",
+            ));
+        }
+        committer
+            .validate()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(Self {
+            reference,
+            principal,
+            preparation: PreparationConfig::Rebase(PullRequestRebaseWatchPreparation {
+                upstream,
+                committer,
+                profile,
+                empty_policy,
+            }),
         })
     }
     #[must_use]
@@ -63,20 +120,69 @@ impl PullRequestMergeWatchConfig {
         self.principal
     }
     #[must_use]
-    pub const fn metadata(&self) -> &MergeMetadata {
-        &self.metadata
+    pub const fn metadata(&self) -> Option<&MergeMetadata> {
+        match &self.preparation {
+            PreparationConfig::Merge { metadata, .. } => Some(metadata),
+            PreparationConfig::Rebase(_) => None,
+        }
     }
     #[must_use]
     pub const fn profile(&self) -> MergeProfile {
-        self.profile
+        match &self.preparation {
+            PreparationConfig::Merge { profile, .. } => *profile,
+            PreparationConfig::Rebase(rebase) => match rebase.profile {
+                ReplayProfile::PathMergeV1 => MergeProfile::PathMergeV1,
+                ReplayProfile::ExactRenamesV1 => MergeProfile::ExactRenamesV1,
+            },
+        }
     }
     #[must_use]
-    pub const fn style(&self) -> MergeCommitStyle {
-        self.style
+    pub const fn style(&self) -> Option<MergeCommitStyle> {
+        match &self.preparation {
+            PreparationConfig::Merge { style, .. } => Some(*style),
+            PreparationConfig::Rebase(_) => None,
+        }
+    }
+    #[must_use]
+    pub const fn method(&self) -> NativeMergeMethod {
+        match self.style() {
+            Some(MergeCommitStyle::TwoParent) => NativeMergeMethod::MergeCommit,
+            Some(MergeCommitStyle::Squash) => NativeMergeMethod::Squash,
+            None => NativeMergeMethod::Rebase,
+        }
+    }
+    #[must_use]
+    pub const fn rebase(&self) -> Option<&PullRequestRebaseWatchPreparation> {
+        match &self.preparation {
+            PreparationConfig::Rebase(rebase) => Some(rebase),
+            PreparationConfig::Merge { .. } => None,
+        }
+    }
+    pub(super) fn with_reference(&self, reference: RefName) -> std::io::Result<Self> {
+        if !reference.as_bytes().starts_with(b"refs/heads/") || reference.as_bytes().len() > 4096 {
+            return Err(std::io::Error::other(
+                "merge candidate requires a bounded CI branch",
+            ));
+        }
+        Ok(Self {
+            reference,
+            ..self.clone()
+        })
+    }
+    pub(super) fn validate_for_node(&self, node: &OneNode) -> Result<(), TrustedWorkflowFailure> {
+        if self
+            .rebase()
+            .is_some_and(|rebase| rebase.upstream.algorithm() != node.object_format())
+        {
+            return Err(invalid(
+                "rebase upstream uses a different repository object format",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) const fn profile_name(&self) -> &'static str {
-        match self.profile {
+        match self.profile() {
             MergeProfile::PathMergeV1 => "path",
             MergeProfile::ExactRenamesV1 => "exact-renames",
             MergeProfile::BuiltinAttributesV1 => "builtin-attributes-v1",
@@ -85,26 +191,50 @@ impl PullRequestMergeWatchConfig {
         }
     }
     pub(super) const fn style_name(&self) -> &'static str {
-        match self.style {
-            MergeCommitStyle::TwoParent => "merge-commit",
-            MergeCommitStyle::Squash => "squash",
+        match self.style() {
+            Some(MergeCommitStyle::TwoParent) => "merge-commit",
+            Some(MergeCommitStyle::Squash) => "squash",
+            None => "rebase",
         }
     }
     pub(super) fn identity(&self) -> [u8; 32] {
+        let Some(metadata) = self.metadata() else {
+            let rebase = self.rebase().expect("rebase configuration");
+            return commitment(&[
+                b"frankengit/pull-request-rebase-watch-config/v1",
+                self.reference.as_bytes(),
+                self.principal.as_bytes(),
+                rebase.upstream.to_string().as_bytes(),
+                rebase.committer.identity.as_bytes(),
+                &rebase.committer.timestamp.to_be_bytes(),
+                self.profile_name().as_bytes(),
+                rebase.empty_name().as_bytes(),
+            ]);
+        };
         commitment(&[
             b"frankengit/pull-request-merge-watch-config/v1",
             self.reference.as_bytes(),
             self.principal.as_bytes(),
-            self.metadata.author.as_bytes(),
-            self.metadata.committer.as_bytes(),
-            &self.metadata.timestamp.to_be_bytes(),
-            &self.metadata.message,
+            metadata.author.as_bytes(),
+            metadata.committer.as_bytes(),
+            &metadata.timestamp.to_be_bytes(),
+            &metadata.message,
             self.profile_name().as_bytes(),
             self.style_name().as_bytes(),
         ])
     }
     pub(super) fn bind(&self, root: &Path) -> Result<(), TrustedWorkflowFailure> {
         reporting::bind_identity(root, "merge-config", &self.identity())
+    }
+}
+
+impl PullRequestRebaseWatchPreparation {
+    pub(super) const fn empty_name(&self) -> &'static str {
+        match self.empty_policy {
+            EmptyCommitPolicy::Stop => "stop",
+            EmptyCommitPolicy::Drop => "drop",
+            EmptyCommitPolicy::Keep => "keep",
+        }
     }
 }
 
@@ -137,6 +267,17 @@ pub(super) struct Prepared {
     pub(super) expected_old: Option<GitOid>,
     pub(super) publication_key: [u8; 32],
     pub(super) queue: Option<merge_queue::QueueSelection>,
+    pub(super) rebase_commits: Option<Vec<RebaseCommit>>,
+}
+
+/// Native inspection coordinates retained with the original bundle. Body
+/// digests cover original author/message/encoding and the explicit committer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RebaseCommit {
+    pub id: GitOid,
+    pub parent: GitOid,
+    pub tree: GitOid,
+    pub body_sha256: [u8; 32],
 }
 impl Prepared {
     /// Reconstruct the importer's original single atomic ref command with the
@@ -196,12 +337,31 @@ impl Prepared {
         config: &PullRequestMergeWatchConfig,
         request: &NodeRequestContext,
     ) -> Result<String, TrustedWorkflowFailure> {
-        let parents = match config.style {
-            MergeCommitStyle::TwoParent => format!(
+        let parents = match config.style() {
+            Some(MergeCommitStyle::TwoParent) => format!(
                 "\"{}\",\"{}\"",
                 self.subject.target_tip, self.subject.source_tip
             ),
-            MergeCommitStyle::Squash => format!("\"{}\"", self.subject.target_tip),
+            Some(MergeCommitStyle::Squash) => format!("\"{}\"", self.subject.target_tip),
+            None => format!(
+                "\"{}\"",
+                self.rebase_commits
+                    .as_ref()
+                    .and_then(|commits| commits.last())
+                    .ok_or_else(|| invalid("rebase candidate lacks its inspected series"))?
+                    .parent
+            ),
+        };
+        let metadata = if let Some(metadata) = config.metadata() {
+            format!(
+                "\"author_hex\":\"{}\",\"committer_hex\":\"{}\",\"timestamp\":\"{}\",\"message_hex\":\"{}\",",
+                hex(metadata.author.as_bytes()),
+                hex(metadata.committer.as_bytes()),
+                metadata.timestamp,
+                hex(&metadata.message),
+            )
+        } else {
+            rebase::metadata_json(self, config)?
         };
         let expected = self
             .expected_old
@@ -211,8 +371,7 @@ impl Prepared {
                 "{{\"ref_hex\":\"{}\",\"commit\":\"{}\",\"tree\":\"{}\",\"base\":\"{}\",",
                 "\"expected_old\":{},\"principal\":\"{}\",\"publication_key\":\"{}\",",
                 "\"bundle_sha256\":\"{}\",\"method\":\"{}\",\"profile\":\"{}\",",
-                "\"author_hex\":\"{}\",\"committer_hex\":\"{}\",\"timestamp\":\"{}\",",
-                "\"message_hex\":\"{}\",\"policy_epoch\":\"{}\",\"parents\":[{}]}}"
+                "{}\"policy_epoch\":\"{}\",\"parents\":[{}]}}"
             ),
             hex(config.reference.as_bytes()),
             self.commit,
@@ -224,10 +383,7 @@ impl Prepared {
             hex(&sha256_digest(&self.bundle)),
             config.style_name(),
             config.profile_name(),
-            hex(config.metadata.author.as_bytes()),
-            hex(config.metadata.committer.as_bytes()),
-            config.metadata.timestamp,
-            hex(&config.metadata.message),
+            metadata,
             self.subject.policy_epoch.get(),
             parents,
         );
@@ -345,6 +501,7 @@ impl OneNode {
         config: &PullRequestMergeWatchConfig,
         event: [u8; 32],
     ) -> Result<Preparation, TrustedWorkflowFailure> {
+        config.validate_for_node(self)?;
         let pull = selected
             .pull
             .as_ref()
@@ -388,16 +545,24 @@ impl OneNode {
             target_tip: pull.target_commit,
             policy_epoch: pull.policy_epoch,
         };
+        if config.rebase().is_some() {
+            return self
+                .prepare_watched_rebase_in(request, selected, config, subject, expected_old, event)
+                .await;
+        }
+        let metadata = config.metadata().expect("merge preparation metadata");
+        let style = config.style().expect("merge preparation style");
         let artifact = if let Some(queue) = &selected.queue {
-            self.prepare_queue_head_bundle_with_profile_in(
+            self.prepare_queue_head_bundle_with_options_in(
                 request,
                 queue.number,
                 queue.version,
                 &subject,
                 &RefVisibility::new(),
-                &config.metadata,
+                metadata,
                 PreparationLimits::default(),
-                config.profile,
+                config.profile(),
+                style,
             )
             .await
             .map(|artifact| (artifact.source_head, artifact.outcome, artifact.bundle))
@@ -406,10 +571,10 @@ impl OneNode {
                 request,
                 &subject,
                 &RefVisibility::new(),
-                &config.metadata,
+                metadata,
                 PreparationLimits::default(),
-                config.profile,
-                config.style,
+                config.profile(),
+                style,
             )
             .await
             .map(|artifact| (artifact.source_head, artifact.outcome, artifact.bundle))
@@ -465,6 +630,7 @@ impl OneNode {
                 &config.identity(),
             ]),
             queue: selected.queue.clone(),
+            rebase_commits: None,
         }))
     }
 
@@ -532,7 +698,7 @@ impl OneNode {
         }
         // Publication advanced authority. Recheck the SAME original PR subject;
         // a changed PR, branch, or policy cannot silently select another run.
-        if let Some(queue) = &prepared.queue {
+        let head = if let Some(queue) = &prepared.queue {
             self.validate_queue_workflow_candidate_in(request, queue, &prepared.subject, None)
                 .await
         } else {
@@ -543,7 +709,12 @@ impl OneNode {
             )
             .await
             .map_err(TrustedWorkflowFailure::Source)
+        }?;
+        if config.rebase().is_some() {
+            self.verify_watched_rebase_in(request, prepared, config, head)
+                .await?;
         }
+        Ok(head)
     }
 }
 
@@ -569,6 +740,79 @@ fn rebind_bundle(
 #[cfg(test)]
 mod profile_binding_tests {
     use super::*;
+
+    #[test]
+    fn legacy_merge_and_squash_identity_bytes_are_unchanged() {
+        for (style, expected) in [
+            (
+                MergeCommitStyle::TwoParent,
+                "8dc475069b205ee0289c19117673032b4ada61ed66c59a6f22135aae8a07be3c",
+            ),
+            (
+                MergeCommitStyle::Squash,
+                "c7bb05fb77d627f7abd3540b8b23da2a27522dd331cfb8a49291c7b424a1100d",
+            ),
+        ] {
+            let config = PullRequestMergeWatchConfig::try_new(
+                RefName::try_new(b"refs/heads/ci/pr-1").unwrap(),
+                PrincipalId::from_bytes([0x73; 16]),
+                MergeMetadata {
+                    author: "CI <ci@example.invalid>".into(),
+                    committer: "CI <ci@example.invalid>".into(),
+                    timestamp: 1,
+                    message: b"check the exact candidate\n".to_vec(),
+                },
+                MergeProfile::PathMergeV1,
+                style,
+            )
+            .unwrap();
+            assert_eq!(hex(&config.identity()), expected);
+            assert_eq!(config.style(), Some(style));
+            assert!(config.metadata().is_some());
+            assert!(config.rebase().is_none());
+        }
+    }
+
+    #[test]
+    fn rebase_identity_binds_all_explicit_replay_inputs_without_merge_metadata() {
+        let upstream =
+            GitOid::from_hex(fgit_types::GitHashAlgorithm::Sha1, &"a".repeat(40)).unwrap();
+        let config = PullRequestMergeWatchConfig::try_new_rebase(
+            RefName::try_new(b"refs/heads/ci/pr-1").unwrap(),
+            PrincipalId::from_bytes([0x73; 16]),
+            upstream,
+            RebaseCommitter {
+                identity: "Replay <ci@example.invalid>".into(),
+                timestamp: 42,
+            },
+            ReplayProfile::PathMergeV1,
+            EmptyCommitPolicy::Stop,
+        )
+        .unwrap();
+        assert_eq!(config.method(), NativeMergeMethod::Rebase);
+        assert_eq!(config.style(), None);
+        assert_eq!(config.metadata(), None);
+        let mut changed = config.clone();
+        let PreparationConfig::Rebase(rebase) = &mut changed.preparation else {
+            unreachable!()
+        };
+        rebase.upstream =
+            GitOid::from_hex(fgit_types::GitHashAlgorithm::Sha1, &"b".repeat(40)).unwrap();
+        assert_ne!(changed.identity(), config.identity());
+        for change in 0..4 {
+            let mut changed = config.clone();
+            let PreparationConfig::Rebase(rebase) = &mut changed.preparation else {
+                unreachable!()
+            };
+            match change {
+                0 => rebase.committer.identity = "Other <other@example.invalid>".into(),
+                1 => rebase.committer.timestamp += 1,
+                2 => rebase.profile = ReplayProfile::ExactRenamesV1,
+                _ => rebase.empty_policy = EmptyCommitPolicy::Drop,
+            }
+            assert_ne!(changed.identity(), config.identity());
+        }
+    }
 
     #[test]
     fn merge_profiles_have_distinct_durable_config_identities() {

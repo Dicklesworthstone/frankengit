@@ -20,7 +20,7 @@ fn inspect(
         ))
 }
 
-fn assert_unsubmitted(node: &OneNode, tx_id: TxId) {
+pub(super) fn assert_unsubmitted(node: &OneNode, tx_id: TxId) {
     let request = node.request_context();
     assert!(
         node.runtime()
@@ -62,19 +62,21 @@ fn observe(
     result
 }
 
-fn publish_candidate_to_ci(node: &OneNode, prepared: &PreparedQueueHeadBundle) {
-    let offered = offer(prepared);
+pub(super) fn publish_candidate_to_ci(node: &OneNode, prepared: &PreparedQueueHeadBundle) {
+    let MergePreparation::Clean(plan) = &prepared.outcome else {
+        panic!("expected a clean native candidate");
+    };
     let bundle = prepared.bundle.as_deref().unwrap();
     let boundary = bundle.windows(2).position(|pair| pair == b"\n\n").unwrap() + 2;
     let header = std::str::from_utf8(&bundle[..boundary]).unwrap();
-    let target = std::str::from_utf8(offered.merge.target_ref.as_bytes()).unwrap();
-    let original = format!("{} {target}\n", offered.merge.merge_commit);
+    let target = std::str::from_utf8(prepared.subject.target_ref.as_bytes()).unwrap();
+    let original = format!("{} {target}\n", plan.commit);
     let ci = RefName::try_new(b"refs/heads/ci-readiness").unwrap();
     assert_eq!(header.matches(original.as_str()).count(), 1);
     let mut bytes = header
         .replace(
             original.as_str(),
-            &format!("{} refs/heads/ci-readiness\n", offered.merge.merge_commit),
+            &format!("{} refs/heads/ci-readiness\n", plan.commit),
         )
         .into_bytes();
     bytes.extend_from_slice(&bundle[boundary..]);
@@ -92,10 +94,7 @@ fn publish_candidate_to_ci(node: &OneNode, prepared: &PreparedQueueHeadBundle) {
     for command in result.commands {
         committed((command.tx_id, command.terminal));
     }
-    assert_eq!(
-        snapshot(node).snapshot().refs[&ci],
-        offered.merge.merge_commit
-    );
+    assert_eq!(snapshot(node).snapshot().refs[&ci], plan.commit);
 }
 
 #[test]

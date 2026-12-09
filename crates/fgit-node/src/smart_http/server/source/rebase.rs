@@ -1,5 +1,6 @@
 //! Native linear rebase over the existing source gateway. Preparation,
 //! resolution and inspection are reads; publication is an exact-old transaction.
+use fgit_forge::preparation::replay::ReplayProfile;
 
 mod inspection;
 mod output;
@@ -193,7 +194,7 @@ pub(super) fn execute(
         drive_request_while(
             node,
             &context,
-            node.prepare_resolved_rebase_bundle_in(
+            node.prepare_resolved_rebase_bundle_with_profile_in(
                 &context,
                 &command.source,
                 &command.onto_ref,
@@ -203,6 +204,7 @@ pub(super) fn execute(
                 &command.committer,
                 command.limits,
                 recipes,
+                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ),
             &mut live,
         )
@@ -210,7 +212,7 @@ pub(super) fn execute(
         drive_request_while(
             node,
             &context,
-            node.prepare_rebase_bundle_in(
+            node.prepare_rebase_bundle_with_profile_in(
                 &context,
                 &command.source,
                 &command.onto_ref,
@@ -219,6 +221,7 @@ pub(super) fn execute(
                 command.expected_head,
                 &command.committer,
                 command.limits,
+                command.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
             ),
             &mut live,
         )

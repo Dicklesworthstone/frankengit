@@ -18,6 +18,7 @@ export const UPLOAD_USAGE = `Usage: node scripts/upload_repository_backup.mjs [O
   --minimum-head-generation N   Independent checkpoint floor, full u64 decimal
   --ca-file CERTIFICATE_PEM     Optional independently chosen TLS CA
   --checkpoint APPROVAL_SHA256 TRUSTED_KEY_ID   Exact original approval constraint
+  --max-objects N --max-blob-bytes N   Native verification limits for paired transfers
   --max-archive-bytes N         Per-archive ceiling (default 1 GiB; maximum 1 TiB)
   --max-total-bytes N           Initial read + upload read + remote readback budget
   --timeout-secs N              One deadline, 1..3600 (default 300)
@@ -57,10 +58,12 @@ export function uploadArguments(args) {
       result.checkpoint = repositoryBackupReplicationCheckpoint({ approval_sha256: next(++at), trusted_key_id: next(++at) }); continue;
     }
     if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag)
-      && !['--max-archive-bytes', '--max-total-bytes', '--timeout-secs', '--expected-lfs-sha256', '--verification-instance'].includes(flag)) fail('backup_upload_unknown_option');
+      && !['--max-objects', '--max-blob-bytes', '--max-archive-bytes', '--max-total-bytes', '--timeout-secs', '--expected-lfs-sha256', '--verification-instance'].includes(flag)) fail('backup_upload_unknown_option');
     const value = next(++at);
     if (Object.hasOwn(FIELDS, flag)) result[FIELDS[flag]] = flag === '--fg' ? backupPath(value) : resolve(backupPath(value));
     else if (Object.hasOwn(POLICY, flag)) result.policy[POLICY[flag]] = value;
+    else if (flag === '--max-objects') result.maximumObjects = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') result.maximumBlobBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--expected-lfs-sha256') result.expectedLfsSha256 = backupLfsSha256(value);
     else if (flag === '--verification-instance') result.verificationInstance = backupDecimal(value, 9223372036854775807n);
     else if (flag === '--timeout-secs') result.timeoutMs = Number(backupDecimal(value, 3600n)) * 1000;
@@ -73,7 +76,7 @@ export function uploadArguments(args) {
     if (result.trustedLocal !== true) fail('backup_explicit_local_operation_required');
     if (!isAbsolute(backupPath(result.fg))) fail('backup_absolute_fg_required');
     result.verificationInstance = backupDecimal(result.verificationInstance, 9223372036854775807n);
-  } else if (['fg', 'verificationInstance', 'trustedLocal'].some(k => result[k] !== undefined)) fail('backup_lfs_pair_required');
+  } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(k => result[k] !== undefined)) fail('backup_lfs_pair_required');
   if (totalBytes !== undefined) result.maximumTotalBytes = Number(backupDecimal(totalBytes,
     BigInt(BACKUP_LIMITS.maximumArchiveBytes * (result.lfsArchive ? 6 : 3))));
   result.policy = backupPolicy(result.policy);

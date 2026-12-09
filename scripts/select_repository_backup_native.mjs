@@ -13,6 +13,9 @@ export const SELECTION_USAGE = `Usage: node scripts/select_repository_backup_nat
   --trust-key PUBLIC_PEM          Independently trusted Ed25519 key
   --tenant-id HEX --repository-id HEX --incarnation-id HEX --object-format sha1|sha256
   --minimum-head-generation N     Independently retained minimum checkpoint
+  --expected-lfs-sha256 HEX --expected-lfs-bytes N   Find verified companion bytes at the selected checkpoint
+  --max-objects N                  Git and LFS object count per inventory (verify/restore, max 1,000,000)
+  --max-blob-bytes N               Per Git blob ceiling (verify/restore, max 1 TiB)
   --max-archive-bytes N           Per-archive ceiling (default 1 GiB)
   --max-replica-bytes N           Aggregate selection read ceiling (default archive ceiling)
   --timeout-secs N                Whole selection/native operation, 1..3600
@@ -35,10 +38,10 @@ With --witness, retain signed newer observations across runs and hold its exclus
 lease through native verification, restore and child cleanup. Missing/corrupt
 witnesses and crash-held leases refuse; they are never automatically reset.
 Unwitnessed operations retain their previous supplied-set-only semantics.
---max-replica-bytes is shared across replica attempts (at most 64 TiB). It
+--max-replica-bytes is shared across replica attempts (at most 64 TiB for source alone, 128 TiB with LFS). It
 bounds selection reads only, not --max-archive-bytes or native operation budgets.
 `;
-const FIELDS = { '--witness': 'witness', '--trust-key': 'trustKey', '--fg': 'fg', '--verification-instance': 'verificationInstance',
+const FIELDS = { '--expected-lfs-sha256': 'expectedLfsSha256', '--expected-lfs-bytes': 'expectedLfsBytes', '--witness': 'witness', '--trust-key': 'trustKey', '--fg': 'fg', '--verification-instance': 'verificationInstance',
   '--destination': 'destination', '--destination-instance': 'destinationInstance', '--approval-record': 'approvalRecord' };
 const POLICY = { '--tenant-id': 'tenant_id', '--repository-id': 'repository_id', '--incarnation-id': 'incarnation_id',
   '--object-format': 'object_format', '--minimum-head-generation': 'minimum_head_generation' };
@@ -57,12 +60,14 @@ export function selectionArguments(args) {
     if (seen.has(flag)) fail('backup_duplicate_option'); seen.add(flag);
     if (flag === '--trusted-local') { result.trustedLocal = true; continue; }
     if (flag === '--resume') { result.resume = true; continue; }
-    if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag) && !['--max-archive-bytes', '--max-replica-bytes', '--timeout-secs'].includes(flag)) fail('backup_unknown_option');
+    if (!Object.hasOwn(FIELDS, flag) && !Object.hasOwn(POLICY, flag) && !['--max-objects', '--max-blob-bytes', '--max-archive-bytes', '--max-replica-bytes', '--timeout-secs'].includes(flag)) fail('backup_unknown_option');
     const value = next(++at);
     if (Object.hasOwn(FIELDS, flag)) result[FIELDS[flag]] = value;
     else if (Object.hasOwn(POLICY, flag)) result.policy[POLICY[flag]] = value;
+    else if (flag === '--max-objects') result.maximumObjects = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') result.maximumBlobBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (flag === '--timeout-secs') result.timeoutMs = Number(backupDecimal(value, 3600n)) * 1000;
-    else if (flag === '--max-replica-bytes') result.maximumReplicaBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES)));
+    else if (flag === '--max-replica-bytes') result.maximumReplicaBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * 2)));
     else result.maximumBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes)));
   }
   selectedRepositoryBackupOptions(result); // Complete validation before any I/O.
@@ -87,7 +92,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.stderr.write(JSON.stringify({ type: 'repository_backup_selection_error', code: error.code ?? 'backup_selection_failed',
       state: error.state ?? 'not_started', selected: error.selection?.selected ?? null,
       selected_head_generation: error.selected_head_generation ?? null,
-      replica_attempts: error.replica_attempts ?? [], replica_bytes_read: error.replica_bytes_read ?? null,
+      replica_attempts: error.replica_attempts ?? [], ...(error.lfs_replica_attempts ? { lfs_replica_attempts: error.lfs_replica_attempts } : {}),
+      replica_bytes_read: error.replica_bytes_read ?? null,
       approval_record: error.approval_record ?? null, verification_scratch: error.verification_scratch ?? null,
       witness: error.witness ?? null, witness_lock_retained: error.witness_lock_retained ?? false,
       witness_cleanup_error: error.witness_cleanup_error ?? null, witness_publication_state: error.witness_publication_state ?? null,

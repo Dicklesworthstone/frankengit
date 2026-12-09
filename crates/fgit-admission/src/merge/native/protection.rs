@@ -1507,6 +1507,9 @@ where
         &predecessor.body().configuration_root,
     )
     .await?;
+    // A policy change admits no new objects. Legacy layouts record an empty
+    // per-decision closure, while layout 6 carries the predecessor's exact
+    // cumulative commitment, including when the repository is empty.
     let (_, expected_closure_root) =
         storage::read_carried_object_closure(store, cx, predecessor, before.root_layout, cancelled)
             .await?;

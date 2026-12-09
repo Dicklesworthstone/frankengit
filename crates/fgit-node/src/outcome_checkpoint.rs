@@ -159,6 +159,8 @@ pub enum OutcomeCheckpointRefusal {
     Fabric(StoreRefusal),
     Resource(ResourceError),
     Containment,
+    /// Publication custody could not be acquired; activation was not attempted.
+    PublicationCustodyUnavailable(Box<NodeRefusal>),
     /// A failed or cancelled CAS response cannot establish non-publication.
     Activation(Box<LiveCapsuleRefusal>),
     /// Publication succeeded, but its response could not be decoded locally.
@@ -494,6 +496,14 @@ impl OneNode {
             .capsule()
             .outcome_index_checkpoint_root
             .ok_or(OutcomeCheckpointRefusal::CapsuleChain)?;
+        // Checkpoint activation advances the same authority head as admission.
+        // Keep custody through CAS and receipt decoding; its Drop retains the
+        // lease if cancellation leaves an authority operation unresolved.
+        let _publication_custody = self.try_object_publication_custody().map_err(|error| {
+            OutcomeCheckpointRefusal::PublicationCustodyUnavailable(Box::new(
+                error.into_node_refusal(),
+            ))
+        })?;
         let activated = activate_frozen_capsule_async(
             &self.authority,
             request.authority(),
@@ -836,6 +846,12 @@ impl OneNode {
         .await
         .map_err(|error| OutcomeCheckpointRefusal::CapsuleVerification(Box::new(error)))?;
         live(request)?;
+        // Full-closure activation shares admission's custody and late-CAS boundary.
+        let _publication_custody = self.try_object_publication_custody().map_err(|error| {
+            OutcomeCheckpointRefusal::PublicationCustodyUnavailable(Box::new(
+                error.into_node_refusal(),
+            ))
+        })?;
         let activated = activate_frozen_capsule_async(
             &self.authority,
             request.authority(),

@@ -6,7 +6,7 @@
 mod candidate;
 mod preparation;
 mod refresh;
-pub use preparation::PreparedQueueHeadBundle;
+pub use preparation::{PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle};
 
 use super::issues::snapshots;
 use super::native_merge::NodeNativeMergeProjection;

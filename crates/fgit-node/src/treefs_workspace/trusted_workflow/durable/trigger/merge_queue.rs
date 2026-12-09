@@ -13,7 +13,6 @@ use fgit_admission::merge::native::queue;
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand};
 use fgit_forge::event::review::ReviewSubject;
 use fgit_forge::merge_queue::MergeQueueSnapshot;
-use fgit_forge::preparation::MergeCommitStyle;
 use fgit_forge::{AggregateVersion, QueueNumber};
 use fgit_forge::{ExpectedVersion, ForgeEventPayload};
 use fgit_wire::visibility::RefVisibility;
@@ -93,6 +92,11 @@ pub(super) fn validate_selection(
     queue_number: Option<u64>,
     merge: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
 ) -> Result<(), TrustedWorkflowFailure> {
+    if queue_number.is_none() && merge.is_some_and(|config| config.rebase().is_some()) {
+        return Err(invalid(
+            "automatic rebase requires an exact queue-head selector",
+        ));
+    }
     if let Some(number) = queue_number {
         if number == 0 || pull_number.is_some() {
             return Err(invalid(
@@ -102,9 +106,9 @@ pub(super) fn validate_selection(
         let merge = merge.ok_or_else(|| {
             invalid("queue watch requires explicit merge candidate configuration")
         })?;
-        if merge.style() != MergeCommitStyle::TwoParent || merge.reference() == reference {
+        if merge.reference() == reference {
             return Err(invalid(
-                "queue watch requires a two-parent candidate on a distinct CI branch",
+                "queue watch requires a candidate on a distinct CI branch",
             ));
         }
     }
@@ -123,7 +127,7 @@ pub(super) fn scope(node: &OneNode, target: &RefName, directory: &[u8], number: 
 
 impl OneNode {
     /// Select the exact first entry of one canonical idle queue, prepare its
-    /// real two-parent commit, publish that candidate to an explicitly owned CI
+    /// real two-parent or explicit squash commit, publish it to an owned CI
     /// branch and execute its actual files. The fixed target is a scope ceiling;
     /// reordering the queue changes the selected PR, never the permitted target.
     ///

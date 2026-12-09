@@ -17,6 +17,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[path = "scrub_lfs/backup_attest.rs"]
+mod backup_attest;
+
 const TENANT: &str = "11111111111111111111111111111111";
 const REPOSITORY: &str = "22222222222222222222222222222222";
 const PRINCIPAL: &str = "33333333333333333333333333333333";

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { mkdir, lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { absolute, directory, names, readPrivate, writeNew, syncDirectory, lock } from './workflow_watch_io.mjs';
-import { destination, selection, discover, freezePlan, encode, hash } from './pull_sync_plan.mjs';
+import { LIMITS, destination, selection, discover, freezePlan, encode, hash } from './pull_sync_plan.mjs';
 import { savePlan, loadPlan } from './pull_sync_custody.mjs';
 import { send, status as planStatus } from './pull_sync_publish.mjs';
 import { exactKeys, fail, tokenValue } from './pull_sync_transport.mjs';
@@ -110,7 +110,7 @@ async function sweep(config, token, options) {
     remaining();
   };
   const data = await inventory(config, true, check);
-  let active = data.rows.find(row => row.status.jobs.some(isPending)), discovery = null, suppressed = [];
+  let active = data.rows.find(row => row.status.jobs.some(isPending)), discovery = null, deferred = null, suppressed = [];
   // Remote terminal knowledge is not evidence that a crash-held local owner has
   // drained. A retained sender lock blocks NEW batches too; recovery stays separate.
   if (data.rows.some(row => row.status.owner_present)) fail('sync_watch_sender_owner_requires_inspection');
@@ -119,11 +119,13 @@ async function sweep(config, token, options) {
     check();
     try { discovery = await discover(config.destination, token, config.selected, { signal: options.signal, ca: options.ca, timeoutMs: remaining() }); }
     catch (error) { error.watch_phase = 'discovery'; throw error; }
-    const changes = discovery.changes.filter(row => {
+    const eligible = discovery.changes.filter(row => {
       const prior = data.decided.get(requestIdentity({ number: row.number, fields: row.fields }));
       if (prior) { suppressed.push({ number: row.number, outcome: prior }); return false; }
       return true;
     });
+    const changes = eligible.slice(0, LIMITS.changes);
+    deferred = eligible.length - changes.length;
     if (changes.length) {
       if (data.rows.length === config.max_batches) fail('sync_watch_batch_capacity');
       // This is a subset of one validated observation, not a fresh read or
@@ -143,27 +145,23 @@ async function sweep(config, token, options) {
     }
   }
   let updates = 0, committed = 0, refused = 0;
-  if (active) {
-    while (active.status.jobs.some(isPending) && updates < options.maxUpdates && !options.signal?.aborted) {
-      check();
-      // Drain one bounded publication on SIGTERM rather than destroying its
-      // socket. Stop is checked between jobs; there is no automatic resend.
-      const result = await send(active.path, token, { endpoint: config.destination.endpoint, confirmation: active.sha,
-        maxRequests: 1, timeoutMs: Math.min(remaining(), 30000), ca: options.ca,
-        onObservation: async event => {
-          if (event.outcome === 'committed') committed++; else refused++;
-          await emit(options, { ...event, batch: active.index, state_directory: active.path });
-        } });
-      updates += result.updates;
-      active.status = await planStatus(active.path);
-      if (active.status.jobs.some(job => job.state === 'unknown')) fail('sync_watch_unresolved_publication_use_original_recovery');
-      if (result.updates === 0 && active.status.jobs.some(isPending)) fail('sync_watch_no_publication_progress');
-    }
+  if (active && !options.signal?.aborted) {
+    check();
+    const result = await send(active.path, token, { endpoint: config.destination.endpoint, confirmation: active.sha,
+      maxRequests: options.maxUpdates, timeoutMs: remaining(), ca: options.ca, stopAfterRequest: options.signal,
+      onObservation: async event => {
+        if (event.outcome === 'committed') committed++; else refused++;
+        await emit(options, { ...event, batch: active.index, state_directory: active.path });
+      } });
+    updates = result.updates;
+    active.status = await planStatus(active.path);
+    if (active.status.jobs.some(job => job.state === 'unknown')) fail('sync_watch_unresolved_publication_use_original_recovery');
+    if (!updates && active.status.jobs.some(isPending) && !options.signal?.aborted) fail('sync_watch_no_publication_progress');
   }
   return { type: 'pull_sync_watch_sweep', schema_version: 1, updates, committed, refused,
-    scanned: discovery?.scanned ?? null, unchanged: discovery?.unchanged ?? null,
+    scanned: discovery?.scanned ?? null, deferred_updates: deferred, unchanged: discovery?.unchanged ?? null,
     suppressed_historical_requests: suppressed, batches: view(data.rows), reserved_bytes: data.reserved,
-    stopped: options.signal?.aborted === true, limit_reached: !!active?.status.jobs.some(isPending),
+    stopped: options.signal?.aborted === true, limit_reached: deferred > 0 || !!active?.status.jobs.some(isPending),
     refs_changed: false, approvals_carried_forward: false };
 }
 export async function once(config, token, supplied = {}) {

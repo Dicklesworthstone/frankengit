@@ -66,6 +66,22 @@ test('pagination accepts GitHub numeric-repository next URLs but never follows s
   assert.ok(p.calls.every(c => c.url.pathname.startsWith('/repos/owner/project')));
 });
 
+test('comment count recovers a missing next link and bounds the final probe', async () => {
+  for (const count of [100, 201]) {
+    const source = peer({
+      issue: n => ({ ...base(n), comments: count }),
+      comments: n => Array.from({ length: count }, (_, i) => comment(n, i + 1)),
+      modify: reply => { delete reply.headers.Link; },
+    });
+    const result = await capture({}, source);
+    assert.deepEqual(result.capture.issues[0].comments.map(row => row.id),
+      Array.from({ length: count }, (_, i) => String(i + 1)));
+    const pages = source.calls.filter(call => call.url.pathname.endsWith('/comments'))
+      .map(call => call.url.searchParams.get('page'));
+    assert.deepEqual(pages, count === 100 ? ['1', '1'] : ['1', '2', '3', '1', '2', '3']);
+  }
+});
+
 for (const [name, modify, code] of [
   ['missing comment', r => { if (Array.isArray(r.data)) r.data = []; }, /incomplete_comments/],
   ['duplicate comment', r => { if (Array.isArray(r.data)) r.data = [r.data[0], r.data[0]]; }, /comment_order/],

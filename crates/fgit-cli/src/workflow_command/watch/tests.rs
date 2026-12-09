@@ -1,4 +1,5 @@
 use super::*;
+mod rebase;
 fn args() -> Vec<String> {
     [
         "watch",
@@ -58,6 +59,51 @@ fn queue_args() -> Vec<String> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn finite_and_continuous_watch_profiles_preserve_inner_budgets_and_outer_deadlines() {
+    let mut tag = args();
+    tag[4] = "refs/tags/v1".into();
+    let mut pull = args();
+    pull.extend(["--pull-request".into(), "7".into()]);
+    let mut ordered = args();
+    ordered.push("--ordered-branch-updates".into());
+    for base in [args(), tag, pull, ordered, merge_args(), queue_args()] {
+        for continuous in [false, true] {
+            let mut input = base.clone();
+            if continuous {
+                input.extend([
+                    "--continuous".into(),
+                    "--stop-file".into(),
+                    "/private/workflow.stop".into(),
+                    "--attempt-timeout-secs".into(),
+                    "35".into(),
+                ]);
+            }
+            input.extend([
+                "--workflow-step-timeout-secs".into(),
+                "900".into(),
+                "--workflow-run-timeout-secs".into(),
+                "1800".into(),
+                "--workflow-stream-bytes".into(),
+                "1048576".into(),
+                "--workflow-total-output-bytes".into(),
+                "8388608".into(),
+            ]);
+            let parsed = options(&input).unwrap();
+            assert_eq!(parsed.execution.limits.step_timeout.as_secs(), 900);
+            assert_eq!(parsed.execution.limits.run_timeout.as_secs(), 1800);
+            assert_eq!(parsed.execution.limits.stream_bytes, 1024 * 1024);
+            assert_eq!(parsed.execution.limits.total_output_bytes, 8 * 1024 * 1024);
+            if continuous {
+                assert_eq!(parsed.attempt_timeout, Duration::from_secs(35));
+            }
+            input.extend(["--workflow-stream-bytes".into(), "1048576".into()]);
+            assert!(options(&input).is_err());
+        }
+    }
+}
+
+#[test]
 fn queue_watch_selects_target_and_current_head_without_implicit_check_publication() {
     let mut input = queue_args();
     let parsed = options(&input).unwrap();
@@ -66,7 +112,7 @@ fn queue_watch_selects_target_and_current_head_without_implicit_check_publicatio
     assert!(parsed.publisher.is_none());
     assert_eq!(parsed.execution.reference.as_bytes(), b"refs/heads/main");
     assert_eq!(
-        parsed.merge_candidate.unwrap().style,
+        parsed.merge_candidate.unwrap().style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
     input.extend([
@@ -88,14 +134,30 @@ fn queue_watch_selects_target_and_current_head_without_implicit_check_publicatio
         parsed.merge_candidate.as_ref().unwrap().principal
     );
     assert_eq!(
-        parsed.merge_candidate.unwrap().profile,
+        parsed.merge_candidate.unwrap().profile(),
         fgit_forge::preparation::MergeProfile::ExactRenamesV1
     );
     assert_eq!(parsed.attempt_timeout, Duration::from_secs(120));
 }
 
 #[test]
-fn queue_watch_requires_exact_exclusive_selection_complete_identity_and_two_parents() {
+fn queue_watch_preserves_explicit_squash_for_execution_and_landing() {
+    for (mut input, landing) in [(queue_args(), false), (landing_args(), true)] {
+        input.extend(["--merge-method".into(), "squash".into()]);
+        let parsed = options(&input).unwrap();
+        assert_eq!(parsed.merge_queue, Some(7));
+        assert!(parsed.pull_request.is_none());
+        assert_eq!(parsed.landing_principal.is_some(), landing);
+        assert_eq!(parsed.publisher.is_some(), landing);
+        assert_eq!(
+            parsed.merge_candidate.unwrap().style().unwrap(),
+            fgit_forge::preparation::MergeCommitStyle::Squash,
+        );
+    }
+}
+
+#[test]
+fn queue_watch_requires_exact_exclusive_selection_and_complete_identity() {
     for flag in [
         "--expected-incarnation",
         "--merge-candidate-ref",
@@ -114,7 +176,7 @@ fn queue_watch_requires_exact_exclusive_selection_complete_identity_and_two_pare
     for extra in [
         vec!["--pull-request", "7"],
         vec!["--merge-queue", "7"],
-        vec!["--merge-method", "squash"],
+        vec!["--merge-method", "rebase"],
     ] {
         let mut input = queue_args();
         input.extend(extra.into_iter().map(str::to_owned));
@@ -168,7 +230,7 @@ fn queue_watch_keeps_raw_target_bytes_and_flag_looking_values_exact() {
     assert_eq!(parsed.execution.reference.as_bytes(), b"refs/heads/\xff");
     assert_eq!(parsed.merge_queue, Some(7));
     assert_eq!(
-        parsed.merge_candidate.unwrap().metadata.message,
+        parsed.merge_candidate.unwrap().metadata().unwrap().message,
         b"--merge-queue"
     );
     let mut input = args();
@@ -184,9 +246,12 @@ fn merge_watch_is_explicit_and_does_not_implicitly_publish_checks() {
     assert!(options.publisher.is_none());
     let merge = options.merge_candidate.unwrap();
     assert_eq!(merge.reference.as_bytes(), b"refs/heads/ci/pr-7");
-    assert_eq!(merge.metadata.message, b"Test the combined tree\n");
     assert_eq!(
-        merge.style,
+        merge.metadata().unwrap().message,
+        b"Test the combined tree\n"
+    );
+    assert_eq!(
+        merge.style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
 
@@ -206,7 +271,7 @@ fn merge_watch_is_explicit_and_does_not_implicitly_publish_checks() {
         fgit_types::PrincipalId::from_bytes([0x55; 16])
     );
     assert_eq!(
-        options.merge_candidate.unwrap().style,
+        options.merge_candidate.unwrap().style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::Squash
     );
     assert!(self::options(&args()).unwrap().merge_candidate.is_none());
@@ -248,9 +313,9 @@ fn merge_option_values_cannot_inject_another_option() {
     input[index + 1] = "--merge-method".into();
     let options = options(&input).unwrap();
     let merge = options.merge_candidate.unwrap();
-    assert_eq!(merge.metadata.message, b"--merge-method");
+    assert_eq!(merge.metadata().unwrap().message, b"--merge-method");
     assert_eq!(
-        merge.style,
+        merge.style().unwrap(),
         fgit_forge::preparation::MergeCommitStyle::TwoParent
     );
 }
@@ -584,6 +649,29 @@ fn check_reporting_requires_explicit_opt_in_publisher_and_incarnation_together()
 }
 
 #[test]
+fn ordered_pull_request_watch_accepts_one_source_head_without_implicit_publication() {
+    let mut arguments = args();
+    arguments.extend([
+        "--ordered-branch-updates".into(),
+        "--pull-request".into(),
+        "7".into(),
+    ]);
+    let selected = options(&arguments).unwrap();
+    assert_eq!(selected.pull_request, Some(7));
+    assert!(selected.ordered_branch_updates);
+    assert!(selected.publisher.is_none());
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::CurrentTip
+    );
+    let mut tag = arguments.clone();
+    tag[4] = "refs/tags/release".into();
+    assert!(options(&tag).is_err());
+    arguments.push("--ordered-branch-updates".into());
+    assert!(options(&arguments).is_err());
+}
+
+#[test]
 fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_policy() {
     assert_eq!(
         options(&args()).unwrap().check_source_policy,
@@ -609,6 +697,15 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
         WorkflowCheckSourcePolicy::ReachableBranchAncestor
     );
     assert!(selected.ordered_branch_updates && selected.publisher.is_some());
+    let mut pull_request = complete.clone();
+    pull_request.extend(["--pull-request".into(), "7".into()]);
+    let selected = options(&pull_request).unwrap();
+    assert_eq!(selected.pull_request, Some(7));
+    assert_eq!(
+        selected.check_source_policy,
+        WorkflowCheckSourcePolicy::ReachableBranchAncestor
+    );
+    assert!(selected.ordered_branch_updates && selected.publisher.is_some());
     for (flag, count) in [
         ("--ordered-branch-updates", 1),
         ("--publish-checks", 1),
@@ -626,7 +723,6 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
     for suffix in [
         vec!["--allow-ancestor-checks".to_owned()],
         vec!["false".to_owned()],
-        vec!["--pull-request".to_owned(), "7".to_owned()],
         vec!["--merge-queue".to_owned(), "7".to_owned()],
     ] {
         assert!(options(&[complete.clone(), suffix].concat()).is_err());
@@ -643,7 +739,7 @@ fn ancestor_checks_require_ordered_branch_publication_and_preserve_default_polic
         "--allow-ancestor-checks".into(),
     ]);
     assert!(options(&candidate).is_err());
-    let mut raw = complete;
+    let mut raw = pull_request;
     raw[4] = "726566732f68656164732f746f7069632dff".into();
     raw.push("--ref-hex".into());
     let selected = options(&raw).unwrap();
@@ -919,7 +1015,7 @@ fn queue_landing_refuses_incomplete_authority_before_opening_storage() {
         vec!["--landing-principal", "66666666666666666666666666666666"],
         vec!["--landing-principal"],
         vec!["--pull-request", "7"],
-        vec!["--merge-method", "squash"],
+        vec!["--merge-method", "rebase"],
     ] {
         let mut input = landing_args();
         input.extend(extra.into_iter().map(str::to_owned));
@@ -958,7 +1054,7 @@ fn landing_flags_inside_workflow_values_never_grant_target_authority() {
         let parsed = options(&input).unwrap();
         assert!(parsed.landing_principal.is_none());
         assert_eq!(
-            parsed.merge_candidate.unwrap().metadata.message,
+            parsed.merge_candidate.unwrap().metadata().unwrap().message,
             literal.as_bytes()
         );
     }

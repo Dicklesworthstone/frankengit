@@ -362,14 +362,15 @@ fn open_with_body(f: &Fixture, number: u64, source: RefName, tip: GitOid) {
 
 #[test]
 fn two_heads_execute_fresh_checks_and_land_with_one_target_only_refresh_between_them() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, style) in formats_and_styles() {
         let (mut f, second) = continuing_fixture(format);
-        let merge = config();
+        let merge = config_with_style(style);
         let original = poll(&f, &merge).unwrap();
         require_check(&f, &original);
         let first_run = poll(&f, &merge).unwrap();
         assert!(first_run.contains("\"succeeded\":true"), "{first_run}");
         let first_candidate = candidate(format, &first_run);
+        assert_candidate_parents(&f, first_candidate, f.target, second, style);
         assert_eq!(checks(&f, &merge), 2);
         let first = land(&f, &merge);
         assert!(first.error.is_none(), "{first:?}");
@@ -445,6 +446,7 @@ fn two_heads_execute_fresh_checks_and_land_with_one_target_only_refresh_between_
             "{second_run}"
         );
         let second_candidate = candidate(format, &second_run);
+        assert_candidate_parents(&f, second_candidate, first_candidate, f.source, style);
         assert_ne!(second_candidate, first_candidate);
         assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"xxx");
 

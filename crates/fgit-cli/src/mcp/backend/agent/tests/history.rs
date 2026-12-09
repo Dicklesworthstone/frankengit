@@ -9,12 +9,13 @@ use fgit_types::{DecisionOutcome, GitOid, RefName, RepositoryAuthorityHeadId};
 const TOPIC: &str = "refs/heads/agent/topic";
 const OLD: &[u8] = b"agent MCP fixture\n";
 const NEW: &[u8] = b"reviewed history fixture\n";
-const TOOLS: [&str; 5] = [
+const TOOLS: [&str; 6] = [
     "frankengit_source_log",
     "frankengit_source_blame",
     "frankengit_source_historical_tree",
     "frankengit_source_historical_blob",
     "frankengit_source_compare",
+    "frankengit_source_related",
 ];
 
 struct HistoryFixture {
@@ -112,6 +113,10 @@ impl HistoryFixture {
                 args.insert("path_hex".into(), text(hex(b"file")));
                 args.insert("expected_commit".into(), text(self.tip.to_string()));
             }
+            "frankengit_source_related" => {
+                args.insert("paths_hex".into(), Value::Array(vec![text(hex(b"file"))]));
+                args.insert("expected_commit".into(), text(self.tip.to_string()));
+            }
             "frankengit_source_historical_tree" | "frankengit_source_historical_blob" => {
                 args.insert("expected_ref_tip".into(), text(self.tip.to_string()));
                 args.insert("at_commit".into(), text(self.fixture.tip.to_string()));
@@ -177,6 +182,16 @@ fn sponsored_history_tools_read_real_ancestry_and_diffs_in_both_formats() {
                 "frankengit_source_blame" => {
                     assert_eq!(result["bytes_hex"], text(hex(NEW)));
                     assert_eq!(rows(&result["lines"]).len(), 1);
+                }
+                "frankengit_source_related" => {
+                    assert_eq!(result["source_commit"], text(fixture.tip.to_string()));
+                    assert_eq!(result["advisory"], Value::Bool(true));
+                    assert_eq!(result["history_complete"], Value::Bool(true));
+                    assert_eq!(result["analyzed_commits"], text("2"));
+                    assert!(
+                        rows(&result["files"]).is_empty(),
+                        "the only path is the seed itself"
+                    );
                 }
                 "frankengit_source_historical_tree" => {
                     assert_eq!(result["at_commit"], text(fixture.fixture.tip.to_string()));
@@ -380,4 +395,111 @@ fn sponsored_history_preserves_deadlines_and_reauthenticates_revoke_and_snapshot
     }
     assert_eq!(authority(&backend.node), revoked);
     backend.close().unwrap();
+}
+
+#[test]
+fn sponsored_related_returns_real_cochange_witnesses_and_refuses_path_scoped_source_grants() {
+    use fgit_forge::ExpectedVersion;
+    use fgit_identity::agent::{
+        AgentCredentialAction, AgentCredentialCommand, SOURCE_PUBLISH, SourcePublicationScope,
+        agent_credential_id,
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut fixture = HistoryFixture::new(format);
+        let administrator = NodeTools::open(fixture.fixture.options.clone()).unwrap();
+        let node = &administrator.node;
+        let reference = RefName::try_new(TOPIC.as_bytes()).unwrap();
+        let request = node.command_request_context(None);
+        let metadata = MergeMetadata {
+            author: "A <a@example.invalid>".into(),
+            committer: "C <c@example.invalid>".into(),
+            timestamp: 3,
+            message: b"real co-change fixture\n".to_vec(),
+        };
+        let patch = b"diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-reviewed history fixture\n+cochanged source\ndiff --git a/companion.rs b/companion.rs\nnew file mode 100644\n--- /dev/null\n+++ b/companion.rs\n@@ -0,0 +1 @@\n+pub fn companion() {}\n";
+        let candidate = node
+            .runtime()
+            .block_on(node.prepare_trusted_patch_in(
+                &request,
+                &reference,
+                fixture.tip,
+                [0x55; 16],
+                patch,
+                &metadata,
+                Default::default(),
+            ))
+            .unwrap();
+        let published = node
+            .runtime()
+            .block_on(node.apply_workspace_bundle_durable_in(
+                &request,
+                SPONSOR,
+                b"publish-related-source",
+                &reference,
+                fixture.tip,
+                candidate.candidate_commit,
+                candidate.bundle_bytes(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            published.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        fixture.tip = candidate.candidate_commit;
+        credential(
+            node,
+            AgentCredentialCommand {
+                id: agent_credential_id(token(0x55).as_bytes()).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: AgentCredentialAction::issuance(
+                    grant(node, SOURCE_READ | SOURCE_PUBLISH),
+                    Some(
+                        SourcePublicationScope::new(
+                            &format!("exact:{}", hex(TOPIC.as_bytes())),
+                            vec![b"file".to_vec()],
+                        )
+                        .unwrap(),
+                    ),
+                ),
+            },
+            "issue-related-path-scoped-reader",
+        );
+        administrator.close().unwrap();
+
+        let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+        let before = authority(&backend.node);
+        let mut query = fixture.query("frankengit_source_related", before);
+        query.insert("max_commits".into(), json::number(1));
+        let value = backend.call("frankengit_source_related", &query).unwrap();
+        let result = value.object().unwrap();
+        assert_eq!(result["history_complete"], Value::Bool(false));
+        assert_eq!(result["analyzed_commits"], text("1"));
+        let files = rows(&result["files"]);
+        assert_eq!(files.len(), 1);
+        let peer = files[0].object().unwrap();
+        assert_eq!(peer["path_hex"], text(hex(b"companion.rs")));
+        assert_eq!(peer["shared_commits"], text("1"));
+        assert_eq!(
+            peer["witness_commits"],
+            Value::Array(vec![text(fixture.tip.to_string())])
+        );
+        assert_eq!(authority(&backend.node), before);
+        backend.close().unwrap();
+
+        let mut scoped = fixture.options.clone();
+        scoped.agent_token_file = fixture.fixture.replacement(0x55).agent_token_file;
+        let mut backend = NodeTools::open(scoped).unwrap();
+        for paths in [vec![text(hex(b"file"))], vec![text(hex(b"companion.rs"))]] {
+            query.insert("paths_hex".into(), Value::Array(paths));
+            assert_eq!(
+                backend
+                    .call("frankengit_source_related", &query)
+                    .unwrap_err()
+                    .code,
+                "agent_operation_not_granted"
+            );
+        }
+        assert_eq!(authority(&backend.node), before);
+        backend.close().unwrap();
+    }
 }

@@ -29,16 +29,18 @@ export function rootReply(reply, ref, algorithm, scope = null, head = null) {
   return { scope: selected.binding, head: selected.head, sourceHead: reply.source_head, tree, commit };
 }
 export function prepareCommand(selection, input) {
-  keys(input, ['upstream', 'empty', 'committer', 'timestamp', 'max_commits']);
+  keys(input, ['upstream', 'empty', 'committer', 'timestamp', 'max_commits', 'merge_profile']);
   const { source, onto, scope, head } = selection;
   const committer = text(input.committer, 1024, 'rebase committer', true);
   if (!/^[^<>]+ <[^<>]+>$/.test(committer)) fail('Committer must use Name <email> syntax.');
   if (!['stop', 'drop', 'keep'].includes(input.empty)) fail('Choose an explicit empty-commit policy.');
+  if (input.merge_profile !== undefined && !['path-merge-v1', 'exact-renames-v1'].includes(input.merge_profile)) fail('Choose a supported rebase merge profile.');
   return { object_format: scope.format, profile: 'linear-v1', source_ref: branch(source.ref), onto_ref: branch(onto.ref),
     expected_source: source.commit, upstream: exactOid(input.upstream, scope.format), expected_onto: onto.commit,
     expected_head: head, empty: input.empty, committer, timestamp: integer(input.timestamp, 'explicit timestamp'),
     max_commits: integer(input.max_commits ?? MAX_COMMITS, 'linear commit limit', 1, MAX_COMMITS), max_conflicts: MAX_CHOICES, max_text_bytes: FILE_BYTES,
-    max_objects: 4096, max_output_bytes: BUNDLE_BYTES };
+    max_objects: 4096, max_output_bytes: BUNDLE_BYTES,
+    ...(input.merge_profile === undefined ? {} : { merge_profile: input.merge_profile }) };
 }
 function identity(value, algorithm) {
   if (value === null) return null;
@@ -80,7 +82,7 @@ export async function prepared(response, selection, command, recipes, crypto, ch
   } else ({ metadata, bundle } = sourceEnvelope(response));
   const r = record(metadata), selected = pinned(r, selection.scope, command.expected_head);
   noEffects(r);
-  if (r.type !== 'rebase_preparation' || r.profile !== 'linear-v1' ||
+  if (r.type !== 'rebase_preparation' || r.profile !== 'linear-v1' || r.merge_profile !== command.merge_profile ||
       r.source_ref !== command.source_ref || r.source_ref_hex !== hex(utf8.encode(command.source_ref)) ||
       r.onto_ref !== command.onto_ref || r.onto_ref_hex !== hex(utf8.encode(command.onto_ref)) ||
       r.expected_source !== command.expected_source || r.upstream !== command.upstream || r.onto !== command.expected_onto ||

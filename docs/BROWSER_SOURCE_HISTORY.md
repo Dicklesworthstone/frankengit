@@ -20,6 +20,58 @@ rename following or simplified history. A filtered path can have zero matches;
 an empty full ancestry cannot be fabricated as a successful empty repository.
 Pagination applies the original filter and authority head before disclosure.
 
+### Commit-message search
+
+In **All parents** mode, clear the path filter and enter **Commit message
+contains**. The query is a literal, case-sensitive byte substring of the message
+body after the commit header separator. Author, committer, signature and parent
+headers are excluded. Spaces and newlines remain significant. Choose raw
+lowercase hex for non-UTF-8 or NUL bytes; the decoded query must contain 1–4,096
+bytes. A blank input disables the filter.
+
+The client API uses the same byte-preserving request:
+
+```javascript
+await client.log({ message_contains_hex: '666978', limit: 20 }); // literal "fix"
+```
+
+Filtering occurs in the native history reader before pagination. Counts and
+offsets describe matching commits, and the first result may be older than the
+selected tip. Zero matches is a complete empty search result. The browser binds
+the echoed query, byte-matching profile and matching-count scope, recomputes
+each returned commit's native ID, and checks its exact message bytes against
+the query. These checks do not independently prove the server's complete
+ancestry or result count.
+
+Previous/next controls retain the applied query, page size and snapshot even
+when the form is edited. Historical-file navigation still uses the original
+authorized ref tip. Message search cannot be combined with exact-path history
+or the blame form. Incompatible selections
+refuse before networking. Disconnect, credential rejection and page exit clear
+the query with other private inputs.
+
+The complete bounded ancestry scan and its metadata limits still apply to
+nonmatching commits. A search can therefore exceed the existing work limits
+even when its result page is small. This is exact native history search, without
+a regex, case-folding, semantic index or unbounded-history claim.
+
+### Search recent commit messages on a long branch
+
+Choose **Recent first-parent chain**, enter the message text or raw hex, clear
+the path, and connect or reopen the reference. The first request searches the
+selected branch immediately. **Commits per page** limits the number of matches.
+**Commits to scan per recent message page** defaults to 256 new
+commits. A page with zero matches can still offer **Search older commits**.
+That action keeps the original query bytes, snapshot, ref tip, page size and
+scan window even if you edit the form.
+
+The browser checks each returned commit against its native Git ID, extracts
+the message from those bytes and verifies the literal match. A continuation
+binds the query's SHA-256 and the exact position in the selected first-parent
+chain. The node rechecks the prefix under its cumulative work bounds. The page
+distinguishes reaching the root from reaching the 4,096-commit horizon when
+older history remains. Side-parent commits are outside this search.
+
 ### Recent first-parent history
 
 Choose **Recent first-parent chain — large repositories** before connecting or
@@ -45,11 +97,66 @@ share the existing 4,096-commit, 16,384-parent-header and 4 MiB metadata budgets
 older pages can still refuse. **Restart first-parent pages** starts again at the
 same pinned tip; selecting a new head requires an explicit reopen.
 
-Exact-path filtering requires **All parents**. Combining it with first-parent
-mode is refused before networking. Existing blame, historical-file and
+Exact-path filtering is also available in the recent profile, as described
+below. Existing blame, historical-file and
 comparison tools keep their own traversal limits and all-parent semantics;
-opening a recent page does not relax those limits. Scoped sponsored-agent
-credentials still have no history grant.
+opening a recent page does not relax those limits. Sponsored-agent credentials
+require an explicit source-history-read scope at the native gateway.
+
+### Recent first-parent file and directory changes
+
+Choose **Recent first-parent chain — large repositories** and enter an exact
+file or directory path before connecting or reopening. The first request
+already carries both selections, so there is no preliminary complete-DAG query
+that could exceed the repository's history bound. UTF-8 and raw lowercase-hex
+path inputs use the same byte-preserving controls as all-parent history.
+
+```javascript
+const first = await client.open(ref, objectFormat, {
+  first_parent: true, path_hex: '737263', limit: 20, // exact path "src"
+});
+if (first.nextCursor !== null) {
+  await client.log({
+    first_parent: true, path_hex: first.path_hex,
+    limit: first.limit, cursor: first.nextCursor,
+  });
+}
+```
+
+This profile compares the exact path's mode and native object ID with its
+first parent. Directories compare subtree identity. A root matches when the
+path exists. The native reader handles additions, deletions, mode changes and
+recreation without following renames, symlinks or gitlinks. A merge whose entry
+equals its first parent does not match solely because another parent differs.
+The all-parent path profile retains its original any-parent comparison.
+
+The displayed rows are matches; the cursor offset counts evaluated chain
+positions, including nonmatches. A page can begin below the selected ref tip
+and its returned commits need not be adjacent. `scanned_commits` counts the
+positions evaluated after the incoming offset. `visited_commits` additionally
+includes the skipped prefix and any first parent loaded for comparison. The
+lookahead is charged even when it is the root; `root_reached` becomes true only
+when the root itself was evaluated. A subsequent terminal page may therefore
+be empty. A never-present path likewise returns a complete empty terminal
+result when the bounded walk reaches the root.
+
+The distinct `fgfpp1` cursor binds the exact raw path, head, ref, hash domain,
+tip and chain position. **Next first-parent path page** and **Restart first-parent
+path pages** preserve the applied path and page size even after form edits.
+The client refuses a changed cursor binding before networking and requires the
+response's exact continuation and accounting. It checks every returned native
+commit hash and original tree/parent headers. These checks do not independently
+prove the omitted ancestry or path comparison; the authenticated native reader
+owns that traversal.
+
+The same 4,096-commit, 16,384-parent-header and 4 MiB metadata ceilings cover
+skipped, evaluated and lookahead work. Path comparison additionally retains the
+native 100,000-tree-entry and 32 MiB cache limits. Cursor text is bounded to
+12 KiB, including hex expansion of a maximum 4,096-byte path and 1,024-byte ref.
+Sparse changes or deep continuations can exhaust those budgets before filling
+a page. The client presents the refusal and clears previous output; it does
+not display a partial page or silently select another snapshot. Message search
+remains incompatible with first-parent history.
 
 The client recomputes each returned commit's native SHA-1/SHA-256 identity and
 checks its tree/parent summary against the exact body. Arbitrary message and
@@ -131,7 +238,21 @@ source validation; these Rust tests remain unexecuted.
 The focused JavaScript suite is
 `node --test --test-concurrency=1 tests/browser/history*.test.mjs` with the
 repository's pinned Node version. It includes direct first-parent opening,
-cursor/profile conflicts, both native hashes, merge-parent order, malformed
-accounting, stale snapshots, cancellation and form-independent continuation.
+cursor/profile conflicts, direct first-parent path opening, sparse matching
+rows, raw paths, both native hashes, merge-parent order, malformed accounting,
+empty terminal path results, stale snapshots, cancellation and form-independent
+continuation.
 It exercises actual client, validator and controller modules with HTTP/DOM
 doubles, not browser-rendering or native-node deployment evidence.
+
+### Changed paths in a commit
+
+Choose **Show changed paths** on a history row to compare its tree with a parent recorded in the checked commit body. Merge commits accept a parent number in Git's stored order. For a root commit, every entry is an addition. The comparison covers the full commit even when a path or message filter selected the history row.
+
+The browser reads historical directories through the original visible ref, tip and authority snapshot, skips matching tree IDs, and checks each expanded directory against its native Git hash. If the selected parent is outside the displayed page, the historical service supplies its root tree. The report records whether a checked parent commit header was available. Side-by-side entries preserve modes and raw path bytes. Each readable side opens at its recorded commit and object ID. Gitlinks stay inert.
+
+One comparison shares a deadline and limits of 128 tree pages, 12,800 directory entries, 4 MiB of tree data, 512 changed paths and 2 MiB of result path bytes. An exhausted budget, stale snapshot or invalid tree aborts the comparison. Equal content under two names appears as deletion and addition.
+
+**Show unified diff** on a regular or executable file opens its exact change against the selected parent. The browser reads each present side at the pinned ref tip and snapshot, checks its tree, kind, and complete Git blob, and generates a unified patch with the bounded Myers line-diff profile. Additions and deletions use the empty side; changes of executable mode retain the Git modes. **Download exact patch** saves the complete patch, including raw path quoting, line endings, and missing-final-newline markers.
+
+The diff accepts NUL-free UTF-8 files up to 1 MiB per side. It shows up to 64 KiB of the generated patch in the page. Files that exceed the byte, line, edit-distance, or diff-work limits can still be opened separately from the changed-path list.

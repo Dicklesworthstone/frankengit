@@ -14,7 +14,7 @@ use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{
-    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions, StagingLease,
+    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions,
     StorageMaintenanceRefusal,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, StoredObject};
@@ -23,6 +23,10 @@ use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
 };
 use fgit_wire::visibility::RefVisibility;
+
+#[cfg(unix)]
+#[path = "storage_maintenance/raptorq_custody.rs"]
+mod raptorq_custody;
 
 const OWNER: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
 const TENANT: TenantId = TenantId::from_bytes([0x61; 16]);
@@ -213,6 +217,41 @@ fn place_unreferenced_orphan(
     }
 }
 
+/// Advance the real authority stream with a new branch and its native objects.
+/// No test-only generation mutation can mature a persisted GC observation.
+fn advance_gc_head(node: &OneNode, root: &Path, format: GitHashAlgorithm, ordinal: u32) -> GitOid {
+    let git_dir = root.join(format!("gc-progress-{ordinal}"));
+    init_bare_git_dir(&git_dir, format);
+    let body = format!("GC authority progress {ordinal}\n");
+    let blob = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        body.as_bytes(),
+    );
+    let tree = write_tree(
+        &git_dir,
+        format,
+        vec![("100644", "progress.txt".to_owned(), blob)],
+    );
+    let commit = write_commit(
+        &git_dir,
+        format,
+        tree,
+        &[],
+        &format!("GC progress {ordinal}"),
+        100 + u64::from(ordinal),
+    );
+    fs::write(
+        git_dir.join(format!("refs/heads/gc-progress-{ordinal}")),
+        format!("{commit}\n"),
+    )
+    .expect("write progress ref");
+    seed_node(node, &git_dir, format!("gc-progress-{ordinal}").as_bytes());
+    blob
+}
+
 #[test]
 fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_push() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -265,7 +304,8 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             b"raced-concurrent-push-content\n",
         );
 
-        // Plant abandoned quarantine/staging files + superseded packs + old derived index generations.
+        // A lease-versioned stage can be reclaimed only when its owning fabric
+        // has no active stage. Legacy and foreign entries have no custody proof.
         let staging_dir = node
             .local_object_file_path(b_live)
             .parent()
@@ -278,8 +318,11 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             .unwrap()
             .join("staging");
         fs::create_dir_all(&staging_dir).expect("staging dir");
-        let stale_stage = staging_dir.join("abandoned-crash.stage");
+        let stale_stage = staging_dir
+            .join("leased-v1-00000001-00000000000000000000000000000001-0000000000000001.stage");
         fs::write(&stale_stage, vec![0xAA; 1024]).expect("stale stage");
+        let legacy_stage = staging_dir.join("abandoned-crash.stage");
+        fs::write(&legacy_stage, b"ownership unknown").expect("legacy stage");
         let stale_bundle_dir = staging_dir.join(".fg-bundle-incremental-deadbeef");
         fs::create_dir_all(&stale_bundle_dir).expect("stale bundle dir");
         fs::write(stale_bundle_dir.join("pack.tmp"), vec![0xBB; 1536]).expect("stale pack");
@@ -321,7 +364,9 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             .expect("dry run gc");
         assert!(!dry.apply);
         assert_eq!(dry.total_freed_bytes, 0);
-        assert!(dry.total_reclaimable_bytes >= 4096 + 1024 + 1536 + 2048 + 512);
+        assert!(dry.total_reclaimable_bytes >= 4096 + 1024);
+        assert_eq!(dry.superseded_cache_entries, 0);
+        assert_eq!(dry.reclaimable_cache_bytes, 0);
         assert!(node.local_object_file_path(garbage_blob).exists());
         assert!(stale_stage.exists());
 
@@ -340,6 +385,10 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
         assert!(graced.tombstoned_in_grace >= 1);
         assert_eq!(graced.physically_deleted_objects, 0);
         assert!(node.local_object_file_path(garbage_blob).exists());
+
+        // An earlier grace promise cannot be shortened by setting the next
+        // invocation's policy to zero. Mature it through an actual publication.
+        advance_gc_head(&node, &scratch.0, format, 99);
 
         // 4. REAL CONCURRENT PUSH RACE + HOLD TEST:
         //    Right before GC revalidates its first marked candidate, commit `raced_git`
@@ -384,7 +433,7 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
 
         // 5. Re-running GC at the fresh authority head H2 converges cleanly:
         //    retains `b_raced` + `held_blob` + all live objects, and physically
-        //    reclaims unreachable orphans + abandoned staging + superseded caches!
+        //    reclaims unreachable orphans and stages with proven retired custody.
         let garbage_blob_2 =
             place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, &vec![b'Q'; 4096]);
         let applied = node
@@ -417,13 +466,17 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
             "object referenced by concurrent push MUST survive GC!"
         );
         assert!(
-            !stale_stage.exists() && !stale_bundle_dir.exists(),
-            "abandoned staging residue must be reclaimed"
+            !stale_stage.exists(),
+            "lease-versioned abandoned staging residue must be reclaimed"
         );
         assert!(
-            !superseded_packs.join("old-pack-0001.pack").exists()
-                && !old_indexes.join("gen-0001.idx").exists(),
-            "superseded pack and derived index generations must be reclaimed"
+            legacy_stage.exists() && stale_bundle_dir.join("pack.tmp").exists(),
+            "a suggestive filename does not prove that custody was abandoned"
+        );
+        assert!(
+            superseded_packs.join("old-pack-0001.pack").exists()
+                && old_indexes.join("gen-0001.idx").exists(),
+            "unknown cache entries require their owning store's eviction protocol"
         );
 
         // Verify live objects & refs remain 100% intact after reopen and full bundle export!
@@ -449,6 +502,227 @@ fn gc_frees_unreachable_bytes_and_preserves_roots_holds_grace_and_concurrent_pus
         }
         assert!(reopened.read_git_object(b_raced).is_ok());
         reopened.shutdown().expect("shutdown reopened");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_grace_matures_across_real_authority_changes_and_restart_without_resetting() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-restart");
+        let (node, config) = open_node(&scratch.0, "node", format);
+        let orphan =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, &vec![b'O'; 8192]);
+        let state_path = node.maintenance_root().join("gc-grace.v1");
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            ..NodeGcOptions::default()
+        };
+        let first = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("first durable grace observation");
+        assert_eq!(first.physically_deleted_objects, 0);
+        assert_eq!(first.tombstoned_in_grace, 1);
+        let original_state = fs::read(&state_path).expect("persisted grace snapshot");
+
+        let repeated = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("repeat at the same authority generation");
+        assert_eq!(repeated.generation, first.generation);
+        assert_eq!(repeated.physically_deleted_objects, 0);
+        assert_eq!(fs::read(&state_path).unwrap(), original_state);
+
+        let shorter = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("a shorter new policy retains the existing grace promise");
+        assert_eq!(shorter.tombstoned_in_grace, 1);
+        assert_eq!(shorter.physically_deleted_objects, 0);
+        assert_eq!(fs::read(&state_path).unwrap(), original_state);
+
+        let live_one = advance_gc_head(&node, &scratch.0, format, 1);
+        let live_two = advance_gc_head(&node, &scratch.0, format, 2);
+        let canonical_before = snapshot_refs_and_objects(&node);
+        node.shutdown().expect("stop before GC restart");
+        let reopened = reopen_node(&config);
+        let dry = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(
+                &reopened.request_context(),
+                NodeGcOptions {
+                    apply: false,
+                    ..options.clone()
+                },
+            ))
+            .expect("dry-run reuses mature observation after reopening");
+        assert_eq!(dry.generation, first.generation + 2);
+        assert_eq!(dry.tombstoned_in_grace, 0);
+        assert_eq!(dry.physically_deleted_objects, 0);
+        assert!(dry.reclaimable_object_bytes >= 8192);
+        assert!(reopened.local_object_file_path(orphan).exists());
+        assert_eq!(
+            fs::read(&state_path).unwrap(),
+            original_state,
+            "dry-run cannot rewrite the saved basis or retire the observation"
+        );
+
+        let applied = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(&reopened.request_context(), options))
+            .expect("the original grace horizon now permits reclamation");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(applied.freed_object_bytes >= 8192);
+        assert!(!reopened.local_object_file_path(orphan).exists());
+        assert!(reopened.read_git_object(live_one).is_ok());
+        assert!(reopened.read_git_object(live_two).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&reopened), canonical_before);
+        reopened.shutdown().expect("close reopened node");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_hold_and_replaced_placement_each_require_a_new_grace_observation() {
+    use std::os::unix::fs::MetadataExt;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-placement");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let held_body = b"an explicit hold retires its old unreachable observation";
+        let replacement_body = b"same Git identity, distinct physical placement";
+        let held = place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, held_body);
+        let replaced =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, replacement_body);
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            ..NodeGcOptions::default()
+        };
+        let first = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("mark both orphan placements");
+        assert_eq!(first.tombstoned_in_grace, 2);
+        let live_one = advance_gc_head(&node, &scratch.0, format, 1);
+        let held_report = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    held_objects: BTreeSet::from([held]),
+                    ..options.clone()
+                },
+            ))
+            .expect("hold clears the older observation");
+        assert_eq!(held_report.generation, first.generation + 1);
+        assert_eq!(held_report.tombstoned_in_grace, 1);
+        assert!(node.local_object_file_path(held).exists());
+
+        // Keep the original inode allocated so a same-OID replacement is
+        // deterministically a different placement, without relying on clocks.
+        let placement_path = node.local_object_file_path(replaced);
+        let original_metadata = fs::metadata(&placement_path).unwrap();
+        let retired_path = scratch.0.join("retired-placement");
+        fs::rename(&placement_path, &retired_path)
+            .expect("retain original placement outside fabric");
+        let same_oid =
+            place_unreferenced_orphan(&node, fgit_git_object::ObjectType::Blob, replacement_body);
+        assert_eq!(same_oid, replaced);
+        assert_ne!(
+            fs::metadata(&placement_path).unwrap().ino(),
+            original_metadata.ino()
+        );
+        let remarked = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("released hold and replacement start fresh observations");
+        assert_eq!(remarked.tombstoned_in_grace, 2);
+        assert_eq!(remarked.physically_deleted_objects, 0);
+
+        let live_two = advance_gc_head(&node, &scratch.0, format, 2);
+        let old_horizon = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("the old observation horizon cannot reclaim either new observation");
+        assert_eq!(old_horizon.generation, first.generation + 2);
+        assert_eq!(old_horizon.tombstoned_in_grace, 2);
+        assert_eq!(old_horizon.physically_deleted_objects, 0);
+        assert!(node.read_git_object(held).is_ok());
+        assert!(node.read_git_object(replaced).is_ok());
+
+        let live_three = advance_gc_head(&node, &scratch.0, format, 3);
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("both fresh grace windows mature");
+        assert_eq!(applied.physically_deleted_objects, 2);
+        assert!(!node.local_object_file_path(held).exists());
+        assert!(!node.local_object_file_path(replaced).exists());
+        assert!(retired_path.exists(), "GC owns only its fabric placements");
+        for live in [live_one, live_two, live_three] {
+            assert!(node.read_git_object(live).is_ok());
+        }
+        node.shutdown().expect("close node");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_truncated_grace_snapshot_refuses_before_deletion_and_original_snapshot_recovers() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-grace-corrupt");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"must survive a corrupt grace snapshot",
+        );
+        let options = NodeGcOptions {
+            apply: true,
+            grace_generations: 1,
+            ..NodeGcOptions::default()
+        };
+        node.runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect("durable initial observation");
+        let state_path = node.maintenance_root().join("gc-grace.v1");
+        let valid_state = fs::read(&state_path).unwrap();
+        let live = advance_gc_head(&node, &scratch.0, format, 1);
+        let canonical_before = snapshot_refs_and_objects(&node);
+        fs::write(&state_path, &valid_state[..valid_state.len() - 7])
+            .expect("plant a truncated persisted snapshot");
+        let refused = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()))
+            .expect_err("truncated observations cannot authorize reclaiming bytes");
+        assert!(
+            matches!(refused, StorageMaintenanceRefusal::InvalidQuery(_)),
+            "{refused:?}"
+        );
+        assert!(node.read_git_object(orphan).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&node), canonical_before);
+
+        // The exact original snapshot is the permitted twin; no fixture
+        // regeneration or changed horizon is needed to recover normal GC.
+        fs::write(&state_path, valid_state).expect("restore original snapshot bytes");
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("original authenticated-basis observation permits the matured sweep");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(!node.local_object_file_path(orphan).exists());
+        assert!(node.read_git_object(live).is_ok());
+        assert_eq!(snapshot_refs_and_objects(&node), canonical_before);
+        node.shutdown().expect("close node");
     }
 }
 
@@ -574,13 +848,19 @@ fn raptorq_protect_detects_planted_corruption_repairs_with_erased_symbols_and_re
                 }),
                 &mut || true,
             ))
-            .expect("stale repair returns report with refused repair");
+            .expect_err("a moved head cannot produce a complete current repair report");
+        assert!(matches!(
+            stale_repair,
+            StorageMaintenanceRefusal::StaleAuthorityBasis { expected, current }
+                if expected == protected.authority_head && current != expected
+        ));
         assert!(
-            stale_repair.health.repairs_refused >= 1,
-            "stale-authority repair must be refused when head moved before revalidate"
+            fs::read_to_string(node.maintenance_root().join("health.log"))
+                .unwrap()
+                .contains("AuthorityHeadMoved")
         );
-        assert_eq!(stale_repair.objects_repaired, 0);
         assert!(node.read_git_object(b1).is_err());
+        assert!(node.read_git_object(b2).is_err());
 
         // Also passing old head as --expected-head refuses with StaleAuthorityBasis!
         let stale_pin = node
@@ -934,472 +1214,118 @@ fn storage_amplification_and_repair_vs_replication_cost_measured_honestly() {
 }
 
 #[test]
-fn gc_grace_horizons_mature_across_restarts_revive_safely_and_reject_corrupt_store() {
+fn gc_cancellation_during_revalidation_prevents_the_pending_unlink() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let scratch = Scratch::new("gc-grace-persist");
-        let (node, config) = open_node(&scratch.0, "node", format);
-
-        let git_dir = scratch.0.join("git");
-        init_bare_git_dir(&git_dir, format);
-        let b_live = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"live\n");
-        let t_live = write_tree(
-            &git_dir,
-            format,
-            vec![("100644", "live.txt".to_owned(), b_live)],
-        );
-        let c_live = write_commit(&git_dir, format, t_live, &[], "live commit", 10);
-        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
-        seed_node(&node, &git_dir, b"grace-seed");
-
-        let orphan_reclaim = place_unreferenced_orphan(
+        let scratch = Scratch::new("gc-cancel-before-unlink");
+        let (node, _) = open_node(&scratch.0, "node", format);
+        let orphan = place_unreferenced_orphan(
             &node,
             fgit_git_object::ObjectType::Blob,
-            b"orphan-reclaimed-after-grace-2\n",
+            b"cancellation must preserve this pending placement",
         );
-
-        let revive_git = scratch.0.join("revive-git");
-        init_bare_git_dir(&revive_git, format);
-        let b_revive = write_loose_object(
-            &revive_git,
-            format,
-            GitObjectKind::Blob,
-            "blob",
-            b"orphan-revived-during-grace\n",
-        );
-        let t_revive = write_tree(
-            &revive_git,
-            format,
-            vec![("100644", "revived.txt".to_owned(), b_revive)],
-        );
-        let c_revive = write_commit(&revive_git, format, t_revive, &[], "revive commit", 20);
-        fs::write(
-            revive_git.join("refs/heads/revived"),
-            format!("{c_revive}\n"),
-        )
-        .expect("revived");
-        let _ = place_unreferenced_orphan(
-            &node,
-            fgit_git_object::ObjectType::Blob,
-            b"orphan-revived-during-grace\n",
-        );
-
-        // Run 1 at gen G with --grace-generations 2: both orphans tombstoned, 0 deleted.
-        let run1 = node
+        let live = std::cell::Cell::new(true);
+        let result = node
             .runtime()
-            .block_on(node.run_gc_in(
+            .block_on(node.run_gc_with_revalidation_hook_in(
                 &node.request_context(),
                 NodeGcOptions {
                     apply: true,
-                    grace_generations: 2,
                     ..NodeGcOptions::default()
                 },
-            ))
-            .expect("gc run 1");
-        assert_eq!(run1.tombstoned_in_grace, 2);
-        assert_eq!(run1.persisted_tombstones, 2);
-        assert_eq!(run1.physically_deleted_objects, 0);
-        assert!(node.local_object_file_path(orphan_reclaim).exists());
-        assert!(node.local_object_file_path(b_revive).exists());
-
-        // Cold restart to prove persisted tombstone store survives reopen.
-        node.shutdown().expect("shutdown 1");
-        let node = reopen_node(&config);
-
-        // Advance head G -> G+1 by committing `revive_git`, reviving `b_revive`!
-        seed_node(&node, &revive_git, b"revive-during-grace");
-
-        // Run 2 at gen G+1: `b_revive` is retained and its tombstone cleared;
-        // `orphan_reclaim` is still in grace (G+1 < G+2) and MUST NOT be deleted yet.
-        let run2 = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    grace_generations: 2,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("gc run 2");
-        assert_eq!(run2.generation, run1.generation + 1);
-        assert_eq!(run2.tombstoned_in_grace, 1);
-        assert_eq!(run2.persisted_tombstones, 1);
-        assert_eq!(run2.physically_deleted_objects, 0);
-        assert!(node.local_object_file_path(orphan_reclaim).exists());
-        assert!(node.read_git_object(b_revive).is_ok());
-
-        // Corrupting `tombstones.v1` MUST fail closed rather than silently dropping grace!
-        let store_path = node.maintenance_root().join("tombstones.v1");
-        let original_store = fs::read(&store_path).expect("read tombstones.v1");
-        let mut tampered = original_store.clone();
-        tampered[0] ^= 0xFF;
-        fs::write(&store_path, &tampered).expect("write tampered store");
-        let corrupt_err = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    grace_generations: 2,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect_err("corrupt tombstones.v1 must fail closed");
-        assert!(matches!(
-            corrupt_err,
-            StorageMaintenanceRefusal::InvalidQuery(_)
-        ));
-        assert!(node.local_object_file_path(orphan_reclaim).exists());
-        fs::write(&store_path, &original_store).expect("restore tombstones.v1");
-
-        // Cold restart again, then advance head G+1 -> G+2 via a branch ref update.
-        node.shutdown().expect("shutdown 2");
-        let node = reopen_node(&config);
-        let sess = LoopbackReceiveSession::authenticated(
-            OWNER,
-            IdempotencyKey::new(b"advance-gen-for-grace-maturation".to_vec()).unwrap(),
-        );
-        let _ = node
-            .runtime()
-            .block_on(node.admit_branch_updates_durable_in(
-                &node.request_context(),
-                &sess,
-                &[RefCommand {
-                    name: RefName::try_new(b"refs/heads/mature-step").unwrap(),
-                    expected_old: ExpectedOld::Absent,
-                    proposed_new: ProposedNew::Update(c_live),
-                    force: false,
-                }],
-                Default::default(),
-            ))
-            .expect("advance to G+2");
-
-        // Dry-run at G+2 sees matured reclaimable bytes without mutating disk.
-        let dry3 = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: false,
-                    grace_generations: 2,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("dry run 3");
-        assert_eq!(dry3.generation, run1.generation + 2);
-        assert!(dry3.reclaimable_object_bytes > 0);
-        assert_eq!(dry3.physically_deleted_objects, 0);
-        assert!(node.local_object_file_path(orphan_reclaim).exists());
-
-        // Apply at G+2: persisted grace horizon matures -> orphan_reclaim deleted,
-        // tombstone store pruned to 0, revived object 100% preserved!
-        let run3 = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    grace_generations: 2,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("gc run 3");
-        assert_eq!(run3.physically_deleted_objects, 1);
-        assert_eq!(run3.persisted_tombstones, 0);
-        assert!(!node.local_object_file_path(orphan_reclaim).exists());
-        assert_eq!(
-            node.read_git_object(b_revive)
-                .expect("revived survives")
-                .payload(),
-            b"orphan-revived-during-grace\n"
-        );
-        node.shutdown().expect("shutdown 3");
+                Some(|| live.set(false)),
+                &mut || live.get(),
+            ));
+        assert!(matches!(result, Err(StorageMaintenanceRefusal::Cancelled)));
+        assert!(node.read_git_object(orphan).is_ok());
+        node.shutdown().expect("shutdown after cancelled GC");
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn gc_staging_sweep_preserves_leased_flocked_and_aged_entries_while_reclaiming_abandoned() {
+fn gc_refuses_a_tombstone_log_alias_without_corrupting_retained_bytes() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let scratch = Scratch::new("gc-staging-lease");
+        let scratch = Scratch::new("gc-log-alias");
         let (node, _) = open_node(&scratch.0, "node", format);
-
-        let git_dir = scratch.0.join("git");
-        init_bare_git_dir(&git_dir, format);
-        let b_live = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"ok\n");
-        let t_live = write_tree(
-            &git_dir,
-            format,
-            vec![("100644", "ok.txt".to_owned(), b_live)],
+        let retained = advance_gc_head(&node, &scratch.0, format, 1);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"an orphan cannot redirect a diagnostic write into retained bytes",
         );
-        let c_live = write_commit(&git_dir, format, t_live, &[], "seed", 10);
-        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
-        seed_node(&node, &git_dir, b"lease-seed");
-
-        let staging_dir = node.storage_root().join("staging");
-        fs::create_dir_all(&staging_dir).expect("staging dir");
-
-        // 1. Active StagingLease-protected staging directory (simulating live import).
-        let leased_name = ".fg-bundle-import-deadbeef-00000000000000000000000000000001";
-        let lease = StagingLease::acquire(&staging_dir, leased_name).expect("acquire lease");
-        let leased_dir = staging_dir.join(leased_name);
-        fs::create_dir_all(&leased_dir).expect("leased dir");
-        fs::write(leased_dir.join("pack.part"), vec![0x11; 1024]).expect("leased file");
-
-        // 2. Independently OS-flocked staging file (simulating cross-process writer).
-        let flocked_path = staging_dir.join("cross-proc-active.stage");
-        let flocked_file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&flocked_path)
-            .expect("open flocked");
-        std::io::Write::write_all(&mut &flocked_file, &[0x22; 512]).expect("write flocked");
-        flocked_file.try_lock().expect("lock flocked file");
-
-        // 3. Genuinely abandoned staging entries (unleased + unlocked stale lease).
-        let abandoned_dead_pid =
-            staging_dir.join("deadbeef-00000000000000000000000000000001-0000000000000001.stage");
-        fs::write(&abandoned_dead_pid, vec![0x33; 768]).expect("abandoned dead pid");
-        let abandoned_stale = staging_dir.join("crashed-writer.stage");
-        fs::write(&abandoned_stale, vec![0x44; 512]).expect("abandoned stale");
-        let stale_lease = staging_dir.join(".lease.crashed-writer.stage");
-        fs::write(&stale_lease, b"").expect("stale unlocked lease");
-
-        // Run GC --apply: MUST protect leased & flocked entries and reclaim abandoned ones!
-        let report = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("gc with active staging leases");
-        assert_eq!(report.protected_staging_entries, 2);
-        assert_eq!(report.abandoned_staging_entries, 2);
-        assert!(leased_dir.join("pack.part").exists());
-        assert!(flocked_path.exists());
-        assert!(!abandoned_dead_pid.exists());
-        assert!(!abandoned_stale.exists());
-        assert!(!stale_lease.exists());
-
-        // Release both leases -> permitted twin: GC with staging_min_age=3600s protects
-        // them by age, then staging_min_age=0s reclaims both cleanly!
-        drop(lease);
-        drop(flocked_file);
-
-        let age_protected = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    staging_min_age: std::time::Duration::from_secs(3600),
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("gc with staging_min_age");
-        assert_eq!(age_protected.protected_staging_entries, 2);
-        assert_eq!(age_protected.abandoned_staging_entries, 0);
-        assert!(leased_dir.exists() && flocked_path.exists());
-
-        let reclaimed = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("gc reclaims unleased entries");
-        assert_eq!(reclaimed.protected_staging_entries, 0);
-        assert_eq!(reclaimed.abandoned_staging_entries, 2);
-        assert!(!leased_dir.exists());
-        assert!(!flocked_path.exists());
-        node.shutdown().expect("shutdown");
-    }
-}
-
-#[test]
-fn gc_reclaims_obsolete_raptorq_and_compaction_artifacts_while_preserving_active() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let scratch = Scratch::new("gc-maint-artifacts");
-        let (node, _) = open_node(&scratch.0, "node", format);
-
-        let git_dir = scratch.0.join("git");
-        init_bare_git_dir(&git_dir, format);
-        let b_live = write_loose_object(
-            &git_dir,
-            format,
-            GitObjectKind::Blob,
-            "blob",
-            b"live-protected-artifact-payload\n",
-        );
-        let t_live = write_tree(
-            &git_dir,
-            format,
-            vec![("100644", "live.txt".to_owned(), b_live)],
-        );
-        let c_live = write_commit(&git_dir, format, t_live, &[], "live", 10);
-        let b_ephemeral = write_loose_object(
-            &git_dir,
-            format,
-            GitObjectKind::Blob,
-            "blob",
-            b"ephemeral-branch-payload-sharing-microsegment\n",
-        );
-        let t_ephemeral = write_tree(
-            &git_dir,
-            format,
-            vec![("100644", "ephemeral.txt".to_owned(), b_ephemeral)],
-        );
-        let c_ephemeral = write_commit(&git_dir, format, t_ephemeral, &[], "ephemeral", 11);
-        fs::write(git_dir.join("refs/heads/main"), format!("{c_live}\n")).expect("main");
-        fs::write(
-            git_dir.join("refs/heads/ephemeral"),
-            format!("{c_ephemeral}\n"),
-        )
-        .expect("ephemeral");
-        seed_node(&node, &git_dir, b"maint-artifact-seed");
-
-        // Create LIVE RaptorQ protection covering BOTH `main` and `ephemeral`
-        // objects inside the same microsegment, then delete `refs/heads/ephemeral`
-        // so the `.rq` bundle holds a mix of retained (`b_live`) and unreachable
-        // (`b_ephemeral`) objects. GC must keep the `.rq` bundle whenever ANY
-        // covered object remains retained.
-        let prot = node
-            .runtime()
-            .block_on(node.protect_raptorq_microsegments_in(
-                &node.request_context(),
-                RaptorProtectOptions::default(),
-            ))
-            .expect("protect live closure");
-        assert!(prot.microsegments_created >= 1);
-
-        let del_sess = LoopbackReceiveSession::authenticated(
-            OWNER,
-            IdempotencyKey::new(b"delete-ephemeral-branch-for-partial-rq".to_vec()).unwrap(),
-        );
-        let _ = node
-            .runtime()
-            .block_on(node.admit_branch_updates_durable_in(
-                &node.request_context(),
-                &del_sess,
-                &[RefCommand {
-                    name: RefName::try_new(b"refs/heads/ephemeral").unwrap(),
-                    expected_old: ExpectedOld::Exactly(c_ephemeral),
-                    proposed_new: ProposedNew::Delete,
-                    force: false,
-                }],
-                Default::default(),
-            ))
-            .expect("delete ephemeral branch");
-
-        let comp = node
-            .runtime()
-            .block_on(node.compact_segments_in(
-                &node.request_context(),
-                NodeCompactionOptions {
-                    apply: true,
-                    ..NodeCompactionOptions::default()
-                },
-            ))
-            .expect("compact live closure");
-        assert!(comp.output_segments >= 1);
-
-        // Plant a symlink inside `staging/` pointing to an external directory
-        // outside the node; GC must unlink only the symlink without traversing
-        // into or deleting external target files.
-        #[cfg(unix)]
-        let (staging_symlink, external_precious_file) = {
-            let ext_dir = scratch.0.join("external_precious_dir");
-            fs::create_dir_all(&ext_dir).expect("ext dir");
-            let ext_file = ext_dir.join("precious.txt");
-            fs::write(&ext_file, b"must-never-be-deleted-via-symlink\n").expect("ext file");
-            let staging_dir = scratch.0.join("node").join("staging");
-            fs::create_dir_all(&staging_dir).expect("staging dir");
-            let link = staging_dir.join(".fg-bundle-external-link");
-            std::os::unix::fs::symlink(&ext_dir, &link).expect("create staging symlink");
-            (link, ext_file)
+        let before = snapshot_refs_and_objects(&node);
+        fs::create_dir_all(node.maintenance_root()).unwrap();
+        let log = node.maintenance_root().join("tombstones.log");
+        std::os::unix::fs::symlink(node.local_object_file_path(retained), &log).unwrap();
+        let options = NodeGcOptions {
+            apply: true,
+            ..NodeGcOptions::default()
         };
-
-        // Plant obsolete maintenance debris:
-        // 1. Orphaned `.rq` file with no valid retained manifest.
-        let rq_dir = node.maintenance_root().join("raptorq");
-        let stale_rq = rq_dir.join(format!("{}.rq", "ab".repeat(32)));
-        fs::write(&stale_rq, vec![0x55; 1024]).expect("stale rq");
-        // 2. Superseded `.gen.json` (old input_head) + unreferenced `.microseg`.
-        let comp_dir = node.maintenance_root().join("compaction");
-        let stale_gen = comp_dir.join(format!("{}.gen.json", "cd".repeat(32)));
-        fs::write(
-            &stale_gen,
-            "{\"schema\":\"frankengit.compaction_generation.v1\",\"generation_id\":\"old\",\"input_head\":\"stale-old-head\",\"manifest_digests\":[]}\n",
-        )
-        .expect("stale gen");
-        let stale_seg = comp_dir.join(format!("{}.microseg", "ef".repeat(32)));
-        fs::write(&stale_seg, vec![0x66; 2048]).expect("stale seg");
-
-        // Dry-run reports all 3 stale artifacts without removing anything.
-        let dry = node
+        let refused = node
             .runtime()
-            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
-            .expect("dry gc");
-        assert!(dry.superseded_cache_entries >= 3);
-        assert!(stale_rq.exists() && stale_gen.exists() && stale_seg.exists());
+            .block_on(node.run_gc_in(&node.request_context(), options.clone()));
+        assert!(matches!(
+            refused,
+            Err(StorageMaintenanceRefusal::Gc(
+                GcRefusal::AuthorityEvidenceUnavailable
+            ))
+        ));
+        assert_eq!(snapshot_refs_and_objects(&node), before);
+        assert!(node.read_git_object(orphan).is_ok());
+        assert!(fs::symlink_metadata(&log).unwrap().file_type().is_symlink());
 
-        // Apply removes the 3 stale artifacts and unreachable ephemeral objects
-        // while preserving the mixed live `.rq` bundle, live compaction, and
-        // external symlink target!
-        let applied = node
+        fs::remove_file(&log).unwrap();
+        let recovered = node
             .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
+            .block_on(node.run_gc_in(&node.request_context(), options))
+            .expect("ordinary log custody restores the same GC operation");
+        assert_eq!(recovered.physically_deleted_objects, 1);
+        assert_eq!(snapshot_refs_and_objects(&node), before);
+        node.shutdown()
+            .expect("shutdown after rejecting redirected log");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_through_an_operator_selected_storage_root_alias_keeps_owned_path_checks() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-selected-root-alias");
+        let (node, _) = open_node(&scratch.0, "physical", format);
+        let orphan = place_unreferenced_orphan(
+            &node,
+            fgit_git_object::ObjectType::Blob,
+            b"an operator-selected root alias preserves ordinary GC",
+        );
+        let physical_object = node.local_object_file_path(orphan);
+        node.shutdown().unwrap();
+        let alias = scratch.0.join("selected");
+        std::os::unix::fs::symlink(scratch.0.join("physical"), &alias).unwrap();
+        let alias_config = NodeConfig::new(alias.clone(), TENANT, REPO)
+            .with_object_format(format)
+            .with_worker_threads(2);
+        let reopened = reopen_node(&alias_config);
+        let applied = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(
+                &reopened.request_context(),
                 NodeGcOptions {
                     apply: true,
                     ..NodeGcOptions::default()
                 },
             ))
-            .expect("apply gc");
-        assert!(applied.superseded_cache_entries >= 3);
-        assert!(applied.freed_cache_bytes >= 1024 + 2048);
-        assert!(!stale_rq.exists());
-        assert!(!stale_gen.exists());
-        assert!(!stale_seg.exists());
-        #[cfg(unix)]
-        {
-            assert!(
-                fs::symlink_metadata(&staging_symlink).is_err(),
-                "stray staging symlink itself should be unlinked"
-            );
-            assert!(
-                external_precious_file.exists(),
-                "GC must NEVER follow staging symlinks into external directories"
-            );
-        }
-
-        // Prove the mixed LIVE `.rq` bundle survived GC by deleting `b_live` and repairing it!
-        fs::remove_file(node.local_object_file_path(b_live)).expect("delete b_live");
-        let repaired = node
-            .runtime()
-            .block_on(node.scrub_and_repair_in(
-                &node.request_context(),
-                NodeRepairOptions {
-                    apply: true,
-                    ..NodeRepairOptions::default()
-                },
-            ))
-            .expect("repair using preserved live .rq");
-        assert_eq!(repaired.objects_repaired, 1);
-        assert_eq!(
-            node.read_git_object(b_live)
-                .expect("b_live restored")
-                .payload(),
-            b"live-protected-artifact-payload\n"
+            .expect("GC anchors managed paths beneath the selected storage root");
+        assert_eq!(applied.physically_deleted_objects, 1);
+        assert!(!physical_object.exists());
+        assert!(alias.is_symlink());
+        assert!(scratch.0.join("physical/maintenance/gc-grace.v1").is_file());
+        assert!(
+            scratch
+                .0
+                .join("physical/maintenance/tombstones.log")
+                .is_file()
         );
-        node.shutdown().expect("shutdown");
+        reopened.shutdown().unwrap();
     }
 }
 
@@ -1462,150 +1388,5 @@ fn gc_runs_natively_async_without_nested_block_on_alongside_concurrent_reads() {
     assert_eq!(gc_report.physically_deleted_objects, 1);
     assert!(!node.local_object_file_path(orphan).exists());
     assert_eq!(post_count, 3);
-    node.shutdown().expect("shutdown");
-}
-
-#[test]
-fn gc_staging_lease_and_tombstone_hardening_reject_symlinks_and_preserve_live_acquire_race() {
-    let scratch = Scratch::new("gc-lease-hardening");
-    let (node, _) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
-    let staging_dir = scratch.0.join("staging-hardening");
-    fs::create_dir_all(&staging_dir).expect("create staging dir");
-
-    // 1. Rapid concurrent acquire/drop across threads exercises the Unix
-    //    unlink-before-unlock (dev, ino) verification loop: every acquired
-    //    lease MUST still exist as a regular on-disk file while held, and two
-    //    writers must never hold the same lease simultaneously.
-    let shared_dir = std::sync::Arc::new(staging_dir.clone());
-    let active_holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let dir = std::sync::Arc::clone(&shared_dir);
-        let holders = std::sync::Arc::clone(&active_holders);
-        handles.push(std::thread::spawn(move || {
-            let mut acquired = 0usize;
-            for _ in 0..40 {
-                match StagingLease::acquire(&dir, ".tmp-race-entry") {
-                    Ok(lease) => {
-                        let prev = holders.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        assert_eq!(prev, 0, "two writers held the same StagingLease concurrently");
-                        let lease_file = dir.join(".lease..tmp-race-entry");
-                        assert!(
-                            fs::symlink_metadata(&lease_file)
-                                .is_ok_and(|m| m.file_type().is_file()),
-                            "acquired StagingLease must correspond to a live regular on-disk lease file"
-                        );
-                        std::thread::yield_now();
-                        holders.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        drop(lease);
-                        acquired += 1;
-                    }
-                    Err(StorageMaintenanceRefusal::InvalidQuery(_)) => {
-                        std::thread::yield_now();
-                    }
-                    Err(other) => panic!("unexpected staging lease error: {other}"),
-                }
-            }
-            acquired
-        }));
-    }
-    let total_acquired: usize = handles.into_iter().map(|h| h.join().expect("thread")).sum();
-    assert!(
-        total_acquired >= 4,
-        "expected multiple successful lease acquisitions"
-    );
-
-    // 2. Unix symlink hardening: StagingLease::acquire refuses a pre-planted
-    //    symlink at `.lease.<entry>`, and GC refuses a symlinked `tombstones.v1`
-    //    without touching the external target.
-    #[cfg(unix)]
-    {
-        let external = scratch.0.join("external-sentinel.txt");
-        fs::write(&external, b"do-not-touch").expect("write external sentinel");
-        let planted_lease = staging_dir.join(".lease..tmp-linked");
-        std::os::unix::fs::symlink(&external, &planted_lease).expect("symlink lease");
-        let err = StagingLease::acquire(&staging_dir, ".tmp-linked")
-            .expect_err("symlinked lease path must be refused");
-        assert!(matches!(err, StorageMaintenanceRefusal::InvalidQuery(_)));
-        assert_eq!(fs::read(&external).expect("read sentinel"), b"do-not-touch");
-        fs::remove_file(&planted_lease).expect("remove symlink lease");
-        // Permitted twin: regular path acquires cleanly.
-        let valid_lease =
-            StagingLease::acquire(&staging_dir, ".tmp-linked").expect("regular lease succeeds");
-        drop(valid_lease);
-
-        // Directory at `.lease.<entry>` fails closed with InvalidQuery too.
-        let dir_lease = staging_dir.join(".lease..tmp-dir-entry");
-        fs::create_dir(&dir_lease).expect("create dir at lease path");
-        let dir_err = StagingLease::acquire(&staging_dir, ".tmp-dir-entry")
-            .expect_err("directory at lease path must be refused");
-        assert!(matches!(
-            dir_err,
-            StorageMaintenanceRefusal::InvalidQuery(_)
-        ));
-        fs::remove_dir(&dir_lease).expect("remove dir lease");
-        let valid_dir_twin = StagingLease::acquire(&staging_dir, ".tmp-dir-entry")
-            .expect("permitted twin acquires after removing directory");
-        drop(valid_dir_twin);
-
-        let tombstones_dir = node.maintenance_root();
-        fs::create_dir_all(&tombstones_dir).expect("create maintenance dir");
-        let tombstones_link = tombstones_dir.join("tombstones.v1");
-        std::os::unix::fs::symlink(&external, &tombstones_link).expect("symlink tombstones");
-        let gc_err = node
-            .runtime()
-            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
-            .expect_err("symlinked tombstones.v1 must fail closed");
-        assert!(matches!(gc_err, StorageMaintenanceRefusal::InvalidQuery(_)));
-        fs::remove_file(&tombstones_link).expect("remove symlink tombstones");
-        // Permitted twin: absent/regular tombstones succeeds cleanly.
-        node.runtime()
-            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
-            .expect("permitted twin without symlink tombstones succeeds");
-
-        // 3. Derived compaction metadata reads are bounded and refuse symlinks:
-        //    an oversized (>1 MiB) superseded `.gen.json` and a symlinked
-        //    `active.gen.json` neither OOM nor read the external target.
-        let comp_dir = tombstones_dir.join("compaction");
-        fs::create_dir_all(&comp_dir).expect("create compaction dir");
-        let external_active = scratch.0.join("external-active.json");
-        fs::write(&external_active, r#"{"generation_id":"gen-external"}"#)
-            .expect("write external active pointer");
-        let active_link = comp_dir.join("active.gen.json");
-        std::os::unix::fs::symlink(&external_active, &active_link)
-            .expect("symlink active.gen.json");
-        let external_ref_gen = comp_dir.join("external-ref.gen.json");
-        fs::write(&external_ref_gen, r#"{"generation_id":"gen-external"}"#)
-            .expect("write gen matching external symlink target");
-        let oversized_gen = comp_dir.join("oversized.gen.json");
-        let oversized_payload = vec![b' '; (1024 * 1024) + 128];
-        fs::write(&oversized_gen, &oversized_payload).expect("write oversized gen.json");
-        let report = node
-            .runtime()
-            .block_on(node.run_gc_in(
-                &node.request_context(),
-                NodeGcOptions {
-                    apply: true,
-                    ..NodeGcOptions::default()
-                },
-            ))
-            .expect("GC handles oversized and symlinked derived metadata safely");
-        assert!(
-            report.superseded_cache_entries >= 2,
-            "oversized and unpinned-through-symlink .gen.json files should be reclaimed cleanly"
-        );
-        assert!(!oversized_gen.exists());
-        assert!(
-            !external_ref_gen.exists(),
-            "symlinked active.gen.json must not be followed to pin generations"
-        );
-        assert_eq!(
-            fs::read(&external_active).expect("read external active"),
-            br#"{"generation_id":"gen-external"}"#
-        );
-        assert_eq!(fs::read(&external).expect("read sentinel"), b"do-not-touch");
-        let _ = fs::remove_file(&active_link);
-    }
-
     node.shutdown().expect("shutdown");
 }

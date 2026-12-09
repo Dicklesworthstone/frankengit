@@ -513,3 +513,38 @@ fn typed_replay_refusals_do_not_expose_private_object_or_conflict_details() {
         "replay_cancelled"
     );
 }
+
+
+#[test]
+fn optional_merge_profile_is_closed_and_present_in_prepare_and_resolution_schemas() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let original = args(format);
+        assert_eq!(input::parse(&original, format).unwrap().merge_profile, None);
+        for (name, profile) in [
+            ("path-merge-v1", ReplayProfile::PathMergeV1),
+            ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+        ] {
+            for mut request in [original.clone(), resolve(format, vec![choice(b"a", "theirs")])] {
+                request.insert("merge_profile".into(), text(name));
+                assert_eq!(input::parse(&request, format).unwrap().merge_profile, Some(profile));
+            }
+        }
+        for value in [
+            Value::Null, Value::Bool(true), text(""), text("path-v1"),
+            text("builtin-attributes-v1"), text("recursive-path-merge-v1"),
+        ] {
+            let mut bad = original.clone();
+            bad.insert("merge_profile".into(), value);
+            assert_eq!(input::parse(&bad, format).err().unwrap().code, "unsupported_replay_merge_profile");
+        }
+    }
+    for resolving in [false, true] {
+        let schema = schema(resolving);
+        let root = schema.object().unwrap();
+        let properties = root["properties"].object().unwrap();
+        assert_eq!(properties["merge_profile"].object().unwrap()["enum"],
+            Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")]));
+        let Value::Array(required) = &root["required"] else { unreachable!() };
+        assert!(!required.contains(&text("merge_profile")));
+    }
+}

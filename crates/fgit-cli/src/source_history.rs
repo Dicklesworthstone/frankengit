@@ -2,9 +2,23 @@
 //! complete, snapshot-bound results are rendered only after explicit shutdown.
 #[path = "source_history_first_parent.rs"]
 mod first_parent;
+#[path = "source_history_first_parent_message.rs"]
+mod first_parent_message;
+#[path = "source_history_first_parent_path.rs"]
+mod first_parent_path;
+#[cfg(test)]
+#[path = "source_history_message_tests.rs"]
+mod message_tests;
 
 use super::publication_support::quote;
+use fgit_forge::history::first_parent::message::{
+    FirstParentMessageOptions, FirstParentMessagePage,
+};
+use fgit_forge::history::first_parent::path::{FirstParentPathOptions, FirstParentPathPage};
 use fgit_forge::history::first_parent::{FirstParentOptions, FirstParentPage};
+use fgit_forge::history::message::{
+    MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions, message_contains,
+};
 use fgit_forge::history::path::PathLogOptions;
 use fgit_forge::history::{
     BlameOptions, BlameResult, HistoryCommit, HistoryLimits, HistoryPage, LogOptions,
@@ -21,24 +35,38 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   [--path <raw-path> | --path-hex <hex>]
+  [--message-contains <literal> | --message-contains-hex <hex>]
   [--limit <1..100>] [--after <offset> --expected-head <snapshot-token>]
 usage: fg log <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   --first-parent [--limit <1..100>] [--cursor <first-parent-cursor>]
+  [--path <raw-path> | --path-hex <hex> | --message-contains <literal> | --message-contains-hex <hex>]
+  [--scan-limit <1..4096> (message search)]
 usage: fg blame <storage-root> <tenant-id> <repository-id> <ref> --trusted-local
   (--path <raw-path> | --path-hex <hex>) [--line-start <n>] [--line-end <n>]
 
 Both: [--object-format sha1|sha256] [--ref-hex] [--expected-head <snapshot-token>]
   [--max-commits <1..4096>] [--max-edges <1..16384>]
+Log: [--max-metadata-bytes <1..4194304>]
 Blame: [--max-blob-bytes <1..1048576>] [--max-lines <1..20000>]
   [--max-comparisons <1..128>] [--max-diff-work <1..1000000>]
 
 Log is child-before-parent, with native-ID ties, NOT timestamp order. With a
 path it lists only commits whose exact path entry differs from a parent (or a
 root containing it): unsimplified, all parents kept, no rename inference.
+Message search is case-sensitive byte-exact contains in the message only,
+never regex or author-header search. Full-DAG results count all matches.
+The 1..4096-byte literal cannot combine with a path filter. Every scanned
+body, including nonmatches and skipped matches, consumes the metadata budget.
 First-parent is explicit: only the prefix through the requested page is read,
 with no total-history count. Cursor binds head/ref/tip; every call revalidates
 from the visible tip. Skipped prefix plus page consume the unchanged limits, so
-later pages can exhaust their budget. It cannot combine with --path or --after.
+later pages can exhaust their budget. With a path, compare only against the
+first parent and bind the exact raw path into a distinct cursor. Path pages
+count matching rows while cursor offsets count evaluated chain positions;
+visited work includes the skipped prefix and comparison lookahead. With a message
+filter, --scan-limit bounds newly examined positions per page (default 256); even
+an empty matching page can advance. The cursor binds the exact literal. First-parent
+cannot combine with --after.
 Blame traces exact same-path lines through ALL parents; the first stored parent
 with a matching line wins. No rename/copy guessing or whitespace normalization.
 Line intervals are zero-based and half-open. Raw bytes and commit bodies remain
@@ -61,12 +89,17 @@ struct Options {
 enum Query {
     Log(LogOptions),
     FirstParent(FirstParentOptions),
+    FirstParentPath(FirstParentPathOptions),
+    FirstParentMessage(FirstParentMessageOptions),
     PathLog(PathLogOptions),
+    MessageLog(MessageLogOptions),
     Blame(BlameOptions),
 }
 enum Answer {
     Log(HistoryPage),
     FirstParent(FirstParentPage),
+    FirstParentPath(FirstParentPathPage),
+    FirstParentMessage(FirstParentMessagePage),
     Blame(BlameResult),
 }
 
@@ -85,6 +118,28 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.query {
+            Query::FirstParentMessage(query) => node
+                .runtime()
+                .block_on(node.read_first_parent_message_history_in(
+                    &request,
+                    &options.reference,
+                    &Default::default(),
+                    options.head,
+                    query,
+                ))
+                .map(|(head, result)| (head, Answer::FirstParentMessage(result)))
+                .map_err(|e| e.to_string()),
+            Query::FirstParentPath(query) => node
+                .runtime()
+                .block_on(node.read_first_parent_path_history_in(
+                    &request,
+                    &options.reference,
+                    &Default::default(),
+                    options.head,
+                    query,
+                ))
+                .map(|(head, result)| (head, Answer::FirstParentPath(result)))
+                .map_err(|e| e.to_string()),
             Query::FirstParent(query) => node
                 .runtime()
                 .block_on(node.read_first_parent_history_in(
@@ -118,6 +173,17 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
                 ))
                 .map(|(head, result)| (head, Answer::Log(result)))
                 .map_err(|e| e.to_string()),
+            Query::MessageLog(query) => node
+                .runtime()
+                .block_on(node.read_message_history_in(
+                    &request,
+                    &options.reference,
+                    &Default::default(),
+                    options.head,
+                    query,
+                ))
+                .map(|(head, result)| (head, Answer::Log(result)))
+                .map_err(|e| e.to_string()),
             Query::Blame(query) => node
                 .runtime()
                 .block_on(node.blame_source_in(
@@ -143,6 +209,8 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
     let rendered = match answer {
         Answer::Log(page) => render_log(&options, head, &page)?,
         Answer::FirstParent(page) => first_parent::render(&options, head, &page)?,
+        Answer::FirstParentMessage(page) => first_parent_message::render(&options, head, &page)?,
+        Answer::FirstParentPath(page) => first_parent_path::render(&options, head, &page)?,
         Answer::Blame(result) => render_blame(&options, head, &result)?,
     };
     emit(&mut std::io::stdout().lock(), &rendered)
@@ -157,7 +225,14 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         return Err(USAGE.into());
     }
     if args.len() > 48
-        || args.iter().any(|arg| arg.len() > 8192)
+        || args.iter().enumerate().any(|(index, arg)| {
+            let maximum = if index > 4 && args[index - 1] == "--cursor" {
+                fgit_forge::history::first_parent::path::MAX_FIRST_PARENT_PATH_CURSOR_BYTES
+            } else {
+                8192
+            };
+            arg.len() > maximum
+        })
         || args.iter().map(String::len).sum::<usize>() > 128 * 1024
     {
         return Err("history arguments exceed the bounded profile".into());
@@ -194,7 +269,15 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
             } else {
                 matches!(
                     flag,
-                    "--after" | "--limit" | "--path" | "--path-hex" | "--cursor"
+                    "--after"
+                        | "--limit"
+                        | "--path"
+                        | "--path-hex"
+                        | "--scan-limit"
+                        | "--cursor"
+                        | "--message-contains"
+                        | "--message-contains-hex"
+                        | "--max-metadata-bytes"
                 )
             };
         if !allowed {
@@ -237,6 +320,31 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
     let mut limits = HistoryLimits::default();
     limits.max_commits = number("--max-commits", limits.max_commits)?;
     limits.max_edges = number("--max-edges", limits.max_edges)?;
+    limits.max_metadata_bytes = number("--max-metadata-bytes", limits.max_metadata_bytes)?;
+    let message = match (
+        flags.get("--message-contains"),
+        flags.get("--message-contains-hex"),
+    ) {
+        (None, None) => None,
+        (Some(value), None) if !value.is_empty() && value.len() <= MAX_MESSAGE_CONTAINS_BYTES => {
+            Some(value.as_bytes().to_vec())
+        }
+        (Some(_), None) => return Err("message-contains requires 1..4096 literal bytes".into()),
+        (None, Some(value)) => Some(unhex(value, MAX_MESSAGE_CONTAINS_BYTES)?),
+        (Some(_), Some(_)) => return Err("supply at most one message-contains encoding".into()),
+    };
+    if flags.contains_key("--scan-limit")
+        && (!flags.contains_key("--first-parent") || message.is_none())
+    {
+        return Err("--scan-limit requires first-parent message search".into());
+    }
+    if message.is_some()
+        && ["--path", "--path-hex"]
+            .iter()
+            .any(|flag| flags.contains_key(flag))
+    {
+        return Err("message-contains cannot combine with path history".into());
+    }
     let query = if is_blame {
         limits.max_blob_bytes = number("--max-blob-bytes", limits.max_blob_bytes)?;
         limits.max_lines = number("--max-lines", limits.max_lines)?;
@@ -256,14 +364,35 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
         query.validate().map_err(|e| e.to_string())?;
         Query::Blame(query)
     } else if flags.contains_key("--first-parent") {
-        first_parent::parse(
-            &flags,
-            &reference,
-            format,
-            head,
-            limits,
-            number("--limit", 50)?,
-        )?
+        if let Some(message_contains) = message {
+            first_parent_message::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+                message_contains,
+            )?
+        } else if flags.contains_key("--path") || flags.contains_key("--path-hex") {
+            first_parent_path::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+            )?
+        } else {
+            first_parent::parse(
+                &flags,
+                &reference,
+                format,
+                head,
+                limits,
+                number("--limit", 50)?,
+            )?
+        }
     } else {
         if flags.contains_key("--cursor") {
             return Err("--cursor requires --first-parent".into());
@@ -279,18 +408,29 @@ fn parse(args: &[String], is_blame: bool) -> Result<Options, String> {
                 "log continuation requires the original --expected-head snapshot_token".into(),
             );
         }
-        match (flags.get("--path"), flags.get("--path-hex")) {
-            (None, None) => Query::Log(query),
-            (Some(_), Some(_)) => return Err("supply at most one of --path or --path-hex".into()),
-            (path, path_hex) => {
-                let path = match (path, path_hex) {
-                    (Some(path), _) => path.as_bytes().to_vec(),
-                    (_, Some(path)) => unhex(path, 4096)?,
-                    _ => unreachable!(),
-                };
-                let query = PathLogOptions { path, log: query };
-                query.validate().map_err(|e| e.to_string())?;
-                Query::PathLog(query)
+        if let Some(message_contains) = message {
+            let query = MessageLogOptions {
+                message_contains,
+                log: query,
+            };
+            query.validate().map_err(|e| e.to_string())?;
+            Query::MessageLog(query)
+        } else {
+            match (flags.get("--path"), flags.get("--path-hex")) {
+                (None, None) => Query::Log(query),
+                (Some(_), Some(_)) => {
+                    return Err("supply at most one of --path or --path-hex".into());
+                }
+                (path, path_hex) => {
+                    let path = match (path, path_hex) {
+                        (Some(path), _) => path.as_bytes().to_vec(),
+                        (_, Some(path)) => unhex(path, 4096)?,
+                        _ => unreachable!(),
+                    };
+                    let query = PathLogOptions { path, log: query };
+                    query.validate().map_err(|e| e.to_string())?;
+                    Query::PathLog(query)
+                }
             }
         }
     };
@@ -313,10 +453,10 @@ fn decimal(text: &str) -> Result<u64, String> {
     }
     text.parse().map_err(|_| "integer overflow".into())
 }
-fn size(text: &str) -> Result<usize, String> {
+pub(super) fn size(text: &str) -> Result<usize, String> {
     usize::try_from(decimal(text)?).map_err(|_| "integer exceeds target width".into())
 }
-fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
     if text.is_empty()
         || text.len() > limit * 2
         || !text.len().is_multiple_of(2)
@@ -335,13 +475,13 @@ fn unhex(text: &str, limit: usize) -> Result<Vec<u8>, String> {
         .map(|pair| digit(pair[0]) * 16 + digit(pair[1]))
         .collect())
 }
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn text(bytes: &[u8]) -> String {
     std::str::from_utf8(bytes).map_or_else(|_| "null".into(), quote)
 }
-fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub(super) fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     format!(
         "alg:{}:{}",
@@ -349,7 +489,7 @@ fn head_token(head: RepositoryAuthorityHeadId) -> String {
         hex(id.digest().as_bytes())
     )
 }
-fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
+pub(super) fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     let (algorithm, digest) = text
         .strip_prefix("head:")
         .unwrap_or(text)
@@ -446,10 +586,16 @@ fn render_log(
     head: RepositoryAuthorityHeadId,
     page: &HistoryPage,
 ) -> Result<String, String> {
-    let (query, path) = match &options.query {
-        Query::Log(query) => (query, None),
-        Query::PathLog(query) => (&query.log, Some(query.path.as_slice())),
-        Query::Blame(_) | Query::FirstParent(_) => return Err("history operation mismatch".into()),
+    let (query, path, message) = match &options.query {
+        Query::Log(query) => (query, None, None),
+        Query::PathLog(query) => (&query.log, Some(query.path.as_slice()), None),
+        Query::MessageLog(query) => (&query.log, None, Some(query.message_contains.as_slice())),
+        Query::Blame(_)
+        | Query::FirstParent(_)
+        | Query::FirstParentPath(_)
+        | Query::FirstParentMessage(_) => {
+            return Err("history operation mismatch".into());
+        }
     };
     let end = page
         .after
@@ -463,9 +609,9 @@ fn render_log(
                 .limit
                 .min(page.total_commits.saturating_sub(page.after))
         || page.next_after != (end < page.total_commits).then_some(end)
-        // Unfiltered history always starts at the tip; a path filter may match
+        // Unfiltered history always starts at the tip; a filter may match
         // nothing at all, or first match below it.
-        || (path.is_none()
+        || (path.is_none() && message.is_none()
             && page.after == 0
             && page
                 .commits
@@ -474,12 +620,27 @@ fn render_log(
     {
         return Err("history pagination response mismatch".into());
     }
+    if let Some(needle) = message {
+        MessageLogOptions {
+            message_contains: needle.to_vec(),
+            log: *query,
+        }
+        .validate()
+        .map_err(|e| e.to_string())?;
+        for row in &page.commits {
+            if !message_contains(&row.body, needle).map_err(|e| e.to_string())? {
+                return Err("history message filter response mismatch".into());
+            }
+        }
+    }
     let header = header(options, head, page.tip)?;
     let entries = records(options, &page.commits)?;
     let mut out = format!(
         "{{\"type\":\"commit_history\",\"profile\":\"topo-oid-v1\",\"scope\":{},\"path_hex\":{},{header},\"total_commits\":{},\"after\":{},\"limit\":{},\"next_after\":{},\"commits\":",
         if path.is_some() {
             "\"exact_path_changes\""
+        } else if message.is_some() {
+            "\"matching_message\""
         } else {
             "\"reachable_commit_dag\""
         },
@@ -491,6 +652,15 @@ fn render_log(
             .map_or_else(|| "null".into(), |n| n.to_string())
     );
     append(&mut out, &entries)?;
+    if let Some(needle) = message {
+        append(
+            &mut out,
+            &format!(
+                ",\"message_contains_hex\":{},\"message_selection\":\"byte-exact-contains-v1\"",
+                quote(&hex(needle))
+            ),
+        )?;
+    }
     out.push('}');
     Ok(out)
 }

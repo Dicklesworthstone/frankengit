@@ -17,10 +17,15 @@
 //! bytes so a future change to any of these rules is a visible version bump
 //! rather than a silent reordering of everyone's goldens.
 
+pub use super::conditions::Condition;
 use crate::workflow::defaults::{DefaultsScope, RunDefaults};
 use crate::workflow::registry;
 use crate::workflow::yaml::{Node, Span};
-use crate::workflow::{StepContext, TimeoutMinutes, WorkflowRefusal, context, deadline, matrix};
+use crate::workflow::{
+    StepContext, StepOutputReference, TimeoutMinutes, WorkflowRefusal, conditions, context,
+    deadline, matrix, outputs,
+};
+use std::collections::BTreeMap;
 
 /// Version of the canonical byte form.
 ///
@@ -51,6 +56,21 @@ pub const MATRIX_FAIL_FAST_CANONICAL_VERSION: &str = "fgit-workflow/v9";
 /// Explicit step-local ordinary-failure tolerance binds the execution policy.
 /// Omitted and false values retain their existing canonical graph bytes.
 pub const CONTINUE_ON_ERROR_CANONICAL_VERSION: &str = "fgit-workflow/v10";
+/// Named step outputs and direct-dependency environment bindings.
+/// Graphs without these inputs retain every existing canonical byte.
+pub const OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v11";
+/// Earlier same-job step outputs used as literal environment inputs.
+/// Output-only v11 graphs retain their existing canonical bytes.
+pub const STEP_OUTPUT_CANONICAL_VERSION: &str = "fgit-workflow/v12";
+/// Comparisons bind their status gate, typed reference, operation and literal.
+/// Status-only conditions retain every previous canonical byte.
+pub const CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v13";
+/// Multiple comparisons with ordered short-circuit selection.
+pub const COMPOUND_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v14";
+/// Step predicates over the immutable values selected for this matrix job.
+pub const MATRIX_CONDITION_CANONICAL_VERSION: &str = "fgit-workflow/v15";
+/// Result predicates over every settled member of a direct matrix dependency.
+pub const MATRIX_RESULT_CANONICAL_VERSION: &str = "fgit-workflow/v16";
 
 /// One accepted trigger.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,58 +87,11 @@ pub struct Trigger {
     pub span: Span,
 }
 
-/// Closed condition profile. This is deliberately not a general expression
-/// evaluator: repository text can choose only terminal-state predicates whose
-/// meaning is fixed by the native scheduler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Condition {
-    Success,
-    Failure,
-    Always,
-}
-impl Condition {
-    #[must_use]
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::Success => "success()",
-            Self::Failure => "failure()",
-            Self::Always => "always()",
-        }
-    }
-}
-fn condition(
-    node: Option<&Node>,
-    construct: &'static str,
-    span: Span,
-) -> Result<Condition, WorkflowRefusal> {
-    let Some(node) = node else {
-        return Ok(Condition::Success);
-    };
-    match expect_scalar(node, "if")?.trim() {
-        "success()" => Ok(Condition::Success),
-        "failure()" => Ok(Condition::Failure),
-        "always()" => Ok(Condition::Always),
-        _ => {
-            let expected = if construct == "job.if" {
-                "one of success(), failure(), or always() (job.if)"
-            } else {
-                "one of success(), failure(), or always() (step.if)"
-            };
-            Err(WorkflowRefusal::Malformed {
-                expected,
-                span: if node.span().is_empty() {
-                    span
-                } else {
-                    node.span()
-                },
-            })
-        }
-    }
-}
-
 /// One step of a job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// Optional stable output producer identity, unique within this job.
+    pub id: Option<String>,
     /// Display name, absent when the step declares none.
     pub name: Option<String>,
     /// The command line, preserved verbatim.
@@ -147,6 +120,8 @@ pub struct Job {
     pub needs: Vec<String>,
     /// Steps in source order, which is execution order.
     pub steps: Vec<Step>,
+    /// Exact exported names bound to an explicitly identified step output.
+    pub outputs: BTreeMap<String, StepOutputReference>,
     /// Dependency terminal-state predicate. Default is success().
     pub condition: Condition,
     /// Optional absolute job duration from workspace startup through cleanup.
@@ -196,7 +171,44 @@ impl WorkflowGraph {
             .jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| !step.context.is_default()));
-        let version = if self.has_continue_on_error() {
+        let version = if self
+            .conditions()
+            .flat_map(Condition::predicates)
+            .any(|term| match &term.reference {
+                conditions::ConditionReference::NeedsResult { job } => {
+                    self.jobs.iter().any(|member| {
+                        member
+                            .matrix
+                            .as_ref()
+                            .is_some_and(|binding| binding.source_job() == job)
+                    })
+                }
+                _ => false,
+            }) {
+            MATRIX_RESULT_CANONICAL_VERSION
+        } else if self
+            .conditions()
+            .flat_map(Condition::predicates)
+            .any(|term| {
+                matches!(
+                    term.reference,
+                    conditions::ConditionReference::MatrixValue { .. }
+                )
+            })
+        {
+            MATRIX_CONDITION_CANONICAL_VERSION
+        } else if self
+            .conditions()
+            .any(|condition| matches!(condition, Condition::Compound(_)))
+        {
+            COMPOUND_CONDITION_CANONICAL_VERSION
+        } else if self.has_conditional_predicates() {
+            CONDITION_CANONICAL_VERSION
+        } else if self.has_step_output_bindings() {
+            STEP_OUTPUT_CANONICAL_VERSION
+        } else if self.has_output_values() {
+            OUTPUT_CANONICAL_VERSION
+        } else if self.has_continue_on_error() {
             CONTINUE_ON_ERROR_CANONICAL_VERSION
         } else if self.has_matrix_fail_fast() {
             MATRIX_FAIL_FAST_CANONICAL_VERSION
@@ -280,7 +292,7 @@ impl WorkflowGraph {
                 lines.push(format!(
                     "job-if\t{}\t{}",
                     escape(&job.id),
-                    job.condition.token()
+                    escape(&job.condition.token())
                 ));
             }
             if let Some(timeout) = job.timeout_minutes {
@@ -293,6 +305,15 @@ impl WorkflowGraph {
             for need in &job.needs {
                 lines.push(format!("need\t{}\t{}", escape(&job.id), escape(need)));
             }
+            for (name, reference) in &job.outputs {
+                lines.push(format!(
+                    "job-output\t{}\t{}\t{}\t{}",
+                    escape(&job.id),
+                    escape(name),
+                    escape(reference.step_id()),
+                    escape(reference.output_name()),
+                ));
+            }
             for (index, step) in job.steps.iter().enumerate() {
                 lines.push(format!(
                     "step\t{}\t{index}\t{}\t{}",
@@ -300,12 +321,37 @@ impl WorkflowGraph {
                     escape(step.name.as_deref().unwrap_or("")),
                     escape(&step.run)
                 ));
+                if let Some(id) = &step.id {
+                    lines.push(format!(
+                        "step-id\t{}\t{index}\t{}",
+                        escape(&job.id),
+                        escape(id)
+                    ));
+                }
                 for (key, value) in step.context.environment() {
                     lines.push(format!(
                         "step-env\t{}\t{index}\t{}\t{}",
                         escape(&job.id),
                         escape(key),
                         escape(value)
+                    ));
+                }
+                for (key, reference) in step.context.needs_environment() {
+                    lines.push(format!(
+                        "step-env-output\t{}\t{index}\t{}\t{}\t{}",
+                        escape(&job.id),
+                        escape(key),
+                        escape(reference.job_id()),
+                        escape(reference.output_name()),
+                    ));
+                }
+                for (key, reference) in step.context.step_environment() {
+                    lines.push(format!(
+                        "step-env-step-output\t{}\t{index}\t{}\t{}\t{}",
+                        escape(&job.id),
+                        escape(key),
+                        escape(reference.step_id()),
+                        escape(reference.output_name()),
                     ));
                 }
                 if let Some(directory) = step.context.working_directory() {
@@ -326,7 +372,7 @@ impl WorkflowGraph {
                     lines.push(format!(
                         "step-if\t{}\t{index}\t{}",
                         escape(&job.id),
-                        step.condition.token()
+                        escape(&step.condition.token())
                     ));
                 }
                 if step.continue_on_error {
@@ -376,6 +422,42 @@ impl WorkflowGraph {
         self.jobs
             .iter()
             .any(|job| job.steps.iter().any(|step| step.continue_on_error))
+    }
+
+    /// Whether execution must evaluate comparisons over settled observations.
+    #[must_use]
+    pub fn has_conditional_predicates(&self) -> bool {
+        self.conditions()
+            .any(|condition| condition.predicates().next().is_some())
+    }
+
+    fn conditions(&self) -> impl Iterator<Item = &Condition> {
+        self.jobs.iter().flat_map(|job| {
+            std::iter::once(&job.condition).chain(job.steps.iter().map(|step| &step.condition))
+        })
+    }
+
+    /// Whether execution requires native output capture and value resolution.
+    #[must_use]
+    pub fn has_output_values(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            !job.outputs.is_empty()
+                || job.steps.iter().any(|step| {
+                    step.id.is_some()
+                        || !step.context.needs_environment().is_empty()
+                        || !step.context.step_environment().is_empty()
+                })
+        })
+    }
+
+    /// Whether execution resolves outputs from earlier steps of the same job.
+    #[must_use]
+    pub fn has_step_output_bindings(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            job.steps
+                .iter()
+                .any(|step| !step.context.step_environment().is_empty())
+        })
     }
 
     /// Whether an execution adapter must preserve matrix-local fail-fast.
@@ -470,6 +552,7 @@ fn check_keys(
 fn lower_step(
     node: &Node,
     environment: &context::Environment,
+    needs: &[String],
     defaults: RunDefaults<'_>,
     expanded_bytes: &mut usize,
 ) -> Result<Step, WorkflowRefusal> {
@@ -477,6 +560,7 @@ fn lower_step(
         node,
         "a step",
         &[
+            "id",
             "name",
             "run",
             "if",
@@ -508,13 +592,27 @@ fn lower_step(
         Some(value) => Some(expect_scalar(value, "jobs.<id>.steps[].name")?.to_owned()),
         None => None,
     };
+    let id = match node.get("id") {
+        Some(value) => {
+            let id = expect_scalar(value, "jobs.<id>.steps[].id")?;
+            if !outputs::valid_output_identifier(id) {
+                return Err(WorkflowRefusal::Malformed {
+                    expected: "a 1..64-byte ASCII step identifier",
+                    span: value.span(),
+                });
+            }
+            Some(id.to_owned())
+        }
+        None => None,
+    };
     Ok(Step {
+        id,
         name,
         run,
-        condition: condition(node.get("if"), "step.if", node.span())?,
+        condition: conditions::lower(node.get("if"), "step.if", node.span())?,
         continue_on_error: continue_on_error(node.get("continue-on-error"))?,
         span: node.span(),
-        context: context::lower(node, environment, defaults, expanded_bytes)?,
+        context: context::lower(node, environment, needs, defaults, expanded_bytes)?,
         timeout_minutes: deadline::lower(node.get("timeout-minutes"), "step.timeout-minutes")?,
     })
 }
@@ -550,6 +648,7 @@ pub(super) fn lower_job(
             "runs-on",
             "needs",
             "steps",
+            "outputs",
             "if",
             "timeout-minutes",
             "env",
@@ -561,7 +660,6 @@ pub(super) fn lower_job(
             ("environment", "job.environment"),
             ("services", "job.services"),
             ("container", "job.container"),
-            ("outputs", "job.outputs"),
             ("continue-on-error", "job.continue-on-error"),
         ],
     )?;
@@ -599,24 +697,28 @@ pub(super) fn lower_job(
         });
     };
     let explicit = context::lower_environment(node, context::EnvironmentScope::Job)?;
+    context::validate_dependency_environment(&explicit, &needs, node.span())?;
     let environment =
         context::inherit_environment(workflow_environment, explicit, expanded_bytes, node.span())?;
     let defaults = RunDefaults::lower(node, DefaultsScope::Job)?.inherit(workflow_defaults);
     let steps = items
         .iter()
-        .map(|step| lower_step(step, &environment, defaults, expanded_bytes))
+        .map(|step| lower_step(step, &environment, &needs, defaults, expanded_bytes))
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(Job {
+    let job = Job {
         id: id.to_owned(),
         matrix: None,
         runs_on,
         needs,
         steps,
-        condition: condition(node.get("if"), "job.if", span)?,
+        outputs: outputs::lower_exports(node)?,
+        condition: conditions::lower(node.get("if"), "job.if", span)?,
         timeout_minutes: deadline::lower(node.get("timeout-minutes"), "job.timeout-minutes")?,
         span,
-    })
+    };
+    outputs::validate_job(&job)?;
+    Ok(job)
 }
 
 /// Orders jobs topologically, breaking ties lexicographically.
@@ -713,7 +815,11 @@ pub fn lower(document: &Node) -> Result<WorkflowGraph, WorkflowRefusal> {
     };
     let environment = context::lower_environment(document, context::EnvironmentScope::Workflow)?;
     let defaults = RunDefaults::lower(document, DefaultsScope::Workflow)?;
+    outputs::validate_source_bindings(entries)?;
+    conditions::validate_source_bindings(entries)?;
     let jobs = matrix::lower_jobs(entries, span, &environment, defaults)?;
+    outputs::validate_dependencies(&jobs)?;
+    conditions::validate_dependencies(&jobs)?;
 
     Ok(WorkflowGraph {
         name,

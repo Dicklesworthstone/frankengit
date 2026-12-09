@@ -231,3 +231,32 @@ Rust/Cargo is unavailable in the draft environment. No Rust code changed in the
 draft increments; native compilation, native route tests, live-node execution,
 Clippy, full-workspace and release gates were not run. No bead closure or release
 readiness is claimed.
+
+
+## Exact rename matching across a series
+
+The **File matching** control can select **Follow exact file renames** for all
+steps of a linear rebase. The browser sends the optional
+`merge_profile=exact-renames-v1` field with preparation and every resolution
+request, and checks its exact echo on clean, conflicted and empty-commit
+outcomes. A file moved on one side can retain an edit from the other side.
+Detection uses exact identities; ambiguous or overlapping rename destinations
+are refused rather than guessed.
+
+The selected profile is part of the saved draft input. Loading a draft restores
+the control without sending a request, and resuming carries the same profile
+through branch revalidation, earlier conflict recipes and empty-commit
+continuation. Changing the control explicitly discards the old recipes and
+candidate while retaining the selected branches. Old drafts without the field
+retain the path matching default and their existing serialized shape.
+
+Candidate inspection and publication still use the existing complete-series
+bundle and exact source/onto coordinates. A selected merge profile cannot turn
+a stopped prefix into a publishable candidate, change native admission or
+alter original-request recovery.
+
+`tests/browser/replay-rebase-merge-profiles.test.mjs` covers explicit path and
+exact-rename profiles, saved resolutions, resume, empty continuation, profile
+substitution and omitted-field compatibility in both native object formats.
+The fixture replies are explicit HTTP doubles; these tests do not execute the
+native Rust replay engine.

@@ -27,7 +27,8 @@ OTHER_TARGET = "refs/heads/release"
 
 
 class Fixture:
-    def __init__(self, campaign, fmt, label, *, merge_candidates=False):
+    def __init__(self, campaign, fmt, label, *, merge_candidates=False, ordered_updates=False):
+        assert not (merge_candidates and ordered_updates)
         self.campaign, self.format = campaign, fmt
         self.root = campaign.root / f"{fmt}-{label}"
         self.root.mkdir(mode=0o700)
@@ -43,7 +44,7 @@ class Fixture:
         )
         empty = write_object(self.source, fmt, "tree", b"")
         self.base = write_object(self.source, fmt, "commit", commit(empty, None, 1, b"base\n"))
-        self.tips, self.future, self.pulls, self.merged_trees = {}, {}, {}, {}
+        self.tips, self.future, self.pulls, self.merged_trees, self.histories = {}, {}, {}, {}, {}
         target_blob = write_object(self.source, fmt, "blob", b"only in the target branch\n") if merge_candidates else None
         for number in (1, 2, 3, 4, 9):
             target_check = "test -f target-only || exit 91; " if merge_candidates else ""
@@ -62,9 +63,31 @@ class Fixture:
                 ]))
             tip = write_object(self.source, fmt, "commit", commit(root, self.base, 2, f"topic {number}\n".encode()))
             future = write_object(self.source, fmt, "commit", commit(root, tip, 3, f"advance {number}\n".encode()))
+            history = [tip, future]
+            if ordered_updates:
+                history = [tip]
+                for stage in (1, 2):
+                    marker = number * 100 + stage
+                    changed = definition.replace(
+                        f"printf '{number}\\n'", f"printf '{marker}\\n'", 1,
+                    )
+                    assert changed != definition
+                    changed_blob = write_object(self.source, fmt, "blob", changed.encode())
+                    changed_ci = write_object(self.source, fmt, "tree", tree([
+                        (b"100644", b"build.yml", changed_blob),
+                    ]))
+                    changed_tree = write_object(self.source, fmt, "tree", tree([
+                        (b"40000", b"ci", changed_ci),
+                    ]))
+                    history.append(write_object(self.source, fmt, "commit", commit(
+                        changed_tree, history[-1], stage + 2,
+                        f"ordered topic {number} stage {stage}\n".encode(),
+                    )))
+                future = history[1]
+            self.histories[number] = history
             self.tips[number], self.future[number] = tip, future
             (self.source / self.reference(number)).write_text(tip + "\n", encoding="utf-8")
-            (self.source / f"refs/heads/future-{number}").write_text(future + "\n", encoding="utf-8")
+            (self.source / f"refs/heads/future-{number}").write_text(history[-1] + "\n", encoding="utf-8")
         if merge_candidates:
             target_tree = write_object(self.source, fmt, "tree", tree([(b"100644", b"target-only", target_blob)]))
             self.base = write_object(self.source, fmt, "commit", commit(target_tree, self.base, 4, b"target-only change\n"))
@@ -95,7 +118,7 @@ class Fixture:
         else:
             row = dict(self.pulls[number])
             previous = row["version"]
-            if action == "reopen":
+            if action in ("reopen", "update"):
                 row["tip"] = self.tips[number]
         self.campaign.invoke(f"collection-pr-{number}-{action}", [
             "pr", action, *self.scope, number, "--trusted-local", "--principal", PRINCIPAL,
@@ -131,20 +154,27 @@ class Fixture:
         ])
 
 
-def collection_arguments(fixture, stop_file, *, maximum=3, publish=True):
+def collection_arguments(fixture, stop_file, *, maximum=3, publish=True,
+                         ordered=False, ancestor=False):
     args = arguments(fixture, stop_file, publish=publish, attempt=30)
     args[args.index("--workflow-ref") + 1] = TARGET
     args += ["--workflow-pull-requests", "--workflow-max-pull-requests", maximum]
+    if ordered:
+        args.append("--workflow-ordered-branch-updates")
+    if ancestor:
+        args.append("--workflow-allow-ancestor-checks")
     return args
 
 
 class CollectionServer(Server):
-    def __init__(self, fixture, label, *, maximum=3, publish=True):
+    def __init__(self, fixture, label, *, maximum=3, publish=True,
+                 ordered=False, ancestor=False):
         self.fixture = fixture
         self.stop_file = fixture.root / f"{label}.stop"
         self.output, self.diagnostic = fixture.root / f"{label}.out", fixture.root / f"{label}.err"
         self.endpoint = None
-        args = collection_arguments(fixture, self.stop_file, maximum=maximum, publish=publish)
+        args = collection_arguments(fixture, self.stop_file, maximum=maximum, publish=publish,
+                                    ordered=ordered, ancestor=ancestor)
         with self.output.open("wb") as stdout, self.diagnostic.open("wb") as stderr:
             self.child = subprocess.Popen(
                 [str(fixture.campaign.binary), *map(str, args)], stdout=stdout, stderr=stderr,
@@ -198,7 +228,7 @@ def clean(receipt):
     assert receipt["pending_execution"] == 0 and receipt["checks_refused"] == 0, receipt
 
 
-def verified_events(fixture, expected):
+def verified_events(fixture, expected, *, ordered=False):
     observed = set()
     for directory in event_directories(fixture):
         assert (directory / "settled").is_file(), directory
@@ -208,7 +238,10 @@ def verified_events(fixture, expected):
         identity = (number, event["commit"], version)
         assert identity not in observed, identity
         observed.add(identity)
-        assert event["profile"] == "latest-canonical-pull-request-head-v1"
+        profiles = {"latest-canonical-pull-request-head-v1"}
+        if ordered:
+            profiles.add("ordered-canonical-pull-request-head-v1")
+        assert event["profile"] in profiles
         assert event["repository_incarnation"] == fixture.incarnation
         assert event["ref_hex"] == fixture.reference(number).encode().hex()
         assert pull["target_ref_hex"] == TARGET.encode().hex()
@@ -240,9 +273,10 @@ def custody(fixture):
     }
 
 
-def refused_start(fixture, label, *, maximum):
+def refused_start(fixture, label, *, maximum, ordered=False, ancestor=False):
     raw = fixture.campaign.invoke(label, collection_arguments(
         fixture, fixture.root / f"{label}.stop", maximum=maximum,
+        ordered=ordered, ancestor=ancestor,
     ), 2)
     rows = [json.loads(line) for line in raw.splitlines() if line]
     assert not any(row.get("type") == "smart_http_listening" for row in rows), rows
@@ -421,19 +455,119 @@ def unresolved_member_blocks_group(campaign, fmt):
     campaign.record(fmt, "PR-COLLECTION-006-unresolved-old-member-blocks-entire-group-with-repair-twin")
 
 
+def ordered_source_replay(campaign, fmt):
+    fixture = Fixture(campaign, fmt, "collection-ordered", ordered_updates=True)
+    for number in (1, 2):
+        fixture.transition(number, "open")
+    expected = {(number, fixture.histories[number][0], 1) for number in (1, 2)}
+    with CollectionServer(fixture, "ordered-anchor", maximum=2,
+                          ordered=True, ancestor=True) as server:
+        server.ready()
+        server.settled(2)
+        assert fixture.counts() == {1: 1, 2: 1}
+        for number in (1, 2):
+            server.check(number)
+        workflow, _ = server.stop()
+        clean(workflow)
+        assert workflow["source_policy"] == "reachable_branch_ancestor", workflow
+        assert workflow["dispatched"] == workflow["checks_committed"] == 2, workflow
+
+    # Advance both branches twice while no controller is running. The commits
+    # contain distinct scripts, so executing only the latest tree cannot pass.
+    for stage in (1, 2):
+        for number in (1, 2):
+            old, new = fixture.tips[number], fixture.histories[number][stage]
+            campaign.invoke(f"ordered-source-{number}-{stage}", [
+                "branch", "update", *fixture.scope, "--trusted-local",
+                "--principal", PRINCIPAL, "--idempotency-key", f"ordered-{number}-{stage}",
+                "--ref", fixture.reference(number), "--expected-tip", old,
+                "--target", new, "--object-format", fmt,
+            ])
+            fixture.tips[number] = new
+    for number in (1, 2):
+        fixture.transition(number, "update")
+        expected |= {(number, commit_id, 2) for commit_id in fixture.histories[number][1:]}
+
+    before, original_custody = fixture.authority(), custody(fixture)
+    inventory, = fixture.runs.glob("pull-requests-*/inventory")
+    original_inventory = inventory.read_bytes()
+    refused_start(fixture, "ordered-refuse-latest-restart", maximum=2)
+    refused_start(fixture, "ordered-refuse-source-policy-change", maximum=2, ordered=True)
+    assert fixture.authority() == before and custody(fixture) == original_custody
+    assert inventory.read_bytes() == original_inventory
+    assert fixture.counts() == {1: 1, 2: 1}
+    campaign.record(fmt, "PR-COLLECTION-ORDERED-001-restart-cannot-change-mode-or-source-policy")
+
+    with CollectionServer(fixture, "ordered-catch-up", maximum=2,
+                          ordered=True, ancestor=True) as server:
+        server.ready()
+        events = server.settled(6)
+        verified_events(fixture, expected, ordered=True)
+        assert fixture.counts() == {1: 1, 2: 1, 101: 1, 102: 1, 201: 1, 202: 1}
+        effects = [int(line) for line in fixture.effects.read_bytes().splitlines()]
+        for number in (1, 2):
+            assert [value for value in effects if value == number or value // 100 == number] == [
+                number, number * 100 + 1, number * 100 + 2,
+            ], effects
+        current_checks = {number: server.check(number)["id"] for number in (1, 2)}
+        assert len(set(current_checks.values())) == 2
+        historical, = [
+            event for event in events
+            if json.loads((event / "event.json").read_bytes())["commit"] == fixture.histories[1][1]
+        ]
+        historical_data = json.loads((historical / "event.json").read_bytes())
+        assert historical_data["profile"] == "ordered-canonical-pull-request-head-v1"
+        assert historical_data["pull_request"]["version"] == "2"
+        assert historical_data["observed_ref_tip"] == fixture.histories[1][2]
+        server.idle()
+        workflow, _ = server.stop()
+        clean(workflow)
+        assert workflow["source_policy"] == "reachable_branch_ancestor", workflow
+        assert workflow["dispatched"] == workflow["checks_committed"] == 4, workflow
+    campaign.record(fmt, "PR-COLLECTION-ORDERED-002-original-trees-replay-across-metadata-refresh",
+                    members=2, offline_updates=4, historical_checks=2,
+                    current_checks_exclude_older_commits=True)
+
+    # Lose local acknowledgements after actual native execution and canonical
+    # publication. Recovery must restore the originals without running again.
+    original_custody = custody(fixture)
+    settlement = (historical / "settled").read_bytes()
+    acknowledgement = (historical / "reported").read_bytes()
+    (historical / "settled").unlink()
+    (historical / "reported").unlink()
+    before, effects = fixture.authority(), fixture.effects.read_bytes()
+    with CollectionServer(fixture, "ordered-recover-history", maximum=2,
+                          ordered=True, ancestor=True) as server:
+        server.ready()
+        assert (historical / "settled").read_bytes() == settlement
+        assert (historical / "reported").read_bytes() == acknowledgement
+        assert {number: server.check(number)["id"] for number in (1, 2)} == current_checks
+        server.idle()
+        workflow, _ = server.stop()
+        clean(workflow)
+        assert workflow["source_policy"] == "reachable_branch_ancestor", workflow
+        assert workflow["dispatched"] == 0 and workflow["checks_committed"] == 1, workflow
+    assert fixture.authority() == before
+    assert fixture.effects.read_bytes() == effects and custody(fixture) == original_custody
+    campaign.record(fmt, "PR-COLLECTION-ORDERED-003-historical-settlement-and-publication-recover-once")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--ordered-only", action="store_true")
     options = parser.parse_args()
     binary = options.binary.resolve(strict=True)
     assert sys.platform.startswith("linux"), "native workflow collection requires Linux"
     output = options.output.resolve() if options.output else Path(tempfile.mkdtemp(prefix="fg-pr-collection-"))
     campaign = Campaign(binary, output)
     for fmt in ("sha1", "sha256"):
-        discovery_and_capacity(campaign, fmt)
-        closed_member_recovery(campaign, fmt)
-        unresolved_member_blocks_group(campaign, fmt)
+        if not options.ordered_only:
+            discovery_and_capacity(campaign, fmt)
+            closed_member_recovery(campaign, fmt)
+            unresolved_member_blocks_group(campaign, fmt)
+        ordered_source_replay(campaign, fmt)
     print(json.dumps({"binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                       "results": len(campaign.results), "output": str(output)}), flush=True)
 

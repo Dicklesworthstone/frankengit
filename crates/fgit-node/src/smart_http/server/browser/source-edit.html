@@ -76,6 +76,16 @@
 <label>New file content <textarea id="file-text" rows="14" spellcheck="false" maxlength="262144"></textarea></label></div>
 <div id="hex-editor" hidden><label>Complete file bytes (hexadecimal) <textarea id="file-hex" rows="14" spellcheck="false" maxlength="786432"></textarea></label><p>Two hex digits per byte; ASCII spaces, tabs, and line breaks are ignored. Hex edits do not convert line endings. An empty value is an empty file, not a deletion.</p></div>
 <label>Or exact replacement file <input id="replacement" type="file"></label>
+<details><summary>Store a file with Git LFS</summary>
+<p>Select a path and choose Create or Edit. Uploading stores the payload in this repository and places its verified pointer in the editor. Queue the pointer and publish it with the other edits. For automatic checkout with Git LFS, the path must match an LFS rule in <code>.gitattributes</code>.</p>
+<label>LFS payload (up to 64 MiB) <input id="lfs-file" type="file"></label>
+<label>LFS write token <input id="lfs-token" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>
+<label><input id="lfs-resumable" type="checkbox"> Use resumable upload</label>
+<p>Resumable uploads send bounded chunks and reuse bytes already stored for this file and your principal. After a cancellation, lost connection or page reload, select the same payload, enter an LFS write token and explicitly upload again. Each attempt rehashes the file and checks the server’s durable offset. Cancelling leaves stored bytes available for a later attempt; it does not queue a pointer.</p>
+<button id="lfs-upload" type="button">Upload payload and use verified pointer</button>
+<button id="lfs-cancel" type="button" disabled>Cancel LFS upload</button>
+<progress id="lfs-progress" aria-label="Acknowledged LFS payload bytes" hidden></progress>
+<p id="lfs-progress-status" role="status" aria-live="polite"></p></details>
 <button id="save-file" type="button">Download exact draft bytes</button>
 <button id="queue-file" type="button">Queue this edit</button><button id="clear-edits" type="button">Clear queued edits</button><ol id="edits"></ol></section>
 <section aria-labelledby="import-heading"><h2 id="import-heading">Import files into this branch</h2>
@@ -101,6 +111,24 @@
 <label>Alternatively upload a Git patch, including compressed binary changes (1 MiB maximum) <input id="patch" type="file"></label>
 <p>Compressed changes require full old/new native object IDs in this repository’s hash format. Every supplied reverse image is verified too. A compressed rename record is unsupported; use explicit deletion and creation. Decoding is bounded across all files and never publishes without the separate confirmation below.</p>
 <button id="prepare-patch" type="button">Prepare and inspect uploaded patch</button></section>
+<section aria-labelledby="draft-heading"><h2 id="draft-heading">Save and restore editable drafts</h2>
+<p>Download the queued edits, linked renames, exact original and replacement bytes, file modes, selected branch base, and unfinished commit metadata. Queue the current file first; unqueued edits and selected uploads are never silently omitted. The saved file contains repository data but no token. Nothing is saved automatically.</p>
+<button id="save-draft" type="button">Save editable draft</button>
+<label>Saved editable draft (10 MiB maximum) <input id="draft-file" type="file" accept="application/json,.json"></label>
+<button id="restore-draft" type="button">Restore editable draft</button>
+<p>Restore checks the same repository, branch, exact saved commit and original file images before replacing the current draft. A failed restore keeps the existing work. If the branch has moved, use the explicit refresh review below. Review restored edits and prepare a fresh native candidate before publishing. An outstanding publication must keep its original-request receipt below.</p>
+</section>
+<section aria-labelledby="refresh-heading"><h2 id="refresh-heading">Refresh a draft after the branch moves</h2>
+<p>Compare the current queued draft or selected saved draft with the latest tip of its same branch. The preview reads current file bytes and verifies absent paths without changing the active draft. Queue unfinished file work first. Saved original images describe your local edits; they do not prove historical repository state or grant write permission.</p>
+<label><input id="refresh-merge-text" type="checkbox"> Merge nonoverlapping text changes with the bounded line merge</label>
+<p>For a file conflict, keep either version, write a combined text result, or upload exact replacement bytes. Review its bytes and file mode before adopting the refreshed draft. For a rename, choose one result for both endpoints.</p>
+<button id="preview-draft-refresh" type="button">Preview refresh of current draft</button>
+<button id="preview-saved-refresh" type="button">Preview refresh of saved draft</button>
+<div id="refresh-preview"></div>
+<button id="adopt-draft-refresh" type="button">Adopt reviewed refresh</button>
+<button id="discard-draft-refresh" type="button">Discard refresh preview</button>
+<p>Inspect both base commits, file modes and exact bytes. Choose a result for every conflict before adopting the review. During a read, Cancel refresh read preserves your draft and waits for that read to finish. Editing a file, queue, metadata or refresh option cancels the preview. Adoption creates an editable draft at the reviewed tip; preparing, inspecting and explicitly publishing a fresh native candidate are still separate steps. A later branch move requires another review.</p>
+</section>
 <section><h2>Inspect the native candidate</h2><p>Preparation and inspection stage no objects and publish nothing. The full changed-path report must match the prepared file effects and native commit identity.</p><div id="candidate"></div>
 <button id="stage" type="button">Prepare exact publication request</button></section>
 <section><h2>Publication and recovery</h2><pre id="pending">No outstanding publication.</pre>

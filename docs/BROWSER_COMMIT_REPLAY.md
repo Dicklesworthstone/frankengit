@@ -194,3 +194,31 @@ missing grants, cancellation, exact original-token retries, and a recovery
 connection that remains restricted after settlement. The controller/HTTP doubles
 and DOM fixtures are explicitly not native authentication or live-browser
 evidence; use the commands above for current-source validation.
+
+
+## Exact rename matching
+
+The **File matching** control offers the existing path matching default and
+**Follow exact file renames**. Selecting exact renames sends
+`merge_profile=exact-renames-v1` with both preparation and resolution.
+It can preserve a move on one side together with an edit on the other side.
+Rename detection uses exact file identities; it does not infer similarity-based
+moves or resolve ambiguous destinations automatically.
+
+The client requires every native outcome to echo the selected profile, including
+conflict and no-change reports. Missing, changed or unsolicited profile fields
+refuse before candidate inspection. Conflict choices keep the original command's
+profile; changing the control invalidates the candidate and choices while
+retaining the selected branch snapshot.
+
+Omitting the optional field preserves the old request and response shape.
+Explicit `path-merge-v1` is also supported by the browser client API.
+Inspection and ordinary source publication retain their existing exact bundle
+and commit contracts. The merge profile does not grant publication authority or
+change original-request recovery.
+
+The focused client regressions in
+`tests/browser/replay-rebase-merge-profiles.test.mjs` cover both native object
+formats and both replay directions, including changed response profiles,
+resolution retention and unchanged publication fields. These are browser
+protocol tests using explicit HTTP doubles, not native rename-engine evidence.

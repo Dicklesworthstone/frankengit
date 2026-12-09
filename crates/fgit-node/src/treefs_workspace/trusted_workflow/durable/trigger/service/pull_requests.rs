@@ -20,7 +20,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 mod inventory;
-use inventory::{Entry, Inventory};
+use inventory::{Delivery, Entry, Inventory};
 const MAX_DISCOVERY_PAGES: usize = 10;
 const PAGE_SIZE: u16 = 100;
 
@@ -73,6 +73,13 @@ impl Controller {
                 config
                     .pull_requests
                     .ok_or_else(|| custody("missing collection member bound"))?,
+                if !config.ordered_branch_updates {
+                    Delivery::Latest
+                } else if config.ancestor_checks {
+                    Delivery::OrderedAncestor
+                } else {
+                    Delivery::OrderedCurrentTip
+                },
                 &live,
             )?;
             controller = Some(Self {
@@ -171,12 +178,16 @@ impl Controller {
                     require_original_custody(node, &child)?;
                 }
                 let owned = Custody::open_in(node, &child, control, request)?;
+                let source_policy = child.check_source_policy();
                 self.members.insert(
                     entry.number,
                     Member {
                         config: child,
                         custody: owned,
-                        receipt: WorkflowWatchReceipt::default(),
+                        receipt: WorkflowWatchReceipt {
+                            source_policy,
+                            ..Default::default()
+                        },
                     },
                 );
             } else {
@@ -260,7 +271,10 @@ impl Controller {
     }
 
     fn aggregate(&self, receipt: &mut WorkflowWatchReceipt) -> Result<(), WorkflowWatchError> {
-        let mut total = WorkflowWatchReceipt::default();
+        let mut total = WorkflowWatchReceipt {
+            source_policy: receipt.source_policy,
+            ..Default::default()
+        };
         for member in self.members.values() {
             let row = &member.receipt;
             for (sum, value) in [
@@ -310,6 +324,11 @@ pub(super) fn validate_candidate_namespace(
     template: &PullRequestMergeWatchConfig,
     reference: &RefName,
 ) -> io::Result<()> {
+    if template.rebase().is_some() {
+        return Err(super::invalid(
+            "automatic rebase requires an exact queue-head selector",
+        ));
+    }
     let stem = template.reference().as_bytes();
     let other = reference.as_bytes();
     let nested = |parent: &[u8], child: &[u8]| {
@@ -333,13 +352,7 @@ fn member_candidate(
     let mut bytes = template.reference().as_bytes().to_vec();
     bytes.extend_from_slice(format!("/pr-{number}").as_bytes());
     let reference = RefName::try_new(&bytes).map_err(|error| super::invalid(error.to_string()))?;
-    PullRequestMergeWatchConfig::try_new(
-        reference,
-        template.principal(),
-        template.metadata().clone(),
-        template.profile(),
-        template.style(),
-    )
+    template.with_reference(reference)
 }
 fn scope(node: &OneNode, config: &WorkflowWatchConfig) -> [u8; 32] {
     commitment(&[

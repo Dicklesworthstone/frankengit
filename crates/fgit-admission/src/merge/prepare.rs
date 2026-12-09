@@ -571,13 +571,18 @@ pub fn prepare_event(
                 .validate()
                 .map_err(|_| RefusalCode::EvidenceInvalid)?;
             let subject = &review.subject;
-            if review.reviewer != context.principal_id
+            if review.actor() != context.principal_id
                 || subject.source_tip.algorithm() != context.object_format
                 || !attempt.request.ref_commands().is_empty()
             {
                 return Err(RefusalCode::EvidenceInvalid);
             }
-            if review.decision != ReviewDecision::Withdraw {
+            if let ReviewDecision::Dismiss { policy_epoch, .. } = review.decision
+                && policy_epoch != basis.body().policy_epoch
+            {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            if !review.decision.is_retraction() {
                 let pr = AsciiSlug::try_new(
                     "forge_stream",
                     fgit_forge::AggregateId::PullRequest(subject.pull_request)
@@ -600,14 +605,20 @@ pub fn prepare_event(
                     return Err(RefusalCode::TargetRefMoved);
                 }
             }
-            // Withdrawals preserve the exact old subject even when stale;
-            // the driver has verified the current review-stream predecessor.
+            // Retractions preserve the exact old subject even when stale; the
+            // driver has verified the current review-stream predecessor. A
+            // dismissal additionally checks current canonical administrators,
+            // and requires no old Git object to remain available.
             (
                 ForgeEventKind::PullRequestReviewed {
                     review: entity,
                     target: subject.target_ref.clone(),
                 },
-                vec![subject.source_tip, subject.target_tip],
+                if matches!(review.decision, ReviewDecision::Dismiss { .. }) {
+                    Vec::new()
+                } else {
+                    vec![subject.source_tip, subject.target_tip]
+                },
                 None,
             )
         }

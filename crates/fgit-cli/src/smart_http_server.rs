@@ -55,6 +55,8 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    --workflow-input <repository-path> [--workflow-input <repository-path> ...]
    --workflow-run-parent <absolute-private-directory>
    [--workflow-interval-ms <10..60000>] [--workflow-attempt-timeout-secs <1..3600>]
+   [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+   [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
    [--workflow-ordered-branch-updates [--workflow-allow-ancestor-checks]]
    [--workflow-publish-checks --workflow-principal <id>]
    [--workflow-land-queue-head --workflow-landing-principal <id>]
@@ -73,10 +75,11 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
    [--workflow-merge-candidate-ref <separate-ci-branch> |
     --workflow-merge-candidate-ref-prefix <collection-ci-namespace>]
    [--workflow-merge-principal <id>
-    --workflow-merge-author <name-and-email> --workflow-merge-committer <name-and-email>
-    --workflow-merge-timestamp <positive-unix-seconds> --workflow-merge-message <text>
+    --workflow-merge-committer <name-and-email> --workflow-merge-timestamp <positive-unix-seconds>
     [--workflow-merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1]
-    [--workflow-merge-method merge-commit|squash]]]
+    [--workflow-merge-method merge-commit|squash|rebase]
+    Merge/squash: --workflow-merge-author <name-and-email> --workflow-merge-message <text>
+    Rebase: --workflow-merge-upstream <native-oid> --workflow-merge-empty stop|drop|keep]]
 
 Continuous mode has no lifetime request cap or idle retirement. It requires an
 initially absent stop file in an existing operator-owned directory. Create that
@@ -111,9 +114,17 @@ by default. Use --workflow-ref-hex for exact branch or tag bytes instead of
 --workflow-ref. --workflow-publish-checks and --workflow-principal require an explicit
 --expected-incarnation. Workflow file/log capture requires --artifact-root. Readiness
 follows exclusive workflow custody; execution begins after readiness is flushed.
+Execution defaults to 60 seconds per step, 600 seconds per workflow, 262144 bytes
+per captured stream, and 16777216 bytes of total execution output. The four
+workflow execution-limit options select finite operator caps; step time may not
+exceed workflow time. The separate attempt deadline, request cancellation, and
+committed job/step timeout-minutes may stop work sooner. Longer runs also need
+an appropriate --workflow-attempt-timeout-secs; no execution option extends it.
 --workflow-ordered-branch-updates replays reachable branch changes after settlement.
-It requires a plain branch. An explicit check publisher still uses the current-tip
-guard, and refusals for superseded results count as non-green.
+It accepts a plain branch, one explicit --workflow-pull-request source head, or
+source heads discovered by --workflow-pull-requests. Merge candidates and queues
+remain excluded. An explicit check publisher still uses the current-tip guard,
+and refusals for superseded results count as non-green.
 Add --workflow-allow-ancestor-checks with ordered updates and an explicit publisher
 to publish historical results while their executed commit remains a verified
 ancestor of that same visible branch. Older results cannot satisfy a newer
@@ -130,13 +141,22 @@ success. Artifact downloads still require the independent artifact-read grant.
 The exact-ref merge-candidate group requires --workflow-pull-request or
 --workflow-merge-queue, plus --expected-incarnation.
 It authorizes ordinary exact-old create/rewrite of the selected CI branch, then
-executes the actual merge or squash candidate there. The CI branch must differ
+executes the actual prepared candidate there. The CI branch must differ
 from both PR branches. Explicit stable commit metadata makes it reproducible;
 conflicts never run scripts. Canonical checks name that candidate and CI ref.
 Use --workflow-merge-candidate-ref-hex for raw branch bytes instead of text.
 --workflow-merge-queue selects the current canonical queue head using --workflow-ref
-as its fixed target. It requires the complete merge-candidate group and two-parent
-merge-commit style. Queue custody and reporting span changes of head PR; unresolved
+as its fixed target. It requires the complete merge-candidate group and defaults to
+merge-commit; --workflow-merge-method squash selects explicit one-parent candidate
+construction and landing. --workflow-merge-method rebase selects complete-series
+replay with --workflow-merge-upstream and --workflow-merge-empty stop|drop|keep.
+It keeps explicit --workflow-merge-committer and --workflow-merge-timestamp, but
+rejects --workflow-merge-author/--workflow-merge-message to preserve source metadata.
+Rebase permits only path/exact-renames profiles and the exact queue selection;
+fixed-PR and collection rebase watches are refused. The upstream hash format must
+match --workflow-format. Original replay parameters and complete series evidence
+remain bound through readiness, landing and restart.
+Queue custody and reporting span changes of head PR; unresolved
 work blocks later execution. Target landing is disabled by default. The separate
 --workflow-land-queue-head --workflow-landing-principal <id> pair authorizes guarded
 landing of the exact tested candidate after successful check publication. It
@@ -159,6 +179,9 @@ removed on restart. These operator flags never grant an HTTP request permission.
 --workflow-ref and executes their source heads, one member per poll in rotating
 order. It requires --expected-incarnation and trusts scripts from every current
 and future eligible PR. It cannot be combined with a fixed PR or merge queue.
+Add --workflow-ordered-branch-updates to replay each member's missed reachable
+source changes in order. The collection retains ordered mode even before its
+first PR is discovered; preserve that mode and check source policy on restart.
 To test actual merge/squash trees, supply --workflow-merge-candidate-ref-prefix
 (or --workflow-merge-candidate-ref-prefix-hex for raw bytes) and the complete
 merge writer/metadata group. The prefix is an operator-exclusive branch namespace
@@ -547,6 +570,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--workflow-max-artifact-input-total-mib"
             )
             && crate::workflow_merge_watch::server_option(name).is_none()
+            && !crate::workflow_limits::is_option(name)
         {
             return Err("unknown serve-http option".into());
         }

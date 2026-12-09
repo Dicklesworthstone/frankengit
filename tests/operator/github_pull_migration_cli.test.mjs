@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { readFile,writeFile,rm,unlink,stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access,readFile,writeFile,rm,unlink,stat } from 'node:fs/promises';
 import { main } from '../../scripts/migrate_github_pull_collection.mjs';
 import { executeGithubPullMigration } from '../../scripts/lib/github-pull-migration.mjs';
 import { wholeMigrationFixture,childPath } from './github-pull-migration-fixture.mjs';
@@ -106,7 +107,12 @@ test('status emits no unescaped terminal controls and never reads a token',async
   const r=await run(t,args(f,'status'));assert.equal(value(r).network_accessed,false);assert(!/[\x00-\x08\x1b\x7f-\x9f]/.test(r.stdout));
   assert.equal(f.peer.calls.length,before);
 });
-test('help distinguishes source completion and destination plan pins',async t=>{
+test('installed migration commands are executable and collection help distinguishes its pins',async t=>{
+  if (process.platform !== 'win32') {
+    for (const path of [script, new URL('../../scripts/migrate_github_pulls.mjs', import.meta.url)]) {
+      await access(path, constants.X_OK);
+    }
+  }
   const r=value(await run(t,['--help']));assert.match(r.usage,/COLLECTION_COMPLETE_SHA256/);assert.match(r.usage,/MIGRATION_SHA256/);
 });
 
@@ -125,4 +131,85 @@ test('actual SIGTERM during preparation retains partial child keys but no execut
   const intent=join(childPath(f,0),'requests','step-000001','intent.json'),before=await readFile(intent);
   const refused=await run(t,command);assert.equal(refused.code,2);assert((await readFile(intent)).equals(before));
   assert.equal(f.peer.calls.length,0);
+});
+
+test('requirements CLI omits the bootstrap file when both branches already exist', async t => {
+  const f = await wholeMigrationFixture(t, {
+    pulls: [9], source: { alter({ kind, value }) { if (kind === 'pull') value.head.repo = { ...value.base.repo }; } },
+    select: { open_heads: 'same-repository', open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] },
+  });
+  const path = join(f.root, 'branches.json');
+  const command = [...args(f, 'requirements'), '--batch', '1'];
+  const result = value(await run(t, command));
+  assert.deepEqual(value(await run(t, [...command, '--principal', '77'.repeat(16), '--out', path])), result);
+  assert.equal(result.bootstrap_required, false);
+  assert.equal(result.selection_path, null);
+  assert.equal(result.existing_head_refs[0].ref, 'refs/heads/topic');
+  assert.equal(result.existing_target_refs[0].ref, 'refs/heads/trunk');
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  await writeFile(path, 'already here', {mode:0o600});
+  assert.deepEqual(value(await run(t, [...command, '--out', path])), result);
+  assert.equal(await readFile(path, 'utf8'), 'already here');
+  assert.equal(f.peer.calls.length, 0);
+});
+
+test('branch creation requirements still need a principal and new output path', async t => {
+  const f = await wholeMigrationFixture(t), command = [...args(f,'requirements'),'--batch','1'];
+  const path = join(f.root, 'required-branches.json');
+  for (const flags of [[], ['--out', path], ['--principal', '77'.repeat(16)]]) {
+    const attempt = await run(t, [...command, ...flags]);
+    assert.equal(attempt.code, 2, attempt.stderr);
+    assert.equal(JSON.parse(attempt.stderr).code, 'github_pull_migration_arguments');
+  }
+  await writeFile(path, 'keep existing bytes', {mode:0o600});
+  const refused = await run(t, [...command, '--principal', '77'.repeat(16), '--out', path]);
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.equal(await readFile(path, 'utf8'), 'keep existing bytes');
+  assert.equal(f.peer.calls.length, 0);
+});
+
+test('sparse GitHub PR numbers survive batch selection, a lost reply and a later occupied number', async t => {
+  let dropped = false;
+  const f = await wholeMigrationFixture(t, {
+    prepare: false, pulls: [9, 17, 47, 92], batchSize: 2,
+    source: { discussions: 0, reviews: 0, inlines: 0 },
+    destination: { alter(call) {
+      if (call.recovery || call.action !== 'open') return;
+      if (call.number === '47' && !dropped) {
+        dropped = true;
+        call.res.destroy();
+        return false;
+      }
+      if (call.number === '92') Object.assign(call.value, { outcome: 'refused', repository_commit_id: null,
+        refusal_record_id: 'occupied', refusal_code: 'RefMismatch', refusal_code_point: 1 });
+    } },
+  });
+  delete f.input.selection.number_start;
+  f.input.selection.numbering = 'source';
+  f.input.selection.number_offset = '18446744073709551524'; // #92 would exceed u64 by one.
+  const overflow = await run(t, await preparation(f));
+  assert.equal(overflow.code, 2, overflow.stderr);
+  assert.match(JSON.parse(overflow.stderr).code, /u64/);
+  await assert.rejects(stat(f.workdir), { code: 'ENOENT' });
+  assert.equal(f.peer.calls.length, 0);
+
+  delete f.input.selection.number_offset;
+  f.prepared = value(await run(t, await preparation(f)));
+  for (const [i, numbers] of [['1', ['9', '17']], ['2', ['47', '92']]]) {
+    const child = value(await run(t, [...args(f, 'batch'), '--batch', i]));
+    assert.equal(child.destination_number_start, numbers[0]);
+    assert.deepEqual(child.destination_numbers, numbers);
+  }
+  const pending = value(await run(t, send(f)), 3);
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.current.number, '47');
+  const recovered = value(await run(t, [...args(f, 'recover'), '--token-file', f.tokenFile]), 3);
+  assert.equal(recovered.committed_steps, 5);
+  const refusal = value(await run(t, send(f)), 1);
+  assert.equal(refusal.state, 'refused');
+  assert.equal(refusal.current.number, '92');
+  assert.deepEqual(f.peer.mutations.map(m => [m.number, m.action]),
+    [['9', 'open'], ['9', 'comment'], ['17', 'open'], ['17', 'comment'],
+     ['47', 'open'], ['47', 'comment'], ['92', 'open']]);
+  assert.equal(f.peer.calls.filter(c => !c.recovery && c.key === pending.current.key).length, 1);
 });

@@ -8,8 +8,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { recoverRepositoryBackup, repositoryBackupRecoveryOptions } from '../lib/repository-backup-recovery.mjs';
-import { catalogRepositoryBackupChunks } from '../lib/repository-backup-chunks.mjs';
+import { BACKUP_CHUNK_BYTES as CHUNK, catalogRepositoryBackupChunks, catalogRepositoryBackupLfsChunks } from '../lib/repository-backup-chunks.mjs';
 import { withRepositoryBackupWitness } from '../lib/repository-backup-witness.mjs';
+import { replicateRepositoryBackup } from '../lib/repository-backup-replication.mjs';
 import { recoveryArguments } from '../recover_repository_backup.mjs';
 import { recoveryFixture, digest } from './backup-recovery-fixture.mjs';
 
@@ -279,4 +280,180 @@ test('companion options reject incomplete pairs, mixed grouping, duplicate flags
   assert.throws(() => recoveryArguments([...commonArgs(f, 'verify'), '--candidate', f.approval,
     '--lfs-archive', f.options.lfsArchive, '--expected-lfs-sha256', digest(LFS), '--expected-lfs-sha256', digest(LFS)]), code('backup_duplicate_option'));
   assert.deepEqual(f.requests, []); await untouched(f);
+});
+
+test('a published source and LFS replica can be restored and resumed directly from its offline cache', async t => {
+  const f = await fixture(t);
+  await withRepositoryBackupWitness(f.witness, f.trustKey, f.options.policy, {}, () =>
+    replicateRepositoryBackup({ candidates: [{ input: f.local, approval: f.approval }], destination: f.destination,
+      trustKey: f.trustKey, policy: f.options.policy, fg: f.fg, trustedLocal: true,
+      verificationInstance: '11', maximumBytes: LFS.length, ...companion(f) }));
+  await Promise.all([f.local, f.options.lfsArchive, f.sourceFile, f.caFile].map(path => unlink(path)));
+  const args = [...commonArgs(f), '--candidate', f.approval, '--cached-lfs-sha256', digest(LFS)];
+  await f.configure({ mode: 'lose_restore_response' });
+  const unknown = await launch(t, args).done;
+  assert.equal(unknown.code, 1, unknown.stderr);
+  const failure = JSON.parse(unknown.stderr);
+  assert.equal(failure.state, 'restore_attempted_unknown');
+  const pin = failure.recovery.checkpoint;
+  await f.configure({});
+  const resumed = await launch(t, [...args, '--resume', '--checkpoint', pin.approval_sha256, pin.trusted_key_id]).done;
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const result = JSON.parse(resumed.stdout);
+  assert.equal(result.acquisition.mode, 'cached');
+  assert.equal(result.native.native.lfs_companion.sha256, digest(LFS));
+  assert.deepEqual(await readFile(join(f.options.destination, 'TEST_ONLY_COMPANION_BYTES')), LFS);
+  assert.deepEqual(f.requests, []);
+  assert((await f.events()).slice(1).every(event => event.lfs_archive === join(f.destination, `lfs-sha256-${digest(LFS)}.fglf`)));
+  await unlocked(f);
+});
+
+test('an unavailable or corrupt cached LFS pin refuses the selected restore', async t => {
+  const f = await fixture(t);
+  const { lfsArchive, expectedLfsSha256, ...base } = f.options;
+  const options = { ...base, cachedLfsSha256: expectedLfsSha256 };
+  const target = join(f.destination, `lfs-sha256-${expectedLfsSha256}.fglf`);
+  await assert.rejects(recoverRepositoryBackup(options), { code: 'ENOENT' });
+  await symlink(lfsArchive, target);
+  await assert.rejects(recoverRepositoryBackup(options), code('backup_file_size_or_type'));
+  await unlink(target);
+  await writeFile(target, Buffer.alloc(LFS.length, 0xc3));
+  await assert.rejects(recoverRepositoryBackup(options), code('backup_lfs_digest_mismatch'));
+  await untouched(f); await unlocked(f);
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, lfsArchive }), code('backup_lfs_mixed_sources'));
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, expectedLfsSha256 }), code('backup_lfs_mixed_sources'));
+  assert.throws(() => repositoryBackupRecoveryOptions({ ...options, cachedLfsSha256: '../x' }), code('backup_invalid_lfs_sha256'));
+});
+
+async function remotePair(f) {
+  const lfsSourceFile = join(f.root, 'lfs-urls.json');
+  const url = new URL('/companion?secret=private-lfs-capability', f.url);
+  await writeFile(lfsSourceFile, JSON.stringify([url.href]), { mode: 0o600 });
+  f.setHandler((request, response) => {
+    const bytes = request.url.startsWith('/companion?') ? LFS : SOURCE;
+    response.writeHead(200, { 'content-length': bytes.length }); response.end(bytes);
+  });
+  const { lfsArchive, ...base } = f.options;
+  return { ...base, lfsSourceFile, expectedLfsBytes: String(LFS.length),
+    maximumAcquisitionBytes: 4 * SOURCE.length + 3 * LFS.length };
+}
+
+test('witnessed recovery downloads both signed-source and pinned LFS components, then resumes offline', async t => {
+  const f = await fixture(t), options = await remotePair(f);
+  f.options.maximumAcquisitionBytes = options.maximumAcquisitionBytes;
+  const low = await row(f, 'low', '1');
+  const high = await row(f, 'high', '2');
+  const args = [...commonArgs(f), '--candidate', low.approval, '--sources', join(f.root, 'missing', 'urls'),
+    '--lfs-sources', join(f.root, 'missing', 'lfs-urls'), '--expected-lfs-bytes', '42', '--expected-lfs-sha256', '0'.repeat(64),
+    '--candidate', high.approval, '--sources', f.sourceFile, '--lfs-sources', options.lfsSourceFile,
+    '--expected-lfs-bytes', String(LFS.length), '--expected-lfs-sha256', digest(LFS), '--ca-file', f.caFile,
+    '--max-objects', '123456', '--max-blob-bytes', '234567'];
+  await f.configure({ mode: 'lose_restore_response' });
+  const unknown = await launch(t, args).done; assert.equal(unknown.code, 1, unknown.stderr);
+  const report = JSON.parse(unknown.stderr);
+  assert.equal(report.state, 'restore_attempted_unknown', unknown.stderr);
+  assert.equal(report.recovery.checkpoint_selection.selected_index, 1);
+  assert.equal(report.recovery.acquisition.mode, 'downloaded');
+  assert.equal(report.recovery.acquisition.receipt.lfs_payloads_verified, true);
+  assert.doesNotMatch(unknown.stderr, /private-lfs-capability|capability-do-not-log/);
+  assert.deepEqual(f.requests, ['/backup?secret=capability-do-not-log', '/companion?secret=private-lfs-capability']);
+  assert.deepEqual((await f.events()).map(e => e.operation), ['verify', 'verify', 'restore']);
+  assert((await f.events()).every(e => e.maxObjects === '123456' && e.maxBlobBytes === '234567'));
+  await Promise.all([f.sourceFile, options.lfsSourceFile, f.caFile].map(path => unlink(path)));
+  const pin = report.recovery.checkpoint, resumed = await launch(t, [...args, '--resume', '--checkpoint',
+    pin.approval_sha256, pin.trusted_key_id]).done;
+  assert.equal(resumed.code, 0, resumed.stderr); const result = JSON.parse(resumed.stdout);
+  assert.equal(result.acquisition.mode, 'cached'); assert.equal(result.native.native.already_published, true);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(await readFile(join(f.options.destination, 'TEST_ONLY_COMPANION_BYTES')), LFS); await unlocked(f);
+});
+
+test('a partial HTTPS pair can finish publication, while conflicting cache bytes survive a refusal', async t => {
+  const f = await fixture(t), options = await remotePair(f);
+  const archive = join(f.destination, 'archive-sha256-' + digest(SOURCE) + '.fgbackup');
+  const lfs = join(f.destination, 'lfs-sha256-' + digest(LFS) + '.fglf');
+  await writeFile(archive, Buffer.alloc(SOURCE.length), { mode: 0o600 });
+  const original = (await lstat(archive)).ino;
+  await assert.rejects(recoverRepositoryBackup(options));
+  assert.equal((await lstat(archive)).ino, original); assert.deepEqual(await readFile(archive), Buffer.alloc(SOURCE.length));
+  await missing(lfs); await missing(f.options.destination);
+  await writeFile(archive, SOURCE);
+  const done = await recoverRepositoryBackup(options);
+  assert.equal(done.acquisition.mode, 'downloaded'); assert.equal(done.acquisition.receipt.publication.disposition.archive, 'reused');
+  assert.equal((await lstat(archive)).ino, original); assert.deepEqual(await readFile(lfs), LFS); await unlocked(f);
+});
+
+test('paired HTTPS options require both pins and separate private capability files', async t => {
+  const f = await fixture(t), options = await remotePair(f);
+  for (const extra of [{ sourceFile: undefined }, { expectedLfsSha256: undefined }, { expectedLfsBytes: undefined },
+    { lfsSourceFile: undefined }, { expectedLfsBytes: '0' }, { lfsArchive: f.options.lfsArchive },
+    { cachedLfsSha256: digest(LFS) }, { lfsSourceFile: join(f.destination, 'inside-cache') }]) {
+    assert.throws(() => repositoryBackupRecoveryOptions({ ...options, ...extra }));
+  }
+  await assert.rejects(recoverRepositoryBackup({ ...options, maximumAcquisitionBytes: options.maximumAcquisitionBytes - 1 }),
+    code('backup_download_read_budget'));
+  assert.deepEqual(f.requests, []); await untouched(f); await unlocked(f);
+});
+
+async function damagedCompanionFixture(t, format = 'sha256') {
+  const f = await recoveryFixture(t, format), bytes = Buffer.alloc(CHUNK + 65536, 0x34);
+  const source = Buffer.from(JSON.stringify({ TEST_ONLY_EXPECTED_COMPANION: digest(bytes) }));
+  await f.sign(source, { head_generation: '2' });
+  const input = join(f.root, 'source.fg'), good = join(f.root, 'good.fglf'), catalog = join(f.root, 'lfs.catalog');
+  const a = join(f.root, 'a.fglf'), b = join(f.root, 'b.fglf'), first = Buffer.from(bytes), second = Buffer.from(bytes);
+  first[0] ^= 3; second[CHUNK] ^= 7;
+  await Promise.all([[input, source], [good, bytes], [a, first], [b, second]].map(([path, data]) => writeFile(path, data)));
+  const pin = { expectedLfsBytes: String(bytes.length), expectedLfsSha256: digest(bytes) };
+  await catalogRepositoryBackupLfsChunks({ input: good, output: catalog, ...pin, approval: f.approval, trustKey: f.trustKey,
+    policy: f.options.policy, maximumBytes: bytes.length });
+  await unlink(good);
+  const { sourceFile, caFile, ...base } = f.options;
+  const options = { ...base, ...pin, localInputs: [input], lfsRepairCatalog: catalog, lfsRepairReplicas: [a, b],
+    maximumBytes: bytes.length, maximumAcquisitionBytes: 3 * source.length + 2 * bytes.length + CHUNK };
+  return { ...f, a, b, catalog, options, bytes, input, source,
+    cachedLfs: join(options.cacheDirectory, 'lfs-sha256-' + digest(bytes) + '.fglf') };
+}
+
+test('restore combines surviving LFS ranges, then resumes offline from the original cache', async t => {
+  const f = await damagedCompanionFixture(t), result = await recoverRepositoryBackup(f.options);
+  assert.equal(result.state, 'complete'); assert.equal(result.acquisition.mode, 'local');
+  assert.equal(result.acquisition.lfs_mode, 'reconstructed');
+  assert.equal(result.acquisition.streaming.total_payload_bytes_read, String(f.options.maximumAcquisitionBytes));
+  assert.deepEqual(await readFile(f.cachedLfs), f.bytes);
+  assert.equal(result.native.native.lfs_companion.sha256, digest(f.bytes));
+  assert.equal(result.native.native.lfs_payloads_restored, true);
+  const before = await lstat(f.cachedLfs);
+  await Promise.all([f.input, f.a, f.b, f.catalog].map(path => unlink(path)));
+  const retried = await recoverRepositoryBackup({ ...f.options, resume: true, checkpoint: result.checkpoint });
+  assert.equal(retried.native.native.already_published, true);
+  assert.equal(retried.acquisition.mode, 'cached'); assert.equal(retried.acquisition.lfs_mode, 'cached');
+  assert.equal((await lstat(f.cachedLfs)).ino, before.ino); assert.equal(f.requests.length, 0);
+});
+
+test('one-byte-short aggregate grant or unrecoverable LFS chunk refuses before native admission', async t => {
+  const f = await damagedCompanionFixture(t, 'sha1');
+  await assert.rejects(recoverRepositoryBackup({ ...f.options, maximumAcquisitionBytes: f.options.maximumAcquisitionBytes - 1 }),
+    code('backup_chunk_read_budget'));
+  await missing(f.cachedLfs); assert.equal((await f.events()).length, 0);
+  await writeFile(f.b, await readFile(f.a));
+  await assert.rejects(recoverRepositoryBackup(f.options), err => err.code === 'backup_chunk_unrecoverable' && err.chunk_index === 0);
+  await missing(f.options.destination); assert.equal((await f.events()).length, 0);
+});
+
+test('recovery CLI selects only the highest approved candidate companion repair plan', async t => {
+  const f = await damagedCompanionFixture(t), low = await f.sign(f.source, { head_generation: '1' });
+  const lowFile = join(f.root, 'lower.approval'); await writeFile(lowFile, low.envelope);
+  await f.sign(f.source, { head_generation: '2' });
+  const o = f.options;
+  const group = (approval, input, catalog, replicas) => ['--candidate', approval, '--input', input, '--lfs-repair-catalog', catalog,
+    ...replicas.flatMap(path => ['--lfs-repair-replica', path]), '--expected-lfs-bytes', o.expectedLfsBytes, '--expected-lfs-sha256', o.expectedLfsSha256];
+  const absent = join(f.root, 'missing-parent', 'ignored');
+  const args = [...commonArgs(f, 'verify'), ...group(lowFile, absent, absent, [absent]), ...group(f.approval, f.input, f.catalog, [f.a, f.b])];
+  const run = await launch(t, args).done;
+  assert.equal(run.code, 0, run.stderr);
+  const receipt = JSON.parse(run.stdout);
+  assert.equal(receipt.checkpoint_selection.selected_index, 1);
+  assert.equal(receipt.native.native.lfs_payloads_verified, true);
+  assert.throws(() => recoveryArguments([...args, '--lfs-sources', absent]), code('backup_lfs_mixed_sources'));
+  assert.throws(() => recoveryArguments([...args, '--lfs-repair-replica', f.a]), code('backup_chunk_replica_limit'));
 });

@@ -23,6 +23,7 @@ use crate::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession,
     NodeWorkspaceRefusal, OneNode,
 };
+pub(super) use preparation::take_rebase_guards;
 use request::Operation;
 pub(super) use request::Request;
 
@@ -109,13 +110,14 @@ pub(super) fn execute(
     let authenticated = session
         .authenticated_session()
         .ok_or_else(|| ApiError::new(Status::Unauthorized, "unauthorized"))?;
-    if let Operation::Prepare { number } = &request.operation {
+    if let Operation::Prepare { number } | Operation::PrepareRebase { number } = &request.operation
+    {
         // The candidate encoder owns its binary response envelope. Queue
         // metadata's smaller JSON cap does not narrow the downloadable bundle.
         return preparation::execute(
             node,
             *number,
-            session,
+            matches!(request.operation, Operation::PrepareRebase { .. }),
             framing,
             reader,
             limits,
@@ -206,7 +208,9 @@ pub(super) fn execute(
                 terminal: None,
             }))
         }
-        Operation::LandCandidate { boundary, .. } | Operation::LandSquash { boundary, .. } => {
+        Operation::LandCandidate { boundary, .. }
+        | Operation::LandSquash { boundary, .. }
+        | Operation::LandRebase { boundary, .. } => {
             let bytes = super::pulls::read_candidate_upload(reader, framing, limits)?;
             let (metadata, bundle) = super::pulls::candidate_upload(&bytes, boundary, &mut live)?;
             if !live() {
@@ -222,6 +226,13 @@ pub(super) fn execute(
                 }
                 Operation::LandSquash { .. } => {
                     candidate::Command::Squash(request.squash_landing_command(
+                        metadata,
+                        node.object_format,
+                        node.repository_incarnation_id(),
+                    )?)
+                }
+                Operation::LandRebase { .. } => {
+                    candidate::Command::Rebase(request.rebase_landing_command(
                         metadata,
                         node.object_format,
                         node.repository_incarnation_id(),
@@ -249,6 +260,18 @@ pub(super) fn execute(
                     node,
                     &context,
                     node.receive_queue_squash_bundle_in(
+                        &context,
+                        session,
+                        command,
+                        bundle.unwrap_or(&[]),
+                        Default::default(),
+                    ),
+                    &mut live,
+                ),
+                candidate::Command::Rebase(command) => drive_request_while(
+                    node,
+                    &context,
+                    node.receive_queue_rebase_bundle_in(
                         &context,
                         session,
                         command,
@@ -356,8 +379,9 @@ pub(super) fn execute(
                 terminal: Some((tx, terminal)),
             }))
         }
-        Operation::Prepare { .. } | Operation::PreparePrefix { .. } | Operation::Refresh { .. } => {
-            Err(ApiError::unavailable())
-        }
+        Operation::Prepare { .. }
+        | Operation::PrepareRebase { .. }
+        | Operation::PreparePrefix { .. }
+        | Operation::Refresh { .. } => Err(ApiError::unavailable()),
     }
 }

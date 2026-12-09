@@ -4,7 +4,8 @@ import { resolve, dirname, basename, join, sep } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { BACKUP_LIMITS, backupError, backupLifetime, backupPath } from './repository-backup-io.mjs';
 import { backupPolicy } from './repository-backup-approval.mjs';
-import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, selectRepositoryBackup } from './repository-backup-selection.mjs';
+import { MAX_BACKUP_CANDIDATES, repositoryBackupCandidates, replicaLfsPin, selectRepositoryBackup } from './repository-backup-selection.mjs';
+import { backupLfsReplicaName } from './repository-backup-lfs.mjs';
 import { repositoryBackupOptions, runApprovedRepositoryBackup } from './repository-backup-native.mjs';
 import { withRepositoryBackupWitness } from './repository-backup-witness.mjs';
 
@@ -12,10 +13,15 @@ const fail = code => { throw backupError(code); };
 export function selectedRepositoryBackupOptions(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || ['input', 'approval', 'checkpoint', 'native'].some(k => Object.hasOwn(value, k))) fail('backup_invalid_selection_options');
-  const { candidates, witness: requestedWitness, maximumReplicaBytes, ...rest } = value, rows = repositoryBackupCandidates(candidates);
+  const { candidates, witness: requestedWitness, maximumReplicaBytes, expectedLfsBytes, ...rest } = value, rows = repositoryBackupCandidates(candidates);
+  const lfs = expectedLfsBytes === undefined ? undefined : replicaLfsPin({ expectedLfsBytes, expectedLfsSha256: rest.expectedLfsSha256 });
+  if (lfs) {
+    if (rest.lfsArchive !== undefined) fail('backup_lfs_mixed_sources');
+    delete rest.expectedLfsSha256;
+  }
   // This budget constrains selection reads only, never the native archive size.
   if (maximumReplicaBytes !== undefined && (!Number.isSafeInteger(maximumReplicaBytes) || maximumReplicaBytes < 1
-    || maximumReplicaBytes > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES)) fail('backup_invalid_options');
+    || maximumReplicaBytes > BACKUP_LIMITS.maximumArchiveBytes * MAX_BACKUP_CANDIDATES * (lfs ? 2 : 1))) fail('backup_invalid_options');
   let native = null;
   if (rest.operation === 'select') {
     if (Object.keys(rest).some(k => !['operation', 'trustKey', 'policy', 'maximumBytes', 'timeoutMs', 'signal', 'onProgress'].includes(k))) fail('backup_inapplicable_selection_option');
@@ -26,7 +32,8 @@ export function selectedRepositoryBackupOptions(value) {
     // Validate every possible destination/input collision and the entire native
     // grammar before ANY signature/file I/O. No invented placeholder paths.
     for (const row of rows) {
-      const checked = repositoryBackupOptions({ ...rest, ...row });
+      const checked = repositoryBackupOptions({ ...rest, ...row, ...(lfs ? {
+        lfsArchive: join(dirname(row.input), backupLfsReplicaName(lfs.sha256)), expectedLfsSha256: lfs.sha256 } : {}) });
       native ??= checked;
     }
     rest.policy = native.policy; rest.trustKey = native.trustKey; rest.onProgress = native.onProgress;
@@ -35,10 +42,11 @@ export function selectedRepositoryBackupOptions(value) {
   if (requestedWitness !== undefined) {
     witness = resolve(backupPath(requestedWitness)); backupPath(witness);
     const protectedPaths = [rest.trustKey, native?.fg, native?.destination, native?.approvalRecord,
-      ...rows.flatMap(row => [row.input, row.approval])].filter(p => p !== undefined).map(resolvePath => resolve(resolvePath));
+      ...rows.flatMap(row => lfs ? [row.input, row.approval, join(dirname(row.input), backupLfsReplicaName(lfs.sha256))]
+        : [row.input, row.approval]), ...(!lfs && native?.lfsArchive ? [native.lfsArchive] : [])].filter(p => p !== undefined).map(resolvePath => resolve(resolvePath));
     if (protectedPaths.some(path => path === witness || path.startsWith(witness + sep) || witness.startsWith(path + sep))) fail('backup_witness_separate_path_required');
   }
-  return Object.freeze({ ...rest, candidates: rows, native,
+  return Object.freeze({ ...rest, candidates: rows, native, ...(lfs ? { expectedLfsBytes: lfs.bytes, expectedLfsSha256: lfs.sha256 } : {}),
     ...(maximumReplicaBytes === undefined ? {} : { maximumReplicaBytes }), ...(witness ? { witness } : {}) });
 }
 
@@ -73,11 +81,12 @@ export async function runSelectedRepositoryBackup(raw) {
     const nativePaths = [options.trustKey, options.native?.fg, options.native?.destination, options.native?.approvalRecord];
     if (witness) await requireSeparatedPaths(witness, nativePaths, live);
     const selected = await selectRepositoryBackup(options.candidates, options.trustKey, options.policy, {
+      ...(options.expectedLfsBytes ? { expectedLfsBytes: options.expectedLfsBytes, expectedLfsSha256: options.expectedLfsSha256 } : {}),
       maximumBytes: live.maximumBytes, maximumReplicaBytes: options.maximumReplicaBytes,
       timeoutMs: live.remaining(), signal: live.signal, onProgress: progress('selection'),
     }, witness);
     selection = selected.report;
-    const selectedPaths = [...nativePaths, selection.selected.input, selection.selected.approval];
+    const selectedPaths = [...nativePaths, selection.selected.input, selection.selected.approval, selection.lfs_companion?.input ?? options.native?.lfsArchive];
     if (witness) await requireSeparatedPaths(witness, selectedPaths, live);
     await progress('selection')({ phase: 'selection_complete' }); selected.checkCurrent();
     if (options.operation === 'select') return selection;
@@ -87,6 +96,7 @@ export async function runSelectedRepositoryBackup(raw) {
     // into the same paths between phases. All native checks remain mandatory.
     const result = await runApprovedRepositoryBackup({ ...options.native,
       input: selection.selected.input, approval: selection.selected.approval,
+      ...(selection.lfs_companion ? { lfsArchive: selection.lfs_companion.input, expectedLfsSha256: selection.lfs_companion.sha256 } : {}),
       checkpoint: selection.checkpoint, timeoutMs: live.remaining(), signal: live.signal,
       onProgress: async event => {
         await progress('native')(event);

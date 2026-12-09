@@ -176,10 +176,12 @@ fn exact_conflict_resolution_supports_binary_files_no_change_and_stale_snapshot_
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut f = Fixture::new(format, true);
         let before = f.head();
-        let args = f.prepare_args();
+        let mut args = f.prepare_args();
+        args.insert("merge_profile".into(), text("exact-renames-v1"));
         let prepared = f.call(NAME, &args).unwrap();
         let prepared = prepared.object().unwrap();
         assert_eq!(prepared["state"].text(), Some("conflicted"));
+        assert_eq!(prepared["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(prepared["candidate_commit"], Value::Null);
         assert_eq!(prepared["publication_arguments"], Value::Null);
         let Value::Array(conflicts) = &prepared["conflicts"] else {
@@ -194,6 +196,7 @@ fn exact_conflict_resolution_supports_binary_files_no_change_and_stale_snapshot_
         let same = f.call(NAME, &ours).unwrap();
         let same = same.object().unwrap();
         assert_eq!(same["state"].text(), Some("no_change"));
+        assert_eq!(same["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(same["candidate_available"], Value::Bool(false));
         for name in [
             "candidate_commit",
@@ -242,6 +245,7 @@ fn exact_conflict_resolution_supports_binary_files_no_change_and_stale_snapshot_
         let response = f.protocol_call(NAME, choices);
         let resolved = content(&response);
         assert_eq!(resolved["state"].text(), Some("resolved"));
+        assert_eq!(resolved["merge_profile"].text(), Some("exact-renames-v1"));
         let inspected = f
             .call(NAME, resolved["inspection_arguments"].object().unwrap())
             .unwrap();
@@ -437,4 +441,63 @@ fn direct_replay_handlers_require_source_read_and_keep_sponsored_agents_excluded
     f.backend_mut().options.agent_token_file = None;
     f.backend_mut().options.writes.source = false;
     assert_eq!(f.head(), before);
+}
+
+
+#[test]
+fn protocol_rename_replay_is_explicit_and_native_inspection_publication_remain_separate() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut fixture = Fixture::renamed(format);
+        let before = fixture.head();
+        let legacy = fixture.prepare_args();
+        let response = fixture.protocol_call(NAME, legacy.clone());
+        let conflicted = content(&response);
+        assert_eq!(conflicted["state"].text(), Some("conflicted"));
+        assert!(!conflicted.contains_key("merge_profile"));
+        let mut path = legacy.clone();
+        path.insert("merge_profile".into(), text("path-merge-v1"));
+        let path = fixture.call(NAME, &path).unwrap();
+        let mut path = path.object().unwrap().clone();
+        assert_eq!(path.remove("merge_profile"), Some(text("path-merge-v1")));
+        assert_eq!(&path, conflicted);
+
+        let mut args = legacy;
+        args.insert("merge_profile".into(), text("exact-renames-v1"));
+        let response = fixture.protocol_call(NAME, args.clone());
+        let prepared = content(&response);
+        assert_eq!(prepared["state"].text(), Some("prepared"));
+        assert_eq!(prepared["merge_profile"].text(), Some("exact-renames-v1"));
+        assert_eq!(prepared["profile"].text(), Some("path-v1"));
+        let candidate = GitOid::from_hex(format, prepared["candidate_commit"].text().unwrap()).unwrap();
+        assert!(fixture.backend().node.read_git_object(candidate).is_err());
+        let inspection = prepared["inspection_arguments"].object().unwrap().clone();
+        assert!(!inspection.contains_key("merge_profile"));
+        let mut bad = inspection.clone();
+        bad.insert("merge_profile".into(), text("exact-renames-v1"));
+        assert_eq!(fixture.call(NAME, &bad).unwrap_err().code, "unknown_argument");
+        let inspected = fixture.call(NAME, &inspection).unwrap();
+        let review = inspected.object().unwrap()["review"].object().unwrap();
+        let Value::Array(entries) = &review["entries"] else { unreachable!() };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].object().unwrap()["path_hex"].text(), Some(hex(b"moved").as_str()));
+        let mut bounded = args.clone();
+        bounded.insert("max_commits".into(), json::number(1));
+        assert_eq!(fixture.call(NAME, &bounded).unwrap_err().code, "resource_limit");
+        assert_eq!(fixture.head(), before);
+
+        let mut publication = prepared["publication_arguments"].object().unwrap().clone();
+        assert!(!publication.contains_key("merge_profile"));
+        publication.insert("idempotency_key".into(), text("exact-rename-replay"));
+        assert_eq!(fixture.call("frankengit_source_publish", &publication).unwrap_err().code, "tool_not_granted");
+        fixture.allow_publication();
+        let applied = fixture.call("frankengit_source_publish", &publication).unwrap();
+        assert_eq!(applied.object().unwrap()["outcome"].text(), Some("committed"));
+        assert_eq!(fixture.blob(b"moved").unwrap().object().unwrap()["bytes_hex"].text(), Some(hex(b"selected\n").as_str()));
+        assert!(fixture.blob(b"README").is_err());
+        assert!(fixture.blob(b"later-file").is_err());
+        let options = fixture.options();
+        fixture.reopen(options);
+        assert_eq!(applied, fixture.call("frankengit_source_publish", &publication).unwrap());
+        assert_eq!(fixture.call(NAME, &args).unwrap_err().code, "source_snapshot_moved");
+    }
 }

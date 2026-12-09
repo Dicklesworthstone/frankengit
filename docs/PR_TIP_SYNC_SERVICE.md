@@ -156,8 +156,12 @@ sender locks. No lock-removal command is supplied by this service.
 
 ## Resource and failure boundaries
 
-Each sweep inherits the existing discovery limits: at most 4,096 PR rows, 128
-selected open PRs, 256 pages, and 16 MiB of wire responses under one finite budget.
+Each all-open sweep can scan up to 4,096 PR rows across at most 256 pages and
+16 MiB of wire responses. After filtering previously decided requests, it saves
+up to 128 changed PRs in number order. The sweep reports the number left for a
+fresh discovery in `deferred_updates`. A sweep that resumes an existing batch
+reports `null` because it did not scan the repository. Later polls recheck the
+remaining PRs against the then-current snapshot before preparing them.
 The default sweep budget is 120 seconds, configurable through `--timeout-ms` up
 to 300 seconds. An individual HTTP request stays bounded. `--max-updates` is 1–128
 per sweep. Poll intervals are 100–60,000 milliseconds; the service has an explicit

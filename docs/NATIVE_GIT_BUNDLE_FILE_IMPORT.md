@@ -202,7 +202,7 @@ skips capture without placing those extras. Incremental prerequisite bodies
 remain borrowed originals, with their existing basis and visibility checks.
 
 The shared cache reserves raw bytes and metadata before allocation. The original
-pack must fit its 64 MiB per-representation ceiling and available cache budget;
+pack must fit the configured per-representation ceiling (64 MiB by default) and available cache budget;
 the optional resident reparse also keeps the existing object and inflation
 bounds. A larger streamed blob or any other ineligible representation still
 imports through ordinary file custody. Zero cache capacity disables capture.

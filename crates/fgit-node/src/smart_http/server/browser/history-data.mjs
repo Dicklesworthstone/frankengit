@@ -4,7 +4,13 @@ import { fullRef, referenceHex } from './source-reference.mjs';
 export { fullRef, referenceField, referenceHex } from './source-reference.mjs';
 import { findBytes, joinBytes } from './pulls-candidate.mjs';
 export const HISTORY_LIMITS = Object.freeze({ reply: 8 * 1024 * 1024, commits: 4096, edges: 16384,
-  metadata: 4 * 1024 * 1024, commitBytes: 65536, blob: 1024 * 1024, lines: 20000, comparisons: 128 });
+  metadata: 4 * 1024 * 1024, commitBytes: 65536, blob: 1024 * 1024, lines: 20000, comparisons: 128, messageQuery: 4096,
+  treeEntries: 100000, cachedBytes: 32 * 1024 * 1024, pathCursorBytes: 12 * 1024 });
+export function messageQuery(value) {
+  if (value === null) return null;
+  if (!unhex(value, HISTORY_LIMITS.messageQuery).length) fail('Commit message search requires nonempty bytes.');
+  return value;
+}
 export function bytePath(value, root = false) {
   if (value === null && root) return null;
   const bytes = unhex(value, 4096);
@@ -67,23 +73,29 @@ export async function commitRecord(row, algorithm, crypto, check = () => {}) {
 }
 export async function logPage(reply, request, previous, options, crypto, check) {
   const selection = selected(reply, request, previous), { after, limit, path_hex } = options;
+  const message_contains_hex = messageQuery(options.message_contains_hex ?? null), filtered = path_hex !== null || message_contains_hex !== null;
   if (reply.author_identity_verified !== false || reply.type !== (path_hex === null ? 'source_log' : 'source_path_log') ||
       reply.ordering !== 'child-before-parent-native-id-v1' || reply.page_complete !== true || reply.after !== after || reply.limit !== limit) fail('Invalid native history page.');
   if (path_hex !== null && (reply.path_hex !== path_hex || reply.path_selection !== 'changed-against-any-parent-v1' ||
       reply.total_commits_scope !== 'matching-path' || reply.history_simplified !== false || reply.renames_followed !== false)) fail('Path history selection changed.');
-  integer(reply.total_commits, 'history count', path_hex === null ? 1 : 0, HISTORY_LIMITS.commits);
+  if (message_contains_hex !== null && (path_hex !== null || reply.message_contains_hex !== message_contains_hex ||
+      reply.message_selection !== 'byte-exact-contains-v1' || reply.total_commits_scope !== 'matching-message' ||
+      reply.history_simplified !== false || Object.hasOwn(reply, 'path_hex'))) fail('Commit message search selection changed.');
+  if (message_contains_hex === null && (Object.hasOwn(reply, 'message_contains_hex') || Object.hasOwn(reply, 'message_selection'))) fail('Unexpected commit message filter.');
+  integer(reply.total_commits, 'history count', filtered ? 0 : 1, HISTORY_LIMITS.commits);
   if (after > reply.total_commits || !Array.isArray(reply.commits) || reply.commits.length !== Math.min(limit, reply.total_commits - after)) fail('Incomplete history page.');
   const end = after + reply.commits.length;
   if (reply.next_after !== (end < reply.total_commits ? end : null)) fail('Invalid history continuation.');
-  const seen = new Set(), commits = []; let metadata = 0;
+  const seen = new Set(), commits = [], needle = message_contains_hex === null ? null : unhex(message_contains_hex, HISTORY_LIMITS.messageQuery); let metadata = 0;
   for (const row of reply.commits) {
     if (typeof row?.body_hex !== 'string' || (metadata += row.body_hex.length / 2) > HISTORY_LIMITS.metadata) fail('Commit metadata budget exceeded.');
     const commit = await commitRecord(row, selection.object_format, crypto, check);
+    if (needle !== null && findBytes(unhex(commit.message_hex, HISTORY_LIMITS.commitBytes), needle) < 0) fail('Returned commit message does not match the requested bytes.');
     if (seen.has(commit.id) || commit.parents.some(parent => seen.has(parent))) fail('Duplicate or non-topological commit page.');
     seen.add(commit.id); commits.push(commit);
   }
-  if (path_hex === null && after === 0 && commits[0]?.id !== selection.tip) fail('History does not start at its selected tip.');
-  check(); return { selection, commits, after, limit, path_hex, total: reply.total_commits, next: reply.next_after, raw: reply };
+  if (!filtered && after === 0 && commits[0]?.id !== selection.tip) fail('History does not start at its selected tip.');
+  check(); return { selection, commits, after, limit, path_hex, message_contains_hex, total: reply.total_commits, next: reply.next_after, raw: reply };
 }
 // The cursor is a comparison pin, not a new object selector. Bind every field
 // before sending it, and accept only the exact continuation for a checked page.
@@ -94,6 +106,59 @@ export function firstParentCursor(value, selection) {
       parts[2] !== referenceHex(selection.ref) || parts[3] !== selection.object_format ||
       parts[4] !== selection.tip || !/^[1-9][0-9]*$/.test(parts[5])) fail('First-parent cursor changed its snapshot, reference, tip or profile.');
   return integer(Number(parts[5]), 'first-parent offset', 1, HISTORY_LIMITS.commits);
+}
+export async function firstParentMessageCursor(value, selection, messageHex, crypto) {
+  text(value, 4096, 'first-parent message cursor', true);
+  const needle = unhex(messageQuery(messageHex), HISTORY_LIMITS.messageQuery);
+  const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', needle)));
+  const prefix = `fgfpm1/${digest}/`;
+  if (!value.startsWith(prefix)) fail('First-parent cursor does not match the selected message.');
+  return firstParentCursor(value.slice(prefix.length), selection);
+}
+export async function firstParentMessagePage(reply, request, previous, query, crypto, check) {
+  const selection = selected(reply, request, previous), needle = unhex(query.message_contains_hex, HISTORY_LIMITS.messageQuery);
+  const after = query.cursor === null ? 0 : await firstParentMessageCursor(query.cursor, selection, query.message_contains_hex, crypto);
+  check();
+  if (reply.type !== 'source_first_parent_message_log' || reply.profile !== 'first-parent-message-prefix-v1' ||
+      reply.ordering !== 'stored-first-parent-v1' || reply.scope !== 'first_parent_matching_message' ||
+      reply.message_selection !== 'byte-exact-contains-v1' || reply.message_contains_hex !== query.message_contains_hex ||
+      reply.after !== after || reply.limit !== query.limit || reply.scan_limit !== query.scan_limit ||
+      reply.page_complete !== true || typeof reply.root_reached !== 'boolean' || reply.author_identity_verified !== false ||
+      !Array.isArray(reply.commits) || reply.commits.length > query.limit ||
+      ['total_commits', 'total_commits_scope', 'next_after', 'path_hex'].some(field => Object.hasOwn(reply, field))) fail('Invalid first-parent message search page.');
+  const scanned = integer(reply.scanned_commits, 'scanned message count', 0, query.scan_limit);
+  const visited = integer(after + scanned, 'visited first-parent positions', 1, HISTORY_LIMITS.commits);
+  if (reply.visited_commits !== visited || reply.commits.length > scanned || (scanned === 0 && (!after || !reply.root_reached))) fail('Invalid message scan accounting.');
+  integer(reply.visited_parent_edges, 'visited parent headers', visited - Number(reply.root_reached), HISTORY_LIMITS.edges);
+  integer(reply.metadata_bytes, 'visited commit bytes', 1, HISTORY_LIMITS.metadata);
+  // This client uses the native default cumulative commit allowance.
+  const reason = reply.root_reached ? 'root_reached' : visited === HISTORY_LIMITS.commits ? 'commit_limit' :
+    reply.commits.length === query.limit ? 'match_limit' : 'scan_limit';
+  if (reply.stop_reason !== reason || (reason === 'scan_limit' && scanned !== query.scan_limit)) fail('Invalid message search stop reason.');
+  if (reply.root_reached || visited === HISTORY_LIMITS.commits) {
+    if (reply.next_cursor !== null) fail('Unexpected message search continuation.');
+  } else if (await firstParentMessageCursor(reply.next_cursor, selection, query.message_contains_hex, crypto) !== visited) fail('Message search cursor does not advance to the verified position.');
+  check();
+  const commits = [], seen = new Set();
+  let bytes = 0, edges = 0;
+  for (const row of reply.commits) {
+    if (typeof row?.body_hex !== 'string' || (bytes += row.body_hex.length / 2) > reply.metadata_bytes) fail('Message search exceeds reported metadata.');
+    const commit = await commitRecord(row, selection.object_format, crypto, check);
+    edges += commit.parents.length;
+    if (edges > reply.visited_parent_edges || seen.has(commit.id) || commit.parents.some(parent => seen.has(parent)) ||
+        (!commit.parents.length && (!reply.root_reached || row !== reply.commits.at(-1))) ||
+        findBytes(unhex(commit.message_hex, HISTORY_LIMITS.commitBytes), needle) < 0) fail('Invalid commit or nonmatching message in search response.');
+    seen.add(commit.id); commits.push(commit);
+  }
+  if (commits.length && commits.length === scanned) {
+    if ((!after && (commits[0].id !== selection.tip || bytes !== reply.metadata_bytes || edges !== reply.visited_parent_edges)) ||
+        commits.some((row, i) => i > 0 && commits[i - 1].parents[0] !== row.id) ||
+        (commits.at(-1).parents.length === 0) !== reply.root_reached) fail('Message search contradicts the stored first-parent chain.');
+  }
+  check();
+  return { selection, first_parent: true, after, limit: query.limit, scan_limit: query.scan_limit, message_contains_hex: query.message_contains_hex,
+    commits, scannedCommits: scanned, visitedCommits: visited, rootReached: reply.root_reached,
+    stopReason: reason, nextCursor: reply.next_cursor, raw: reply };
 }
 export async function firstParentPage(reply, request, previous, query, crypto, check) {
   const selection = selected(reply, request, previous);
@@ -125,6 +190,54 @@ export async function firstParentPage(reply, request, previous, query, crypto, c
   check(); return { selection, first_parent: true, commits, after, limit, rootReached: reply.root_reached,
     visitedCommits: reply.visited_commits, visitedParentEdges: reply.visited_parent_edges,
     metadataBytes: reply.metadata_bytes, nextCursor: reply.next_cursor, raw: reply };
+}
+export function firstParentPathCursor(value, selection, path_hex) {
+  bytePath(path_hex);
+  text(value, HISTORY_LIMITS.pathCursorBytes, 'first-parent path cursor', true);
+  const parts = value.split('/');
+  if (parts.length !== 7 || parts[0] !== 'fgfpp1' || parts[1] !== selection.head ||
+      parts[2] !== referenceHex(selection.ref) || parts[3] !== selection.object_format ||
+      parts[4] !== selection.tip || parts[5] !== path_hex || !/^[1-9][0-9]*$/.test(parts[6])) fail('First-parent path cursor changed its snapshot, reference, tip, path or profile.');
+  return integer(Number(parts[6]), 'first-parent path offset', 1, HISTORY_LIMITS.commits);
+}
+export async function firstParentPathPage(reply, request, previous, query, crypto, check) {
+  const selection = selected(reply, request, previous), path_hex = bytePath(query.path_hex), { limit } = query;
+  const after = query.cursor === null ? 0 : firstParentPathCursor(query.cursor, selection, path_hex);
+  if (reply.type !== 'source_first_parent_path_log' || reply.profile !== 'first-parent-path-prefix-v1' ||
+      reply.ordering !== 'stored-first-parent-v1' || reply.path_hex !== path_hex ||
+      reply.path_selection !== 'changed-against-first-parent-v1' || reply.history_simplified !== false || reply.renames_followed !== false ||
+      reply.author_identity_verified !== false || reply.page_complete !== true || reply.after !== after || reply.limit !== limit ||
+      typeof reply.root_reached !== 'boolean' || ['total_commits', 'total_commits_scope', 'next_after', 'message_contains_hex', 'message_selection'].some(name => Object.hasOwn(reply, name)) ||
+      !Array.isArray(reply.commits) || reply.commits.length > limit ||
+      (!reply.root_reached && reply.commits.length !== limit)) fail('Invalid first-parent path history page.');
+  const scanned = integer(reply.scanned_commits, 'evaluated first-parent positions', 0, HISTORY_LIMITS.commits);
+  const end = integer(after + scanned, 'evaluated first-parent prefix', 1, HISTORY_LIMITS.commits);
+  const visited = integer(end + Number(!reply.root_reached), 'visited first-parent prefix', 1, HISTORY_LIMITS.commits);
+  if (reply.visited_commits !== visited || scanned < reply.commits.length ||
+      (scanned === 0 && (!reply.root_reached || after === 0))) fail('First-parent path traversal accounting changed.');
+  integer(reply.visited_parent_edges, 'visited parent headers', visited - 1, HISTORY_LIMITS.edges);
+  integer(reply.metadata_bytes, 'visited metadata bytes', 1, HISTORY_LIMITS.metadata);
+  integer(reply.tree_entries, 'visited tree entries', 0, HISTORY_LIMITS.treeEntries);
+  integer(reply.cached_bytes, 'retained path cache bytes', scanned > 0 ? 1 : 0, HISTORY_LIMITS.cachedBytes);
+  const next = reply.root_reached ? null : `fgfpp1/${selection.head}/${referenceHex(selection.ref)}/${selection.object_format}/${selection.tip}/${path_hex}/${end}`;
+  if (reply.next_cursor !== next) fail('Invalid first-parent path continuation.');
+  const seen = new Set(), commits = []; let metadata = 0, edges = 0;
+  for (const row of reply.commits) {
+    check();
+    if (typeof row?.body_hex !== 'string' || (metadata += row.body_hex.length / 2) > reply.metadata_bytes) fail('First-parent path metadata accounting mismatch.');
+    const commit = await commitRecord(row, selection.object_format, crypto, check);
+    edges += commit.parents.length;
+    if (edges > reply.visited_parent_edges || seen.has(commit.id) || commit.parents.some(parent => seen.has(parent)) ||
+        (commit.parents.length === 0 && (!reply.root_reached || row !== reply.commits.at(-1)))) fail('Invalid first-parent path record order or root.');
+    seen.add(commit.id); commits.push(commit);
+  }
+  // Filtering can omit the selected tip, intervening commits and the root.
+  // Native hashes verify returned bytes; they do not prove omitted path history.
+  if (after === 0 && commits.length === scanned && commits[0]?.id !== selection.tip) fail('First-parent path tip changed.');
+  check(); return { selection, first_parent: true, path_hex, commits, after, limit, rootReached: reply.root_reached,
+    scannedCommits: scanned, visitedCommits: visited, visitedParentEdges: reply.visited_parent_edges,
+    metadataBytes: reply.metadata_bytes, treeEntries: reply.tree_entries, cachedBytes: reply.cached_bytes,
+    nextCursor: reply.next_cursor, raw: reply };
 }
 export async function blamePage(reply, selection, query, crypto, check) {
   selected(reply, selection, selection);

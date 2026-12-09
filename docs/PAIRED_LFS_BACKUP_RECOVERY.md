@@ -13,6 +13,12 @@ an independently retained whole-file SHA-256 pin. An approval alone does not
 assert that an LFS companion exists, and this does not introduce a signed-pair
 format or change the existing source-only approval schema.
 
+For a large inventory, pass the same explicit `--max-objects` and
+`--max-blob-bytes` limits to signed export, paired replication or HTTPS
+upload/download, and restore. Native verification checks the signed source and
+the LFS inventory at each handoff. Each inventory defaults to 100,000 objects
+and can be raised to 1,000,000. Transfer byte budgets still apply independently.
+
 ## Recover damaged Git pointer storage before approval
 
 The native exporter can combine an independently pinned ancestor donor with
@@ -77,9 +83,37 @@ node scripts/attest_repository_backup.mjs verify-sign \
   --expected-lfs-sha256 "$INDEPENDENT_LFS_SHA256"
 ```
 
-Offline `sign` and signature-only `check` do not accept LFS options: they do not
-run the native pointer verifier. Native `fg backup attest` retains its existing
-source-only interface; the examples above deliberately use the operator adapter.
+Native `fg backup attest` can also approve an existing source after checking
+its companion. Pass the source checksum and declarations to the normal native
+attestation command and add `--lfs-archive /private/backup/source.lfs
+--expected-lfs-sha256 "$INDEPENDENT_LFS_SHA256"`. The receipt reports both
+verified inputs. The signed statement covers the source archive. See
+[native backup attestation](SIGNED_REPOSITORY_BACKUPS.md) for the full command.
+Offline `sign` and signature-only `check` operate on the source approval alone.
+
+## Prepare repair catalogs while both originals are healthy
+
+Use the original source approval, an independent public key and the retained
+companion length and SHA-256 to create both chunk catalogs in one pass over
+each artifact. Keep the catalogs apart from the replicas they will help repair.
+
+```sh
+node scripts/repair_repository_backup_lfs.mjs catalog-pair \
+  --input /private/backup/source.fgit --output /private/hints/source.chunks \
+  --lfs-input /private/backup/source.lfs --lfs-output /private/hints/companion.chunks \
+  --approval /private/backup/source.approval --trust-key /independent/backup-public.pem \
+  --tenant-id "$TENANT" --repository-id "$REPOSITORY" --incarnation-id "$INCARNATION" \
+  --object-format sha256 --minimum-head-generation "$INDEPENDENT_FLOOR" \
+  --expected-lfs-bytes "$LFS_BYTES" --expected-lfs-sha256 "$LFS_SHA256"
+```
+
+Both whole-file digests must match before the first catalog is linked into place.
+The scans share one deadline and `--max-read-bytes` allowance. Allow at least the
+sum of the two input lengths. Each output uses its original catalog format and
+can be supplied independently to reconstruction. The two output links publish
+sequentially. If publication of the companion catalog fails, the error receipt
+includes the completed source catalog. Preserve that output and inspect the
+companion publication state before choosing a new output name.
 
 ## Verify and restore an approved pair
 
@@ -126,9 +160,9 @@ establish non-publication.
 archive independently; it is not a combined two-file ceiling. One deadline
 spans native export, local streaming hashes, native verification and publication.
 The operator uses bounded streaming reads; it never loads the companion payload
-into memory. Native inventory and per-object limits still apply, including
-100,000 selected objects under this adapter and 512 MiB per LFS payload. The
-optional native LFS store requires a supported Unix host.
+into memory. The default inventory limit is 100,000 selected objects. Each LFS
+payload has a native 512 MiB limit. The optional native LFS store requires a
+supported Unix host.
 
 This preserves exact selected LFS custody. General `external_artifacts_*` fields
 remain false because packages, workflow outputs, other artifact classes,
@@ -142,8 +176,11 @@ publication](SIGNED_BACKUP_HTTPS_PUBLICATION.md) also supports the explicit pair
 with both remote bodies read back before a fresh approval. [Direct HTTPS
 acquisition](SIGNED_BACKUP_HTTPS_ACQUISITION.md) retrieves both independently
 pinned bodies and verifies their exact source/LFS relationship before local
-publication. Sealed jobs, replenishment and scrub retain their source-only
-contracts and do not automatically carry or validate the companion.
+publication. [Resumable offsite jobs](RESUMABLE_OFFSITE_BACKUP_PUBLICATION.md#carry-git-lfs-through-a-restart)
+can retain and publish the pair after losing the originals.
+[Replica replenishment](SIGNED_BACKUP_REPLENISHMENT.md) and
+[scrubbing](SIGNED_BACKUP_SCRUB.md) accept independent companion pins for
+paired local copies.
 
 ## Focused validation
 

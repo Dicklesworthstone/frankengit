@@ -771,3 +771,9 @@ mod defaults_tests;
 
 #[path = "trusted_workflow/gitlinks.rs"]
 mod gitlink_tests;
+
+#[path = "trusted_workflow/output_values.rs"]
+mod output_value_tests;
+
+#[path = "trusted_workflow/condition_predicates.rs"]
+mod condition_predicate_tests;

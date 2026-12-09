@@ -5,7 +5,7 @@
 use crate::{
     Deadline, IdxEntry, IdxV2, NativeChecksumVerifier, ObjectFormat, ObjectId, PackError,
     PackLimits, checkpoint, parse_pack_header, split_pack_trailer, validate_idx_checksum,
-    validate_object_count, validate_pack_trailer,
+    validate_object_count, validate_pack_trailer_with_deadline,
 };
 use fgit_crypto::DigestHasher;
 
@@ -140,7 +140,7 @@ pub fn build_pack_index_v2(
             limit: u32::try_from(maximum).unwrap_or(u32::MAX),
         });
     }
-    validate_pack_trailer(pack, format, limits, &NativeChecksumVerifier)?;
+    validate_pack_trailer_with_deadline(pack, format, limits, &NativeChecksumVerifier, deadline)?;
     checkpoint(deadline)?;
     let (body, trailer) = split_pack_trailer(pack, format, limits)?;
     let header = parse_pack_header(body, limits)?;

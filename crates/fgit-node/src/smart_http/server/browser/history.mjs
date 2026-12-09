@@ -1,7 +1,8 @@
+import { commitChangeReport, createCommitPatch } from './history-changes.mjs';
 // Read-only repository investigation. No arbitrary route, write key, mutation,
 // credential persistence, automatic retry, or client-side authorization oracle.
 import { fail, keys, integer, format, oid, utf8, hex, unhex, copy, form, readBytes, json } from './pulls-core.mjs';
-import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, logPage, firstParentCursor, firstParentPage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
+import { HISTORY_LIMITS, fullRef, referenceHex, referenceField, bytePath, messageQuery, logPage, firstParentCursor, firstParentPage, firstParentPathCursor, firstParentPathPage, firstParentMessageCursor, firstParentMessagePage, blamePage, historicalPage, comparisonQuery, comparisonPage, COMPARISON_LIMITS } from './history-data.mjs';
 export const HISTORICAL_FILE_LIMIT = 8 * 1024 * 1024;
 const ENDPOINTS = new Set(['log', 'blame', 'historical-tree', 'historical-blob', 'diff']);
 function rootFor(href) {
@@ -14,20 +15,41 @@ function rootFor(href) {
   return Object.freeze({ origin: page.origin, api: `${page.origin}${route}/api/v1/source/` });
 }
 function logOptions(options = {}) {
-  keys(options, ['after', 'limit', 'path_hex', 'first_parent', 'cursor']);
+  keys(options, ['after', 'limit', 'path_hex', 'message_contains_hex', 'first_parent', 'cursor', 'scan_limit']);
   if (Object.hasOwn(options, 'first_parent')) {
-    if (options.first_parent !== true || Object.hasOwn(options, 'after') || Object.hasOwn(options, 'path_hex')) fail('First-parent history cannot combine with an offset or path filter.');
+    if (options.first_parent !== true || Object.hasOwn(options, 'after')) fail('First-parent history requires a cursor for paging.');
+    const path = Object.hasOwn(options, 'path_hex') ? { path_hex: bytePath(options.path_hex) } : {};
+    let message = {};
+    if (Object.hasOwn(options, 'message_contains_hex')) {
+      if (path.path_hex !== undefined || options.message_contains_hex === null) fail('Choose either exact path history or commit message search.');
+      message = { message_contains_hex: messageQuery(options.message_contains_hex),
+        scan_limit: integer(options.scan_limit ?? 256, 'first-parent scan window', 1, HISTORY_LIMITS.commits) };
+    } else if (Object.hasOwn(options, 'scan_limit')) fail('A scan window requires first-parent message search.');
     const cursor = options.cursor ?? null;
-    if (cursor !== null && (typeof cursor !== 'string' || cursor.length > 4096)) fail('Invalid first-parent cursor.');
-    return { first_parent: true, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
+    if (cursor !== null && (typeof cursor !== 'string' || cursor.length > (path.path_hex === undefined ? 4096 : HISTORY_LIMITS.pathCursorBytes))) fail('Invalid first-parent cursor.');
+    return { first_parent: true, ...path, ...message, cursor, limit: integer(options.limit ?? 20, 'history page limit', 1, 100) };
   }
+  if (Object.hasOwn(options, 'scan_limit')) fail('A scan window requires first-parent message search.');
   if (Object.hasOwn(options, 'cursor')) fail('A cursor requires explicit first-parent history.');
+  const path_hex = bytePath(options.path_hex ?? null, true), message_contains_hex = messageQuery(options.message_contains_hex ?? null);
+  if (path_hex !== null && message_contains_hex !== null) fail('Choose either exact path history or commit message search.');
   return { after: integer(options.after ?? 0, 'history cursor', 0, HISTORY_LIMITS.commits),
-    limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex: bytePath(options.path_hex ?? null, true) };
+    limit: integer(options.limit ?? 20, 'history page limit', 1, 100), path_hex, message_contains_hex };
 }
 function logFields(query) {
-  if (query.first_parent) return { first_parent: 'true', limit: query.limit, ...(query.cursor === null ? {} : { cursor: query.cursor }) };
-  return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }) };
+  if (query.first_parent) {
+    const fields = { first_parent: 'true', limit: query.limit };
+    if (query.path_hex !== undefined) fields.path_hex = query.path_hex;
+    if (query.message_contains_hex !== undefined) Object.assign(fields, { message_contains_hex: query.message_contains_hex, scan_limit: query.scan_limit });
+    if (query.cursor !== null) fields.cursor = query.cursor;
+    return fields;
+  }
+  return { after: query.after, limit: query.limit, ...(query.path_hex === null ? {} : { path_hex: query.path_hex }),
+    ...(query.message_contains_hex === null ? {} : { message_contains_hex: query.message_contains_hex }) };
+}
+function historyPage(query) {
+  if (query.first_parent && query.message_contains_hex !== undefined) return firstParentMessagePage;
+  return query.first_parent ? (query.path_hex === undefined ? firstParentPage : firstParentPathPage) : logPage;
 }
 function httpError(status) {
   const error = new Error(({ 401: 'Credential rejected or revoked.', 403: 'Source read permission is missing or disabled.',
@@ -36,7 +58,7 @@ function httpError(status) {
   error.status = status; return error;
 }
 export class HistoryClient {
-  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null;
+  #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null; #logCommits = new Map(); #changeReport = null;
   // WebIDL fetch refuses any receiver but the global (Chrome: "Illegal invocation"),
   // so the stored fetch is always invoked as a plain call, never as a method of this client.
   constructor({ href, fetchImpl = globalThis.fetch, cryptoImpl = globalThis.crypto, timeoutMs = 30000 }) {
@@ -47,11 +69,13 @@ export class HistoryClient {
   get selection() { return this.#selection ? copy(this.#selection) : null; }
   connect(token) {
     this.disconnect();
-    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) fail('A 64-character lowercase hexadecimal token is required.');
+    if (typeof token !== 'string' || !/^(?:fgagent_)?[0-9a-f]{64}$/.test(token)) {
+      fail('Enter a repository read token or a sponsored credential with source-history-read.');
+    }
     this.#token = token;
   }
   cancel() { this.#generation++; this.#active?.abort(); this.#active = null; this.#blame = null; }
-  disconnect() { this.cancel(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
+  disconnect() { this.cancel(); this.#changeReport = null; this.#logCommits.clear(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
   async #run(work) {
     if (!this.connected) fail('Connect a source-read credential first.');
     this.cancel(); const generation = this.#generation, controller = new AbortController(); this.#active = controller;
@@ -89,24 +113,62 @@ export class HistoryClient {
   #fields(selection) {
     return { ...referenceField('ref', selection.ref), object_format: selection.object_format, expected_head: selection.head, expected_commit: selection.tip };
   }
+  #rememberLog(page) {
+    this.#changeReport = null;
+    this.#logCommits = new Map(page.commits.map(({ id, tree, parents }) => [id, { id, tree, parents }]));
+    return page;
+  }
   async open(ref, algorithm, options = {}) {
+    this.#changeReport = null;
+    this.#logCommits.clear();
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
-      keys(options, ['first_parent', 'limit']);
+      keys(options, ['first_parent', 'limit', 'path_hex', 'message_contains_hex', 'scan_limit']);
+      if ((Object.hasOwn(options, 'path_hex') || Object.hasOwn(options, 'message_contains_hex')) && options.first_parent !== true) fail('Opening with a filter requires explicit first-parent history.');
       const request = { ref: fullRef(ref), object_format: format(algorithm) }, query = logOptions(options);
       const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal); check();
-      const page = await (query.first_parent ? firstParentPage : logPage)(raw, request, null, query, this.#crypto, check); check();
+      const page = await historyPage(query)(raw, request, null, query, this.#crypto, check); check();
       if (this.#scope && Object.keys(page.selection.scope).some(key => page.selection.scope[key] !== this.#scope[key])) fail('Repository incarnation changed. Reconnect explicitly.');
-      this.#scope = page.selection.scope; this.#selection = page.selection; return page;
+      this.#scope = page.selection.scope; this.#selection = page.selection; return this.#rememberLog(page);
     });
   }
   async log(options = {}) {
     const selection = this.#base(), query = logOptions(options);
-    if (query.first_parent && query.cursor !== null) firstParentCursor(query.cursor, selection);
     return this.#run(async (signal, check) => {
+      if (query.first_parent && query.cursor !== null) {
+        if (query.message_contains_hex !== undefined) await firstParentMessageCursor(query.cursor, selection, query.message_contains_hex, this.#crypto);
+        else if (query.path_hex !== undefined) firstParentPathCursor(query.cursor, selection, query.path_hex);
+        else firstParentCursor(query.cursor, selection);
+        check();
+      }
       const fields = { ...this.#fields(selection), ...logFields(query) };
       const raw = await this.#request('log', fields, signal); check();
-      return (query.first_parent ? firstParentPage : logPage)(raw, selection, selection, query, this.#crypto, check);
+      const page = await historyPage(query)(raw, selection, selection, query, this.#crypto, check); check();
+      return this.#rememberLog(page);
+    });
+  }
+  async commitChanges(commitId, parentId = null) {
+    const selection = this.#base(), commit = this.#logCommits.get(oid(commitId, selection.object_format));
+    if (!commit) fail('Select a commit from the current history page.');
+    const parent = parentId === null ? null : oid(parentId, selection.object_format);
+    if (parent === null ? commit.parents.length !== 0 : !commit.parents.includes(parent)) fail('Select a parent recorded in this commit.');
+    this.#changeReport = null;
+    const parentTree = this.#logCommits.get(parent)?.tree ?? null;
+    return this.#run(async (signal, check) => {
+      const read = query => this.#historical(selection, query, signal, check);
+      const raw = await commitChangeReport(selection, commit, parent, parentTree, read, this.#crypto, check);
+      check(); this.#changeReport = raw;
+      return { raw, changes: raw.changes };
+    });
+  }
+  async commitPatch(commit, parent, path) {
+    const report = this.#changeReport;
+    if (!report || report.commit !== commit || report.parent !== parent) fail('Select a change from the current commit and parent comparison.');
+    const pathHex = bytePath(path), row = report.changes.find(entry => entry.path_hex === pathHex);
+    if (!row) fail('Select a path in the current comparison.');
+    return this.#run((signal, check) => {
+      const read = query => this.#historical(report.selection, query, signal, check);
+      return createCommitPatch(report, row, read, this.#crypto, signal, check);
     });
   }
   // The first read selects the before tip at the already-pinned authority head.

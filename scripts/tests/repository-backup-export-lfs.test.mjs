@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, lstat, rm, link, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runNativeProcess } from '../lib/native-process-owner.mjs';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { exportApprovedRepositoryBackup } from '../lib/repository-backup-export.mjs';
@@ -36,7 +38,8 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const paths = ${JSON.stringify(paths)};
 assert.equal(args[0], 'backup'); assert.equal(fs.readFileSync(0).length, 0);
 assert.ok(!args.includes(paths.privateKey)); assert.ok(!args.includes(paths.output));
-assert.equal(args.length, 17);
+const inventoryArgs = ['--max-objects', '--max-blob-bytes'].filter(name => args.includes(name));
+assert.equal(args.length, 17 + inventoryArgs.length * 2);
 fs.appendFileSync(${JSON.stringify(join(dir, 'calls'))}, JSON.stringify(args) + '\\n');
 const value = name => args[args.indexOf(name) + 1];
 const identity = { ...${JSON.stringify(declarations)}, object_format: mode.format ?? 'sha1', head_generation: 7 };
@@ -106,6 +109,45 @@ for (const format of ['sha1', 'sha256']) test(`paired export verifies both archi
   assert.deepEqual((await calls()).map(a => a[1]), ['export', 'verify']);
   assert.deepEqual(await readFile(paths.lfsOutput), lfsBytes);
 }, { format }));
+
+const largeInventory = { export: { objects: 100001 }, verify: { objects: 100001 },
+  companion: { objects: 100001 }, verifyCompanion: { objects: 100001 } };
+const inventoryFlags = ['--max-objects', '100001', '--max-blob-bytes', '67108864'];
+const attestCli = fileURLToPath(new URL('../attest_repository_backup.mjs', import.meta.url));
+
+test('large paired export-sign publishes only after independent verification with both limits', async () => fixture(async ({ paths, publicPem, calls, run }) => {
+  await assert.rejects(run({ maximumObjects: 1000001 }), errorCode('backup_invalid_options'));
+  await assert.rejects(run({ maximumBlobBytes: 0 }), errorCode('backup_invalid_options'));
+  assert.deepEqual(await calls(), []);
+  const args = [...cliArgs(paths), '--lfs-root', paths.lfsRoot, '--lfs-output', paths.lfsOutput, ...inventoryFlags];
+  const result = await runNativeProcess(process.execPath, [attestCli, ...args], { timeoutMs: 10000 });
+  assert.equal(result.code, 0, result.stderr.toString());
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.native.objects, 100001); assert.equal(report.approval_result.native.objects, 100001);
+  assert.equal(report.approval_result.native.lfs_companion.objects, '100001');
+  const { head_generation, ...identity } = declarations;
+  const checked = await authenticateRepositoryBackupFile(paths.archive, await readFile(paths.output), publicPem,
+    { ...identity, minimum_head_generation: head_generation });
+  assert.equal(checked.authentication.statement.artifact.sha256, hash(sourceBytes));
+  const invoked = await calls(); assert.deepEqual(invoked.map(args => args[1]), ['export', 'verify']);
+  for (const args of invoked) {
+    assert.equal(args[args.indexOf('--max-objects') + 1], '100001');
+    assert.equal(args[args.indexOf('--max-blob-bytes') + 1], '67108864');
+  }
+}, largeInventory));
+
+test('verify-sign can approve retained paired files after a default inventory refusal', async () => fixture(async ({ paths, run, verify, calls }) => {
+  await assert.rejects(run(), errorCode('backup_native_lfs_receipt_mismatch'));
+  await absent(paths.output);
+  await assert.rejects(verify({ maximumObjects: 100000 }), errorCode('backup_native_lfs_receipt_mismatch'));
+  await absent(paths.output);
+  const args = [...cliArgs(paths, 'verify-sign'), '--lfs-archive', paths.lfsOutput, '--expected-lfs-sha256', sha, ...inventoryFlags];
+  const result = await runNativeProcess(process.execPath, [attestCli, ...args], { timeoutMs: 10000 });
+  assert.equal(result.code, 0, result.stderr.toString());
+  assert.equal(JSON.parse(result.stdout).native.lfs_companion.objects, '100001');
+  const invoked = await calls(); assert.deepEqual(invoked.map(args => args[1]), ['export', 'verify', 'verify']);
+  assert.equal(invoked[2][invoked[2].indexOf('--max-blob-bytes') + 1], '67108864');
+}, { companion: { objects: 100001 }, verifyCompanion: { objects: 100001 } }));
 
 for (const [label, mode, expected] of [
   ['omitted companion', { omitCompanion: 'export' }, 'backup_native_export_receipt_mismatch'],

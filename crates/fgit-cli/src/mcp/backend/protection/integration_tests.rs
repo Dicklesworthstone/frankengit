@@ -268,6 +268,35 @@ fn launch_grants_require_principal_for_write_or_recovery_and_never_imply_read() 
 }
 
 #[test]
+fn review_dismissal_requires_the_separate_administrator_write_grant() {
+    let fixture = Fixture::new(GitHashAlgorithm::Sha1);
+    for mask in 1..8 {
+        let mut tools = fixture.open(mask, ADMIN);
+        let writable = mask & 2 != 0;
+        assert_eq!(
+            tools
+                .tools()
+                .iter()
+                .any(|tool| tool.name == dismissal::NAME),
+            writable
+        );
+        assert_eq!(tools.is_mutation(dismissal::NAME), writable);
+        let original_head = head(&tools);
+        let error = tools.call(dismissal::NAME, &Object::new()).unwrap_err();
+        assert_eq!(
+            error.code,
+            if writable {
+                "required_argument_missing"
+            } else {
+                "tool_not_granted"
+            }
+        );
+        assert_eq!(head(&tools), original_head);
+        tools.close().unwrap();
+    }
+}
+
+#[test]
 fn canonical_install_rotation_disable_and_historical_recovery_survive_restart() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format);
@@ -278,7 +307,7 @@ fn canonical_install_rotation_disable_and_historical_recovery_survive_restart() 
                 .iter()
                 .map(|tool| tool.name)
                 .collect::<Vec<_>>(),
-            vec![write::NAME, outcomes::NAME]
+            vec![write::NAME, dismissal::NAME, outcomes::NAME]
         );
         for denied in [
             SHOW,
@@ -484,7 +513,10 @@ fn mcp_mutation_annotations_notifications_and_stopped_intake_preserve_outcome_se
         let fields = descriptor.object().unwrap();
         assert_eq!(
             fields["annotations"].object().unwrap()["readOnlyHint"],
-            Value::Bool(fields["name"].text() != Some(write::NAME))
+            Value::Bool(!matches!(
+                fields["name"].text(),
+                Some(write::NAME | dismissal::NAME)
+            ))
         );
     }
     let before = head(&tools);

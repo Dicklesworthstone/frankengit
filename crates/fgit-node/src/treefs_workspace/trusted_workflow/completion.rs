@@ -46,6 +46,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, outcome)| JobReport {
+                    output_values: None,
                     id: format!("job-{index}"),
                     outcome: *outcome,
                     failure: None,
@@ -53,6 +54,8 @@ mod tests {
                         Vec::new()
                     } else {
                         vec![StepReport {
+                            id: None,
+                            outputs: None,
                             index: 0,
                             name: None,
                             script: Commitment::of_bytes(b"true"),

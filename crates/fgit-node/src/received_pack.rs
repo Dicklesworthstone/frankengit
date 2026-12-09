@@ -27,7 +27,8 @@ use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_git_object::ObjectType;
 use fgit_pack::{
     Deadline, EntryKind, NativeChecksumVerifier, PackError, PackLimits, PackOrderKey,
-    PackWriteError, ParsedDeltaBase, QuarantinedPack, RetainedPackBytes, validate_pack_trailer,
+    PackWriteError, ParsedDeltaBase, QuarantinedPack, RetainedPackBytes,
+    validate_pack_trailer_with_deadline,
 };
 use fgit_types::GitOid;
 
@@ -44,7 +45,16 @@ pub use hybrid::HybridPackReceipt;
 pub(crate) use hybrid::PartialReceivedPack;
 use spans::WireEntry;
 
-const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
+// Preserve the original per-pack envelope for default and smaller caches.
+// Larger service budgets allow a single raw allocation to use up to half
+// their capacity. All object metadata still has to fit the shared budget.
+fn capture_limit(cache_bytes: usize) -> usize {
+    cache_bytes
+        .saturating_sub(ENTRY_OVERHEAD)
+        .min(DEFAULT_CAPTURE_BYTES.max(cache_bytes / 2))
+}
 const MAX_ENTRIES: usize = 64;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 // Includes the entry, Arc headers, bounded FIFO and receipt. The per-object
@@ -216,9 +226,7 @@ impl ReceivedPackCache {
     }
 
     pub(crate) fn capture_limit(&self) -> usize {
-        self.max_bytes
-            .saturating_sub(ENTRY_OVERHEAD)
-            .min(MAX_CAPTURE_BYTES)
+        capture_limit(self.max_bytes)
     }
 
     /// Reserve optional streamed-input custody before allocating its raw
@@ -361,16 +369,19 @@ impl ReceivedPackCache {
         };
         // The public parser accepts a verifier trait, so independently require
         // the native checksum before establishing reusable custody.
-        if validate_pack_trailer(
+        match validate_pack_trailer_with_deadline(
             bytes.bytes(),
             bytes.format(),
             limits,
             &NativeChecksumVerifier,
-        )
-        .is_err()
-        {
-            check(deadline)?;
-            return Ok(None);
+            deadline,
+        ) {
+            Ok(_) => {}
+            Err(PackError::DeadlineExceeded) => return Err(PackError::DeadlineExceeded),
+            Err(_) => {
+                check(deadline)?;
+                return Ok(None);
+            }
         }
         check(deadline)?;
         let mut metadata = Vec::new();

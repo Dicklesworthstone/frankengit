@@ -50,7 +50,7 @@ test('first-parent cursors cannot be retargeted, aliased, or used with another h
   const f = fixture(), { c, first } = await opened(f), count = f.calls.length, cursor = first.nextCursor;
   for (const options of [
     { cursor }, { first_parent: false }, { first_parent: 'true' }, { first_parent: true, after: 0 },
-    { first_parent: true, path_hex: null }, { first_parent: true, path_hex: f.path }, { first_parent: true, limit: 0 },
+    { first_parent: true, path_hex: null }, { first_parent: true, path_hex: f.path, cursor }, { first_parent: true, limit: 0 },
     ...[
       '', cursor + '/extra', cursor.replace('fgfp1/', 'fgfp2/'), cursor.replace('alg:1:', 'alg:01:'),
       cursor.replace(f.head, `alg:1:${'a'.repeat(64)}`), cursor.replace(hex(bytes(f.ref)), hex(bytes('refs/heads/other'))),

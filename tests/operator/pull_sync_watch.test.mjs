@@ -83,6 +83,41 @@ test('canonical refusals are not blindly resubmitted and do not starve other cha
   f.state.rows[0].version++; f.state.rows[0].data.title = 'human changed rejected subject';
   assert.equal((await once(f.config, TOKEN)).updates, 1); assert.equal(writes(f).length, 3);
 });
+test('all-open watch saves a bounded batch and reports the deferred PRs', async t => {
+  const f = await setup(t, 'sha1', 129);
+  const result = await once(f.config, TOKEN, { maxUpdates: 1 });
+  assert.equal(result.scanned, 129);
+  assert.equal(result.deferred_updates, 1);
+  assert.equal(result.limit_reached, true);
+  const plan = await loadPlan(f.batch(1));
+  assert.deepEqual(plan.requests.map(request => request.number), Array.from({ length: 128 }, (_, i) => i + 1));
+  assert.equal(result.committed, 1);
+  assert.equal(writes(f).length, 1);
+  const resumed = await once(f.config, TOKEN, { maxUpdates: 1 });
+  assert.equal(resumed.scanned, null);
+  assert.equal(resumed.deferred_updates, null);
+  assert.equal(resumed.committed, 1);
+  assert.deepEqual(writes(f).map(call => call.path.split('/').at(-2)), ['1', '2']);
+});
+
+test('a full batch drains, then the next sweep refreshes the remaining PR from its current tip', async t => {
+  const f = await setup(t, 'sha256', 129);
+  const first = await once(f.config, TOKEN);
+  assert.equal(first.committed, 128);
+  assert.equal(first.deferred_updates, 1);
+  assert.equal(first.limit_reached, true);
+  f.state.tips.set('refs/heads/topic-129', 'f'.repeat(64));
+  f.state.rows[128].version++;
+  const next = await once(f.config, TOKEN);
+  assert.equal(next.deferred_updates, 0);
+  assert.equal(next.committed, 1);
+  assert.equal(next.limit_reached, false);
+  assert.equal(writes(f).length, 129);
+  assert.equal(f.decisions.size, 129);
+  assert.equal(f.state.rows[128].data.source_tip, 'f'.repeat(64));
+  assert.equal((await once(f.config, TOKEN)).updates, 0);
+});
+
 test('all-open discovers new PRs but explicit selection never widens', async t => {
   const f = await setup(t, 'sha1', 2, { selected: [1] }); await once(f.config, TOKEN);
   assert.equal(writes(f).length, 1); assert.equal(f.state.rows[1].version, 3);

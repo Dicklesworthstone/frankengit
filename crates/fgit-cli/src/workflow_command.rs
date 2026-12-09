@@ -12,6 +12,8 @@ mod rebase;
 mod recovery;
 mod watch;
 use super::publication_support::quote;
+#[cfg(target_os = "linux")]
+use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RefName,
     RepositoryAuthorityHeadId, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -27,6 +29,8 @@ const USAGE: &str = "usage: fg workflow run <storage-root> <tenant-id> <reposito
   [--expected-commit <native-oid>] [--expected-incarnation <id>]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow]
   [--input-hex <hex> instead of each --input]
+  [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+  [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
   [--artifact-root <absolute-private-directory>]
   [--artifact-logs] [--artifact <workflow:job:output> ...]
   [--artifact-hex <workflow-path-hex:job:output-path-hex> ...]
@@ -68,6 +72,9 @@ One pinned source snapshot; fresh private copies for jobs; ordered steps within
 jobs. No automatic retries, source publication, secret injection, remote listener,
 trigger service, or authoritative green check. Native defaults: 60 seconds per
 step, 600 seconds per run, 256 KiB per captured stream, 16 MiB total captured output.
+The four --workflow-* budget options select explicit native execution limits.
+The step timeout must fit the run timeout. Request/service deadlines and workflow
+timeout-minutes can only tighten these budgets; they never extend them.
 
 Optional capture requires an existing nonsymlink 0700 artifact root and either
 --artifact-logs or 1..64 exact workflow/job/file selections, or both. Matrix jobs
@@ -124,6 +131,8 @@ struct Options {
     incarnation: Option<RepositoryIncarnationId>,
     candidate: Option<Candidate>,
     artifacts: Option<artifacts::Options>,
+    #[cfg(target_os = "linux")]
+    limits: WorkflowLimits,
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
@@ -241,7 +250,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 | "--artifact-retained-input"
                 | "--artifact-retained-input-hex"
                 | "--max-artifact-input-total-mib"
-        ) && !(candidate_mode && matches!(flag, "--bundle" | "--candidate-commit"))
+        ) && !crate::workflow_limits::is_option(flag)
+            && !(candidate_mode && matches!(flag, "--bundle" | "--candidate-commit"))
         {
             return Err(format!("unknown workflow option {flag:?}"));
         }
@@ -292,6 +302,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if !flags.contains_key("--trusted-local") {
         return Err("--trusted-local is mandatory: scripts have host-user privileges".into());
     }
+    #[cfg(target_os = "linux")]
+    let limits = crate::workflow_limits::parse(&flags)?;
     let value = |flag: &str| {
         flags
             .get(flag)
@@ -401,6 +413,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         None
     };
     Ok(Options {
+        #[cfg(target_os = "linux")]
+        limits,
         storage: args[1].clone().into(),
         tenant,
         repository,
@@ -556,7 +570,7 @@ fn execute_selected(
                         &options.parent,
                         &options.inputs,
                         options.head,
-                        Default::default(),
+                        options.limits,
                         artifact_config.as_ref(),
                     ))
                     .map(|report| (report.to_json(), report.succeeded(), report.run_directory))
@@ -575,7 +589,7 @@ fn execute_selected(
                         &options.parent,
                         &options.inputs,
                         options.head,
-                        Default::default(),
+                        options.limits,
                         artifact_config.as_ref(),
                     ))
                     .map(|report| (report.to_json(), report.succeeded(), report.run_directory))
@@ -593,7 +607,7 @@ fn execute_selected(
                             &options.parent,
                             &options.inputs,
                             options.head,
-                            Default::default(),
+                            options.limits,
                             artifact_config.as_ref(),
                             *style,
                         ))
@@ -610,7 +624,7 @@ fn execute_selected(
                             &options.parent,
                             &options.inputs,
                             options.head,
-                            Default::default(),
+                            options.limits,
                             artifact_config.as_ref(),
                         ))
                 }
@@ -624,7 +638,7 @@ fn execute_selected(
                             &options.parent,
                             &options.inputs,
                             (options.head, options.commit),
-                            Default::default(),
+                            options.limits,
                             artifact_config.as_ref(),
                         ))
                 }
@@ -733,6 +747,65 @@ mod tests {
             "--run-parent".into(),
             std::env::temp_dir().to_string_lossy().into_owned(),
         ]
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn operator_budgets_survive_canonical_and_candidate_intake_with_artifact_capture() {
+        assert_eq!(parse(&args()).unwrap().limits, WorkflowLimits::default());
+        for candidate in [false, true] {
+            let mut input = args();
+            if candidate {
+                input[0] = "run-candidate".into();
+                input.extend([
+                    "--bundle".into(),
+                    "--workflow-stream-bytes".into(),
+                    "--expected-commit".into(),
+                    "a".repeat(40),
+                    "--candidate-commit".into(),
+                    "b".repeat(40),
+                ]);
+            }
+            for (flag, value) in [
+                ("--workflow-step-timeout-secs", "900"),
+                ("--workflow-run-timeout-secs", "1800"),
+                ("--workflow-stream-bytes", "524288"),
+                ("--workflow-total-output-bytes", "2097152"),
+                ("--artifact-root", "/not-opened-artifacts"),
+            ] {
+                input.extend([flag.into(), value.into()]);
+            }
+            input.push("--artifact-logs".into());
+            let options = parse(&input).unwrap();
+            assert_eq!(options.limits.step_timeout.as_secs(), 900);
+            assert_eq!(options.limits.run_timeout.as_secs(), 1800);
+            assert_eq!(options.limits.stream_bytes, 512 * 1024);
+            assert_eq!(options.limits.total_output_bytes, 2 * 1024 * 1024);
+            assert!(options.artifacts.is_some());
+            if let Some(candidate) = options.candidate {
+                assert_eq!(candidate.bundle, PathBuf::from("--workflow-stream-bytes"));
+            }
+        }
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn malformed_duplicate_and_missing_budget_options_refuse_before_io() {
+        for flag in crate::workflow_limits::FLAGS {
+            for values in [
+                vec![flag],
+                vec![flag, "0"],
+                vec![flag, "01"],
+                vec![flag, "2", flag, "2"],
+            ] {
+                let mut input = args();
+                input.extend(values.into_iter().map(str::to_owned));
+                assert!(parse(&input).is_err());
+            }
+        }
+        let mut invalid = args();
+        invalid.extend(["--workflow-step-timeout-secs".into(), "601".into()]);
+        assert!(parse(&invalid).is_err());
+        invalid.extend(["--workflow-run-timeout-secs".into(), "601".into()]);
+        assert_eq!(parse(&invalid).unwrap().limits.step_timeout.as_secs(), 601);
     }
     #[test]
     fn explicit_trust_exact_selection_and_byte_paths_parse_before_io() {

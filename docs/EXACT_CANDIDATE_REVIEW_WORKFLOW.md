@@ -72,6 +72,12 @@ read-only artifact inspector's `candidate_review` receipt.
 
 ## Publish with named reviewers
 
+Administrators can separately dismiss another reviewer's exact active decision
+through [`fg pr dismiss-review`, HTTP and the MCP protection profile](ADMINISTRATOR_REVIEW_DISMISSAL.md).
+The dismissal records its administrator without impersonating the reviewer and
+contributes zero approval credit. The original review profiles and ordinary
+reviewer withdrawal retain their existing bytes and ownership.
+
 ```bash
 fg merge apply-reviewed "$STORAGE_ROOT" "$TENANT_ID" "$REPOSITORY_ID" 17 \
   --trusted-local --principal "$SUBMITTER_ID" --idempotency-key "merge-17-v1" \
@@ -163,8 +169,10 @@ Its Python helper self-test was executed, as were isolated Git 2.47.3 fixture
 fsck, bundle verification, fetch and resulting-byte checks for both hash formats.
 Those are fixture/checker checks, not executions of FrankenGit.
 
-Cargo, rustc and a built `fg` were unavailable in this environment. Rust compilation,
+At the original slice's recorded environment, Cargo, rustc and a built `fg` were unavailable. Rust compilation,
 Clippy, formatting and the complete real-binary campaign were not run. The native
 build/runtime gate, repository-wide protection administration, remote identity
-integration, moderator dismissal and required-check policy remain outstanding.
+integration, moderator dismissal and required-check policy were outstanding at
+that observation. Current administrator dismissal is documented separately above;
+this historical verification record does not establish its runtime test result.
 No bead is closed on the strength of this source integration.

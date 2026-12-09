@@ -23,9 +23,9 @@ completion of the forge, `frankengit-asa3`, or the release compatibility matrix.
 
 The editor supports create, modify, delete, explicit file rename, and
 regular/executable mode changes for up to 64 touched paths, including binary regular files containing NUL and arbitrary
-byte values. A complete file is limited to 256 KiB. Both the combined before/after
-input and generated patch are limited to 1 MiB, with an additional 65,536-line
-combined-input budget (lines are delimited by LF bytes).
+byte values. A complete file is limited to 256 KiB. Retained before/after images
+are limited to 4 MiB and the generated patch to 1 MiB, with an additional
+65,536-line combined-input budget (lines are delimited by LF bytes).
 Ancestor/descendant conflicts and duplicate paths are refused. Paths are exact
 bytes, including non-UTF-8 names; the browser emits Git C-quoted path headers
 and full-file hunks. File content is not normalized by patch construction.
@@ -50,6 +50,150 @@ browser is not widened by this change. Existing-branch source authoring still
 requires an existing commit-valued branch and does not initialize a repository,
 rewrite history or implement directory moves. Unsupported work refuses rather
 than calling Git in production or silently changing semantics.
+
+### Save and restore editable drafts
+
+**Save editable draft** downloads `frankengit-source-draft.json`, preserving the
+complete queued changes, explicit rename pairs and current author, committer,
+timestamp and message fields. The checkpoint includes the original and edited
+bytes and modes, raw path bytes, exact branch commit/tree, repository incarnation,
+and repository origin/route. Empty files, binary bytes, executable-bit changes,
+deletions, CRLF and missing final newlines survive without text conversion.
+Unfinished metadata may be saved; ordinary preparation still requires valid,
+complete commit metadata before creating a candidate.
+
+Queue the current file before saving if its action, bytes or mode differ from
+the queued effect. An unchanged loaded original needs no additional queued edit.
+The page refuses to save while an unapplied patch, batch/directory import or LFS
+file selection remains, so a downloaded checkpoint cannot silently omit that
+work. Save performs no repository request and leaves the current queue intact.
+There is no automatic browser-storage copy; retain the downloaded file before
+closing the page. It contains source data, but no access token, inspected bundle,
+publication request or idempotency key.
+
+To resume, connect an ordinary repository credential, choose the file under
+**Saved editable draft (10 MiB maximum)** and select **Restore editable draft**.
+Existing local work or metadata requires explicit discard confirmation. The
+client checks the complete file before adopting any restored edit. It reads the
+current selected branch and requires the exact saved commit, root tree, hash
+domain, tenant, repository and incarnation at the same origin/route. Unrelated
+authority changes are permitted when that branch base is unchanged; subsequent
+reads use the newly selected authority snapshot consistently.
+
+Every saved original image is compared with complete native blob bytes, identity
+and mode. New files and rename destinations require proven absence from complete,
+hash-verified directory inventories. A missing listing row, partial page, HTTP
+error or missing permission cannot establish absence. Restoring a draft cannot
+overwrite a directory or follow a symlink/gitlink. The complete restored queue,
+rename grouping and metadata replace the current view only after these checks
+succeed. Failed validation, interrupted reads and cancellation preserve existing
+work; a disconnect still clears the live view and credentials as usual.
+
+Checkpoints share the 64-path, 256 KiB/file, 4 MiB retained-image, 65,536-line and
+1 MiB generated-patch bounds. Each rename uses two path slots. The encoded JSON
+has a separate 10 MiB ceiling because its byte images use hex. Restore shares the
+source inventory's 128-page, 2 MiB metadata and 60-second inventory/read limits.
+Unknown fields, malformed bytes, duplicate/overlapping paths, incomplete rename
+pairs and unsupported modes refuse before adoption.
+
+A successful restore invalidates any earlier inspected candidate. Prepare and
+inspect the restored edits, then separately prepare and confirm their publication
+through the ordinary exact-base native command. A pending original publication
+blocks checkpoint save and restore; retain its original-request recovery receipt
+instead. A draft is not evidence of publication, and restoring it neither sends
+a write nor resumes a potentially submitted request.
+
+Changing branch-selector text retains current work until an explicit selection
+is confirmed. Selecting another base asks before replacing local work. Restoration
+refuses a moved branch tip; it does not silently refresh or merge saved edits onto
+new history. Use the explicit refresh preview below to reconcile those edits.
+
+### Refresh a draft after the branch moves
+
+**Preview refresh of current draft** compares the complete queued draft with the
+current tip of its original branch. Queue all current file changes first, using
+the same completeness checks as checkpoint saving. To resume a checkpoint whose
+branch has advanced, choose it in **Saved editable draft** and use **Preview
+refresh of saved draft**. This reads the checkpoint as editing input without
+first requiring exact-base restoration. Both operations keep the active base,
+queue and inspected candidate intact while the preview is being prepared.
+
+The preview shows the saved and current branch commits and root trees, then each
+path's saved original image, intended local image and verified current image,
+including exact bytes and modes. All current images and absences come from one
+pinned native snapshot with complete directory and blob checks. Saved originals
+are local draft assertions; the checkpoint is not authenticated historical proof.
+Refresh does not prove that the old commit is an ancestor of the current tip or
+that a clean textual result is semantically correct. Repository identity, origin,
+route, hash format and the original branch reference remain fixed.
+
+The default comparison preserves a local change when the current source still
+matches the saved original, and drops an edit when local and current results
+already agree. It reconciles file content and executable mode independently, so
+a local content change can survive a current-source chmod, and a local chmod can
+survive a current-source content change. This exact byte comparison also applies
+to binary files. Different changes to the same content, differing simultaneous
+creations, and deletion against a content or mode change remain visible conflicts.
+
+Opt into **Merge nonoverlapping text changes with the bounded line merge** to
+combine disjoint changes within a file. All three content images must be valid
+UTF-8 suitable for the editor's text view. NUL, other non-text control bytes and
+directional display controls remain conflicts. TAB, LF, CR, BOM and missing-final-
+newline bytes are preserved exactly. Identical edits occur once. Different
+insertions at one boundary, insertions touching a replacement boundary, and
+overlapping changes remain conflicts. It never normalizes whitespace, adds
+conflict markers or calls Git. Work and input-line allowances are shared across
+the complete refresh; unsupported bytes or exhausted limits remain conflicts.
+The preview reports the selected profile and its work witness.
+
+Each explicit rename remains one two-endpoint unit. If either current endpoint
+differs from its saved original, the move conflicts unless both intended effects
+have already converged. This prevents an independently reconciled source deletion
+from discarding an upstream source change. A rename conflict takes one whole-pair
+choice: **Keep my draft** applies both intended endpoint results, while **Use
+current branch** retains both current endpoints. The refreshed queue retains a
+rename group only when its remaining effects still delete an existing source
+and create an absent destination. A completed move disappears; an already
+deleted source or occupied destination may leave ordinary creation, modification
+or deletion effects after the explicit choice.
+
+For a single-file conflict, **Write resolved text** opens an editor with the
+local text when available. Choose the regular or executable mode and LF or CRLF.
+For binary data, mixed line endings or an exact copy of an external merge,
+choose **Upload resolved file bytes**. **Review resolved file** shows the exact
+result, including an empty file, before adoption. Changing the input, mode or
+line endings requires another review. Cancelling an upload read keeps the
+preview available. Resolved files use the ordinary 256 KiB file limit and
+share a 4 MiB manual-input budget. Adoption still checks the complete queue
+and encoded patch. A result matching the verified current image drops the edit.
+
+Choose a result for every conflict, review the complete result and select
+**Adopt reviewed refresh**. Saved-draft adoption asks before replacing existing
+live work. Adoption sends no publication request. It replaces the base and queue
+only after every choice and the combined result validate, retains commit metadata,
+and invalidates the earlier inspected candidate. Empty results are allowed when
+all intended changes have converged or all conflicts select the current branch.
+After adoption, prepare and inspect a new candidate, then separately prepare and
+confirm its exact publication request. That request pins the reviewed new commit;
+another branch movement must be handled through native refusal and a new explicit
+refresh, never an automatic replacement of its precondition or idempotency key.
+
+**Discard refresh preview** leaves the active draft untouched. During reads the
+control becomes **Cancel refresh read**; cancellation drains outstanding work
+before unlocking the editor. Read failures, incomplete data, structural path
+collisions and cancellation do not adopt a successful prefix. Editing files,
+queue entries, metadata, the selected checkpoint or the merge option invalidates
+the preview and requires another review. A preview identifier cannot be reused
+after adoption, replacement, disconnect or explicit invalidation, and caller
+changes to a displayed preview cannot rewrite the retained byte plan. Pending
+publication and recovery-only sessions cannot preview or adopt refreshed drafts.
+
+The preview limits saved original, local and current images to 8 MiB together,
+with the same 64-path, 256 KiB/file and bounded native inventory rules. Adoption
+rechecks the ordinary 4 MiB retained-image, 65,536-line and 1 MiB generated-patch
+limits after all merges and choices. Individually valid results can exceed a
+combined limit; that refusal preserves the prior draft and the reviewed preview,
+so a different complete set of conflict choices can be evaluated safely.
 
 ### Import local files or a directory into existing history
 
@@ -133,6 +277,48 @@ inference. [Native relocation semantics and tests](NATIVE_PATCH_RENAMES.md) desc
 the boundary; no directory rename or new publication endpoint is introduced.
 
 ### Binary uploads, hex editing and exact downloads
+
+#### Store a payload with Git LFS
+
+On the source authoring page, select the branch base, enter the destination path
+and choose **Create absent file** or **Edit existing file**. For an edit, load
+the existing Git file first. Open **Store a file with Git LFS**, select a local
+file up to 64 MiB and enter a token with this repository's `lfs-write` grant.
+**Upload payload and use verified pointer** hashes the selected bytes with
+SHA-256, uploads them to the native repository's LFS object endpoint, and asks
+that endpoint to verify the stored object. After both requests succeed, the
+editor displays the canonical three-line pointer.
+
+For an interrupted or larger transfer, select **Use resumable upload** before
+choosing **Upload / resume and use verified pointer**. The browser rehashes the
+complete selected file, negotiates native Tus custody, reads the server's durable
+offset, and sends the remaining bytes in chunks of at most 4 MiB. Progress shows
+the exact payload identity, acknowledged bytes and bytes reused from custody.
+The same 64 MiB browser limit applies. Final native SHA-256 and length
+verification must succeed before the pointer enters the editor.
+
+**Cancel LFS upload** leaves the current editor and queued changes intact. The
+server may retain a prefix beyond the last acknowledgement the browser received.
+Enter an LFS write token and explicitly upload the same payload again to resume;
+after a page reload, also reselect the local file and resumable option. Each
+attempt reads and hashes the file again and obtains a fresh server offset. No
+credential, local filename or saved browser counter authorizes a resume. There
+is no automatic retry or fallback to a whole-file upload. See
+[resumable browser uploads](BROWSER_RESUMABLE_LFS_UPLOADS.md) for the precise
+custody, cancellation and test boundaries.
+
+Review the pointer, queue the edit and publish it through the ordinary candidate
+inspection and confirmation flow. The payload may already be stored even if
+verification is interrupted or you discard the Git draft. Selecting the same
+payload again uses its original object identity. The repository token and the
+separate LFS write token are scoped to their respective requests.
+
+Git LFS clients use `.gitattributes` to decide which paths to materialize on
+checkout. If the path is new to LFS, include the appropriate tracking rule in
+the same candidate. For example, `*.bin filter=lfs diff=lfs merge=lfs -text`
+tracks files ending in `.bin`. See the [server setup and grant details](GIT_LFS_BASIC_TRANSFER.md).
+
+#### Edit regular Git blob bytes
 
 The same existing source page can load, create, replace, delete or change the
 executable bit of a binary file. No additional endpoint or privilege is needed.
@@ -348,3 +534,24 @@ this interface increment; they are preserved rather than replaced by the local
 native draft. This increment adds no native code or Rust tests. Rust/Cargo is
 unavailable: native compilation, live HTTP/browser interoperability, full workspace
 and release acceptance remain unverified.
+
+## Draft checkpoint and refresh checks
+
+```sh
+node --test tests/browser/source-draft.test.mjs \
+  tests/browser/source-draft-view.test.mjs \
+  tests/browser/source-draft-merge.test.mjs \
+  tests/browser/source-draft-refresh.test.mjs \
+  tests/browser/source-draft-refresh-view.test.mjs
+```
+
+These suites exercise the production client, byte merger and UI handlers.
+Source fixtures independently construct real SHA-1/SHA-256 blob/tree/commit
+identities while HTTP, DOM and browser file objects remain explicit test doubles.
+The client cases cover complete checkpoint revalidation, pair-level rename
+choices, binary/mode/deletion reconciliation, aggregate result limits, stale
+previews, cancellation and original publication ownership. A refreshed draft
+also traverses the real client preparation/inspection logic, checking the new
+parent, exact patch and staged request before any write is sent. This establishes
+client behavior against the supplied protocol fixtures; it does not execute or
+qualify native authorization, source admission, CAS or a real browser.

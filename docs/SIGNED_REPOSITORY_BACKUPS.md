@@ -54,6 +54,19 @@ fg backup attest backup.fgit backup.approval.json verify-scratch \
   --max-objects 250000 --timeout-secs 1800
 ```
 
+To check external Git LFS payloads before issuing the source approval, append
+`--lfs-archive /private/backup/source.fglf --expected-lfs-sha256 "$LFS_SHA256"`
+to the same command. Supply the companion digest independently. Native preflight
+checks its snapshot identity and every payload against the selected Git pointer
+inventory, including historical pointers. Attestation retains the original two
+file descriptors and rechecks both before key access, before signing and before
+publication under the same deadline. Both named inputs must stay in place and
+retain their file identities through publication. The receipt records the companion's SHA-256,
+byte count, object count and payload bytes under `lfs_companion`, alongside
+`lfs_payloads_verified: true` and `lfs_companion_signed: false`. DSSE v1 signs
+the source archive. Keep the independent LFS digest for later paired verification
+and restore.
+
 The verification instance is a positive signed-SQL integer distinct from the
 archive's original authority-store instance. The declared generation is exact,
 not a lower bound. Every namespace, incarnation, format and generation
@@ -125,6 +138,13 @@ verify/restore adapter carries its independently retained digest through native
 preflight and resumable restore. See [paired LFS backup recovery](PAIRED_LFS_BACKUP_RECOVERY.md)
 for commands, exact trust boundaries, restart binding and partial publication.
 The DSSE v1 statement remains source-only.
+
+For a larger Git or LFS inventory, pass the selected limits to
+`scripts/attest_repository_backup.mjs export-sign`, for example
+`--max-objects 250000 --max-blob-bytes 67108864`. The export and independent
+pre-signing verification both use these limits. The same options work with
+`verify-sign` to approve retained archive files after an interrupted export.
+Use the corresponding limits when verifying or restoring the signed files.
 
 Export with the native `fg backup export` command. Independently review its
 namespace, incarnation, hash format and head-generation receipt. Then:
@@ -221,6 +241,17 @@ positive signed-SQL integers and must differ from the original archive's store
 instance, as enforced by the native engine. The wrapper does not infer the source
 instance. The executable is an explicitly trusted absolute path, never a PATH
 lookup, shell command, Git subprocess or fallback implementation.
+
+For a large repository, all three JavaScript recovery commands
+(`restore_repository_backup_native.mjs`, `select_repository_backup_native.mjs`
+and `recover_repository_backup.mjs`) accept `--max-objects` and
+`--max-blob-bytes` during verification and restore. For example, add
+`--max-objects 250000 --max-blob-bytes 67108864` to restore up to 250,000 Git
+objects with individual blobs up to 64 MiB. The same count ceiling applies
+separately to an optional LFS companion's inventory. Both native passes use
+the selected limits. The count defaults to 100,000 and can be set from 1 to
+1,000,000. The Git blob limit defaults to 32 MiB and can be set from 1 byte
+to 1 TiB. Use `--max-archive-bytes` to set the independent whole-file limit.
 
 The full signature/namespace/incarnation/format/generation policy and streamed
 artifact hash are verified before launching even the native preflight. A fresh

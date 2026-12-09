@@ -20,7 +20,7 @@ const identity = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(val
 const clientType = kind => kind === 'pull_request' ? PullRequestNotificationClient : kind === 'discussion' ? DiscussionNotificationClient : NotificationClient;
 
 export function inboxOperatorOptions(raw) {
-  const keys = ['operation', 'kind', 'href', 'tenant', 'repository', 'tokenFile', 'record',
+  const keys = ['operation', 'kind', 'href', 'tenant', 'repository', 'tokenFile', 'outcomeTokenFile', 'record',
     'number', 'expectedVersion', 'readThrough', 'expectedPrincipal', 'expectedIncarnation',
     'after', 'head', 'limit', 'maxPages', 'maxOutputBytes', 'unreadOnly', 'includeMuted',
     'timeoutMs', 'signal', 'onProgress'];
@@ -35,6 +35,10 @@ export function inboxOperatorOptions(raw) {
   new Client({ href: o.href, timeoutMs: o.timeoutMs }); // Owns HTTPS/loopback and exact per-kind route validation.
   if ((o.signal !== undefined && !(o.signal instanceof AbortSignal)) || typeof o.onProgress !== 'function') fail('inbox_operator_lifetime');
   o.tokenFile = operatorPath(o.tokenFile);
+  if (raw.outcomeTokenFile !== undefined) {
+    if (o.operation !== 'retry') fail('inbox_outcome_reader_requires_retry');
+    o.outcomeTokenFile = operatorPath(raw.outcomeTokenFile);
+  }
   const guarded = raw.expectedPrincipal !== undefined || raw.expectedIncarnation !== undefined;
   if (guarded && (!identity(o.expectedPrincipal) || !identity(o.expectedIncarnation))) fail('inbox_operator_identity_guards_required');
   if (READS.includes(o.operation)) {
@@ -58,7 +62,7 @@ export function inboxOperatorOptions(raw) {
   } else {
     if (['after', 'head', 'limit', 'maxPages', 'maxOutputBytes', 'unreadOnly', 'includeMuted'].some(key => raw[key] !== undefined)) fail('inbox_mutation_read_option');
     o.record = operatorPath(o.record);
-    if (o.record === o.tokenFile) fail('inbox_operator_separate_record');
+    if (o.record === o.tokenFile || o.record === o.outcomeTokenFile) fail('inbox_operator_separate_record');
     if (RECOVERY.includes(o.operation)) {
       if (['number', 'expectedVersion', 'readThrough', 'expectedPrincipal', 'expectedIncarnation'].some(key => raw[key] !== undefined)) fail('inbox_recovery_is_exact');
     } else {
@@ -147,8 +151,9 @@ export async function runInboxOperation(raw) {
   const timer = setTimeout(() => stop.abort(), o.timeoutMs);
   const check = () => { if (signal.aborted) fail('inbox_operator_cancelled_or_deadline'); };
   const progress = phase => { o.onProgress(Object.freeze({ phase })); check(); };
-  const Client = clientType(o.kind), client = new Client({ href: o.href, timeoutMs: o.timeoutMs,
-    fetchImpl: (url, init) => issueOperatorFetch(url, init, signal) });
+  const Client = clientType(o.kind), connection = { href: o.href, timeoutMs: o.timeoutMs,
+    fetchImpl: (url, init) => issueOperatorFetch(url, init, signal) };
+  const client = new Client(connection);
   let state = READS.includes(o.operation) ? 'read_incomplete' : RECOVERY.includes(o.operation) ? 'existing_unknown' : 'not_submitted';
   let path = o.record ?? null, digest = null, bytes;
   const result = (terminal, submitted) => ({ type: 'forge_inbox_operator_result', operation: o.operation, kind: o.kind,
@@ -181,9 +186,18 @@ export async function runInboxOperation(raw) {
       digest = (await saveOperatorRecord(path, bytes, check)).sha256;
       state = 'recorded_unknown'; progress('receipt_saved');
     } else {
-      await client.restoreReceipt(restoreRecord(bytes, o)); check();
-      const outcome = await client.recover();
-      if (outcome.terminal || o.operation === 'status') return result(outcome, false);
+      const receipt = restoreRecord(bytes, o);
+      if (o.operation === 'status') return result(await client.lookupNotificationReceipt(receipt), false);
+      await client.restoreReceipt(receipt); check();
+      let outcome;
+      if (o.outcomeTokenFile) {
+        const reader = new Client(connection);
+        try {
+          await connectIssueToken(reader, { tokenFile: o.outcomeTokenFile }, check);
+          outcome = await reader.lookupNotificationReceipt(receipt);
+        } finally { reader.disconnect(); }
+      } else outcome = await client.recover();
+      if (outcome.terminal) return result(outcome, false);
       progress('recovery_observed');
     }
     const synchronized = await readSynchronizedOperatorRecord(path, MAX_RECORD, check);

@@ -103,10 +103,19 @@ native PR writer in a private JSON file:
 }
 ```
 
-Destination numbers are consecutive in selected source-number order. The starting
-number is a canonical decimal string through the full native u64 range. Overflow
-refuses preparation. No collision search, automatic renumbering or actor-derived
-credential is used. The namespace is explicit, consists of nonempty ASCII
+With `number_start`, the importer assigns consecutive destination numbers in
+source-number order. To keep GitHub PR numbers, replace the `number_start` field
+with `"numbering": "source"`. For example, PRs #47 and #92 then open at #47
+and #92. This also preserves gaps occupied by issues in the original GitHub
+repository. To shift both numbers by the same amount, add `"number_offset": "1000"`.
+The same PRs then open at #1047 and #1092.
+
+`number_offset` defaults to `"0"` in source mode. Both the offset and the
+consecutive starting number use canonical decimal strings. Preparation checks
+every destination number against the native positive u64 range. An occupied
+number stops execution at the original open request.
+
+The namespace is explicit, consists of nonempty ASCII
 letter/digit/underscore/hyphen components, and ends in `/`. Each source PR gets
 separate `<namespace>pr-N/head` and `<namespace>pr-N/base` branches at its unchanged
 SHA-1 tips. Fork labels are retained as provenance, never converted into implicit
@@ -162,6 +171,52 @@ For bounded offline preparation across invocations, use the existing CLI's
 request identities and publish the same ordinary import format when complete.
 Keep the preparation pin distinct from the resulting import-plan pin; these
 phases never execute the sender or provision branches.
+
+### Keep open PRs on an existing integration branch
+
+To continue reviewing and merging open PRs after a migration, add an
+`open_targets` map to the destination selection. This example maps GitHub
+PRs targeting `main` to the existing `trunk` branch on the destination.
+
+```json
+"open_targets": [
+  { "ref": "refs/heads/main", "destination": "refs/heads/trunk" }
+]
+```
+
+Supply one mapping for each base branch used by an open PR. The native PR
+opens only while the mapped branch points at the captured base commit.
+Branch bootstrap still creates the isolated head for each PR, including fork
+PRs. Closed and previously merged PRs retain their historical head and base
+branches. Omitting the map retains the original snapshot-only behavior.
+
+`inspect` reports all required refs and lists the existing targets in
+`existing_target_refs`. The `requirements` command includes only private
+snapshot branches in its create-only bootstrap file. It reports the existing
+targets and their exact commits separately. Preparation refuses an unmapped
+open PR, a target overlapping the private namespace, or two open PRs that
+require different commits at one destination branch. Repository-wide
+preparation checks this across batches before generating request keys.
+If a target moves after preparation, the native open request is refused.
+The migration leaves the integration branch at its current tip.
+
+### Continue updating a same-repository PR branch
+
+When the destination already contains the source branches, add
+`"open_heads": "same-repository"` to the selection. Open PRs whose head
+repository matches the captured repository by numeric ID and name retain the
+original `refs/heads/<branch>` and its exact commit. Subsequent pushes and PR
+updates can use this branch. Fork heads, deleted source repositories and
+closed PRs keep their isolated snapshot refs. The option works independently
+of `open_targets`.
+
+`inspect` and `requirements` list these prerequisites in `existing_head_refs`.
+If all selected heads and bases already belong to existing branches,
+`requirements` returns `bootstrap_required: false` and `selection_path: null`.
+In that case it creates no bootstrap file. Omit `--principal` and `--out` for this read. A supplied output path is left untouched. Supply both flags whenever the plan calls for branch creation. Import the Git history and establish
+the listed exact branch tips before submitting the ordinary PR requests.
+A branch shared by several heads or bases must have one consistent commit
+across the selected repository migration.
 
 ### Provision the required historical branches
 

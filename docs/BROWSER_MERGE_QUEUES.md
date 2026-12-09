@@ -66,8 +66,7 @@ command, including its method-specific route. It then
 uploads those exact bytes to `pulls/{number}/inspect`, using raw reference hex
 alternatives throughout. Neither request carries a publication key or creates
 a transaction. Conflicts and already-up-to-date results produce no candidate;
-there is no prefix batching, partial candidate, conflict-resolution fallback,
-or automatic publication.
+the single-head operation always uses the first PR.
 
 The complete native inspection must bind the same PR/policy/ref/tip subject,
 bundle SHA-256 and candidate identity. The browser also checks the native Git
@@ -75,9 +74,13 @@ commit-body hash, the selected method's parent shape, direct target-to-candidate
 comparison, every changed path, and every text-hunk span. A squash candidate
 must have exactly the target parent; a merge commit must have the ordered target
 and source parents. A different method or parent shape cannot substitute for the
-selected candidate. A later inspection
-snapshot is allowed when that exact subject remains unchanged; it never
-refreshes the original queue guards. The page displays every returned changed
+selected candidate. When inspection advances to a later repository snapshot,
+the browser reads the queue at that exact snapshot and checks the original
+queue version, target branch and first entry again. Rebase preparation sends the
+queue version and repository incarnation to the queue endpoint, which selects
+the head PR and replays its commits at one snapshot.
+Unrelated repository writes can proceed. A changed queue requires a fresh
+selection before the candidate can be exported or staged. The page displays every returned changed
 path and hunk using literal text. Binary changes retain exact object identities
 and sizes; the native report excludes their object bodies.
 
@@ -108,6 +111,40 @@ invalidate the inspected candidate; they cannot rewrite an already staged or
 dispatched command. No uninspected candidate can be staged through the ordinary
 queue management method.
 
+## Continue after a target move
+
+Load the latest queue and select **Refresh target for PR** on its first entry.
+Enter the expected policy epoch and choose **Read target and prepare PR refresh**.
+The browser reads the open PR and the target branch at the selected snapshot
+using their exact byte names. The prepared form retains the original PR title
+and body, source and target names, source tip, old and live target tips, queue
+and PR versions, and policy epoch. Preparation requires queue-read, PR-read and
+source read access. Inspect the two target IDs, save the private recovery receipt
+and confirm before sending. The server requires both queue-write and PR-write
+grants on the same credential.
+
+A committed refresh advances the PR version by one. Load the queue again and
+prepare the next landing against the new subject. If the reply is interrupted,
+import the saved receipt and look up or retry the original request. Recovery
+retains the complete original title and body and needs no new branch or PR read.
+[Native refresh semantics](NATIVE_HTTP_QUEUES.md#refresh-the-next-queue-head-after-a-target-move)
+
+## Test an ordered prefix
+
+Select a queue and choose **Test an ordered prefix of this queue**. Enter the
+number of PRs, expected policy epoch and commit parameters. The browser reads
+each of the first 1–16 PRs at the displayed queue snapshot. The original
+sources, target and recorded tips must agree across these reads.
+
+**Prepare ordered prefix** submits those guards to the native prefix endpoint.
+Each projected merge uses its predecessor as its first parent. The browser
+checks the ordered subjects, projected parents, final commit and tree, bundle
+length and SHA-256. A complete preview offers the bundle (up to 16 MiB) and a
+JSON report for download. A stopped preview identifies the first unfinished
+PR and lists any conflict paths. Draft edits and disconnect clear the preview.
+Queue-head landing uses its separate candidate inspection and publication flow.
+[Native protocol](NATIVE_HTTP_QUEUE_PREFIX_PREPARATION.md)
+
 ## Save, send and recover
 
 Preparing a change performs no mutation. Review its exact coordinates, save its
@@ -120,7 +157,7 @@ and original key. It
 contains no bearer token. Protect it as private repository data. Restoring a
 receipt validates its commitment and does not dispatch work.
 
-Existing management/fast-forward receipts retain the
+Target-refresh receipts allow up to 512 KiB for escaped PR body text. Existing management/fast-forward receipts retain the
 `frankengit-queue-retry-v1` format and 256 KiB limit. Candidate landings use
 `frankengit-queue-candidate-retry-v1` with a 24 MiB limit, including the exact
 original method-specific landing action, landing form and base64 bundle.

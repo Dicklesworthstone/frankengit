@@ -41,15 +41,6 @@ for fmt in sha1 sha256; do
   fge_assert_eq "$(printf 'MAINT-E2E-%03d' "$idx")" True "$(field "$fmt" gc_reclaimed)" \
     "$fmt: fg gc dry-run + --apply reclaimed planted orphans, staging, and superseded caches"
   idx=$((idx + 1))
-  fge_assert_eq "$(printf 'MAINT-E2E-%03d' "$idx")" True "$(field "$fmt" gc_grace_matured)" \
-    "$fmt: fg gc --grace-generations 1 persisted tombstones across processes and matured after head advance"
-  idx=$((idx + 1))
-  fge_assert_eq "$(printf 'MAINT-E2E-%03d' "$idx")" True "$(field "$fmt" staging_lease_protected)" \
-    "$fmt: fg gc preserved cross-process flocked staging file until release, then reclaimed it"
-  idx=$((idx + 1))
-  fge_assert_eq "$(printf 'MAINT-E2E-%03d' "$idx")" True "$(field "$fmt" stale_maint_reclaimed)" \
-    "$fmt: fg gc reclaimed obsolete .rq and superseded compaction artifacts while preserving live ones"
-  idx=$((idx + 1))
   fge_assert_eq "$(printf 'MAINT-E2E-%03d' "$idx")" True "$(field "$fmt" scrub_detected_faults)" \
     "$fmt: fg scrub detected planted on-disk bit-flip and physical deletion"
   idx=$((idx + 1))

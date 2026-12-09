@@ -68,6 +68,8 @@ mod bounded_receive_intake;
 mod capsule_history;
 mod closure_selection;
 mod evidence_staging;
+mod object_publication;
+pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
 mod outcome_collection;
 pub mod source_retrieval;
@@ -116,8 +118,8 @@ pub use treefs_workspace::{
     PreparedPullRequestRebaseBundle, PreparedRebaseBundle, RebasePreparationRefusal,
 };
 pub use treefs_workspace::{
-    PreparedQueueHeadBundle, PreparedQueuePrefixBundle, QueuePrefixEntry, QueueRead,
-    QueueReadRefusal,
+    PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle, PreparedQueuePrefixBundle,
+    QueuePrefixEntry, QueueRead, QueueReadRefusal,
 };
 pub use treefs_workspace::{
     PullRequestCheckEvidence, PullRequestChecksPage, PullRequestChecksReadRefusal,
@@ -213,6 +215,7 @@ mod loose_import;
 mod merge_delivery;
 mod node_lanes;
 mod pack_spool;
+mod request_drain;
 pub mod smart_http;
 /// HTTP `search-initial`/`context-initial` for an in-process host (see the fn).
 pub use smart_http::{source_agent_context_json, source_index_json, source_retrieval_json};
@@ -512,6 +515,10 @@ impl UploadPackRepository for AdmissionUploadPackRepository {
 
     fn is_common(&self, oid: AnyGitOid) -> bool {
         self.contains_want(oid)
+    }
+
+    fn negotiation_history_edges(&self, oid: AnyGitOid) -> Option<&[(AnyGitOid, ObjectType)]> {
+        self.shallow_proof.as_ref()?.history_edges(oid)
     }
 
     fn negotiation_checkpoint(&self) -> Result<(), WireError> {
@@ -877,28 +884,6 @@ pub struct DurableAdmissionMaterializer {
     /// Service children share only a verified closure prefix; their exact
     /// admission snapshots above remain independent.
     closure_cache: Option<Arc<closure_selection::AdmissionClosureCache>>,
-}
-
-impl DurableAdmissionMaterializer {
-    /// Non-authoritative derived-cache lookup for exact-head accelerator cross-checking.
-    ///
-    /// Returns `Some(is_present)` only when this materializer already caches a
-    /// verified admission snapshot for `head`; returns `None` if uncached or on
-    /// a different head. Callers MUST still evaluate exact authority reachability
-    /// and treat any disagreement as fail-closed refusal.
-    #[must_use]
-    pub(crate) fn cached_derived_closure_contains(
-        &self,
-        head: RepositoryAuthorityHeadId,
-        oid: GitOid,
-    ) -> Option<bool> {
-        let guard = self.materialized.read().ok()?;
-        let state = guard.as_ref()?;
-        if state.basis.id() != head {
-            return None;
-        }
-        Some(state.selected_closure.closure().objects().contains(&oid))
-    }
 }
 
 /// An [`AdmissionEvidence`] provider whose roots have been read from the
@@ -2749,6 +2734,9 @@ struct AsyncMaterializedBasis {
 #[derive(Debug)]
 pub struct DurableAsyncAdmissionProjection<'materializer> {
     materializer: &'materializer DurableAdmissionMaterializer,
+    /// Shared native publication custody survives preparation, every CAS/replan
+    /// and outcome resolution. GC cannot unlink additions in this interval.
+    object_publication: Option<object_publication::PublicationCustody<'materializer>>,
     outcome_checkpoint_fabric: Option<&'materializer LocalFilesystemFabric>,
     context: AdmissionContext,
     authentication: Option<AdmissionAuthentication>,
@@ -2780,6 +2768,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
     ) -> Self {
         Self {
             materializer,
+            object_publication: None,
             outcome_checkpoint_fabric: None,
             context,
             authentication: None,
@@ -2984,6 +2973,13 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 .staging
                 .publish(publication.fabric, &mut || !is_cancelled())
                 .map_err(|error| AsyncProjectionFailure::Unavailable(publication_refusal(error)))?;
+        }
+        if let Some(custody) = &self.object_publication {
+            custody
+                .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
+                .map_err(|error| {
+                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                })?;
         }
         // Stage the opaque preparation's exact evidence, ref state and closure
         // together where the existing immutable batch envelope permits. No
@@ -3410,6 +3406,17 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             &is_cancelled,
         )
         .await?;
+        if let Some(custody) = &self.object_publication {
+            custody
+                .verify_additions(
+                    prepared.closure.objects(),
+                    Some(&resolved.selected_closure),
+                    &mut || !is_cancelled(),
+                )
+                .map_err(|error| {
+                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                })?;
+        }
         self.materializer
             .stage_evidence_bodies_in(authority, cx, &prepared.evidence, &is_cancelled)
             .await
@@ -5148,6 +5155,8 @@ pub enum NodeRefusal {
     ResourceContainment,
     /// Failed workspace drain retains the node so its lease/worker can recover.
     WorkspaceShutdownBlocked(Box<WorkspaceShutdownBlocked>),
+    /// Failed authority close retains the node and publication custody for retry.
+    AuthorityShutdownBlocked(Box<AuthorityShutdownBlocked>),
     /// The node root did not quiesce within its bounded shutdown interval.
     RuntimeContainment,
     /// A publication's basis did not bind the store-authenticated current head.
@@ -5225,6 +5234,11 @@ impl Display for NodeRefusal {
                 "workspace shutdown blocked; node retained: {}",
                 blocked.cause()
             ),
+            Self::AuthorityShutdownBlocked(blocked) => write!(
+                formatter,
+                "authority shutdown blocked; node retained: {}",
+                blocked.cause()
+            ),
             Self::RuntimeContainment => {
                 formatter.write_str("node runtime did not reach quiescence during shutdown")
             }
@@ -5248,6 +5262,7 @@ impl Error for NodeRefusal {
             Self::Fabric(error) => Some(error.as_ref()),
             Self::Resource(error) => Some(error.as_ref()),
             Self::WorkspaceShutdownBlocked(blocked) => Some(blocked.cause()),
+            Self::AuthorityShutdownBlocked(blocked) => Some(blocked.cause()),
             Self::Identity(error) => Some(error.as_ref()),
             Self::EmptyStorageRoot
             | Self::InvalidWorkerCount
@@ -9215,6 +9230,9 @@ pub struct OneNode {
     /// semantics, where the honest recovery is unclear.
     readiness: CellReadiness,
     authority: FsqliteAuthorityStore,
+    /// One shared lease covers every abandoned operation until the authority
+    /// worker has drained; repeated abandonment cannot accumulate descriptors.
+    pending_object_publication: Mutex<Option<object_publication::ObjectPublicationLease>>,
     admission_materializer: DurableAdmissionMaterializer,
     head_key: HeadKey,
     fabric: LocalFilesystemFabric,
@@ -9710,6 +9728,7 @@ impl OneNode {
             atp_transfer_cache: atp_transfer::NodeAtpTransferCache::default(),
             index_pins,
             authority,
+            pending_object_publication: Mutex::new(None),
             admission_materializer: DurableAdmissionMaterializer::with_closure_cache(
                 admission_cache_scope,
                 Arc::clone(&config.admission_closure_cache),
@@ -10263,9 +10282,12 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
     ) -> Result<HeadRead, NodeRefusal> {
-        AsyncAuthorityStore::read_head(&self.authority, request.authority(), &self.head_key)
-            .await
-            .map_err(authority_failure_refusal)
+        let result =
+            AsyncAuthorityStore::read_head(&self.authority, request.authority(), &self.head_key)
+                .await
+                .map_err(authority_failure_refusal);
+        self.retire_finalized_object_publication();
+        result
     }
 
     /// Reads the current authority-selected head with a fresh bounded context.
@@ -10391,14 +10413,16 @@ impl OneNode {
         let is_cancelled = || !is_live() || catch_up.checkpoint().is_err();
         // Pin the materializer's frame at its existing child-request boundary.
         // The child context and liveness predicate stay borrowed to completion.
-        Box::pin(self.admission_materializer.materialize_current_in(
+        let result = Box::pin(self.admission_materializer.materialize_current_in(
             &self.authority,
             &catch_up,
             &self.head_key,
             self.repository_id,
             &is_cancelled,
         ))
-        .await
+        .await;
+        self.retire_finalized_object_publication();
+        result
     }
 
     /// Materializes canonical admission state with a fresh bounded context.
@@ -10577,11 +10601,12 @@ impl OneNode {
                 RefusalCode::EvidenceInvalid,
             ));
         }
-        Ok(
+        let mut projection =
             DurableAsyncAdmissionProjection::new(&self.admission_materializer, context.clone())
                 .with_authentication(AdmissionAuthentication::OperatorAssertion)
-                .with_outcome_checkpoint_fabric(&self.outcome_checkpoint_fabric),
-        )
+                .with_outcome_checkpoint_fabric(&self.outcome_checkpoint_fabric);
+        projection.object_publication = Some(self.object_publication_custody()?);
+        Ok(projection)
     }
 
     /// Admits one verified receive-pack session through the node-owned durable
@@ -12618,6 +12643,9 @@ impl OneNode {
         {
             return Err(NodeRefusal::RepositoryMismatch);
         }
+        let publication_lease = self
+            .try_object_publication_custody()
+            .map_err(object_publication::ObjectPublicationFenceRefusal::into_node_refusal)?;
         let authenticated = self.authenticate_authority_head_in(request).await?;
         let receipt = authenticated.receipt();
         let current_body: RepositoryAuthorityHeadBody =
@@ -12640,6 +12668,13 @@ impl OneNode {
         if !bound {
             return Err(NodeRefusal::PublicationBasisUnbound);
         }
+        self.verify_publication_objects_in(
+            request,
+            publication,
+            &authenticated,
+            &publication_lease,
+        )
+        .await?;
         publish_async(
             &self.authority,
             request.authority(),
@@ -12696,7 +12731,7 @@ impl OneNode {
     }
 
     fn shutdown_with_workspace_context(
-        mut self,
+        self,
         request: NodeRequestContext,
     ) -> Result<(), NodeRefusal> {
         if let Err(cause) = self
@@ -12708,9 +12743,15 @@ impl OneNode {
             )));
         }
         let shutdown_cx = self.authority_context();
-        self.runtime
-            .block_on(self.authority.close(&shutdown_cx))
-            .map_err(authority_engine_refusal)?;
+        self.shutdown_authority_in(shutdown_cx)
+    }
+
+    fn shutdown_authority_in(mut self, shutdown_cx: FsqliteCx) -> Result<(), NodeRefusal> {
+        if let Err(cause) = self.runtime.block_on(self.authority.close(&shutdown_cx)) {
+            return Err(NodeRefusal::AuthorityShutdownBlocked(Box::new(
+                AuthorityShutdownBlocked::new(self, authority_engine_refusal(cause)),
+            )));
+        }
         if self.runtime.join_root(SHUTDOWN_TIMEOUT) {
             Ok(())
         } else {
@@ -12792,6 +12833,9 @@ impl OneNode {
         object_type: ObjectType,
         body: Vec<u8>,
     ) -> Result<StoredObject, NodeRefusal> {
+        let _placement_lease = self
+            .try_object_publication_lease()
+            .map_err(object_publication::ObjectPublicationFenceRefusal::into_node_refusal)?;
         self.put_git_object_through(&self.fabric, object_type, body)
     }
 
@@ -15716,6 +15760,7 @@ mod tests {
                 RefusalCode::ExpectedOldRefMismatch,
             ))
             .expect("the production projection stages canonical refusal evidence");
+        drop(async_projection);
         let expected_refusal = RefusalEvidenceBodies::derive_with_authentication(
             &context,
             materialized.basis(),

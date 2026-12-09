@@ -59,7 +59,7 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     }
     await output(stdout, result);
     const current = result.last ?? result;
-    if (current.batches?.some(batch => batch.unknown || batch.prepared)) return 3;
+    if (current.limit_reached || current.batches?.some(batch => batch.unknown || batch.prepared)) return 3;
     if (result.refused || current.refused || current.suppressed_historical_requests?.some(row => row.outcome === 'refused') ||
         (operation === 'status' && current.batches.some(batch => batch.refused))) return 1;
     return 0;

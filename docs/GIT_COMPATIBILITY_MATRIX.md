@@ -98,10 +98,12 @@ connection framing selected a pack after the first batch even when every
 have was unknown, ending negotiation before a later batch could identify
 common history.
 
-Automatic readiness requires every exact wanted tip to be independently
-common in the authorized view, with no shallow/deepen controls or
-`wait-for-done`. This conservative rule reuses the existing HTTP behavior;
-the native interface does not supply upstream Git's broader ancestry proof.
+Automatic readiness requires a common have for every want. A native view can
+prove this with an exact match or through the parent history of a visible
+commit, including commits selected by annotated tags. The wire machine
+checks the client's have against the same repository view that supplies ACKs.
+Its 8,192-edge bound applies across the batch. Exhausting the bound leaves the
+round open, as do shallow/deepen controls and `wait-for-done`.
 Initial clones without haves and explicit `done` requests retain their direct
 pack handoff. Each continued command resets its wants, haves, ref requests,
 filters and options while preserving the connection decoder and deadline.

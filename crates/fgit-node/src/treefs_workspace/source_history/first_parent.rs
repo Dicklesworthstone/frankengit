@@ -9,6 +9,11 @@ use fgit_forge::history::first_parent::{
     FirstParentOptions, FirstParentPage, first_parent_history,
 };
 
+use fgit_forge::history::first_parent::message::{
+    FirstParentMessageOptions, FirstParentMessagePage, first_parent_message_history,
+};
+use fgit_types::GitOid;
+
 impl OneNode {
     /// Read a bounded recent first-parent page from one visible reference.
     ///
@@ -25,6 +30,50 @@ impl OneNode {
         expected_head: Option<RepositoryAuthorityHeadId>,
         options: &FirstParentOptions,
     ) -> Result<(RepositoryAuthorityHeadId, FirstParentPage), NodeHistoryRefusal> {
+        self.with_first_parent_source_in(
+            request,
+            reference,
+            visibility,
+            expected_head,
+            options,
+            |source, tip| {
+                first_parent_history(source, self.object_format, tip, options.log_options())
+            },
+        )
+        .await
+    }
+
+    /// Search verified native commit messages from the visible tip through
+    /// its first parents, stopping at the requested match count or root.
+    pub async fn read_first_parent_message_history_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        options: &FirstParentMessageOptions,
+    ) -> Result<(RepositoryAuthorityHeadId, FirstParentMessagePage), NodeHistoryRefusal> {
+        options.validate().map_err(failed)?;
+        self.with_first_parent_source_in(
+            request,
+            reference,
+            visibility,
+            expected_head,
+            &options.prefix_options(),
+            |source, tip| first_parent_message_history(source, self.object_format, tip, options),
+        )
+        .await
+    }
+
+    async fn with_first_parent_source_in<T>(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        options: &FirstParentOptions,
+        operation: impl FnOnce(&SelectedSource<'_>, GitOid) -> Result<T, HistoryError>,
+    ) -> Result<(RepositoryAuthorityHeadId, T), NodeHistoryRefusal> {
         options.validate().map_err(failed)?;
         let mut pinned_head = expected_head;
         if let Some(cursor) = &options.cursor {
@@ -71,7 +120,7 @@ impl OneNode {
                     read_bytes: Cell::new(0),
                     budget_failed: Cell::new(false),
                 };
-                first_parent_history(&bounded, self.object_format, tip, options.log_options())
+                operation(&bounded, tip)
             },
         )
         .await

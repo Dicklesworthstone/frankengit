@@ -465,6 +465,7 @@ fn named_deadline_expired_operations_surface_cancellation_not_integrity_refusals
             ))
             .expect("permitted twin: live receive projection snapshot succeeds");
         assert!(live_snapshot.refs.is_empty());
+        drop(projection);
 
         // 3. Review-protection admission (initial_commit / protection) under expired deadline + live twin
         let command = fgit_forge::event::protection::ProtectionCommand {

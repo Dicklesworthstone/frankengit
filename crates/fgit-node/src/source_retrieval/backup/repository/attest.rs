@@ -29,6 +29,7 @@ pub(super) const USAGE: &str =
          --tenant-id <hex> --repository-id <hex> --incarnation-id <hex>
          --object-format sha1|sha256 --head-generation <positive-u64>
          [--expires-at YYYY-MM-DDTHH:MM:SSZ]
+         [--lfs-archive <companion-file> --expected-lfs-sha256 <64-lowercase-hex>]
          [--max-archive-bytes <1..1099511627776>] [--max-blob-bytes <1..1099511627776>]
          [--max-objects <1..1000000>] [--timeout-secs <1..86400>]
 
@@ -37,6 +38,9 @@ portable authority, exact selected inventory and complete graph before signing.
 The explicit namespace, incarnation, format and exact generation must match the
 native result. No private key is read before verification and scratch cleanup.
 The same opened archive is rechecked through exact EOF immediately before signing.
+With an independently pinned LFS companion, both files must match the same native
+snapshot and pointer inventory. Both are rechecked before key access and publication.
+The receipt records the companion evidence separately. DSSE v1 signs the source.
 One original deadline and all independent resource budgets cover every phase.
 
 The detached DSSE approval uses the existing repository-backup-approval-v1 format
@@ -65,6 +69,7 @@ pub(super) struct Options {
     pub output: PathBuf,
     pub scratch: PathBuf,
     pub private_key: PathBuf,
+    pub lfs: Option<super::LfsInput>,
     pub expected: [u8; 32],
     pub instance: StoreInstanceId,
     pub declarations: Declarations,
@@ -72,7 +77,7 @@ pub(super) struct Options {
 }
 
 pub(super) fn parse(args: &[String]) -> Result<Options, String> {
-    if !(21..=31).contains(&args.len())
+    if !(21..=35).contains(&args.len())
         || args[0] != "attest"
         || args
             .iter()
@@ -83,6 +88,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         return Err(USAGE.into());
     }
     let (mut trusted, mut private_key, mut expected, mut instance) = (false, None, None, None);
+    let mut lfs = super::LfsInputFlags::default();
     let mut declarations = DeclarationFlags::default();
     let mut profile = ProfileFlags::default();
     let mut cursor = 4;
@@ -123,6 +129,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             "--max-archive-bytes" | "--max-blob-bytes" | "--max-objects" | "--timeout-secs" => {
                 profile.set(flag, value)?
             }
+            _ if super::LfsInputFlags::accepts(flag) => lfs.set(flag, value)?,
             _ if DeclarationFlags::accepts(flag) => declarations.set(flag, value)?,
             _ => {
                 return Err(format!(
@@ -146,6 +153,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         private_key: private_key.ok_or("attestation requires --private-key")?,
         expected: expected.ok_or("attestation requires independently trusted --expected-sha256")?,
         instance: instance.ok_or("attestation requires --verification-instance")?,
+        lfs: lfs.finish()?,
         declarations: declarations.finish()?,
         profile: profile.finish(),
     })
@@ -198,6 +206,11 @@ fn execute_with_checkpoints(
     options.declarations.check_current(deadline)?;
     filesystem::destination_preflight(&options.output)?;
     require_absent(&options.scratch)?;
+    let pair = options
+        .lfs
+        .as_ref()
+        .map(|lfs| filesystem::InputPair::capture(&options.input, &lfs.path))
+        .transpose()?;
     let archive = PinnedArchive::open(
         &options.input,
         options.expected,
@@ -206,6 +219,7 @@ fn execute_with_checkpoints(
     )?;
     let mut verified = verify_pinned_in(
         archive,
+        options.lfs.clone(),
         &options.scratch,
         options.instance,
         options.profile,
@@ -217,10 +231,18 @@ fn execute_with_checkpoints(
     let mut staged = filesystem::Stage::reserve(&options.output, deadline)?;
     let result = (|| {
         options.declarations.check_current(deadline)?;
+        if let Some(pair) = &pair {
+            verified.recheck(deadline)?;
+            pair.check()?;
+            options.declarations.check_current(deadline)?;
+        }
         let key = filesystem::read_private_key(&options.private_key, staged.owner(), deadline)?;
         checkpoint(Stage::KeyRead)?;
         verified.recheck(deadline)?;
         checkpoint(Stage::ContentRechecked)?;
+        if let Some(pair) = &pair {
+            pair.check()?;
+        }
         let issued = issuer::issue(
             &options.declarations,
             verified.header(),
@@ -232,8 +254,16 @@ fn execute_with_checkpoints(
         drop(key);
         staged.write_verified(issued.bytes(), deadline)?;
         checkpoint(Stage::EnvelopeStaged)?;
+        if pair.is_some() {
+            verified.recheck(deadline)?;
+        }
         checkpoint(Stage::BeforePublication)?;
-        staged.publish(|| issued.check_current())?;
+        staged.publish(|| {
+            if let Some(pair) = &pair {
+                pair.check()?;
+            }
+            issued.check_current()
+        })?;
         checkpoint(Stage::Published)?;
         Ok(receipt(options, &verified, &issued))
     })();
@@ -258,7 +288,7 @@ fn receipt(
                 "\"sha256\":{},\"archive_bytes\":{},\"objects\":{},\"references\":{},\"payload_bytes\":{},",
                 "\"verification_instance\":{},\"approval_file\":{},\"trusted_key_id\":{},\"statement\":{},",
                 "\"newest_checkpoint_verified\":false,\"complete_capsule_verified\":false,",
-                "\"external_artifacts_verified\":false,\"destination_authority_published\":false,\"routing_published\":false}}"
+                "\"external_artifacts_verified\":false,\"destination_authority_published\":false,\"routing_published\":false{}}}"
             ),
             quote(&hex(&verified.seal().digest)),
             verified.seal().bytes,
@@ -268,7 +298,13 @@ fn receipt(
             options.instance.raw(),
             quote(&options.output.display().to_string()),
             quote(issued.trusted_key_id()),
-            issued.statement_json()
+            issued.statement_json(),
+            verified
+                .lfs_receipt()
+                .map_or_else(String::new, |receipt| format!(
+                    "{},\"lfs_payloads_verified\":true,\"lfs_companion_signed\":false",
+                    receipt.fields()
+                ))
         ),
     }
 }

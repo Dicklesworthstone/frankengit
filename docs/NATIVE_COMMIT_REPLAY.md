@@ -1,5 +1,9 @@
 # Native cherry-pick and revert preparation
 
+For explicit exact file-move handling in preparation and conflict resolution,
+see [Native rename-aware replay](NATIVE_RENAME_REPLAY.md). Omitted selection
+preserves the existing path merge behavior and response bytes.
+
 `fg cherry-pick prepare` and `fg revert prepare` construct one reviewable native
 commit from an exact historical change. They reuse the existing path-based
 merge planner, verified object reader, single-parent candidate validator,
@@ -70,7 +74,7 @@ Invalid mainlines fail before a candidate is emitted.
 
 ## Conflicts, no-change results, and metadata
 
-The existing path-v1 planner recursively combines directory and regular-file
+The default path merge planner recursively combines directory and regular-file
 changes and preserves native modes and unchanged objects. Its binary,
 modify/delete, type, mode, opaque-entry, and attribute-dependent conflicts stay
 explicit. It never invokes a merge driver or silently inserts/strips conflict
@@ -197,7 +201,7 @@ one traversal order fits another. Unvisited ancestry is not validated merely
 to establish a complete history count.
 
 This is one-commit path-v1 replay, not a complete Git sequencer or rebase engine.
-It does not implement ranges, continue/abort state, automatic rename/copy
+It does not implement ranges, continue/abort state, similarity/copy
 inference, custom drivers, attribute interpretation, or automatic conflict
 resolution. Explicit replay conflicts are handled by `fg cherry-pick resolve`
 and `fg revert resolve`, using the same path planner and target-only bundle

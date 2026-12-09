@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { runInboxOperation, inboxOperatorOptions } from '../../scripts/lib/forge-inbox-operator.mjs';
 import { inboxArguments, runInboxCommand } from '../../scripts/forge_inbox.mjs';
 import { operatorJson } from '../../scripts/lib/forge-operator-io.mjs';
-import { fixture, mutations, reads, command, flags, guards, principal, incarnation, token, versionField } from './inbox-peer.mjs';
+import { fixture, mutations, reads, command, flags, guards, principal, incarnation, token, outcomeToken, versionField } from './inbox-peer.mjs';
 
 const interrupted = ({ phase }) => { if (phase === 'receipt_saved') throw Error('simulated interruption before dispatch'); };
 const originalBytes = f => readFile(f.options().record);
@@ -240,6 +240,63 @@ test('changed authenticated recipient or repository incarnation cannot recover o
   assert.equal(mutations(f).length, 0);
   assert.equal((await runInboxOperation(f.options('retry'))).result.outcome, 'committed');
 });
+
+for (const kind of kinds) {
+  test(`${kind}: status recovers a lost reply with a rotated outcomes-only credential`, async t => {
+    const f = await fixture(t);
+    f.mode = 'lost-reply';
+    await assert.rejects(runInboxOperation(f.options('subscribe', kind)));
+    const original = await originalBytes(f), key = mutations(f)[0].key;
+    f.mode = null;
+    await writeFile(f.tokenFile, outcomeToken);
+    const start = f.calls.length;
+    const reply = await command(flags(f, 'status', kind)).done;
+    assert.equal(reply.code, 0, reply.stderr);
+    assert.equal(JSON.parse(reply.stdout).mutation_submitted, false);
+    assert.deepEqual(f.calls.slice(start).map(call => [call.path, call.key, call.body, call.authorization]),
+      [['/repo/api/v1/outcomes', key, '', `Bearer ${outcomeToken}`]]);
+    for (const field of ['principal', 'incarnation']) {
+      const saved = f[field]; f[field] = 'ff'.repeat(16);
+      await assert.rejects(runInboxOperation(f.options('status', kind)), /identity changed/);
+      f[field] = saved;
+    }
+    const beforeRetry = f.calls.length;
+    await assert.rejects(runInboxOperation(f.options('retry', kind)), /credential/);
+    assert.equal(f.calls.length, beforeRetry);
+    assert.deepEqual(await originalBytes(f), original);
+    assert.equal(mutations(f).length, 1);
+  });
+}
+
+for (const kind of kinds) {
+  test(`${kind}: retry with separate grants reads the original key before sending as its writer`, async t => {
+    const f = await fixture(t);
+    await assert.rejects(runInboxOperation({ ...f.options('subscribe', kind), onProgress: interrupted }));
+    const record = await originalBytes(f);
+    const key = JSON.parse(record).receipt.request.key;
+    const readerFile = join(f.root, 'outcome-reader');
+    await writeFile(readerFile, outcomeToken, { mode: 0o600 });
+    f.mode = 'separate-grants';
+    await assert.rejects(runInboxOperation(f.options('retry', kind)), e => e.status === 403);
+    const retry = [...flags(f, 'retry', kind), '--outcome-token-file', readerFile];
+    const savedPrincipal = f.principal; f.principal = 'ee'.repeat(16);
+    assert.equal((await command(retry).done).code, 2);
+    assert.equal(mutations(f).length, 0);
+    f.principal = savedPrincipal;
+    const begin = f.calls.length;
+    for (const submitted of [true, false]) {
+      const result = await command(retry).done;
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).mutation_submitted, submitted);
+    }
+    const calls = f.calls.slice(begin);
+    assert.deepEqual(calls.map(c => c.authorization), [outcomeToken, token, outcomeToken].map(t => `Bearer ${t}`));
+    assert.deepEqual(calls.map(c => c.key), [key, key, key]);
+    assert.deepEqual(calls.map(c => c.body), ['', JSON.parse(record).receipt.request.body, '']);
+    assert.deepEqual(await originalBytes(f), record);
+    assert.equal(mutations(f).length, 1);
+  });
+}
 
 test('record scope, credential and committed request bytes are checked before any recovery HTTP', async t => {
   const f = await fixture(t); await runInboxOperation(f.options());

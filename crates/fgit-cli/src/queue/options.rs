@@ -1,7 +1,7 @@
 //! Bounded, exact-predecessor queue commands parsed before repository IO.
 use fgit_admission::merge::native::queue::{
     QueueCandidateLandingCommand, QueueHeadRefreshCommand, QueueLandingCommand,
-    QueueSquashLandingCommand,
+    QueueRebaseLandingCommand, QueueSquashLandingCommand,
 };
 use fgit_authority::IdempotencyKey;
 use fgit_forge::event::NativeMerge;
@@ -69,6 +69,12 @@ pub(super) enum Operation {
         command: QueueSquashLandingCommand,
         bundle: PathBuf,
     },
+    LandRebase {
+        principal: PrincipalId,
+        key: IdempotencyKey,
+        command: QueueRebaseLandingCommand,
+        bundle: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -108,6 +114,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             | "prepare"
             | "land-candidate"
             | "land-squash"
+            | "land-rebase"
     ) {
         return Err(super::USAGE.to_owned());
     }
@@ -172,7 +179,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                                 | "--expected-pull-version"
                                 | "--priority"
                         ),
-                        "refresh" | "land" | "land-candidate" | "land-squash" => {
+                        "refresh" | "land" | "land-candidate" | "land-squash" | "land-rebase" => {
                             matches!(
                                 flag,
                                 "--pull-request"
@@ -189,11 +196,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                                         | "--body"
                                         | "--body-file"
                                 ))
-                                || (matches!(action, "land-candidate" | "land-squash")
-                                    && matches!(
-                                        flag,
-                                        "--merge-base" | "--expected-commit" | "--bundle"
-                                    ))
+                                || (matches!(
+                                    action,
+                                    "land-candidate" | "land-squash" | "land-rebase"
+                                ) && matches!(
+                                    flag,
+                                    "--merge-base" | "--expected-commit" | "--bundle"
+                                ))
                         }
                         "dequeue" => matches!(flag, "--pull-request" | "--reason"),
                         "reorder" => flag == "--entry",
@@ -312,7 +321,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 command,
                 body_file,
             }
-        } else if matches!(action, "land-candidate" | "land-squash") {
+        } else if matches!(action, "land-candidate" | "land-squash" | "land-rebase") {
             let guard = landing(
                 &flags,
                 number.ok_or("queue number is required")?,
@@ -334,14 +343,42 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             if [merge.source_tip, merge.target_tip_before, merge.base_tip]
                 .contains(&merge.merge_commit)
             {
-                return Err(if action == "land-squash" {
-                    "squash landing requires a distinct single-parent candidate commit".into()
-                } else {
-                    "candidate landing requires a distinct two-parent merge commit".into()
+                return Err(match action {
+                    "land-squash" => {
+                        "squash landing requires a distinct single-parent candidate commit".into()
+                    }
+                    "land-rebase" => {
+                        "rebase landing requires a distinct rewritten candidate commit".into()
+                    }
+                    _ => "candidate landing requires a distinct two-parent merge commit".into(),
                 });
             }
-            let bundle = artifact_path(required(&flags, "--bundle")?)?;
-            if action == "land-squash" {
+            // Bundle bytes do not participate in the sealed command. An explicit
+            // omission allows recovery of a decided rebase after its old bundle
+            // was removed; an undecided attempt still requires valid intake.
+            let bundle = if action == "land-rebase" {
+                flags
+                    .get("--bundle")
+                    .map(|value| artifact_path(value))
+                    .transpose()?
+            } else {
+                Some(artifact_path(required(&flags, "--bundle")?)?)
+            };
+            if action == "land-rebase" {
+                Operation::LandRebase {
+                    principal,
+                    key,
+                    command: QueueRebaseLandingCommand {
+                        number: guard.number,
+                        expected_version: guard.expected_version,
+                        expected_policy_epoch: guard.expected_policy_epoch,
+                        pull_request: guard.pull_request,
+                        expected_pull_request_version: guard.expected_pull_request_version,
+                        merge,
+                    },
+                    bundle,
+                }
+            } else if action == "land-squash" {
                 Operation::LandSquash {
                     principal,
                     key,
@@ -353,7 +390,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                         expected_pull_request_version: guard.expected_pull_request_version,
                         merge,
                     },
-                    bundle,
+                    bundle: bundle.ok_or("squash landing requires --bundle")?,
                 }
             } else {
                 Operation::LandCandidate {
@@ -367,7 +404,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                         expected_pull_request_version: guard.expected_pull_request_version,
                         merge,
                     },
-                    bundle,
+                    bundle: bundle.ok_or("candidate landing requires --bundle")?,
                 }
             }
         } else if action == "land" {

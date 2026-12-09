@@ -14,15 +14,19 @@ const USAGE: &str =
   --run-parent <absolute-private-directory> [--object-format sha1|sha256]
   [--pull-request <positive-native-pr-number> | --merge-queue <positive-queue-number>]
   [--merge-candidate-ref <separate-ci-branch> --merge-principal <id>
-   --merge-author <name-and-email> --merge-committer <name-and-email>
-   --merge-timestamp <positive-unix-seconds> --merge-message <text>
-   [--merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1] [--merge-method merge-commit|squash]]
+   --merge-committer <name-and-email> --merge-timestamp <positive-unix-seconds>
+   [--merge-method merge-commit|squash|rebase]
+   [--merge-profile path|exact-renames|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1]
+   Merge/squash: --merge-author <name-and-email> --merge-message <text>
+   Rebase: --merge-upstream <native-oid> --merge-empty stop|drop|keep]
   [--expected-incarnation <id>] [--polls <1..10000>] [--interval-ms <10..60000>]
   [--ordered-branch-updates [--allow-ancestor-checks]]
   [--land-queue-head --landing-principal <id>]
   [--refresh-queue-head --refresh-principal <id>]
   [--continuous --stop-file <initially-absent-path> [--attempt-timeout-secs <1..3600>]]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
+  [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+  [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
   [--artifact-root <absolute-private-directory>] [--artifact-logs]
   Artifact capture/input flags have the same meaning as workflow dispatch.
   --artifact-logs retains bounded raw step stdout/stderr, including failed-step
@@ -35,6 +39,8 @@ Each attempt (pending publication, one poll, and resulting publication) has a
 fresh finite deadline: 300 seconds by default, or --attempt-timeout-secs.
 An explicit global --timeout-secs still bounds the WHOLE service, including idle
 waits, and caps each attempt's remaining time. No live attempt renews its budget.
+The four workflow budget options set inner execution caps; attempt and command
+deadlines can only shorten them. Saved event custody binds these exact limits.
 Create the initially absent regular stop file, or send SIGTERM/SIGINT, to drain.
 The stop file is never removed. A failed stop-file observation also stops work.
 Continuous readiness is emitted before polling; an idle operator stop exits 0.
@@ -45,8 +51,10 @@ Canonical import, receive and merge ref changes qualify. Intermediate tips misse
 between polls are coalesced. Unrelated forge updates do not create a new event.
 --ordered-branch-updates instead resumes from the latest settled branch event
 and executes one retained, currently reachable branch transition in order per
-poll. It runs locally and retains results in the run parent. This option requires
-a plain branch. With --publish-checks the normal current-tip guard applies.
+poll. It runs locally and retains results in the run parent. This option accepts
+a plain branch or --pull-request source-head watch. A PR must still be open and
+match the selected source branch; collections, merge candidates and queues are
+not ordered by this option. With --publish-checks the normal current-tip guard applies.
 Superseded results receive a canonical refusal, which counts as non-green.
 Add --allow-ancestor-checks with --ordered-branch-updates and --publish-checks
 to publish a settled result while its original executed commit remains a verified
@@ -85,7 +93,18 @@ views remain source-head views. The exact bundle is retained for review/publicat
 Retain the same merge configuration across restart; changed configuration refuses.
 With --merge-queue, the positional branch is the fixed queue TARGET. The current
 canonical head selects its PR and source branch. Queue mode requires the complete
-merge-candidate group and merge-commit style; --pull-request and squash are refused.
+merge-candidate group; --pull-request is mutually exclusive. The default method is
+merge-commit; --merge-method squash selects explicit one-parent construction and
+landing of that same tested candidate.
+--merge-method rebase prepares the complete linear source suffix above the explicit
+--merge-upstream onto the exact target. It requires --merge-empty stop|drop|keep,
+--merge-committer and --merge-timestamp; --merge-author and --merge-message are
+rejected because original authors and messages are preserved. Rebase supports
+--merge-profile path or exact-renames and is available only with --merge-queue.
+The upstream uses the repository's native hash format and remains fixed in custody;
+changing it or the replay policy cannot adopt an earlier attempt. Conflicts,
+unsupported topology and stopped empty commits do not run scripts. Complete series
+inspection precedes CI publication; automatic landing uses native rebase admission.
 It prepares and runs only the exact current head, retaining queue version, tips,
 PR version and policy epoch. Queue changes select new events; unresolved custody
 blocks the entire queue scope, even if its head changes or disappears. Original
@@ -295,10 +314,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         return Err("watch requires an explicit branch or tag ref".into());
     }
     let merge_candidate = crate::workflow_merge_watch::parse(&merge_fields)?;
-    if ordered_branch_updates
-        && (!branch || pull_request.is_some() || merge_queue.is_some() || merge_candidate.is_some())
-    {
-        return Err("--ordered-branch-updates requires a plain branch watch".into());
+    if ordered_branch_updates && (!branch || merge_queue.is_some() || merge_candidate.is_some()) {
+        return Err(
+            "--ordered-branch-updates requires a branch or a single PR source head and excludes merge candidates and queues"
+                .into(),
+        );
     }
     if tag
         && (publish
@@ -323,6 +343,7 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         return Err("--merge-queue requires the complete merge-candidate option group".into());
     }
     if let Some(merge) = &merge_candidate {
+        merge.validate_format(execution.format)?;
         if merge_queue.is_some() {
             merge
                 .validate_queue_selection(&execution.reference, execution.incarnation.is_some())?;
@@ -630,7 +651,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                         merge,
                     )
@@ -645,9 +666,22 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                         merge,
+                    )
+                    .await
+                }
+                (Some(number), None) if options.ordered_branch_updates => {
+                    node.poll_ordered_trusted_pull_request_workflows_in(
+                        request,
+                        &opt.reference,
+                        number,
+                        &opt.workflow,
+                        &opt.parent,
+                        &opt.inputs,
+                        opt.limits,
+                        config,
                     )
                     .await
                 }
@@ -659,7 +693,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -671,7 +705,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -683,7 +717,7 @@ fn poll_once(
                         &opt.workflow,
                         &opt.parent,
                         &opt.inputs,
-                        Default::default(),
+                        opt.limits,
                         config,
                     )
                     .await
@@ -978,13 +1012,14 @@ fn publish_pending(
                 .await
             }
             (Some(number), None) => {
-                node.publish_trusted_pull_request_workflow_checks_in(
+                node.publish_trusted_pull_request_workflow_checks_with_source_policy_in(
                     request,
                     &options.reference,
                     number,
                     &options.workflow,
                     &options.parent,
                     publisher,
+                    source_policy,
                     observe,
                 )
                 .await

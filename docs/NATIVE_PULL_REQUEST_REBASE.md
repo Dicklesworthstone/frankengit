@@ -15,6 +15,19 @@ each original author header, message and encoding, and uses the explicitly
 supplied committer and timestamp. Original signatures are not copied to
 rewritten bytes.
 
+For an exact idle queue head, the native
+`OneNode::prepare_queue_head_rebase_bundle_in` API binds this preparation to the
+queue number/version, first entry and the same authenticated PR/ref/policy
+observation. Its `with_profile` variant supports path or exact-rename replay.
+The [trusted queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) can
+prepare and inspect the complete series, publish it on a fixed CI branch,
+execute its canonical workflow files, report checks and land the original tested
+candidate through native queue admission. Replay uses an explicit fixed upstream,
+committer, timestamp and empty-commit policy. The watcher retains every actual
+rewritten parent/tree/body digest with its original bundle and revalidates them
+before first execution after recovery. Automatic rebase selection is currently
+limited to queue heads; fixed-PR and PR-collection watchers reject that mode.
+
 The artifact names the **target** branch and has the target tip as its sole
 bundle prerequisite. Preparing and inspecting it stage no objects, acquire no
 publication seal and move neither branch. Landing advances only the target,
@@ -58,6 +71,27 @@ Its destination must not already exist; output uses the existing no-clobber
 bundle publisher after explicit node shutdown. `--source-ref-hex` and
 `--target-ref-hex` preserve non-UTF-8 branch names.
 
+Preparation and resolution optionally accept
+`--merge-profile exact-renames-v1`. This follows unique exact-content moves of
+regular files while replaying edits onto the target, including an executable
+mode change at the moved destination. The accumulated result of each replay is
+the next step's parent, so later source edits follow the same moved file. The
+default remains `path-merge-v1`; selecting that value explicitly has the same
+construction behavior. Ambiguous correspondences, divergent destinations,
+rename/delete and unsupported type or attribute interactions remain typed
+refusals. This is exact identity matching, not similarity-based rename detection.
+The existing finite preparation limits apply to correspondence discovery and
+resolution together; CLI callers can tighten `--max-tree-entries` as well as the
+existing commit, edge and output limits.
+
+The envelope still uses `--profile path-v1`. An explicit merge algorithm appears
+as `merge_profile` on every preparation receipt, including conflict and empty
+stops. Omission retains the previous receipt shape. Retain and repeat the exact
+selection when resolving a stopped preparation; changing it reconstructs a
+different merge and cannot adopt the earlier choices implicitly. Inspection,
+review and publication consume the actual candidate bytes and accept no such
+algorithm selector.
+
 Inspection independently validates the complete bundle and returns exact
 native commit bodies, the old-source-to-candidate comparison and every
 parent-to-child comparison in chronological order. A temporary change that is
@@ -70,7 +104,7 @@ become a complete inspection receipt.
 
 `fg pr resolve-rebase` reconstructs the entire original source suffix with
 explicit conflict choices. Supply the same exact subject, `path-v1` profile,
-upstream, committer, timestamp, empty policy and bounds as preparation, plus
+optional merge profile, upstream, committer, timestamp, empty policy and bounds as preparation, plus
 `--expected-head` set to the stopped preparation's `snapshot_token`. At least
 one original-commit recipe is required:
 
@@ -101,6 +135,9 @@ authority head and returns the ordinary prepared PR rebase bundle together with
 `Vec<RebaseResolvedStep>`. It validates the current open PR, policy and both tips
 at that head before invoking the shared source-rebase resolution engine.
 Publication still requires complete native inspection and ordinary protection.
+The additive `prepare_pull_request_rebase_bundle_with_profile_in` and
+`prepare_resolved_pull_request_rebase_bundle_with_profile_in` methods take a
+final `ReplayProfile` argument. The original methods retain their path behavior.
 
 ## Review and land
 
@@ -149,8 +186,16 @@ this witness with only a final-tree comparison.
   dropped series refuses instead of claiming a merge with no target movement.
 - Current PR, source, target, policy, checks and reviews are revalidated during
   admission and CAS replanning. Stale input is not silently refreshed.
-- Queue-required branches continue to refuse this direct path. Native queue
-  candidate construction has no rebase profile in this slice.
+- Queue-required branches continue to refuse direct PR publication. The
+  trusted-local `fg queue land-rebase` command and separately authorized
+  `POST /api/v1/queues/{number}/land-rebase` HTTP endpoint and operator-bound
+  `frankengit_queue_land_rebase` MCP tool can publish the same inspected series
+  for the exact queue head with its original queue, PR, ref and policy guards.
+  HTTP requires `queues-land`, the queue-landings deployment switch and the
+  target ref write ceiling. MCP requires its independent `--allow-queue-landings`
+  grant and keeps the 24 KiB inline bundle ceiling. Preparation, inspection,
+  review and rebase-candidate workflow checks remain the same; see
+  [queue-head rebase landing](NATIVE_MERGE_QUEUE.md#prepare-and-land-a-complete-rebased-series).
 
 The delivered clients include the trusted-local CLI/native APIs and the
 authenticated HTTP workflow. The PR browser offers **Rebase and merge** with an
@@ -162,6 +207,16 @@ clipping is explicit; the complete bounded inspection remains downloadable.
 Imported candidate receipts always undergo native reinspection, and an uncertain
 review or merge retains the original method, command, bundle and recovery key.
 
+For rebases, **File matching → Follow exact file renames** selects
+`exact-renames-v1`. The default **Match unchanged file paths** preserves the
+original request shape. The selected behavior travels with every retained
+original-commit resolution, including multipart replacement files. The browser
+requires the preparation response to echo an explicit selection exactly before
+inspecting a candidate or opening a conflict editor. Changing file matching
+clears the candidate and accumulated resolution recipes while preserving the
+selected PR and its pinned tips. Inspection, review and publication continue to
+bind the actual bundle and complete series; they do not take a merge selector.
+
 HTTP uses `prepare-rebase`, `resolve-rebase` and `inspect-rebase` under
 `/api/v1/pulls/{number}/`. All require Git-read and PR-read on the same token.
 The existing review and merge endpoints require their existing write grants and
@@ -170,7 +225,9 @@ The [preparation](HTTP_CANDIDATE_PREPARATION_API.md),
 [original-commit resolution](HTTP_PULL_REBASE_RESOLUTION_API.md),
 [inspection](HTTP_CANDIDATE_INSPECTION_API.md), and
 [review/merge](HTTP_REVIEW_MERGE_API.md) guides specify exact fields and receipts.
-Browser preparation supports the direct path profile. A conflicted original
+HTTP preparation and resolution accept optional `merge_profile` with the closed
+values `path-merge-v1` and `exact-renames-v1`, and echo an explicit selection in
+the preparation metadata. A conflicted original
 commit opens the explicit resolution editor: **Original parent** selects base,
 **Current rebased parent** selects ours, and **Original commit** selects theirs.
 Deletion and exact regular/executable replacement files are also available.
@@ -197,8 +254,9 @@ MCP clients use `frankengit_source_candidate` with
 `"inspect_pull_rebase"`. Resolution requires `expected_head` and original-bound
 `resolutions: [{original, paths: [{path_hex, choice, mode?, bytes_hex_chunks?}]}]`.
 The MCP resolution profile admits at most 64 total paths and 24 KiB of decoded
-paths plus replacement bytes. These operations require
-ordinary source-read and PR-read grants together and return separate explicit
+paths plus replacement bytes. Preparation and resolution accept the same
+optional `merge_profile` selection; inspection rejects it. These operations
+require ordinary source-read and PR-read grants together and return separate explicit
 inspection, review and publication arguments. The existing review and merge
 tools accept `method: "rebase"` with their existing write grants; preparation
 does not grant either permission. The MCP profile deliberately caps bundles
@@ -207,6 +265,10 @@ at 24 KiB and applies its smaller aggregate reply and inspection limits. See
 [MCP inspection](MCP_PULL_INSPECTION.md), and
 [MCP writes](MCP_PULL_REQUEST_WRITES.md) for schemas and recovery behavior.
 Sponsored read-only agent credentials cannot invoke these operations.
+For a queue-required target, use the separate
+[`frankengit_queue_land_rebase` handoff](MCP_QUEUE_CANDIDATES.md#land-a-complete-rebase-series)
+with the exact observed queue head and its queue version. PR preparation does
+not implicitly select, reserve or refresh that queue.
 
 The dedicated rebase planner constructs the replay; publication validates the
 independently reviewed series, its content, topology and original ancestry.
@@ -223,8 +285,9 @@ claim promotion. The original bead's remaining acceptance and ownership are
 unchanged.
 
 Regressions live in `fgit-admission/tests/native_rebase_merge.rs`,
-`fgit-node/tests/native_rebase_merge.rs`,
+`fgit-node/tests/native_rebase_merge.rs` (including its queue-head child tests),
 `fgit-node/tests/native_pull_rebase_http.rs`, the path-review verifier tests,
+`fgit-node/tests/queue_landing_http/rebase.rs`,
 CLI parser/receipt tests and `tests/browser/pulls-rebase.test.mjs`. They
 distinguish native validators, file-backed TCP integration and browser
 protocol/DOM peers; authored tests alone do not qualify an executed native gate.

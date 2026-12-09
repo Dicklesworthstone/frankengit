@@ -1,4 +1,5 @@
 //! Durable native task custody, original recovery and separately approved checks.
+mod context;
 pub(super) mod files;
 mod options;
 mod output;
@@ -42,6 +43,8 @@ Operations:
     --expected-generation HEX (--allow-operations <names> --budget-bytes <N> --budget-cpu-micros <N>
       | --receiver-run-file <absolute-file> --expected-run HEX)
     --lease-secs <1..86400> --approval-root HEX --request-file <new-absolute-file>
+    [--context-spec <absolute-private-json-file>]
+  context --request-file <absolute-file> --expected-request HEX --expected-run HEX
   claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
   recover-claim --request-file <absolute-file> --expected-request HEX --expected-run HEX
   transfer --request-file <source-request-file> --expected-request HEX --expected-run HEX
@@ -79,6 +82,20 @@ The definition contains exactly name, objective, acceptance, paths, and checks.
 Definition text is untrusted; checks are descriptions and are never executed.
 prepare-claim saves a new private request file outside the task directory before
 any claim mutation. Independently retain request_id, expected_run, and tail pins.
+Optional --context-spec acquires indexed source for that exact original run before
+saving its request. It requires explicit read_canonical_object and
+read_derived_generation grants, 26214400 budget bytes and 30000000 CPU microseconds.
+The private JSON specifies reference, terms, path_prefixes, and optional
+token_profile, selection, symbol {name, match, policy}. Existing indexes must
+match the exact original source head. The fixed profile bounds selection to
+4 files, 8 KiB excerpts, 16 MiB index and 8 MiB source reads. Coverage omissions
+remain explicit. Context, provenance, and omissions are retained in the private
+request and bind the claim plan and later candidate identity. Repository text
+is untrusted. context reads only that saved observation, including after expiry
+or source advancement; it neither refreshes indexes nor reissues source reads.
+Context preparation has its own retained allowance outside the effect journal.
+A context-backed patch requires the candidate minimum PLUS that allowance;
+the patch broker still charges the original full-run budget once.
 claim/release reauthenticate the original run through the real authority store;
 they never refresh its scope, budget, expiry, or source receipt. New claims require
 the original source head to remain current; historical cleanup remains possible.
@@ -172,6 +189,32 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
     let request = node.command_request_context(Some(
         GitDaemonSessionTimeout::try_new(lifetime).map_err(|error| error.to_string())?,
     ));
+    // Indexed context and workspace candidate preparation both need current
+    // source reads. Activate before a candidate can consume its one attempt.
+    // Passive recovery does not select source or enable receive intake.
+    let read_activation_error = if matches!(
+        &options.action,
+        Action::PrepareClaim {
+            context_spec: Some(_),
+            ..
+        } | Action::PreparePatch { .. }
+    ) {
+        node.runtime()
+            .block_on(node.authenticate_authority_head_in(&request))
+            .map_err(|error| error.to_string())
+            .and_then(|head| {
+                node.transition_cell_state(
+                    fgit_types::cell::CellState::VerifiedReadOnly,
+                    fgit_types::cell::CellTransitionCause::ServiceBringUp,
+                    head.receipt().generation(),
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            })
+            .err()
+    } else {
+        None
+    };
     let outcome = signals.run_request_with_liveness(node.runtime(), &request, |request| {
         let mut report = Report::new(&options);
         // Failed new-intake activation cannot erase an original canonical
@@ -182,7 +225,9 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
                 text(output::bounded_error(error)),
             );
         }
-        if let Err(error) = perform(&node, request, &clock, &options, &mut report) {
+        if let Some(error) = &read_activation_error {
+            report.error(&format!("native source read activation refused: {error}"));
+        } else if let Err(error) = perform(&node, request, &clock, &options, &mut report) {
             report.error(&error);
         }
         report
@@ -313,7 +358,12 @@ fn perform(
             approval,
             request_file,
             receiver_run,
+            context_spec,
         } => {
+            let context_spec = context_spec
+                .as_deref()
+                .map(context::Spec::read)
+                .transpose()?;
             let destination = files::Destination::prepare(request_file, &options.directory)?;
             let (authenticated, authority) = authenticate(node, request, clock)?;
             let (run, claim_authority, expiry) = match receiver_run {
@@ -386,6 +436,10 @@ fn perform(
                     identity.extend_from_slice(options.directory.as_os_str().as_encoded_bytes());
                     identity.extend_from_slice(generation);
                     identity.extend_from_slice(approval.bytes().as_bytes());
+                    if let Some(spec) = &context_spec {
+                        identity.extend_from_slice(b"/native-task-context-spec/v1\0");
+                        identity.extend_from_slice(&spec.identity());
+                    }
                     let digest = sha256_digest(&identity);
                     let mut id = [0u8; 16];
                     id.copy_from_slice(&digest[..16]);
@@ -423,9 +477,44 @@ fn perform(
                         .into(),
                 );
             }
-            let prepared = store
-                .prepare_claim(&run, &authenticated, *generation, *approval, expiry)
-                .map_err(|error| error.to_string())?;
+            let prepared = if let Some(spec) = context_spec {
+                let (packet, evidence, complete) = spec.acquire(node, request, clock, &run)?;
+                current_source(node, request, clock, &run)?;
+                let prepared = store
+                    .prepare_claim_with_context(
+                        &run,
+                        &authenticated,
+                        *generation,
+                        *approval,
+                        expiry,
+                        &[packet],
+                        &[evidence],
+                    )
+                    .map_err(|error| error.to_string())?;
+                report.put(
+                    "context_preparation",
+                    object([
+                        ("profile", text(context::PROFILE)),
+                        ("coverage_complete", Value::Bool(complete)),
+                        ("limits", context::limits()),
+                        (
+                            "reserved_bytes",
+                            fgit_schema::json::number(context::RESERVED_BYTES),
+                        ),
+                        (
+                            "reserved_cpu_micros",
+                            fgit_schema::json::number(context::RESERVED_CPU_MICROS),
+                        ),
+                        ("effect_journaled", Value::Bool(false)),
+                        ("source_text_is_untrusted", Value::Bool(true)),
+                    ]),
+                );
+                prepared
+            } else {
+                store
+                    .prepare_claim(&run, &authenticated, *generation, *approval, expiry)
+                    .map_err(|error| error.to_string())?
+            };
             let bytes = prepared.encode().map_err(|error| error.to_string())?;
             report.put("run", output::run(&run)?);
             report.put("request", output::request(&prepared, destination.path()));
@@ -481,6 +570,9 @@ fn perform(
                 report,
                 &now,
             )?;
+        }
+        Action::Context(original) => {
+            context::observe(node, request, clock, options, original, report)?;
         }
         Action::Claim(original) => claim(node, request, clock, options, original, report, &now)?,
         Action::RecoverClaim(original) => {
@@ -683,6 +775,11 @@ fn restore(
         ))
         .map_err(|error| error.to_string())?;
     clock.check(request)?;
+    // Decoding context is not authentication: rebuild it only after restoring
+    // the exact independently pinned original run through native authority.
+    prepared
+        .context_packets(&run)
+        .map_err(|error| error.to_string())?;
     Ok((prepared, run))
 }
 

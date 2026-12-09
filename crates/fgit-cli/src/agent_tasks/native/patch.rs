@@ -103,13 +103,29 @@ pub(super) fn prepare(
     let patch = files::read(patch_path, spec::MAX_PATCH_BYTES, false)?;
     clock.check(request)?;
     spec.check_paths(&saved, &patch, &|| clock.check(request).is_err())?;
-    if run.resource_budget().get(Grade::Bytes) < spec::MIN_BUDGET_BYTES
-        || run.resource_budget().get(Grade::CpuMicros) < spec::MIN_CPU_MICROS
+    let (context_bytes, context_cpu) = super::context::candidate_allowance(&saved)?;
+    let required_bytes = spec::MIN_BUDGET_BYTES + context_bytes;
+    let required_cpu = spec::MIN_CPU_MICROS + context_cpu;
+    if run.resource_budget().get(Grade::Bytes) < required_bytes
+        || run.resource_budget().get(Grade::CpuMicros) < required_cpu
         || !WORKSPACE_EFFECT_OPERATIONS
             .iter()
             .all(|class| run.allowed_operation_classes().contains(*class))
     {
-        return Err("original run needs all three candidate operations, at least 384 MiB byte budget and 30000000 CPU microseconds; prepare a new explicitly granted run".into());
+        return Err(format!(
+            "original run needs all three candidate operations, at least {required_bytes} budget bytes and {required_cpu} CPU microseconds including its retained context allowance; prepare a new explicitly granted run"
+        ));
+    }
+    if context_bytes != 0 {
+        report.put(
+            "context_preparation_allowance",
+            object([
+                ("reserved_bytes", number(context_bytes)),
+                ("reserved_cpu_micros", number(context_cpu)),
+                ("included_in_full_run_reservation", Value::Bool(true)),
+                ("source_reads_reissued", Value::Bool(false)),
+            ]),
+        );
     }
     let now = || {
         clock

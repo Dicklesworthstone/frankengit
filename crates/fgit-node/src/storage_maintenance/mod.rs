@@ -14,10 +14,9 @@
 pub mod compaction;
 pub mod derived_index_store;
 pub mod gc;
+mod local_io;
 pub mod raptorq_repair;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use asupersync::security::{AuthKey, SecurityContext};
@@ -37,8 +36,9 @@ pub use compaction::{NodeCompactionOptions, NodeCompactionReport};
 pub use derived_index_store::{
     ActiveIndexPins, DerivedIndexStore, IndexGenerationPin, is_derived_index_payload_key,
 };
-pub use gc::{NodeGcOptions, NodeGcReport, StagingLease};
+pub use gc::{NodeGcOptions, NodeGcReport};
 pub use raptorq_repair::{
+    MAX_NODE_REPAIR_CURSOR_BYTES, MAX_NODE_REPAIR_PAGES, NodeRepairCursor, NodeRepairCursorRefusal,
     NodeRepairOptions, NodeRepairReport, RaptorProtectOptions, RaptorProtectReport,
 };
 
@@ -55,6 +55,7 @@ pub enum StorageMaintenanceRefusal {
     Fabric(Box<StoreRefusal>),
     Segment(FabricError),
     Gc(GcRefusal),
+    StagingGc(fgit_object_fabric::local::StagingSweepRefusal),
     Scrub(ScrubRefusal),
     Raptor(RaptorRefusal),
     Compaction(CompactionRefusal),
@@ -80,6 +81,7 @@ impl std::fmt::Display for StorageMaintenanceRefusal {
             Self::Fabric(err) => write!(f, "object fabric refusal: {err}"),
             Self::Segment(err) => write!(f, "microsegment error: {err:?}"),
             Self::Gc(err) => write!(f, "GC refusal: {err}"),
+            Self::StagingGc(err) => write!(f, "staging reclamation refusal: {err:?}"),
             Self::Scrub(err) => write!(f, "scrub refusal: {err}"),
             Self::Raptor(err) => write!(f, "RaptorQ refusal: {err}"),
             Self::Compaction(err) => write!(f, "compaction refusal: {err}"),
@@ -124,6 +126,12 @@ impl From<ScrubRefusal> for StorageMaintenanceRefusal {
 impl From<RaptorRefusal> for StorageMaintenanceRefusal {
     fn from(value: RaptorRefusal) -> Self {
         Self::Raptor(value)
+    }
+}
+
+impl From<NodeRepairCursorRefusal> for StorageMaintenanceRefusal {
+    fn from(value: NodeRepairCursorRefusal) -> Self {
+        Self::InvalidQuery(value.reason())
     }
 }
 
@@ -219,75 +227,35 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn atomic_write_synced(
+    root: &Path,
     path: &Path,
     bytes: &[u8],
+    live: &mut impl FnMut() -> bool,
 ) -> Result<(), StorageMaintenanceRefusal> {
-    let parent = path
-        .parent()
-        .ok_or(StorageMaintenanceRefusal::InvalidQuery(
-            "missing parent dir",
-        ))?;
-    fs::create_dir_all(parent).map_err(|e| StorageMaintenanceRefusal::Io {
-        operation: "create_dir_all",
-        detail: e.to_string(),
-    })?;
-    let temp = parent.join(format!(
-        ".tmp-{}-{:016x}",
-        std::process::id(),
-        std::random::random::<u64>(..)
-    ));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "open_temp",
-                detail: e.to_string(),
-            })?;
-        file.write_all(bytes)
-            .map_err(|e| StorageMaintenanceRefusal::Io {
-                operation: "write_temp",
-                detail: e.to_string(),
-            })?;
-        file.sync_all().map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "sync_temp",
-            detail: e.to_string(),
-        })?;
-    }
-    fs::rename(&temp, path).map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        StorageMaintenanceRefusal::Io {
-            operation: "rename_temp",
-            detail: e.to_string(),
+    let mut cancelled = false;
+    let result = local_io::atomic_write_synced(root, path, bytes, &mut || {
+        let running = live();
+        cancelled |= !running;
+        running
+    });
+    result.map_err(|error| {
+        if cancelled && error.kind() == std::io::ErrorKind::Interrupted {
+            StorageMaintenanceRefusal::Cancelled
+        } else {
+            StorageMaintenanceRefusal::Io {
+                operation: "publish_maintenance_body",
+                detail: error.to_string(),
+            }
         }
-    })?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    })
 }
 
-pub(crate) fn append_line_synced(path: &Path, line: &str) -> Result<(), StorageMaintenanceRefusal> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "create_log_dir",
-            detail: e.to_string(),
-        })?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| StorageMaintenanceRefusal::Io {
-            operation: "open_append_log",
-            detail: e.to_string(),
-        })?;
-    writeln!(file, "{line}").map_err(|e| StorageMaintenanceRefusal::Io {
-        operation: "append_log_line",
-        detail: e.to_string(),
-    })?;
-    file.sync_all().map_err(|e| StorageMaintenanceRefusal::Io {
+pub(crate) fn append_line_synced(
+    root: &Path,
+    path: &Path,
+    line: &str,
+) -> Result<(), StorageMaintenanceRefusal> {
+    local_io::append_line_synced(root, path, line).map_err(|e| StorageMaintenanceRefusal::Io {
         operation: "sync_append_log",
         detail: e.to_string(),
     })

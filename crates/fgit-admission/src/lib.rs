@@ -572,12 +572,20 @@ impl ValidatedSourceImport {
     ///
     /// Deletions are refused because this source-import opt-in only permits
     /// requesting updates. Ordinary imports and receive-pack retain `force = false`.
-    pub fn request_forced_updates(mut self) -> Result<Self, RefusalCode> {
+    pub fn request_forced_updates(self) -> Result<Self, RefusalCode> {
         if self.updates.iter().any(|update| update.new.is_zero()) {
             return Err(RefusalCode::ForceNotPermitted);
         }
-        self.force = true;
-        Ok(self)
+        Ok(self.request_rewrites_of_non_deletes())
+    }
+
+    /// Request force on each non-delete command in an atomic import. A delete
+    /// keeps its ordinary intent and exact predecessor even when a companion
+    /// update requests a rewrite. Current policy evaluates both commands.
+    #[must_use]
+    pub fn request_rewrites_of_non_deletes(mut self) -> Self {
+        self.force = self.updates.iter().any(|update| !update.new.is_zero());
+        self
     }
 
     /// The ref updates whose semantics were validated.
@@ -806,7 +814,7 @@ fn source_import_input(validated: &ValidatedSourceImport) -> AdmissionInput<'_> 
             old: update.old,
             new: update.new,
             ref_name: &update.ref_name,
-            force: validated.force,
+            force: validated.force && !update.new.is_zero(),
         })
         .collect();
     let deletes_only = !updates.is_empty() && updates.iter().all(RefUpdateView::deletes);

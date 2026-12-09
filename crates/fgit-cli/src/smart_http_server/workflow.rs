@@ -52,6 +52,7 @@ pub(super) fn parse(
     }
     .map_err(|error| error.to_string())?;
     let interval = Duration::from_millis(number(flags, "--workflow-interval-ms", 1000, 60000)?);
+    let limits = crate::workflow_limits::parse(flags)?;
     let mut config = WorkflowWatchConfig::try_new(
         format,
         reference,
@@ -65,6 +66,7 @@ pub(super) fn parse(
             .map_err(std::io::Error::other)?;
         config.with_attempt_timeout(Duration::from_secs(seconds))
     })
+    .and_then(|config| config.with_limits(limits))
     .map_err(|error| error.to_string())?;
 
     if flags.contains_key("--workflow-ordered-branch-updates") {
@@ -190,7 +192,11 @@ pub(super) fn parse(
         );
     }
     if let Some(merge) = merge {
+        merge.validate_format(format)?;
         if config.pull_requests().is_some() {
+            if merge.is_rebase() {
+                return Err("rebase candidate watching requires --workflow-merge-queue".into());
+            }
             required("--expected-incarnation")?;
             if !collection_reference {
                 return Err(
@@ -285,6 +291,8 @@ mod tests {
 
     mod artifacts;
     mod collection;
+    mod limits;
+    mod rebase;
     mod refresh;
 
     fn flags() -> BTreeMap<&'static str, &'static str> {
@@ -387,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_service_accepts_plain_branch_and_refuses_other_profiles() {
+    fn ordered_service_accepts_branch_and_pr_sources_and_refuses_other_profiles() {
         let mut arguments = server_arguments();
         arguments.push("--workflow-ordered-branch-updates".into());
         let options = parse_server(&arguments).unwrap();
@@ -419,20 +427,36 @@ mod tests {
         assert!(parse_server(&publication).is_err());
         let mut pull_request = arguments.clone();
         pull_request.extend(["--workflow-pull-request".into(), "7".into()]);
+        let selected = parse_server(&pull_request).unwrap();
+        assert!(!selected.allow_receive);
+        assert!(!selected.allow_pulls);
+        let config = selected.workflow_service.unwrap();
+        assert_eq!(config.pull_request(), Some(7));
+        assert!(config.publisher().is_none());
+        assert!(config.validate().is_ok());
         let mut collection = arguments;
         collection.extend([
             "--workflow-pull-requests".into(),
             "--expected-incarnation".into(),
             "88".repeat(16),
         ]);
+        let selected = parse_server(&collection).unwrap();
+        assert!(!selected.allow_receive);
+        assert!(!selected.allow_pulls);
+        let config = selected.workflow_service.unwrap();
+        assert_eq!(config.pull_requests(), Some(64));
+        assert!(config.publisher().is_none());
+        assert!(!config.allows_ancestor_checks());
         let mut queue = queue_arguments();
         queue.push("--workflow-ordered-branch-updates".into());
-        for refused in [tag, pull_request, collection, queue] {
+        for refused in [tag, queue] {
             let Err(error) = parse_server(&refused) else {
                 panic!("ordered polling accepted an incompatible profile");
             };
             assert!(
-                error.contains("ordered workflow service requires a plain branch"),
+                error.contains(
+                    "ordered workflow service requires branch or PR source-head execution"
+                ),
                 "{error}"
             );
         }
@@ -470,6 +494,27 @@ mod tests {
             config.publisher(),
             Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
         );
+        let mut pull_request = complete.clone();
+        pull_request.extend(["--workflow-pull-request".into(), "7".into()]);
+        let config = parse_server(&pull_request)
+            .unwrap()
+            .workflow_service
+            .unwrap();
+        assert_eq!(config.pull_request(), Some(7));
+        assert!(config.allows_ancestor_checks());
+        assert_eq!(
+            config.publisher(),
+            Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
+        );
+        let mut collection = complete.clone();
+        collection.push("--workflow-pull-requests".into());
+        let config = parse_server(&collection).unwrap().workflow_service.unwrap();
+        assert_eq!(config.pull_requests(), Some(64));
+        assert!(config.allows_ancestor_checks());
+        assert_eq!(
+            config.publisher(),
+            Some(PrincipalId::from_hex(&"77".repeat(16)).unwrap())
+        );
         for (flag, count) in [
             ("--workflow-ordered-branch-updates", 1),
             ("--workflow-publish-checks", 1),
@@ -487,8 +532,6 @@ mod tests {
         for suffix in [
             vec!["--workflow-allow-ancestor-checks".to_owned()],
             vec!["false".to_owned()],
-            vec!["--workflow-pull-request".to_owned(), "7".to_owned()],
-            vec!["--workflow-pull-requests".to_owned()],
             vec!["--workflow-merge-queue".to_owned(), "7".to_owned()],
         ] {
             assert!(parse_server(&[complete.clone(), suffix].concat()).is_err());
@@ -500,7 +543,7 @@ mod tests {
             .unwrap();
         tag[at + 1] = "refs/tags/release".into();
         assert!(parse_server(&tag).is_err());
-        let mut raw = complete;
+        let mut raw = pull_request;
         raw[at] = "--workflow-ref-hex".into();
         raw[at + 1] = "726566732f68656164732f746f7069632dff".into();
         let config = parse_server(&raw).unwrap().workflow_service.unwrap();
@@ -581,7 +624,7 @@ mod tests {
         assert!(service.publisher().is_none());
         assert_eq!(service.reference().as_bytes(), b"refs/heads/main");
         assert_eq!(
-            service.merge_candidate().unwrap().style(),
+            service.merge_candidate().unwrap().style().unwrap(),
             fgit_forge::preparation::MergeCommitStyle::TwoParent
         );
 
@@ -610,7 +653,27 @@ mod tests {
     }
 
     #[test]
-    fn queue_service_refuses_missing_candidate_identity_squash_or_ambiguous_selection() {
+    fn queue_service_preserves_explicit_squash_without_granting_remote_writes() {
+        for (mut arguments, landing) in [(queue_arguments(), false), (landing_arguments(), true)] {
+            arguments.extend(["--workflow-merge-method".into(), "squash".into()]);
+            let options = parse_server(&arguments).unwrap();
+            assert!(!options.allow_receive);
+            assert!(!options.allow_queues);
+            assert!(!options.allow_queue_landings);
+            let service = options.workflow_service.unwrap();
+            assert_eq!(service.merge_queue(), Some(7));
+            assert_eq!(service.landing_principal().is_some(), landing);
+            assert_eq!(service.publisher().is_some(), landing);
+            assert_eq!(
+                service.merge_candidate().unwrap().style().unwrap(),
+                fgit_forge::preparation::MergeCommitStyle::Squash
+            );
+            assert!(service.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn queue_service_refuses_missing_candidate_identity_or_ambiguous_selection() {
         for flag in [
             "--expected-incarnation",
             "--workflow-merge-candidate-ref",
@@ -631,7 +694,7 @@ mod tests {
         for extra in [
             vec!["--workflow-pull-request", "7"],
             vec!["--workflow-merge-queue", "7"],
-            vec!["--workflow-merge-method", "squash"],
+            vec!["--workflow-merge-method", "rebase"],
         ] {
             let mut arguments = queue_arguments();
             arguments.extend(extra.into_iter().map(str::to_owned));
@@ -676,7 +739,12 @@ mod tests {
             b"refs/heads/ci/\xff"
         );
         assert_eq!(
-            service.merge_candidate().unwrap().metadata().message,
+            service
+                .merge_candidate()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             b"--workflow-merge-queue"
         );
     }
@@ -693,8 +761,8 @@ mod tests {
         assert!(service.publisher().is_none());
         let merge = service.merge_candidate().unwrap();
         assert_eq!(merge.reference().as_bytes(), b"refs/heads/ci/pr-7");
-        assert_eq!(merge.metadata().timestamp, 1_700_000_000);
-        assert_eq!(merge.metadata().message, b"Check the merged tree");
+        assert_eq!(merge.metadata().unwrap().timestamp, 1_700_000_000);
+        assert_eq!(merge.metadata().unwrap().message, b"Check the merged tree");
 
         let mut literal = merge_arguments();
         let at = literal
@@ -704,7 +772,12 @@ mod tests {
         literal[at + 1] = "--merge-method".into();
         let service = parse_server(&literal).unwrap().workflow_service.unwrap();
         assert_eq!(
-            service.merge_candidate().unwrap().metadata().message,
+            service
+                .merge_candidate()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .message,
             b"--merge-method"
         );
 
@@ -722,7 +795,7 @@ mod tests {
             service.merge_candidate().unwrap().principal()
         );
         assert_eq!(
-            service.merge_candidate().unwrap().style(),
+            service.merge_candidate().unwrap().style().unwrap(),
             fgit_forge::preparation::MergeCommitStyle::Squash
         );
     }
@@ -1122,7 +1195,7 @@ mod tests {
             vec!["--workflow-landing-principal"],
             vec!["--workflow-pull-request", "7"],
             vec!["--workflow-pull-requests"],
-            vec!["--workflow-merge-method", "squash"],
+            vec!["--workflow-merge-method", "rebase"],
         ] {
             let mut arguments = landing_arguments();
             arguments.extend(extra.into_iter().map(str::to_owned));
@@ -1165,7 +1238,12 @@ mod tests {
             let service = parse_server(&arguments).unwrap().workflow_service.unwrap();
             assert!(service.landing_principal().is_none());
             assert_eq!(
-                service.merge_candidate().unwrap().metadata().message,
+                service
+                    .merge_candidate()
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .message,
                 literal.as_bytes()
             );
         }

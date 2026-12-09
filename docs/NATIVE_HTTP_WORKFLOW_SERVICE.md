@@ -35,7 +35,9 @@ fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --workflow-ref refs/heads/main --workflow-dir ci \
   --workflow-input ci --workflow-input src \
   --workflow-run-parent /private/workflow-runs \
-  --workflow-interval-ms 1000 --workflow-attempt-timeout-secs 300 \
+  --workflow-interval-ms 1000 --workflow-attempt-timeout-secs 900 \
+  --workflow-step-timeout-secs 300 --workflow-run-timeout-secs 600 \
+  --workflow-stream-bytes 1048576 --workflow-total-output-bytes 8388608 \
   --workflow-publish-checks --workflow-principal PUBLISHER \
   --allow-pulls --allow-receive
 ```
@@ -51,8 +53,19 @@ optional check publication.
 The polling interval accepts 10–60000 milliseconds and defaults to 1000. Each
 attempt accepts a 1–3600 second deadline and defaults to 300. Pending publication,
 one source poll and its resulting publication share that finite request; an
-active attempt never renews its budget. Existing per-step, per-run and output
-limits continue to apply.
+active attempt never renews its budget.
+
+The four workflow execution options shown above select the native per-step,
+per-run, per-stream, and cumulative-output limits. Their defaults remain 60
+seconds, 600 seconds, 256 KiB, and 16 MiB respectively. See
+[operator budget ranges](NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits)
+for exact bounds and all supported command surfaces. The complete profile is
+validated before opening the service. These options require the full explicit
+workflow service configuration, and cannot enable execution on their own.
+They do not grant a publisher, queue landing authority, or an HTTP capability.
+A shorter attempt deadline, remaining service lifetime, or YAML deadline still
+wins over a larger execution cap. Saved pending execution retains its original
+profile and recovery identity.
 
 The CLI requires `--continuous --stop-file` so its signal and file controls own
 execution drain. Create the regular stop file or send SIGTERM/SIGINT to stop the
@@ -70,7 +83,9 @@ operator's explicit workflow service configuration.
 
 ### Replay missed branch updates
 
-Add `--workflow-ordered-branch-updates` to a plain branch controller and retain
+Add `--workflow-ordered-branch-updates` to a plain branch controller, an
+explicit `--workflow-pull-request NUMBER` source-head controller, or an automatic
+`--workflow-pull-requests` source-head collection, and retain
 its private run parent across restarts. The first poll starts at the latest
 change. Subsequent polls use settled event identities to replay the earliest
 pending net branch change, one per poll. An older commit must still be
@@ -82,9 +97,20 @@ Keep the ordered flag on future starts using that directory and scope. A
 latest-only restart of a bound controller refuses before HTTP readiness,
 leaving the pending branch updates for the next ordered start.
 
-Use a plain branch for ordered replay. The same trusted-local acknowledgement,
-authority checks, custody recovery, request limits and HTTP capability flags
-apply. See [ordered branch selection](NATIVE_REF_WORKFLOW_WATCH.md#ordered-branch-execution-after-a-restart)
+For an explicit PR, `--workflow-ref` remains its source branch. The PR must
+currently be open with visible source and target branches. Original settled
+source batches remain the replay cursor across PR metadata refreshes and
+target movement. Each pending original source tree executes with the current
+PR metadata and target pinned at one head. In collection mode, `--workflow-ref`
+remains the target branch and each discovered source has its own replay position.
+The collection binds ordered mode and source policy before readiness, even when
+empty; existing latest-only collections may upgrade while retaining current-tip
+publication. See [collection restart and upgrades](NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md#replay-missed-source-changes-for-every-discovered-pr).
+Merge candidates, queues and tags cannot use this mode.
+
+The same trusted-local acknowledgement, authority checks, custody recovery,
+request limits and HTTP capability flags apply.
+See [ordered branch selection](NATIVE_REF_WORKFLOW_WATCH.md#ordered-branch-execution-after-a-restart)
 for reachability and history limits.
 
 ## Checks, PRs and retained logs
@@ -100,11 +126,12 @@ the ordinary `TargetRefMoved` decision and counts as non-green. The controller
 continues through settled events and can publish the exact current tip. A
 graceful stop exits 1 if the service observed a refusal.
 
-For a plain branch controller, add `--workflow-allow-ancestor-checks` together
+For a plain branch, explicit PR source-head controller or source-head collection, add
+`--workflow-allow-ancestor-checks` together
 with `--workflow-ordered-branch-updates`, `--workflow-publish-checks`,
 `--workflow-principal PUBLISHER` and `--expected-incarnation INCARNATION` to
 publish an older execution when its commit remains a verified ancestor of that
-same visible branch. Tags, fixed PRs, PR collections and merge-queue/candidate
+same visible source branch. Tags and merge-queue/candidate
 profiles cannot select this option. The existing native proof bounds still
 apply; a force push that removes an undecided check's source from the branch
 refuses that publication. A check remains tied to the exact executed commit

@@ -209,6 +209,16 @@ test('disconnect clears private views and a late PR response cannot restore them
   assert.equal(h.app.client.connected, false); assert.equal(h.nodes.selected.textContent, ''); assert.equal(h.nodes.body.value, '');
   assert.match(h.nodes.status.textContent, /Disconnected/); assert.equal(h.calls.at(-1).signal.aborted, true);
 });
+test('dismissed review rows display the administrator without replacing their original owner', async () => {
+  const h = harness(call => new URL(call.url).pathname.endsWith('/reviews') ? json(reviews({ reviews: [
+    reviewRow({ decision: 'dismiss', freshness: 'dismissed', actor, dismissal_policy_epoch: 2, reason: '<script>literal dismissal</script>' }),
+  ] })) : null);
+  await h.connect(); await h.open(); h.nodes['reviews-load'].fire('click'); await settled();
+  assert.ok(h.nodes.reviews.textContent.includes(`${reviewer} · version 1 · dismiss`));
+  assert.ok(h.nodes.reviews.textContent.includes(`Dismissed by administrator ${actor} at policy epoch 2.`));
+  assert.ok(h.nodes.reviews.textContent.includes('<script>literal dismissal</script>'));
+  assert.equal(h.calls.some(call => call.method === 'POST'), false);
+});
 test('current credential rejection clears private views; stale rejection cannot clear a new connection', async () => {
   const pending = deferred(); let shows = 0;
   const h = harness(call => new URL(call.url).pathname.endsWith('/pulls/1') && ++shows === 1 ? pending.promise : null);
@@ -261,7 +271,7 @@ test('large text display is explicitly clipped while the full validated report r
 });
 test('asset module imports and HTML resources resolve within the declared PR static allowlist', () => {
   const rust = readFileSync(new URL(`${root}pulls.rs`, import.meta.url), 'utf8');
-  for (const file of ['pulls.mjs', 'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'pulls-view.mjs', 'pulls-resolution.mjs', 'pulls-resolution-view.mjs', 'pulls.css']) {
+  for (const file of ['pulls.mjs', 'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'pulls-view.mjs', 'pulls-dismissal-view.mjs', 'pulls-resolution.mjs', 'pulls-resolution-view.mjs', 'pulls.css']) {
     assert.ok(rust.includes(`b"/ui/${file}"`));
     if (file.endsWith('.mjs')) {
       const source = readFileSync(new URL(`${root}${file}`, import.meta.url), 'utf8');

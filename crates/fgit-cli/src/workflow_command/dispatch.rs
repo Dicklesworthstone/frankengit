@@ -10,6 +10,8 @@ const USAGE: &str = "usage: fg workflow dispatch <storage-root> <tenant-id> <rep
   --expected-head <snapshot-token> --expected-commit <native-oid>
   [--expected-incarnation <id>] [--object-format sha1|sha256]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
+  [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
+  [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
   [--artifact-root <absolute-private-directory>]
   [--artifact-logs] [--artifact <workflow:job:output> ...]
   [--artifact-hex <workflow-path-hex:job:output-path-hex> ...]
@@ -28,7 +30,8 @@ The event is an operator-supplied selection key, not evidence of an accepted pus
 No unattended trigger, automatic retry, secret injection or green check is created.
 
 At most 32 definitions, 1 MiB workflow text, 128 selected jobs and 512 selected
-steps. Workflows share the native 600-second run and 16 MiB captured-output budgets.
+steps. Workflows share the selected run and captured-output budgets, defaulting
+to 600 seconds and 16 MiB. Request deadlines can only shorten execution.
 Selected artifact files and --artifact-logs share one cumulative byte allowance
 across every child: 16 MiB per payload and 64 MiB total by default. Log-only capture
 requires --artifact-root but no file selector; bounded raw stdout/stderr from each
@@ -165,7 +168,7 @@ fn execute(options: Options, event: &str) -> Result<u8, String> {
                     &options.parent,
                     &options.inputs,
                     expected,
-                    Default::default(),
+                    options.limits,
                     artifact_config.as_ref(),
                 ))
                 .map_err(|e| e.to_string())
@@ -226,6 +229,29 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dispatch_preserves_shared_execution_budgets_and_refuses_ambiguous_flags() {
+        assert_eq!(options(&args()).unwrap().0.limits, Default::default());
+        let mut input = args();
+        for (flag, value) in [
+            ("--workflow-step-timeout-secs", "900"),
+            ("--workflow-run-timeout-secs", "1800"),
+            ("--workflow-stream-bytes", "1048576"),
+            ("--workflow-total-output-bytes", "4194304"),
+        ] {
+            input.extend([flag.into(), value.into()]);
+        }
+        let (parsed, event) = options(&input).unwrap();
+        assert_eq!(event, "push");
+        assert_eq!(parsed.limits.step_timeout.as_secs(), 900);
+        assert_eq!(parsed.limits.run_timeout.as_secs(), 1800);
+        assert_eq!(parsed.limits.stream_bytes, 1024 * 1024);
+        assert_eq!(parsed.limits.total_output_bytes, 4 * 1024 * 1024);
+        input.extend(["--workflow-run-timeout-secs".into(), "1800".into()]);
+        assert!(options(&input).is_err());
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

@@ -32,6 +32,7 @@ mod publication;
 mod pull_request;
 mod queue;
 mod read_refusal;
+mod review_dismissal;
 pub use discussions::DiscussionReadRefusal;
 pub use events::{ForgeEventDisclosureProfile, ForgeEventReadGrants};
 pub use issues::IssueReadRefusal;
@@ -50,7 +51,9 @@ pub use pull_request::{
     PullRequestCommentView, PullRequestCommentsPage, PullRequestCommentsReadRefusal,
 };
 pub use pull_request::{PullRequestSearchPage, PullRequestSearchRefusal};
-pub use queue::{PreparedQueueHeadBundle, QueueRead, QueueReadRefusal};
+pub use queue::{
+    PreparedQueueHeadBundle, PreparedQueueHeadRebaseBundle, QueueRead, QueueReadRefusal,
+};
 mod session_state;
 mod sessions;
 mod source_browse;

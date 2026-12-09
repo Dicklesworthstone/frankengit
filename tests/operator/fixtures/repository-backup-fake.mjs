@@ -18,7 +18,7 @@ export async function fakeRepositoryBackup(configPath) {
       if (['--trusted-local', '--resume'].includes(flag)) flags.set(flag, true);
       else flags.set(flag, args[++at]);
     }
-    const allowed = ['--trusted-local', '--resume', '--expected-sha256', '--max-archive-bytes', '--timeout-secs',
+    const allowed = ['--trusted-local', '--resume', '--expected-sha256', '--max-archive-bytes', '--max-objects', '--max-blob-bytes', '--timeout-secs',
       '--approval', '--trust-key', '--tenant-id', '--repository-id', '--incarnation-id', '--object-format', '--minimum-head-generation',
       operation === 'verify' ? '--verification-instance' : '--destination-instance'];
     if (!flags.get('--trusted-local') || [...flags.keys()].some(k => !allowed.includes(k)) || (operation === 'verify' && flags.has('--resume'))) throw Error('wrong grammar');

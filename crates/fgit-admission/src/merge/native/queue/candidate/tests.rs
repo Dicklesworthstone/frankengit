@@ -1,5 +1,6 @@
 use super::*;
 
+mod rebase;
 mod squash;
 use crate::merge::native::NativeMergeMethod;
 use crate::{CanonicalRefState, PermittedObjectClosure, permitted_object_closure_root};

@@ -3,17 +3,20 @@
 // authorizes an untrusted job or establishes canonical repository authority.
 import { constants } from 'node:fs';
 import { open, lstat, realpath } from 'node:fs/promises';
-import { resolve, dirname, basename, join, sep } from 'node:path';
+import { resolve, dirname, basename, isAbsolute, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, exact,
+import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, checkBackupInventoryLimits, exact,
   readBackupControl, publishBackupControl } from './repository-backup-io.mjs';
-import { backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
+import { backupLfsReplicaName, backupLfsSha256 } from './repository-backup-lfs.mjs';
+import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { replicateRepositoryBackup, repositoryBackupReplicationCheckpoint } from './repository-backup-replication.mjs';
 import { repositoryBackupUploadTarget, uploadRepositoryBackup } from './repository-backup-upload.mjs';
 
 export const BACKUP_UPLOAD_JOB_TYPE = 'repository_backup_upload_intent_v1';
+export const PAIRED_BACKUP_UPLOAD_JOB_TYPE = 'repository_backup_upload_intent_v2';
 export const MAX_BACKUP_UPLOAD_TARGETS = 16;
 export const MAX_BACKUP_UPLOAD_TOTAL_BYTES = 3 * MAX_BACKUP_UPLOAD_TARGETS * BACKUP_LIMITS.maximumArchiveBytes;
+export const MAX_PAIRED_BACKUP_UPLOAD_TOTAL_BYTES = 2 * MAX_BACKUP_UPLOAD_TOTAL_BYTES;
 const MAX_TARGET_TEXT = 256 * 1024;
 const IDENTITY = ['tenant_id', 'repository_id', 'incarnation_id', 'object_format'];
 const FIELDS = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
@@ -31,7 +34,7 @@ const approvalName = checkpoint => `checkpoint-sha256-${checkpoint.approval_sha2
 
 function logicalTarget(target) {
   const result = {};
-  for (const kind of ['archive', 'approval']) {
+  for (const kind of Object.keys(target)) {
     const url = new URL(target[kind].get);
     // Method-specific query capabilities are deliberately absent from identity.
     // This still relies on the service identifying its objects by origin/path.
@@ -40,13 +43,13 @@ function logicalTarget(target) {
   return Object.freeze(result);
 }
 const targetId = target => hash(encode(target));
-function targets(value) {
+function targets(value, paired) {
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_BACKUP_UPLOAD_TARGETS) fail('backup_upload_job_targets');
   let bytes = 0; const objects = new Set();
   const rows = value.map(row => {
     if (!row || typeof row !== 'object' || Array.isArray(row)
       || Object.keys(row).some(key => !['target', 'caFile'].includes(key)) || !Object.hasOwn(row, 'target')) fail('backup_upload_job_targets');
-    const target = repositoryBackupUploadTarget(row.target), logical = logicalTarget(target);
+    const target = repositoryBackupUploadTarget(row.target, paired), logical = logicalTarget(target);
     for (const pair of Object.values(target)) for (const url of Object.values(pair)) bytes += Buffer.byteLength(url);
     if (bytes > MAX_TARGET_TEXT) fail('backup_upload_job_target_bytes');
     for (const object of Object.values(logical)) {
@@ -63,20 +66,38 @@ function targets(value) {
 export function repositoryBackupUploadJobOptions(raw, mode) {
   const extra = mode === 'seal' ? ['jobDirectory', 'input', 'approval'] : mode === 'run' ? ['intent'] : null;
   const common = ['trustedLocal', 'trustKey', 'policy', 'targets', 'maximumBytes', 'maximumTotalBytes',
-    'timeoutMs', 'signal', 'now', 'onProgress'];
+    'timeoutMs', 'signal', 'now', 'onProgress', 'expectedLfsSha256', 'fg', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes',
+    ...(mode === 'seal' ? ['lfsArchive'] : [])];
   if (extra === null || !raw || typeof raw !== 'object' || Array.isArray(raw)
     || Object.keys(raw).some(key => ![...common, ...extra].includes(key)) || raw.trustedLocal !== true) fail('backup_upload_job_options');
   const paths = Object.fromEntries([...extra, 'trustKey'].map(key => [key, absolute(raw[key])]));
-  const captured = targets(raw.targets), policy = backupPolicy(raw.policy);
+  const paired = raw.expectedLfsSha256 !== undefined;
+  if (mode === 'seal' && (raw.lfsArchive !== undefined) !== paired) fail('backup_lfs_pair_required');
+  let native;
+  if (paired) {
+    checkBackupInventoryLimits(raw);
+    const fg = backupPath(raw.fg);
+    if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
+    native = { expectedLfsSha256: backupLfsSha256(raw.expectedLfsSha256), fg,
+      verificationInstance: backupDecimal(raw.verificationInstance, 9223372036854775807n),
+      maximumObjects: raw.maximumObjects, maximumBlobBytes: raw.maximumBlobBytes };
+    if (mode === 'seal') paths.lfsArchive = absolute(raw.lfsArchive);
+  } else if (['fg', 'verificationInstance', 'maximumObjects', 'maximumBlobBytes'].some(key => raw[key] !== undefined)) {
+    fail('backup_lfs_pair_required');
+  }
+  const captured = targets(raw.targets, paired), policy = backupPolicy(raw.policy);
   const live = backupLifetime({ maximumBytes: raw.maximumBytes, timeoutMs: raw.timeoutMs,
     signal: raw.signal, now: raw.now, onProgress: raw.onProgress });
-  const maximumTotalBytes = raw.maximumTotalBytes ?? 3 * live.maximumBytes * (mode === 'seal' ? 1 : captured.length);
-  if (!Number.isSafeInteger(maximumTotalBytes) || maximumTotalBytes < 1 || maximumTotalBytes > MAX_BACKUP_UPLOAD_TOTAL_BYTES) fail('backup_upload_job_budget');
+  const passes = mode === 'seal' ? (paired ? 5 : 3) : (paired ? 6 : 3) * captured.length;
+  const maximumTotalBytes = raw.maximumTotalBytes ?? passes * live.maximumBytes;
+  if (!Number.isSafeInteger(maximumTotalBytes) || maximumTotalBytes < 1
+    || maximumTotalBytes > (paired ? MAX_PAIRED_BACKUP_UPLOAD_TOTAL_BYTES : MAX_BACKUP_UPLOAD_TOTAL_BYTES)) fail('backup_upload_job_budget');
   const directory = mode === 'seal' ? paths.jobDirectory : dirname(paths.intent);
   const separate = [paths.trustKey, ...captured.flatMap(row => row.caFile === undefined ? [] : [row.caFile]),
-    ...(mode === 'seal' ? [paths.input, paths.approval] : [])];
+    ...(mode === 'seal' ? [paths.input, paths.approval] : []),
+    ...(native ? [native.fg] : []), ...(paths.lfsArchive ? [paths.lfsArchive] : [])];
   if (separate.some(path => overlaps(directory, path))) fail('backup_upload_job_separate_paths');
-  return Object.freeze({ ...paths, trustedLocal: true, targets: captured, policy,
+  return Object.freeze({ ...paths, ...native, trustedLocal: true, targets: captured, policy,
     maximumBytes: live.maximumBytes, maximumTotalBytes, timeoutMs: raw.timeoutMs,
     signal: live.signal, now: raw.now, onProgress: live.onProgress });
 }
@@ -160,10 +181,17 @@ async function publishExact(owner, path, bytes, live) {
 }
 function jobReport(intent, manifest) {
   return Object.freeze({ intent, sha256: hash(encode(manifest)), checkpoint: manifest.checkpoint,
-    artifact: Object.freeze({ ...manifest.statement.artifact }), target_ids: Object.freeze(manifest.targets.map(targetId)) });
+    artifact: Object.freeze({ ...manifest.statement.artifact }),
+    ...(manifest.lfs_companion ? { lfs_companion: Object.freeze({ ...manifest.lfs_companion }) } : {}), target_ids: Object.freeze(manifest.targets.map(targetId)) });
 }
 const clockOptions = (options, live) => ({ maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal,
   ...(options.now === undefined ? {} : { now: options.now }) });
+function nativePair(options, lfsArchive) {
+  if (!lfsArchive) return undefined;
+  return { trustedLocal: true, lfsArchive, expectedLfsSha256: options.expectedLfsSha256,
+    verificationInstance: options.verificationInstance, fg: options.fg,
+    maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes };
+}
 function checkpointOf(envelope, approved) {
   return Object.freeze({ approval_sha256: hash(envelope), trusted_key_id: approved.authentication.trusted_key_id });
 }
@@ -192,28 +220,54 @@ export async function sealRepositoryBackupUploadJob(raw) {
   try {
     const owner = await ownDirectory(options.jobDirectory, live); owned.push(owner);
     await separate(owner, [options.approval, options.trustKey, ...options.targets.flatMap(row => row.caFile ? [row.caFile] : [])], live);
+    const sourceFiles = [];
+    if (options.lfsArchive) {
+      const paths = [options.input, options.approval, options.trustKey, options.lfsArchive, options.fg];
+      await separate(owner, paths, live);
+      for (const path of paths) {
+        const file = await ownFile(path, live, { privateFile: false }); owned.push(file); sourceFiles.push(file);
+      }
+    }
     const envelope = await readBackupControl(options.approval, BACKUP_LIMITS.envelopeBytes, live);
     const key = await readBackupControl(options.trustKey, BACKUP_LIMITS.keyBytes, live);
     const approved = await verifyRepositoryBackupApproval(envelope, key, options.policy, clockOptions(options, live));
     const checkpoint = checkpointOf(envelope, approved), statement = approved.authentication.statement;
-    if (3 * Number(statement.artifact.bytes) > options.maximumTotalBytes) fail('backup_upload_job_budget');
+    let lfsPin;
+    if (options.lfsArchive) {
+      const size = (await lstat(options.lfsArchive, { bigint: true })).size;
+      if (size < 1n || size > BigInt(live.maximumBytes)) fail('backup_upload_job_file_size');
+      lfsPin = Object.freeze({ sha256: options.expectedLfsSha256, bytes: String(size) });
+    }
+    const reserve = 3 * Number(statement.artifact.bytes) + 2 * Number(lfsPin?.bytes ?? 0);
+    if (reserve > options.maximumTotalBytes) fail('backup_upload_job_budget');
     await separate(owner, [options.input], live);
-    const gate = async () => { live.check(); approved.checkCurrent(); await owner.check(); live.check(); };
+    const gate = async () => {
+      live.check(); approved.checkCurrent(); await owner.check();
+      for (const file of sourceFiles) await file.check();
+      live.check();
+    };
     snapshot = await replicateRepositoryBackup({ candidates: [{ input: options.input, approval: options.approval }],
       trustKey: options.trustKey, policy: options.policy, destination: owner.path, checkpoint,
-      maximumBytes: live.maximumBytes, maximumTotalBytes: Math.min(options.maximumTotalBytes, 3 * Number(statement.artifact.bytes)),
+      maximumBytes: live.maximumBytes, maximumTotalBytes: reserve, ...nativePair(options, options.lfsArchive),
       timeoutMs: live.remaining(), signal: live.signal, ...(options.now === undefined ? {} : { now: options.now }),
       onProgress: gate });
     const archive = await ownFile(snapshot.candidate.input, live, { expectedSize: statement.artifact.bytes }); owned.push(archive);
     const approval = await ownFile(snapshot.candidate.approval, live, { expectedSize: envelope.length }); owned.push(approval);
     if (!envelope.equals(await readBackupControl(approval.path, BACKUP_LIMITS.envelopeBytes, live, true))) fail('backup_upload_job_checkpoint_mismatch');
-    const manifest = { type: BACKUP_UPLOAD_JOB_TYPE, schema_version: 1, directory: owner.identity,
-      checkpoint, policy: options.policy, statement, targets: options.targets.map(row => row.logical) };
+    let companion;
+    if (lfsPin) {
+      if (snapshot.lfs_companion?.sha256 !== lfsPin.sha256 || snapshot.lfs_companion.bytes !== lfsPin.bytes) fail('backup_upload_job_lfs_mismatch');
+      companion = await ownFile(join(owner.path, backupLfsReplicaName(lfsPin.sha256)), live, { expectedSize: lfsPin.bytes });
+      owned.push(companion);
+    }
+    const manifest = { type: lfsPin ? PAIRED_BACKUP_UPLOAD_JOB_TYPE : BACKUP_UPLOAD_JOB_TYPE,
+      schema_version: lfsPin ? 2 : 1, directory: owner.identity,
+      checkpoint, policy: options.policy, statement, ...(lfsPin ? { lfs_companion: lfsPin } : {}), targets: options.targets.map(row => row.logical) };
     const bytes = encode(manifest);
     if (bytes.length > BACKUP_LIMITS.envelopeBytes) fail('backup_upload_job_intent_size');
     const intent = join(owner.path, `upload-job-sha256-${hash(bytes)}.json`); job = jobReport(intent, manifest);
     await notifications.emit({ phase: 'snapshot_retained', job });
-    await gate(); await archive.check(); await approval.check();
+    await gate(); await archive.check(); await approval.check(); await companion?.check();
     await publishExact(owner, intent, bytes, { ...live, check() { live.check(); approved.checkCurrent(); } });
     completed = Object.freeze({ type: 'repository_backup_upload_job_sealed', state: 'complete', job, snapshot,
       source_custody_retained: true, network_accessed: false });
@@ -236,23 +290,32 @@ function decodeIntent(bytes, path, owner) {
   let value;
   try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
   catch { fail('backup_upload_job_intent'); }
-  if (!exact(value, ['type', 'schema_version', 'directory', 'checkpoint', 'policy', 'statement', 'targets'])
-    || value.type !== BACKUP_UPLOAD_JOB_TYPE || value.schema_version !== 1
+  const paired = value?.type === PAIRED_BACKUP_UPLOAD_JOB_TYPE;
+  if (!exact(value, ['type', 'schema_version', 'directory', 'checkpoint', 'policy', 'statement', 'targets', ...(paired ? ['lfs_companion'] : [])])
+    || value.type !== (paired ? PAIRED_BACKUP_UPLOAD_JOB_TYPE : BACKUP_UPLOAD_JOB_TYPE) || value.schema_version !== (paired ? 2 : 1)
     || !exact(value.directory, ['path', 'device', 'inode']) || value.directory.path !== owner.path
     || !decimal(value.directory.device) || !decimal(value.directory.inode)
     || value.directory.device !== owner.identity.device || value.directory.inode !== owner.identity.inode
     || !Array.isArray(value.targets) || value.targets.length < 1 || value.targets.length > MAX_BACKUP_UPLOAD_TARGETS) fail('backup_upload_job_intent');
+  let lfsPin;
+  if (paired) {
+    if (!exact(value.lfs_companion, ['sha256', 'bytes']) || !hex(value.lfs_companion.sha256)
+      || !decimal(value.lfs_companion.bytes) || BigInt(value.lfs_companion.bytes) < 1n
+      || BigInt(value.lfs_companion.bytes) > BigInt(BACKUP_LIMITS.maximumArchiveBytes)) fail('backup_upload_job_intent');
+    lfsPin = Object.freeze({ sha256: value.lfs_companion.sha256, bytes: value.lfs_companion.bytes });
+  }
+  const keys = paired ? ['archive_sha256', 'lfs_sha256', 'approval_sha256'] : ['archive_sha256', 'approval_sha256'];
   const objects = new Set(); let previous = '';
   const logical = value.targets.map(row => {
-    if (!exact(row, ['archive_sha256', 'approval_sha256']) || !hex(row.archive_sha256) || !hex(row.approval_sha256)) fail('backup_upload_job_intent');
-    const result = Object.freeze({ archive_sha256: row.archive_sha256, approval_sha256: row.approval_sha256 });
+    if (!exact(row, keys) || keys.some(key => !hex(row[key]))) fail('backup_upload_job_intent');
+    const result = Object.freeze(Object.fromEntries(keys.map(key => [key, row[key]])));
     const id = targetId(result); if (id <= previous) fail('backup_upload_job_intent'); previous = id;
     for (const digest of Object.values(result)) { if (objects.has(digest)) fail('backup_upload_job_intent'); objects.add(digest); }
     return result;
   });
-  const result = { type: value.type, schema_version: 1, directory: owner.identity,
+  const result = { type: value.type, schema_version: value.schema_version, directory: owner.identity,
     checkpoint: repositoryBackupReplicationCheckpoint(value.checkpoint), policy: backupPolicy(value.policy),
-    statement: value.statement, targets: logical };
+    statement: value.statement, ...(lfsPin ? { lfs_companion: lfsPin } : {}), targets: logical };
   if (!encode(result).equals(bytes)) fail('backup_upload_job_noncanonical_intent');
   return result;
 }
@@ -270,7 +333,9 @@ export async function runRepositoryBackupUploadJob(raw) {
   const notifications = observer(options);
   const childFailures = new WeakSet();
   const owned = [], completedTargets = []; let problem, completed, job, active = null, total = 0;
-  const accounting = () => Object.freeze({ total_payload_bytes: String(total), total_payload_budget: String(options.maximumTotalBytes) });
+  const accounting = () => Object.freeze({ total_payload_bytes: String(total), total_payload_budget: String(options.maximumTotalBytes),
+    ...(options.expectedLfsSha256 ? { native_preflight_metered: false,
+      native_preflight_maximum_archive_bytes: String(live.maximumBytes) } : {}) });
   const state = () => Object.freeze({ state: completed ? 'complete' : 'incomplete', job: job ?? null,
     completed_targets: Object.freeze([...completedTargets]), active_target: active, streaming: accounting() });
   try {
@@ -279,10 +344,13 @@ export async function runRepositoryBackupUploadJob(raw) {
     const intentFile = await ownFile(intent, live, { maximum: BACKUP_LIMITS.envelopeBytes }); owned.push(intentFile);
     const encoded = await readBackupControl(intent, BACKUP_LIMITS.envelopeBytes, live, true);
     await intentFile.check(); const manifest = decodeIntent(encoded, intent, owner);
+    if (manifest.lfs_companion?.sha256 !== options.expectedLfsSha256) fail('backup_upload_job_lfs_mismatch');
     if (IDENTITY.some(field => options.policy[field] !== manifest.policy[field])
       || BigInt(options.policy.minimum_head_generation) < BigInt(manifest.policy.minimum_head_generation)) fail('backup_upload_job_policy_mismatch');
     if (JSON.stringify(options.targets.map(row => row.logical)) !== JSON.stringify(manifest.targets)) fail('backup_upload_job_target_mismatch');
-    await separate(owner, [options.trustKey, ...options.targets.flatMap(row => row.caFile ? [row.caFile] : [])], live);
+    const outside = [options.trustKey, ...options.targets.flatMap(row => row.caFile ? [row.caFile] : []),
+      ...(options.fg ? [options.fg] : [])];
+    await separate(owner, outside, live);
     const approvalPath = join(owner.path, approvalName(manifest.checkpoint));
     const approval = await ownFile(approvalPath, live, { maximum: BACKUP_LIMITS.envelopeBytes }); owned.push(approval);
     const envelope = await readBackupControl(approvalPath, BACKUP_LIMITS.envelopeBytes, live, true);
@@ -293,27 +361,35 @@ export async function runRepositoryBackupUploadJob(raw) {
     matchCheckpoint(manifest.checkpoint, checkpointOf(envelope, approved));
     if (JSON.stringify(manifest.statement) !== JSON.stringify(approved.authentication.statement)) fail('backup_upload_job_statement_mismatch');
     job = jobReport(intent, manifest);
-    const size = Number(approved.authentication.statement.artifact.bytes), reserve = 3 * size;
+    const size = Number(approved.authentication.statement.artifact.bytes), lfsSize = Number(manifest.lfs_companion?.bytes ?? 0);
+    if (lfsSize > live.maximumBytes) fail('backup_upload_job_file_size');
+    const reserve = 3 * (size + lfsSize);
     if (reserve * options.targets.length > options.maximumTotalBytes) fail('backup_upload_job_budget');
     const input = join(owner.path, archiveName(approved.authentication.statement));
     const archive = await ownFile(input, live, { expectedSize: size }); owned.push(archive);
     // TLS trust is captured for this attempt just like the independent signing
     // key. A later destination must not reopen silently substituted CA bytes.
-    const certificates = [];
+    let companion;
+    if (manifest.lfs_companion) {
+      companion = await ownFile(join(owner.path, backupLfsReplicaName(manifest.lfs_companion.sha256)), live, { expectedSize: lfsSize });
+      owned.push(companion);
+      const executable = await ownFile(options.fg, live, { privateFile: false }); owned.push(executable);
+    }
     for (const path of new Set(options.targets.flatMap(row => row.caFile ? [row.caFile] : []))) {
       const certificate = await ownFile(path, live, { maximum: BACKUP_LIMITS.envelopeBytes, privateFile: false });
-      owned.push(certificate); certificates.push(certificate);
+      owned.push(certificate);
     }
     const gate = async () => {
-      live.check(); approved.checkCurrent(); await owner.check();
-      for (const file of [intentFile, approval, trust, archive, ...certificates]) await file.check();
-      await separate(owner, [options.trustKey, ...options.targets.flatMap(row => row.caFile ? [row.caFile] : [])], live);
+      live.check(); approved.checkCurrent();
+      for (const file of owned) await file.check();
+      await separate(owner, outside, live);
       live.check();
     };
     const finish = () => Object.freeze({ type: 'repository_backup_upload_job_run', state: 'complete', job,
       completed_targets: Object.freeze([...completedTargets]), streaming: accounting(),
       cancellation_requested: Boolean(options.signal?.aborted), remote_readback_verified: true,
-      native_content_verified: false, remote_physical_durability_verified: false,
+      native_content_verified: Boolean(companion), ...(companion ? { lfs_companion_signed: false,
+        lfs_readback_verified: true } : {}), remote_physical_durability_verified: false,
       failure_domain_independence_verified: false, newest_checkpoint_verified: false });
     await notifications.emit({ phase: 'job_verified', job }); await gate();
     for (const row of options.targets) {
@@ -322,6 +398,7 @@ export async function runRepositoryBackupUploadJob(raw) {
       let receipt;
       try {
         receipt = await uploadRepositoryBackup({ input, approval: approvalPath, trustKey: options.trustKey,
+          ...nativePair(options, companion?.path),
           policy: options.policy, target: row.target, ...(row.caFile ? { caFile: row.caFile } : {}), checkpoint: manifest.checkpoint,
           maximumBytes: live.maximumBytes, maximumTotalBytes: Math.min(reserve, options.maximumTotalBytes - total),
           timeoutMs: live.remaining(), signal: live.signal, ...(options.now === undefined ? {} : { now: options.now }),

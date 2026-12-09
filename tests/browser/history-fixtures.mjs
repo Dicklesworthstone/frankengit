@@ -19,10 +19,46 @@ export function fixture(algorithm = 'sha1', path = '66696c65') {
   const common = { schema_version: 1, tenant_id: scope.tenant, repository_id: scope.repository, repository_incarnation: scope.incarnation,
     object_format: algorithm, source_head: 'authority-head', snapshot_token: head, ref_hex: hex(bytes(ref)), source_commit: tip.object_id,
     read_only: true, transaction_created: false, published: false };
-  const calls = [], config = { mutate: null, respond: null };
+  const calls = [], config = { mutate: null, respond: null, pathMatches: null };
   function log(form) {
     if (form.get('first_parent') === 'true') {
       const after = Number(form.get('cursor')?.split('/').at(-1) ?? 0), limit = Number(form.get('limit') ?? 20);
+      if (form.has('message_contains_hex')) {
+        const needleHex = form.get('message_contains_hex'), needle = Buffer.from(needleHex, 'hex');
+        const scan = Number(form.get('scan_limit') ?? 256), matches = [];
+        let end = after;
+        while (end < records.length && end < 4096 && end - after < scan && matches.length < limit) {
+          const row = records[end++], body = Buffer.from(row.body_hex, 'hex');
+          if (body.subarray(body.indexOf('\n\n') + 2).includes(needle)) matches.push(row);
+        }
+        const root = end === records.length, visited = records.slice(0, end);
+        const reason = root ? 'root_reached' : end === 4096 ? 'commit_limit' : matches.length === limit ? 'match_limit' : 'scan_limit';
+        const digest = createHash('sha256').update(needle).digest('hex');
+        return { ...common, type: 'source_first_parent_message_log', profile: 'first-parent-message-prefix-v1',
+          scope: 'first_parent_matching_message', ordering: 'stored-first-parent-v1', message_selection: 'byte-exact-contains-v1',
+          message_contains_hex: needleHex, author_identity_verified: false, page_complete: true, after, limit, scan_limit: scan,
+          root_reached: root, stop_reason: reason, scanned_commits: end - after, visited_commits: end,
+          visited_parent_edges: visited.reduce((n, row) => n + row.parents.length, 0),
+          metadata_bytes: visited.reduce((n, row) => n + row.body_hex.length / 2, 0),
+          next_cursor: root || end === 4096 ? null : `fgfpm1/${digest}/fgfp1/${head}/${common.ref_hex}/${algorithm}/${common.source_commit}/${end}`,
+          commits: matches };
+      }
+      if (form.has('path_hex')) {
+        const selectedPath = form.get('path_hex'), matches = []; let end = after;
+        while (end < records.length && matches.length < limit) {
+          const row = records[end], parent = records[end + 1];
+          if (selectedPath === path && (config.pathMatches === null ? !parent || row.tree !== parent.tree : config.pathMatches.has(row.object_id))) matches.push(row);
+          end++;
+        }
+        const root = end === records.length, visited = records.slice(0, end + Number(!root));
+        const trees = new Set(visited.map(row => row.tree)).size;
+        return { ...common, type: 'source_first_parent_path_log', profile: 'first-parent-path-prefix-v1', ordering: 'stored-first-parent-v1',
+          path_hex: selectedPath, path_selection: 'changed-against-first-parent-v1', history_simplified: false, renames_followed: false,
+          author_identity_verified: false, page_complete: true, after, limit, root_reached: root, scanned_commits: end - after,
+          visited_commits: visited.length, visited_parent_edges: visited.reduce((count, row) => count + row.parents.length, 0),
+          metadata_bytes: visited.reduce((count, row) => count + row.body_hex.length / 2, 0), tree_entries: trees, cached_bytes: trees * 64,
+          next_cursor: root ? null : `fgfpp1/${head}/${common.ref_hex}/${algorithm}/${common.source_commit}/${selectedPath}/${end}`, commits: matches };
+      }
       const end = Math.min(after + limit, records.length), visited = records.slice(0, end), root = end === records.length;
       return { ...common, type: 'source_first_parent_log', profile: 'first-parent-prefix-v1', ordering: 'stored-first-parent-v1',
         author_identity_verified: false, page_complete: true, after, limit, root_reached: root, visited_commits: end,
@@ -31,10 +67,16 @@ export function fixture(algorithm = 'sha1', path = '66696c65') {
         next_cursor: root ? null : `fgfp1/${head}/${hex(bytes(ref))}/${algorithm}/${tip.object_id}/${end}`,
         commits: records.slice(after, end) };
     }
-    const selected = form.has('path_hex'), queryPath = form.get('path_hex'), all = selected && queryPath !== path ? [] : records;
+    const selected = form.has('path_hex'), queryPath = form.get('path_hex'), needle = form.get('message_contains_hex');
+    let all = selected && queryPath !== path ? [] : records;
+    if (needle !== null) all = all.filter(row => {
+      const body = Buffer.from(row.body_hex, 'hex'), split = body.indexOf(Buffer.from('\n\n'));
+      return split >= 0 && body.subarray(split + 2).indexOf(Buffer.from(needle, 'hex')) >= 0;
+    });
     const after = Number(form.get('after') ?? 0), limit = Number(form.get('limit') ?? 20), end = Math.min(after + limit, all.length);
     return { ...common, type: selected ? 'source_path_log' : 'source_log', author_identity_verified: false,
       ...(selected ? { path_hex: queryPath, path_selection: 'changed-against-any-parent-v1', total_commits_scope: 'matching-path', history_simplified: false, renames_followed: false } : {}),
+      ...(needle === null ? {} : { message_contains_hex: needle, message_selection: 'byte-exact-contains-v1', total_commits_scope: 'matching-message', history_simplified: false }),
       ordering: 'child-before-parent-native-id-v1', page_complete: true, after, limit, total_commits: all.length,
       next_after: end < all.length ? end : null, commits: all.slice(after, end) };
   }

@@ -157,6 +157,7 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         super::check_evidence::NAME if options.pulls => Some(PULLS_CHECK_EVIDENCE_READ),
         "frankengit_source_log"
         | "frankengit_source_blame"
+        | "frankengit_source_related"
         | "frankengit_source_historical_tree"
         | "frankengit_source_historical_blob"
         | "frankengit_source_compare"

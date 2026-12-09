@@ -34,6 +34,12 @@ impl ShallowProof {
         }
     }
 
+    pub(crate) fn history_edges(&self, oid: GitOid) -> Option<&[(GitOid, ObjectType)]> {
+        let object = self.objects.get(&oid)?;
+        matches!(object.kind, ObjectType::Commit | ObjectType::Tag)
+            .then_some(object.edges.as_slice())
+    }
+
     pub(crate) fn update(&self, request: &PackRequest) -> Result<ShallowUpdate, WireError> {
         boundary_update(&self.objects, request, &self.limits, &mut || {
             !self.deadline.expired()

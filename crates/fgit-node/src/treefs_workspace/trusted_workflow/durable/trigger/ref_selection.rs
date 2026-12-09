@@ -62,7 +62,7 @@ pub(super) async fn next_change_at<S, C>(
     tip: GitOid,
     maximum_steps: usize,
     cancelled: &C,
-    settled: Option<&(dyn Fn(RepositoryDecisionBatchId) -> bool + Sync)>,
+    settled: Option<&(dyn Fn(RepositoryDecisionBatchId, GitOid) -> bool + Sync)>,
 ) -> Result<(GitOid, LatestRefChange), AdmissionMaterializationRefusal>
 where
     S: AsyncAuthorityStore + ?Sized,
@@ -133,7 +133,7 @@ where
                 let Some(settled) = settled else {
                     return Ok(change);
                 };
-                if settled(batch_id) {
+                if settled(batch_id, commit) {
                     return Ok(next.unwrap_or(change));
                 }
                 next = Some(change);

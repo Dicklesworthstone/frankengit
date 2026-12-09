@@ -1,6 +1,7 @@
+import { supportsCommitPatch } from './history-changes.mjs';
 import { HistoryClient, HISTORICAL_FILE_LIMIT } from './history.mjs';
-import { bytePath, HISTORY_LIMITS } from './history-data.mjs';
-import { decimal, text, utf8, hex, unhex } from './pulls-core.mjs';
+import { bytePath, messageQuery, HISTORY_LIMITS } from './history-data.mjs';
+import { decimal, oid, text, utf8, hex, unhex } from './pulls-core.mjs';
 const LINE_PAGE = 200, PREVIEW_BYTES = 65536;
 const COMPARE_PAGE = 25, COMPARE_HUNKS = 128, COMPARE_BYTES = 512 * 1024;
 const visible = value => String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
@@ -22,7 +23,7 @@ function components(path) {
 export function mountHistory(doc, options = {}) {
   const client = options.client ?? new HistoryClient({ href: options.href ?? globalThis.location.href, fetchImpl: options.fetchImpl, cryptoImpl: options.cryptoImpl });
   const get = id => { const node = doc.getElementById(id); if (!node) throw new Error(`Missing history control ${id}`); return node; };
-  const ids = ['connect', 'token', 'ref', 'format', 'mode', 'open', 'disconnect', 'snapshot', 'query', 'path', 'path-kind', 'limit',
+  const ids = ['connect', 'token', 'ref', 'format', 'mode', 'open', 'disconnect', 'snapshot', 'query', 'path', 'path-kind', 'message', 'message-kind', 'limit', 'scan-limit',
     'log', 'first', 'end', 'blame', 'status', 'cancel', 'download', 'breadcrumbs', 'content', 'paging',
     'compare', 'before-ref', 'before-tip', 'compare-mode', 'compare-paths', 'compare-path-kind', 'compare-run'];
   const ui = Object.fromEntries(ids.map(id => [id, get(`history-${id}`)]));
@@ -40,7 +41,7 @@ export function mountHistory(doc, options = {}) {
     for (const id of ['log', 'blame', 'compare-run']) ui[id].disabled = !selected;
     ui.open.disabled = !client.connected;
   }
-  function forgetInputs() { for (const id of ['token', 'ref', 'path', 'end', 'before-ref', 'before-tip', 'compare-paths']) ui[id].value = ''; ui.first.value = '0'; }
+  function forgetInputs() { for (const id of ['token', 'ref', 'path', 'message', 'end', 'before-ref', 'before-tip', 'compare-paths']) ui[id].value = ''; ui.first.value = '0'; }
   function disconnect() { compared = null; revision++; for (const url of downloadUrls) URL.revokeObjectURL(url); downloadUrls.clear(); client.disconnect(); clear(); forgetInputs(); sync(); ui.status.textContent = 'Disconnected. Token and displayed repository data cleared.'; }
   function cancel() { compared = null; revision++; client.cancel(); clear(); sync(); ui.status.textContent = 'Read cancelled; no repository mutation was attempted.'; }
   async function run(work, render, keepBlame = false) {
@@ -60,13 +61,115 @@ export function mountHistory(doc, options = {}) {
     if (!['text', 'hex'].includes(ui['path-kind'].value)) throw new Error('Choose a path encoding.');
     return bytePath(ui['path-kind'].value === 'hex' ? ui.path.value : hex(utf8.encode(text(ui.path.value, 4096, 'repository path'))));
   }
+  function message() {
+    if (ui.message.value === '') return null;
+    if (!['text', 'hex'].includes(ui['message-kind'].value)) throw new Error('Choose a message encoding.');
+    return messageQuery(ui['message-kind'].value === 'hex' ? ui.message.value : hex(utf8.encode(text(ui.message.value, HISTORY_LIMITS.messageQuery, 'commit message query'))));
+  }
   function commitView(commit) {
     const section = node('article'); section.className = 'commit'; section.append(node('h3', commit.id), node('pre', bytePreview(commit.message_hex, 4096)));
     const details = node('details'); details.append(node('summary', 'Exact commit body — identities are untrusted claims'), node('pre', bytePreview(commit.body_hex, 8192)));
     section.append(details, button('Browse this commit tree', () => historical('tree', commit.id)));
+    let parentNumber;
+    if (commit.parents.length > 1) {
+      const label = node('label', `Compare against parent (1–${commit.parents.length}, stored Git order)`);
+      parentNumber = node('input'); parentNumber.type = 'number'; parentNumber.value = '1'; parentNumber.min = '1'; parentNumber.max = String(commit.parents.length);
+      label.append(parentNumber); section.append(label);
+    }
+    section.append(button('Show changed paths', () => run(() => {
+      const index = parentNumber ? decimal(parentNumber.value, 'parent number', 1) - 1 : 0;
+      if (parentNumber && index >= commit.parents.length) throw new Error('Choose a recorded parent.');
+      return client.commitChanges(commit.id, commit.parents[index] ?? null);
+    }, renderCommitChanges)));
     return section;
   }
+  function renderCommitChanges(result, offset = 0) {
+    clear(); raw = result.raw; ui.download.disabled = false;
+    const report = result.raw, end = Math.min(offset + COMPARE_PAGE, report.changes.length);
+    ui.content.append(node('h2', 'Changed paths in commit'), node('p', `Commit: ${report.commit}`),
+      node('p', report.parent === null ? 'Root commit compared with an empty tree.' : `Compared with parent: ${report.parent}`));
+    if (report.parent !== null && !report.parent_header_checked) {
+      ui.content.append(node('p', 'The historical source service supplied the parent root at this snapshot. Its commit header was outside the displayed history page.'));
+    }
+    const table = node('table'), heading = node('tr');
+    for (const title of ['Path', 'Change', 'Before', 'After', 'Diff']) heading.append(node('th', title));
+    table.append(heading);
+    for (const row of report.changes.slice(offset, end)) {
+      const tr = node('tr');
+      const how = !row.before ? 'Added' : !row.after ? 'Deleted' : row.before.kind !== row.after.kind ? 'Kind or mode changed' : 'Modified';
+      tr.append(node('td', pathLabel(row.path_hex)), node('td', how));
+      for (const side of ['before', 'after']) {
+        const entry = row[side], cell = node('td');
+        if (entry) {
+          cell.append(node('span', `${entry.kind} ${entry.object_id}`));
+          if (entry.kind !== 'gitlink') {
+            cell.append(button(`Open ${side}`, () => changedSource(result, row, side)));
+          }
+        }
+        tr.append(cell);
+      }
+      const diff = node('td');
+      if (supportsCommitPatch(row)) diff.append(button('Show unified diff', () => changedPatch(result, row, offset)));
+      tr.append(diff); table.append(tr);
+    }
+    ui.content.append(table);
+    if (!report.changes.length) ui.content.append(node('p', 'No changed paths.'));
+    if (offset > 0) ui.paging.append(button('Previous changed paths', () => renderCommitChanges(result, Math.max(0, offset - COMPARE_PAGE))));
+    if (end < report.changes.length) ui.paging.append(button('Next changed paths', () => renderCommitChanges(result, end)));
+    ui.status.textContent = `${report.changes.length} changed paths. Expanded directory listings matched their Git tree IDs.`;
+  }
+  async function changedPatch(result, row, offset) {
+    const report = result.raw, current = revision + 1;
+    await run(() => client.commitPatch(report.commit, report.parent, row.path_hex), patch => {
+      const { bytes, raw } = patch;
+      ui.content.append(node('h2', `Unified diff: ${pathLabel(raw.path_hex)}`),
+        node('p', `Parent: ${raw.parent ?? '(empty tree)'}. Commit: ${raw.commit}.`));
+      if (raw.parent !== null && !raw.parent_header_checked) ui.content.append(node('p', 'The historical service supplied the parent root at this snapshot.'));
+      ui.content.append(node('pre', new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(0, PREVIEW_BYTES))));
+      if (bytes.length > PREVIEW_BYTES) ui.content.append(node('p', `Showing the first ${PREVIEW_BYTES} of ${bytes.length} patch bytes.`));
+      ui.content.append(button('Download exact patch', () => downloadBytes(`frankengit-${raw.commit}.patch`, bytes)));
+      ui.status.textContent = `${raw.hunks} hunks. Complete file bytes checked against their Git blob IDs.`;
+    });
+    if (current === revision && client.selection) ui.breadcrumbs.append(button('Back to changed paths', () => renderCommitChanges(result, offset)));
+  }
+  function changedSource(result, row, side, options = {}) {
+    const report = result.raw, entry = row[side], commit = side === 'before' ? report.parent : report.commit;
+    const root = side === 'before' ? report.parent_tree : report.root_tree;
+    return run(() => client.historical(entry.kind === 'directory' ? 'tree' : 'blob', commit, row.path_hex, options), page => {
+      const algorithm = report.selection.object_format;
+      if (oid(page.source.root_tree, algorithm) !== root || oid(page.source.object_id, algorithm) !== entry.object_id ||
+          (page.query.kind === 'blob' && page.source.kind !== entry.kind)) throw new Error('Opened source differs from the changed path.');
+      renderSource(page, next => changedSource(result, row, side, next));
+      ui.breadcrumbs.append(button('Back to changed paths', () => renderCommitChanges(result)));
+    });
+  }
   function renderLog(result) {
+    if (result.first_parent && result.message_contains_hex !== undefined) {
+      ui.content.append(node('h2', 'Recent commit message matches'),
+        node('pre', bytePreview(result.message_contains_hex, HISTORY_LIMITS.messageQuery)),
+        node('p', `Examined ${result.scannedCommits} commits starting at first-parent offset ${result.after}. Found ${result.commits.length} matches on this page.`));
+      for (const commit of result.commits) ui.content.append(commitView(commit));
+      const applied = { first_parent: true, message_contains_hex: result.message_contains_hex, limit: result.limit, scan_limit: result.scan_limit };
+      if (result.after > 0) ui.paging.append(button('Restart message search', () => log(applied)));
+      if (result.nextCursor !== null) ui.paging.append(button('Search older commits', () => log({ ...applied, cursor: result.nextCursor })));
+      const stops = { root_reached: 'Reached the first-parent root.', commit_limit: 'Reached the 4,096-commit limit. Older commits remain unsearched.',
+        match_limit: 'Reached the match limit for this page.', scan_limit: 'Reached the scan window. Older commits remain to search.' };
+      ui.status.textContent = stops[result.stopReason];
+      return;
+    }
+    if (result.first_parent && result.path_hex !== undefined) {
+      ui.content.append(node('h2', `Recent first-parent file/directory history: ${pathLabel(result.path_hex)}`),
+        node('p', `${result.commits.length} matching commits from evaluated chain positions ${result.after}–${result.after + result.scannedCommits} (zero-based, end exclusive). Exact entries are compared with the first parent. Native commit IDs checked; author identities are not authenticated.`),
+        node('p', `${result.visitedCommits} commits and ${result.visitedParentEdges} parent headers visited; ${result.metadataBytes} native metadata bytes, ${result.treeEntries} tree entries, and ${result.cachedBytes} bytes retained for path comparisons. Visited work includes the skipped prefix and any comparison lookahead.`),
+        node('p', result.rootReached ? 'The first-parent root was evaluated; this is the last page for the selected path.' : 'Older positions remain unevaluated. A parent loaded for comparison does not mean the root was reached; no total history count is claimed.'));
+      for (const commit of result.commits) ui.content.append(commitView(commit));
+      if (!result.commits.length) ui.content.append(node('p', 'No matching commits remain for this exact path in the pinned first-parent chain.'));
+      const applied = { first_parent: true, path_hex: result.path_hex, limit: result.limit };
+      if (result.after > 0) ui.paging.append(button('Restart first-parent path pages', () => log(applied)));
+      if (result.nextCursor !== null) ui.paging.append(button('Next first-parent path page', () => log({ ...applied, cursor: result.nextCursor })));
+      ui.status.textContent = 'First-parent path page checked. Continuations retain the exact path, snapshot, reference, tip and page size; traversal limits include skipped and comparison work.';
+      return;
+    }
     if (result.first_parent) {
       ui.content.append(node('h2', 'Recent first-parent history'),
         node('p', `Showing ${result.after}–${result.after + result.commits.length} on the stored first-parent chain (zero-based, end exclusive). Native commit IDs checked; author identities are not authenticated.`),
@@ -78,13 +181,17 @@ export function mountHistory(doc, options = {}) {
       ui.status.textContent = 'First-parent page checked. Continuations retain the exact snapshot, reference and tip; prefix and page share the traversal budget.';
       return;
     }
-    ui.content.append(node('h2', result.path_hex === null ? 'Commit ancestry' : `Exact path history: ${pathLabel(result.path_hex)}`),
-      node('p', `${result.total} ${result.path_hex === null ? 'reachable' : 'matching-path'} commits; showing ${result.after}–${result.after + result.commits.length} (zero-based, end exclusive). Native commit IDs checked; author identities are not authenticated.`));
+    const query = result.message_contains_hex ?? null, searching = query !== null;
+    ui.content.append(node('h2', searching ? 'Commit message search' : result.path_hex === null ? 'Commit ancestry' : `Exact path history: ${pathLabel(result.path_hex)}`),
+      node('p', `${result.total} ${searching ? 'matching-message' : result.path_hex === null ? 'reachable' : 'matching-path'} commits; showing ${result.after}–${result.after + result.commits.length} (zero-based, end exclusive). Native commit IDs checked; author identities are not authenticated.`));
+    if (searching) ui.content.append(node('p', 'Literal, case-sensitive message bytes:'), node('pre', bytePreview(query, HISTORY_LIMITS.messageQuery)));
     for (const commit of result.commits) ui.content.append(commitView(commit));
     if (!result.commits.length) ui.content.append(node('p', 'No matching commits on this complete snapshot page.'));
-    if (result.after > 0) ui.paging.append(button('Previous history page', () => log({ path_hex: result.path_hex, limit: result.limit, after: Math.max(0, result.after - result.limit) })));
-    if (result.next !== null) ui.paging.append(button('Next history page', () => log({ path_hex: result.path_hex, limit: result.limit, after: result.next })));
-    ui.status.textContent = 'History page checked. Continuations retain its exact path filter, snapshot, and current ref tip.';
+    const applied = { path_hex: result.path_hex, message_contains_hex: query, limit: result.limit };
+    if (result.after > 0) ui.paging.append(button('Previous history page', () => log({ ...applied, after: Math.max(0, result.after - result.limit) })));
+    if (result.next !== null) ui.paging.append(button('Next history page', () => log({ ...applied, after: result.next })));
+    ui.status.textContent = searching ? 'Message matches and native commit IDs checked. Continuations retain the applied query, snapshot, and current ref tip.'
+      : 'History page checked. Continuations retain its exact path filter, snapshot, and current ref tip.';
   }
   function renderBlame(result, offset = 0) {
     clear(); raw = result.raw; ui.download.disabled = false;
@@ -107,7 +214,7 @@ export function mountHistory(doc, options = {}) {
     if (end < result.lines.length) ui.paging.append(button('Next blame rows', () => renderBlame(result, end)));
     ui.status.textContent = `Displaying ${offset}–${end} of ${result.lines.length} validated attribution rows. Origin buttons re-read historical bytes through the same authorized ref.`;
   }
-  function renderSource(result) {
+  function renderSource(result, openRange = null) {
     const { query, source } = result;
     ui.content.append(node('h2', `Historical source: ${pathLabel(query.path_hex)}`), node('p', `Historical commit: ${query.commit}`),
       node('p', `Object: ${source.object_id}. Authorized reference: ${result.selection.ref} @ ${result.selection.tip}.`));
@@ -135,7 +242,7 @@ export function mountHistory(doc, options = {}) {
       }
       ui.content.append(table);
       if (!source.entries.length) ui.content.append(node('p', 'No directory entries on this snapshot page.'));
-      if (source.next_after_hex !== null) ui.paging.append(button('Next directory page', () => historical('tree', query.commit, query.path_hex, { after: source.next_after_hex, limit: query.limit })));
+      if (source.next_after_hex !== null) ui.paging.append(button('Next directory page', () => openRange ? openRange({ after: source.next_after_hex, limit: query.limit }) : historical('tree', query.commit, query.path_hex, { after: source.next_after_hex, limit: query.limit })));
     } else {
       ui.content.append(node('p', `Bytes [${source.offset}, ${source.offset + source.returned_bytes}) of ${source.total_bytes}. ${source.kind === 'symlink' ? 'Symlink payload only; never followed.' : 'Native file range.'}`),
         node('pre', bytePreview(source.content_hex)));
@@ -149,7 +256,7 @@ export function mountHistory(doc, options = {}) {
       }
       if (source.next_offset !== null) ui.paging.append(button('Next file range', () => result.comparisonSide
         ? comparisonFile(result.comparisonSide, query.path_hex, { offset: source.next_offset, limit: query.limit })
-        : historical('blob', query.commit, query.path_hex, { offset: source.next_offset, limit: query.limit })));
+        : openRange ? openRange({ offset: source.next_offset, limit: query.limit }) : historical('blob', query.commit, query.path_hex, { offset: source.next_offset, limit: query.limit })));
       if (result.comparisonSide && query.offset > 0) ui.paging.append(button('Previous file range', () => comparisonFile(result.comparisonSide, query.path_hex, { offset: Math.max(0, query.offset - query.limit), limit: query.limit })));
     }
     ui.status.textContent = result.originBytesVerified ? 'Exact attributed origin bytes checked at the historical commit.' : 'Historical source checked without changing the selected ref snapshot.';
@@ -245,7 +352,22 @@ export function mountHistory(doc, options = {}) {
     if (ui.mode.value !== 'all') throw new Error('Choose a history view.');
     return {};
   }
-  const open = () => { compared = null; return run(() => client.open(ui.ref.value, ui.format.value, modeOptions()), renderLog); };
+  function recentOptions() {
+    const selectedPath = path(true), selectedMessage = message();
+    if (selectedMessage !== null && selectedPath !== null) throw new Error('Clear the message search or the path filter.');
+    const options = { first_parent: true, limit: decimal(ui.limit.value, 'history page size', 1) };
+    if (selectedPath !== null) options.path_hex = selectedPath;
+    if (selectedMessage !== null) {
+      options.message_contains_hex = selectedMessage;
+      options.scan_limit = decimal(ui['scan-limit'].value, 'first-parent scan window', 1);
+    }
+    return options;
+  }
+  const open = () => { compared = null; return run(() => {
+    const mode = modeOptions();
+    if (!mode.first_parent) return client.open(ui.ref.value, ui.format.value, mode);
+    return client.open(ui.ref.value, ui.format.value, recentOptions());
+  }, renderLog); };
   ui.connect.addEventListener('submit', event => {
     event.preventDefault(); const token = ui.token.value; ui.token.value = '';
     try { client.connect(token); return open(); } catch (error) { disconnect(); ui.status.textContent = error.message; }
@@ -255,13 +377,15 @@ export function mountHistory(doc, options = {}) {
   ui.disconnect.addEventListener('click', disconnect); ui.cancel.addEventListener('click', cancel);
   ui.query.addEventListener('submit', event => {
     event.preventDefault(); return run(() => {
-      const mode = modeOptions(), selectedPath = path(true);
-      if (mode.first_parent && selectedPath !== null) throw new Error('Clear the path filter or choose all-parent history.');
-      return client.log({ ...mode, ...(mode.first_parent ? {} : { path_hex: selectedPath }), limit: decimal(ui.limit.value, 'history page size', 1) });
+      if (modeOptions().first_parent) return client.log(recentOptions());
+      return client.log({ path_hex: path(true), message_contains_hex: message(), limit: decimal(ui.limit.value, 'history page size', 1) });
     }, renderLog);
   });
-  ui.blame.addEventListener('click', () => run(() => client.blame(path(), { first: decimal(ui.first.value, 'first line'),
-    end: ui.end.value === '' ? null : decimal(ui.end.value, 'end line') }), renderBlame));
+  ui.blame.addEventListener('click', () => run(() => {
+    if (message() !== null) throw new Error('Clear the message search before blaming a file.');
+    return client.blame(path(), { first: decimal(ui.first.value, 'first line'),
+      end: ui.end.value === '' ? null : decimal(ui.end.value, 'end line') });
+  }, renderBlame));
   ui.download.addEventListener('click', () => {
     if (!raw) return;
     const encoded = JSON.stringify(raw);

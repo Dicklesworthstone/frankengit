@@ -78,6 +78,125 @@ fn refused(
 }
 
 #[test]
+fn squash_readiness_waits_without_sealing_and_preserves_the_exact_method() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (_scratch, node, pulls, _, _) = fixture(format, false);
+        let reviewer = PrincipalId::from_bytes([0xa5; 16]);
+        let mut rule = super::super::protection::queue_only(pulls[0].data.target_ref.clone());
+        rule.required_approvals = 1;
+        rule.reviewers = vec![reviewer];
+        protect(&node, vec![rule], "squash-readiness-review-policy");
+        let prepared = prepare(
+            &node,
+            &subject(&node, &pulls[0]),
+            1,
+            MergeProfile::PathMergeV1,
+        )
+        .unwrap();
+        let offered = offer(&prepared);
+        super::readiness::publish_candidate_to_ci(&node, &prepared);
+        let inspect = || {
+            node.runtime()
+                .block_on(node.inspect_queue_head_squash_in(
+                    &node.request_context(),
+                    &session("squash-readiness-landing"),
+                    &offered,
+                ))
+                .unwrap()
+        };
+        let before = snapshot(&node);
+        let waiting = inspect();
+        assert_eq!(waiting.refusal, Some(RefusalCode::EvidenceMissing));
+        assert_eq!(inspect(), waiting);
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        super::readiness::assert_unsubmitted(&node, waiting.tx_id);
+
+        let approval = CandidateReviewCommand {
+            review: ReviewCommand {
+                expected_version: ExpectedVersion::NewStream,
+                subject: prepared.subject.clone(),
+                decision: ReviewDecision::Approve,
+                reason: "Independent review of the exact stored squash candidate".into(),
+            },
+            candidate: CandidateBinding {
+                merge_base: offered.merge.base_tip,
+                commit: offered.merge.merge_commit,
+            },
+        };
+        accepted(
+            node.runtime()
+                .block_on(node.admit_candidate_review_durable_in(
+                    &node.request_context(),
+                    &LoopbackReceiveSession::authenticated(
+                        reviewer,
+                        IdempotencyKey::new(b"squash-readiness-approve".to_vec()).unwrap(),
+                    ),
+                    &approval,
+                    prepared.bundle.as_deref(),
+                    AdmissionLimits::default(),
+                )),
+        );
+        let before = snapshot(&node);
+        let ready = inspect();
+        assert_eq!(ready.refusal, None);
+        assert_eq!(ready.tx_id, waiting.tx_id);
+        assert_ne!(ready.basis, waiting.basis);
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        super::readiness::assert_unsubmitted(&node, ready.tx_id);
+
+        let wrong_method = QueueCandidateLandingCommand {
+            number: offered.number,
+            expected_version: offered.expected_version,
+            expected_policy_epoch: offered.expected_policy_epoch,
+            pull_request: offered.pull_request,
+            expected_pull_request_version: offered.expected_pull_request_version,
+            merge: offered.merge.clone(),
+        };
+        let wrong = node
+            .runtime()
+            .block_on(node.inspect_queue_head_candidate_in(
+                &node.request_context(),
+                &session("squash-readiness-landing"),
+                &wrong_method,
+            ))
+            .unwrap();
+        assert_eq!(wrong.refusal, Some(RefusalCode::EvidenceInvalid));
+        assert_ne!(wrong.tx_id, ready.tx_id);
+        super::readiness::assert_unsubmitted(&node, wrong.tx_id);
+
+        let cancelled = node.request_context();
+        cancelled.authority().cancel();
+        assert!(
+            node.runtime()
+                .block_on(node.inspect_queue_head_squash_in(
+                    &cancelled,
+                    &session("squash-readiness-landing"),
+                    &offered,
+                ))
+                .is_err()
+        );
+        assert_eq!(snapshot(&node).basis(), before.basis());
+        super::readiness::assert_unsubmitted(&node, ready.tx_id);
+        let landed = committed(
+            publish(
+                &node,
+                &offered,
+                prepared.bundle.as_deref().unwrap(),
+                "squash-readiness-landing",
+            )
+            .unwrap(),
+        );
+        assert_eq!(landed.0, ready.tx_id);
+        assert_eq!(
+            snapshot(&node).snapshot().refs[&offered.merge.target_ref],
+            offered.merge.merge_commit
+        );
+        assert!(read(&node, 1, None).queue.unwrap().is_empty());
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn squash_queue_head_preserves_both_trees_and_lands_as_one_recoverable_decision() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (scratch, node, pulls, base, _) = fixture(format, false);

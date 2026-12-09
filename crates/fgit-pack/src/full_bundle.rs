@@ -13,7 +13,7 @@ pub mod stream;
 use crate::{
     BundleReference, Deadline, NativeChecksumVerifier, ObjectFormat, ObjectId, PackError,
     PackLimits, PackPlan, PackWriteError, PackWriteReceipt, PackWriter, checkpoint,
-    parse_pack_header, split_pack_trailer, validate_pack_trailer,
+    parse_pack_header, split_pack_trailer, validate_pack_trailer_with_deadline,
 };
 use fgit_types::RefName;
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,7 +297,13 @@ impl<'a> FullBundleInput<'a> {
         checkpoint(deadline)?;
         let (body, _) = split_pack_trailer(self.pack, self.format, limits)?;
         parse_pack_header(body, limits)?;
-        validate_pack_trailer(self.pack, self.format, limits, &NativeChecksumVerifier)?;
+        validate_pack_trailer_with_deadline(
+            self.pack,
+            self.format,
+            limits,
+            &NativeChecksumVerifier,
+            deadline,
+        )?;
         checkpoint(deadline)?;
         Ok(())
     }

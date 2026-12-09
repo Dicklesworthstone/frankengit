@@ -748,3 +748,6 @@ mod authentication;
 
 #[path = "review_tests/retarget.rs"]
 mod retarget;
+
+#[path = "review_tests/dismissal.rs"]
+mod dismissal;

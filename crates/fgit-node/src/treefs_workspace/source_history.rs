@@ -3,12 +3,17 @@
 
 #[path = "source_history/first_parent.rs"]
 mod first_parent;
+#[path = "source_history/first_parent_path.rs"]
+mod first_parent_path;
+#[path = "source_history/related.rs"]
+mod related;
 
 use super::{
     Cell, MergeObjectSource, MergeSourceError, ObjectType, ParseLimits, RefVisibility,
     SelectedSource, VerifiedFabricPackSource,
 };
 use crate::{AdmissionMaterializationRefusal, NodeRequestContext, OneNode};
+use fgit_forge::history::message::{MessageLogOptions, message_history};
 use fgit_forge::history::path::{PathLogOptions, path_history};
 use fgit_forge::history::{
     BlameOptions, BlameResult, HistoryError, HistoryLimits, HistoryPage, HistorySource, LogOptions,
@@ -122,6 +127,32 @@ impl OneNode {
             expected_head,
             options.log.limits,
             |source, tip| path_history(source, self.object_format, tip, options),
+        )
+        .await
+    }
+
+    /// Literal byte-exact commit-message search over one visible ref's complete
+    /// bounded DAG. Filtering precedes pagination; every examined commit body
+    /// consumes the metadata budget. Continuations retain the query and head.
+    pub async fn read_message_history_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        visibility: &RefVisibility,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        options: &MessageLogOptions,
+    ) -> Result<(RepositoryAuthorityHeadId, HistoryPage), NodeHistoryRefusal> {
+        options.validate().map_err(failed)?;
+        if options.log.after != 0 && expected_head.is_none() {
+            return Err(NodeHistoryRefusal::UnpinnedContinuation);
+        }
+        self.with_history_source_in(
+            request,
+            reference,
+            visibility,
+            expected_head,
+            options.log.limits,
+            |source, tip| message_history(source, self.object_format, tip, options),
         )
         .await
     }
@@ -401,3 +432,7 @@ mod tests {
 #[cfg(test)]
 #[path = "source_history/path_tests.rs"]
 mod path_tests;
+
+#[cfg(test)]
+#[path = "source_history/message_tests.rs"]
+mod message_tests;

@@ -281,6 +281,7 @@ impl OneNode {
         refresher: Option<PrincipalId>,
     ) -> Result<bool, TrustedWorkflowFailure> {
         scope_inputs(target, number, directory, parent, merge)?;
+        merge.validate_for_node(self)?;
         check_directory(parent)?;
         let scope = merge_queue::scope(self, target, directory, number);
         let root = parent.join(format!("watch-{}", hex(&scope)));
@@ -319,6 +320,7 @@ impl OneNode {
         let mut result = TrustedQueueRefresh::default();
         let work: Result<(), TrustedWorkflowFailure> = async {
             scope_inputs(target, number, directory, parent, merge)?;
+            merge.validate_for_node(self)?;
             if stopped(request, &mut result) {
                 return Ok(());
             }

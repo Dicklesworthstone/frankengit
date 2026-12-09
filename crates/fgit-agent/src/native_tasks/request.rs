@@ -1,11 +1,12 @@
 use super::codec::{self, Entry, Input, put_bytes, put_digest};
+use super::context::{self, RetainedContext};
 use super::{
-    MAX_DEFINITION_BYTES, MAX_REQUEST_BYTES, NativeTaskDefinition, NativeTaskPosition,
-    NativeTaskRefusal, NativeTaskStore,
+    MAX_CLAIM_CONTEXT_BYTES, MAX_DEFINITION_BYTES, MAX_REQUEST_BYTES, NativeTaskDefinition,
+    NativeTaskPosition, NativeTaskRefusal, NativeTaskStore,
 };
 use crate::{
-    IntentRun, IntentRunCommitment, LogicalTime, RunId, TaskPhase, TaskProjectionAssignment,
-    TaskProjectionMutationEnvelope, run_checkpoint::RunCheckpoint,
+    ContextPacket, IntentRun, IntentRunCommitment, LogicalTime, RunId, TaskPhase,
+    TaskProjectionAssignment, TaskProjectionMutationEnvelope, run_checkpoint::RunCheckpoint,
 };
 use fgit_authority::AuthenticatedHead;
 use fgit_crypto::sha256_digest;
@@ -29,14 +30,24 @@ pub struct NativeTaskClaimRequest {
     pub(super) expires_at: LogicalTime,
     pub(super) approval: Digest,
     pub(super) checkpoint: RunCheckpoint,
+    pub(super) contexts: Vec<RetainedContext>,
     pub(super) envelope: [u8; 32],
     identity: [u8; 32],
 }
 impl NativeTaskClaimRequest {
     pub fn encode(&self) -> Result<Vec<u8>, NativeTaskRefusal> {
-        let mut bytes = match self.previous_assignment {
-            TaskProjectionAssignment::Unassigned => b"FGTREQ01".to_vec(),
-            TaskProjectionAssignment::Assigned { .. } => b"FGTREQ02".to_vec(),
+        // One tag per field layout, so each request has one canonical encoding:
+        // v1 is the legacy form; v2 adds a non-empty context set; v3 adds the
+        // previous assignment; v4 adds both. An empty context set never uses v2/v4.
+        let assigned = matches!(
+            self.previous_assignment,
+            TaskProjectionAssignment::Assigned { .. }
+        );
+        let mut bytes = match (assigned, self.contexts.is_empty()) {
+            (false, true) => b"FGTREQ01".to_vec(),
+            (false, false) => b"FGTREQ02".to_vec(),
+            (true, true) => b"FGTREQ03".to_vec(),
+            (true, false) => b"FGTREQ04".to_vec(),
         };
         bytes.extend_from_slice(self.repository.as_bytes());
         bytes.extend_from_slice(self.sponsor.as_bytes());
@@ -64,6 +75,9 @@ impl NativeTaskClaimRequest {
                 .encode()
                 .map_err(|_| NativeTaskRefusal::Control("run checkpoint"))?,
         )?;
+        if !self.contexts.is_empty() {
+            put_bytes(&mut bytes, &context::encode(&self.contexts)?)?;
+        }
         bytes.extend_from_slice(&self.envelope);
         if bytes.len() > MAX_REQUEST_BYTES {
             return Err(NativeTaskRefusal::Limit);
@@ -75,9 +89,11 @@ impl NativeTaskClaimRequest {
             return Err(NativeTaskRefusal::Limit);
         }
         let mut input = Input(bytes);
-        let assigned_v2 = match input.take(8)? {
-            b"FGTREQ01" => false,
-            b"FGTREQ02" => true,
+        let (assigned, with_context) = match input.take(8)? {
+            b"FGTREQ01" => (false, false),
+            b"FGTREQ02" => (false, true),
+            b"FGTREQ03" => (true, false),
+            b"FGTREQ04" => (true, true),
             _ => return Err(NativeTaskRefusal::Corrupt),
         };
         let repository = RepositoryId::from_bytes(input.array()?);
@@ -87,7 +103,7 @@ impl NativeTaskClaimRequest {
         let claimed_position = read_position(&mut input)?;
         let previous_generation = input.array()?;
         let previous_phase = codec::read_phase(input.byte()?)?;
-        let previous_assignment = if assigned_v2 {
+        let previous_assignment = if assigned {
             let run_id = RunId::new(u128::from_be_bytes(input.array()?));
             let raw_commitment = input.array()?;
             if raw_commitment == [0; 32] {
@@ -115,11 +131,16 @@ impl NativeTaskClaimRequest {
             definition: NativeTaskDefinition::parse(input.bytes(MAX_DEFINITION_BYTES)?)?,
             checkpoint: RunCheckpoint::decode(input.bytes(MAX_REQUEST_BYTES)?)
                 .map_err(|_| NativeTaskRefusal::Corrupt)?,
+            contexts: if with_context {
+                context::decode(input.bytes(MAX_CLAIM_CONTEXT_BYTES)?)?
+            } else {
+                Vec::new()
+            },
             envelope: input.array()?,
             identity: sha256_digest(bytes),
         };
         input.finish()?;
-        let valid_phase = if assigned_v2 {
+        let valid_phase = if assigned {
             matches!(
                 value.previous_phase,
                 TaskPhase::InProgress | TaskPhase::Rework
@@ -151,6 +172,48 @@ impl NativeTaskClaimRequest {
     #[must_use]
     pub const fn checkpoint(&self) -> &RunCheckpoint {
         &self.checkpoint
+    }
+    /// Rebuilds the retained packets only under the exact original restored
+    /// run. A decoded request alone is not an authenticated source receipt;
+    /// callers must independently check request/run pins and restore checkpoint
+    /// custody before presenting these packets as authorized observations.
+    pub fn context_packets(
+        &self,
+        run: &IntentRun,
+    ) -> Result<Vec<ContextPacket>, NativeTaskRefusal> {
+        if run.run_id() != self.checkpoint.run_id()
+            || run
+                .commitment()
+                .map_err(|_| NativeTaskRefusal::Binding)?
+                .as_bytes()
+                != &self.expected_run()
+        {
+            return Err(NativeTaskRefusal::Binding);
+        }
+        if self.contexts.is_empty() {
+            Ok(Vec::new())
+        } else {
+            context::restore(run, &self.contexts)
+        }
+    }
+    #[must_use]
+    pub const fn context_packet_count(&self) -> usize {
+        self.contexts.len()
+    }
+    /// Claimed packet IDs in canonical order; authentication requires the
+    /// original run and context_packets, not these transport-level labels.
+    #[must_use]
+    pub fn context_packet_ids(&self) -> Vec<[u8; 32]> {
+        self.contexts.iter().map(|value| value.packet_id).collect()
+    }
+    /// Exact native lineage/generation/span/omission evidence bytes, paired
+    /// with context_packet_ids. Bytes remain untrusted after decoding alone.
+    #[must_use]
+    pub fn context_evidence(&self) -> Vec<&[u8]> {
+        self.contexts
+            .iter()
+            .map(|value| value.evidence.as_slice())
+            .collect()
     }
     #[must_use]
     pub const fn before_position(&self) -> NativeTaskPosition {
@@ -190,6 +253,55 @@ impl NativeTaskStore<'_> {
         approval_root: Digest,
         expires_at: LogicalTime,
     ) -> Result<NativeTaskClaimRequest, NativeTaskRefusal> {
+        self.prepare_claim_retained(
+            run,
+            authenticated,
+            expected_generation,
+            approval_root,
+            expires_at,
+            Vec::new(),
+        )
+    }
+
+    /// Prepares a claim grounded in already authorized, original-run context.
+    /// Retrieval is a separate bounded host read: this API never acquires a new
+    /// run, read grant, budget, source generation, or effect. Every packet must
+    /// name the complete original run as its request intent and commit to the
+    /// corresponding exact native evidence bytes. Save the resulting request
+    /// and independent identity before attempting any task mutation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_claim_with_context(
+        &mut self,
+        run: &IntentRun,
+        authenticated: &AuthenticatedHead,
+        expected_generation: [u8; 32],
+        approval_root: Digest,
+        expires_at: LogicalTime,
+        packets: &[ContextPacket],
+        evidence: &[Vec<u8>],
+    ) -> Result<NativeTaskClaimRequest, NativeTaskRefusal> {
+        (self.clock)()?;
+        let retained = context::capture(run, packets, evidence)?;
+        self.prepare_claim_retained(
+            run,
+            authenticated,
+            expected_generation,
+            approval_root,
+            expires_at,
+            retained,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_claim_retained(
+        &mut self,
+        run: &IntentRun,
+        authenticated: &AuthenticatedHead,
+        expected_generation: [u8; 32],
+        approval_root: Digest,
+        expires_at: LogicalTime,
+        contexts: Vec<RetainedContext>,
+    ) -> Result<NativeTaskClaimRequest, NativeTaskRefusal> {
         self.reload()?;
         let row = self.row();
         if row.generation != expected_generation {
@@ -228,6 +340,7 @@ impl NativeTaskStore<'_> {
             expires_at,
             approval: approval_root,
             checkpoint,
+            contexts,
             envelope: [0; 32],
             identity: [0; 32],
         };

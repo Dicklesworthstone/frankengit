@@ -10,6 +10,74 @@ use fgit_schema::mcp::{
     validate_server_parity, validate_tool_entry,
 };
 
+#[test]
+fn source_log_declares_both_first_parent_cursor_profiles_and_path_work() {
+    let log = find_tool("frankengit_source_log").unwrap();
+    let cursor = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "cursor")
+        .unwrap();
+    assert_eq!(cursor.max_bytes, Some(12 * 1024));
+    assert_eq!(cursor.pattern, Some("^(?:fgfp1|fgfpp1|fgfpm1)/"));
+    assert!(cursor.description.contains("raw path_hex"));
+    let next = log
+        .output_fields
+        .iter()
+        .find(|field| field.name == "next_cursor")
+        .unwrap();
+    assert_eq!(next.max_bytes, cursor.max_bytes);
+    assert!(next.description.contains("fgfpp1"));
+    assert!(next.description.contains("fgfpm1"));
+    assert!(
+        log.refusal_codes
+            .contains(&"invalid_first_parent_message_cursor")
+    );
+    assert!(
+        log.refusal_codes
+            .contains(&"scan_limit_requires_first_parent_message")
+    );
+    let scan = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "scan_limit")
+        .unwrap();
+    assert_eq!(scan.field_type, "integer");
+    assert!(!scan.required);
+    assert!(
+        log.refusal_codes
+            .contains(&"invalid_first_parent_path_cursor")
+    );
+    for name in [
+        "scanned_commits",
+        "tree_entries",
+        "cached_bytes",
+        "scan_limit",
+        "stop_reason",
+    ] {
+        let field = log
+            .output_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.field_type, "string");
+        assert_eq!(field.classification, FieldClassification::SystemMetadata);
+        assert!(
+            !field.required,
+            "legacy profiles do not acquire new output requirements"
+        );
+    }
+    let first_parent = log
+        .input_fields
+        .iter()
+        .find(|field| field.name == "first_parent")
+        .unwrap();
+    assert!(first_parent.description.contains("With path_hex"));
+    assert_eq!(log.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(log.pagination, PaginationRules::SnapshotBoundCursor);
+    validate_tool_entry(log).unwrap();
+}
+
 const fn valid_prototype() -> McpToolEntry {
     McpToolEntry {
         name: "frankengit_prototype_tool",
@@ -291,8 +359,8 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 
 #[test]
 fn test_registry_is_valid_and_sorted() {
-    assert!(validate_registry(REGISTRY).is_ok());
-    assert_eq!(REGISTRY.len(), 112);
+    validate_registry(REGISTRY).expect("the full registry must retain bounded valid contracts");
+    assert_eq!(REGISTRY.len(), 115);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -625,8 +693,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 112"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 108"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 115"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 111"));
     assert!(
         mcp_tools
             .contents
@@ -649,7 +717,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 112"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 115"));
 }
 
 #[test]
@@ -659,7 +727,7 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 108);
+    assert_eq!(active_names.len(), 111);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));
@@ -698,7 +766,7 @@ fn queue_registry_separates_read_management_and_landing_authority() {
         .iter()
         .filter(|tool| tool.name.starts_with("frankengit_queue_"))
         .collect();
-    assert_eq!(queue_tools.len(), 9);
+    assert_eq!(queue_tools.len(), 10);
     for tool in queue_tools {
         assert_eq!(tool.support_profile, SupportProfile::Active);
         assert_eq!(tool.owner_subsystem, "forge");
@@ -745,6 +813,7 @@ fn queue_registry_separates_read_management_and_landing_authority() {
                     tool.name,
                     "frankengit_queue_land"
                         | "frankengit_queue_land_candidate"
+                        | "frankengit_queue_land_rebase"
                         | "frankengit_queue_land_squash"
                 );
                 let capability = if is_landing {
@@ -781,8 +850,9 @@ fn queue_schemas_preserve_exact_versions_reference_aliases_and_complete_bounded_
     let enqueue = find_tool("frankengit_queue_enqueue").unwrap();
     let landing = find_tool("frankengit_queue_land").unwrap();
     let candidate = find_tool("frankengit_queue_land_candidate").unwrap();
+    let rebase = find_tool("frankengit_queue_land_rebase").unwrap();
     let squash = find_tool("frankengit_queue_land_squash").unwrap();
-    for tool in [enqueue, landing, candidate, squash] {
+    for tool in [enqueue, landing, candidate, rebase, squash] {
         for name in [
             "pull_request",
             "expected_pull_request_version",
@@ -914,6 +984,12 @@ fn queue_candidate_landing_keeps_native_authority_and_bounded_retry_transport() 
             "two-parent",
         ),
         (
+            "frankengit_queue_land_rebase",
+            "fg queue land-rebase",
+            "POST /{repository}/api/v1/queues/{number}/land-rebase",
+            "linear rebase series",
+        ),
+        (
             "frankengit_queue_land_squash",
             "fg queue land-squash",
             "POST /{repository}/api/v1/queues/{number}/land-squash",
@@ -927,6 +1003,11 @@ fn queue_candidate_landing_keeps_native_authority_and_bounded_retry_transport() 
         assert_eq!(tool.principal, PrincipalRequirement::OperatorBound);
         assert_eq!(tool.capability, CapabilityRequirement::PREPARE_PUBLICATION);
         assert_eq!(tool.idempotency, IdempotencyRequirement::RequiredDurableKey);
+        assert_eq!(
+            tool.cancellation,
+            CancellationBehavior::NonPreemptiveTerminalCommit
+        );
+        assert_eq!(tool.receipt, EvidenceReceiptClass::CanonicalDecisionDigest);
         for name in ["merge_base", "candidate_commit", "expected_policy_epoch"] {
             assert!(
                 tool.input_fields
@@ -967,6 +1048,56 @@ fn queue_candidate_landing_keeps_native_authority_and_bounded_retry_transport() 
             .unwrap();
         assert!(candidate.description.contains(parent_shape));
         assert!(fgit_schema::emit::mcp_parity_manifest().contains(route));
+    }
+}
+
+#[test]
+fn queue_rebase_landing_discovery_requires_complete_series_and_original_key_recovery() {
+    let tool = find_tool("frankengit_queue_land_rebase").unwrap();
+    assert!(discover_tools().iter().any(|entry| entry.name == tool.name));
+    for protection in [
+        "complete linear series",
+        "paths changed in intermediate commits",
+        "required-check evidence to the exact final candidate",
+        "Rebase uses its own sealed request",
+        "key sealed for another method cannot substitute",
+        "omitted or empty chunks recover an already terminal outcome before intake",
+    ] {
+        assert!(tool.description.contains(protection));
+    }
+    let candidate = tool
+        .input_fields
+        .iter()
+        .find(|field| field.name == "candidate_commit")
+        .unwrap();
+    assert!(candidate.description.contains("every rewritten commit"));
+    assert!(
+        candidate
+            .description
+            .contains("final-tree match alone is insufficient")
+    );
+    let bundle = tool
+        .input_fields
+        .iter()
+        .find(|field| field.name == "bundle_hex_chunks")
+        .unwrap();
+    assert!(
+        bundle
+            .description
+            .contains("original immutable coordinates and key")
+    );
+    assert!(
+        bundle
+            .description
+            .contains("missing unknown-operation bytes cannot publish")
+    );
+    for artifact in fgit_schema::emit::artifacts().iter().filter(|artifact| {
+        matches!(
+            artifact.name,
+            "mcp_tools.json" | "mcp_parity_manifest.json" | "mcp-surface.schema.json"
+        )
+    }) {
+        assert!(artifact.contents.contains(tool.name));
     }
 }
 
@@ -1238,4 +1369,56 @@ fn default_branch_contract_reuses_native_read_and_operator_publication_boundarie
     ] {
         assert!(write.output_fields.iter().any(|field| field.name == name));
     }
+}
+
+#[test]
+fn related_source_registry_requires_bounded_history_evidence_without_publication() {
+    let tool = find_tool("frankengit_source_related").unwrap();
+    validate_tool_entry(tool).unwrap();
+    assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(
+        tool.capability,
+        CapabilityRequirement::READ_CANONICAL_OBJECT
+    );
+    assert_eq!(tool.principal, PrincipalRequirement::None);
+    assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
+    assert_eq!(tool.pagination, PaginationRules::Unpaginated);
+    assert!(tool.description.contains("SOURCE_HISTORY_READ"));
+    assert_eq!(tool.cli_command, "fg related");
+    assert_eq!(
+        tool.rest_api_path,
+        "POST /{repository}/api/v1/source/related"
+    );
+    assert_eq!(tool.input_fields.len(), 7);
+    assert_eq!(
+        tool.input_fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| f.name)
+            .collect::<Vec<_>>(),
+        ["paths_hex"]
+    );
+    for field in ["files", "seed_paths_hex"] {
+        assert_eq!(
+            tool.output_fields
+                .iter()
+                .find(|f| f.name == field)
+                .unwrap()
+                .classification,
+            FieldClassification::UntrustedContent
+        );
+    }
+    for field in [
+        "history_complete",
+        "results_truncated",
+        "total_related_files",
+    ] {
+        assert!(tool.output_fields.iter().any(|f| f.name == field));
+    }
+    assert!(
+        !tool
+            .input_fields
+            .iter()
+            .any(|f| matches!(f.name, "principal" | "force" | "idempotency_key"))
+    );
 }

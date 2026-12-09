@@ -92,3 +92,38 @@ concurrent publication and output preservation. Those are byte-recovery tests,
 not a substitute native engine. Opaque test artifacts are not native `fg`
 archives. No Rust, full-capsule, forge/external-artifact, hardware power-loss,
 independent-failure-domain or full-workspace verification is claimed.
+
+## Recover a damaged Git LFS companion
+
+A source approval signs the Git source archive. The LFS companion has its own
+size and SHA-256, recorded with the checkpoint when the paired backup was made.
+Retain those values independently. While one complete companion is available,
+create its chunk catalog in a private directory.
+
+```bash
+options=(--approval "$APPROVAL" --trust-key "$PUBLIC_KEY"
+  --tenant-id "$TENANT" --repository-id "$REPOSITORY" --incarnation-id "$INCARNATION"
+  --object-format sha256 --minimum-head-generation "$GENERATION"
+  --expected-lfs-bytes "$LFS_BYTES" --expected-lfs-sha256 "$LFS_SHA256")
+node scripts/repair_repository_backup_lfs.mjs catalog "${options[@]}" \
+  --input original.fglf --output private/lfs.catalog
+```
+
+After damage, supply the catalog and the explicit surviving copies. The reader
+can assemble a complete companion when each original 4 MiB range survives in
+at least one copy. The final partial range must also survive.
+
+```bash
+node scripts/repair_repository_backup_lfs.mjs reconstruct "${options[@]}" \
+  --catalog private/lfs.catalog --replica site-a/checkpoint.fglf \
+  --replica site-b/checkpoint.fglf --output private/recovered.fglf
+```
+
+Both operations authenticate the original source approval under the supplied
+policy. The companion catalog uses the `FGLFCH01` header and binds the separate
+whole-file size and digest. Reconstruction verifies those original pins on a
+complete private readback before publishing the new file. The receipt identifies
+both artifacts. Native paired verification or restore checks the recovered LFS
+payloads against the exact pointers in the signed source archive. Use the
+recovered file as `--lfs-archive` with the same `--expected-lfs-sha256` in
+[paired Git/LFS recovery](PAIRED_LFS_BACKUP_RECOVERY.md).

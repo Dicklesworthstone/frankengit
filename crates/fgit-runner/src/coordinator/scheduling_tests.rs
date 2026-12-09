@@ -270,3 +270,90 @@ fn terminal_outcomes_survive_recovery_and_late_finalization() {
     );
     assert_eq!(before, c.active_runs[&run].status);
 }
+
+fn matrix_run(c: &mut WorkflowCoordinator, condition: &str) -> WorkflowRunId {
+    let source = format!(
+        "name: matrix admission\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    strategy:\n      fail-fast: false\n      matrix:\n        target: [one, two]\n    steps:\n      - run: true\n  report:\n    runs-on: fgit-trusted-local\n    needs: build\n    if: {condition}\n    steps:\n      - run: true\n"
+    );
+    c.enqueue_trusted_workflow(
+        TenantId::from_bytes([1; 16]),
+        RepositoryId::from_bytes([2; 16]),
+        Commitment::of_bytes(b"head"),
+        GitOid::Sha1(GitOidSha1::from_bytes([3; 20])),
+        crate::workflow::WorkflowPlan::compile(&source).unwrap(),
+        crate::workflow::WorkflowLimits::default(),
+        TriggerContext::trusted_push("alice"),
+        1,
+        100,
+    )
+    .unwrap()
+    .run_id()
+}
+
+#[test]
+fn matrix_result_admission_waits_for_every_member_to_finish_draining() {
+    for (condition, first, second) in [
+        (
+            "needs.build.result == 'success'",
+            JobOutcome::Succeeded,
+            JobOutcome::Succeeded,
+        ),
+        (
+            "failure() && needs.build.result == 'failure'",
+            JobOutcome::Failed,
+            JobOutcome::Skipped,
+        ),
+        (
+            "always() && needs.build.result == 'skipped'",
+            JobOutcome::Succeeded,
+            JobOutcome::Skipped,
+        ),
+    ] {
+        let mut c = coordinator();
+        let run = matrix_run(&mut c, condition);
+        let before = c.obligations().clone();
+        assert!(c.require_eligible_job(run, "report").is_err());
+        assert_eq!(*c.obligations(), before);
+        finish(&mut c, run, "build__matrix_000", first);
+        assert!(!completed_jobs(&c.active_runs[&run]).contains_key("build"));
+        assert!(!c.eligible_jobs(run).unwrap().contains(&"report".into()));
+        c.active_runs.get_mut(&run).unwrap().job_statuses.insert(
+            "build__matrix_001".into(),
+            JobStatus::Draining {
+                reason: DrainReason::Cancelled(CancellationReason::UserRequested),
+            },
+        );
+        assert!(c.require_eligible_job(run, "report").is_err());
+        assert_eq!(c.active_runs[&run].job_attempts["report"], 0);
+        finish(&mut c, run, "build__matrix_001", second);
+        assert_eq!(c.eligible_jobs(run).unwrap(), ["report"]);
+        assert!(c.require_eligible_job(run, "report").is_ok());
+        assert_eq!(c.active_runs[&run].job_statuses.len(), 3);
+        assert!(!c.active_runs[&run].job_statuses.contains_key("build"));
+        assert!(c.outbox_facts.iter().all(|fact| fact.job_id != "build"));
+    }
+}
+
+#[test]
+fn matrix_failure_value_cannot_bypass_cancelled_or_refused_member_gates() {
+    for blocked in [JobOutcome::Cancelled, JobOutcome::Refused] {
+        for condition in [
+            "always() && needs.build.result != 'success'",
+            "failure() && needs.build.result == 'failure'",
+        ] {
+            let mut c = coordinator();
+            let run = matrix_run(&mut c, condition);
+            finish(&mut c, run, "build__matrix_000", JobOutcome::Failed);
+            finish(&mut c, run, "build__matrix_001", blocked);
+            assert!(c.require_eligible_job(run, "report").is_err());
+            assert!(c.eligible_jobs(run).unwrap().is_empty());
+            assert_eq!(
+                job(&c, run, "report"),
+                JobStatus::Terminal(JobOutcome::Skipped)
+            );
+            assert_eq!(c.active_runs[&run].job_attempts["report"], 0);
+            assert_eq!(c.obligations.runner_slots_reserved, 0);
+            assert!(c.outbox_facts.iter().all(|fact| fact.job_id != "build"));
+        }
+    }
+}

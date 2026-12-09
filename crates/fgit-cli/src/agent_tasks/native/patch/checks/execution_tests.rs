@@ -7,10 +7,13 @@ fn observed(outcome: StepOutcome, exit_code: Option<i32>) -> WorkflowReport {
         graph: Commitment::of_bytes(b"graph"),
         limits: WorkflowLimits::default(),
         jobs: vec![JobReport {
+            output_values: None,
             id: "check".into(),
             outcome: JobOutcome::Failed,
             failure: None,
             steps: vec![StepReport {
+                id: None,
+                outputs: None,
                 index: 0,
                 name: None,
                 script: Commitment::of_bytes(b"silent child"),

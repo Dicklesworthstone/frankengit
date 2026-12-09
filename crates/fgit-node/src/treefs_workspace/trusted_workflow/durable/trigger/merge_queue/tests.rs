@@ -5,7 +5,7 @@ use super::*;
 use fgit_crypto::{DigestAlgorithm, DigestBytes};
 use fgit_forge::PullRequestNumber;
 use fgit_forge::merge_queue::QueueEntry;
-use fgit_forge::preparation::{MergeMetadata, MergeProfile};
+use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergeProfile};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId,
     RepositoryDecisionBatchId,
@@ -170,7 +170,7 @@ fn current_queue_match_requires_exact_number_version_target_and_first_entry() {
 }
 
 #[test]
-fn queue_selection_is_explicit_two_parent_and_exclusive() {
+fn queue_selection_preserves_explicit_method_and_exclusive_scope() {
     let target = RefName::try_new(b"refs/heads/main").unwrap();
     let config = |reference: RefName, style| {
         pull_request_merge::PullRequestMergeWatchConfig::try_new(
@@ -200,7 +200,7 @@ fn queue_selection_is_explicit_two_parent_and_exclusive() {
             Some(1),
             Some(&config(ci, MergeCommitStyle::Squash))
         )
-        .is_err()
+        .is_ok()
     );
     assert!(
         validate_selection(

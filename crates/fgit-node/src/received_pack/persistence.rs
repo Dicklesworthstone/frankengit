@@ -14,8 +14,8 @@
 //! cancellation remains the caller's explicit stop condition.
 
 use super::{
-    Deadline, ENTRY_OVERHEAD, HASH_CHUNK_BYTES, MAX_CAPTURE_BYTES, MAX_ENTRIES, OBJECT_OVERHEAD,
-    ObjectType, PackError, PendingReceivedPack, VerifiedReceivedObject, check,
+    Deadline, ENTRY_OVERHEAD, HASH_CHUNK_BYTES, MAX_ENTRIES, OBJECT_OVERHEAD, ObjectType,
+    PackError, PendingReceivedPack, VerifiedReceivedObject, capture_limit, check,
 };
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_types::{
@@ -145,7 +145,7 @@ impl DurableStore {
         if count == 0
             || count > u32::MAX as usize
             || raw_bytes < 12 + self.format.digest_len()
-            || raw_bytes > MAX_CAPTURE_BYTES
+            || raw_bytes > capture_limit(self.max_bytes)
         {
             return None;
         }

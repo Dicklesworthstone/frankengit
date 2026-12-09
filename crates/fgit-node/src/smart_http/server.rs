@@ -2031,12 +2031,21 @@ fn serve_connection_with_routes(
             } else {
                 let request = git_request.as_ref().ok_or(Status::BadRequest)?;
                 let git_result = (|| -> Result<(), NodeSmartHttpRefusal> {
+                    let upload_liveness = |stream: &TcpStream| {
+                        stream
+                            .try_clone()
+                            .map(upload_liveness::cancellation)
+                            .map_err(|source| {
+                                io_error("duplicate HTTP upload connection for liveness", source)
+                            })
+                    };
                     match request.operation {
                         Operation::Discover(service) => {
                             let discovery = match service {
-                                Service::UploadPack => node.smart_http_upload_discovery_in(
+                                Service::UploadPack => node.smart_http_upload_discovery_while(
                                     request,
                                     WireLimits::default(),
+                                    &mut upload_liveness(writer.inner.stream)?,
                                 )?,
                                 Service::ReceivePack => node.smart_http_receive_discovery_in(
                                     request,
@@ -2052,10 +2061,7 @@ fn serve_connection_with_routes(
                                 .map_err(|source| io_error("write HTTP discovery body", source))?;
                         }
                         Operation::Rpc(Service::UploadPack) => {
-                            let probe = writer.inner.stream.try_clone().map_err(|source| {
-                                io_error("duplicate HTTP upload connection for liveness", source)
-                            })?;
-                            let mut live = upload_liveness::cancellation(probe);
+                            let mut live = upload_liveness(writer.inner.stream)?;
                             node.smart_http_upload_stream_in(
                                 request,
                                 &mut body,

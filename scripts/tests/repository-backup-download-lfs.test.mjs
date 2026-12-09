@@ -322,6 +322,8 @@ test('actual CLI reads two private URL files and emits the complete retained pai
   const f = await fixture(t), sources = join(f.root, 'sources.json'), lfsSources = join(f.root, 'lfs-sources.json');
   await writeFile(sources, JSON.stringify([f.url]), { mode: 0o600 }); await writeFile(lfsSources, JSON.stringify([f.lfsUrl]), { mode: 0o600 });
   const args = argsFor(f, sources, lfsSources), parsed = downloadArguments(args);
+  const limits = downloadArguments([...args, '--max-objects', '100001', '--max-blob-bytes', '2147483648']);
+  assert.equal(limits.maximumObjects, 100001); assert.equal(limits.maximumBlobBytes, 2147483648);
   assert.equal(parsed.expectedLfsBytes, String(LFS.length)); assert.equal(parsed.maximumRequests, 2);
   const missing = [...args], at = missing.indexOf('--expected-lfs-bytes'); missing.splice(at, 2);
   assert.throws(() => downloadArguments(missing), code('backup_lfs_pair_required'));

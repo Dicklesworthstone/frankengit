@@ -1,10 +1,10 @@
 // Native browser queue consumer. Exact observations never become landing authority.
-import { Transport, copy, fail, hex, integer, keys, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
+import { Transport, copy, fail, form, hex, integer, keys, oid, pinned, principal, showReply, snapshot, subject, subjectReferences, text, utf8 } from './pulls-core.mjs';
 import { base64, fromBase64, recovery } from './pulls-actions.mjs';
 import { makeBoundary, PREPARATION_LIMIT } from './pulls-candidate.mjs';
-import { queueCandidateRequest, queueCandidateSummary, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
-import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
-  queuePublication, queueRequestKey, queueScope, queueShow } from './queues-protocol.mjs';
+import { prefixReply, prefixRequest, queueCandidateRequest, queueCandidateSummary, queueImportedCandidate, queueInspectionReply, queueInspectionRequest, queuePreparationReply, queuePreparationRequest } from './queues-candidate.mjs';
+import { MAX_QUEUE_ENTRIES, RECEIPT_LIMIT, REFRESH_RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT, isQueueCandidate, normalizeQueueFields, queueCandidateAction, queueInteger, queueMutationRequest, queuePage,
+  queuePublication, queueRequestKey, queueReference, queueScope, queueShow } from './queues-protocol.mjs';
 export { RECEIPT_LIMIT, CANDIDATE_RECEIPT_LIMIT } from './queues-protocol.mjs';
 
 export class QueueClient {
@@ -69,7 +69,7 @@ export class QueueClient {
     const response = await this.#transport.request(`queues?${query}`);
     const checked = queuePage(response.value, { after, limit, head, scope: this.#scope });
     this.#scope = checked.binding;
-    for (const row of checked.reply.queues) this.#observed.set(row.number, copy(row));
+    for (const row of checked.reply.queues) this.#observed.set(row.number, { row: copy(row), head: checked.head });
     return checked;
   }
   async show(number, head = null) {
@@ -79,7 +79,7 @@ export class QueueClient {
     const checked = queueShow(response.value, number, { head, scope: this.#scope });
     if (checked.reply.found !== (response.status === 200)) fail('Queue presence and HTTP status disagree.');
     this.#scope = checked.binding;
-    if (checked.reply.found) this.#observed.set(number, copy(checked.reply.queue));
+    if (checked.reply.found) this.#observed.set(number, { row: copy(checked.reply.queue), head: checked.head });
     else this.#observed.delete(number);
     return checked;
   }
@@ -92,8 +92,7 @@ export class QueueClient {
     if (checked.reply.found !== (response.status === 200)) fail('PR presence and HTTP status disagree.');
     this.#scope = checked.binding; return checked;
   }
-  #validateObserved(number, action, fields) {
-    const observed = this.#observed.get(number);
+  #validateObserved(number, action, fields, observed = this.#observed.get(number)?.row) {
     const exact = observed && observed.version === fields.expected_version && observed.target_ref_hex === fields.target_ref_hex;
     if ((action === 'reorder' || isQueueCandidate(action)) && !exact) fail('Read the exact queue version before reordering or preparing its candidate.');
     if (!exact) return;
@@ -106,38 +105,96 @@ export class QueueClient {
           first.head_tip.replace(/^sha(?:1|256):/, '') !== fields.expected_source_tip) fail('Landing must retain the selected queue head and its exact source.');
     }
   }
+  async #confirmQueueAt(number, action, fields, observedHead, head, check) {
+    if (head === observedHead) return;
+    const refreshed = await this.show(number, head);
+    check();
+    this.#validateObserved(number, action, fields, refreshed.reply.queue);
+  }
   async prepareCandidate(number, fields, metadata) {
     const scope = this.#selected();
     if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
     const request = queuePreparationRequest(number, fields, metadata, scope);
     this.#validateObserved(number, request.action, request.fields);
+    return this.#runPreparation(async check => {
+      let artifact;
+      try {
+        const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
+          statuses: [200, 409], maximum: PREPARATION_LIMIT });
+        check();
+        const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
+        artifact = result.artifact; check();
+        if (artifact) await this.#inspectCandidate(artifact, result.metadata, result.head, check);
+        return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
+      } finally {
+        if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
+      }
+    });
+  }
+  async #inspectCandidate(artifact, metadata, queueHead, check) {
+    const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
+    const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
+    check();
+    const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
+    await this.#confirmQueueAt(artifact.queue, queueCandidateAction(artifact.method), artifact.queueFields, queueHead, inspected.head, check);
+    check();
+    artifact.metadata = copy(metadata); artifact.inspection = copy(inspected.reply); artifact.queueHead = inspected.head;
+    this.#artifact = artifact;
+    return inspected;
+  }
+  async importCandidate(number, fields, serialized, method) {
+    const scope = this.#selected();
+    if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
+    const selected = normalizeQueueFields('land', fields, scope.format), action = queueCandidateAction(method);
+    this.#validateObserved(number, action, selected);
+    const queueHead = this.#observed.get(number).head;
+    return this.#runPreparation(async check => {
+      let artifact;
+      try {
+        artifact = await queueImportedCandidate(number, selected, serialized, scope, method, this.#transport.crypto); check();
+        // A checksum or an exported review report cannot substitute for native
+        // inspection of these exact bytes under the selected method and subject.
+        const inspected = await this.#inspectCandidate(artifact, null, queueHead, check);
+        return { binding: inspected.binding, head: inspected.head, metadata: null, candidate: this.candidate };
+      } finally {
+        if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
+      }
+    });
+  }
+  async preparePrefix(number, version, head, count, policyEpoch, metadata) {
+    const scope = this.#selected(), observed = this.#observed.get(number), queue = observed?.row;
+    if (this.#pending || this.#busy) fail('Finish the current queue operation first.');
+    if (!queue || observed.head !== head || queue.version !== version || queue.active_batch !== null) fail('Read the exact inactive queue before preparing a prefix.');
+    snapshot(head); queueInteger(count, 'queue prefix length', 1, Math.min(16, queue.order.length));
+    return this.#runPreparation(async check => {
+      const rows = [];
+      for (const pull of queue.order.slice(0, count)) {
+        const observation = await this.pull(pull, head); check();
+        rows.push(observation.reply.pull_request);
+      }
+      const request = prefixRequest(queue, rows, policyEpoch, metadata, scope);
+      const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
+        statuses: [200, 409], maximum: PREPARATION_LIMIT });
+      check();
+      const result = await prefixReply(response, request, scope, this.#transport.crypto); check();
+      return result;
+    });
+  }
+  async #runPreparation(work) {
     this.invalidateCandidate();
     const serial = this.#serial, epoch = this.#transport.epoch;
-    let expired = false, artifact = null;
+    let expired = false;
     const check = () => {
-      if (expired) fail('Queue candidate operation exceeded its total read deadline.');
+      if (expired) fail('Queue preparation exceeded its total read deadline.');
       this.#check(epoch);
-      if (serial !== this.#serial) fail('Queue candidate preparation cancelled or selection changed.');
+      if (serial !== this.#serial) fail('Queue preparation cancelled or selection changed.');
     };
     const timer = setTimeout(() => { expired = true; this.#transport.cancelReads(); }, this.#timeout);
     this.#busy = true;
     try {
-      const response = await this.#transport.request(request.path, { method: 'POST', body: request.body, binary: true,
-        statuses: [200, 409], maximum: PREPARATION_LIMIT });
-      check();
-      const result = await queuePreparationReply(response, request, scope, this.#transport.crypto);
-      artifact = result.artifact; check();
-      if (artifact) {
-        const boundary = makeBoundary('', artifact.bundle, this.#transport.crypto), upload = queueInspectionRequest(artifact, boundary);
-        const response = await this.#transport.request(upload.path, { method: 'POST', body: new Blob([upload.bytes]), contentType: upload.contentType });
-        check();
-        const inspected = await queueInspectionReply(response.value, artifact, this.#transport.crypto); check();
-        artifact.metadata = copy(result.metadata); artifact.inspection = copy(inspected.reply); this.#artifact = artifact;
-      }
-      return { binding: result.binding, head: result.head, metadata: copy(result.metadata), candidate: this.candidate };
+      return await work(check);
     } finally {
       clearTimeout(timer); this.#busy = false;
-      if (artifact && artifact !== this.#artifact) artifact.bundle.fill(0);
     }
   }
   exportCandidateBundle() {
@@ -148,7 +205,7 @@ export class QueueClient {
   exportReviewCandidate() {
     this.#ordinary();
     if (!this.candidateReady || this.#busy) fail('Prepare and completely inspect a queue candidate first.');
-    const a = this.#artifact, raw = a.metadata.subject;
+    const a = this.#artifact, raw = a.inspection.subject;
     const fields = { ...subject({ object_format: a.scope.format, pull_request_version: a.fields.pull_request_version,
       policy_epoch: a.fields.policy_epoch, ...subjectReferences(raw), source_tip: a.fields.source_tip, target_tip: a.fields.target_tip }),
       merge_base: a.fields.merge_base, candidate_commit: a.fields.candidate_commit };
@@ -176,21 +233,52 @@ export class QueueClient {
       return this.pending;
     } finally { this.#busy = false; }
   }
+  async stageHeadRefresh(number, version, head, policyEpoch) {
+    const scope = this.#selected(), observed = this.#observed.get(number), queue = observed?.row;
+    if (this.#pending || this.#busy) fail('Resolve the retained request and finish the current operation first.');
+    if (!queue || observed.head !== head || queue.version !== version || queue.active_batch !== null || !queue.entries.length) {
+      fail('Select the exact nonempty idle queue before refreshing its head.');
+    }
+    queueInteger(policyEpoch, 'expected policy epoch', 1);
+    const first = queue.entries[0];
+    return this.#runPreparation(async check => {
+      const observation = await this.pull(first.pull_request, head); check();
+      const row = observation.reply.pull_request;
+      if (row?.state !== 'open' || row.data?.source_ref_hex !== first.source_ref_hex || row.data.target_ref_hex !== queue.target_ref_hex ||
+          oid(row.data.source_tip, scope.format) !== oid(first.head_tip, scope.format)) fail('The PR no longer matches the selected queue head.');
+      const query = form({ object_format: scope.format, ref_hex: queue.target_ref_hex, expected_head: head, limit: 1 });
+      const { value: tree } = await this.#transport.request('source/tree', { method: 'POST', body: query }); check();
+      pinned(tree, scope, head);
+      if (tree.source_head !== observation.reply.source_head || tree.type !== 'source_tree' || tree.read_only !== true || tree.published !== false ||
+          tree.transaction_created !== false || queueReference(tree, 'ref') !== queue.target_ref_hex || tree.path_hex !== null || tree.after_hex !== null ||
+          tree.limit !== 1 || !Array.isArray(tree.entries) || tree.entries.length > 1 ||
+          oid(tree.object_id, scope.format) !== oid(tree.root_tree, scope.format)) fail('Invalid target-branch snapshot.');
+      const request = queueMutationRequest(number, 'refresh', { expected_version: version, expected_policy_epoch: policyEpoch,
+        pull_request: row.number, expected_pull_request_version: row.version, source_ref_hex: first.source_ref_hex, target_ref_hex: queue.target_ref_hex,
+        expected_source_tip: row.data.source_tip, expected_recorded_target_tip: row.data.target_tip, expected_target_tip: tree.source_commit,
+        title: row.data.title, body: row.data.body }, scope);
+      return this.#retainCommand(request, scope, check);
+    });
+  }
   async stage(number, action, fields) {
     const scope = this.#selected();
     if (this.#pending || this.#busy) fail('Resolve or discard the retained queue request first.');
+    if (action === 'refresh') fail('Prepare refresh from the exact queue and PR snapshot.');
     const request = queueMutationRequest(number, action, fields, scope);
     this.#validateObserved(number, action, request.fields);
-    const nonce = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16)));
-    const fingerprint = this.#transport.fingerprint, epoch = this.#transport.epoch;
+    const epoch = this.#transport.epoch;
     this.#busy = true;
-    try {
-      const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, action, nonce, request, this.#transport.crypto);
-      this.#check(epoch);
-      this.#pending = { number, action, fields: request.fields, scope, fingerprint, nonce, key, body: request.body,
-        bytes: request.bytes, contentType: request.contentType, sent: false, exported: false, observedTx: null, observedPrincipal: null };
-      return this.pending;
-    } finally { this.#busy = false; }
+    try { return await this.#retainCommand(request, scope, () => this.#check(epoch)); }
+    finally { this.#busy = false; }
+  }
+  async #retainCommand(request, scope, check) {
+    const { number, action } = request;
+    const nonce = hex(this.#transport.crypto.getRandomValues(new Uint8Array(16))), fingerprint = this.#transport.fingerprint;
+    const key = await queueRequestKey(this.#transport.root, fingerprint, scope, number, action, nonce, request, this.#transport.crypto);
+    check();
+    this.#pending = { number, action, fields: request.fields, scope, fingerprint, nonce, key, body: request.body,
+      bytes: request.bytes, contentType: request.contentType, sent: false, exported: false, observedTx: null, observedPrincipal: null };
+    return this.pending;
   }
   discardUnsent() {
     this.#ordinary();
@@ -205,7 +293,7 @@ export class QueueClient {
       request: { number: p.number, action: p.action, fields: p.fields, scope: p.scope, fingerprint: p.fingerprint,
         nonce: p.nonce, key: p.key, observedTx: p.observedTx, observedPrincipal: p.observedPrincipal,
         ...(candidate ? { command_form: p.body, bundle_base64: base64(p.bundle) } : {}) } });
-    if (utf8.encode(serialized).length > (candidate ? CANDIDATE_RECEIPT_LIMIT : RECEIPT_LIMIT)) fail('Queue recovery receipt exceeds the browser limit.');
+    if (utf8.encode(serialized).length > (candidate ? CANDIDATE_RECEIPT_LIMIT : p.action === 'refresh' ? REFRESH_RECEIPT_LIMIT : RECEIPT_LIMIT)) fail('Queue recovery receipt exceeds the browser limit.');
     p.exported = true;
     return serialized;
   }
@@ -214,7 +302,7 @@ export class QueueClient {
     text(serialized, CANDIDATE_RECEIPT_LIMIT, 'queue recovery receipt');
     const receipt = JSON.parse(serialized); keys(receipt, ['schema', 'origin', 'route', 'request']);
     const candidate = receipt.schema === 'frankengit-queue-candidate-retry-v1';
-    if (!candidate) text(serialized, RECEIPT_LIMIT, 'queue recovery receipt');
+    if (!candidate) text(serialized, receipt.request?.action === 'refresh' ? REFRESH_RECEIPT_LIMIT : RECEIPT_LIMIT, 'queue recovery receipt');
     const p = receipt.request; keys(p, ['number', 'action', 'fields', 'scope', 'fingerprint', 'nonce', 'key', 'observedTx', 'observedPrincipal',
       ...(candidate ? ['command_form', 'bundle_base64'] : [])]);
     if ((!candidate && receipt.schema !== 'frankengit-queue-retry-v1') || candidate !== isQueueCandidate(p.action) ||

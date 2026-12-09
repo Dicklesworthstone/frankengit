@@ -35,7 +35,62 @@ containing it, over the same graph and order. It is unsimplified (real merge
 parents, no rename inference) and reports `path_hex`; a never-present path is a
 complete empty page. It is served by the same node reader as `fg log --path`
 and HTTP `source/log?path_hex`, and the adapter accepts a filtered page that
-starts below the tip only when a path was requested.
+starts below the tip only when a path or message filter was requested.
+
+## Literal commit-message search
+
+```json
+{"reference":"refs/heads/main","message_contains":"fix parser","limit":5}
+```
+
+`message_contains` searches literal UTF-8 bytes in the commit message, with
+case-sensitive byte equality. `message_contains_hex` supplies the same literal
+as canonical lowercase hex for non-UTF-8, NUL or multiline bytes. Supply one
+encoding with 1–4,096 decoded bytes. This is not a regex or an author search:
+only bytes after the native header/message separator match, without encoding
+conversion or Unicode normalization. Separator-free Git-compatible imported
+commits have empty messages. Log accepts one message filter or one path filter. Blame accepts neither message field.
+
+By default the native reader filters before pagination over the complete bounded DAG.
+The result retains `type: "source_history_page"`, original parent headers and
+the selected visible `source_commit`, and echoes canonical
+`message_contains_hex` with `message_selection: "byte-exact-contains-v1"` and
+`total_commits_scope: "matching-message"`. `total_commits`, `after` and
+`next_after` count matches. A first match below the tip and a complete empty
+result are valid; the adapter independently checks every returned body against
+the requested predicate and its native object hash. Continue with the same
+query and original `expected_head`; offsets remain canonical decimal strings.
+
+Every examined body, including nonmatches and skipped matches, consumes this
+interface's 128 KiB metadata ceiling. All complete-DAG commit/edge limits still
+apply. Lowering page size does not reduce that search work. Cancellation,
+missing/corrupt ancestry and exhausted bounds fail the whole request instead
+of returning partial matches or a false empty result. No index or model is
+required, and the query never grants access beyond the selected visible ref.
+
+## Recent first-parent message search
+
+```json
+{"reference":"refs/heads/main","first_parent":true,"message_contains":"fix parser","limit":5,"scan_limit":100}
+```
+
+This query examines up to 100 new first-parent positions, stopping earlier
+when it finds five matches or reaches the root. The default window is 256
+positions. `scan_limit` accepts a JSON integer from 1 through 4,096 only in
+first-parent message mode.
+
+The `first-parent-message-prefix-v1` response preserves the original commit
+bodies and echoes `message_contains_hex`. An empty `commits` array can have a
+`next_cursor` when the window contains no matches. Pass the cursor, the same
+reference and the same message bytes to continue. A continuation rechecks the
+visible tip and charges its skipped prefix against the per-call limits.
+
+`scanned_commits` counts new positions. `visited_commits` includes the skipped
+prefix. Both are decimal strings. `stop_reason` is `root_reached`, `commit_limit`,
+`match_limit` or `scan_limit` in that order of precedence. At a caller-selected
+`max_commits` boundary a cursor allows continuation with a larger budget. At
+the fixed 4,096-position horizon, `next_cursor` is null even on deeper chains.
+`root_reached` distinguishes that boundary from a fully explored chain.
 
 ## Recent first-parent pages
 
@@ -83,7 +138,10 @@ forge-only publication, refuses the old cursor rather than silently refreshing
 it. A caller must explicitly start a new read. No historical object is made
 readable merely by putting its ID into a cursor.
 
-First-parent mode cannot combine with `after`, even `"0"`, or `path_hex`.
+Use the returned cursor for all first-parent continuations. Supplying `after`, including `"0"`, refuses.
+Adding `path_hex` selects [recent file/directory changes](SOURCE_FIRST_PARENT_PATH_HISTORY.md)
+against the first parent, using a distinct path-bound `fgfpp1` cursor and
+explicit scanned-commit, lookahead, tree-entry and cache accounting.
 A cursor without `first_parent: true` refuses. The flag accepts only the JSON
 boolean `true`; explicit `false` refuses. Omitting it retains the
 complete-DAG/path-history behavior. Blame accepts neither first-parent field.
@@ -97,9 +155,8 @@ and describe logical visited objects, not physical I/O. Deep continuations
 can still exhaust these bounds; this is recent-history access, not
 constant-cost pagination to arbitrary depth.
 
-The same operator `--allow-source` grant owns this mode. Pull-request access
-does not grant history, and the closed sponsored-agent source profile continues
-to exclude both history tools.
+Operator sessions use the existing `--allow-source` grant. Sponsored sessions
+require the explicit `SOURCE_HISTORY_READ` operation for the history tools.
 
 ## Exact line ancestry
 
@@ -164,7 +221,8 @@ allows `max_blob_bytes` (1..1,048,576) and `max_diff_work` (1..1,000,000). The o
 native edge, tree, comparison, line and cache ceilings remain unchanged.
 Metadata returned in a call is bounded to 128 KiB before hex encoding and each
 commit body to 64 KiB. For first-parent history the 128 KiB budget also counts
-the skipped prefix, even though only the page's bodies are returned. Blame
+the skipped prefix, even though only the page's bodies are returned. Message
+search charges every visited body to the same ceiling. Blame
 content is bounded to 64 KiB per returned page; a
 long-line page exceeds this with a `blame_page_byte_limit` error, not truncation.
 The final encoded tool result has a separate 2 MiB ceiling. Reduce page size or
@@ -189,10 +247,11 @@ hash domains, read and continue them through the MCP protocol across node
 reopen, and pair permitted pages with narrower-budget, substituted-cursor,
 source-pin and forge-only-head-change refusals. Source-grant and sponsored
 catalogue tests keep this mode within the existing access profile.
-The pinned `nightly-2026-08-31` toolchain is available. Native checks were
-attempted but terminated by host memory/resource exhaustion before source
-validation; these Rust tests remain unexecuted. This is not passing compiler
-or test evidence. The intended package test command is:
+The isolated history-core suite passed all 73 tests on the pinned
+`nightly-2026-08-31` toolchain. To run the MCP node integration tests, use the
+command below. A single-job CLI type check in this session stopped when the
+host killed the compiler in `asupersync`, before reaching the node and MCP
+crates.
 
 ```sh
 cargo test --locked -p fgit-cli --bin fg-mcp

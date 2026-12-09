@@ -21,6 +21,7 @@ export const REPLICATION_USAGE = `Usage: node scripts/replicate_repository_backu
 Optional exact LFS pair (all required together):
   --lfs-archive FILE --expected-lfs-sha256 HEX
   --fg ABSOLUTE_PATH --trusted-local --verification-instance N
+  [--max-objects N] [--max-blob-bytes N]  Optional native preflight limits
 Paired mode runs signed native source+companion verification before publication.
 Both files have the independent archive-size ceiling; the JS selection/copy/
 readback allowance defaults to 8 x that ceiling (maximum 8 TiB). Native
@@ -57,12 +58,14 @@ export function replicationArguments(args) {
   // destination, signer, resume and process options are deliberately inapplicable.
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
-    if (!['--replica-directory', '--max-total-read-bytes', '--trusted-local', ...Object.keys(paired)].includes(flag)) { rest.push(flag); continue; }
+    if (!['--replica-directory', '--max-total-read-bytes', '--max-objects', '--max-blob-bytes', '--trusted-local', ...Object.keys(paired)].includes(flag)) { rest.push(flag); continue; }
     if (seen.has(flag)) fail('backup_duplicate_option'); seen.add(flag);
     if (flag === '--trusted-local') { companion.trustedLocal = true; continue; }
     const value = args[++index];
     if (!value || value.startsWith('--')) fail('backup_missing_option_value');
     if (flag === '--replica-directory') destination = value;
+    else if (flag === '--max-objects') companion.maximumObjects = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumObjects)));
+    else if (flag === '--max-blob-bytes') companion.maximumBlobBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumBlobBytes)));
     else if (Object.hasOwn(paired, flag)) companion[paired[flag]] = value;
     else maximumTotalBytes = Number(backupDecimal(value, BigInt(BACKUP_LIMITS.maximumArchiveBytes * 8)));
   }

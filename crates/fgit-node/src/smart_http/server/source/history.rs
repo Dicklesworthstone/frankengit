@@ -4,7 +4,12 @@
 
 mod blame;
 mod first_parent;
+mod first_parent_message;
+mod first_parent_path;
+mod related;
 
+#[cfg(test)]
+mod message_tests;
 #[cfg(test)]
 mod path_tests;
 
@@ -13,6 +18,11 @@ use std::io::Read;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentOptions;
+use fgit_forge::history::first_parent::message::FirstParentMessageOptions;
+use fgit_forge::history::first_parent::path::FirstParentPathOptions;
+use fgit_forge::history::message::{
+    MAX_MESSAGE_CONTAINS_BYTES, MessageLogOptions, message_contains,
+};
 use fgit_forge::history::path::PathLogOptions;
 use fgit_forge::history::{HistoryCommit, HistoryError, HistoryLimits, HistoryPage, LogOptions};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
@@ -36,7 +46,13 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) struct Request<'a> {
     pub repository_route: &'a str,
-    blame: bool,
+    action: Action,
+}
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Log,
+    Blame,
+    Related,
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(head: &Envelope<'a>) -> Result<Option<Self>, ApiError> {
@@ -47,9 +63,12 @@ impl<'a> Request<'a> {
         let Some((repository_route, action)) = path.split_once("/api/v1/source/") else {
             return Ok(None);
         };
-        if !matches!(action, "log" | "blame") {
-            return Ok(None);
-        }
+        let action = match action {
+            "log" => Action::Log,
+            "blame" => Action::Blame,
+            "related" => Action::Related,
+            _ => return Ok(None),
+        };
         if repository_route.len() < 2
             || !repository_route.starts_with('/')
             || repository_route[1..].split('/').any(|part| {
@@ -79,7 +98,7 @@ impl<'a> Request<'a> {
         }
         Ok(Some(Self {
             repository_route,
-            blame: action == "blame",
+            action,
         }))
     }
 }
@@ -95,12 +114,15 @@ struct Command {
     selection: Selection,
     options: LogOptions,
     path: Option<Vec<u8>>,
+    message: Option<Vec<u8>>,
     first_parent: Option<FirstParentOptions>,
+    first_parent_path: Option<FirstParentPathOptions>,
+    first_parent_message: Option<FirstParentMessageOptions>,
 }
 impl Command {
     fn parse(bytes: &[u8], format: GitHashAlgorithm) -> Result<Self, ApiError> {
         let mut fields = BTreeMap::new();
-        for (name, value) in parse_form(bytes, 16)? {
+        for (name, value) in parse_form(bytes, 18)? {
             if !matches!(
                 name.as_str(),
                 "ref"
@@ -114,10 +136,13 @@ impl Command {
                     | "max_edges"
                     | "max_metadata_bytes"
                     | "path_hex"
+                    | "message_contains"
+                    | "message_contains_hex"
                     | "max_tree_entries"
                     | "max_cached_bytes"
                     | "first_parent"
                     | "cursor"
+                    | "scan_limit"
             ) {
                 return Err(ApiError::bad("unknown_or_inapplicable_field"));
             }
@@ -126,18 +151,47 @@ impl Command {
             }
         }
         let selection = selection(&mut fields, format)?;
+        if let Some(options) = first_parent_path::parse(&mut fields, &selection, format)? {
+            return Ok(Self {
+                selection,
+                options: options.log_options(),
+                path: None,
+                message: None,
+                first_parent: None,
+                first_parent_path: Some(options),
+                first_parent_message: None,
+            });
+        }
+        if let Some(options) = first_parent_message::parse(&mut fields, &selection, format)? {
+            return Ok(Self {
+                selection,
+                options: options.prefix_options().log_options(),
+                path: None,
+                message: None,
+                first_parent: None,
+                first_parent_path: None,
+                first_parent_message: Some(options),
+            });
+        }
         if let Some(options) = first_parent::parse(&mut fields, &selection, format)? {
             return Ok(Self {
                 selection,
                 options: options.log_options(),
                 path: None,
+                message: None,
                 first_parent: Some(options),
+                first_parent_path: None,
+                first_parent_message: None,
             });
         }
         let path = fields
             .remove("path_hex")
             .map(|text| path_hex(&text))
             .transpose()?;
+        let message = take_message(&mut fields)?;
+        if path.is_some() && message.is_some() {
+            return Err(ApiError::bad("conflicting_history_modes"));
+        }
         if path.is_none()
             && (fields.contains_key("max_tree_entries") || fields.contains_key("max_cached_bytes"))
         {
@@ -158,6 +212,9 @@ impl Command {
         options
             .validate()
             .map_err(|_| ApiError::bad("invalid_history_limits"))?;
+        if !fields.is_empty() {
+            return Err(ApiError::bad("unknown_or_inapplicable_field"));
+        }
         if options.after != 0 && selection.expected_head.is_none() {
             return Err(ApiError::bad("history_continuation_requires_snapshot"));
         }
@@ -169,12 +226,39 @@ impl Command {
             .validate()
             .map_err(|_| ApiError::bad("invalid_history_path"))?;
         }
+        if let Some(message_contains) = &message {
+            MessageLogOptions {
+                message_contains: message_contains.clone(),
+                log: options,
+            }
+            .validate()
+            .map_err(|_| ApiError::bad("invalid_message_contains"))?;
+        }
         Ok(Self {
             selection,
             options,
             path,
+            message,
             first_parent: None,
+            first_parent_path: None,
+            first_parent_message: None,
         })
+    }
+}
+fn take_message(fields: &mut BTreeMap<String, String>) -> Result<Option<Vec<u8>>, ApiError> {
+    match (
+        fields.remove("message_contains"),
+        fields.remove("message_contains_hex"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(text), None) if !text.is_empty() && text.len() <= MAX_MESSAGE_CONTAINS_BYTES => {
+            Ok(Some(text.into_bytes()))
+        }
+        (Some(_), None) => Err(ApiError::bad("invalid_message_contains")),
+        (None, Some(text)) => path_hex(&text)
+            .map(Some)
+            .map_err(|_| ApiError::bad("invalid_message_contains")),
+        (Some(_), Some(_)) => Err(ApiError::bad("duplicate_message_contains_encoding")),
     }
 }
 // Canonical hex carries arbitrary Git name bytes, without UTF-8 conversion or
@@ -273,8 +357,10 @@ pub(super) fn execute(
         return Err(ApiError::new(Status::Unauthorized, "unauthorized"));
     }
     let bytes = read_form(reader, framing, http)?;
-    if request.blame {
-        return blame::execute(node, session, &bytes, maximum_response);
+    match request.action {
+        Action::Blame => return blame::execute(node, session, &bytes, maximum_response),
+        Action::Related => return related::execute(node, session, &bytes, maximum_response),
+        Action::Log => {}
     }
     let command = Command::parse(&bytes, node.object_format)?;
     let deadline = GitDaemonSessionDeadline::new(
@@ -286,6 +372,68 @@ pub(super) fn execute(
     let maximum = usize::try_from(maximum_response)
         .unwrap_or(usize::MAX)
         .min(MAX_REPLY_BYTES);
+    if let Some(options) = &command.first_parent_path {
+        let (head, page) = drive_request_while(
+            node,
+            &context,
+            node.read_first_parent_path_history_in(
+                &context,
+                &command.selection.reference,
+                &RefVisibility::new(),
+                command.selection.expected_head,
+                options,
+            ),
+            &mut live,
+        )
+        .map_err(|error| {
+            failure(
+                error.is_snapshot_moved(),
+                error.is_unavailable(),
+                error.is_unpinned_continuation(),
+                error.history_error(),
+            )
+        })?;
+        return Ok(Reply {
+            status: Status::Success,
+            body: first_parent_path::render(node, &command, head, &page, maximum, &mut live)?,
+            terminal: None,
+        });
+    }
+    if let Some(options) = &command.first_parent_message {
+        let (head, page) = drive_request_while(
+            node,
+            &context,
+            node.read_first_parent_message_history_in(
+                &context,
+                &command.selection.reference,
+                &RefVisibility::new(),
+                command.selection.expected_head,
+                options,
+            ),
+            &mut live,
+        )
+        .map_err(|error| {
+            failure(
+                error.is_snapshot_moved(),
+                error.is_unavailable(),
+                error.is_unpinned_continuation(),
+                error.history_error(),
+            )
+        })?;
+        return Ok(Reply {
+            status: Status::Success,
+            body: first_parent_message::render(
+                node,
+                &command.selection,
+                options,
+                head,
+                &page,
+                maximum,
+                &mut live,
+            )?,
+            terminal: None,
+        });
+    }
     if let Some(options) = &command.first_parent {
         let (head, page) = drive_request_while(
             node,
@@ -322,6 +470,23 @@ pub(super) fn execute(
             node,
             &context,
             node.read_path_history_in(
+                &context,
+                &command.selection.reference,
+                &RefVisibility::new(),
+                command.selection.expected_head,
+                &options,
+            ),
+            &mut live,
+        )
+    } else if let Some(message_contains) = &command.message {
+        let options = MessageLogOptions {
+            message_contains: message_contains.clone(),
+            log: command.options,
+        };
+        drive_request_while(
+            node,
+            &context,
+            node.read_message_history_in(
                 &context,
                 &command.selection.reference,
                 &RefVisibility::new(),
@@ -600,6 +765,9 @@ fn render_log(
     let kind = if command.path.is_some() {
         validate_page_bounds(page, command.options, node.object_format)?;
         "source_path_log"
+    } else if command.message.is_some() {
+        validate_page_bounds(page, command.options, node.object_format)?;
+        "source_log"
     } else {
         validate_page(page, command.options, node.object_format)?;
         "source_log"
@@ -616,6 +784,15 @@ fn render_log(
     )?;
     if let Some(path) = &command.path {
         render_path_selection(&mut out, path, live)?;
+    }
+    if let Some(needle) = &command.message {
+        for row in &page.commits {
+            checkpoint(live)?;
+            if !message_contains(&row.body, needle).map_err(|_| ApiError::unavailable())? {
+                return Err(ApiError::unavailable());
+            }
+        }
+        render_message_selection(&mut out, needle, live)?;
     }
     out.append(&format!(
         concat!(
@@ -647,6 +824,19 @@ fn render_path_selection(
     out.hex(path, live)?;
     out.append(concat!(",\"path_selection\":\"changed-against-any-parent-v1\",",
         "\"total_commits_scope\":\"matching-path\",\"history_simplified\":false,\"renames_followed\":false"))
+}
+
+fn render_message_selection(
+    out: &mut Output,
+    needle: &[u8],
+    live: &mut impl FnMut() -> bool,
+) -> Result<(), ApiError> {
+    out.append(",\"message_contains_hex\":")?;
+    out.hex(needle, live)?;
+    out.append(concat!(
+        ",\"message_selection\":\"byte-exact-contains-v1\",",
+        "\"total_commits_scope\":\"matching-message\",\"history_simplified\":false"
+    ))
 }
 
 #[cfg(test)]

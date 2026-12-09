@@ -1,8 +1,9 @@
 # Native source history over HTTP
 
 This is the bounded one-repository source gateway's history profile, composing
-`OneNode::read_commit_history_in`, `OneNode::read_first_parent_history_in` and
-`OneNode::blame_source_in` with the existing
+`OneNode::read_commit_history_in`, `OneNode::read_message_history_in`,
+`OneNode::read_first_parent_history_in`, `OneNode::read_first_parent_message_history_in`
+and `OneNode::blame_source_in` with the existing
 authenticated listener. It is not a separate history database, an arbitrary-object
 API, or hosted IAM. The broader native API work remains FG-048b; these slices
 do not complete that broader scope.
@@ -49,6 +50,39 @@ order**. `total_commits` describes the entire successfully traversed graph.
 page; it does not claim that all history fits into that response. A valid offset
 exactly at the graph's end returns an empty complete page. Missing ancestors,
 corruption, limits or cancellation are errors, never a silently truncated page.
+
+### Literal commit-message search
+
+The same log route accepts `message_contains` (literal UTF-8 text) or
+`message_contains_hex` (canonical lowercase hex), mutually exclusive. The query
+must contain 1–4,096 decoded bytes. Matching is case-sensitive raw bytes in the
+message after the first native LF/LF separator. Author, committer, signature and
+encoding headers are excluded. A separator-free Git-compatible imported commit
+has an empty message. Regex, encoding conversion and Unicode normalization are
+not part of this operation.
+
+```text
+object_format=sha1&ref=refs%2Fheads%2Fmain&message_contains=fix+parser&limit=20
+object_format=sha1&ref=refs%2Fheads%2Fmain&message_contains_hex=6669780aff&limit=20
+```
+
+The response keeps `type: "source_log"` and the ordinary log coordinates and
+records, adding `message_contains_hex`, `message_selection:
+"byte-exact-contains-v1"`, `total_commits_scope: "matching-message"`, and
+`history_simplified: false`. Filtering precedes pagination. `total_commits`,
+`after` and `next_after` count matching commits; `source_commit` stays the actual
+selected tip. A first match below the tip and zero matching commits are valid.
+An offset at the end returns an empty page; an offset beyond it returns 400.
+Continue with the same query, ref, bounds and original `expected_head`.
+
+The complete graph still consumes the commit/edge bounds. Every examined body
+counts against `max_metadata_bytes` (default 4 MiB), even if it does not match or
+lies outside the returned page; each body is at most 64 KiB. A smaller `limit`
+does not make an over-budget search complete. Missing/corrupt ancestry,
+cancellation and exhausted bounds return errors, never partial success or a
+false no-match result. A path selector and a message selector are mutually
+exclusive. The ordinary message profile uses `after` for continuation.
+`first_parent=true` selects the recent-message profile described below.
 
 ### Bounded recent first-parent history
 
@@ -106,10 +140,52 @@ constant-cost arbitrary-depth pagination or a guarantee that the next page can
 complete within the selected budgets.
 
 `first_parent` accepts only `true`. It cannot be combined with any `after`
-field, including `after=0`, a path filter, `max_tree_entries` or
-`max_cached_bytes`. `cursor` without this mode is refused. Unknown, duplicate,
+field, including `after=0`. Adding `path_hex` selects
+[recent first-parent path history](SOURCE_FIRST_PARENT_PATH_HISTORY.md), with
+its own path-bound cursor and tree/cache accounting. `max_tree_entries` and
+`max_cached_bytes` require a path. `cursor` without first-parent mode is refused. Unknown, duplicate,
 oversized or noncanonical fields and cursor/ref/format/pin conflicts return
 400. The ordinary log and exact-path profiles keep their existing behavior.
+
+### Recent first-parent message search
+
+To find a recent matching commit, send `first_parent=true` and either
+`message_contains` or `message_contains_hex`. Matching uses the same
+case-sensitive message bytes as the ordinary message filter. The reader follows
+the stored first parent of each visited commit, so a message present only on a
+merged side branch is outside this search.
+
+```text
+object_format=sha256&ref=refs%2Fheads%2Fmain&first_parent=true&message_contains=fix+parser&limit=5&scan_limit=50
+object_format=sha256&ref=refs%2Fheads%2Fmain&first_parent=true&message_contains=fix+parser&limit=5&scan_limit=50&cursor=<next_cursor>
+```
+
+The response uses `type=source_first_parent_message_log`,
+`profile=first-parent-message-prefix-v1`, `scope=first_parent_matching_message`
+and `ordering=stored-first-parent-v1`. It echoes the literal as
+`message_contains_hex` and `message_selection=byte-exact-contains-v1`.
+`limit` bounds matching rows (1–100, default 50). `scan_limit` bounds newly
+examined positions per page (1–4,096, default 256). Each page includes
+`after`, `scanned_commits` and `visited_commits`, with
+`visited_commits = after + scanned_commits`. As in unfiltered recent history,
+`visited_parent_edges` and `metadata_bytes` include the revalidated prefix.
+A page with an empty `commits` array can have a continuation.
+
+| `stop_reason` | Meaning |
+| --- | --- |
+| `root_reached` | The entire first-parent chain through the root has been examined. |
+| `commit_limit` | The request reached its maximum visited positions. To continue, increase a lowered `max_commits` and use the returned cursor. At the native ceiling of 4,096 positions, `next_cursor` is null even when `root_reached` is false. |
+| `match_limit` | The page contains the requested number of matches. |
+| `scan_limit` | The requested number of new positions has been examined. |
+
+When bounds coincide, the table gives their precedence from top to bottom.
+`next_cursor` binds the exact SHA-256 of the search literal, original
+snapshot, raw reference, object format, tip and number of visited positions.
+Send it with the original literal and reference. A changed query or
+incompatible cursor returns 400. A moved authority head returns 409.
+Edge and metadata budget failures return 413. The response has no
+`total_commits` or `next_after`. Older first-parent commits may still match
+whenever `root_reached` is false.
 
 ## Line provenance
 
@@ -172,9 +248,11 @@ not treated as file creation, an attribution boundary or empty success.
 
 ## Authorization and failure boundaries
 
-The operator must enable the existing source gateway, and a credential must
-have explicit Git `read` scope. Receive, issue, PR, review and outcome scopes do
-not imply history-read permission. Authorization and route matching happen
+Enable the source gateway with `--allow-source`. The HTTP endpoints and the
+history browser accept repository tokens with Git `read` scope and sponsored
+`fgagent_` credentials with `source-history-read`. The browser sends the
+selected credential as a Bearer header on each history request.
+Authorization and route matching happen
 before request-body consumption. Credentials retain the existing rotation,
 incarnation binding, request quotas, loopback-only and external-TLS boundaries.
 Already admitted requests retain their bounded grant; instantaneous revocation

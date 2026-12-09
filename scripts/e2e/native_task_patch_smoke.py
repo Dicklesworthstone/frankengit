@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real native task candidate work and passive recovery across fg processes.
+"""Real source-grounded task candidates and passive recovery across fg processes.
 
 The supplied binary is the actual fg consumer. Fixtures use native Git object
 hashes and loose-object encoding; neither an upstream Git executable nor a
@@ -23,7 +23,9 @@ REFERENCE = "refs/heads/main"
 TARGET, KEEP = "src/target.txt", "src/keep.txt"
 BEFORE, AFTER = b"before native patch\n", b"after native patch\n"
 MIN_BYTES, MIN_CPU = 384 * 1024 * 1024, 30_000_000
+CONTEXT_BYTES, CONTEXT_CPU = 25 * 1024 * 1024, 30_000_000
 OPERATIONS = "read_canonical_object,treefs_workspace,create_candidate_object"
+CONTEXT_OPERATIONS = OPERATIONS + ",read_derived_generation"
 
 
 def require(condition, message):
@@ -188,6 +190,9 @@ def run_case(fg, directory, fmt):
     private_json(spec_path, spec)
     patch = unified_patch(TARGET, BEFORE, AFTER)
     private_file(patch_path, patch)
+    context_path = directory / "source-context.json"
+    context_selection = dict(reference=REFERENCE, terms=["before"], path_prefixes=[TARGET])
+    private_json(context_path, context_selection)
     calls = 0
 
     def invoke(arguments, code=0, decode=True):
@@ -219,6 +224,13 @@ def run_case(fg, directory, fmt):
         return invoke(["at", node, TENANT, REPOSITORY, "latest", "refs"], decode=False)
 
     initial_source, initial_refs = source_token(), refs()
+    indexed = invoke(["index", node, TENANT, REPOSITORY, fmt, REFERENCE, "build", "genesis"])
+    require(indexed["type"] == "index_activation"
+            and indexed["snapshot_token"] == initial_source
+            and indexed["source_commit"] == source_fixture["base"]
+            and indexed["root_tree"] == source_fixture["tree"]
+            and indexed["repository_transaction_created"] is False,
+            "real source index must authenticate the original unchanged repository")
 
     def operation(name, *flags, code=0, task_path=None, started=False):
         report = invoke([
@@ -249,15 +261,17 @@ def run_case(fg, directory, fmt):
 
     journal = task / "task.journal"
 
-    def prepare(label, observed, operations=OPERATIONS, byte_budget=MIN_BYTES):
+    def prepare(label, observed, operations=OPERATIONS, byte_budget=MIN_BYTES,
+                cpu_budget=MIN_CPU, context_spec=None):
         request_path = directory / f"{label}.request"
         before = journal.read_bytes()
         prepared = operation(
             "prepare-claim", *anchor(observed["journal_position"]),
             "--expected-generation", observed["snapshot"]["generation"],
             "--allow-operations", operations, "--budget-bytes", byte_budget,
-            "--budget-cpu-micros", MIN_CPU, "--lease-secs", 3600,
+            "--budget-cpu-micros", cpu_budget, "--lease-secs", 3600,
             "--approval-root", "44" * 32, "--request-file", request_path,
+            *([] if context_spec is None else ["--context-spec", context_spec]),
         )
         saved = prepared["request"]
         require(prepared["status"] == "prepared" and prepared["task_mutated"] is False,
@@ -325,7 +339,95 @@ def run_case(fg, directory, fmt):
                 "a refused grant must not create a new issuing slot")
         observed = release(limited)
 
-    first = prepare("first", observed)
+    # Context acquisition reserves an allowance within this same original run.
+    # A candidate cannot spend that allowance again or burn an attempt slot
+    # when either combined dimension is one unit below its required envelope.
+    for label, byte_budget, cpu_budget in [
+        ("context-byte-budget", MIN_BYTES + CONTEXT_BYTES - 1, MIN_CPU + CONTEXT_CPU),
+        ("context-cpu-budget", MIN_BYTES + CONTEXT_BYTES, MIN_CPU + CONTEXT_CPU - 1),
+    ]:
+        limited = prepare(label, observed, CONTEXT_OPERATIONS, byte_budget,
+                          cpu_budget, context_path)
+        claim(limited)
+        before = journal.read_bytes()
+        refused = prepare_patch(limited, code=2, started=False)
+        require(refused["status"] == "refused" and "effect_position" not in refused,
+                "retained source allowance must be included before starting candidate work")
+        require(journal.read_bytes() == before and not list(node.glob("patch-*")),
+                "insufficient combined grant must preserve the original issuing slot")
+        observed = release(limited)
+
+    first = prepare("first", observed, CONTEXT_OPERATIONS, MIN_BYTES + CONTEXT_BYTES,
+                    MIN_CPU + CONTEXT_CPU, context_path)
+    original_request = Path(first["request"]["file"]).read_bytes()
+    require(original_request[:8] == b"FGTREQ02"
+            and first["request"]["context_packet_count"] == 1,
+            "original request must durably retain the native source packet")
+    before_context = journal.read_bytes()
+    retained_context = operation("context", *original(first))
+    require(retained_context["status"] == "retained_context_observed"
+            and retained_context["source_reads_reissued"] is False
+            and retained_context["observation_only"] is True,
+            "source observation must restore the original independent request pins")
+    source_context = retained_context["source_context"]
+    require(source_context["profile"] == "native-task-source-context-v1"
+            and source_context["packet_count"] == 1
+            and source_context["retained_original_observation"] is True
+            and source_context["current_source_revalidated"] is False
+            and source_context["source_text_is_untrusted"] is True,
+            "retained source text must remain bounded evidence rather than authority")
+    require(len(source_context["packets"]) == 1, "one original context packet")
+    packet = source_context["packets"][0]
+    require(packet["packet_id"] == first["request"]["context_packet_ids"][0]
+            and packet["request_intent_commitment"] == first["request"]["expected_run"]
+            and packet["authority_receipt"] == first["run"]["original_authority"],
+            "packet identity, original task run and authenticated source must remain joined")
+    sources = packet["untrusted_sources"]
+    require(len(sources) == 1 and sources[0]["untrusted_bytes_hex"] == BEFORE.hex()
+            and sources[0]["untrusted_utf8"] == BEFORE.decode(),
+            "the candidate's original file bytes must come from real native retrieval")
+    evidence = packet["evidence"]
+    for key, value in dict(
+        tenant_id=TENANT, repository_id=REPOSITORY, incarnation_id=incarnation,
+        object_format=fmt, reference_hex=REFERENCE.encode().hex(), head=initial_source,
+        commit=source_fixture["base"], tree=source_fixture["tree"],
+    ).items():
+        require(evidence["source"][key] == value, f"retained source evidence: {key}")
+    require(evidence["lexical_generation"] == dict(
+        token=indexed["index_token"], number=str(indexed["index_number"])),
+        "context must preserve the actual activated source index generation")
+    require(evidence["complete"] is True and len(evidence["files"]) == 1,
+            "the fixture's exact source selection must hydrate completely")
+    selected = evidence["files"][0]
+    require(selected["path_hex"] == TARGET.encode().hex()
+            and selected["blob"] == source_fixture["before"]
+            and selected["source_bytes"] == len(BEFORE)
+            and selected["excerpt_windows"] == [dict(byte_offset=0, byte_length=len(BEFORE))],
+            "retained excerpt must identify its exact native path, blob and byte window")
+    require(any(anchor["channel"] == "content" and anchor["byte_offset"] == 0
+                and anchor["byte_length"] == len(b"before") for anchor in selected["anchors"]),
+            "native content match must retain its exact source anchor")
+    acquisition = evidence["task_context_request"]
+    require(acquisition["profile"] == "native-task-source-context-v1"
+            and acquisition["selection"] == context_selection
+            and acquisition["limits"]["max_source_bytes"] == 8 * 1024 * 1024
+            and acquisition["limits"]["max_excerpt_bytes"] == 8 * 1024,
+            "operator source selection and fixed acquisition bounds must survive restart")
+    require(evidence["preparation_allowance"] == dict(
+        bytes=CONTEXT_BYTES, cpu_micros=CONTEXT_CPU,
+        effect_journaled=False, measured_consumption=False),
+        "retained allowance must remain distinct from actual candidate effect receipts")
+    require(first["run"]["budget"]["bytes"] == MIN_BYTES + CONTEXT_BYTES
+            and first["run"]["budget"]["cpu_micros"] == MIN_CPU + CONTEXT_CPU
+            and retained_context["run"] == first["run"]
+            and journal.read_bytes() == before_context,
+            "observing source context cannot renew or consume the original task run")
+    wrong_context_pins = original(first)
+    wrong_context_pins[3] = different_digest(first["request"]["request_id"])
+    refused_context = operation("context", *wrong_context_pins, code=2)
+    require("source_context" not in refused_context
+            and journal.read_bytes() == before_context,
+            "an incorrect independent request pin must withhold retained source bytes")
     claimed = claim(first)
     claimed_journal = journal.read_bytes()
     wrong_spec = directory / "wrong-write-grant.json"
@@ -408,6 +510,18 @@ def run_case(fg, directory, fmt):
     advanced_source = source_token()
     require(advanced_source != initial_source and refs() == initial_refs,
             "canonical metadata advances without publishing the candidate")
+
+    before_context = journal.read_bytes()
+    observed_again = operation("context", *original(first))
+    require(observed_again["source_context"] == source_context
+            and observed_again["run"] == retained_context["run"]
+            and observed_again["source_reads_reissued"] is False
+            and observed_again["observation_only"] is True,
+            "source advancement must not refresh the original context, run, budget or expiry")
+    require(Path(first["request"]["file"]).read_bytes() == original_request
+            and journal.read_bytes() == before_context
+            and directory_bytes(attempt_dir) == retained,
+            "passive context disclosure cannot alter request, lease or candidate custody")
 
     output = directory / "recovered.bundle"
     recovered = recover(first, attempted, output)

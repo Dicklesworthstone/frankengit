@@ -4,7 +4,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { runImportProcess } from './native-import-process.mjs';
-import { backupError, backupLifetime, backupPath } from './repository-backup-io.mjs';
+import { backupError, backupInventoryArguments, checkBackupInventoryLimits, backupLifetime, backupPath } from './repository-backup-io.mjs';
 import { backupDecimal, repositoryBackupDeclarations } from './repository-backup-approval.mjs';
 import { repositoryBackupExportReceipt, checkpointFromExport } from './repository-backup-export-receipt.mjs';
 import { approveVerifiedRepositoryBackup } from './repository-backup-verified-sign.mjs';
@@ -35,10 +35,11 @@ async function privateDestination(path) {
  */
 export async function exportApprovedRepositoryBackup(raw) {
   const keys = ['fg', 'source', 'archive', 'output', 'privateKey', 'declarations', 'verificationInstance',
-    'trustedLocal', 'maximumBytes', 'timeoutMs', 'signal', 'lfsRoot', 'lfsOutput', ...BACKUP_DONOR_OPTIONS];
+    'trustedLocal', 'maximumBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'lfsRoot', 'lfsOutput', ...BACKUP_DONOR_OPTIONS];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))
     || raw.trustedLocal !== true) fail('backup_explicit_local_operation_required');
   const options = { ...raw };
+  checkBackupInventoryLimits(options);
   let donor = backupDonorOptions(options);
   const includeLfs = options.lfsRoot !== undefined || options.lfsOutput !== undefined;
   if (includeLfs && (options.lfsRoot === undefined || options.lfsOutput === undefined)) fail('backup_lfs_pair_required');
@@ -75,11 +76,11 @@ export async function exportApprovedRepositoryBackup(raw) {
     current();
     const args = ['backup', 'export', options.source, options.archive, declarations.tenant_id, declarations.repository_id,
       '--trusted-local', '--object-format', declarations.object_format, '--max-archive-bytes', String(live.maximumBytes),
-      '--timeout-secs', String(Math.ceil(live.remaining() / 1000))];
+      '--timeout-secs', String(Math.ceil(live.remaining() / 1000)), ...backupInventoryArguments(options)];
     if (includeLfs) args.push('--lfs-root', options.lfsRoot, '--lfs-output', options.lfsOutput);
     args.push(...backupDonorArguments(donor));
     state = 'export_attempted_unknown';
-    native = repositoryBackupExportReceipt(await runImportProcess(options.fg, args, live), declarations, live.maximumBytes, includeLfs, donor);
+    native = repositoryBackupExportReceipt(await runImportProcess(options.fg, args, live), declarations, live.maximumBytes, includeLfs, donor, options.maximumObjects);
     state = 'export_reported_complete'; current();
     if (donor) {
       // Successful native donor verification removes its own isolated store.
@@ -91,8 +92,9 @@ export async function exportApprovedRepositoryBackup(raw) {
     }
     const approval = await approveVerifiedRepositoryBackup({ fg: options.fg, input: options.archive, output: options.output,
       privateKey: options.privateKey, declarations, verificationInstance: instance, trustedLocal: true,
+      maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
       maximumBytes: live.maximumBytes, timeoutMs: live.remaining(), signal: live.signal,
-      checkpoint: checkpointFromExport(native), ...(includeLfs ? { lfsArchive: options.lfsOutput,
+      checkpoint: checkpointFromExport(native, options.maximumObjects), ...(includeLfs ? { lfsArchive: options.lfsOutput,
         expectedLfsSha256: native.lfs_companion.sha256, lfsCheckpoint: native.lfs_companion } : {}) });
     // The approval publisher has already crossed its visible/durable boundary.
     // Do not turn that confirmed result into an automatic retry on cancellation.

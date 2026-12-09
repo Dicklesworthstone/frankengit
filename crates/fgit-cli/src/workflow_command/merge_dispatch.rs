@@ -11,6 +11,7 @@ const USAGE: &str = "usage: fg workflow dispatch-merge-candidate <storage-root> 
   [--expected-head <snapshot-token>] [--expected-incarnation <id>]
   [--ref-hex] [--source-ref-hex <hex> instead of --source-ref]
   [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
+  [workflow execution budget options from fg workflow run --help]
   [--artifact-root <absolute-private-directory>]
   [--artifact-logs] [--artifact <workflow:job:output> ...]
   [--artifact-input <workflow:consumer:producer:output:destination> ...]
@@ -30,7 +31,8 @@ Scripts run with trusted host-user privileges. Review candidate code before
 execution. There is no hostile isolation, temporary ref, automatic check grant,
 merge publication or automatic retry. Source-head watchers are unchanged.
 All definitions and artifact selectors are checked before the first child.
-Workflows share the native 600-second deadline, 16 MiB captured-output allowance,
+Workflows share the selected deadline and captured-output allowance (defaults:
+600 seconds and 16 MiB),
 aggregate jobs/steps/materialization limits and artifact budgets. --artifact-logs
 with --artifact-root captures bounded raw step stdout/stderr from every executed
 child, including failed-step diagnostics; file selectors are optional. Files and
@@ -141,6 +143,28 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect()
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn merge_dispatch_preserves_all_operator_budgets_through_both_parsers() {
+        for width in [40, 64] {
+            let mut input = args(width);
+            input.extend([
+                "--workflow-step-timeout-secs".into(),
+                "800".into(),
+                "--workflow-run-timeout-secs".into(),
+                "1600".into(),
+                "--workflow-stream-bytes".into(),
+                "1048576".into(),
+                "--workflow-total-output-bytes".into(),
+                "8388608".into(),
+            ]);
+            let (options, _, _, _) = parse(&input).unwrap();
+            assert_eq!(options.limits.step_timeout.as_secs(), 800);
+            assert_eq!(options.limits.run_timeout.as_secs(), 1600);
+            assert_eq!(options.limits.stream_bytes, 1024 * 1024);
+            assert_eq!(options.limits.total_output_bytes, 8 * 1024 * 1024);
+        }
     }
     #[test]
     fn explicit_merge_and_squash_batches_parse_both_hash_domains_without_io() {

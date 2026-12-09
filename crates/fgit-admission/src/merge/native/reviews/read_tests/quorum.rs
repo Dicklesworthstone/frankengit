@@ -56,7 +56,14 @@ fn two_of_three_counts_distinct_current_approvals_without_requiring_an_absent_th
 #[test]
 fn only_each_latest_vote_counts_and_changes_requested_is_not_an_extra_veto() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        for decision in [ReviewDecision::Withdraw, ReviewDecision::RequestChanges] {
+        for decision in [
+            ReviewDecision::Withdraw,
+            ReviewDecision::RequestChanges,
+            ReviewDecision::Dismiss {
+                actor: principal(1),
+                policy_epoch: PolicyEpoch::FIRST,
+            },
+        ] {
             let first = vote(format, 9);
             let mut latest = first.clone();
             latest.version = AggregateVersion::try_new(2).unwrap();

@@ -122,8 +122,16 @@ published. A budget refusal leaves the output path available for a later explici
 preparation with sufficient capacity. Preparation never refreshes source data,
 repartitions batches, skips unsupported PRs or
 contacts the destination. Every destination counter uses exact u64 arithmetic.
-The starting number applies to the whole inventory: each batch begins at that
-number plus its original zero-based first-member index.
+With `number_start`, each batch begins at the starting number plus its original
+zero-based first-member index. To keep GitHub numbers across the whole repository,
+replace `number_start` with `numbering: 'source'`. An optional decimal-string
+`number_offset` shifts every source number equally across all batches. The
+preflight checks the highest actual source number plus that offset before
+creating any child. For example, with the default zero offset, successive
+batches containing #9, #17 and #47, #92 retain those four numbers.
+The `batch` and `requirements` commands report the first destination in
+`destination_number_start` and the exact ordered list in `destination_numbers`
+for source-numbered imports.
 
 The source collection is copied privately and revalidated. Each child under
 `batches/batch-NNNNNN` is an ordinary unchanged GitHub PR import job with its own
@@ -140,6 +148,14 @@ overwritten, repaired or assigned replacement keys. Do not execute partial
 children or mix manual child sends with the coordinator. Existing original-key
 recovery remains available for separately supervised recovery where necessary.
 No completed plan may be regenerated to escape uncertain destination outcomes.
+
+For open PRs that should land on an existing integration branch, include the
+[`open_targets` map](GITHUB_PULL_MIGRATION.md#keep-open-prs-on-an-existing-integration-branch)
+in the destination selection. All batches must agree on the captured tip for a
+shared target. Each batch's bootstrap selection contains only its private
+snapshot branches. The optional `open_heads: "same-repository"` selection also
+reuses same-repository head branches and exposes their exact prerequisites.
+A batch that uses existing branches on both sides needs no bootstrap file. Omit `--principal` and `--out` for this read. A supplied output path is left untouched. Supply both flags whenever the plan calls for branch creation.
 
 ## Ordered execution and recovery
 

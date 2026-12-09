@@ -322,7 +322,9 @@ test('new queue routes retain independent read, binary body, method, status and 
   const read = { method: 'POST', body: 'guard=1', binary: true, statuses: [200, 409] };
   const binary = { method: 'POST', body: new Blob(['candidate']), contentType: 'multipart/form-data; boundary=x' };
   for (const [path, options] of [['queues/7/prepare', { ...read, key: 'grant' }], ['queues/7/prepare', { ...read, read: false }],
-    ['queues/7/prepare', { ...read, binary: false }], ['queues/7/prepare-prefix', read],
+    ['queues/7/prepare', { ...read, binary: false }], ['queues/7/prepare-prefix', { ...read, key: 'grant' }],
+    ['queues/7/prepare-prefix', { ...read, read: false }], ['queues/7/prepare-prefix', { ...read, binary: false }],
+    ['queues/7/land-prefix', read],
     ['pulls/1/inspect', { ...binary, key: 'grant' }], ['pulls/1/inspect', { ...binary, read: false }], ['pulls/1/inspect', { ...binary, statuses: [200, 409] }],
     ['queues/7/land-candidate', binary], ['queues/7/land-squash', binary], ['queues/7/land-candidate', { ...binary, key: 'original', read: true }], ['queues/7/land-squash', { ...binary, key: 'original', read: true }],
     ['pulls/1/merge', { ...binary, key: 'original', read: false }], ['queues/7/land-candidate?force=1', { ...binary, key: 'original', read: false, statuses: [200, 409] }]]) {

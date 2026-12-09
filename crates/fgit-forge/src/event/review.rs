@@ -1,9 +1,12 @@
 //! Immutable PR review decisions. Source-only profile 1 retains its exact
 //! historical bytes. Profile 2 additionally binds the ACTUAL merge candidate
-//! and base. Neither a vote nor its text grants repository or reviewer access.
+//! and base. Profile 3 records an administrator's exact-review dismissal without
+//! impersonating the reviewer. No event or text grants publication authority.
 
 pub mod candidate;
+pub mod dismissal;
 pub use candidate::{CANDIDATE_REVIEW_PROFILE, CandidateBinding, CandidateReviewCommand};
+pub use dismissal::{DISMISS_REVIEW_PROFILE, DismissReviewCommand};
 
 use super::pull_request::PullRequestAction;
 use super::{ForgeEvent, ForgeEventPayload, invalid_native};
@@ -19,6 +22,18 @@ pub enum ReviewDecision {
     Approve,
     RequestChanges,
     Withdraw,
+    /// The actor retracts another or their own exact existing vote only after
+    /// canonical administrator authorization at this separate current epoch.
+    Dismiss {
+        actor: PrincipalId,
+        policy_epoch: PolicyEpoch,
+    },
+}
+impl ReviewDecision {
+    #[must_use]
+    pub const fn is_retraction(self) -> bool {
+        matches!(self, Self::Withdraw | Self::Dismiss { .. })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +73,16 @@ pub struct NativeReviewEvent {
     pub reason: String,
 }
 impl NativeReviewEvent {
+    /// The person responsible for this event, distinct from its stream owner
+    /// for a dismissal. Historical reviewer-owned decisions keep their actor.
+    #[must_use]
+    pub const fn actor(&self) -> PrincipalId {
+        match self.decision {
+            ReviewDecision::Dismiss { actor, .. } => actor,
+            _ => self.reviewer,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CodecRefusal> {
         self.subject.validate()?;
         if let Some(candidate) = self.candidate {
@@ -80,7 +105,9 @@ impl NativeReviewEvent {
     }
     pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         self.validate()?;
-        out.write_scalar(if self.candidate.is_some() {
+        out.write_scalar(if matches!(self.decision, ReviewDecision::Dismiss { .. }) {
+            3_u32
+        } else if self.candidate.is_some() {
             2_u32
         } else {
             1_u32
@@ -97,8 +124,18 @@ impl NativeReviewEvent {
             ReviewDecision::Approve => 1_u32,
             ReviewDecision::RequestChanges => 2,
             ReviewDecision::Withdraw => 3,
+            ReviewDecision::Dismiss { .. } => 4,
         });
         out.write_bytes("review.reason", self.reason.as_bytes())?;
+        if let ReviewDecision::Dismiss {
+            actor,
+            policy_epoch,
+        } = self.decision
+        {
+            out.write_bytes("review.dismiss.actor", actor.as_bytes())?;
+            out.write_scalar(policy_epoch.get());
+            out.write_scalar(u32::from(self.candidate.is_some()));
+        }
         if let Some(candidate) = self.candidate {
             candidate.write(out);
         }
@@ -107,7 +144,7 @@ impl NativeReviewEvent {
     pub(super) fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         let offset = input.offset();
         let profile = input.read_scalar::<u32>("review.profile")?;
-        if profile != 1 && profile != 2 {
+        if profile != 1 && profile != 2 && profile != 3 {
             return Err(CodecRefusal::VariantUnknown {
                 field: "review.profile",
                 observed: profile,
@@ -136,9 +173,10 @@ impl NativeReviewEvent {
             .map_err(CodecRefusal::from)?;
         let offset = input.offset();
         let decision = match input.read_scalar::<u32>("review.decision")? {
-            1 => ReviewDecision::Approve,
-            2 => ReviewDecision::RequestChanges,
-            3 => ReviewDecision::Withdraw,
+            1 if profile != 3 => Some(ReviewDecision::Approve),
+            2 if profile != 3 => Some(ReviewDecision::RequestChanges),
+            3 if profile != 3 => Some(ReviewDecision::Withdraw),
+            4 if profile == 3 => None,
             observed => {
                 return Err(CodecRefusal::VariantUnknown {
                     field: "review.decision",
@@ -154,10 +192,45 @@ impl NativeReviewEvent {
         let reason = std::str::from_utf8(bytes)
             .map_err(|_| invalid_native("review.reason_utf8"))?
             .to_owned();
-        let candidate = if profile == 2 {
-            Some(CandidateBinding::read(input)?)
-        } else {
-            None
+        let (decision, candidate) = match decision {
+            Some(decision) => (
+                decision,
+                if profile == 2 {
+                    Some(CandidateBinding::read(input)?)
+                } else {
+                    None
+                },
+            ),
+            None => {
+                let actor = PrincipalId::from_bytes(
+                    input
+                        .read_bytes("review.dismiss.actor")?
+                        .try_into()
+                        .map_err(|_| invalid_native("review.dismiss.actor"))?,
+                );
+                let policy_epoch =
+                    PolicyEpoch::try_new(input.read_scalar::<u64>("review.dismiss.policy_epoch")?)
+                        .map_err(CodecRefusal::from)?;
+                let offset = input.offset();
+                let candidate = match input.read_scalar::<u32>("review.dismiss.candidate")? {
+                    0 => None,
+                    1 => Some(CandidateBinding::read(input)?),
+                    observed => {
+                        return Err(CodecRefusal::VariantUnknown {
+                            field: "review.dismiss.candidate",
+                            observed,
+                            offset,
+                        });
+                    }
+                };
+                (
+                    ReviewDecision::Dismiss {
+                        actor,
+                        policy_epoch,
+                    },
+                    candidate,
+                )
+            }
         };
         let event = Self {
             reviewer,
@@ -198,6 +271,7 @@ impl ReviewCommand {
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
         if self.subject.source_tip.algorithm() != format
             || self.reason.len() > MAX_REVIEW_REASON_BYTES
+            || matches!(self.decision, ReviewDecision::Dismiss { .. })
             || (self.decision == ReviewDecision::Withdraw
                 && self.expected_version == ExpectedVersion::NewStream)
         {
@@ -225,8 +299,9 @@ impl ReviewCommand {
     }
 }
 
-/// Compare-and-replace one reviewer's vote. Withdrawal must name the exact old
+/// Compare-and-replace one reviewer's vote. Retractions must name the exact old
 /// subject AND candidate, and can retract a stale vote after the PR closes.
+/// Dismissal administrator authorization is checked separately at admission.
 pub fn validate_review_transition(
     previous: Option<&ForgeEvent>,
     next: &ForgeEvent,
@@ -241,9 +316,7 @@ pub fn validate_review_transition(
         return Err(RefusalCode::EvidenceInvalid);
     }
     match previous {
-        None if next.version == AggregateVersion::FIRST
-            && review.decision != ReviewDecision::Withdraw =>
-        {
+        None if next.version == AggregateVersion::FIRST && !review.decision.is_retraction() => {
             Ok(())
         }
         None => Err(RefusalCode::EvidenceStale),
@@ -260,8 +333,8 @@ pub fn validate_review_transition(
             if old.aggregate() != previous.aggregate {
                 return Err(RefusalCode::EvidenceInvalid);
             }
-            if review.decision == ReviewDecision::Withdraw
-                && (old.decision == ReviewDecision::Withdraw
+            if review.decision.is_retraction()
+                && (old.decision.is_retraction()
                     || old.subject != review.subject
                     || old.candidate != review.candidate)
             {
@@ -276,6 +349,7 @@ pub fn validate_review_transition(
 pub enum ReviewFreshness {
     Current,
     Withdrawn,
+    Dismissed,
     PullRequestUnavailable,
     PullRequestClosed,
     PullRequestChanged,
@@ -292,8 +366,10 @@ pub fn review_freshness(
     source_tip: Option<GitOid>,
     target_tip: Option<GitOid>,
 ) -> ReviewFreshness {
-    if review.decision == ReviewDecision::Withdraw {
-        return ReviewFreshness::Withdrawn;
+    match review.decision {
+        ReviewDecision::Withdraw => return ReviewFreshness::Withdrawn,
+        ReviewDecision::Dismiss { .. } => return ReviewFreshness::Dismissed,
+        _ => {}
     }
     let Some(current) = current else {
         return ReviewFreshness::PullRequestUnavailable;

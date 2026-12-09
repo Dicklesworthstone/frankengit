@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 112,
-  "active_count": 108,
+  "total_count": 115,
+  "active_count": 111,
   "unsupported_count": 4,
   "tools": [
     {
@@ -2024,6 +2024,34 @@
       "rest_api_path": "POST /repos/{id}/pulls/{number}/reviews"
     },
     {
+      "name": "frankengit_pull_review_dismiss",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "forge",
+      "support_profile": "active",
+      "description": "Dismiss one exact prior review only through the separate protection-administrator profile's write grant. The authenticated launch principal must be a current canonical administrator at expected_policy_epoch. Preserve the targeted reviewer, review version, old PR/ref/tip/policy subject and optional candidate exactly; supply a nonempty reason. Retry only the original command and key. No bundle, approval or ref publication.",
+      "read_mutation": "mutation",
+      "capability": "mutate_forge_entity",
+      "principal": "operator_bound",
+      "idempotency": "required_durable_key",
+      "authority_root": "exact_predecessor_version",
+      "budget": {
+        "max_input_bytes": 65536,
+        "max_output_bytes": 32768,
+        "max_depth": 16,
+        "max_items": 64,
+        "max_fan_out": 4,
+        "max_duration_ms": 60000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "canonical_decision_digest",
+      "cancellation": "non_preemptive_terminal_commit",
+      "refusal_codes": ["tool_not_granted", "principal_not_bound", "required_argument_missing", "expected_string", "unknown_argument", "invalid_decimal_string", "positive_pull_number_required", "positive_version_required", "invalid_idempotency_key", "invalid_policy_epoch", "invalid_principal_id", "exactly_one_branch_encoding_required", "full_branch_required", "invalid_branch", "invalid_native_oid", "complete_prior_candidate_required", "invalid_candidate_binding", "reason_required", "invalid_bounded_text", "review_version_exhausted", "invalid_review_dismissal", "mutation_outcome_unknown"],
+      "cli_command": "fg pr dismiss-review",
+      "rest_api_path": "POST /{repository}/api/v1/pulls/{number}/reviews/dismiss"
+    },
+    {
       "name": "frankengit_pull_reviews",
       "version": 1,
       "kind": "tool",
@@ -2274,6 +2302,34 @@
       "refusal_codes": ["tool_not_granted", "principal_not_bound", "incarnation_not_bound", "required_argument_missing", "expected_string", "unknown_argument", "invalid_decimal_string", "invalid_idempotency_key", "invalid_repository_incarnation", "repository_incarnation_mismatch", "object_format_mismatch", "positive_queue_number_required", "positive_version_required", "version_exhausted", "positive_pull_number_required", "positive_pull_version_required", "pr_version_exhausted", "positive_policy_epoch_required", "exactly_one_branch_encoding_required", "branch_name_limit", "full_branch_required", "invalid_branch", "invalid_hex_bytes", "distinct_branches_required", "invalid_native_oid", "invalid_priority", "invalid_dequeue_reason", "queue_order_required", "queue_order_limit", "duplicate_queue_entry", "invalid_queue_command", "invalid_queue_refresh_command", "queue_refresh_requires_target_change", "body_required", "invalid_bounded_text", "invalid_pull_request_data", "bundle_chunks_required", "bundle_chunk_limit", "bundle_chunk_must_be_hex", "invalid_bundle_chunk", "bundle_byte_limit", "allocation_refused", "queue_mutation_outcome_unknown"],
       "cli_command": "fg queue land-candidate",
       "rest_api_path": "POST /{repository}/api/v1/queues/{number}/land-candidate"
+    },
+    {
+      "name": "frankengit_queue_land_rebase",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "forge",
+      "support_profile": "active",
+      "description": "Land one exact independently prepared linear rebase series for the queue-head PR through native quarantine and canonical admission. Requires independent --allow-queue-landings plus the trusted-local launch principal and incarnation; queue management, source preparation and ordinary merge grants do not imply it. Native admission verifies the complete linear series onto the exact target tip, protects paths changed in intermediate commits, and binds required-check evidence to the exact final candidate. Exact queue/PR versions, policy epoch and source/target/base/candidate OIDs remain immutable. Current protected-ref, required-queue, review and required-check rules apply. One decision atomically moves the target, merges the PR and advances the queue twice. No method fallback, caller actor or check evidence is accepted. Rebase uses its own sealed request; a squash candidate, an invalid series or a key sealed for another method cannot substitute. The bounded inline bundle is at most 24 KiB. Retry identical coordinates and key after uncertainty; omitted or empty chunks recover an already terminal outcome before intake, and otherwise cannot publish without valid objects. The authenticated HTTP counterpart retains its independent queues-land and reference-write ceilings.",
+      "read_mutation": "mutation",
+      "capability": "prepare_publication",
+      "principal": "operator_bound",
+      "idempotency": "required_durable_key",
+      "authority_root": "exact_predecessor_version",
+      "budget": {
+        "max_input_bytes": 65536,
+        "max_output_bytes": 1048576,
+        "max_depth": 16,
+        "max_items": 256,
+        "max_fan_out": 1,
+        "max_duration_ms": 300000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "public_repository_data",
+      "receipt": "canonical_decision_digest",
+      "cancellation": "non_preemptive_terminal_commit",
+      "refusal_codes": ["tool_not_granted", "principal_not_bound", "incarnation_not_bound", "required_argument_missing", "expected_string", "unknown_argument", "invalid_decimal_string", "invalid_idempotency_key", "invalid_repository_incarnation", "repository_incarnation_mismatch", "object_format_mismatch", "positive_queue_number_required", "positive_version_required", "version_exhausted", "positive_pull_number_required", "positive_pull_version_required", "pr_version_exhausted", "positive_policy_epoch_required", "exactly_one_branch_encoding_required", "branch_name_limit", "full_branch_required", "invalid_branch", "invalid_hex_bytes", "distinct_branches_required", "invalid_native_oid", "invalid_priority", "invalid_dequeue_reason", "queue_order_required", "queue_order_limit", "duplicate_queue_entry", "invalid_queue_command", "invalid_queue_refresh_command", "queue_refresh_requires_target_change", "body_required", "invalid_bounded_text", "invalid_pull_request_data", "bundle_chunks_required", "bundle_chunk_limit", "bundle_chunk_must_be_hex", "invalid_bundle_chunk", "bundle_byte_limit", "allocation_refused", "queue_mutation_outcome_unknown"],
+      "cli_command": "fg queue land-rebase",
+      "rest_api_path": "POST /{repository}/api/v1/queues/{number}/land-rebase"
     },
     {
       "name": "frankengit_queue_land_squash",
@@ -2533,7 +2589,7 @@
       "kind": "tool",
       "owner_subsystem": "git-core",
       "support_profile": "active",
-      "description": "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool.",
+      "description": "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. Replay, source rebase and PR rebase preparation/resolution optionally select merge_profile=exact-renames-v1 to follow unique equal-blob file moves; omission preserves path-merge-v1. Explicit merge_profile is echoed on every outcome and must be repeated for resolution. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool. prepare_queue_rebase uses the same read grants and guards to produce the complete replay and an exact frankengit_queue_land_rebase handoff.",
       "read_mutation": "read_only",
       "capability": "read_canonical_object",
       "principal": "none",
@@ -2551,7 +2607,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["unsupported_candidate_operation", "unsupported_patch_profile", "candidate_chunk_limit", "candidate_byte_limit", "candidate_response_limit", "positive_queue_number_required", "positive_queue_version_required", "invalid_merge_method", "queue_subject_moved", "unsupported_replay_profile", "invalid_replay_direction", "invalid_replay_inputs", "invalid_mainline", "mainline_required", "resolution_snapshot_required", "invalid_replay_limit", "source_snapshot_moved", "replay_tip_moved", "reference_unavailable", "replay_cancelled", "replay_preparation_failed", "resource_limit", "unresolved_conflicts", "resolution_path_is_not_a_conflict", "resolution_side_missing", "no_conflicts_to_resolve", "invalid_resolution_set", "resolution_count_limit", "resolution_byte_limit", "candidate_bundle_limit", "candidate_arguments_limit", "invalid_replay_report", "bundle_digest_mismatch", "duplicate_resolution_commit", "invalid_empty_commit_policy", "invalid_rebase_candidate", "invalid_rebase_committer", "invalid_rebase_history", "invalid_rebase_inputs", "invalid_rebase_limit", "invalid_rebase_report", "invalid_rebase_resolution", "invalid_resolution", "invalid_resolution_hex", "invalid_timestamp", "merge_commit_in_rebase_suffix", "rebase_cancelled", "rebase_inspection_failed", "rebase_preparation_failed", "rebase_requires_distinct_branches", "rebase_result_limit", "rebase_source_unavailable", "rebase_tip_moved", "resolution_hex_required", "resolution_outside_suffix", "resolution_path_required", "resolution_paths_required", "resolutions_required", "tool_not_granted", "unsupported_original_metadata", "unsupported_rebase_profile", "upstream_outside_linear_history"],
+      "refusal_codes": ["unsupported_candidate_operation", "unsupported_patch_profile", "candidate_chunk_limit", "candidate_byte_limit", "candidate_response_limit", "positive_queue_number_required", "positive_queue_version_required", "invalid_merge_method", "queue_subject_moved", "unsupported_replay_profile", "unsupported_replay_merge_profile", "invalid_replay_direction", "invalid_replay_inputs", "invalid_mainline", "mainline_required", "resolution_snapshot_required", "invalid_replay_limit", "source_snapshot_moved", "replay_tip_moved", "reference_unavailable", "replay_cancelled", "replay_preparation_failed", "resource_limit", "unresolved_conflicts", "resolution_path_is_not_a_conflict", "resolution_side_missing", "no_conflicts_to_resolve", "invalid_resolution_set", "resolution_count_limit", "resolution_byte_limit", "candidate_bundle_limit", "candidate_arguments_limit", "invalid_replay_report", "bundle_digest_mismatch", "duplicate_resolution_commit", "invalid_empty_commit_policy", "invalid_rebase_candidate", "invalid_rebase_committer", "invalid_rebase_history", "invalid_rebase_inputs", "invalid_rebase_limit", "invalid_rebase_report", "invalid_rebase_resolution", "invalid_resolution", "invalid_resolution_hex", "invalid_timestamp", "merge_commit_in_rebase_suffix", "rebase_cancelled", "rebase_inspection_failed", "rebase_preparation_failed", "rebase_requires_distinct_branches", "rebase_result_limit", "rebase_source_unavailable", "rebase_tip_moved", "resolution_hex_required", "resolution_outside_suffix", "resolution_path_required", "resolution_paths_required", "resolutions_required", "tool_not_granted", "unsupported_original_metadata", "unsupported_rebase_profile", "upstream_outside_linear_history"],
       "cli_command": "fg workspace inspect",
       "rest_api_path": "POST /repos/{id}/candidates/inspect"
     },
@@ -2701,7 +2757,7 @@
       "kind": "tool",
       "owner_subsystem": "git-core",
       "support_profile": "active",
-      "description": "Read a bounded commit DAG, exact-path changes, or an explicit recent first-parent page at one authorized repository snapshot.",
+      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page with an optional exact path or byte-exact message window at one authorized repository snapshot.",
       "read_mutation": "read_only",
       "capability": "read_canonical_object",
       "principal": "none",
@@ -2719,7 +2775,7 @@
       "disclosure": "untrusted_content_data",
       "receipt": "none",
       "cancellation": "immediate_quiescent",
-      "refusal_codes": ["ref_not_found", "snapshot_moved", "commit_not_found", "reference_unavailable", "source_commit_moved", "invalid_first_parent", "conflicting_history_modes", "cursor_requires_first_parent", "invalid_first_parent_cursor", "cursor_head_mismatch", "cursor_commit_mismatch", "invalid_history_options"],
+      "refusal_codes": ["ref_not_found", "snapshot_moved", "commit_not_found", "reference_unavailable", "source_commit_moved", "invalid_first_parent", "conflicting_history_modes", "cursor_requires_first_parent", "invalid_first_parent_cursor", "invalid_first_parent_path_cursor", "invalid_first_parent_message_cursor", "scan_limit_requires_first_parent_message", "cursor_head_mismatch", "cursor_commit_mismatch", "invalid_history_options", "invalid_message_contains", "duplicate_message_contains_encoding"],
       "cli_command": "fg log",
       "rest_api_path": "/api/v1/source/log"
     },
@@ -2778,6 +2834,34 @@
       "refusal_codes": ["tool_not_granted", "principal_not_bound", "unknown_argument", "required_argument_missing", "expected_string", "invalid_idempotency_key", "exactly_one_branch_encoding_required", "full_branch_required", "invalid_branch", "invalid_native_oid", "invalid_hex_bytes", "bundle_chunks_required", "bundle_chunk_limit", "bundle_chunk_must_be_hex", "invalid_bundle_chunk", "bundle_byte_limit", "allocation_refused", "source_mutation_outcome_unknown", "inconsistent_atomic_outcome"],
       "cli_command": "fg rebase apply",
       "rest_api_path": "/api/v1/source/rebase/apply"
+    },
+    {
+      "name": "frankengit_source_related",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Discover current regular files that changed alongside exact seed paths in bounded first-parent history. Requires SOURCE_HISTORY_READ; current-source and path-scoped publication grants do not confer history access. Snapshot-bound, deterministic-derived advisory evidence with exact witness commits; no blob contents, semantic inference, transaction or publication.",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "principal": "none",
+      "idempotency": "not_applicable",
+      "authority_root": "exact_snapshot_token",
+      "budget": {
+        "max_input_bytes": 65536,
+        "max_output_bytes": 1048576,
+        "max_depth": 16,
+        "max_items": 10000,
+        "max_fan_out": 1,
+        "max_duration_ms": 300000
+      },
+      "pagination": "unpaginated",
+      "disclosure": "untrusted_content_data",
+      "receipt": "none",
+      "cancellation": "immediate_quiescent",
+      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "expected_array", "invalid_related_limit", "invalid_related_paths", "related_paths_required", "exactly_one_reference_required", "invalid_reference", "invalid_commit_pin", "invalid_related_options", "invalid_hex_bytes", "invalid_snapshot_token", "snapshot_moved", "reference_unavailable", "resource_limit", "read_cancelled", "related_read_failed", "source_commit_moved", "invalid_related_report", "related_response_limit"],
+      "cli_command": "fg related",
+      "rest_api_path": "POST /{repository}/api/v1/source/related"
     },
     {
       "name": "frankengit_source_search",

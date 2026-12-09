@@ -213,6 +213,9 @@ impl OneNode {
             return Err(invalid("pull-request and queue numbers must be positive"));
         }
         merge_queue::validate_selection(reference, pull_number, queue_number, merge_config)?;
+        if let Some(config) = merge_config {
+            config.validate_for_node(self)?;
+        }
         if merge_config.is_some_and(|config| {
             (pull_number.is_none() && queue_number.is_none()) || config.reference() == reference
         }) {
@@ -227,6 +230,11 @@ impl OneNode {
         let tag = reference.as_bytes().starts_with(b"refs/tags/");
         if ordered && !reference.as_bytes().starts_with(b"refs/heads/") {
             return Err(invalid("ordered workflow watch requires a branch"));
+        }
+        if ordered && (queue_number.is_some() || merge_config.is_some()) {
+            return Err(invalid(
+                "ordered workflow watch excludes merge candidates and queues",
+            ));
         }
         if !reference.as_bytes().starts_with(b"refs/heads/") && !tag {
             return Err(invalid("ref watcher requires a branch or tag"));
@@ -267,6 +275,7 @@ impl OneNode {
         let entries = reporting::event_entries(&root)?;
         let mut pending = None;
         let mut settled_keys = BTreeSet::new();
+        let mut settled_pull_sources = pull_request::SettledSources::default();
         for entry in &entries {
             if entry.file_name() == "owner.lock" {
                 continue;
@@ -298,6 +307,20 @@ impl OneNode {
             if settlement? {
                 if ordered {
                     settled_keys.insert(key.to_owned());
+                    if let Some(number) = pull_number {
+                        if !workspace_request_live(request) {
+                            return Ok(stopped_poll());
+                        }
+                        settled_pull_sources.insert(
+                            self,
+                            reference,
+                            number,
+                            directory,
+                            &entry.path(),
+                            &scope,
+                            key,
+                        )?;
+                    }
                 }
             } else {
                 if let Some(config) = merge_config {
@@ -381,11 +404,17 @@ impl OneNode {
                     .await?
             }
             (Some(number), None) => {
-                self.select_pull_request_workflow_event(request, reference, number)
-                    .await?
+                let settled = |batch, commit| settled_pull_sources.contains(batch, commit);
+                self.select_pull_request_workflow_event_with_history(
+                    request,
+                    reference,
+                    number,
+                    (!settled_keys.is_empty()).then_some(&settled as _),
+                )
+                .await?
             }
             (None, None) => {
-                let settled = |batch| settled_keys.contains(&hex(&push_event_id(&scope, batch)));
+                let settled = |batch, _| settled_keys.contains(&hex(&push_event_id(&scope, batch)));
                 self.select_ref_workflow_event(
                     request,
                     reference,
@@ -457,6 +486,8 @@ impl OneNode {
             "latest-canonical-queue-head-merge-v1"
         } else if merge_config.is_some() {
             "latest-canonical-pull-request-merge-v1"
+        } else if selected.pull.is_some() && selected.ancestor_of.is_some() {
+            "ordered-canonical-pull-request-head-v1"
         } else if selected.pull.is_some() {
             "latest-canonical-pull-request-head-v1"
         } else if selected.tag_update.is_some() {
@@ -733,7 +764,7 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         reference: &RefName,
-        settled: Option<&(dyn Fn(RepositoryDecisionBatchId) -> bool + Sync)>,
+        settled: Option<&(dyn Fn(RepositoryDecisionBatchId, GitOid) -> bool + Sync)>,
     ) -> Result<Selection, TrustedWorkflowFailure> {
         let state = match self.materialize_admission_in(request).await {
             Ok(state) => state,

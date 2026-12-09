@@ -375,3 +375,110 @@ fn fresh_process_retry_key_binds_the_force_flag_even_when_ref_commands_match() {
         }
     }
 }
+
+#[test]
+fn mapped_checkout_head_follows_the_selected_linked_worktree_in_both_formats() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        OneNode::init(scratch.config(format))
+            .unwrap()
+            .0
+            .shutdown()
+            .unwrap();
+        let common = scratch.0.join("upstream.git");
+        let private = common.join("worktrees/ci");
+        let checkout = scratch.0.join("ci");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir(&checkout).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            b"gitdir: ../upstream.git/worktrees/ci\n",
+        )
+        .unwrap();
+        fs::write(private.join("commondir"), b"../..\n").unwrap();
+        fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let tree = loose(&common, format, GitObjectKind::Tree, b"");
+        let first = commit(&common, format, tree, None, "base");
+        let second = commit(&common, format, tree, Some(first), "branch");
+        let third = commit(&common, format, tree, Some(second), "detached");
+        write_ref(&common, first);
+        fs::write(
+            common.join("packed-refs"),
+            format!("{second} refs/heads/build\n"),
+        )
+        .unwrap();
+        fs::write(private.join("HEAD"), b"ref: refs/heads/build\n").unwrap();
+        let tracking = "refs/remotes/ci/checkout";
+        succeeded(&invoke(
+            &scratch,
+            &checkout,
+            "attached",
+            &[("HEAD", tracking, "absent".into())],
+        ));
+        fs::write(private.join("HEAD"), format!("{third}\n")).unwrap();
+        succeeded(&invoke(
+            &scratch,
+            &checkout,
+            "detached",
+            &[
+                ("HEAD", tracking, second.to_string()),
+                ("refs/heads/main", "refs/tags/base", "absent".into()),
+            ],
+        ));
+        fs::write(private.join("HEAD"), b"ref: refs/heads/unborn\n").unwrap();
+        assert!(
+            !invoke(
+                &scratch,
+                &checkout,
+                "unborn",
+                &[
+                    ("HEAD", tracking, third.to_string()),
+                    ("refs/heads/main", "refs/tags/companion", "absent".into())
+                ]
+            )
+            .status
+            .success()
+        );
+        // Even a tag destination cannot turn a non-commit into a valid HEAD.
+        fs::write(private.join("HEAD"), format!("{tree}\n")).unwrap();
+        assert!(
+            !invoke(
+                &scratch,
+                &checkout,
+                "bad-head",
+                &[("HEAD", "refs/tags/tree", "absent".into())]
+            )
+            .status
+            .success()
+        );
+        let node = OneNode::open_existing(scratch.config(format)).unwrap();
+        let admission = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&node.request_context()))
+            .unwrap();
+        let state = admission.snapshot();
+        assert_eq!(
+            state.refs[&RefName::try_new(tracking.as_bytes()).unwrap()],
+            third
+        );
+        assert_eq!(
+            state.refs[&RefName::try_new(b"refs/tags/base").unwrap()],
+            first
+        );
+        assert!(
+            !state
+                .refs
+                .contains_key(&RefName::try_new(b"refs/tags/companion").unwrap())
+        );
+        assert!(
+            !state
+                .refs
+                .contains_key(&RefName::try_new(b"refs/tags/tree").unwrap())
+        );
+        assert_eq!(
+            state.head_target,
+            Some(RefName::try_new(b"refs/heads/main").unwrap())
+        );
+        node.shutdown().unwrap();
+    }
+}

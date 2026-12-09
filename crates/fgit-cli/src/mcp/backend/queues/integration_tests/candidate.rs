@@ -5,7 +5,7 @@ use fgit_forge::preparation::{MergeMetadata, MergePreparation};
 use fgit_forge::{PullRequestNumber, QueueNumber};
 use fgit_types::GitOid;
 
-fn protect(backend: &NodeTools, version: u64, epoch: u64, approvals: bool) {
+pub(super) fn protect(backend: &NodeTools, version: u64, epoch: u64, approvals: bool) {
     let command = ProtectionCommand {
         expected_version: if version == 0 {
             ExpectedVersion::NewStream

@@ -189,7 +189,7 @@ Independent launch grants expose the canonical merge queue APIs:
 | --- | --- | --- |
 | `--allow-queues` | `frankengit_queue_list`, `frankengit_queue_show` | Complete visible snapshots. |
 | `--allow-queue-writes` | `frankengit_queue_enqueue`, `frankengit_queue_dequeue`, `frankengit_queue_reorder` | Queue membership and order only. |
-| `--allow-queue-landings` | `frankengit_queue_land`, `frankengit_queue_land_candidate` | Exact queue-head fast-forward or uploaded two-parent merge, coupled PR merge and queue completion. |
+| `--allow-queue-landings` | `frankengit_queue_land`, `frankengit_queue_land_candidate`, `frankengit_queue_land_squash`, `frankengit_queue_land_rebase` | Exact queue-head fast-forward, two-parent merge, squash or complete rebase series, coupled PR merge and queue completion. |
 | Both `--allow-queue-writes` and `--allow-pull-writes` | `frankengit_queue_refresh` | Update only the exact idle head PR's recorded target tip after the target advances; preserve queue intent and Git refs. |
 
 None implies another grant, PR/source access, approval authority, or outcome
@@ -234,7 +234,7 @@ fields are rejected before admission.
 | `reorder` | `order`, the complete desired array of 1–256 distinct positive PR-number strings, without added or omitted members. |
 | `refresh` | The enqueue candidate coordinates without `priority`, plus positive `expected_policy_epoch`, original `expected_recorded_target`, and the complete unchanged original `title` and `body`; `expected_target` is the explicit new live target. |
 | `land` | The enqueue candidate coordinates without `priority`, plus positive `expected_policy_epoch`. |
-| `land_candidate` | The `land` coordinates, plus exact `merge_base`, `candidate_commit`, and an inline `bundle_hex_chunks` upload; omit the upload or supply `[]` to recover an existing terminal outcome. |
+| `land_candidate`, `land_squash`, `land_rebase` | The `land` coordinates, plus exact `merge_base`, `candidate_commit`, and an inline `bundle_hex_chunks` upload; omit the upload or supply `[]` to recover an existing terminal outcome. |
 
 The source and target OIDs are explicit nonzero lowercase IDs in the pinned
 native hash format. Landing additionally requires distinct tips, the exact
@@ -261,6 +261,15 @@ adapter never constructs a replacement commit or switches merge methods.
 Required reviews and checks bind the actual candidate, and a canonical
 queue-required branch remains enforced. A successful decision publishes the
 target move, PR merge, batch formation and queue completion atomically.
+
+`frankengit_queue_land_rebase` publishes an independently prepared complete
+linear rebase series through the same queue-head boundary. Its method is fixed
+to rebase, with exact queue/PR versions, source/target/upstream/candidate IDs and
+policy epoch. Native admission verifies every rewritten commit, intermediate
+path protection and exact-candidate checks before atomic publication. The
+[rebase handoff](MCP_QUEUE_CANDIDATES.md#land-a-complete-rebase-series) maps the
+existing PR preparation artifact to the queue tool. It uses the same bounded
+upload and original-key terminal recovery as the other candidate methods.
 
 The inline upload contains at most three nonempty lowercase hexadecimal chunks,
 each at most 8 KiB decoded, for a total of **24 KiB**. The full MCP request still

@@ -150,6 +150,32 @@ archive with GET. A missing archive is conditionally published and read back
 against the signed length/digest before the approval can be published.
 Approval readback is repeated at the end, including exact reruns.
 
+## Carry Git LFS through a restart
+
+Add an `lfs` object with its own `get` and `put` URLs to each destination file.
+Give `seal` the original companion with `--lfs-archive /source/repository.fglfs`.
+Supply the independent digest and native verifier on both `seal` and `run`.
+
+```sh
+--expected-lfs-sha256 "$LFS_SHA256" --fg /absolute/path/to/fg \
+  --verification-instance 992 --max-objects 250000
+```
+
+The source approval authenticates the Git archive. Native verification checks
+the companion against the Git snapshot's recorded LFS payloads. A paired job
+seals a version 2 intent with the companion digest, exact length and all three
+destination objects. Once sealed, the job can finish after loss of the original
+archive, companion and approval. Supply the digest again on each run and keep
+the retained job directory intact. Existing version 1 intents use their
+original two-object destination format.
+
+For a Git archive of `S` bytes and a companion of `L` bytes, allow at least
+`3*S + 2*L` bytes to seal and `3*(S+L)` per destination to publish. These
+budgets cover local replication or HTTPS transfer and readback. Native
+verification uses the same deadline and the selected archive, object count and
+per-object byte limits. Each destination's approval is published after both
+bodies pass readback. Rerunning checks all three objects at every destination.
+
 An existing approval with a missing archive refuses rather than repairing a
 dependency under an already visible root. Conflicting remote bytes are never
 overwritten. Exact existing objects can be reused after readback. A previous

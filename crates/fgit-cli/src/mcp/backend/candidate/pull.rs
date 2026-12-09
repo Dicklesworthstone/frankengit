@@ -19,6 +19,7 @@ pub(super) const PREPARE: &str = "prepare_pull_merge";
 pub(super) const INSPECT: &str = "inspect_pull_merge";
 pub(super) const RESOLVE: &str = "resolve_pull_merge";
 pub(super) const QUEUE_PREPARE: &str = "prepare_queue_merge";
+pub(super) const QUEUE_REBASE_PREPARE: &str = "prepare_queue_rebase";
 pub(super) const REBASE_PREPARE: &str = "prepare_pull_rebase";
 pub(super) const REBASE_RESOLVE: &str = "resolve_pull_rebase";
 pub(super) const REBASE_INSPECT: &str = "inspect_pull_rebase";
@@ -236,7 +237,9 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         INSPECT => inspect::call(backend, args),
         RESOLVE => resolve::call(backend, args),
         QUEUE_PREPARE => queue::call(backend, args),
-        REBASE_PREPARE | REBASE_RESOLVE | REBASE_INSPECT => rebase::call(backend, args),
+        QUEUE_REBASE_PREPARE | REBASE_PREPARE | REBASE_RESOLVE | REBASE_INSPECT => {
+            rebase::call(backend, args)
+        }
         _ => Err(ToolError::invalid("unsupported_candidate_operation")),
     }
 }

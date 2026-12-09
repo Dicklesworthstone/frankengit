@@ -8,7 +8,8 @@ import { candidateMethod } from './pulls-candidate.mjs';
 import { ResolutionEditor } from './pulls-resolution-view.mjs';
 import { appendChecksPanel } from './pulls-checks.mjs';
 import { appendCheckEvidenceAccess } from './pulls-check-evidence.mjs';
-import { sourceCommentSelection } from './pulls-comments.mjs';
+import { sourceCommentHunk, SOURCE_COMMENT_LIMITS } from './pulls-comments.mjs';
+import { mountReviewDismissal } from './pulls-dismissal-view.mjs';
 
 export const DISPLAY_BYTES = 512 * 1024;
 const DISPLAY_HUNKS = 256;
@@ -124,17 +125,31 @@ function renderComparison(doc, parent, comparison, kind, comments = null, budget
         item(doc, section, 'pre', displayBytes(bytes.slice(0, count * 2)) || '(empty byte span)');
         if (count * 2 !== bytes.length) { clipped = true; item(doc, section, 'p', 'This byte span is clipped in the display.'); }
         if (comments && count && count * 2 === bytes.length) {
-          let selection = null;
-          try { selection = sourceCommentSelection(comments.result, entryIndex, hunkIndex, label.toLowerCase()); }
-          catch { /* This span remains readable; unsupported source selections have no comment action. */ }
-          if (selection) {
-            const anchor = selection.anchor, control = element(doc, 'button',
-              `Comment on ${label} lines ${anchor.line_start + 1}–${anchor.line_start + anchor.line_count}`);
-            control.type = 'button'; control.addEventListener('click', event => {
-              event.preventDefault(); comments.onComment(structuredClone(selection));
-            });
-            section.append(control); commentButtons.push(control);
-          }
+          let source;
+          try { source = sourceCommentHunk(comments.result, entryIndex, hunkIndex, label.toLowerCase()); }
+          catch { continue; }
+          const { first, last } = source;
+          if (first === last && count > SOURCE_COMMENT_LIMITS.spanBytes) continue;
+          const whole = last - first + 1 <= SOURCE_COMMENT_LIMITS.lines && count <= SOURCE_COMMENT_LIMITS.spanBytes;
+          const rangeLabel = element(doc, 'label', `${label} line or range (${first}–${last}) `);
+          const range = element(doc, 'input');
+          range.type = 'text'; range.maxLength = 32;
+          range.value = whole ? (first === last ? String(first) : `${first}-${last}`) : '';
+          rangeLabel.append(range);
+          const control = element(doc, 'button', whole ? `Comment on ${label} lines ${first}–${last}` : `Comment on ${label} lines`);
+          const error = element(doc, 'span');
+          error.setAttribute('role', 'status');
+          range.addEventListener('input', () => { error.textContent = ''; control.textContent = `Comment on ${label} lines`; });
+          control.type = 'button'; control.addEventListener('click', event => {
+            event.preventDefault();
+            const match = /^([1-9][0-9]*)(?:-([1-9][0-9]*))?$/.exec(range.value.trim());
+            try {
+              if (!match) fail('Enter a line number or an inclusive range, such as 4-6.');
+              const selection = source.select(Number(match[1]), Number(match[2] ?? match[1]));
+              error.textContent = ''; comments.onComment(selection);
+            } catch (cause) { error.textContent = cause.message; }
+          });
+          section.append(rangeLabel, control, error); commentButtons.push(control);
         }
       }
     }
@@ -179,7 +194,7 @@ const IDS = ['connection', 'token', 'recovery-only', 'original-principal', 'conn
   'comments-load', 'comments-limit', 'conversation', 'comment-paging', 'comment-form', 'comment-version', 'comment-location', 'comment-general', 'comment-body', 'comment-stage',
   'selected', 'snapshot', 'reviews-load', 'reviews', 'review-paging', 'metadata', 'pr-number', 'metadata-action', 'expected-version',
   'object-format', 'source-ref', 'source-ref-encoding', 'target-ref', 'target-ref-encoding', 'source-tip', 'target-tip', 'title', 'body', 'metadata-stage', 'new-pr',
-  'prepare', 'candidate-method', 'candidate-profile', 'rebase-fields', 'rebase-upstream', 'rebase-empty', 'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'prepare-candidate', 'candidate', 'candidate-download',
+  'prepare', 'candidate-method', 'candidate-profile', 'rebase-fields', 'rebase-upstream', 'rebase-empty', 'rebase-merge-profile', 'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'prepare-candidate', 'candidate', 'candidate-download',
   'candidate-import', 'candidate-import-file', 'candidate-import-submit', 'inspection-download', 'resolution', 'resolution-paths', 'resolve-candidate', 'review', 'review-action', 'review-version', 'reason', 'review-stage',
   'merge', 'merge-heading', 'merge-method-guidance', 'merge-reviewer-fields', 'required-reviewers', 'merge-stage', 'pending', 'confirm', 'send', 'recover', 'discard', 'receipt-download', 'receipt-import', 'receipt-import-file', 'receipt-import-submit'];
 
@@ -190,6 +205,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   nodes['candidate-method'].value ||= 'merge-commit';
   nodes['candidate-profile'].value ||= 'path-merge-v1';
   nodes['rebase-empty'].value ||= 'stop';
+  nodes['rebase-merge-profile'].value ||= 'path-merge-v1';
   function resetMetadataEncodings() {
     nodes['source-ref-encoding'].value = 'text'; nodes['target-ref-encoding'].value = 'text';
   }
@@ -265,7 +281,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     const preparingRebase = nodes['candidate-method'].value === 'rebase';
     nodes['rebase-fields'].hidden = !preparingRebase;
     nodes['rebase-upstream'].required = preparingRebase;
-    nodes['rebase-upstream'].disabled = nodes['rebase-empty'].disabled = !preparingRebase || busy;
+    nodes['rebase-upstream'].disabled = nodes['rebase-empty'].disabled = nodes['rebase-merge-profile'].disabled = !preparingRebase || busy;
     nodes['candidate-profile'].disabled = preparingRebase || busy;
     for (const id of ['author', 'message']) { nodes[id].required = !preparingRebase; nodes[id].disabled = preparingRebase || busy; }
     nodes['reviews-load'].disabled = !connected || busy || !selected;
@@ -339,6 +355,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       'policy-epoch', 'author', 'committer', 'timestamp', 'message', 'review-version', 'reason', 'required-reviewers', 'label-filter-values']) nodes[id].value = '';
     nodes['candidate-method'].value = 'merge-commit';
     nodes['candidate-profile'].value = 'path-merge-v1';
+    nodes['rebase-merge-profile'].value = 'path-merge-v1';
     nodes.confirm.checked = false;
   }
   function disconnect() {
@@ -545,7 +562,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
       const diffPanel = element(doc, 'section'), diffOutput = element(doc, 'div');
       item(doc, diffPanel, 'h3', 'Compare recorded PR changes');
       item(doc, diffPanel, 'p', 'Inspect changed paths without preparing a merge candidate. Both Git-read and PR-read grants are required. Reads keep this exact snapshot and both recorded tips; a stale snapshot must be reloaded explicitly.');
-      item(doc, diffPanel, 'p', 'Choose a Before or After text block to attach a source comment. Blocks must contain 1–128 complete lines and at most 64 KiB; clipped or non-text blocks have no source-comment button.');
+      item(doc, diffPanel, 'p', 'Enter a line number or an inclusive range on the Before or After side to attach a source comment. Select up to 128 complete lines and 64 KiB from a fully displayed text block.');
       let lastDiff = null;
       const compareButtons = [];
       const exportDiff = button(diffPanel, 'Download full diff JSON', () => run('export', async () => {
@@ -613,6 +630,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
           const section = element(doc, 'section'); nodes.reviews.append(section);
           item(doc, section, 'h3', `${row.reviewer} · version ${row.version} · ${row.decision}`);
           item(doc, section, 'p', `Freshness: ${row.freshness}; opener: ${row.reviewer_is_opener ?? 'unknown'}`);
+          if (row.decision === 'dismiss') item(doc, section, 'p', `Dismissed by administrator ${row.actor} at policy epoch ${row.dismissal_policy_epoch}.`);
           item(doc, section, 'pre', `PR v${row.subject.pull_request_version}; policy ${row.subject.policy_epoch}\n` +
             `Source ${row.subject.source_tip}\nTarget ${row.subject.target_tip}\nCandidate ${row.candidate?.candidate_commit ?? '(no candidate binding)'}`);
           item(doc, section, 'pre', row.reason);
@@ -646,7 +664,19 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
         for (const comment of result.reply.comments) {
           const section = element(doc, 'section'); nodes.conversation.append(section);
           item(doc, section, 'h3', `Comment ${comment.version} · ${comment.actor}`);
-          if (comment.anchor) renderCommentAnchor(doc, section, comment.anchor, comment.anchor_status);
+          if (comment.anchor) {
+            renderCommentAnchor(doc, section, comment.anchor, comment.anchor_status);
+            const excerpt = element(doc, 'div');
+            button(section, 'Show original source lines', () => run('read', async guard => {
+              if (conversation !== result || selected?.row !== row) fail('Reload this conversation to view its source.');
+              excerpt.replaceChildren();
+              const bytes = await client.commentSource(number, result, comment.version); guard();
+              if (conversation !== result || selected?.row !== row) fail('The selected conversation changed.');
+              item(doc, excerpt, 'pre', displayBytes(bytes));
+              status('Original source lines verified against the Git blob recorded on this comment.');
+            }));
+            section.append(excerpt);
+          }
           section.append(markdownBody(doc, comment.body, comment.body_rendered, {
             cryptoImpl, current: () => client.connected && generation === renderGeneration && conversation === result && selected?.row === row,
           }).element);
@@ -775,7 +805,8 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
     const rebasing = nodes['candidate-method'].value === 'rebase';
     const result = rebasing
       ? await client.prepareRebaseAndInspect(selected.row.number, fields, { upstream: nodes['rebase-upstream'].value,
-        committer: nodes.committer.value, timestamp: number('timestamp'), empty: nodes['rebase-empty'].value })
+        committer: nodes.committer.value, timestamp: number('timestamp'), empty: nodes['rebase-empty'].value,
+        ...(nodes['rebase-merge-profile'].value === 'path-merge-v1' ? {} : { merge_profile: nodes['rebase-merge-profile'].value }) })
       : await client.prepareAndInspect(selected.row.number, fields,
         { author: nodes.author.value, committer: nodes.committer.value, timestamp: number('timestamp'), message: nodes.message.value },
         nodes['candidate-method'].value, nodes['candidate-profile'].value); guard();
@@ -790,6 +821,7 @@ export function mountPulls(doc, { href = doc.defaultView.location.href, fetchImp
   on('candidate-method', 'change', invalidateCandidate);
   on('candidate-profile', 'change', invalidateCandidate);
   on('rebase-empty', 'change', invalidateCandidate);
+  on('rebase-merge-profile', 'change', invalidateCandidate);
   on('candidate-download', 'click', () => run('export', async () => { downloadText('frankengit-candidate.json', client.exportCandidate()); status('Candidate receipt exported without credentials. Its bytes must be inspected before another reviewer can act.'); }));
   on('inspection-download', 'click', () => run('export', async () => {
     const candidate = client.candidate; if (!candidate) fail('No inspected candidate.');
@@ -1166,4 +1198,5 @@ export function mountProtection(doc, { href = doc.defaultView.location.href, fet
 if (typeof document !== 'undefined' && document.getElementById('pr-collaboration')) {
   mountPulls(document);
   mountProtection(document);
+  mountReviewDismissal(document);
 }

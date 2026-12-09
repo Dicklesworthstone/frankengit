@@ -23,6 +23,15 @@ export function toleratedReport() {
     jobs: [{ id: 'test', outcome: 'succeeded', steps: [{ index, name, script,
       shell: '/bin/sh', shell_flags: ['-eu', '-c'], continue_on_error: true, outcome_tolerated: true, ...observation }], failure: null }] });
 }
+export function outputReport(value = 'v1 <script>literal</script> ${{ not_an_expression }}') {
+  const { index, name, script, ...observation } = step({ outcome: 'succeeded', exit_code: 0 });
+  const value_hex = Buffer.from(value).toString('hex');
+  return report({ schema_version: 4, shell: null, shell_flags: null, succeeded: true,
+    jobs: [{ id: 'test', outcome: 'succeeded', steps: [{ index, name, script,
+      shell: '/bin/sh', shell_flags: ['-eu', '-c'], continue_on_error: false, outcome_tolerated: false,
+      ...observation, step_id: 'emit', output_values: { captured_bytes: Buffer.byteLength(value) + 9,
+        values: [{ name: 'version', value_hex }] } }], failure: null, output_values: [{ name: 'release', value_hex }] }] });
+}
 function nativeJson(value) {
   if (typeof value === 'string') return '"' + value.replace(/["\\\u0000-\u001f]/gu, c => c === '"' || c === '\\' ? `\\${c}` : `\\u${c.codePointAt(0).toString(16).padStart(4, '0')}`) + '"';
   if (Array.isArray(value)) return `[${value.map(nativeJson).join(',')}]`;

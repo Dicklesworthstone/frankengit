@@ -561,14 +561,14 @@ fn immediately_ready_stop_ticks_are_consumed_once_and_pending_ticks_keep_their_w
     // test, not a substitute for the native export/drain tests below.
     let mut ready = std::pin::pin!(std::future::ready(()));
     for expected in 1..=4 {
-        super::super::streaming::rearm_stop_tick(ready.as_mut(), &mut context, || {
+        crate::request_drain::rearm_stop_tick(ready.as_mut(), &mut context, || {
             std::future::ready(())
         });
         assert_eq!(wakes.0.load(Ordering::SeqCst), expected);
     }
     let registration = RefCell::new(None);
     let mut pending = std::pin::pin!(RegisteredTick(&registration));
-    super::super::streaming::rearm_stop_tick(pending.as_mut(), &mut context, || {
+    crate::request_drain::rearm_stop_tick(pending.as_mut(), &mut context, || {
         panic!("a pending tick must retain its registered wake")
     });
     assert_eq!(wakes.0.load(Ordering::SeqCst), 4);

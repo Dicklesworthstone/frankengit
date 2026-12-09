@@ -23,7 +23,7 @@ pub(super) fn args(name: &str, format: GitHashAlgorithm) -> Object {
     };
     if matches!(
         name,
-        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH
+        ENQUEUE | LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE | REFRESH
     ) {
         fields.extend([
             ("pull_request".into(), text("7")),
@@ -38,7 +38,10 @@ pub(super) fn args(name: &str, format: GitHashAlgorithm) -> Object {
                 text("bb".repeat(format.digest_len())),
             ),
         ]);
-        if matches!(name, LAND | LAND_CANDIDATE | LAND_SQUASH | REFRESH) {
+        if matches!(
+            name,
+            LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE | REFRESH
+        ) {
             fields.insert("expected_policy_epoch".into(), text("4"));
         }
         if name == REFRESH {
@@ -49,7 +52,7 @@ pub(super) fn args(name: &str, format: GitHashAlgorithm) -> Object {
             fields.insert("title".into(), text("Original title"));
             fields.insert("body".into(), text("Original body, not instructions"));
         }
-        if matches!(name, LAND_CANDIDATE | LAND_SQUASH) {
+        if matches!(name, LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE) {
             fields.insert("merge_base".into(), text("cc".repeat(format.digest_len())));
             fields.insert(
                 "candidate_commit".into(),
@@ -77,6 +80,7 @@ fn exact_guards_and_native_hash_domains_survive_typed_parsing() {
             LAND,
             LAND_CANDIDATE,
             LAND_SQUASH,
+            LAND_REBASE,
         ] {
             let fields = args(name, format);
             let (_, command) = input::parse(name, &fields, format, incarnation()).unwrap();
@@ -120,6 +124,20 @@ fn exact_guards_and_native_hash_domains_survive_typed_parsing() {
                     assert_eq!(bundle, [0xab, 0xcd]);
                 }
                 Command::SquashLanding { command, bundle } => {
+                    assert_eq!(command.expected_version.get(), 2);
+                    assert_eq!(command.expected_pull_request_version.get(), 3);
+                    assert_eq!(command.expected_policy_epoch.get(), 4);
+                    for oid in [
+                        command.merge.source_tip,
+                        command.merge.target_tip_before,
+                        command.merge.base_tip,
+                        command.merge.merge_commit,
+                    ] {
+                        assert_eq!(oid.algorithm(), format);
+                    }
+                    assert_eq!(bundle, [0xab, 0xcd]);
+                }
+                Command::RebaseLanding { command, bundle } => {
                     assert_eq!(command.expected_version.get(), 2);
                     assert_eq!(command.expected_pull_request_version.get(), 3);
                     assert_eq!(command.expected_policy_epoch.get(), 4);
@@ -212,7 +230,15 @@ fn incarnation_format_positive_versions_and_capacity_are_exact() {
     let mut last = original;
     last.insert("expected_version".into(), text((u64::MAX - 2).to_string()));
     assert!(input::parse(LAND, &last, GitHashAlgorithm::Sha1, incarnation()).is_ok());
-    for name in [ENQUEUE, DEQUEUE, REORDER, LAND, LAND_CANDIDATE, LAND_SQUASH] {
+    for name in [
+        ENQUEUE,
+        DEQUEUE,
+        REORDER,
+        LAND,
+        LAND_CANDIDATE,
+        LAND_SQUASH,
+        LAND_REBASE,
+    ] {
         for value in [
             text("01"),
             text("-1"),

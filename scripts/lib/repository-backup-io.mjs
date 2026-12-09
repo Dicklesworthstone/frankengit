@@ -6,7 +6,20 @@ import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 export const BACKUP_LIMITS = Object.freeze({ maximumBytes: 1024 ** 3, timeoutMs: 300000,
-  envelopeBytes: 16384, keyBytes: 8192, maximumArchiveBytes: 1024 ** 4 });
+  envelopeBytes: 16384, keyBytes: 8192, maximumArchiveBytes: 1024 ** 4,
+  defaultObjects: 100_000, maximumObjects: 1_000_000, maximumBlobBytes: 1024 ** 4 });
+
+export function checkBackupInventoryLimits({ maximumObjects, maximumBlobBytes }) {
+  for (const [value, ceiling] of [[maximumObjects, BACKUP_LIMITS.maximumObjects], [maximumBlobBytes, BACKUP_LIMITS.maximumBlobBytes]]) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > ceiling)) throw backupError('backup_invalid_options');
+  }
+}
+export function backupInventoryArguments({ maximumObjects, maximumBlobBytes }) {
+  const args = [];
+  if (maximumObjects !== undefined) args.push('--max-objects', String(maximumObjects));
+  if (maximumBlobBytes !== undefined) args.push('--max-blob-bytes', String(maximumBlobBytes));
+  return args;
+}
 export function backupError(code) { const e = new Error(code); e.code = code; return e; }
 export function exact(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

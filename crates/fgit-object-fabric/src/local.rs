@@ -26,12 +26,15 @@ mod blob_write;
 mod synced_blob;
 pub use synced_blob::SyncedBlob;
 
-use std::collections::BTreeSet;
+#[path = "local_staging.rs"]
+mod staging;
+pub use staging::{StagingSweepFailure, StagingSweepRefusal, StagingSweepReport};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asupersync::runtime::JoinError;
@@ -58,24 +61,20 @@ const OBJECT_MAGIC: &[u8; 4] = b"FGOB";
 const MAX_STAGE_ATTEMPTS: u64 = 1_024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 static STAGE_PREFIX: OnceLock<String> = OnceLock::new();
-static ACTIVE_STAGING_PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 
-fn active_staging_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
-    ACTIVE_STAGING_PATHS.get_or_init(|| Mutex::new(BTreeSet::new()))
-}
-
-/// This process's stage-name prefix: its pid and start time.
+/// Versioned custody protocol, process ID and start time for stage names.
 ///
-/// The sequence restarts with every process and a crash's residue is never
-/// reclaimed, so bare sequence names collide with a dead predecessor's files;
+/// The sequence restarts with every process, so bare sequence names collide
+/// with a dead predecessor's files before bounded cleanup can reclaim them;
 /// [`MAX_STAGE_ATTEMPTS`] of them in a row refused every placement of the
-/// next process (frankengit-tz5z).
+/// next process (frankengit-tz5z). The protocol prefix distinguishes stages
+/// protected by a keeper from legacy files whose ownership is unknown.
 fn stage_prefix() -> &'static str {
     STAGE_PREFIX.get_or_init(|| {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        format!("{:08x}-{started:032x}", std::process::id())
+        format!("leased-v1-{:08x}-{started:032x}", std::process::id())
     })
 }
 
@@ -86,32 +85,18 @@ fn stage_prefix() -> &'static str {
 /// staging directory: they close the handle and remove this one known path.
 struct StageFile {
     path: PathBuf,
-    registered_path: Option<PathBuf>,
     file: Option<File>,
+    // Independent of the data descriptor: close() and the sync-worker handoff
+    // must not make a live, unpublished placement look abandoned to cleanup.
+    _staging_lease: Arc<staging::StageLease>,
 }
 
 impl StageFile {
-    fn new(path: PathBuf, file: File) -> Self {
-        // Hold an advisory exclusive OS file lock while open so concurrent
-        // cross-process GC sweeps observe an active writer and refuse to
-        // reclaim this staging entry, while recording the exact path in-process
-        // so the brief post-close/pre-link window is also protected.
-        let _ = file.try_lock();
-        if let Ok(mut active) = active_staging_paths().lock() {
-            active.insert(path.clone());
-        }
+    fn new(path: PathBuf, file: File, staging_lease: Arc<staging::StageLease>) -> Self {
         Self {
-            registered_path: Some(path.clone()),
             path,
             file: Some(file),
-        }
-    }
-
-    fn unregister(&mut self) {
-        if let Some(registered) = self.registered_path.take()
-            && let Ok(mut active) = active_staging_paths().lock()
-        {
-            active.remove(&registered);
+            _staging_lease: staging_lease,
         }
     }
 
@@ -156,24 +141,8 @@ impl StageFile {
 
 impl Drop for StageFile {
     fn drop(&mut self) {
-        // On Unix, unlink while still holding the exclusive OS flock and
-        // in-process registration so concurrent GC cannot observe a dropping
-        // staging file as unleased/abandoned.
-        #[cfg(unix)]
-        {
-            if !self.path.as_os_str().is_empty() {
-                let _cleanup = fs::remove_file(&self.path);
-            }
-            drop(self.file.take());
-        }
-        #[cfg(not(unix))]
-        {
-            drop(self.file.take());
-            if !self.path.as_os_str().is_empty() {
-                let _cleanup = fs::remove_file(&self.path);
-            }
-        }
-        self.unregister();
+        drop(self.file.take());
+        let _cleanup = fs::remove_file(&self.path);
     }
 }
 
@@ -260,6 +229,7 @@ pub struct LocalFilesystemFabric {
     max_stored_object_bytes: u64,
     envelope_limits: SegmentLimits,
     crash_point: Option<LocalCrashPoint>,
+    staging_leases: Arc<staging::StageLeases>,
 }
 
 impl LocalFilesystemFabric {
@@ -285,6 +255,7 @@ impl LocalFilesystemFabric {
             max_stored_object_bytes: config.max_stored_object_bytes,
             envelope_limits: config.envelope_limits,
             crash_point: config.crash_point,
+            staging_leases: Arc::default(),
         };
         for directory in [
             fabric.root.clone(),
@@ -328,16 +299,21 @@ impl LocalFilesystemFabric {
             .objects_dir()
             .join(hex(&self.namespace))
             .join(hex(&format.code_point().to_be_bytes()));
+        if !self.managed_directory_exists(&dir, StorageOperation::ReadBody)? {
+            return Ok(Vec::new());
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
         };
         let mut found = Vec::new();
-        for entry in entries {
+        for (visited, entry) in entries.enumerate() {
             let entry = entry.map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
-            if found.len() >= max_entries {
-                break;
+            if visited >= max_entries {
+                return Err(StoreRefusal::PhysicalInventoryLimitExceeded {
+                    maximum: max_entries,
+                });
             }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
@@ -345,8 +321,12 @@ impl LocalFilesystemFabric {
             let Ok(oid) = GitOid::from_hex(format, &name) else {
                 continue;
             };
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            found.push((oid, size));
+            let metadata = fs::symlink_metadata(entry.path())
+                .map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            found.push((oid, metadata.len()));
         }
         found.sort_by_key(|(oid, _)| *oid);
         found.dedup_by_key(|(oid, _)| *oid);
@@ -386,14 +366,6 @@ impl LocalFilesystemFabric {
             .map_err(|error| storage_error(StorageOperation::PublishImmutableBody, error))?;
         sync_directory(parent)?;
         Ok(PublicationState::new(true, true, true))
-    }
-
-    /// Returns whether `path` is currently owned by a live `StageFile` in this process.
-    #[must_use]
-    pub fn is_staging_path_active(&self, path: &Path) -> bool {
-        active_staging_paths()
-            .lock()
-            .is_ok_and(|active| active.contains(path))
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -440,6 +412,35 @@ impl LocalFilesystemFabric {
 
     fn create_directory(&self, directory: &Path) -> Result<(), StoreRefusal> {
         self.create_directory_syncing(directory, true)
+    }
+
+    /// Rejects links and non-directories within the managed fabric tree.
+    /// The root itself is the operator's selected path; aliases in that choice
+    /// do not authorize links in the object/namespace/format directories below
+    /// it. As with local placement, the operator must keep directories stable
+    /// during an operation; this check is not a hostile-filesystem sandbox.
+    fn managed_directory_exists(
+        &self,
+        directory: &Path,
+        operation: StorageOperation,
+    ) -> Result<bool, StoreRefusal> {
+        for managed in directory_chain(&self.root, directory)?.iter().skip(1) {
+            match fs::symlink_metadata(managed) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(storage_error(
+                        operation,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "unsafe managed object directory",
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(storage_error(operation, error)),
+            }
+        }
+        Ok(true)
     }
 
     /// [`Self::create_directory`] without the sync of a directory that already
@@ -645,6 +646,30 @@ impl LocalFilesystemFabric {
         bounded_read::read(path, self.max_stored_object_bytes)
     }
 
+    /// Reads and authenticates a manifest under a caller's narrower byte and
+    /// collection bounds. The byte limit is enforced before buffering the
+    /// file; it cannot expand the fabric's own stored-object limit.
+    pub fn read_manifest_bounded(
+        &self,
+        identity: SegmentManifestId,
+        maximum_bytes: u64,
+        limits: &crate::fabric::ManifestLimits,
+    ) -> Result<SegmentManifest, StoreRefusal> {
+        let bytes = bounded_read::read(
+            &self.manifest_path(identity),
+            maximum_bytes.min(self.max_stored_object_bytes),
+        )?;
+        let fabric_limits = self.envelope_limits_to_manifest_limits();
+        let limits = crate::fabric::ManifestLimits {
+            max_namespace_bytes: limits
+                .max_namespace_bytes
+                .min(fabric_limits.max_namespace_bytes),
+            max_entries: limits.max_entries.min(fabric_limits.max_entries),
+            max_placements: limits.max_placements.min(fabric_limits.max_placements),
+        };
+        SegmentManifest::decode_verified(&bytes, identity, &limits)
+    }
+
     fn fresh_stage(&self) -> Result<StageFile, StoreRefusal> {
         let directory = self.staging_dir();
         self.create_directory(&directory)?;
@@ -653,11 +678,14 @@ impl LocalFilesystemFabric {
 
     fn fresh_stage_prepared(&self) -> Result<StageFile, StoreRefusal> {
         let directory = self.staging_dir();
+        // Acquire custody before publishing even an empty stage name. The
+        // sweeper takes the exclusive side of this same persistent gate.
+        let staging_lease = self.staging_leases.acquire(&self.root, &directory)?;
         for _ in 0..MAX_STAGE_ATTEMPTS {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let path = directory.join(format!("{}-{sequence:016x}.stage", stage_prefix()));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(StageFile::new(path, file)),
+                Ok(file) => return Ok(StageFile::new(path, file, staging_lease)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(storage_error(StorageOperation::WriteStage, error)),
             }
@@ -1106,7 +1134,15 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
         identity: GitOid,
     ) -> Result<DeletionReceipt, StoreRefusal> {
         registry.permits_placement_deletion(identity)?;
-        match fs::remove_file(self.object_path(identity)) {
+        let path = self.object_path(identity);
+        let parent = path.parent().ok_or(StoreRefusal::MalformedStoredObject)?;
+        // Recheck after authority callbacks, not just during inventory: a
+        // substituted managed parent must not route the unlink outside this
+        // fabric. Missing parents already establish an absent placement.
+        if !self.managed_directory_exists(parent, StorageOperation::RemoveBody)? {
+            return Ok(DeletionReceipt::AlreadyAbsent);
+        }
+        match fs::remove_file(path) {
             Ok(()) => Ok(DeletionReceipt::Deleted),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(DeletionReceipt::AlreadyAbsent)
@@ -2267,14 +2303,74 @@ mod tests {
                 .expect("manifest identity must verify"),
             manifest
         );
+        let encoded_length = manifest.encode().unwrap().len() as u64;
+        let tight = crate::fabric::ManifestLimits {
+            max_namespace_bytes: manifest.namespace().len(),
+            max_entries: 1,
+            max_placements: 0,
+        };
+        assert_eq!(
+            fabric
+                .read_manifest_bounded(identity, encoded_length, &tight)
+                .unwrap(),
+            manifest
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(identity, encoded_length - 1, &tight),
+            Err(StoreRefusal::StoredObjectTooLarge {
+                offered: encoded_length,
+                maximum: encoded_length - 1,
+            })
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(
+                identity,
+                encoded_length,
+                &crate::fabric::ManifestLimits {
+                    max_entries: 0,
+                    ..tight.clone()
+                }
+            ),
+            Err(StoreRefusal::TooManyEntries)
+        );
+        assert_eq!(
+            fabric.read_manifest_bounded(
+                identity,
+                encoded_length,
+                &crate::fabric::ManifestLimits {
+                    max_namespace_bytes: 0,
+                    ..tight.clone()
+                }
+            ),
+            Err(StoreRefusal::NamespaceTooLarge)
+        );
         let path = fabric.manifest_path(identity);
         let mut corrupt = fs::read(&path).expect("stored manifest must be readable in test");
         corrupt[0] ^= 1;
-        fs::write(path, corrupt).expect("test corruption write must succeed");
+        fs::write(&path, corrupt).expect("test corruption write must succeed");
         assert!(matches!(
             fabric.read_manifest(identity),
             Err(StoreRefusal::InvalidMagic | StoreRefusal::ManifestIdentityMismatch)
         ));
+        assert!(matches!(
+            fabric.read_manifest_bounded(identity, encoded_length, &tight),
+            Err(StoreRefusal::InvalidMagic | StoreRefusal::ManifestIdentityMismatch)
+        ));
+        // A caller cannot widen the fabric's configured 4 KiB ceiling. The
+        // sparse file is rejected by metadata before its body is allocated.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(4097)
+            .unwrap();
+        assert_eq!(
+            fabric.read_manifest_bounded(identity, u64::MAX, &tight),
+            Err(StoreRefusal::StoredObjectTooLarge {
+                offered: 4097,
+                maximum: 4096
+            })
+        );
     }
 
     #[test]

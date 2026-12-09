@@ -39,6 +39,17 @@ As of November 24, a stock Git push can feed an existing pull request, and a pro
 
 Pinned stock Git 2.54.0 also mirrored this project’s 5.35 GB history over raw Git, smart HTTP and SSH at `f5960537`. With the expanded-object limit set to 8,192 MiB, all three transports returned the original pack and all 45,661 object IDs. Each mirror passed strict `fsck`. Raw Git took 80 seconds, smart HTTP 116 seconds and SSH 79 seconds on the Linux test host. The default size limit and a short session deadline each produced an actionable error with both quiet and ordinary clients. [Measured clone costs and flags](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md)
 
+Local RaptorQ repair validates inventories of up to 65,536 entries and then
+loads repair symbols in pages bounded by both target count and decoded bytes.
+It rechecks bundle custody and the selected authority head before returning a
+completed report, including healthy-only walks. `fg repair run --max-pages N`
+returns a content- and head-bound continuation for remaining targets; `--cursor`
+resumes that selected suffix after revalidating the complete inventory. Reports
+separate skipped positions, work in this call, remaining targets, peak page
+allocation counters and unresolved repairs. The
+[native repair guide](docs/NATIVE_RAPTORQ_REPAIR.md) explains the bounds,
+cancellation, retry, and the existing 8 KiB protected-source profile.
+
 For source search, `fg search --progressive` and the authenticated HTTP endpoint stream authorized lexical, path and symbol matches first, followed by ranked excerpts from the same snapshot. Clients retain the initial matches when refinement exhausts its budget. See [progressive source context](docs/SOURCE_CONTEXT.md#progressive-ranked-context) for the command, endpoint and response format.
 
 Standalone object proofs are available through authenticated HTTP and MCP for
@@ -315,6 +326,45 @@ report formats; the new policy selects versioned graph and execution evidence.
 See [optional workflow steps](docs/NATIVE_WORKFLOW_CONTINUE_ON_ERROR.md) for
 conditions, exact recovery, checks and the unsupported job-level policy.
 
+### Native values between workflow jobs
+
+Named steps can write bounded `NAME=VALUE` records to their private `FGIT_OUTPUT`
+file. Jobs export selected values through `${{ steps.ID.outputs.NAME }}`, and
+direct dependents bind them into environment variables through
+`${{ needs.JOB.outputs.NAME }}`. Values remain literal data; a failed or missing
+producer cannot supply a dependency. Capture and exported values share the run's
+output budget, survive journal recovery, and appear in downloadable PR check
+evidence. See [workflow output values](docs/NATIVE_WORKFLOW_OUTPUT_VALUES.md) for
+an executable example, limits and the exact supported forms.
+
+### Select workflow work from results and outputs
+
+Job and step conditions can compare settled dependency results, earlier step
+outcomes or conclusions, and captured output values. For example,
+`if: needs.package.outputs.channel == 'preview'` selects a downstream job, and
+`if: failure() && steps.compile.outcome == 'failure'` selects diagnostics after
+an ordinary command failure. Comparisons are exact, bounded, and graph-bound;
+an unavailable value refuses before the consumer runs. The trusted coordinator
+shares the evaluator and preserves the decisions in recoverable check evidence.
+Result conditions can also name a complete matrix dependency: for example,
+`if: failure() && needs.build.result == 'failure'` selects diagnostics after
+every build variant settles, including fail-fast skips. Each variant retains
+its own execution evidence; cancelled or refused members still block consumers.
+See [native workflow conditions](docs/NATIVE_WORKFLOW_CONDITIONS.md) for the
+accepted syntax, default success gate, empty-value behavior, and recovery rules.
+
+### Configure native workflow execution budgets
+
+Workflow commands and the HTTP-owned workflow service accept explicit step and
+run durations through `--workflow-step-timeout-secs` and
+`--workflow-run-timeout-secs`, plus `--workflow-stream-bytes` and
+`--workflow-total-output-bytes` for retained output. This lets an operator admit
+longer build and test commands within finite native bounds. Direct runs,
+candidate workflows, dispatch, and continuous watchers share the profile;
+shorter request and YAML deadlines still apply. See
+[workflow budgets](docs/NATIVE_WORKFLOW_DEADLINES.md#selecting-operator-limits)
+for defaults, exact ranges, an example, and recovery behavior.
+
 ### Find native pull requests
 
 `fg pr search`, authenticated `GET /api/v1/pulls/search`, and the
@@ -500,6 +550,17 @@ and run under finite operation scopes, byte envelopes and expiry. An independent
 and authority-bound context with the actual agent and sponsor retained. The
 separate `source-history-read` grant enables bounded log, blame, historical
 tree/blob reads and comparisons of visible references through HTTP and MCP.
+Recent [file and directory history](docs/SOURCE_FIRST_PARENT_PATH_HISTORY.md)
+can follow a bounded first-parent prefix, so a small page no longer requires
+the complete ancestor DAG to fit in memory. CLI, HTTP, MCP and the history browser share exact path
+comparisons and a cursor pinned to the reference, authority head, tip and path.
+That history grant also supports [related-source discovery](docs/RELATED_SOURCE_CONTEXT.md):
+`fg related`, `frankengit_source_related`, and the source `related` HTTP route
+find current files changed alongside exact seed paths in a bounded recent
+first-parent window. Each result carries its native commit witnesses, current
+blob identity, deterministic rank, and snapshot pins. History-window limits and
+result truncation are reported independently; these advisory relationships
+grant no additional source access.
 An independent `source-verified-read` grant exposes complete ref-anchored blob
 proofs for independent verification against the caller's pinned authority head.
 The separate `pulls-diff-read` grant enables HTTP and MCP comparison of the exact
@@ -563,6 +624,21 @@ within the existing trace and work budgets, with the legacy profiles unchanged.
 Merge and squash preparation, queues, HTTP/MCP, workflow watch and browser
 review expose the profile. See [compact merge preparation](docs/NATIVE_COMPACT_MERGE.md)
 for selection, deterministic refinement rules and bounded regression coverage.
+
+### Administrator review dismissal
+
+`fg pr dismiss-review` lets a current canonical protection administrator retract
+another reviewer's exact active decision. The original reviewer, subject and
+candidate remain in immutable history; the dismissal records its administrator,
+reason and current authorization epoch separately. A lost publication race
+rechecks administrator membership, and an original-key retry cannot dismiss a
+later replacement approval. HTTP exposes `/api/v1/pulls/N/reviews/dismiss` under
+`protection-write`; the separate MCP protection-administration profile exposes
+`frankengit_pull_review_dismiss`. The browser PR page includes a separate
+administrator panel for selecting a review from one policy/review snapshot,
+previewing the exact dismissal and retaining its request for retry or recovery
+after credential rotation. See [administrator review dismissal](docs/ADMINISTRATOR_REVIEW_DISMISSAL.md)
+for exact commands, permission boundaries and recovery semantics.
 
 ### Native merge queues
 
@@ -852,6 +928,12 @@ cancellation discard those private files. Standalone staging APIs still place
 objects explicitly. Reviewed workspace and merge candidates still place objects
 before their additional validation. Objects published before a later CAS loss
 and residue after a process crash still require garbage collection.
+
+The [native garbage collector](docs/NATIVE_GARBAGE_COLLECTION.md) now preserves
+active staging custody, fences physical deletion against native publication,
+and keeps bounded grace observations across restarts. It retains historically
+admitted objects and unknown staging/cache entries. The wider retention and
+repair acceptance remains open under `.4.10`.
 
 **What still blocks the product:**
 
@@ -1308,6 +1390,17 @@ controller, authenticate a remote agent principal or grant effects. Complete
 context exits 0; bounded partial context reports its omissions and exits 3.
 See [the command and limits](docs/AGENT_CONTEXT_COMMAND.md) for setup, byte-safe
 selectors, exact-head preconditions and the JSON evidence contract.
+
+Native durable tasks can now retain source context in their original claim:
+`fg agent task native prepare-claim --context-spec` reads existing strict source
+indexes under explicitly granted read operations, then saves the ContextPacket,
+source/index/span/omission evidence, operator selection and fixed limits in the
+private request. Those identities bind the claim plan and later patch candidate.
+`fg agent task native context` verifies the original request/run pins and reads
+that saved observation after restart, expiry or source advancement without
+reissuing source reads. Existing requests without context remain compatible.
+See [native task source context](docs/NATIVE_AGENT_TASK_CONTEXT.md) for the bounded
+selection profile, combined preparation/patch budget, and verification scope.
 
 `fg agent task show` now reads an exact task through the concrete Beads adapter
 and binds its observation to a native authenticated repository head. It exposes

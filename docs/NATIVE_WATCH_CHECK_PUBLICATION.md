@@ -86,7 +86,7 @@ the original watcher child keys and evidence.
 ## Historical checks for ordered branch replay
 
 Select `--allow-ancestor-checks` when configuring check publication for an
-ordered plain branch watch:
+ordered plain branch or one explicit PR source-head watch:
 
 ```bash
 fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
@@ -96,11 +96,21 @@ fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
   --polls 100 --interval-ms 1000
 ```
 
+For a PR source-head watch, add `--pull-request NUMBER` and select its source
+branch. Replay preserves each original source commit across current PR metadata
+changes; it requires the PR to remain open and visible before new execution.
+Already-owned check publication still recovers its original identity after PR
+closure or metadata changes.
+
 The option requires ordered branch updates and the complete explicit publisher
-and incarnation configuration. Tags, fixed PRs, PR collections and
+and incarnation configuration. Tags and
 merge-queue/candidate modes cannot select it. The HTTP-owned controller exposes
 the same policy as
 [`--workflow-allow-ancestor-checks`](NATIVE_HTTP_WORKFLOW_SERVICE.md#checks-prs-and-retained-logs).
+Automatic source-head PR collections can select that policy on first
+configuration. Their collection inventory binds it even before discovering a
+member; a current-tip collection cannot upgrade its publisher policy on restart.
+See [ordered collection delivery](NATIVE_PULL_REQUEST_WORKFLOW_COLLECTION.md#replay-missed-source-changes-for-every-discovered-pr).
 
 Each fresh check submission verifies that the exact executed commit remains
 reachable from the current visible reporting branch. The bounded native proof

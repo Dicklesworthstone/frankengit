@@ -3,6 +3,7 @@
 
 use super::super::super::issues::{ApiError, parse_decimal, parse_form, parse_snapshot};
 use fgit_forge::preparation::PreparationLimits;
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter, RebaseRequest};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ pub(super) struct Prepare {
     pub expected_head: Option<RepositoryAuthorityHeadId>,
     pub committer: RebaseCommitter,
     pub limits: PreparationLimits,
+    pub merge_profile: Option<ReplayProfile>,
 }
 #[derive(Debug)]
 pub(super) struct Apply {
@@ -36,6 +38,12 @@ impl Prepare {
         format: GitHashAlgorithm,
     ) -> Result<Self, ApiError> {
         profile(&mut fields, format)?;
+        let merge_profile = match fields.remove("merge_profile").as_deref() {
+            None => None,
+            Some("path-merge-v1") => Some(ReplayProfile::PathMergeV1),
+            Some("exact-renames-v1") => Some(ReplayProfile::ExactRenamesV1),
+            _ => return Err(ApiError::bad("unsupported_rebase_merge_profile")),
+        };
         let source = reference(&mut fields, "source_ref", "source_ref_hex")?;
         let onto_ref = reference(&mut fields, "onto_ref", "onto_ref_hex")?;
         if source == onto_ref {
@@ -102,6 +110,7 @@ impl Prepare {
             expected_head,
             committer,
             limits,
+            merge_profile,
         })
     }
 }
@@ -129,6 +138,7 @@ pub(super) fn prepare_field(name: &str) -> bool {
         name,
         "object_format"
             | "profile"
+            | "merge_profile"
             | "source_ref"
             | "source_ref_hex"
             | "onto_ref"
@@ -154,7 +164,7 @@ pub(super) fn prepare_field(name: &str) -> bool {
 }
 fn fields(bytes: &[u8], prepare: bool) -> Result<BTreeMap<String, String>, ApiError> {
     let mut fields = BTreeMap::new();
-    for (name, value) in parse_form(bytes, 24)? {
+    for (name, value) in parse_form(bytes, 32)? {
         let accepted = if prepare {
             prepare_field(&name)
         } else {
@@ -256,6 +266,32 @@ mod tests {
             "c".repeat(format.digest_len() * 2)
         )
     }
+
+    #[test]
+    fn merge_profile_is_optional_closed_and_keeps_the_linear_protocol() {
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let input = form(format);
+            assert_eq!(Prepare::parse(input.as_bytes(), format).unwrap().merge_profile, None);
+            for (name, profile) in [
+                ("path-merge-v1", ReplayProfile::PathMergeV1),
+                ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
+            ] {
+                let explicit = format!("{input}&merge_profile={name}&max_tree_entries=16");
+                let parsed = Prepare::parse(explicit.as_bytes(), format).unwrap();
+                assert_eq!(parsed.merge_profile, Some(profile));
+                assert_eq!(parsed.limits.max_tree_entries, 16);
+            }
+            for extra in [
+                "&merge_profile=", "&merge_profile=linear-v1", "&merge_profile=recursive-v1",
+                "&merge_profile=builtin-v1",
+                "&merge_profile=path-merge-v1&merge_profile=exact-renames-v1",
+                "&merge_profile=exact-renames-v1&max_tree_entries=0",
+            ] {
+                assert!(Prepare::parse(format!("{input}{extra}").as_bytes(), format).is_err());
+            }
+        }
+    }
+
     #[test]
     fn exact_hash_domains_byte_refs_and_all_empty_policies_parse() {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -330,6 +366,7 @@ mod tests {
         );
         for extra in [
             "&force=true",
+            "&merge_profile=exact-renames-v1",
             "&expected_head=latest",
             "&empty=drop",
             "&committer=admin",

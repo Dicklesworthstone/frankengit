@@ -3,7 +3,7 @@
   "$id": "https://frankengit.invalid/schemas/mcp_parity_manifest.json",
   "title": "FrankenGit MCP to CLI and REST API parity manifest",
   "description": "Mapping of MCP tools to equivalent fg CLI commands and native REST API paths, verifying zero isolated or ambient surfaces.",
-  "total_tools": 112,
+  "total_tools": 115,
   "parity": [
     {
       "tool": "frankengit_admin_exec",
@@ -726,6 +726,16 @@
       "rest_api_path": "POST /repos/{id}/pulls/{number}/reviews"
     },
     {
+      "tool": "frankengit_pull_review_dismiss",
+      "version": 1,
+      "owner_subsystem": "forge",
+      "support_profile": "active",
+      "read_mutation": "mutation",
+      "capability": "mutate_forge_entity",
+      "cli_command": "fg pr dismiss-review",
+      "rest_api_path": "POST /{repository}/api/v1/pulls/{number}/reviews/dismiss"
+    },
+    {
       "tool": "frankengit_pull_reviews",
       "version": 1,
       "owner_subsystem": "forge",
@@ -814,6 +824,16 @@
       "capability": "prepare_publication",
       "cli_command": "fg queue land-candidate",
       "rest_api_path": "POST /{repository}/api/v1/queues/{number}/land-candidate"
+    },
+    {
+      "tool": "frankengit_queue_land_rebase",
+      "version": 1,
+      "owner_subsystem": "forge",
+      "support_profile": "active",
+      "read_mutation": "mutation",
+      "capability": "prepare_publication",
+      "cli_command": "fg queue land-rebase",
+      "rest_api_path": "POST /{repository}/api/v1/queues/{number}/land-rebase"
     },
     {
       "tool": "frankengit_queue_land_squash",
@@ -994,6 +1014,16 @@
       "capability": "prepare_publication",
       "cli_command": "fg rebase apply",
       "rest_api_path": "/api/v1/source/rebase/apply"
+    },
+    {
+      "tool": "frankengit_source_related",
+      "version": 1,
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "cli_command": "fg related",
+      "rest_api_path": "POST /{repository}/api/v1/source/related"
     },
     {
       "tool": "frankengit_source_search",

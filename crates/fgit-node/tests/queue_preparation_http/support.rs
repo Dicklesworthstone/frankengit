@@ -124,7 +124,32 @@ impl QueueFixture {
         management: bool,
         landings: bool,
     ) -> Self {
-        let mut native = native::Fixture::new(format, native::WORKFLOW);
+        Self::from_native(
+            native::Fixture::new(format, native::WORKFLOW),
+            reviewed,
+            management,
+            landings,
+        )
+    }
+    pub(super) fn new_rebase(
+        format: GitHashAlgorithm,
+        reviewed: bool,
+        management: bool,
+        landings: bool,
+    ) -> Self {
+        Self::from_native(
+            native::Fixture::new_rebase(format, native::WORKFLOW),
+            reviewed,
+            management,
+            landings,
+        )
+    }
+    fn from_native(
+        mut native: native::Fixture,
+        reviewed: bool,
+        management: bool,
+        landings: bool,
+    ) -> Self {
         let data = PullRequestData {
             source_ref: native::source_ref(),
             target_ref: native::target_ref(),

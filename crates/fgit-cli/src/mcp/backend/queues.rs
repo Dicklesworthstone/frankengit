@@ -17,7 +17,7 @@ use super::super::json::{Object, Value};
 use super::super::protocol::{Tool, ToolError};
 use super::{NodeTools, decimal, head, limit, mutations as common, require_fields};
 use fgit_admission::merge::native::queue::{
-    QueueCandidateLandingCommand, QueueSquashLandingCommand,
+    QueueCandidateLandingCommand, QueueRebaseLandingCommand, QueueSquashLandingCommand,
 };
 use fgit_forge::QueueNumber;
 use fgit_types::{GitHashAlgorithm, RepositoryIncarnationId};
@@ -32,6 +32,7 @@ pub(super) const REFRESH: &str = "frankengit_queue_refresh";
 pub(super) const LAND: &str = "frankengit_queue_land";
 pub(super) const LAND_CANDIDATE: &str = "frankengit_queue_land_candidate";
 pub(super) const LAND_SQUASH: &str = "frankengit_queue_land_squash";
+pub(super) const LAND_REBASE: &str = "frankengit_queue_land_rebase";
 const MAX_RESPONSE: usize = 1024 * 1024;
 // The ordinary MCP parser bounds every array at 256 items. Native queues can
 // be larger; their complete reorder is available in the CLI/HTTP profiles.
@@ -43,7 +44,7 @@ pub(super) fn permitted(grants: QueueGrants, pull_write: bool, name: &str) -> bo
         LIST | SHOW => grants.read,
         ENQUEUE | DEQUEUE | REORDER => grants.write,
         REFRESH => grants.write && pull_write,
-        LAND | LAND_CANDIDATE | LAND_SQUASH => grants.land,
+        LAND | LAND_CANDIDATE | LAND_SQUASH | LAND_REBASE => grants.land,
         _ => false,
     }
 }
@@ -61,6 +62,7 @@ pub(super) fn tools(grants: QueueGrants, pull_write: bool) -> Vec<Tool> {
         (LAND, "Atomically fast-forward the exact queue-head PR and publish its PR merge plus queue completion. Requires the independent queue-landing grant and exact queue/PR versions, policy epoch and native tips. Current review/check/protected-ref rules remain mandatory; no new commit, force, implicit refresh or merge-method fallback."),
         (LAND_CANDIDATE, "Atomically land one exact two-parent queue-head candidate, its PR merge and queue completion. Requires the independent queue-landing grant, exact queue/PR versions, policy epoch, source/target/base/candidate commits and an inline native bundle of at most 24 KiB. Current protected-ref, review and check requirements remain mandatory. Retry the original coordinates and key; absent or empty chunks can recover an already terminal outcome without another upload."),
         (LAND_SQUASH, "Atomically land one exact one-parent squash queue-head candidate, its PR merge and queue completion. Requires the independent queue-landing grant, exact queue/PR versions, policy epoch, source/target/base/candidate commits and an inline native bundle of at most 24 KiB. Current protected-ref, review and check requirements remain mandatory. The squash method is bound to this tool and its immutable native intent. Retry the original coordinates and key; absent or empty chunks can recover an already terminal outcome without another upload."),
+        (LAND_REBASE, "Atomically land one complete linear rebase series for the exact queue-head PR, its PR merge and queue completion. Requires the independent queue-landing grant, exact queue/PR versions, policy epoch, source/target/upstream/candidate commits and an inline native bundle of at most 24 KiB. Native admission verifies the complete series, intermediate-path reviews and exact candidate checks. The rebase method is bound to this tool and its immutable native intent. Retry the original coordinates and key; absent or empty chunks can recover an already terminal outcome without another upload."),
     ]
     .into_iter()
     .filter(|(name, _)| permitted(grants, pull_write, name))
@@ -91,6 +93,19 @@ pub(super) fn parse_squash_landing(
 ) -> Result<QueueSquashLandingCommand, ToolError> {
     let (_, Command::SquashLanding { command, .. }) =
         input::parse(LAND_SQUASH, args, format, incarnation)?
+    else {
+        unreachable!()
+    };
+    Ok(command)
+}
+
+pub(super) fn parse_rebase_landing(
+    args: &Object,
+    format: GitHashAlgorithm,
+    incarnation: RepositoryIncarnationId,
+) -> Result<QueueRebaseLandingCommand, ToolError> {
+    let (_, Command::RebaseLanding { command, .. }) =
+        input::parse(LAND_REBASE, args, format, incarnation)?
     else {
         unreachable!()
     };
@@ -174,6 +189,17 @@ pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Val
             .node
             .runtime()
             .block_on(backend.node.receive_queue_squash_bundle_in(
+                &request,
+                &session,
+                command,
+                bundle,
+                Default::default(),
+            ))
+            .map_err(|_| ToolError::uncertain("queue_mutation_outcome_unknown")),
+        Command::RebaseLanding { command, bundle } => backend
+            .node
+            .runtime()
+            .block_on(backend.node.receive_queue_rebase_bundle_in(
                 &request,
                 &session,
                 command,

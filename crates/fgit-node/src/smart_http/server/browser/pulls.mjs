@@ -6,7 +6,7 @@ import { rebasePreparationCommand, rebasePreparationReply, rebaseInspectionReply
 import { rebaseResolutionUpload, verifyRebaseResolutions } from './pulls-rebase-resolution.mjs';
 import { resolutionUpload, verifyResolutionResult } from './pulls-resolution.mjs';
 import { checkId, checksReply } from './pulls-checks.mjs';
-import { commentsReply } from './pulls-comments.mjs';
+import { commentsReply, readAnchoredLines } from './pulls-comments.mjs';
 import { RECEIPT_LIMIT, requestBody, requestPath, requestKey, publication, recovery, base64, fromBase64, receiptScope } from './pulls-actions.mjs';
 
 function candidateFields(fields) {
@@ -208,6 +208,17 @@ export class PullClient {
     const checked = commentsReply(raw.value, number, { after, limit, head, scope: this.#scope });
     if (checked.reply.found !== (raw.status === 200)) fail('Conversation presence and HTTP status disagree.');
     this.#scope = checked.binding; return checked;
+  }
+
+  async commentSource(number, observed, version) {
+    const scope = this.#selected(), epoch = this.#transport.epoch, page = copy(observed);
+    integer(version, 'comment version', 1);
+    const { after, limit } = page.reply;
+    const selected = commentsReply(page.reply, number, { after, limit, head: snapshot(page.head), scope });
+    const comment = selected.reply.comments.find(row => row.version === version);
+    if (!comment?.anchor) fail('Select a posted source comment from this conversation page.');
+    const request = async (route, body, maximum) => (await this.#transport.request(route, { method: 'POST', body, maximum })).value;
+    return readAnchoredLines(selected, comment, request, this.#transport.crypto, () => this.#check(epoch));
   }
 
   // Bind every checks page to the complete selected PR observation, including

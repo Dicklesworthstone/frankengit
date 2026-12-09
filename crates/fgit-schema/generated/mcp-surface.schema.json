@@ -3135,6 +3135,130 @@
       },
       "additionalProperties": false
     },
+    "frankengit_pull_review_dismiss": {
+      "title": "frankengit_pull_review_dismiss",
+      "description": "Dismiss one exact prior review only through the separate protection-administrator profile's write grant. The authenticated launch principal must be a current canonical administrator at expected_policy_epoch. Preserve the targeted reviewer, review version, old PR/ref/tip/policy subject and optional candidate exactly; supply a nonempty reason. Retry only the original command and key. No bundle, approval or ref publication.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "string",
+              "description": "Positive PR number from the original review subject.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "expected_version": {
+              "type": "string",
+              "description": "Exact positive PR version recorded by the prior review, even when the current PR has changed.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "Original durable printable ASCII key, reused only with the identical complete dismissal.",
+              "x-classification": "selector_position",
+              "maxLength": 256,
+              "pattern": "^[!-~]+$"
+            },
+            "source_reference": {
+              "type": "string",
+              "description": "Old full source branch. Supply exactly this or source_reference_hex; never refresh from today's PR.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "source_reference_hex": {
+              "type": "string",
+              "description": "Lossless old source branch bytes, alternative to source_reference.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "target_reference": {
+              "type": "string",
+              "description": "Old full target branch. Supply exactly this or target_reference_hex; never refresh from today's PR.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "target_reference_hex": {
+              "type": "string",
+              "description": "Lossless old target branch bytes, alternative to target_reference.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "expected_source": {
+              "type": "string",
+              "description": "Nonzero source commit recorded in the exact prior review, in the repository SHA-1 or SHA-256 format.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "expected_target": {
+              "type": "string",
+              "description": "Nonzero target commit recorded in the exact prior review, in the repository SHA-1 or SHA-256 format.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "merge_base": {
+              "type": "string",
+              "description": "Exact old candidate merge base. Supply together with candidate_commit, or omit both for a source-only review.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "candidate_commit": {
+              "type": "string",
+              "description": "Exact old candidate commit. Supply together with merge_base, or omit both for a source-only review. No new bundle is admitted.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "policy_epoch": {
+              "type": "string",
+              "description": "Old policy epoch recorded by the prior review; distinct from today's administrator authorization epoch.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "reviewer": {
+              "type": "string",
+              "description": "Original vote owner's lowercase 32-hex principal ID. This selects the target stream and does not impersonate its owner.",
+              "x-classification": "selector_position",
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "review_version": {
+              "type": "string",
+              "description": "Exact positive predecessor review stream version. Zero never creates a dismissal stream.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "expected_policy_epoch": {
+              "type": "string",
+              "description": "Current authorization policy epoch. The launch-bound actor must remain a canonical administrator on every admission basis.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "reason": {
+              "type": "string",
+              "description": "Nonempty NUL-free UTF-8 administrative explanation. Literal untrusted data, never authority.",
+              "x-classification": "untrusted_content",
+              "maxLength": 16384
+            }
+          },
+          "required": ["number", "expected_version", "idempotency_key", "expected_source", "expected_target", "policy_epoch", "reviewer", "review_version", "expected_policy_epoch", "reason"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_pull_reviews": {
       "title": "frankengit_pull_reviews",
       "description": "Read each reviewer's latest decision on a pull request at one retained authority snapshot; never an approval count or merge permission.",
@@ -3808,6 +3932,136 @@
       },
       "additionalProperties": false
     },
+    "frankengit_queue_land_rebase": {
+      "title": "frankengit_queue_land_rebase",
+      "description": "Land one exact independently prepared linear rebase series for the queue-head PR through native quarantine and canonical admission. Requires independent --allow-queue-landings plus the trusted-local launch principal and incarnation; queue management, source preparation and ordinary merge grants do not imply it. Native admission verifies the complete linear series onto the exact target tip, protects paths changed in intermediate commits, and binds required-check evidence to the exact final candidate. Exact queue/PR versions, policy epoch and source/target/base/candidate OIDs remain immutable. Current protected-ref, required-queue, review and required-check rules apply. One decision atomically moves the target, merges the PR and advances the queue twice. No method fallback, caller actor or check evidence is accepted. Rebase uses its own sealed request; a squash candidate, an invalid series or a key sealed for another method cannot substitute. The bounded inline bundle is at most 24 KiB. Retry identical coordinates and key after uncertainty; omitted or empty chunks recover an already terminal outcome before intake, and otherwise cannot publish without valid objects. The authenticated HTTP counterpart retains its independent queues-land and reference-write ceilings.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "string",
+              "description": "Positive canonical decimal queue number bounded by u64.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "expected_version": {
+              "type": "string",
+              "description": "Exact positive queue predecessor version; landing requires two available successor versions. Never refresh this guard while retrying the original key.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "Original durable printable ASCII key. Retry identical operation, versions, policy and candidate coordinates after an uncertain response.",
+              "x-classification": "selector_position",
+              "maxLength": 256,
+              "pattern": "^[!-~]+$"
+            },
+            "expected_incarnation": {
+              "type": "string",
+              "description": "Exact 32-lowercase-hex repository incarnation. Must equal both the operator launch binding and the current node configuration; cannot select another repository.",
+              "x-classification": "selector_position",
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "object_format": {
+              "type": "string",
+              "description": "Exact launch-bound native object format: sha1 or sha256.",
+              "x-classification": "selector_position",
+              "maxLength": 6,
+              "pattern": "^(sha1|sha256)$"
+            },
+            "target_reference": {
+              "type": "string",
+              "description": "Literal full refs/heads/ target, at most 1024 UTF-8 bytes. Supply exactly one of target_reference and target_reference_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 1024
+            },
+            "target_reference_hex": {
+              "type": "string",
+              "description": "Exact full refs/heads/ target bytes encoded as lowercase hexadecimal, at most 1024 decoded bytes. Supply exactly one target-reference representation.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "pull_request": {
+              "type": "string",
+              "description": "Positive canonical decimal native pull request number bounded by u64.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "expected_pull_request_version": {
+              "type": "string",
+              "description": "Exact positive canonical PR version, checked against the current open PR on every publication attempt; landing also requires its successor to exist.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "source_reference": {
+              "type": "string",
+              "description": "Literal full refs/heads/ source, distinct from target, at most 1024 UTF-8 bytes. Supply exactly one of source_reference and source_reference_hex.",
+              "x-classification": "selector_position",
+              "maxLength": 1024
+            },
+            "source_reference_hex": {
+              "type": "string",
+              "description": "Exact full refs/heads/ source bytes encoded as lowercase hexadecimal, at most 1024 decoded bytes. Supply exactly one source-reference representation.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "expected_source": {
+              "type": "string",
+              "description": "Exact nonzero native source commit OID in lowercase hexadecimal for the launch object format. Landing requires a different OID from expected_target.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "expected_target": {
+              "type": "string",
+              "description": "Exact nonzero native target commit OID in lowercase hexadecimal for the launch object format.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "expected_policy_epoch": {
+              "type": "string",
+              "description": "Exact positive canonical decimal policy epoch. The current protected-ref, review and required-check rules remain mandatory; the epoch is not permission to bypass them.",
+              "x-classification": "selector_position",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "merge_base": {
+              "type": "string",
+              "description": "Exact nonzero native merge-base OID in the launch format. It is verified against native ancestry; never recomputed to refresh this request.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "candidate_commit": {
+              "type": "string",
+              "description": "Exact nonzero final candidate OID of a complete linear rebase series in the launch format, distinct from source, target and merge base. The native bundle must prove every rewritten commit, the ordered single-parent chain onto the exact target tip and the complete closure; a final-tree match alone is insufficient.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "bundle_hex_chunks": {
+              "type": "array",
+              "description": "Optional ordered inline bundle: at most three nonempty lowercase hexadecimal chunks of at most 8192 decoded bytes each, 24576 decoded bytes total. Omit or use [] to recover a known terminal outcome using the original immutable coordinates and key. Invalid or missing unknown-operation bytes cannot publish and return uncertainty rather than asserting rollback.",
+              "x-classification": "untrusted_content"
+            }
+          },
+          "required": ["number", "expected_version", "idempotency_key", "expected_incarnation", "object_format", "pull_request", "expected_pull_request_version", "expected_source", "expected_target", "expected_policy_epoch", "merge_base", "candidate_commit"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_queue_land_squash": {
       "title": "frankengit_queue_land_squash",
       "description": "Land one exact single-parent squash queue-head candidate through native quarantine and canonical admission. Requires independent --allow-queue-landings plus the trusted-local launch principal and incarnation; queue management, source preparation and ordinary merge grants do not imply it. The sole parent must be the exact target tip. Exact queue/PR versions, policy epoch and source/target/base/candidate OIDs remain immutable. Current protected-ref, required-queue, review and required-check rules apply. One decision atomically moves the target, merges the PR and advances the queue twice. No method fallback, caller actor or check evidence is accepted. Squash uses its own sealed request; a two-parent candidate or a key sealed for another method cannot substitute. The bounded inline bundle is at most 24 KiB. Retry identical coordinates and key after uncertainty; omitted or empty chunks recover an already terminal outcome before intake, and otherwise cannot publish without valid objects. The authenticated HTTP counterpart retains its independent queues-land and reference-write ceilings.",
@@ -4340,7 +4594,7 @@
     },
     "frankengit_source_candidate": {
       "title": "frankengit_source_candidate",
-      "description": "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool.",
+      "description": "Prepare or inspect bounded native Git candidate bundles and PR candidates without publishing. prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames or exact-symlink-v1 for inert Git symlink blobs; omission retains regular-file behavior. prepare_replay and resolve_replay apply one exact cherry-pick or revert through path-v1. Replay, source rebase and PR rebase preparation/resolution optionally select merge_profile=exact-renames-v1 to follow unique equal-blob file moves; omission preserves path-merge-v1. Explicit merge_profile is echoed on every outcome and must be repeated for resolution. prepare_rebase and resolve_rebase reconstruct the entire linear-v1 suffix with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded series and net change. Complete rebase results carry exact handoffs to the dedicated source rebase publisher; stopped results expose no partial bundle. Replay and rebase require source read and remain outside the sponsored-agent profile. prepare_queue_merge requires source, PR and queue read grants with exact queue and PR version guards. Its method defaults to merge-commit; explicit squash prepares one target-tip parent and returns frankengit_queue_land_squash as the independently authorized publication tool. prepare_queue_rebase uses the same read grants and guards to produce the complete replay and an exact frankengit_queue_land_rebase handoff.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -4348,7 +4602,7 @@
           "properties": {
             "operation": {
               "type": "string",
-              "description": "Candidate operation selector (prepare_patch, prepare_initial, inspect, inspect_initial, prepare_pull_merge, inspect_pull_merge, resolve_pull_merge, prepare_queue_merge, prepare_replay, resolve_replay, prepare_rebase, resolve_rebase, inspect_rebase).",
+              "description": "Candidate operation selector (prepare_patch, prepare_initial, inspect, inspect_initial, prepare_pull_merge, inspect_pull_merge, resolve_pull_merge, prepare_queue_merge, prepare_queue_rebase, prepare_pull_rebase, resolve_pull_rebase, inspect_pull_rebase, prepare_replay, resolve_replay, prepare_rebase, resolve_rebase, inspect_rebase).",
               "x-classification": "selector_position",
               "maxLength": 64
             },
@@ -4366,14 +4620,14 @@
             },
             "queue_number": {
               "type": "string",
-              "description": "Required only for prepare_queue_merge: exact positive canonical queue number, distinct from the PR number field. The native API selects the complete visible idle queue and its current head at one authenticated snapshot.",
+              "description": "Required for prepare_queue_merge and prepare_queue_rebase: exact positive canonical queue number, distinct from the PR number field. The native API selects the complete visible idle queue and its current head at one authenticated snapshot.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^[1-9][0-9]*$"
             },
             "expected_queue_version": {
               "type": "string",
-              "description": "Required only for prepare_queue_merge: exact positive queue predecessor version with two available successors. The separate expected_version field binds the PR. Preparation never refreshes stale queue, PR, tip or policy guards.",
+              "description": "Required for prepare_queue_merge and prepare_queue_rebase: exact positive queue predecessor version with two available successors. The separate expected_version field binds the PR. Preparation never refreshes stale queue, PR, tip or policy guards.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^[1-9][0-9]*$"
@@ -4387,7 +4641,7 @@
             },
             "merge_profile": {
               "type": "string",
-              "description": "Optional merge construction profile for prepare_pull_merge and prepare_queue_merge; defaults to path-merge-v1. The selected profile preserves exact subject guards for either merge-commit or squash.",
+              "description": "Optional merge construction profile. prepare_replay, resolve_replay, prepare_rebase, resolve_rebase, prepare_pull_rebase, resolve_pull_rebase and prepare_queue_rebase accept only path-merge-v1 or exact-renames-v1; omission preserves the legacy path algorithm and response shape. Explicit selection is echoed and must be repeated with original pins for conflict resolution. prepare_pull_merge and prepare_queue_merge retain their existing profiles and exact subject guards. Inspection and publication accept no replay algorithm selector.",
               "x-classification": "selector_position",
               "maxLength": 32,
               "pattern": "^(path-merge-v1|exact-renames-v1|builtin-attributes-v1|recursive-path-merge-v1|compact-path-merge-v1)$"
@@ -4898,7 +5152,7 @@
     },
     "frankengit_source_log": {
       "title": "frankengit_source_log",
-      "description": "Read a bounded commit DAG, exact-path changes, or an explicit recent first-parent page at one authorized repository snapshot.",
+      "description": "Read a bounded commit DAG, exact-path changes, literal commit-message matches, or an explicit recent first-parent page with an optional exact path or byte-exact message window at one authorized repository snapshot.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -4924,25 +5178,44 @@
             },
             "after": {
               "type": "string",
-              "description": "Canonical decimal DAG/path offset; a nonzero offset requires expected_head. Invalid in first-parent mode.",
+              "description": "Canonical decimal DAG or matching-commit offset; a nonzero offset requires expected_head and the same query. Invalid in first-parent mode.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^(0|[1-9][0-9]*)$"
             },
             "first_parent": {
               "type": "boolean",
-              "description": "Explicit true selects the stored first-parent prefix; false refuses. Omit for DAG/path history. Incompatible with after or path_hex.",
+              "description": "Explicit true selects the stored first-parent prefix; false refuses. With path_hex, return exact file/directory changes against the first parent. With message_contains or message_contains_hex, scan bounded windows of commit messages. Omit for complete-DAG history. Incompatible with after.",
+              "x-classification": "selector_position"
+            },
+            "scan_limit": {
+              "type": "integer",
+              "description": "Maximum new first-parent positions examined for a literal message page, 1..4096, default 256. Supply only with first_parent and a message encoding.",
               "x-classification": "selector_position"
             },
             "cursor": {
               "type": "string",
-              "description": "Canonical fgfp1 continuation bound to exact head, raw ref and tip; requires first_parent:true.",
+              "description": "Canonical first-parent continuation. fgfp1 selects unfiltered history, fgfpp1 binds the identical raw path_hex and fgfpm1 binds the exact message bytes. Binds head, raw ref, hash domain and tip; offset counts evaluated chain positions, including nonmatches. Requires first_parent:true.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 12288,
+              "pattern": "^(?:fgfp1|fgfpp1|fgfpm1)/"
             },
             "path_hex": {
               "type": "string",
-              "description": "Optional exact path: only commits whose entry there differs from a parent. Invalid in first-parent mode.",
+              "description": "Optional exact file/directory path. Complete-DAG mode compares against any parent; first_parent:true compares only against the first parent using a distinct path-bound cursor. Incompatible with message filtering.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "message_contains": {
+              "type": "string",
+              "description": "Optional literal UTF-8 message bytes, case-sensitive and not regex; 1..4096 bytes. Filter before pagination; every examined body consumes the metadata budget. Incompatible with message_contains_hex and path_hex. With first_parent, search only the selected prefix.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "message_contains_hex": {
+              "type": "string",
+              "description": "Optional raw message substring as canonical lowercase hex, 1..4096 decoded bytes. Incompatible with message_contains and path_hex. Only bytes after the native header separator are searched.",
               "x-classification": "selector_position",
               "maxLength": 8192,
               "pattern": "^(?:[0-9a-f]{2})+$"
@@ -4962,7 +5235,7 @@
             },
             "max_commits": {
               "type": "integer",
-              "description": "Lower the visited commit bound (1..4096); first-parent pages charge skipped prefix and returned page.",
+              "description": "Lower the visited commit bound (1..4096); first-parent pages charge skipped prefix, evaluated positions and any path-comparison lookahead. Message windows can stop at this bound with stop_reason commit_limit.",
               "x-classification": "selector_position"
             }
           },
@@ -5088,6 +5361,63 @@
             }
           },
           "required": ["expected_source", "onto", "expected_candidate", "bundle_hex_chunks", "idempotency_key"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "frankengit_source_related": {
+      "title": "frankengit_source_related",
+      "description": "Discover current regular files that changed alongside exact seed paths in bounded first-parent history. Requires SOURCE_HISTORY_READ; current-source and path-scoped publication grants do not confer history access. Snapshot-bound, deterministic-derived advisory evidence with exact witness commits; no blob contents, semantic inference, transaction or publication.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "reference": {
+              "type": "string",
+              "description": "Full UTF-8 visible ref; supply exactly one reference encoding.",
+              "x-classification": "selector_position",
+              "maxLength": 4096
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full raw visible ref in canonical lowercase hexadecimal, instead of reference.",
+              "x-classification": "selector_position",
+              "maxLength": 8192,
+              "pattern": "^(?:[0-9a-f]{2})+$"
+            },
+            "paths_hex": {
+              "type": "array",
+              "description": "1..16 exact raw seed paths in lowercase hex, each at most 4096 decoded bytes and subject to the aggregate request bound. Deleted seeds are permitted; directories are not recursive prefixes.",
+              "x-classification": "selector_position",
+              "maxLength": 131072
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Optional exact authority snapshot pin. A mismatch refuses; omitting it selects current authority.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            },
+            "expected_commit": {
+              "type": "string",
+              "description": "Optional exact selected ref-tip comparison in the launch hash domain; never an arbitrary object selector.",
+              "x-classification": "selector_position",
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "max_commits": {
+              "type": "integer",
+              "description": "Recent first-parent change commits to analyze: 1..100, default 64. One extra predecessor may be read under the same budgets.",
+              "x-classification": "selector_position"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum current related files: 1..32, default 10.",
+              "x-classification": "selector_position"
+            }
+          },
+          "required": ["paths_hex"],
           "additionalProperties": false
         }
       },

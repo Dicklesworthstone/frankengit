@@ -1,8 +1,9 @@
 # CI, target refresh and optional landing for the native merge-queue head
 
 The native workflow watcher can follow a merge queue, prepare the current head's
-actual two-parent merge candidate, admit it on a fixed CI branch and execute that
-exact combined tree. Optional canonical check publication makes the results
+two-parent merge, explicit squash candidate or complete linear rebase series,
+admit it on a fixed CI branch and execute the exact resulting tree.
+Optional canonical check publication makes the results
 usable by existing exact-candidate branch protection. When the head changes, the
 same controller selects its next eligible PR and source branch.
 
@@ -35,8 +36,10 @@ fg --timeout-secs 300 workflow watch NODE TENANT REPOSITORY refs/heads/main \
 The positional branch is the queue **target**, not a manually selected PR
 source. `--merge-queue` and `--pull-request` are mutually exclusive. Queue mode
 requires the complete merge-candidate option group and the repository's exact
-incarnation. It permits only `merge-commit` two-parent construction; `squash`
-does not select a queue landing profile. `path` and `exact-renames` select the
+incarnation. The default `--merge-method merge-commit` constructs two parents;
+`--merge-method squash` explicitly constructs one parent, the exact target tip.
+The selected method is retained through readiness, automatic landing and restart.
+`path` and `exact-renames` select the
 existing native preparation algorithms. All author, committer, timestamp and
 message inputs are explicit; ambient identity and current time are not inputs.
 
@@ -65,6 +68,58 @@ input list controls copied source files and does not isolate scripts from the
 host. A queue entry, remote token or repository file cannot configure this
 controller or supply its publication principals.
 
+### Prepare, check and land a complete rebase series
+
+Select rebase explicitly and supply the original upstream commit, committer,
+timestamp and empty-commit policy:
+
+```sh
+fg workflow watch NODE TENANT REPOSITORY refs/heads/main \
+  --trusted-local --merge-queue 1 --expected-incarnation INCARNATION \
+  --workflow ci --input ci --input src --run-parent /private/rebase-queue-runs \
+  --merge-candidate-ref refs/heads/ci-rebase --merge-principal CI_WRITER \
+  --merge-method rebase --merge-upstream "$UPSTREAM" --merge-empty stop \
+  --merge-committer 'Integrator <integrator@example.test>' \
+  --merge-timestamp 1700000000 --merge-profile path \
+  --publish-checks --principal-id CHECK_PUBLISHER \
+  --land-queue-head --landing-principal LANDING_PRINCIPAL \
+  --continuous --stop-file /private/control/rebase-queue.stop
+```
+
+The upstream is a complete nonzero native object ID in the configured repository
+hash format. It selects the original source suffix `(upstream, source]` and
+must also be an ancestor of the selected target. It is a fixed operator input
+for this watcher scope, including later queue heads; the controller never guesses
+a different replay boundary. Use a suitable common ancestor for the intended
+queue and retain that exact value across restart.
+
+Rebase preserves each original author, message and encoding. Accordingly,
+`--merge-author` and `--merge-message` are rejected for this method.
+`--merge-committer` and `--merge-timestamp` remain mandatory. The supported
+replay profiles are `path` and `exact-renames`; the latter follows unique
+exact-content file renames through the series. Other merge profiles refuse
+instead of silently selecting a different rebase algorithm.
+
+`--merge-empty stop|drop|keep` is required. The native planner stops, omits or
+retains newly empty changes according to that explicit choice. A conflict,
+unsupported merge topology, stale subject, stopped empty change or wholly
+dropped series cannot start CI or become a landing candidate. The existing
+bounded linear-series limits apply. This watcher profile requires an exact
+queue selection; fixed-PR and PR-collection rebase watches are refused before
+work begins.
+
+Before publishing the CI ref, the controller runs the native whole-series
+inspector and retains the verified ordered commit chain and native body digests
+with the original bundle. Candidate checks bind the final rewritten tip and
+the fixed CI branch. The final tip commits to all earlier rewritten parents;
+native rebase admission also enforces protected paths touched only by
+intermediate commits. Required review approval remains independent of CI.
+
+The same optional target-refresh principal can advance the next queued PR's
+recorded target after the preceding landing settles. That produces a fresh
+queue-head preparation and review/check subject under the unchanged upstream
+and replay configuration. It does not reuse the previous candidate's evidence.
+
 ## Exact queue selection and candidate execution
 
 The watcher reads a visible canonical queue and its first ordered entry. The
@@ -80,9 +135,9 @@ replacement cannot inherit another observation's event. A policy change also
 selects a distinct observation, even when the commit inputs are unchanged.
 Comments and check publication alone do not create a new queue event.
 
-Preparation uses `prepare_queue_head_bundle_with_profile_in`, which validates
-the exact queue head and then delegates object construction to the existing
-native PR preparation. Conflicts and stale observations execute no script.
+Preparation validates the exact queue head before delegating construction to
+the selected native PR merge or rebase planner at the same authority basis.
+Conflicts and stale observations execute no script.
 The actual candidate bundles for CI and target landing, deterministic metadata,
 original CI tip and publication key are durably retained before CI ref admission.
 That admission uses an exact-old lease and ordinary repository policy. Queue membership never
@@ -122,7 +177,7 @@ To enable automatic landing, add both options to the queue watcher above:
 --land-queue-head --landing-principal LANDING_PRINCIPAL
 ```
 
-This requires the queue selector, complete two-parent merge configuration,
+This requires the queue selector, complete explicit merge configuration,
 `--publish-checks`, check publisher and exact repository incarnation. The CI
 writer, check publisher and landing principal are configured independently.
 They may be the same operator identity where policy permits, but none is
@@ -145,6 +200,20 @@ policy, authentication, source/target refs, candidate objects and evidence.
 One canonical decision moves the target, merges the PR and completes the queue
 entry. Races can still produce an ordinary immutable terminal refusal.
 
+For `--merge-method squash`, readiness and publication use the native squash
+validator and the distinct `squash-head/v1` and `squash/v1` request identities.
+The target receives the exact one-parent commit that CI tested. Restart must
+retain the same method and metadata: a two-parent configuration cannot adopt a
+squash attempt, or vice versa. A previously decided original attempt recovers
+its original outcome even if its bundle has disappeared or the queue has moved.
+
+For `--merge-method rebase`, readiness and publication use the complete-series
+rebase validator and its distinct sealed request. Retained custody binds the
+original upstream, committer, timestamp, replay profile and empty policy, as
+well as the verified series. A merge, squash or differently configured rebase
+watcher cannot adopt that attempt. Terminal recovery retains the original
+method, queue guards and key even after later queue or policy changes.
+
 Each pass lands at most one newly eligible head. Waiting and stale observations
 appear separately from unresolved custody in JSON. The foreground and service
 summaries include `landings_committed`, `landings_refused`,
@@ -165,7 +234,7 @@ configured for automatic landing:
 The refresh principal is a fourth explicit operator role alongside the CI
 writer, check publisher and lander. The operator may deliberately choose the
 same identity for several roles; configuring one role never grants another.
-This profile requires the queue selector, complete two-parent candidate
+This profile requires the queue selector, complete explicit candidate
 configuration, check publication, automatic landing and exact incarnation.
 It remains disabled for ordinary push, tag, source-PR and PR collection watches.
 
@@ -203,8 +272,11 @@ or metadata can select a new intention while the original refusal stays final.
 ### Manual landing of the same tested candidate
 
 The retained event directory contains a ready `landing.bundle` addressed to the
-actual target branch. Use this artifact with `fg queue land-candidate` or the
-authenticated HTTP candidate endpoint to submit the exact tested commit. The
+actual target branch. Use `merge_candidate.method` to choose
+`fg queue land-candidate` for `merge-commit`, `fg queue land-squash` for
+`squash`, or `fg queue land-rebase` for `rebase`. The corresponding authenticated
+HTTP routes are `/land-candidate`, `/land-squash` and `/land-rebase`.
+Each submits the exact tested candidate with this artifact. The
 event records `merge_candidate.landing_bundle` and
 `merge_candidate.landing_bundle_sha256`; `custody_directory_hex` names its
 private directory as exact path bytes. The
@@ -348,6 +420,20 @@ fg serve-http NODE TENANT REPOSITORY 127.0.0.1:8080 \
   --workflow-merge-message 'Test the queue head' \
   --workflow-publish-checks --workflow-principal CHECK_PUBLISHER
 ```
+
+Add `--workflow-merge-method squash` to select explicit squash construction and
+landing in this service; the default remains `merge-commit`. This is operator
+configuration and grants no remote request additional authority.
+
+For complete-series rebase, use `--workflow-merge-method rebase`,
+`--workflow-merge-upstream NATIVE_OID` and the required
+`--workflow-merge-empty stop|drop|keep`. Keep the explicit workflow committer and
+timestamp, remove `--workflow-merge-author` and `--workflow-merge-message`, and
+select only `path` or `exact-renames` as the replay profile. The original
+upstream must match `--workflow-format`. These options require
+`--workflow-merge-queue`; collection and fixed-PR selections cannot enable this
+rebase controller. All replay choices are retained in the same durable custody
+as the foreground watcher.
 
 To enable the same optional landing path in that service, add:
 

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 //! Native authority, index and TreeFS integration; no substitute context reader.
+#[path = "agent_source_context/native_tasks.rs"]
+mod native_tasks;
 #[path = "agent_source_context/ranked.rs"]
 mod ranked;
 #[path = "source_http/support.rs"]

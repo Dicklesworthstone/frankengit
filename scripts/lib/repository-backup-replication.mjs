@@ -5,12 +5,12 @@ import { constants } from 'node:fs';
 import { open, lstat, realpath, link, unlink } from 'node:fs/promises';
 import { join, resolve, isAbsolute, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { BACKUP_LIMITS, backupError, backupLifetime, backupPath, readBackupControl,
+import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, readBackupControl,
   publishBackupControl, exact } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
 import { repositoryBackupCandidates, selectRepositoryBackup } from './repository-backup-selection.mjs';
 import { runApprovedRepositoryBackup } from './repository-backup-native.mjs';
-import { backupLfsSha256, checkBackupLfsArtifact } from './repository-backup-lfs.mjs';
+import { backupLfsReplicaName, backupLfsSha256, checkBackupLfsArtifact } from './repository-backup-lfs.mjs';
 
 const CHUNK = 65536;
 const fields = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
@@ -29,9 +29,30 @@ export function repositoryBackupReplicationCheckpoint(value) {
   return Object.freeze({ approval_sha256: value.approval_sha256, trusted_key_id: value.trusted_key_id });
 }
 
+export function repositoryBackupReplicaCompanion(value, { allowCandidateCompanion = false } = {}) {
+  checkBackupInventoryLimits(value);
+  const fromCandidates = allowCandidateCompanion && value.expectedLfsBytes !== undefined;
+  if (fromCandidates && value.lfsArchive !== undefined) fail('backup_lfs_mixed_sources');
+  if ((fromCandidates || value.lfsArchive !== undefined) !== (value.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
+  let companion;
+  if (fromCandidates || value.lfsArchive !== undefined) {
+    if (value.trustedLocal !== true) fail('backup_explicit_local_operation_required');
+    const fg = backupPath(value.fg);
+    if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
+    companion = { maximumObjects: value.maximumObjects, maximumBlobBytes: value.maximumBlobBytes,
+      ...(fromCandidates ? { expectedLfsBytes: backupDecimal(value.expectedLfsBytes, BigInt(BACKUP_LIMITS.maximumArchiveBytes)) }
+        : { lfsArchive: resolve(backupPath(value.lfsArchive)) }),
+      expectedLfsSha256: backupLfsSha256(value.expectedLfsSha256), fg,
+      verificationInstance: backupDecimal(value.verificationInstance, 9223372036854775807n), trustedLocal: true };
+  } else if (['fg', 'verificationInstance', 'trustedLocal', 'maximumObjects', 'maximumBlobBytes'].some(key => value[key] !== undefined)) {
+    fail('backup_replication_inapplicable_native_option');
+  }
+  return companion;
+}
+
 export function repositoryBackupReplicationOptions(value) {
   const keys = ['candidates', 'trustKey', 'policy', 'destination', 'maximumBytes',
-    'maximumTotalBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
+    'maximumTotalBytes', 'maximumObjects', 'maximumBlobBytes', 'timeoutMs', 'signal', 'onProgress', 'now', 'checkpoint',
     'lfsArchive', 'expectedLfsSha256', 'fg', 'verificationInstance', 'trustedLocal'];
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !keys.includes(key))) fail('backup_invalid_replication_options');
@@ -39,18 +60,7 @@ export function repositoryBackupReplicationOptions(value) {
   const candidates = repositoryBackupCandidates(value.candidates), policy = backupPolicy(value.policy);
   const trustKey = resolve(backupPath(value.trustKey)), destination = resolve(backupPath(value.destination));
   backupPath(trustKey); backupPath(destination);
-  if ((value.lfsArchive !== undefined) !== (value.expectedLfsSha256 !== undefined)) fail('backup_lfs_pair_required');
-  let companion;
-  if (value.lfsArchive !== undefined) {
-    if (value.trustedLocal !== true) fail('backup_explicit_local_operation_required');
-    const fg = backupPath(value.fg);
-    if (!isAbsolute(fg)) fail('backup_absolute_fg_required');
-    companion = { lfsArchive: resolve(backupPath(value.lfsArchive)),
-      expectedLfsSha256: backupLfsSha256(value.expectedLfsSha256), fg,
-      verificationInstance: backupDecimal(value.verificationInstance, 9223372036854775807n), trustedLocal: true };
-  } else if (['fg', 'verificationInstance', 'trustedLocal'].some(key => value[key] !== undefined)) {
-    fail('backup_replication_inapplicable_native_option');
-  }
+  const companion = repositoryBackupReplicaCompanion(value);
   const live = backupLifetime({ maximumBytes: value.maximumBytes, timeoutMs: value.timeoutMs,
     signal: value.signal, onProgress: value.onProgress, now: value.now });
   // Separate the archive size ceiling from all selection/copy/readback payload
@@ -298,7 +308,7 @@ export async function replicateRepositoryBackup(raw) {
     candidate = Object.freeze({ input: join(canonical, `archive-sha256-${artifact.sha256}.fgbackup`),
       approval: join(canonical, `checkpoint-sha256-${digest(envelope)}.approval.json`) });
     if (options.lfsArchive) {
-      lfsPath = join(canonical, `lfs-sha256-${options.expectedLfsSha256}.fglf`);
+      lfsPath = join(canonical, backupLfsReplicaName(options.expectedLfsSha256));
       await checkPairSeparation();
       source = await open(selected.report.selected.input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       handles.add(source); sourceIdentity = await source.stat({ bigint: true }); archiveStat(sourceIdentity, artifact);
@@ -314,6 +324,7 @@ export async function replicateRepositoryBackup(raw) {
       const preflight = await runApprovedRepositoryBackup({ operation: 'verify', fg: options.fg,
         input: selected.report.selected.input, approval: selected.report.selected.approval,
         trustKey: options.trustKey, policy: options.policy, verificationInstance: options.verificationInstance,
+        maximumObjects: options.maximumObjects, maximumBlobBytes: options.maximumBlobBytes,
         trustedLocal: true, lfsArchive: options.lfsArchive, expectedLfsSha256: options.expectedLfsSha256,
         checkpoint: selected.report.checkpoint, maximumBytes: live.maximumBytes,
         timeoutMs: live.remaining(), signal: live.signal,

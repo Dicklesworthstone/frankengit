@@ -1,5 +1,9 @@
 # Native linear rebase preparation
 
+For explicit exact file-move handling in preparation and conflict resolution,
+see [Native rename-aware replay](NATIVE_RENAME_REPLAY.md). Omitted selection
+preserves the existing path merge behavior and response bytes.
+
 `fg rebase prepare` replays the explicit single-parent suffix `(upstream,
 source-tip]`, oldest first, onto an independently selected branch tip. It uses
 the native merge engine and returns an immutable, complete Git bundle. No Git
@@ -151,6 +155,6 @@ the tested source revision and command status. Full workspace, lint, release and
 pinned-Git differential campaigns remain separate gates.
 
 Not implemented by this profile: interactive todo editing, reorder/squash/fixup,
-conflict continuation, merge-topology recreation, rename/copy inference, custom
+conflict continuation, merge-topology recreation, similarity/copy inference, custom
 merge drivers, or automatic native rebase publication. These are explicit gaps,
 not silent approximations.

@@ -365,7 +365,9 @@ async function captureFromSource(repository, numbers, expected, source, schema) 
           comments.push(row); previous = next;
         }
         const next = continuation(reply.link, selected, repositoryId, number, page);
-        if (!next) break;
+        // A full page can arrive without Link while the issue still reports
+        // more comments. Request the next local page under the same budget.
+        if (!next && (reply.value.length < 100 || comments.length === issue.comment_count)) break;
         if (!reply.value.length || comments.length >= issue.comment_count || page >= 100) fail('pagination_count');
         page++;
       } while (true);

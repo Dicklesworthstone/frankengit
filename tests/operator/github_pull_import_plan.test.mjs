@@ -80,3 +80,89 @@ test('native labels are opt-in, canonical and independently bounded during offli
   row.labels = [];
   assert.equal(compileGithubPullImport(capture, optIn).steps.length, 5);
 });
+
+test('live destination targets are explicit, pinned and limited to open PRs', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17], discussions: 0, reviews: 0, inlines: 0 });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const map = { ref: 'refs/heads/main', destination: 'refs/heads/releases/trunk' };
+  const selected = { ...target(), open_targets: [map] };
+  const plan = compileGithubPullImport(capture, selected);
+  assert.deepEqual(plan.existingTargets, [{ ref: map.destination, new_commit: 'b'.repeat(40) }]);
+  assert.equal(plan.refs.length, 3);
+  assert.deepEqual(plan.bootstrapRefs.map(row => row.ref), [9, 17].map(n =>
+    'refs/heads/import/github/pr-' + n + '/head').sort());
+  for (const step of plan.steps.filter(row => row.action === 'open')) {
+    assert.equal(step.fields.target_ref, map.destination);
+    assert.equal(step.fields.target_tip, 'b'.repeat(40));
+    assert.equal(step.fields.source_tip, 'a'.repeat(40));
+  }
+  for (const invalid of [[], [map, map], [{ ...map, destination: 'refs/heads/import' }],
+    [{ ...map, destination: target().namespace + 'pr-9/base' }], [{ ...map, destination: 'refs/tags/release' }]]) {
+    assert.throws(() => githubPullImportSelection({ ...target(), open_targets: invalid }));
+  }
+  const last = capture.pulls[1].pull;
+  last.base.sha = 'e'.repeat(40);
+  assert.throws(() => compileGithubPullImport(capture, selected), /conflicting_open_target_tips/);
+  last.base.ref = 'older';
+  assert.throws(() => compileGithubPullImport(capture, selected), /unmapped_open_target/);
+  last.state = 'closed';
+  last.closed_at = AT;
+  const mixed = compileGithubPullImport(capture, selected);
+  assert.equal(mixed.mapping[1].target_ref, target().namespace + 'pr-17/base');
+  assert.equal(mixed.bootstrapRefs.length, 3);
+  assert.equal(mixed.existingTargets.length, 1);
+});
+
+test('same-repository heads use their native branch while fork, deleted and closed heads stay private', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17], discussions: 0, reviews: 0, inlines: 0 });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const first = capture.pulls[0].pull, second = capture.pulls[1].pull;
+  first.head.repo = { ...capture.source };
+  const selection = { ...target(), open_heads: 'same-repository',
+    open_targets: [{ ref: 'refs/heads/main', destination: 'refs/heads/trunk' }] };
+  const plan = compileGithubPullImport(capture, selection);
+  assert.equal(plan.mapping[0].source_ref, 'refs/heads/topic');
+  assert.equal(plan.mapping[1].source_ref, target().namespace + 'pr-17/head');
+  assert.deepEqual(plan.existingHeads, [{ ref: 'refs/heads/topic', new_commit: first.head.sha }]);
+  assert.deepEqual(plan.bootstrapRefs, [{ ref: plan.mapping[1].source_ref, new_commit: second.head.sha }]);
+  second.head.repo = null;
+  assert.equal(compileGithubPullImport(capture, selection).mapping[1].source_ref, plan.mapping[1].source_ref);
+  second.head.repo = { ...capture.source };
+  second.head.sha = 'd'.repeat(40);
+  assert.throws(() => compileGithubPullImport(capture, selection), /conflicting_open_branch_tips/);
+  second.head.ref = 'trunk';
+  assert.throws(() => compileGithubPullImport(capture, selection));
+  second.head.ref = 'import/github/pr-9/head';
+  assert.throws(() => compileGithubPullImport(capture, selection), /open_head_namespace/);
+  first.state = second.state = 'closed';
+  first.closed_at = second.closed_at = AT;
+  const historical = compileGithubPullImport(capture, selection);
+  assert.equal(historical.bootstrapRefs.length, 4);
+  assert.deepEqual(historical.existingHeads, []);
+});
+
+test('source numbering preserves gaps and uses exact decimal offsets for every native command', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17] });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const { number_start, ...base } = target();
+  const selected = { ...base, numbering: 'source', labels: 'native' };
+  const compiled = compileGithubPullImport(capture, selected);
+  assert.deepEqual(compiled.mapping.map(r => [r.source, r.destination]), [[9, '9'], [17, '17']]);
+  for (const step of compiled.steps) assert.equal(step.number, String(step.source_number));
+  assert.deepEqual(compileGithubPullImport(capture, { ...selected, number_offset: '0' }), compiled);
+
+  const exact = { ...selected, number_offset: '18446744073709551598' };
+  assert.deepEqual(compileGithubPullImport(capture, exact).mapping.map(r => r.destination),
+    ['18446744073709551607', '18446744073709551615']);
+  assert.throws(() => compileGithubPullImport(capture, { ...exact, number_offset: '18446744073709551599' }), /u64/);
+  for (const delta of [{ number_start }, { numbering: 'discard' }, { number_offset: '01' },
+    { number_offset: -1 }, { number_offset: null }]) {
+    assert.throws(() => githubPullImportSelection({ ...selected, ...delta }));
+  }
+  assert.throws(() => githubPullImportSelection({ ...target(), number_offset: '1' }));
+  assert.throws(() => githubPullImportSelection(base));
+
+  // Selection bytes from the consecutive-number format at ae11783.
+  assert.equal(pullHash(Buffer.from(JSON.stringify(githubPullImportSelection(target())))),
+    '4d3243dd71c2f62a1adc9d382546b82a7fa6471371b0d84242997a7e9a28696f');
+});

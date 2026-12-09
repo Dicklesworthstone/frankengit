@@ -199,6 +199,7 @@ fn preflight_capacity(
     journal: &FileCheckJournal,
 ) -> Result<(), CheckDeliveryRefusal> {
     let graph = prepared.plan.graph();
+    let output_values = graph.has_output_values();
     let mut evidence = 4096usize
         .checked_add(
             prepared
@@ -214,6 +215,20 @@ fn preflight_capacity(
             .checked_add(30_000)
             .and_then(|n| job.id.len().checked_mul(6).and_then(|m| n.checked_add(m)))
             .ok_or(CheckDeliveryRefusal::BatchTooLarge)?;
+        if output_values {
+            // The shared output allowance above covers hex payloads, including
+            // separately charged exported copies. Names and fixed array/object
+            // syntax still need a per-entry framing allowance.
+            evidence = evidence
+                .checked_add(512)
+                .and_then(|n| {
+                    job.outputs
+                        .len()
+                        .checked_mul(100)
+                        .and_then(|m| n.checked_add(m))
+                })
+                .ok_or(CheckDeliveryRefusal::BatchTooLarge)?;
+        }
         for step in &job.steps {
             evidence = evidence
                 .checked_add(2048)
@@ -225,6 +240,17 @@ fn preflight_capacity(
                         .and_then(|m| n.checked_add(m))
                 })
                 .ok_or(CheckDeliveryRefusal::BatchTooLarge)?;
+            if let Some(id) = &step.id {
+                evidence = evidence
+                    .checked_add(512)
+                    .and_then(|n| id.len().checked_mul(6).and_then(|m| n.checked_add(m)))
+                    .and_then(|n| {
+                        fgit_schema::workflow::outputs::MAX_OUTPUT_ENTRIES
+                            .checked_mul(100)
+                            .and_then(|m| n.checked_add(m))
+                    })
+                    .ok_or(CheckDeliveryRefusal::BatchTooLarge)?;
+            }
         }
     }
     if evidence > MAX_ATTEMPT_RECEIPT_BYTES {

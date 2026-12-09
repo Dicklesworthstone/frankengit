@@ -14,8 +14,8 @@ const SCOPE = ['tenant_id', 'repository_id', 'repository_incarnation', 'object_f
 const HEADER = ['type', 'schema_version', ...SCOPE, 'source_head', 'snapshot_token'];
 const REFS = ['source_ref', 'source_ref_hex', 'target_ref', 'target_ref_hex'];
 const LABEL_FIELDS = ['labels', 'labels_version', 'labels_actor'];
-const COUNTERS = new Set(['number', 'version', 'pull_request_version', 'policy_epoch', 'labels_version']);
-const FRESHNESS = ['current', 'withdrawn', 'pull_request_unavailable', 'pull_request_closed',
+const COUNTERS = new Set(['number', 'version', 'pull_request_version', 'policy_epoch', 'labels_version', 'dismissal_policy_epoch']);
+const FRESHNESS = ['current', 'withdrawn', 'dismissed', 'pull_request_unavailable', 'pull_request_closed',
   'pull_request_changed', 'source_moved', 'target_moved', 'policy_changed'];
 export class ReviewSnapshotError extends Error {
   constructor(code, status = null) { super(code); this.name = 'ReviewSnapshotError'; this.code = code; this.status = status; }
@@ -167,10 +167,17 @@ function subject(value, selected) {
   reviewOid(value.source_tip, selected.scope.object_format); reviewOid(value.target_tip, selected.scope.object_format);
 }
 function vote(row, selected, pull, epoch) {
-  reviewFields(row, ['reviewer', 'version', 'subject', 'candidate', 'decision', 'reason', 'freshness', 'reviewer_is_opener']);
-  reviewPrincipal(row.reviewer); reviewU64(row.version, 1n); subject(row.subject, selected); reviewText(row.reason, 4096);
-  if (!['approve', 'request-changes', 'withdraw'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
+  const fields = ['reviewer', 'version', 'subject', 'candidate', 'decision', 'reason', 'freshness', 'reviewer_is_opener'];
+  reviewFields(row, [...fields, 'actor', 'dismissal_policy_epoch'], fields);
+  reviewPrincipal(row.reviewer); reviewU64(row.version, 1n); subject(row.subject, selected); reviewText(row.reason, 16384);
+  if (!['approve', 'request-changes', 'withdraw', 'dismiss'].includes(row.decision) || !FRESHNESS.includes(row.freshness) ||
       ![true, false, null].includes(row.reviewer_is_opener)) failReview('invalid_review_vote');
+  if (row.decision === 'dismiss') {
+    reviewPrincipal(row.actor); reviewU64(row.dismissal_policy_epoch, 1n);
+    if (row.freshness !== 'dismissed' || !row.reason.trim()) failReview('invalid_review_dismissal');
+  } else if (row.freshness === 'dismissed' ||
+      (Object.hasOwn(row, 'actor') && row.actor !== row.reviewer) ||
+      (Object.hasOwn(row, 'dismissal_policy_epoch') && row.dismissal_policy_epoch !== null)) failReview('invalid_review_actor');
   if (row.candidate !== null) {
     reviewFields(row.candidate, ['merge_base', 'candidate_commit']);
     for (const key of ['merge_base', 'candidate_commit']) reviewOid(row.candidate[key], selected.scope.object_format);
@@ -178,7 +185,7 @@ function vote(row, selected, pull, epoch) {
   // Check only observable consistency, never reimplement eligibility or infer
   // that a candidate/approval is valid, independent, or authorized to merge.
   if (row.reviewer_is_opener !== (pull.opened_by === null ? null : row.reviewer === pull.opened_by)) failReview('review_opener_conflict');
-  if (row.freshness === 'current' && (row.decision === 'withdraw' || pull.state !== 'open' || pull.data === null ||
+  if (row.freshness === 'current' && (['withdraw', 'dismiss'].includes(row.decision) || pull.state !== 'open' || pull.data === null ||
       row.subject.pull_request_version !== pull.version || row.subject.policy_epoch !== epoch ||
       [...REFS, 'source_tip', 'target_tip'].some(key => row.subject[key] !== pull.data[key]))) failReview('review_current_subject_conflict');
 }

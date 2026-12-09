@@ -23,11 +23,14 @@ pub(super) enum BodyInput<'a> {
 impl BodyInput<'_> {
     /// Returns decoded payload bytes only after the complete HTTP envelope.
     /// The caller still owns RPC finalization and quarantine verification.
-    pub(super) fn consume<C: ReceiveCancellation>(
+    pub(super) fn consume<C: ReceiveCancellation, E>(
         self,
         cancellation: &mut C,
-        mut push: impl FnMut(&[u8], &mut C) -> Result<RpcProgress, RpcError>,
-    ) -> Result<u64, NodeSmartHttpRefusal> {
+        mut push: impl FnMut(&[u8], &mut C) -> Result<RpcProgress, E>,
+    ) -> Result<u64, NodeSmartHttpRefusal>
+    where
+        NodeSmartHttpRefusal: From<E>,
+    {
         checkpoint(cancellation)?;
         match self {
             Self::Slice(bytes) => {
@@ -196,7 +199,9 @@ mod tests {
             0
         );
         let result = BodyInput::Reader(&mut NoRead)
-            .consume(&mut || false, |_, _| panic!("cancelled before parser work"));
+            .consume(&mut || false, |_, _| -> Result<_, RpcError> {
+                panic!("cancelled before parser work")
+            });
         assert!(matches!(result, Err(NodeSmartHttpRefusal::Rpc(error))
             if matches!(*error, RpcError::Cancelled)));
         // The same guarantee after a non-empty complete body: another read

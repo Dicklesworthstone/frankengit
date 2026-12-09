@@ -4,10 +4,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io::Write;
-use std::pin::{Pin, pin};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use fgit_git_object::ObjectType;
@@ -149,20 +147,6 @@ impl Stop {
     }
 }
 
-/// Consume each completed tick once. A replacement may already be ready when
-/// first polled, so do not poll it here and discard that completion. Wake the
-/// owner to register or consume the replacement on its next bounded poll.
-pub(super) fn rearm_stop_tick<T: Future<Output = ()>>(
-    mut tick: Pin<&mut T>,
-    context: &mut Context<'_>,
-    next: impl FnOnce() -> T,
-) {
-    if tick.as_mut().poll(context).is_ready() {
-        tick.set(next());
-        context.waker().wake_by_ref();
-    }
-}
-
 /// Poll the same owned operation through cancellation and completion. The
 /// timer also wakes this driver when the authority operation is pending and a
 /// caller stop has no waker of its own. No task or authority work is detached.
@@ -171,7 +155,7 @@ pub(super) async fn drain_materialization<F: Future>(
     materialization: F,
     started: Instant,
     timeout: Duration,
-    mut observe_stop: impl FnMut(),
+    observe_stop: impl FnMut(),
 ) -> F::Output {
     const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
     let next_tick = || {
@@ -182,19 +166,8 @@ pub(super) async fn drain_materialization<F: Future>(
             remaining.min(STOP_POLL_INTERVAL)
         }
     };
-    let mut materialization = pin!(materialization);
-    let mut tick = pin!(asupersync::time::sleep(node.runtime().now(), next_tick()));
-    poll_fn(|context| {
-        observe_stop();
-        if let Poll::Ready(result) = materialization.as_mut().poll(context) {
-            return Poll::Ready(result);
-        }
-        rearm_stop_tick(tick.as_mut(), context, || {
-            asupersync::time::sleep(node.runtime().now(), next_tick())
-        });
-        Poll::Pending
-    })
-    .await
+    crate::request_drain::drain_with_checkpoints(node, materialization, next_tick, observe_stop)
+        .await
 }
 
 /// Applies the selected-payload ceiling during graph discovery. Blob kind and

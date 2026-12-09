@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { listenForFetch } from '../fetch-peer.mjs';
 
 export const tenant = '11'.repeat(16), repository = '22'.repeat(16), principal = '33'.repeat(16);
-export const incarnation = '44'.repeat(16), token = 'ab'.repeat(32);
+export const incarnation = '44'.repeat(16), token = 'ab'.repeat(32), outcomeToken = 'cd'.repeat(32);
 export const versionField = kind => ({ issue: 'issue_version', discussion: 'discussion_version', pull_request: 'activity_version' })[kind];
 const clone = value => structuredClone(value);
 const initialRows = kind => [
@@ -43,9 +43,11 @@ export async function fixture(t) {
       const url = new URL(req.url, 'http://localhost'), key = req.headers['idempotency-key'];
       f.calls.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, key,
         authorization: req.headers.authorization, userAgent: req.headers['user-agent'] });
-      if (req.headers.authorization !== `Bearer ${token}` || f.mode === 'unauthorized') return respond(401, {});
+      const outcomeReader = req.headers.authorization === `Bearer ${outcomeToken}` && url.pathname === '/repo/api/v1/outcomes';
+      if ((!outcomeReader && req.headers.authorization !== `Bearer ${token}`) || f.mode === 'unauthorized') return respond(401, {});
       if (f.mode === 'redirect') { res.writeHead(307, { Location: '/leak' }); return res.end(); }
       if (url.pathname === '/repo/api/v1/outcomes') {
+        if (f.mode === 'separate-grants' && !outcomeReader) return respond(403, {});
         const decision = f.decisions.get(key), state = decision?.outcome ?? 'key_not_observed';
         return respond(200, { type: 'transaction_outcome', ...common(), selector: 'transaction', command_index: null,
           read_only: true, request_reexecuted: false, absence_proves_non_commit: false, session_completeness_established: false,

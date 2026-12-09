@@ -15,6 +15,13 @@ requires the original complete PR metadata and exact observations.
 an explicit single-parent candidate with `--method squash`. The matching
 `fg queue land-candidate` and `fg queue land-squash` commands validate their
 respective parent shapes and publish the same atomic queue/PR/ref transition.
+`fg queue land-rebase` publishes an independently prepared and reviewed complete
+linear rebase series through that same queue-head protocol. It uses the existing
+PR rebase preparation, inspection, review and candidate workflow commands.
+The native `prepare_queue_head_rebase_bundle_in` and
+`prepare_queue_head_rebase_bundle_with_profile_in` APIs additionally bind
+preparation to the exact idle queue version and first PR at one authenticated
+authority head.
 All landing profiles handle one exact queue head. A [queue workflow watcher](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md)
 can select the current head, prepare its real candidate, execute it on a fixed
 CI branch and publish exact checks. With single-head automatic landing explicitly
@@ -34,13 +41,28 @@ authentication and protected-ref rules.
 Every command requires `--trusted-local`. The operator supplies the principal
 for writes; this is the existing explicit operator-asserted authentication
 profile, not a remote credential or an agent capability. Authenticated remote
-membership management, fast-forward landing, two-parent candidate landing and
-squash candidate landing are available through the separately scoped
-[HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land either
-candidate method through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
+membership management, fast-forward landing, two-parent, squash and complete
+rebase candidate landing are available through the separately scoped
+[HTTP queue API](NATIVE_HTTP_QUEUES.md). MCP clients can prepare and land
+two-parent or squash candidates, and land independently prepared rebase series,
+through the [exact queue-head tools](MCP_QUEUE_CANDIDATES.md).
 Each candidate endpoint
 accepts an exact prepared bundle with the queue/PR/ref/policy observations;
 HTTP publication does not construct or refresh that candidate implicitly.
+Queue-head rebase publication is available through the trusted-local CLI,
+native node API, authenticated HTTP and the independently granted
+`frankengit_queue_land_rebase` MCP tool. The trusted queue workflow watcher can
+also prepare, execute, report checks and automatically land a complete rebase
+series using explicit `--merge-method rebase`, `--merge-upstream`,
+`--merge-committer`, `--merge-timestamp` and `--merge-empty` configuration.
+Its fixed upstream is reused across queue heads and must remain an ancestor of
+the selected source and target; conflicts, unsupported merge topology and an
+entirely dropped series stop before CI publication. It inspects every rewritten
+commit before CI intake and retains the original native bundle, commit parents
+and metadata digests through recovery. See the
+[queue watcher configuration](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md) for explicit
+CI/check/landing/refresh principals and the supported path/exact-rename profiles.
+Standalone MCP callers retain the exact queue-head guards separately.
 
 Writes also require the repository's exact incarnation, an original client
 idempotency key, the queue number, its target branch and expected queue version.
@@ -61,8 +83,8 @@ other intended branch rules and administrators when replacing the policy; see
 Ordinary receive, imports, branch changes, workspace/rebase publication and
 ordinary PR merges cannot supply queue authority. Only a validated canonical
 queue landing at the selected repository basis can satisfy the requirement.
-The `land`, `land-candidate` and explicit `land-squash` paths can qualify.
-All three have authenticated HTTP counterparts. Any native queue targeting that exact branch can qualify, but only
+The `land`, `land-candidate`, explicit `land-squash` and `land-rebase` paths can
+qualify, and each has an authenticated HTTP counterpart. Any native queue targeting that exact branch can qualify, but only
 its current head may land. Queue membership, a synthetic-looking event batch,
 a successful local workflow journal or a caller-supplied receipt is insufficient.
 
@@ -459,8 +481,114 @@ HTTP preparation accepts `method=squash` and returns the exact
 `method: "squash"` and returns `frankengit_queue_land_squash`. Both use the
 existing independent queue-landing grant and the same native command. Retain
 the returned route/tool with the original guards and key for outcome recovery.
-Automatic queue watchers and multi-PR prefix preparation retain their existing
-merge-commit method; this explicit single-head path does not change their policy.
+Automatic queue watchers also accept explicit squash through preparation, CI,
+readiness, landing and original-outcome recovery; see the
+[queue workflow guide](NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md). Their default remains
+merge-commit. Multi-PR prefix preparation retains its merge-commit method.
+
+## Prepare and land a complete rebased series
+
+An exact queue-head PR can retain its individual commits while landing on a
+queue-required target. First inspect the queue, current open PR, policy epoch
+and both live branch tips. If the PR still records an older target after the
+previous head landed, complete the explicit refresh described above and use its
+new PR version.
+
+Supply the queue number, version and repository incarnation during preparation.
+The node checks that the PR is first in the idle queue and reads the PR, refs
+and policy at the same snapshot. A later reorder requires a fresh observation.
+Inspect the returned series with the ordinary PR rebase command.
+
+```bash
+fg pr prepare-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
+  --trusted-local --profile path-v1 --expected-version "$PR_VERSION" \
+  --queue "$QUEUE" --expected-queue-version "$QUEUE_VERSION" --expected-incarnation "$INCARNATION" \
+  --source-ref "$SOURCE_REF" --expected-source "$SOURCE_COMMIT" \
+  --target-ref "$TARGET_REF" --expected-target "$TARGET_COMMIT" \
+  --policy-epoch "$POLICY_EPOCH" --upstream "$MERGE_BASE" \
+  --committer 'Queue integrator <queue@example.invalid>' --timestamp "$TIMESTAMP" \
+  --empty stop
+
+fg pr inspect-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$PR" queue-rebase.bundle \
+  --trusted-local --expected-version "$PR_VERSION" \
+  --source-ref "$SOURCE_REF" --expected-source "$SOURCE_COMMIT" \
+  --target-ref "$TARGET_REF" --expected-target "$TARGET_COMMIT" \
+  --policy-epoch "$POLICY_EPOCH" --upstream "$MERGE_BASE" \
+  --candidate "$CANDIDATE_COMMIT"
+```
+
+Use the complete candidate returned by preparation and inspection. Apply any
+required exact-candidate approval with `fg pr review --method rebase`. Required
+checks use [rebase-candidate workflow execution](TRUSTED_REBASE_WORKFLOW.md):
+`fg workflow run-rebase-candidate` validates the complete series, and
+`fg workflow publish-candidate --method rebase` publishes its retained check
+evidence. A source-head check, local execution result without canonical
+publication or approval of another candidate does not satisfy these guards.
+
+Land the inspected series with its fixed method and the exact queue predecessor:
+
+```bash
+fg queue land-rebase "$STORAGE" "$TENANT" "$REPOSITORY" "$QUEUE" \
+  --trusted-local --principal "$PRINCIPAL" \
+  --expected-incarnation "$INCARNATION" --idempotency-key "$ORIGINAL_LANDING_KEY" \
+  --expected-version "$QUEUE_VERSION" --expected-policy-epoch "$POLICY_EPOCH" \
+  --pull-request "$PR" --expected-pull-version "$PR_VERSION" \
+  --source-ref "$SOURCE_REF" --target-ref "$TARGET_REF" \
+  --expected-source-tip "$SOURCE_COMMIT" --expected-target-tip "$TARGET_COMMIT" \
+  --merge-base "$MERGE_BASE" --expected-commit "$CANDIDATE_COMMIT" \
+  --bundle queue-rebase.bundle
+```
+
+Native admission independently validates the original source ancestry and every
+rewritten commit, its parent and complete object closure. The final candidate
+ID binds the ordered parent chain. The union of intermediate path changes
+selects applicable review rules even when a later commit removes a changed
+path. The existing bounded linear-series rules and exact candidate checks apply
+unchanged. The original source branch retains its original commits.
+
+The command seals `rebase-head/v1` and `rebase/v1` together with the native
+coordinates, queue and PR predecessors, policy epoch and authenticated
+principal. There is no method selector or implicit fallback. Changing the
+candidate, method or guards under an already registered key refuses. Success
+publishes the existing `BatchFormed`, `MergeCommittedNative` and `BatchLanded`
+events in one authority decision: only the target ref moves, the PR advances
+once and the queue advances twice.
+
+Retain the original command and key for recovery. An identical decided
+`land-rebase` retry may explicitly omit `--bundle`; it recovers the original
+terminal result before new-work quota, bundle intake or today's queue, PR and
+branch guards. This also works after restart or after the queue has advanced.
+A first attempt without a valid bundle cannot publish. A supplied bundle path
+must remain readable, so omit the flag when recovering after discarding the
+file. A prior refusal remains that refusal after a later approval or policy
+change; resolve it before starting a deliberate new operation.
+
+Native callers use `QueueRebaseLandingCommand` with
+`OneNode::receive_queue_rebase_bundle_in`. The additive
+`inspect_queue_head_rebase_in` observes current complete landing readiness
+without sealing a key or publishing a refusal; like other candidate readiness
+APIs, it requires candidate objects already available to the projection.
+Readiness does not recover an earlier outcome or grant future publication
+permission. The actual landing rechecks queue-head selection, all current
+protection and the complete series against each selected authority basis.
+
+Remote clients can submit the same complete series to
+`POST /api/v1/queues/{number}/land-rebase` with an independently granted
+`queues-land` credential, enabled queue landings and a target ref write ceiling.
+The closed multipart command uses the original queue/PR/ref/policy coordinates,
+`merge_base` and final `expected_commit`; the route fixes the method to rebase.
+Use the existing PR HTTP rebase preparation, inspection and `method=rebase`
+review flow before landing. A known-terminal retry may omit or empty the bundle
+under the original command and key; current gateway credentials and target
+ceilings remain enforced before native recovery. See
+[complete rebased-series HTTP landing](NATIVE_HTTP_QUEUES.md#complete-rebased-series-landing).
+
+For operator-bound MCP clients, `frankengit_queue_land_rebase` uses the existing
+`--allow-queue-landings` grant and a complete inline bundle of at most 24 KiB.
+The [MCP rebase handoff](MCP_QUEUE_CANDIDATES.md#land-a-complete-rebase-series)
+maps the existing PR preparation and review artifact to the exact queue-head
+command. The tool fixes the method to rebase and preserves the original key and
+all guards when recovering a terminal outcome without another upload.
 
 ## Retry and recovery
 

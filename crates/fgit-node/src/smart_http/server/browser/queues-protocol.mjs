@@ -5,16 +5,18 @@ import { binding, copy, fail, form, format, hex, integer, keys, oid, opaque, pin
 
 export const MAX_QUEUE_ENTRIES = 1024;
 export const COMMAND_LIMIT = 64 * 1024;
+export const REFRESH_RECEIPT_LIMIT = 512 * 1024; // Full PR body with JSON control-character escaping.
 export const RECEIPT_LIMIT = 256 * 1024;
 export const CANDIDATE_RECEIPT_LIMIT = 24 * 1024 * 1024;
 const SCOPE_FIELDS = ['schema_version', 'tenant_id', 'repository_id', 'repository_incarnation', 'object_format'];
 const READ_FIELDS = [...SCOPE_FIELDS, 'source_head', 'snapshot_token'];
 const REASONS = ['withdrawn', 'conflict', 'check-failed', 'base-moved', 'evicted', 'admin-override'];
-export const isQueueCandidate = action => action === 'land-candidate' || action === 'land-squash';
+export const isQueueCandidate = action => ['land-candidate', 'land-squash', 'land-rebase'].includes(action);
 export function queueCandidateAction(method) {
   if (method === 'merge-commit') return 'land-candidate';
   if (method === 'squash') return 'land-squash';
-  fail('Choose merge-commit or squash for a queue candidate.');
+  if (method === 'rebase') return 'land-rebase';
+  fail('Choose merge-commit, squash or rebase for a queue candidate.');
 }
 export function queueInteger(value, name, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
   integer(value, name, minimum, maximum);
@@ -108,24 +110,32 @@ export function normalizeQueueFields(action, fields, algorithm) {
   const landing = action === 'land' || isQueueCandidate(action);
   const common = ['expected_version', 'target_ref', 'target_ref_hex'];
   const candidate = ['pull_request', 'expected_pull_request_version', 'source_ref', 'source_ref_hex', 'expected_source_tip', 'expected_target_tip'];
-  const extra = ({ enqueue: [...candidate, 'priority'], dequeue: ['pull_request', 'reason'], reorder: ['entry'], land: [...candidate, 'expected_policy_epoch'],
+  const refresh = action === 'refresh';
+  const extra = ({ refresh: [...candidate, 'expected_policy_epoch', 'expected_recorded_target_tip', 'title', 'body'], enqueue: [...candidate, 'priority'], dequeue: ['pull_request', 'reason'], reorder: ['entry'], land: [...candidate, 'expected_policy_epoch'],
     'land-candidate': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'],
-    'land-squash': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'] })[action];
+    'land-squash': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'],
+    'land-rebase': [...candidate, 'expected_policy_epoch', 'merge_base', 'expected_commit'] })[action];
   if (!extra) fail('Unsupported queue action.');
   keys(fields, [...common, ...extra]); format(algorithm);
   const normalized = { expected_version: queueInteger(fields.expected_version, 'expected queue version', action === 'enqueue' ? 0 : 1,
-    Number.MAX_SAFE_INTEGER - (landing ? 2 : 1)), target_ref_hex: branchField(fields, 'target_ref') };
-  if (action === 'enqueue' || landing) {
+    Number.MAX_SAFE_INTEGER - (landing ? 2 : refresh ? 0 : 1)), target_ref_hex: branchField(fields, 'target_ref') };
+  if (action === 'enqueue' || landing || refresh) {
     Object.assign(normalized, { pull_request: queueInteger(fields.pull_request, 'PR number', 1),
       expected_pull_request_version: queueInteger(fields.expected_pull_request_version, 'expected PR version', 1,
-        Number.MAX_SAFE_INTEGER - (landing ? 1 : 0)),
+        Number.MAX_SAFE_INTEGER - (landing || refresh ? 1 : 0)),
       source_ref_hex: branchField(fields, 'source_ref'), expected_source_tip: oid(fields.expected_source_tip, algorithm),
       expected_target_tip: oid(fields.expected_target_tip, algorithm) });
     if (normalized.source_ref_hex === normalized.target_ref_hex) fail('Queue source and target branches must differ.');
     if (action === 'enqueue') normalized.priority = queueInteger(fields.priority === undefined ? 0 : fields.priority, 'priority', 0, 0xffffffff);
     else {
       normalized.expected_policy_epoch = queueInteger(fields.expected_policy_epoch, 'policy epoch', 1);
-      if (normalized.expected_source_tip === normalized.expected_target_tip) fail('Landing requires distinct source and target tips.');
+      if (refresh) {
+        normalized.expected_recorded_target_tip = oid(fields.expected_recorded_target_tip, algorithm);
+        if (normalized.expected_recorded_target_tip === normalized.expected_target_tip) fail('The PR already records the selected target commit.');
+        normalized.title = text(fields.title, 256, 'original PR title', true);
+        normalized.body = text(fields.body, 64 * 1024, 'original PR body');
+      }
+      if (landing && normalized.expected_source_tip === normalized.expected_target_tip) fail('Landing requires distinct source and target tips.');
       if (isQueueCandidate(action)) {
         normalized.merge_base = oid(fields.merge_base, algorithm); normalized.expected_commit = oid(fields.expected_commit, algorithm);
         if ([normalized.merge_base, normalized.expected_source_tip, normalized.expected_target_tip].includes(normalized.expected_commit)) fail('A queue merge candidate must be a distinct new commit.');
@@ -152,7 +162,7 @@ export function queueMutationRequest(number, action, fields, scope) {
   queueInteger(number, 'queue number', 1);
   const command = queueCommand(action, fields, scope), normalized = normalizeQueueFields(action, fields, scope.format);
   const body = form(command), bytes = utf8.encode(body);
-  if (bytes.length > COMMAND_LIMIT) fail('Queue command exceeds 64 KiB.');
+  if (action !== 'refresh' && bytes.length > COMMAND_LIMIT) fail('Queue command exceeds 64 KiB.');
   return { number, action, fields: normalized, command, path: `queues/${number}/${action}`, body, bytes,
     contentType: 'application/x-www-form-urlencoded' };
 }
@@ -167,16 +177,17 @@ export async function queueRequestKey(root, fingerprint, scope, number, action, 
 function sameAction(reply, pending) {
   const { action, fields: f, scope } = pending, proposed = reply.proposed_action;
   const base = ['name'];
-  if (action === 'enqueue' || action === 'land' || isQueueCandidate(action)) {
+  if (action === 'enqueue' || action === 'refresh' || action === 'land' || isQueueCandidate(action)) {
     closed(proposed, [...base, 'pull_request', 'expected_pull_request_version', 'source_ref', 'source_ref_hex', 'expected_source_tip', 'expected_target_tip',
-      ...(action === 'enqueue' ? ['priority'] : ['method', 'expected_policy_epoch']),
+      ...(action === 'enqueue' ? ['priority'] : action === 'refresh' ? ['expected_recorded_target_tip', 'expected_policy_epoch'] : ['method', 'expected_policy_epoch']),
       ...(isQueueCandidate(action) ? ['merge_base', 'expected_commit'] : [])]);
     if (proposed.pull_request !== f.pull_request || proposed.expected_pull_request_version !== f.expected_pull_request_version ||
         queueReference(proposed, 'source_ref') !== f.source_ref_hex || oid(proposed.expected_source_tip, scope.format) !== f.expected_source_tip ||
         oid(proposed.expected_target_tip, scope.format) !== f.expected_target_tip) fail('Queue publication changed the exact PR or tips.');
+    if (action === 'refresh' && oid(proposed.expected_recorded_target_tip, scope.format) !== f.expected_recorded_target_tip) fail('Queue refresh changed the original target tip.');
     if (action === 'enqueue') queueInteger(proposed.priority, 'returned queue priority', 0, 0xffffffff);
-    const method = action === 'land-squash' ? 'squash' : action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only';
-    if (action === 'enqueue' ? proposed.priority !== f.priority : proposed.method !== method || proposed.expected_policy_epoch !== f.expected_policy_epoch) fail('Queue publication changed priority, method or policy.');
+    const method = action === 'land-rebase' ? 'rebase' : action === 'land-squash' ? 'squash' : action === 'land-candidate' ? 'merge-commit' : 'fast-forward-only';
+    if (action === 'enqueue' ? proposed.priority !== f.priority : (action !== 'refresh' && proposed.method !== method) || proposed.expected_policy_epoch !== f.expected_policy_epoch) fail('Queue publication changed priority, method or policy.');
     if (isQueueCandidate(action) && (oid(proposed.merge_base, scope.format) !== f.merge_base || oid(proposed.expected_commit, scope.format) !== f.expected_commit)) fail('Queue publication changed the inspected candidate.');
   } else if (action === 'dequeue') {
     closed(proposed, [...base, 'pull_request', 'reason']);
@@ -190,7 +201,7 @@ function sameAction(reply, pending) {
 export function queuePublication(reply, pending, status) {
   closed(reply, ['type', ...SCOPE_FIELDS, 'principal_id', 'number', 'target_ref', 'target_ref_hex', 'expected_version', 'proposed_action',
     'tx_id', 'decision_sequence', 'outcome', 'committed', 'repository_commit_id', 'refusal_record_id', 'refusal_code',
-    'refs_changed', 'delivery_acknowledged', 'historical_outcome', 'complete']);
+    'refs_changed', 'delivery_acknowledged', 'historical_outcome', 'complete', ...(pending.action === 'refresh' ? ['queue_changed', 'pull_request_changed'] : [])]);
   binding(reply, pending.scope); queueScope(pending.scope); principal(reply.principal_id); opaque(reply.tx_id);
   queueInteger(reply.decision_sequence, 'decision sequence', 1);
   queueInteger(reply.expected_version, 'returned expected queue version');
@@ -199,6 +210,7 @@ export function queuePublication(reply, pending, status) {
       reply.delivery_acknowledged !== null || !['committed', 'refused'].includes(reply.outcome) ||
       reply.committed !== (reply.outcome === 'committed') || status !== (reply.committed ? 200 : 409) ||
       reply.refs_changed !== ((pending.action === 'land' || isQueueCandidate(pending.action)) && reply.committed)) fail('Response is not the matching canonical queue decision.');
+  if (pending.action === 'refresh' && (reply.queue_changed !== false || reply.pull_request_changed !== reply.committed)) fail('Invalid queue refresh effects.');
   sameAction(reply, pending);
   if (pending.observedTx !== null && pending.observedTx !== reply.tx_id) fail('Queue transaction identity changed.');
   if (pending.observedPrincipal !== null && pending.observedPrincipal !== reply.principal_id) fail('Queue recovery principal changed.');

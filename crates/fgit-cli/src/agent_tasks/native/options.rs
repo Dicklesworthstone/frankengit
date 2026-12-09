@@ -47,6 +47,7 @@ pub(super) enum Action {
         approval: Digest,
         request_file: PathBuf,
         receiver_run: Option<(PathBuf, [u8; 32])>,
+        context_spec: Option<PathBuf>,
     },
     Transfer {
         source: OriginalRequest,
@@ -60,6 +61,7 @@ pub(super) enum Action {
         expected_envelope: [u8; 32],
         expected: Option<NativeTaskPosition>,
     },
+    Context(OriginalRequest),
     Claim(OriginalRequest),
     RecoverClaim(OriginalRequest),
     PreparePatch {
@@ -110,6 +112,7 @@ impl Action {
             Self::PrepareClaim { .. } => "prepare-claim",
             Self::Transfer { .. } => "transfer",
             Self::RecoverTransfer { .. } => "recover-transfer",
+            Self::Context(_) => "context",
             Self::Claim(_) => "claim",
             Self::RecoverClaim(_) => "recover-claim",
             Self::PreparePatch { .. } => "prepare-patch",
@@ -278,6 +281,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                                 .into(),
                         );
                     }
+                    if flags.contains_key("--context-spec") {
+                        return Err(
+                            "prepare-claim does not support --context-spec together with --receiver-run-file"
+                                .into(),
+                        );
+                    }
                     Some((
                         absolute(path, "receiver run file")?,
                         commitment(expected_run)?,
@@ -320,6 +329,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 ),
                 request_file: absolute(required("--request-file")?, "request file")?,
                 receiver_run,
+                context_spec: flags
+                    .get("--context-spec")
+                    .map(|path| absolute(path, "context specification"))
+                    .transpose()?,
             }
         }
         "transfer" => {
@@ -347,6 +360,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             expected_envelope: commitment(required("--expected-envelope")?)?,
             expected: anchor(&flags)?,
         },
+        "context" => Action::Context(original()?),
         "claim" => Action::Claim(original()?),
         "recover-claim" => Action::RecoverClaim(original()?),
         "prepare-patch" => Action::PreparePatch {
@@ -448,6 +462,7 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--request-file",
             "--receiver-run-file",
             "--expected-run",
+            "--context-spec",
         ]),
         "transfer" => Ok(&[
             "--request-file",
@@ -466,7 +481,7 @@ fn specific(operation: &str) -> Result<&'static [&'static str], String> {
             "--expected-tail-bytes",
             "--expected-tail-digest",
         ]),
-        "claim" | "recover-claim" => {
+        "context" | "claim" | "recover-claim" => {
             Ok(&["--request-file", "--expected-request", "--expected-run"])
         }
         "prepare-patch" => Ok(&[

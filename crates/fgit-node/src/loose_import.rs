@@ -54,9 +54,9 @@ use fgit_git_object::{
     AcceptanceProfile, InflateLimits, LooseObjectDecodeError, ObjectError, ParseLimits,
 };
 use fgit_pack::{
-    Deadline, IdxV2, NativeChecksumVerifier, PackError, PackLimits, ParsedDeltaBase,
-    ResolutionBudget, StreamPackEntry, StreamPackError, apply_delta_to_charged_base_with_budget,
-    object_type_from_base_entry, parse_pack_header, read_streamed_pack, validate_idx_pack_count,
+    Deadline, NativeChecksumVerifier, PackError, PackLimits, ParsedDeltaBase, ResolutionBudget,
+    StreamPackEntry, StreamPackError, apply_delta_to_charged_base_with_budget,
+    object_type_from_base_entry, parse_pack_header, read_streamed_pack,
     verify_native_object_structure,
 };
 use fgit_types::{GitHashAlgorithm, GitOid, MAX_REF_NAME_LEN, RefName, TypeRefusal};
@@ -110,6 +110,7 @@ pub fn preflight_import_metadata(
 /// still only a candidate: publishing it requires the sealed import path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedLooseGitImport {
+    pruned: BTreeSet<RefName>,
     refs: CanonicalRefState,
     closure: PermittedObjectClosure,
     object_count: usize,
@@ -290,11 +291,15 @@ impl OneNode {
         } else {
             max_refs
         };
-        let source_refs = layout.read_refs(self.object_format, source_ref_limit, control)?;
-        let head_target = layout.read_head(control)?;
-        let (refs, roots) = if let Some(mappings) = mappings {
+        let snapshot = layout.read_snapshot(self.object_format, source_ref_limit, control)?;
+        if mappings.is_none() && matches!(snapshot.head, layout::SourceHead::Detached(_)) {
+            return Err(LooseGitImportRefusal::HeadNotSymbolic(Box::new(
+                layout.git_directory().join("HEAD"),
+            )));
+        }
+        let (refs, roots, pruned) = if let Some(mappings) = mappings {
             let selection = fetch::select_with_policy(
-                &source_refs,
+                |name| snapshot.lookup(name),
                 mappings,
                 self.object_format,
                 max_refs,
@@ -302,9 +307,10 @@ impl OneNode {
                 &mut || control.is_live(),
             );
             let selection = control.after(selection, fetch_refusal)?;
-            (selection.refs, selection.roots)
+            (selection.refs, selection.roots, selection.pruned)
         } else {
-            let roots = source_refs
+            let roots = snapshot
+                .refs
                 .iter()
                 .map(|(name, id)| {
                     (
@@ -313,8 +319,11 @@ impl OneNode {
                     )
                 })
                 .collect();
-            (source_refs.clone(), roots)
+            (snapshot.refs.clone(), roots, BTreeSet::new())
         };
+        if !pruned.is_empty() {
+            layout.check_prune_storage(control)?;
+        }
         let mut spool = spool::Spool::create(self.storage_root(), maximum_bytes, control)?;
         let validated = graph::validate_typed_with_custody(
             roots,
@@ -338,7 +347,9 @@ impl OneNode {
         // must finish before either deferred or standalone placement begins.
         if let Some(mappings) = mappings {
             let proof = fetch::require_updates(
-                mappings,
+                mappings
+                    .iter()
+                    .filter(|mapping| !pruned.contains(&mapping.destination)),
                 &refs,
                 &parse_limits(self.object_format, self.max_object_bytes),
                 fetch::MAX_ANCESTRY_WORK,
@@ -358,17 +369,16 @@ impl OneNode {
                 fetch::AncestryFailure::Source(error) => error,
             })?;
         }
-        let source_refs = CanonicalRefState::new_with_head_target(source_refs, head_target.clone())
-            .map_err(|_| {
-                LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
-                    layout.git_directory().to_path_buf(),
-                ))
-            })?;
-        let refs = CanonicalRefState::new_with_head_target(refs, head_target).map_err(|_| {
-            LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
-                layout.git_directory().to_path_buf(),
-            ))
-        })?;
+        let refs = match &snapshot.head {
+            layout::SourceHead::Branch(target) => {
+                CanonicalRefState::new_with_head_target(refs, target.clone()).map_err(|_| {
+                    LooseGitImportRefusal::HeadTargetNotBranch(Box::new(
+                        layout.git_directory().join("HEAD"),
+                    ))
+                })?
+            }
+            layout::SourceHead::Detached(_) => CanonicalRefState::new(refs),
+        };
         let mut closure = BTreeSet::new();
         for identity in validated.objects.keys() {
             control.checkpoint()?;
@@ -393,7 +403,10 @@ impl OneNode {
         // Indirection is local input, never authority. Detect a changed
         // gitfile/commondir or selected worktree refs before installing any
         // objects; all subsequent bytes come from the verified private spool.
-        layout.revalidate(self.object_format, source_ref_limit, &source_refs, control)?;
+        layout.revalidate(self.object_format, source_ref_limit, &snapshot, control)?;
+        if !pruned.is_empty() {
+            layout.check_prune_storage(control)?;
+        }
         // All required local edges and object bodies have now verified. The
         // standalone API places immutable names; durable import retains only
         // private synced batches until admission prepares its first commit.
@@ -446,6 +459,7 @@ impl OneNode {
             }
         }
         Ok(StagedLooseGitImport {
+            pruned,
             refs,
             object_count: closure.len(),
             closure: PermittedObjectClosure::new(closure),

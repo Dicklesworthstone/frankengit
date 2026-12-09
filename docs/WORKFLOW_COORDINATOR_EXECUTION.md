@@ -9,6 +9,8 @@ service, a durable coordinator journal, or canonical forge publication.
 `coordinator-command-only-v1`. `execute_job` uses the existing input-capsule and
 runner control-plane boundary. It accepts one exactly representable argv
 command per job; it does not approximate scripts or multi-step workflows.
+Typed result/output comparisons in any job or step refuse during this whole
+graph preflight, before a run, reservation, or check fact is created.
 
 The command-only path requests process isolation and denied egress for each
 job. A cooperative host selected via `ProcessSubstrate` returns the
@@ -37,9 +39,11 @@ OS isolation boundary. The supplied predicate must include request cancellation
 and any required current-source/current-policy checks.
 
 Execution is serial and follows the compiled dependency order. Each job opens
-one scope; its steps share that workspace, with exact script bytes and
-`success()`, `failure()`, and `always()` step predicates. Ordinary failure stays
-failed after diagnostic steps. Dependent jobs do not start before cleanup.
+one scope; its steps share that workspace, with exact script bytes, status gates,
+and [bounded result/output comparisons](NATIVE_WORKFLOW_CONDITIONS.md). Both
+coordinator eligibility and workflow execution use the same condition evaluator
+and successful settled dependency exports. Ordinary failure stays failed after
+diagnostic steps. Dependent jobs do not start before cleanup.
 One run-wide output budget and deadline cover every job, rather than resetting
 at job boundaries. `WorkflowExecutor::observe_job` is called once per normalized
 job result, after cleanup or a no-execution skip/refusal, before the next job.

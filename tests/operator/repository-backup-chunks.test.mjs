@@ -6,7 +6,8 @@ import { mkdtemp, writeFile, readFile, rm, readdir, access, chmod, symlink, link
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { catalogRepositoryBackupChunks, reconstructRepositoryBackup, BACKUP_CHUNK_BYTES as CHUNK,
+import { runLfsChunkCommand } from '../../scripts/repair_repository_backup_lfs.mjs';
+import { catalogRepositoryBackupChunks, catalogRepositoryBackupLfsChunks, reconstructRepositoryBackupLfs, reconstructRepositoryBackup, BACKUP_CHUNK_BYTES as CHUNK,
   MAX_BACKUP_CHUNK_CATALOG_BYTES } from '../../scripts/lib/repository-backup-chunks.mjs';
 import { signRepositoryBackupFile, authenticateRepositoryBackupFile } from '../../scripts/lib/repository-backup-approval.mjs';
 
@@ -205,4 +206,45 @@ test('witness-to-repair equality pins cannot skip verification or accept changed
   await assert.rejects(f.repair([f.input], { checkpoint }), code('backup_chunk_approval_changed')); await f.clean();
   await writeFile(f.approval, f.signed.envelope);
   assert.equal((await f.repair([f.input], { checkpoint })).state, 'complete');
+});
+
+
+test('recover complete LFS bytes across damaged copies under an independent pin and signed source approval', async t => {
+  const f = await scratch(t, 2 * CHUNK + 100);
+  const companion = Buffer.from(f.original); companion[19] ^= 0x63;
+  const lfs = join(f.root, 'good.fglf'), a = join(f.root, 'a.fglf'), b = join(f.root, 'b.fglf');
+  await writeFile(lfs, companion);
+  const args = ['--approval', f.approval, '--trust-key', f.trustKey,
+    ...Object.entries(f.common.policy).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value]),
+    '--expected-lfs-bytes', String(companion.length), '--expected-lfs-sha256', hash(companion).toString('hex')];
+  const made = await runLfsChunkCommand(['catalog', '--input', lfs, '--output', f.catalog, ...args]);
+  assert.equal(made.lfs_companion_signed, false);
+  assert.equal(made.source_archive.sha256, hash(f.original).toString('hex'));
+  assert.equal(made.lfs_companion.sha256, hash(companion).toString('hex'));
+  assert.equal((await readFile(f.catalog)).subarray(0, 8).toString('ascii'), 'FGLFCH01');
+  const first = Buffer.from(companion); first[1] ^= 1;
+  const second = Buffer.from(companion); second[CHUNK + 1] ^= 1;
+  await writeFile(a, first); await writeFile(b, second); await rm(lfs);
+  const result = await runLfsChunkCommand(['reconstruct', '--replica', b, '--replica', a, '--output', f.output, '--catalog', f.catalog, ...args]);
+  assert.deepEqual(await readFile(f.output), companion);
+  assert.equal(result.companion_pin_matched, true); assert.equal(result.lfs_payloads_verified, false);
+  assert.ok(result.replicas.every(row => row.chunks_used > 0));
+});
+
+test('source and companion catalogs stay distinct even for identical bytes and a forged chunk hash cannot change the output', async t => {
+  const f = await scratch(t, CHUNK + 9), pin = { expectedLfsBytes: String(f.original.length), expectedLfsSha256: hash(f.original).toString('hex') };
+  await f.make();
+  const common = { ...f.common, ...pin, catalog: f.catalog, output: f.output };
+  await assert.rejects(reconstructRepositoryBackupLfs({ ...common, replicas: [f.input] }), code('backup_chunk_catalog_mismatch'));
+  await rm(f.catalog);
+  await assert.rejects(catalogRepositoryBackupLfsChunks({ ...f.common, input: f.input, output: f.catalog }), code('backup_lfs_pair_required'));
+  await assert.rejects(catalogRepositoryBackupLfsChunks({ ...f.common, ...pin, input: f.input, output: f.catalog,
+    expectedLfsSha256: 'a'.repeat(64) }), code('backup_artifact_mismatch'));
+  await catalogRepositoryBackupLfsChunks({ ...f.common, ...pin, input: f.input, output: f.catalog });
+  await assert.rejects(f.repair([f.input]), code('backup_chunk_catalog_mismatch'));
+  const bad = await f.replica('damaged', [0]), bytes = await readFile(f.catalog);
+  hash((await readFile(bad)).subarray(0, CHUNK)).copy(bytes, 56);
+  hash(bytes.subarray(0, -32)).copy(bytes, bytes.length - 32); await writeFile(f.catalog, bytes);
+  await assert.rejects(reconstructRepositoryBackupLfs({ ...common, replicas: [bad] }), code('backup_chunk_readback_mismatch'));
+  await f.clean();
 });

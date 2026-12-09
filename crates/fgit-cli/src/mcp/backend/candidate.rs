@@ -62,7 +62,7 @@ fn preparation_work_refusal(
 pub(super) fn tool() -> Tool {
     Tool {
         name: NAME,
-        description: "Prepare an exact patch into a bounded native Git bundle; prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames exact-symlink-v1 for inert Git symlink bytes, or exact-gitlink-v1 for opaque submodule commit pointers, while omission retains regular-file behavior. prepare_initial creates zero-parent history at an absent branch, prepare_pull_merge constructs a PR candidate, prepare_queue_merge constructs the exact canonical queue-head candidate, inspect_pull_merge reviews an upload, and resolve_pull_merge resolves every exact conflict then inspects the result. prepare_pull_rebase replays an exact open PR suffix onto its target with explicit path-v1 and empty policy; resolve_pull_rebase reconstructs it at the original snapshot with original-commit-bound conflict choices; inspect_pull_rebase reviews every rewritten commit before independent method=rebase review and atomic PR merge. prepare_replay applies one historical cherry-pick or revert and resolve_replay resolves every conflict at the original snapshot, using explicit path-v1 profile. prepare_rebase and resolve_rebase reconstruct the complete linear-v1 source suffix onto a distinct visible branch with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded whole series and net change. Replay and rebase require source read and remain outside the sponsored-agent profile. PR operations additionally require PR read; queue preparation also requires queue read. Or inspect an uploaded single-parent candidate (inspect) or zero-parent initial bundle (inspect_initial). Read-only: no object import, checkout, shell, approval or publication. Publication requires its independent source-, rebase-, merge-, or queue-landing tool and an original retry key.",
+        description: "Prepare an exact patch into a bounded native Git bundle; prepare_patch optionally selects exact-tree-binary-v1 for edited binary renames exact-symlink-v1 for inert Git symlink bytes, or exact-gitlink-v1 for opaque submodule commit pointers, while omission retains regular-file behavior. prepare_initial creates zero-parent history at an absent branch, prepare_pull_merge constructs a PR candidate, prepare_queue_merge constructs a merge or squash queue-head candidate, prepare_queue_rebase replays the exact queue-head PR and returns its series for inspection and independent queue landing, inspect_pull_merge reviews an upload, and resolve_pull_merge resolves every exact conflict then inspects the result. prepare_pull_rebase replays an exact open PR suffix onto its target with explicit path-v1 and empty policy; resolve_pull_rebase reconstructs it at the original snapshot with original-commit-bound conflict choices; inspect_pull_rebase reviews every rewritten commit before independent method=rebase review and atomic PR merge. prepare_replay applies one historical cherry-pick or revert and resolve_replay resolves every conflict at the original snapshot, using explicit path-v1 profile. Replay and source rebase preparation/resolution accept optional merge_profile path-merge-v1 or exact-renames-v1; exact-renames-v1 follows unique equal-blob file moves, and explicit selections are echoed and must be retained for resolution. prepare_rebase and resolve_rebase reconstruct the complete linear-v1 source suffix onto a distinct visible branch with original-commit-bound resolutions and explicit empty policy; inspect_rebase independently reviews the uploaded whole series and net change. Replay and rebase require source read and remain outside the sponsored-agent profile. PR operations additionally require PR read; queue preparation also requires queue read. Or inspect an uploaded single-parent candidate (inspect) or zero-parent initial bundle (inspect_initial). Read-only: no object import, checkout, shell, approval or publication. Publication requires its independent source-, rebase-, merge-, or queue-landing tool and an original retry key.",
         schema: object([
             ("type", text("object")),
             (
@@ -77,6 +77,7 @@ pub(super) fn tool() -> Tool {
                     pull::resolution_schema(),
                     pull::queue_schema(),
                     pull::rebase_schema(pull::REBASE_PREPARE),
+                    pull::rebase_schema(pull::QUEUE_REBASE_PREPARE),
                     pull::rebase_schema(pull::REBASE_RESOLVE),
                     pull::rebase_schema(pull::REBASE_INSPECT),
                     replay::schema(false),
@@ -154,6 +155,7 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         | pull::INSPECT
         | pull::RESOLVE
         | pull::QUEUE_PREPARE
+        | pull::QUEUE_REBASE_PREPARE
         | pull::REBASE_PREPARE
         | pull::REBASE_RESOLVE
         | pull::REBASE_INSPECT => pull::call(backend, args)?,

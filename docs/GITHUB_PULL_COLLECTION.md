@@ -148,9 +148,12 @@ inventory start for every batch; using a different start is a new explicit calle
 choice, not something the source collection authorizes. No collision search,
 renumbering or native request generation occurs here.
 
-Put the returned `destination_number_start` into that batch's destination
-selection, then use `capture_file` and `capture_sha256` with the existing
-`migrate_github_pulls.mjs prepare`. The existing compiler remains responsible for
+For consecutive numbering, set the batch's `number_start` to the returned
+`destination_number_start`. To preserve GitHub numbers, omit `--number-start`
+and put `"numbering": "source"` in each batch's destination selection. If using
+`number_offset`, use the same decimal-string offset for every batch.
+Pass `capture_file` and `capture_sha256` to `migrate_github_pulls.mjs prepare`.
+The existing compiler remains responsible for
 native title/body/form limits, SHA-1 domain, explicit merged/draft consent, exact
 historical branch requirements and attribution-only review comments. Source
 collection success does not waive any destination precondition. Retain every

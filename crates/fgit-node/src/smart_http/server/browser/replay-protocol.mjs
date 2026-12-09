@@ -9,7 +9,7 @@ export const CONFLICT_LIMIT = 64, RESOLUTION_LIMIT = 1024 * 1024;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function replayCommand(direction, selected, input) {
   if (!['cherry-pick', 'revert'].includes(direction)) fail('Choose cherry-pick or revert.');
-  keys(input, ['commit', 'mainline', 'author', 'committer', 'timestamp', 'message']);
+  keys(input, ['commit', 'mainline', 'author', 'committer', 'timestamp', 'message', 'merge_profile']);
   const algorithm = format(selected.object_format);
   const command = { profile: 'path-v1', object_format: algorithm,
     target_ref: branch(selected.target_ref), source_ref: branch(selected.source_ref),
@@ -18,6 +18,10 @@ export function replayCommand(direction, selected, input) {
     ...commitMetadata({ author: input.author, committer: input.committer, timestamp: input.timestamp, message: input.message }),
     max_conflicts: CONFLICT_LIMIT, max_output_bytes: 8 * 1024 * 1024, max_text_bytes: FILE_LIMIT };
   if (input.mainline !== undefined && input.mainline !== null) command.mainline = integer(input.mainline, 'mainline parent', 1, 65535);
+  if (input.merge_profile !== undefined) {
+    if (!['path-merge-v1', 'exact-renames-v1'].includes(input.merge_profile)) fail('Choose a supported replay merge profile.');
+    command.merge_profile = input.merge_profile;
+  }
   form(command); return command;
 }
 function side(value, algorithm) {
@@ -89,6 +93,7 @@ export async function replayPrepared(response, direction, command, scope, crypto
   pinned(metadata, scope, command.expected_head); noEffects(metadata);
   reference(metadata, 'target_ref'); reference(metadata, 'source_ref');
   if (metadata.type !== 'replay_preparation' || metadata.profile !== 'path-v1' || metadata.direction !== direction ||
+      metadata.merge_profile !== command.merge_profile ||
       metadata.target_ref !== command.target_ref || metadata.source_ref !== command.source_ref ||
       metadata.expected_target !== command.expected_target || metadata.expected_source !== command.expected_source ||
       metadata.selected_commit !== command.commit || metadata.author_identity_verified !== false) fail('Replay coordinates changed.');

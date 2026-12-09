@@ -1420,3 +1420,6 @@ fn transient_intermediate_path_requires_review_even_when_absent_from_final_tree(
         f.node.shutdown().unwrap();
     }
 }
+
+#[path = "native_rebase_merge/queue.rs"]
+mod queue;

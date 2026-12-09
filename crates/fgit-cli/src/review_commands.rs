@@ -3,8 +3,9 @@
 use super::publication_support::{describe, parse_oid, quote, read_bundle, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_forge::event::review::{
-    CANDIDATE_REVIEW_PROFILE, CandidateBinding, CandidateReviewCommand, MAX_REVIEW_REASON_BYTES,
-    NativeReviewEvent, REVIEW_PROFILE, ReviewCommand, ReviewDecision, ReviewSubject,
+    CANDIDATE_REVIEW_PROFILE, CandidateBinding, CandidateReviewCommand, DISMISS_REVIEW_PROFILE,
+    MAX_REVIEW_REASON_BYTES, NativeReviewEvent, REVIEW_PROFILE, ReviewCommand, ReviewDecision,
+    ReviewSubject,
 };
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber};
 use fgit_node::{LoopbackReceiveSession, NativeMergeMethod, NodeConfig, OneNode};
@@ -17,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 
+mod dismissal;
+
 const MAX_JSON: usize = 4 * 1024 * 1024;
 const USAGE: &str = "\
 usage: fg pr review <storage-root> <tenant-id> <repository-id> <pr-number> --trusted-local
@@ -25,6 +28,12 @@ usage: fg pr review <storage-root> <tenant-id> <repository-id> <pr-number> --tru
   --source-ref <branch> --target-ref <branch> --source-tip <oid> --target-tip <oid>
   --merge-base <oid> --candidate <oid> --policy-epoch <n> [--reason <text>]
   [--bundle <path>; required except withdrawal] [--method rebase]
+usage: fg pr dismiss-review <storage-root> <tenant-id> <repository-id> <pr-number> --trusted-local
+  --principal <administrator-id> --reviewer <reviewer-id> --idempotency-key <key>
+  --review-version <positive-old-stream-version> --expected-version <old-pr-version>
+  --source-ref <branch> --target-ref <branch> --source-tip <oid> --target-tip <oid>
+  --policy-epoch <old-subject-epoch> --expected-policy-epoch <current-epoch> --reason <text>
+  [--merge-base <old-oid> --candidate <old-oid>; both or neither, matching the old review]
 usage: fg pr reviews <storage-root> <tenant-id> <repository-id> <pr-number> --trusted-local
   [--object-format sha1|sha256] [--limit <1..100>]
   [--after <reviewer-id> --expected-head <snapshot-token>]
@@ -47,6 +56,7 @@ required. Exit 0: committed mutation/complete page; 3: canonical refusal;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Review,
+    Dismiss,
     Reviews,
     Apply,
 }
@@ -83,6 +93,9 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
     }
     if mode == Mode::Reviews {
         return run_read(parse_read(args)?);
+    }
+    if mode == Mode::Dismiss {
+        return dismissal::run(args);
     }
     let options = parse_mutation(args, mode)?;
     let input = options
@@ -213,6 +226,24 @@ fn flags(
                 matches!(
                     flag,
                     "--object-format" | "--after" | "--limit" | "--expected-head"
+                )
+            } else if mode == Mode::Dismiss {
+                matches!(
+                    flag,
+                    "--principal"
+                        | "--reviewer"
+                        | "--idempotency-key"
+                        | "--review-version"
+                        | "--expected-version"
+                        | "--source-ref"
+                        | "--target-ref"
+                        | "--source-tip"
+                        | "--target-tip"
+                        | "--merge-base"
+                        | "--candidate"
+                        | "--policy-epoch"
+                        | "--expected-policy-epoch"
+                        | "--reason"
                 )
             } else {
                 matches!(
@@ -547,20 +578,30 @@ const fn decision_name(decision: ReviewDecision) -> &'static str {
         ReviewDecision::Approve => "approve",
         ReviewDecision::RequestChanges => "request-changes",
         ReviewDecision::Withdraw => "withdraw",
+        ReviewDecision::Dismiss { .. } => "dismiss",
     }
 }
 fn review_fields(review: &NativeReviewEvent) -> String {
     format!(
-        "{},\"reviewer\":{},\"decision\":{},\"reason\":{},\"profile\":{}",
+        "{},\"reviewer\":{},\"actor\":{},\"dismissal_policy_epoch\":{},\"decision\":{},\"reason\":{},\"profile\":{}",
         subject_fields(&review.subject, review.candidate),
         quote(&review.reviewer.to_string()),
+        quote(&review.actor().to_string()),
+        match review.decision {
+            ReviewDecision::Dismiss { policy_epoch, .. } => policy_epoch.get().to_string(),
+            _ => "null".into(),
+        },
         quote(decision_name(review.decision)),
         quote(&review.reason),
-        quote(if review.candidate.is_some() {
-            CANDIDATE_REVIEW_PROFILE
-        } else {
-            REVIEW_PROFILE
-        })
+        quote(
+            if matches!(review.decision, ReviewDecision::Dismiss { .. }) {
+                DISMISS_REVIEW_PROFILE
+            } else if review.candidate.is_some() {
+                CANDIDATE_REVIEW_PROFILE
+            } else {
+                REVIEW_PROFILE
+            }
+        )
     )
 }
 fn render_terminal(

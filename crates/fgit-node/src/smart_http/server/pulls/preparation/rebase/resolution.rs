@@ -27,7 +27,7 @@ pub(super) fn parse(
     };
     let mut fields = BTreeMap::new();
     let mut descriptors = Vec::new();
-    for (name, value) in parse_form(form, 15 + 128)? {
+    for (name, value) in parse_form(form, 16 + 128)? {
         super::super::output::checkpoint(live)?;
         if name == "resolution" {
             if descriptors.len() == 128 {

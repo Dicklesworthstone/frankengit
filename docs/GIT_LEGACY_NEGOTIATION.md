@@ -42,11 +42,19 @@ and packets after a completed or ended session refuse.
 ## Negotiated no-done
 
 A caller may advertise `no-done` with detailed multi-ACK. The state machine
-finishes at a have flush only when every exact wanted tip is already in the
-client's have set and is independently common in the authorized repository
-view. Shallow, deepen, deepen-since and deepen-not controls prevent this early
-handoff. This conservative test does not infer reachability from an unrelated
-common object or from the client's assertion alone.
+can finish a have batch when each want either appears among the authorized
+haves or reaches one through a commit's parent history. It can peel annotated
+tags to their commits. This lets an ordinary incremental fetch use a common
+ancestor even when the client has never seen the new branch tip.
+
+The native proof reads the same immutable visible graph that supplies wants
+and ACKs. Tree entries (including gitlinks) provide no history proof. Each
+batch examines at most 8,192 edges across its wants and observes the live
+session deadline. A disconnected want, unavailable graph, or exhausted probe
+keeps negotiation open. Shallow and deepen controls still require explicit
+completion. Native Git, SSH and HTTP all receive the node's verified graph.
+The library's additional ref-hiding wrapper uses exact haves only because
+its inner graph can contain edges outside the wrapper's narrower view.
 
 When ready, the response is detailed `ACK ... ready`, `NAK`, an unqualified
 final ACK, then one pack handoff. Without `no-done`, the ready response still

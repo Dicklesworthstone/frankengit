@@ -2,13 +2,15 @@
 //! The exact original candidate supplies every command field on reconstruction.
 
 use super::{
-    File, OneNode, Path, PrincipalId, QueueCandidateLandingCommand, TerminalOutcome,
-    TrustedWorkflowFailure, check_directory, commitment, fs, hex, invalid, invalid_owned, io,
-    lower_hash, reporting, write_new,
+    Command, File, OneNode, Path, PrincipalId, TerminalOutcome, TrustedWorkflowFailure,
+    check_directory, commitment, fs, hex, invalid, invalid_owned, io, lower_hash, reporting,
+    write_new,
 };
 use crate::LoopbackReceiveSession;
 use fgit_admission::AdmissionContext;
-use fgit_admission::merge::native::queue::candidate_landing_proposal;
+use fgit_admission::merge::native::queue::{
+    candidate_landing_proposal, rebase_landing_proposal, squash_landing_proposal,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DigestAlgorithm, sha256_digest};
 use fgit_types::{DecisionOutcome, RepositoryAuthorityHeadId, TxId};
@@ -35,7 +37,7 @@ impl Attempt {
     pub(super) fn new(
         node: &OneNode,
         lander: PrincipalId,
-        command: &QueueCandidateLandingCommand,
+        command: &Command,
         identity: [u8; 32],
         event: [u8; 32],
         basis: RepositoryAuthorityHeadId,
@@ -57,7 +59,7 @@ impl Attempt {
     fn from_basis(
         node: &OneNode,
         lander: PrincipalId,
-        command: &QueueCandidateLandingCommand,
+        command: &Command,
         identity: [u8; 32],
         event: [u8; 32],
         basis: [u8; 32],
@@ -77,8 +79,12 @@ impl Attempt {
                 .map_err(|_| invalid("invalid queue landing retry key"))?,
             object_format: node.object_format(),
         };
-        let (_, seal) = candidate_landing_proposal(&context, command)
-            .map_err(|error| invalid_owned(error.to_string()))?;
+        let (_, seal) = match command {
+            Command::TwoParent(command) => candidate_landing_proposal(&context, command),
+            Command::Squash(command) => squash_landing_proposal(&context, command),
+            Command::Rebase(command) => rebase_landing_proposal(&context, command),
+        }
+        .map_err(|error| invalid_owned(error.to_string()))?;
         let tx_id = seal
             .derive()
             .map_err(|error| invalid_owned(error.to_string()))?
@@ -96,7 +102,7 @@ impl Attempt {
     pub(super) fn decode(
         node: &OneNode,
         lander: PrincipalId,
-        command: &QueueCandidateLandingCommand,
+        command: &Command,
         identity: [u8; 32],
         event: [u8; 32],
         name: &str,

@@ -3,6 +3,8 @@
 use super::*;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentPage;
+use fgit_forge::history::first_parent::path::FirstParentPathPage;
+use fgit_forge::history::message::message_contains;
 use fgit_forge::history::{BlameResult, HistoryCommit, HistoryPage};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,11 +89,26 @@ pub(super) fn log(
     report: &HistoryPage,
 ) -> Result<Object, ToolError> {
     oid(format, report.tip)?;
-    // A path filter may match nothing (a never-present path) and need not
+    // A path/message filter may match nothing and need not
     // start at the tip; the unfiltered DAG always contains and starts at it.
-    let filtered = query.log_path.is_some();
+    let filtered = query.log_path.is_some() || query.message.is_some();
+    if let Some(needle) = &query.message {
+        MessageLogOptions {
+            message_contains: needle.clone(),
+            log: LogOptions {
+                after: query.after,
+                limit: query.limit,
+                limits: query.limits,
+            },
+        }
+        .validate()
+        .map_err(|_| invalid())?;
+    }
     if query.path.is_some()
         || query.first_parent.is_some()
+        || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
+        || (query.log_path.is_some() && query.message.is_some())
         || report.after != query.after
         || (report.total_commits == 0 && !filtered)
         || report.total_commits > query.limits.max_commits
@@ -120,6 +137,11 @@ pub(super) fn log(
         .map(|(n, row)| (row.id, n))
         .collect();
     for (index, commit) in report.commits.iter().enumerate() {
+        if let Some(needle) = &query.message {
+            if !message_contains(&commit.body, needle).map_err(|_| invalid())? {
+                return Err(invalid());
+            }
+        }
         if commit
             .parents
             .iter()
@@ -138,6 +160,11 @@ pub(super) fn log(
             .map_or(Value::Null, |path| text(hex(path))),
     );
     result.insert("after".into(), text(report.after.to_string()));
+    if let Some(needle) = &query.message {
+        result.insert("message_contains_hex".into(), text(hex(needle)));
+        result.insert("message_selection".into(), text("byte-exact-contains-v1"));
+        result.insert("total_commits_scope".into(), text("matching-message"));
+    }
     result.insert("limit".into(), text(query.limit.to_string()));
     result.insert(
         "total_commits".into(),
@@ -171,6 +198,9 @@ pub(super) fn first_parent(
         .ok_or_else(invalid)?;
     if query.path.is_some()
         || query.log_path.is_some()
+        || query.message.is_some()
+        || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
         || query.after != options.log_options().after
         || report.after != query.after
         || report.visited_commits != end
@@ -261,6 +291,130 @@ pub(super) fn first_parent(
     Ok(result)
 }
 
+pub(super) fn first_parent_path(
+    format: GitHashAlgorithm,
+    query: &Query,
+    head: RepositoryAuthorityHeadId,
+    report: &FirstParentPathPage,
+) -> Result<Object, ToolError> {
+    let options = query.first_parent_path.as_ref().ok_or_else(invalid)?;
+    check_pin(query, format, head, report.tip)?;
+    if query.path.is_some()
+        || query.log_path.is_some()
+        || query.message.is_some()
+        || query.first_parent.is_some()
+        || query.first_parent_message.is_some()
+        || query.after != options.log_options().after
+        || query.limit != options.limit
+        || query.limits != options.limits
+        || options.cursor.as_ref().is_some_and(|cursor| {
+            cursor.source_head != head
+                || cursor.reference != query.reference
+                || cursor.tip != report.tip
+        })
+    {
+        return Err(invalid());
+    }
+    report.validate(options).map_err(|_| invalid())?;
+    records(format, query.limits, &report.commits)?;
+    let mut result = common("source_history_page", &query.reference, report.tip);
+    result.insert("profile".into(), text("first-parent-path-prefix-v1"));
+    result.insert("scope".into(), text("first_parent_path_changes"));
+    result.insert("order".into(), text("first-parent-stored-order"));
+    result.insert(
+        "path_selection".into(),
+        text("changed-against-first-parent-v1"),
+    );
+    result.insert("path_hex".into(), text(hex(&report.path)));
+    result.insert("history_simplified".into(), Value::Bool(false));
+    result.insert("renames_followed".into(), Value::Bool(false));
+    result.insert("root_reached".into(), Value::Bool(report.root_reached));
+    for (name, value) in [
+        ("after", report.after),
+        ("limit", query.limit),
+        ("scanned_commits", report.scanned_commits),
+        ("visited_commits", report.visited_commits),
+        ("visited_parent_edges", report.visited_parent_edges),
+        ("metadata_bytes", report.metadata_bytes),
+        ("tree_entries", report.tree_entries),
+        ("cached_bytes", report.cached_bytes),
+    ] {
+        result.insert(name.into(), text(value.to_string()));
+    }
+    result.insert(
+        "commits".into(),
+        Value::Array(report.commits.iter().map(record).collect()),
+    );
+    result.insert(
+        "next_cursor".into(),
+        report
+            .continuation(head, &query.reference)
+            .map_or(Value::Null, |cursor| text(cursor.encode())),
+    );
+    result.insert("complete".into(), Value::Bool(true));
+    Ok(result)
+}
+
+pub(super) fn first_parent_message(
+    format: GitHashAlgorithm,
+    query: &Query,
+    head: RepositoryAuthorityHeadId,
+    report: &fgit_forge::history::first_parent::message::FirstParentMessagePage,
+) -> Result<Object, ToolError> {
+    let options = query.first_parent_message.as_ref().ok_or_else(invalid)?;
+    check_pin(query, format, head, report.tip)?;
+    if query.path.is_some()
+        || query.log_path.is_some()
+        || query.message.is_some()
+        || query.first_parent.is_some()
+        || query.first_parent_path.is_some()
+        || query.after != report.after
+        || query.limits != options.limits
+        || query.limit != options.limit
+        || options.cursor.as_ref().is_some_and(|cursor| {
+            cursor.position.source_head != head || cursor.position.reference != query.reference
+        })
+    {
+        return Err(invalid());
+    }
+    report.validate(options).map_err(|_| invalid())?;
+    let mut result = common("source_history_page", &query.reference, report.tip);
+    result.insert("profile".into(), text("first-parent-message-prefix-v1"));
+    result.insert("scope".into(), text("first_parent_matching_message"));
+    result.insert("order".into(), text("first-parent-stored-order"));
+    result.insert("path_hex".into(), Value::Null);
+    result.insert(
+        "message_contains_hex".into(),
+        text(hex(&options.message_contains)),
+    );
+    result.insert("message_selection".into(), text("byte-exact-contains-v1"));
+    result.insert("root_reached".into(), Value::Bool(report.root_reached));
+    result.insert("stop_reason".into(), text(report.stop_reason(options)));
+    for (name, value) in [
+        ("after", report.after),
+        ("limit", query.limit),
+        ("scan_limit", options.scan_limit),
+        ("scanned_commits", report.visited_commits - report.after),
+        ("visited_commits", report.visited_commits),
+        ("visited_parent_edges", report.visited_parent_edges),
+        ("metadata_bytes", report.metadata_bytes),
+    ] {
+        result.insert(name.into(), text(value.to_string()));
+    }
+    result.insert(
+        "commits".into(),
+        Value::Array(report.commits.iter().map(record).collect()),
+    );
+    result.insert(
+        "next_cursor".into(),
+        report
+            .continuation(head, &query.reference)
+            .map_or(Value::Null, |cursor| text(cursor.encode())),
+    );
+    result.insert("complete".into(), Value::Bool(true));
+    Ok(result)
+}
+
 pub(super) fn blame(
     format: GitHashAlgorithm,
     query: &Query,
@@ -277,7 +431,12 @@ pub(super) fn blame(
         .checked_add(query.limit)
         .ok_or_else(invalid)?
         .min(report.total_lines);
-    if query.path.as_ref() != Some(&report.path)
+    if query.message.is_some()
+        || query.log_path.is_some()
+        || query.first_parent.is_some()
+        || query.first_parent_path.is_some()
+        || query.first_parent_message.is_some()
+        || query.path.as_ref() != Some(&report.path)
         || report.total_lines > query.limits.max_lines
         || query.after > report.total_lines
         || report.first_line != query.after

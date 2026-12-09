@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { gzipSync, deflateSync, brotliCompressSync } from 'node:zlib';
 import { readBytes, Transport } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
+import { boundedJson } from '../../crates/fgit-node/src/smart_http/server/browser/browser.mjs';
 
 const token = 'ab'.repeat(32);
 const payload = Buffer.from(JSON.stringify({ title: 'A real response', body: 'repository data\n'.repeat(1024) }));
@@ -178,3 +179,18 @@ test('a stalled compressed stream still expires under the transport deadline', {
   const client = await transport(origin, { timeoutMs: 100 });
   await assert.rejects(client.request('pulls'), error => error.name === 'AbortError');
 });
+
+for (const [encoding, encode] of codings.slice(1)) {
+  test(`source browser accepts ${encoding} fixed-length replies under its decoded byte limit`, async t => {
+    const small = Buffer.from('{}');
+    const { origin } = await fixture(t, (request, response) => {
+      const body = request.url === '/small' ? small : payload;
+      send(response, encode(body), encoding);
+    });
+    assert.deepEqual(await boundedJson(await fetch(origin), payload.length), JSON.parse(payload));
+    assert.deepEqual(await boundedJson(await fetch(`${origin}/small`), small.length), {});
+    const tooLarge = await fetch(origin);
+    await assert.rejects(boundedJson(tooLarge, payload.length - 1), /byte limit/);
+    assert.equal(tooLarge.body.locked, false);
+  });
+}

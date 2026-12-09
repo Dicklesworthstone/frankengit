@@ -1015,38 +1015,46 @@ impl Read for FragmentedProbe<'_> {
 fn the_post_buffer_probe_is_answered_200_and_the_following_request_commits() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for width in 1..=4 {
-            let (node, _scratch) = node(format);
+            let (mut node, _scratch) = node(format);
+            // A probing Git client gets the same push allowance as a client
+            // sending its request in one RPC.
+            node.push_quota.limit.max_events = 1;
             let route = std::str::from_utf8(node.git_daemon_repository_path().as_bytes()).unwrap();
             let selected = session(b"probe-then-push");
             let before = generation(&node);
-            let header = format!(
-                "POST {route}/git-receive-pack HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n"
-            );
-            let request = parse_head(header.as_bytes(), HttpLimits::default())
-                .unwrap()
-                .unwrap();
-            let mut response = Output::default();
             let gate = WriterGate::new(1);
-            let probed = node
-                .smart_http_receive_stream_gated_in(
-                    &request,
-                    &selected,
-                    &mut FragmentedProbe {
-                        bytes: b"0000",
-                        width,
-                    },
-                    HttpLimits::default(),
-                    AdmissionLimits::default(),
-                    Some(&gate),
-                    &mut || true,
-                    &mut response,
-                )
-                .unwrap();
-            assert!(probed.commands.is_empty() && probed.session.tx_ids.is_empty());
-            let text = String::from_utf8(response.0).unwrap();
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            assert!(text.contains("Content-Length: 0\r\n"), "{text}");
-            assert!(text.ends_with("\r\n\r\n"), "an empty body: {text}");
+            for (framing, body) in [
+                ("Content-Length: 4", b"0000".as_slice()),
+                (
+                    "Transfer-Encoding: chunked",
+                    b"1\r\n0\r\n3\r\n000\r\n0\r\n\r\n".as_slice(),
+                ),
+            ] {
+                let header = format!(
+                    "POST {route}/git-receive-pack HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-git-receive-pack-request\r\n{framing}\r\n\r\n"
+                );
+                let request = parse_head(header.as_bytes(), HttpLimits::default())
+                    .unwrap()
+                    .unwrap();
+                let mut response = Output::default();
+                let probed = node
+                    .smart_http_receive_stream_gated_in(
+                        &request,
+                        &selected,
+                        &mut FragmentedProbe { bytes: body, width },
+                        HttpLimits::default(),
+                        AdmissionLimits::default(),
+                        Some(&gate),
+                        &mut || true,
+                        &mut response,
+                    )
+                    .unwrap();
+                assert!(probed.commands.is_empty() && probed.session.tx_ids.is_empty());
+                let text = String::from_utf8(response.0).unwrap();
+                assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+                assert!(text.contains("Content-Length: 0\r\n"), "{text}");
+                assert!(text.ends_with("\r\n\r\n"), "an empty body: {text}");
+            }
             assert_eq!(generation(&node), before, "a probe decides nothing");
             assert!(matches!(
                 node.runtime()
@@ -1062,6 +1070,10 @@ fn the_post_buffer_probe_is_answered_200_and_the_following_request_commits() {
             ));
             assert_eq!(generation(&node), before + 1);
             assert!(node.read_git_object(id).is_ok());
+            assert!(matches!(
+                node.push_quota.evaluate(&PRINCIPAL),
+                Err(crate::NodeReceiveTransportRefusal::QuotaContained { .. })
+            ));
             node.shutdown().unwrap();
         }
     }

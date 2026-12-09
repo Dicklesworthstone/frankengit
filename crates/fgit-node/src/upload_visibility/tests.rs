@@ -745,6 +745,7 @@ fn real_import_delete_reopen_scopes_permission_and_refuses_a_mixed_head_proof() 
             public,
             private,
             private_blob,
+            ancestor,
             visible,
             ..
         } = fixture(format);
@@ -793,6 +794,14 @@ fn real_import_delete_reopen_scopes_permission_and_refuses_a_mixed_head_proof() 
         assert!(scope.repository().contains_want(public));
         assert!(!scope.repository().contains_want(private));
         assert!(!scope.repository().is_common(private_blob));
+        assert!(
+            scope
+                .repository()
+                .negotiation_history_edges(public)
+                .unwrap()
+                .contains(&(ancestor, ObjectType::Commit))
+        );
+        assert_eq!(scope.repository().negotiation_history_edges(private), None);
         assert!(
             node.read_git_object(private_blob).is_ok(),
             "physical existence does not grant disclosure"

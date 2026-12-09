@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, unlink, link, symlink, rm, lstat } from 'node:fs/promises';
+import { readFile, writeFile, unlink, link, symlink, rm, lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { tlsFixture, ID } from './backup-download-fixture.mjs';
 import { uploadRepositoryBackup, repositoryBackupUploadOptions, repositoryBackupUploadTarget } from '../lib/repository-backup-upload.mjs';
 import { repositoryBackupUploadJobOptions } from '../lib/repository-backup-upload-job.mjs';
 import { uploadArguments, runUploadCommand } from '../upload_repository_backup.mjs';
+import { runUploadJobCommand, uploadJobArguments } from '../repository_backup_upload_job.mjs';
 
 const LFS = Buffer.alloc(65553, 0x61), sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const approvalModule = new URL('../lib/repository-backup-approval.mjs', import.meta.url).href;
@@ -108,6 +109,76 @@ process.stdout.write(JSON.stringify(result) + '\\n');
     mode: value => writeFile(config, JSON.stringify(value)) };
 }
 const puts = f => f.events.filter(event => event.method === 'PUT').map(event => event.path);
+async function pairedJob(t, format) {
+  const f = await fixture(t, format), directory = join(f.root, 'job'), second = join(f.root, 'second-target');
+  await mkdir(directory, { mode: 0o700 });
+  const secondTarget = Object.fromEntries(Object.entries(f.options.target).map(([kind, pair]) => [kind,
+    Object.fromEntries(Object.entries(pair).map(([method, value]) => {
+      const url = new URL(value); url.pathname = '/second' + url.pathname;
+      return [method, url.href];
+    }))]));
+  await writeFile(second, JSON.stringify(secondTarget), { mode: 0o600 });
+  const common = ['--trusted-local', '--trust-key', f.trustKey, '--ca-file', f.caFile,
+    '--target', f.targetFile, '--target', second, '--expected-lfs-sha256', sha(LFS),
+    '--fg', f.options.fg, '--verification-instance', '992', '--max-objects', '100001',
+    '--max-blob-bytes', '2147483648', '--max-archive-bytes', String(LFS.length),
+    ...Object.entries(f.options.policy).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value])];
+  const sealBudget = 3 * f.bytes.length + 2 * LFS.length, runBudget = 6 * (f.bytes.length + LFS.length);
+  const sealArgs = ['seal', '--job-directory', directory, '--input', f.local, '--approval', f.approval,
+    '--lfs-archive', f.options.lfsArchive, ...common];
+  const runArgs = intent => ['run', '--intent', intent, ...common];
+  const sink = { write(_value, done) { done(); } };
+  const invoke = (args, budget) => runUploadJobCommand([...args, '--max-total-bytes', String(budget)], sink, sink);
+  return { ...f, sealArgs, sealBudget, runBudget, runArgs, invoke };
+}
+
+for (const format of ['sha1', 'sha256']) test(`sealed paired job resumes both destinations after losing all original inputs (${format})`, async t => {
+  const f = await pairedJob(t, format);
+  await refusal(f.invoke(f.sealArgs, f.sealBudget - 1));
+  const sealed = await f.invoke(f.sealArgs, f.sealBudget);
+  const manifest = JSON.parse(await readFile(sealed.job.intent, 'utf8'));
+  assert.equal(manifest.schema_version, 2);
+  assert.deepEqual(manifest.lfs_companion, { sha256: sha(LFS), bytes: String(LFS.length) });
+  assert.ok(!JSON.stringify(manifest).includes('SECRET-CAPABILITY'));
+  assert.equal(f.events.length, 0);
+  for (const original of [f.local, f.approval, f.options.lfsArchive]) await unlink(original);
+  const run = f.runArgs(sealed.job.intent);
+  await refusal(f.invoke(run, f.runBudget - 1));
+  const wrongPin = [...run]; wrongPin[wrongPin.indexOf('--expected-lfs-sha256') + 1] = 'b'.repeat(64);
+  await refusal(f.invoke(wrongPin, f.runBudget), 'backup_upload_job_lfs_mismatch');
+  assert.equal(f.events.length, 0);
+  assert.throws(() => uploadJobArguments([...run, '--lfs-archive', f.options.lfsArchive]));
+  let cut = true;
+  f.intercept(async (req, res, path) => {
+    if (cut && req.method === 'PUT' && path.endsWith('/lfs') && puts(f).filter(p => p.endsWith('/lfs')).length === 2) {
+      cut = false; const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      f.objects.set(path, Buffer.concat(chunks)); res.destroy(); return true;
+    }
+  });
+  const interrupted = await refusal(f.invoke(run, f.runBudget));
+  assert.equal(interrupted.upload_job.completed_targets.length, 1);
+  assert.equal(interrupted.publication_state, 'lfs_put_unknown');
+  f.events.length = 0;
+  const result = await f.invoke(run, f.runBudget);
+  assert.equal(result.completed_targets.length, 2);
+  assert.equal(result.native_content_verified, true);
+  assert.equal(puts(f).length, 1);
+  assert.ok(puts(f)[0].endsWith('/approval'));
+  for (const prefix of ['', '/second']) {
+    assert.deepEqual(f.objects.get(prefix + '/archive'), f.bytes);
+    assert.deepEqual(f.objects.get(prefix + '/lfs'), LFS);
+    assert.deepEqual(f.objects.get(prefix + '/approval'), f.envelope);
+  }
+  for (const call of await f.calls()) {
+    assert.equal(call[call.indexOf('--max-objects') + 1], '100001');
+    assert.equal(call[call.indexOf('--max-blob-bytes') + 1], '2147483648');
+  }
+  f.events.length = 0;
+  await writeFile(sealed.snapshot.lfs_archive, Buffer.alloc(LFS.length, 3));
+  await refusal(f.invoke(run, f.runBudget));
+  assert.equal(f.events.length, 0);
+});
 async function refusal(promise, expected) {
   let error; try { await promise; } catch (caught) { error = caught; }
   assert.ok(error, 'operation must refuse'); if (expected) assert.equal(error.code, expected);
@@ -269,6 +340,8 @@ test('paired target identities are distinct and v1 job target grammar remains so
 });
 test('paired CLI grammar keeps all companion, trust and native requirements explicit', async t => {
   const f = await fixture(t), parsed = uploadArguments(f.args); assert.equal(parsed.expectedLfsSha256, sha(LFS));
+  const limits = uploadArguments([...f.args, '--max-objects', '100001', '--max-blob-bytes', '2147483648']);
+  assert.equal(limits.maximumObjects, 100001); assert.equal(limits.maximumBlobBytes, 2147483648);
   assert.equal(parsed.lfsArchive, f.options.lfsArchive); assert.equal(parsed.trustedLocal, true);
   for (const flag of ['--expected-lfs-sha256', '--lfs-archive', '--fg', '--verification-instance', '--trusted-local']) {
     const args = f.args.slice(), at = args.indexOf(flag); args.splice(at, flag === '--trusted-local' ? 1 : 2);

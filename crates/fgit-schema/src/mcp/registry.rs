@@ -23,6 +23,8 @@ mod pull_retarget;
 mod pull_search;
 mod queues;
 mod rebase;
+mod related;
+mod review_dismissal;
 mod tags;
 mod verified_blob;
 mod verified_object;
@@ -139,6 +141,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     queues::ENQUEUE,
     queues::LAND,
     queues::LAND_CANDIDATE,
+    queues::LAND_REBASE,
     queues::LAND_SQUASH,
     queues::LIST,
     queues::REFRESH,
@@ -147,6 +150,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     historical::BLOB,
     historical::TREE,
     rebase::PUBLISH,
+    related::ENTRY,
     indexed_search::ENTRY,
     verified_blob::TOOL,
     verified_object::TOOL,

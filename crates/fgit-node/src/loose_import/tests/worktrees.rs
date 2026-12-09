@@ -3,7 +3,6 @@ use super::*;
 use crate::NodeConfig;
 use crate::loose_import::control::ImportControl;
 use crate::loose_import::layout::SourceLayout;
-use fgit_admission::CanonicalRefState;
 use fgit_types::{RefName, RefusalCode};
 
 struct LinkedSource {
@@ -270,13 +269,9 @@ fn linked_source_revalidation_detects_controls_head_refs_and_alternates_changes(
         let mut live = || true;
         let control = ImportControl::new(&mut live);
         let layout = SourceLayout::resolve(&source.worktree, &control).unwrap();
-        let refs = CanonicalRefState::new_with_head_target(
-            layout
-                .read_refs(GitHashAlgorithm::Sha1, 3, &control)
-                .unwrap(),
-            layout.read_head(&control).unwrap(),
-        )
-        .unwrap();
+        let refs = layout
+            .read_snapshot(GitHashAlgorithm::Sha1, 3, &control)
+            .unwrap();
         layout
             .revalidate(GitHashAlgorithm::Sha1, 3, &refs, &control)
             .unwrap();
@@ -338,11 +333,7 @@ fn bare_and_ordinary_worktree_sources_recheck_their_selected_snapshot() {
             let mut live = || true;
             let control = ImportControl::new(&mut live);
             let layout = SourceLayout::resolve(root, &control).unwrap();
-            let refs = CanonicalRefState::new_with_head_target(
-                layout.read_refs(format, 3, &control).unwrap(),
-                layout.read_head(&control).unwrap(),
-            )
-            .unwrap();
+            let refs = layout.read_snapshot(format, 3, &control).unwrap();
             let revalidate = || layout.revalidate(format, 3, &refs, &control);
             revalidate().unwrap();
 

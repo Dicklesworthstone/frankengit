@@ -3,15 +3,20 @@
 //! timeout, signal or cancellation the caller must retain the workspace: direct
 //! child reaping does not prove that escaped descendants relinquished access.
 
-use super::{StepContext, StepLimits, StepObservation, StepOutcome, WorkerFailure, shell_command};
+use super::{
+    StepContext, StepExecution, StepLimits, StepObservation, StepOutcome, StepOutputObservation,
+    WorkerFailure, shell_command,
+};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 mod command;
 mod group;
+mod output;
 pub use command::{TrustedCommandObservation, TrustedCommandOutcome, run_trusted_command};
 use group::{CompletionStop, ProcessGroup};
+pub use output::TrustedStepOutputFile;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,7 +36,31 @@ pub fn run_trusted_step_with_context(
     stderr: &File,
     live: &dyn Fn() -> bool,
 ) -> Result<StepObservation, WorkerFailure> {
+    run_trusted_step_with_output_values(
+        directory, script, context, limits, stdout, stderr, None, live,
+    )
+    .map(|execution| execution.observation)
+}
+
+/// Execute a named step with a fresh runner-owned `FGIT_OUTPUT` capture, or an
+/// unnamed step with the original environment. The capture owner retains all
+/// cleanup responsibility; this returns literal values only after settlement.
+pub fn run_trusted_step_with_output_values(
+    directory: &Path,
+    script: &str,
+    context: &StepContext,
+    limits: StepLimits,
+    stdout: &File,
+    stderr: &File,
+    output_file: Option<TrustedStepOutputFile<'_>>,
+    live: &dyn Fn() -> bool,
+) -> Result<StepExecution, WorkerFailure> {
     let fail = |detail: &str| WorkerFailure::new(detail, false);
+    if !context.needs_environment().is_empty() || !context.step_environment().is_empty() {
+        return Err(fail(
+            "step output references must be resolved before process execution",
+        ));
+    }
     if !directory.is_absolute()
         || script.is_empty()
         || script.len() > 8192
@@ -59,6 +88,9 @@ pub fn run_trusted_step_with_context(
             "capture descriptors must name distinct empty regular files",
         ));
     }
+    let values = output_file
+        .map(|file| output::Capture::new(file, &out_meta, &err_meta))
+        .transpose()?;
     let started = Instant::now();
     let mut result = StepObservation {
         outcome: StepOutcome::Cancelled,
@@ -70,7 +102,13 @@ pub fn run_trusted_step_with_context(
         retain_workspace: false,
     };
     if !live() {
-        return Ok(result);
+        return Ok(StepExecution {
+            observation: result,
+            outputs: values.as_ref().map(|_| StepOutputObservation {
+                values: Default::default(),
+                captured_bytes: 0,
+            }),
+        });
     }
     let output = stdout
         .try_clone()
@@ -80,20 +118,31 @@ pub fn run_trusted_step_with_context(
         .map_err(|e| WorkerFailure::new(e.to_string(), false))?;
     let selected_directory = select_directory(directory, context)?;
     if !live() {
-        return Ok(result);
+        return Ok(StepExecution {
+            observation: result,
+            outputs: values.as_ref().map(|_| StepOutputObservation {
+                values: Default::default(),
+                captured_bytes: 0,
+            }),
+        });
     }
     // Interpreter paths and flags belong to the native adapter. Workflow text
     // selects only a closed enum; it can never supply an executable or template.
     // The no-selection branch must preserve the original nounset behavior.
     let (interpreter, arguments) = shell_command(context.shell());
-    let child = Command::new(interpreter)
+    let mut command = Command::new(interpreter);
+    command
         .args(arguments)
         .arg(script)
         .current_dir(&selected_directory)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C")
-        .envs(context.environment())
+        .envs(context.environment());
+    if let Some(values) = &values {
+        command.env("FGIT_OUTPUT", values.path());
+    }
+    let child = command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(output)
@@ -146,10 +195,27 @@ pub fn run_trusted_step_with_context(
         let sizes = stdout
             .metadata()
             .and_then(|out| stderr.metadata().map(|err| (out.len(), err.len())));
+        let output_size = match values.as_ref().map(output::Capture::monitor).transpose() {
+            Ok(size) => size,
+            Err(error) => {
+                let cleanup = child.terminate();
+                return Err(WorkerFailure::new(
+                    format!("{}; output capture cleanup={cleanup:?}", error.detail),
+                    true,
+                ));
+            }
+        };
         let stop = match sizes {
             Err(_) => Some(StepOutcome::ContainmentFailure),
             _ if !live() => Some(StepOutcome::Cancelled),
             _ if started.elapsed() >= limits.timeout => Some(StepOutcome::TimedOut),
+            _ if values
+                .as_ref()
+                .zip(output_size)
+                .is_some_and(|(capture, bytes)| bytes > capture.max_bytes() as u64) =>
+            {
+                Some(StepOutcome::OutputLimit)
+            }
             Ok((out, err))
                 if out > limits.stream_bytes as u64 || err > limits.stream_bytes as u64 =>
             {
@@ -178,8 +244,15 @@ pub fn run_trusted_step_with_context(
     if (!out_complete || !err_complete) && result.outcome == StepOutcome::Succeeded {
         result.outcome = StepOutcome::OutputLimit;
     }
+    let outputs = values
+        .as_ref()
+        .map(|capture| capture.finish(&mut result, started + limits.timeout, live))
+        .transpose()?;
     result.elapsed_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(result)
+    Ok(StepExecution {
+        observation: result,
+        outputs,
+    })
 }
 fn capture(file: &File, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let before = file.metadata()?.len();
