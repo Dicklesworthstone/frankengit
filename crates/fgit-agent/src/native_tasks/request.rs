@@ -269,7 +269,6 @@ impl NativeTaskStore<'_> {
     /// name the complete original run as its request intent and commit to the
     /// corresponding exact native evidence bytes. Save the resulting request
     /// and independent identity before attempting any task mutation.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_claim_with_context(
         &mut self,
         run: &IntentRun,
@@ -292,7 +291,6 @@ impl NativeTaskStore<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_claim_retained(
         &mut self,
         run: &IntentRun,

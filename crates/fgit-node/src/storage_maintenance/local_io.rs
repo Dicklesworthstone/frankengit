@@ -121,9 +121,20 @@ pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Re
 /// Match std's Unix MetadataExt width conversion, including signed dev_t on
 /// Apple targets. The native stat field widths differ across Unix platforms.
 #[cfg(unix)]
-#[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
 pub(super) fn same_file_identity(named: &rustix::fs::Stat, metadata: &std::fs::Metadata) -> bool {
-    named.st_dev as u64 == metadata.dev() && named.st_ino as u64 == metadata.ino()
+    let dev = i128::from(named.st_dev);
+    let ino = i128::from(named.st_ino);
+    let meta_dev = if dev < 0 {
+        i128::from(i64::from_ne_bytes(metadata.dev().to_ne_bytes()))
+    } else {
+        i128::from(metadata.dev())
+    };
+    let meta_ino = if ino < 0 {
+        i128::from(i64::from_ne_bytes(metadata.ino().to_ne_bytes()))
+    } else {
+        i128::from(metadata.ino())
+    };
+    dev == meta_dev && ino == meta_ino
 }
 
 #[cfg(not(unix))]

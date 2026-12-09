@@ -725,7 +725,6 @@ pub trait WorkflowExecutor {
 
     /// Output-aware execution receives an already resolved literal context.
     /// Older adapters refuse named capture instead of silently dropping data.
-    #[allow(clippy::too_many_arguments)]
     fn execute_step_with_output_values(
         &mut self,
         index: usize,

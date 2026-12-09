@@ -301,6 +301,13 @@ async fn run_inbox_projection_once(
 ) -> Result<(InboxSyncOutcome, InboxPage), NotificationReadRefusal> {
     if !has_valid_sqlite_header_or_empty(projection_path) {
         remove_projection_files(projection_path);
+        // Refuse if a non-regular entry (such as an unremovable symlink or
+        // directory) still occupies the projection slot after cleanup.
+        match std::fs::symlink_metadata(projection_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(metadata) if metadata.is_file() => {}
+            _ => return Err(NotificationReadRefusal::InvalidProjection),
+        }
     }
     let expected = snapshot.binding;
     let mut projection =

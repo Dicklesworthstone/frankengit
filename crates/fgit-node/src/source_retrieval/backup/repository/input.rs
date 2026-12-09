@@ -2,7 +2,6 @@
 //! the input, and in-place changes are detected by rechecking the trusted pin.
 //! Only bounded metadata and retained-checkpoint evidence survive a pass;
 //! source Git blob bodies pass through bounded readers.
-use super::super::regular;
 #[cfg(test)]
 use super::archive::Record;
 use super::archive::stream::{RecordHeader, Seal, StreamDecoder, StreamHeader, TransferLimits};
@@ -54,12 +53,15 @@ impl PinnedArchive<File> {
     ) -> Result<Self, String> {
         limits.validate()?;
         deadline.check()?;
-        if regular(path)? > limits.max_archive_bytes {
-            return Err("repository backup archive-byte limit exceeded".into());
+        let before =
+            std::fs::symlink_metadata(path).map_err(|e| format!("cannot inspect input: {e}"))?;
+        if !before.is_file() || before.len() == 0 {
+            return Err(
+                "input must be an existing nonempty regular file, not a symlink or device".into(),
+            );
         }
-        let before = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if !before.is_file() || before.len() == 0 || before.len() > limits.max_archive_bytes {
-            return Err("repository backup input changed or exceeds its archive-byte limit".into());
+        if before.len() > limits.max_archive_bytes {
+            return Err("repository backup archive-byte limit exceeded".into());
         }
         let file = crate::bounded_file::open_readonly(path).map_err(|e| e.to_string())?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
