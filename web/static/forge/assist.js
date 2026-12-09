@@ -5,6 +5,11 @@
 // read-only credential, so the token field only needs a well-formed placeholder. This script fills
 // it, opens the page's read view, and adds a one-line strip saying where you are. It reads and
 // changes no repository data itself.
+//
+// Two choices are made for this repository. History opens on the recent first-parent chain,
+// because the complete graph (about 6,000 commits) is more than one bounded all-parents read
+// allows; the view selector still offers all parents. Branches and Tags connect and then list
+// references in a second step, so here that step follows the connection.
 const PLACEHOLDER = "0".repeat(64);
 
 function strip() {
@@ -25,7 +30,31 @@ function connectButton(input) {
   return [...(scope?.querySelectorAll("button") ?? [])].find((b) => /^connect\b/i.test(b.textContent.trim()) && !b.disabled);
 }
 
+function firstParentHistory() {
+  const mode = document.getElementById("history-mode");
+  if (!mode?.querySelector('option[value="first-parent"]')) return;
+  mode.value = "first-parent";
+  mode.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+// The list button is enabled once the connection is made; click it then, once.
+function listReferences() {
+  if (!/\/ui\/(branches|tags)\/$/.test(location.pathname)) return;
+  const load = document.getElementById("load");
+  if (!load) return;
+  const click = () => {
+    if (load.disabled) return false;
+    load.click();
+    return true;
+  };
+  if (click()) return;
+  const watch = new MutationObserver(() => click() && watch.disconnect());
+  watch.observe(load, { attributes: true, attributeFilter: ["disabled"] });
+  setTimeout(() => watch.disconnect(), 15000);
+}
+
 function fill() {
+  firstParentHistory();
   let opened = false;
   for (const input of document.querySelectorAll('input[type="password"]')) {
     if (input.value || input.disabled) continue;
@@ -47,6 +76,7 @@ function fill() {
       }
     }
   }
+  if (opened) listReferences();
 }
 
 strip();
