@@ -23,4 +23,6 @@
     "FORGE_ORIGIN": "https://forge-origin.frankengit.com",
     "FORGE_ROUTE": "/e79c073a577afa74a9a32a54ad79531c.git",
   },
+  // Pages generated from forge repositories (src/viewer/generate.ts), served at /forge/<slug>/.
+  "kv_namespaces": [{ "binding": "PAGES", "id": "f8a5644dad054bfd9523d6739d49b156" }],
 }

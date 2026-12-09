@@ -1,0 +1,675 @@
+// The generated page fragments: the repository home, trees and files at the default branch, the
+// commit list, every commit with its diff, branches, tags, issues and pull requests. Each returns
+// the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
+import type { Commit, Person, Ref, TreeEntry } from "./git";
+import { type Imported, imported, type IssueHistory, type PullHistory } from "./forge";
+import {
+  bytes,
+  codeLines,
+  date,
+  dayKey,
+  dayLabel,
+  encodePath,
+  escape,
+  type FileDiff,
+  grouped,
+  languageName,
+  type LinkContext,
+  markdown,
+  plural,
+} from "./render";
+import { ICON, type Tab } from "./shell";
+
+export interface Fragment {
+  title: string;
+  tab: Tab;
+  html: string;
+  description?: string;
+}
+
+/** What every page of one repository can refer to. */
+export interface Repo {
+  slug: string;
+  /** /forge/<slug> */
+  base: string;
+  owner: string;
+  name: string;
+  description: string;
+  upstream?: string;
+  branch: string;
+  tip: Commit;
+  /** Every path at the tip (trees included). */
+  entries: Map<string, TreeEntry>;
+  /** Directory ("" for the root) -> its direct children, directories first. */
+  children: Map<string, TreeEntry[]>;
+  /** Path -> the newest commit that changed it ("" for the root). */
+  last: Map<string, string>;
+  /** Metadata of every commit a page names. */
+  commits: Map<string, Commit>;
+  /** The ids of `commits`, sorted, to resolve abbreviated ids. */
+  ids: string[];
+  /** The principal that ran the GitHub import; see provenance(). */
+  importer?: string;
+  /** Issue and pull request numbers that exist. */
+  numbers: Map<number, "issues" | "pulls">;
+  /** Blob ids with a published raw copy. */
+  raw: Set<string>;
+  counts: { commits: number; branches: number; tags: number };
+}
+
+/* ---------------------------------------------------------------- small parts */
+
+const fnv = (s: string) => {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+};
+
+function initials(name: string) {
+  const words = name.replace(/[^\p{L}\p{N}\s]/gu, " ").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  const first = [...words[0]!][0] ?? "?";
+  const second = words.length > 1 ? ([...words[words.length - 1]!][0] ?? "") : ([...words[0]!][1] ?? "");
+  return (first + second).toUpperCase();
+}
+
+export function avatar(name: string, size = "") {
+  const hue = fnv(name.toLowerCase()) % 360;
+  return `<span class="avatar${size}" style="--h:hsl(${hue} 62% 70%)" aria-hidden="true">${escape(initials(name))}</span>`;
+}
+
+function labelPill(label: string) {
+  const hue = fnv(label.toLowerCase()) % 360;
+  // An RGB triple for the pill's tint, from the hue at fixed saturation and lightness.
+  const [r, g, b] = hsl(hue, 0.7, 0.66);
+  return `<span class="label" style="--lc:${r} ${g} ${b}">${escape(label)}</span>`;
+}
+
+function hsl(h: number, s: number, l: number): [number, number, number] {
+  const k = (n: number) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n: number) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [Math.round(f(0) * 255), Math.round(f(8) * 255), Math.round(f(4) * 255)];
+}
+
+const short = (oid: string) => oid.slice(0, 7);
+const shaLink = (r: Repo, oid: string) => `<a class="sha" href="${r.base}/commit/${oid}">${short(oid)}</a>`;
+const copyButton = (text: string, label: string) =>
+  `<button type="button" class="btn small" data-copy="${escape(text)}" aria-label="${escape(label)}">${ICON.copy}</button>`;
+
+/** The one commit whose id starts with `prefix`, when exactly one does. */
+export function resolveCommit(r: Repo, prefix: string): string | undefined {
+  let lo = 0;
+  let hi = r.ids.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (r.ids[mid]! < prefix) lo = mid + 1;
+    else hi = mid;
+  }
+  const hit = r.ids[lo];
+  if (!hit?.startsWith(prefix) || r.ids[lo + 1]?.startsWith(prefix)) return undefined;
+  return hit;
+}
+
+// An abbreviated commit id in prose: 7 to 64 hex digits with at least one letter, so that plain
+// numbers (byte counts, dates) are never taken for ids.
+const HEX_WORD = /\b(?=[0-9]*[a-f])[0-9a-f]{7,64}\b/g;
+
+/** Links the commit ids that resolve to one commit in already-escaped text. */
+function linkIds(r: Repo, escaped: string) {
+  return escaped.replace(HEX_WORD, (word) => {
+    const id = resolveCommit(r, word);
+    return id ? `<a class="cid" href="${r.base}/commit/${id}">${word}</a>` : word;
+  });
+}
+
+/**
+ * Links #123 in a commit subject to the issue or pull request of that number, when one exists.
+ * With `href` the rest of the subject links there (lists); without it, commit ids in the subject
+ * link to their commits (the commit page).
+ */
+function subjectHtml(r: Repo, subject: string, href?: string) {
+  const parts = subject.split(/(#\d{1,6}\b)/);
+  return parts
+    .map((part) => {
+      const m = part.match(/^#(\d{1,6})$/);
+      const kind = m && r.numbers.get(Number(m[1]));
+      if (kind) return `<a href="${r.base}/${kind}/${m![1]}">${escape(part)}</a>`;
+      if (!part) return "";
+      return href ? `<a href="${href}">${escape(part)}</a>` : linkIds(r, escape(part));
+    })
+    .join("");
+}
+
+/** A commit message body as HTML: escaped, with its commit ids and #numbers linked. */
+function messageHtml(r: Repo, body: string) {
+  return linkIds(r, escape(body)).replace(/(?<![&\w])#(\d{1,6})\b/g, (whole, n: string) => {
+    const kind = r.numbers.get(Number(n));
+    return kind ? `<a href="${r.base}/${kind}/${n}">${whole}</a>` : whole;
+  });
+}
+
+function linkContext(r: Repo, dir: string): LinkContext {
+  return {
+    base: r.base,
+    branch: r.branch,
+    dir,
+    lookup: (path) => {
+      const e = r.entries.get(path);
+      return e ? { oid: e.oid, type: e.type } : undefined;
+    },
+    numbers: (n) => r.numbers.get(n),
+    hasRaw: (oid) => r.raw.has(oid),
+  };
+}
+
+const treeUrl = (r: Repo, path: string) => (path ? `${r.base}/tree/${encodeURIComponent(r.branch)}/${encodePath(path)}/` : `${r.base}/`);
+const blobUrl = (r: Repo, path: string) => `${r.base}/blob/${encodeURIComponent(r.branch)}/${encodePath(path)}`;
+export const rawUrl = (r: Repo, oid: string, path: string) => `${r.base}/raw/${oid}/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;
+
+/** The newest commit touching `path`, as the bar above a file list or file. */
+function lastCommitBar(r: Repo, path: string, extra = "") {
+  const oid = r.last.get(path) ?? r.tip.oid;
+  const c = r.commits.get(oid) ?? r.tip;
+  return `<div class="boxhead"><div class="headline">${avatar(c.author.name)}<span class="who">${escape(c.author.name)}</span><span class="msg">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)}</span></div><div class="right"><span class="meta">${shaLink(r, c.oid)} · ${date(c.committer.time)}</span>${extra}</div></div>`;
+}
+
+function crumbs(r: Repo, path: string, isFile: boolean) {
+  const parts = path.split("/");
+  let at = "";
+  const out = [`<a href="${r.base}/">${escape(r.name)}</a>`];
+  parts.forEach((part, i) => {
+    at = at ? `${at}/${part}` : part;
+    const lastPart = i === parts.length - 1;
+    out.push(`<span class="sep">/</span>`);
+    out.push(lastPart ? `<b>${escape(part)}</b>` : `<a href="${treeUrl(r, at)}">${escape(part)}</a>`);
+  });
+  const copy = `<button type="button" class="btn small" data-copy="${escape(path)}" aria-label="Copy path">${ICON.copy}</button>`;
+  return `<h1 class="path"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span>${out.join("")}${isFile ? copy : ""}</h1>`;
+}
+
+function fileTable(r: Repo, dir: string) {
+  const rows: string[] = [];
+  if (dir) {
+    const up = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+    rows.push(`<tr class="up"><td class="n" colspan="3"><a href="${treeUrl(r, up)}" aria-label="Parent directory">${ICON.dir}<span>..</span></a></td></tr>`);
+  }
+  for (const e of r.children.get(dir) ?? []) {
+    const name = e.path.slice(dir ? dir.length + 1 : 0);
+    const oid = r.last.get(e.path);
+    const c = oid ? r.commits.get(oid) : undefined;
+    let link: string;
+    if (e.type === "tree") link = `<a href="${treeUrl(r, e.path)}">${ICON.dir.replace("<svg", '<svg class="d"')}<span>${escape(name)}</span></a>`;
+    else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${escape(name)} @ ${short(e.oid)}</span></span>`;
+    else link = `<a href="${blobUrl(r, e.path)}">${ICON.file.replace("<svg", '<svg class="f"')}<span>${escape(name)}</span></a>`;
+    const msg = c ? `<a href="${r.base}/commit/${c.oid}" title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
+    rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
+  }
+  return `<table class="files" aria-label="Files in ${escape(dir || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
+}
+
+const README = /^readme(\.(md|markdown|mdown|txt|rst))?$/i;
+function readmeOf(r: Repo, dir: string) {
+  const kids = (r.children.get(dir) ?? []).filter((e) => e.type === "blob" && README.test(e.path.slice(dir ? dir.length + 1 : 0)));
+  return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
+}
+
+/** The README (or any Markdown) document as a box. */
+export function documentBox(r: Repo, entry: TreeEntry, text: string, heading: string) {
+  const dir = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
+  const body = /\.(md|markdown|mdown)$/i.test(entry.path) ? `<div class="md">${markdown(text, linkContext(r, dir))}</div>` : `<div class="md"><pre>${escape(text)}</pre></div>`;
+  return `<section class="box readme" aria-label="${escape(heading)}"><div class="boxhead">${ICON.book}<a href="${blobUrl(r, entry.path)}" class="who">${escape(heading)}</a></div>${body}</section>`;
+}
+
+/* ---------------------------------------------------------------- languages */
+
+const LANGS: Record<string, [string, string]> = {
+  rs: ["Rust", "#dea584"], ts: ["TypeScript", "#3178c6"], tsx: ["TypeScript", "#3178c6"], mts: ["TypeScript", "#3178c6"], js: ["JavaScript", "#f1e05a"],
+  mjs: ["JavaScript", "#f1e05a"], cjs: ["JavaScript", "#f1e05a"], jsx: ["JavaScript", "#f1e05a"], py: ["Python", "#3572A5"], sh: ["Shell", "#89e051"],
+  bash: ["Shell", "#89e051"], go: ["Go", "#00ADD8"], c: ["C", "#8a8f98"], h: ["C", "#8a8f98"], cc: ["C++", "#f34b7d"], cpp: ["C++", "#f34b7d"],
+  hpp: ["C++", "#f34b7d"], html: ["HTML", "#e34c26"], css: ["CSS", "#663399"], scss: ["SCSS", "#c6538c"], lean: ["Lean", "#4c7bd9"], java: ["Java", "#b07219"],
+  kt: ["Kotlin", "#A97BFF"], swift: ["Swift", "#F05138"], rb: ["Ruby", "#701516"], php: ["PHP", "#4F5D95"], cs: ["C#", "#178600"], lua: ["Lua", "#5b7bd6"],
+  zig: ["Zig", "#ec915c"], nix: ["Nix", "#7e7eff"], hs: ["Haskell", "#5e5086"], ml: ["OCaml", "#ef7a08"], ex: ["Elixir", "#6e4a7e"], sql: ["SQL", "#e38c00"],
+  wgsl: ["WGSL", "#1a5e9a"], glsl: ["GLSL", "#5686a5"], tla: ["TLA+", "#4b0079"], v: ["Coq", "#d0b68c"], dart: ["Dart", "#00B4AB"], scala: ["Scala", "#c22d40"],
+  ps1: ["PowerShell", "#3d6ec2"], mk: ["Makefile", "#427819"], dockerfile: ["Dockerfile", "#384d54"], wat: ["WebAssembly", "#7a5ef0"], proto: ["Protocol Buffer", "#5a8dd6"],
+};
+
+export function languages(entries: Iterable<TreeEntry>) {
+  const totals = new Map<string, [number, string]>();
+  let all = 0;
+  for (const e of entries) {
+    if (e.type !== "blob" || e.size <= 0) continue;
+    const name = e.path.slice(e.path.lastIndexOf("/") + 1);
+    const ext = name === "Makefile" ? "mk" : name === "Dockerfile" ? "dockerfile" : name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+    const lang = LANGS[ext];
+    if (!lang) continue;
+    const prev = totals.get(lang[0]) ?? [0, lang[1]];
+    prev[0] += e.size;
+    totals.set(lang[0], prev);
+    all += e.size;
+  }
+  const sorted = [...totals.entries()].sort((a, b) => b[1][0] - a[1][0] || a[0].localeCompare(b[0]));
+  const out: { name: string; color: string; share: number }[] = [];
+  let other = 0;
+  for (const [name, [n, color]] of sorted) {
+    const share = all ? n / all : 0;
+    if (out.length < 6 && share >= 0.005) out.push({ name, color, share });
+    else other += share;
+  }
+  if (other > 0.0005) out.push({ name: "Other", color: "#5b6576", share: other });
+  return out;
+}
+
+function languageSection(langs: ReturnType<typeof languages>) {
+  if (!langs.length) return "";
+  const pct = (s: number) => (s * 100 >= 10 ? (s * 100).toFixed(0) : (s * 100).toFixed(1));
+  return `<section><h2>Languages</h2><div class="langbar" role="img" aria-label="${escape(langs.map((l) => `${l.name} ${pct(l.share)}%`).join(", "))}">${langs
+    .map((l) => `<span style="flex:${l.share.toFixed(4)};background:${l.color}"></span>`)
+    .join("")}</div><ul class="langs">${langs.map((l) => `<li><i style="background:${l.color}"></i><b>${escape(l.name)}</b> ${pct(l.share)}%</li>`).join("")}</ul></section>`;
+}
+
+/* ---------------------------------------------------------------- code pages */
+
+export interface HomeExtras {
+  readme?: { entry: TreeEntry; text: string };
+  issues: { open: number; closed: number };
+  pulls: { open: number; closed: number };
+  generatedAt: string;
+  forgeTip: string;
+}
+
+export function home(r: Repo, x: HomeExtras): Fragment {
+  const langs = languages(r.entries.values());
+  const files = [...r.entries.values()].filter((e) => e.type === "blob").length;
+  const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" href="${r.base}/branches/">${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" href="${r.base}/tags/">${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" href="${r.base}/commits/">${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
+  const list = `<div class="box">${lastCommitBar(r, "")}${fileTable(r, "")}</div>`;
+  const readme = x.readme ? documentBox(r, x.readme.entry, x.readme.text, x.readme.entry.path) : "";
+  // The description already stands under the repository name, so About lists facts only.
+  const about = `<section class="about"><h2>About</h2><ul class="facts">
+${r.upstream ? `<li>${ICON.link}<a href="${escape(r.upstream)}" rel="nofollow noopener">${escape(r.upstream.replace(/^https:\/\//, ""))}</a></li>` : ""}
+<li>${ICON.history}<a href="${r.base}/commits/"><b>${grouped(r.counts.commits)}</b> commits on ${escape(r.branch)}</a></li>
+<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span></li>
+<li>${ICON.issue}<a href="${r.base}/issues/"><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
+<li>${ICON.pull}<a href="${r.base}/pulls/"><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
+</ul></section>`;
+  const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated from the refs that FrankenGit's <code>fg serve-http</code> advertised at ${date(Date.parse(x.generatedAt) / 1000, false)}, read from a Git mirror holding the same object ids. ${escape(r.branch)} is <a href="${r.base}/commit/${x.forgeTip}"><code>${short(x.forgeTip)}</code></a>. Issues and pull requests come from the forge's own API.</p></section>`;
+  return {
+    title: r.description ? `${r.owner}/${r.name}: ${r.description}` : `${r.owner}/${r.name}`,
+    tab: "code",
+    html: `<div class="cols"><div class="stack">${toolbar}${list}${readme}</div><aside>${about}${languageSection(langs)}${prov}</aside></div>`,
+  };
+}
+
+export function tree(r: Repo, dir: string, readme?: { entry: TreeEntry; text: string }): Fragment {
+  return {
+    title: `${dir} at ${r.branch}`,
+    tab: "code",
+    html: `${crumbs(r, dir, false)}<div class="stack"><div class="box">${lastCommitBar(r, dir)}${fileTable(r, dir)}</div>${readme ? documentBox(r, readme.entry, readme.text, readme.entry.path.slice(dir.length + 1)) : ""}</div>`,
+  };
+}
+
+/** Text files above this many bytes are not shown inline; their raw copy is linked instead. */
+export const MAX_INLINE_TEXT = 1_500_000;
+const IMAGE = /\.(png|jpe?g|gif|webp|ico|bmp|avif|svg)$/i;
+
+export function isBinary(data: Uint8Array) {
+  const n = Math.min(data.length, 8000);
+  for (let i = 0; i < n; i++) if (data[i] === 0) return true;
+  return false;
+}
+
+export function blob(r: Repo, entry: TreeEntry, data: Uint8Array): Fragment {
+  const path = entry.path;
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const raw = r.raw.has(entry.oid) ? rawUrl(r, entry.oid, path) : undefined;
+  const actions = raw ? `<a class="btn small" href="${raw}">Raw</a><a class="btn small" href="${raw}" download="${escape(name)}">Download</a>` : "";
+  let meta = bytes(data.length);
+  let body: string;
+  let toggle = "";
+  if (IMAGE.test(name) && raw) {
+    body = `<div class="raw-img"><img src="${raw}" alt="${escape(name)}" decoding="async"></div>`;
+  } else if (isBinary(data)) {
+    body = `<p class="note">Binary file, ${bytes(data.length)}. ${raw ? `<a href="${raw}" download="${escape(name)}">Download it</a>.` : "It is not shown."}</p>`;
+  } else if (data.length > MAX_INLINE_TEXT) {
+    body = `<p class="note">This file is ${bytes(data.length)}, too large to show here. ${raw ? `<a href="${raw}">View it raw</a>.` : ""}</p>`;
+  } else {
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
+    const lines = codeLines(text, path);
+    const count = text === "" ? 0 : lines.length;
+    const lang = languageName(path);
+    meta = `${plural(count, "line")} · ${bytes(data.length)}${lang ? ` · ${escape(lang)}` : ""}`;
+    const table = `<div class="codewrap"><table class="code"><tbody>${lines
+      .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
+      .join("")}</tbody></table></div>`;
+    if (/\.(md|markdown|mdown)$/i.test(name)) {
+      const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+      toggle = `<div class="seg" role="tablist"><a href="#preview" data-view="preview" aria-current="true">Preview</a><a href="#code" data-view="code">Code</a></div>`;
+      body = `<div data-pane="preview"><div class="md">${markdown(text, linkContext(r, dir))}</div></div><div data-pane="code" hidden>${table}</div>`;
+    } else body = count ? table : `<p class="note">This file is empty.</p>`;
+  }
+  return {
+    title: `${path} at ${r.branch}`,
+    tab: "code",
+    html: `${crumbs(r, path, true)}<div class="stack"><div class="box">${lastCommitBar(r, path)}</div><div class="box"><div class="boxhead blobhead">${toggle}<span class="fname">${escape(name)}</span><span class="meta">${meta}</span><div class="right">${actions}</div></div>${body}</div></div>`,
+  };
+}
+
+/* ---------------------------------------------------------------- history */
+
+export const COMMITS_PER_PAGE = 50;
+
+function pager(base: string, page: number, pages: number, query: (p: number) => string) {
+  if (pages <= 1) return "";
+  const prev = page > 1 ? `<a class="btn" href="${base}${query(page - 1)}" rel="prev">Newer</a>` : `<span class="btn" aria-disabled="true">Newer</span>`;
+  const next = page < pages ? `<a class="btn" href="${base}${query(page + 1)}" rel="next">Older</a>` : `<span class="btn" aria-disabled="true">Older</span>`;
+  return `<nav class="pager" aria-label="Pages">${prev}<span>Page ${grouped(page)} of ${grouped(pages)}</span>${next}</nav>`;
+}
+
+function personLine(p: Person, verb: string) {
+  return `${avatar(p.name, " sm")}<span class="who">${escape(p.name)}</span> ${verb} ${date(p.time)}`;
+}
+
+export function commitList(r: Repo, list: Commit[], page: number, pages: number): Fragment {
+  const days: [string, Commit[]][] = [];
+  for (const c of list) {
+    const key = dayKey(c.committer.time);
+    const last = days[days.length - 1];
+    if (last && last[0] === key) last[1].push(c);
+    else days.push([key, [c]]);
+  }
+  const html = days
+    .map(
+      ([key, cs]) =>
+        `<section class="day"><h3>${ICON.commit}Commits on ${dayLabel(key)}</h3><ul class="rows box">${cs
+          .map(
+            (c) =>
+              `<li><div class="main"><a class="title" href="${r.base}/commit/${c.oid}">${escape(c.subject) || "<i>(no message)</i>"}</a><div class="sub">${personLine(c.author, "committed")}${c.parents.length > 1 ? ` · <span class="badge">merge</span>` : ""}</div></div><div class="side">${shaLink(r, c.oid)}${copyButton(c.oid, "Copy full commit id")}</div></li>`,
+          )
+          .join("")}</ul></section>`,
+    )
+    .join("");
+  const head = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><span class="stat"><b>${grouped(r.counts.commits)}</b> commits, newest first</span></div>`;
+  return {
+    title: page > 1 ? `Commits on ${r.branch}, page ${page}` : `Commits on ${r.branch}`,
+    tab: "commits",
+    html: head + html + pager(`${r.base}/commits/`, page, pages, (p) => (p === 1 ? "" : `?page=${p}`)),
+  };
+}
+
+/* ---------------------------------------------------------------- one commit */
+
+/** Diffs beyond these are listed but not drawn. */
+const MAX_DRAWN_FILES = 300;
+
+function diffTable(f: FileDiff) {
+  const rows: string[] = [];
+  for (const h of f.hunks) {
+    rows.push(`<tr class="h"><td class="o"></td><td class="w"></td><td class="c" colspan="2">${escape(h.header)}</td></tr>`);
+    let o = h.oldStart;
+    let w = h.newStart;
+    for (const l of h.lines) {
+      const text = escape(l.text) || " ";
+      if (l.t === "+") rows.push(`<tr class="a"><td class="o"></td><td class="w">${w++}</td><td class="s">+</td><td class="c">${text}</td></tr>`);
+      else if (l.t === "-") rows.push(`<tr class="d"><td class="o">${o++}</td><td class="w"></td><td class="s">-</td><td class="c">${text}</td></tr>`);
+      else if (l.t === "\\") rows.push(`<tr class="e"><td class="o"></td><td class="w"></td><td class="s"></td><td class="c">${escape(l.text)}</td></tr>`);
+      else rows.push(`<tr><td class="o">${o++}</td><td class="w">${w++}</td><td class="s"></td><td class="c">${text}</td></tr>`);
+    }
+  }
+  if (f.omitted) rows.push(`<tr class="e"><td class="o"></td><td class="w"></td><td class="s"></td><td class="c">${plural(f.omitted, "more changed line")} not shown</td></tr>`);
+  return rows.length ? `<div class="codewrap"><table class="dtab"><tbody>${rows.join("")}</tbody></table></div>` : "";
+}
+
+function diffBlocks(a: number, d: number) {
+  const total = a + d;
+  if (!total) return "";
+  const greens = Math.round((a / total) * 5);
+  return `<span class="blocks" aria-hidden="true">${"<i class=a></i>".repeat(greens)}${"<i class=d></i>".repeat(5 - greens)}</span>`;
+}
+
+const STATUS: Record<FileDiff["status"], string> = { added: "added", deleted: "deleted", modified: "", renamed: "renamed", copied: "copied", mode: "mode" };
+
+/** Changed files a page lists by name; past this the list ends with a count. */
+const MAX_LISTED_FILES = 3000;
+
+export function diffSection(files: FileDiff[], note = "") {
+  const adds = files.reduce((n, f) => n + f.additions, 0);
+  const dels = files.reduce((n, f) => n + f.deletions, 0);
+  // A patch that was not read (too large) has paths but no counts or hunks: the page lists the
+  // paths under one note instead of drawing a section per file.
+  const unread = files.find((f) => f.notDrawn)?.notDrawn;
+  const counts = (f: FileDiff) => (unread ? "" : `<span class="plus">+${grouped(f.additions)}</span><span class="minus">−${grouped(f.deletions)}</span>`);
+  const pathOf = (f: FileDiff) => (f.status === "deleted" ? f.oldPath : f.newPath);
+  const listed = files.slice(0, MAX_LISTED_FILES);
+  const unlisted = files.length - listed.length;
+  const toc = files.length > 1 || (unread && files.length)
+    ? `<details class="filetoc box"${files.length <= 30 || unread ? " open" : ""}><summary class="boxhead">${plural(files.length, "changed file")}</summary><ul>${listed
+        .map((f, i) => {
+          const mark = f.status === "added" ? '<span class="plus">+</span>' : f.status === "deleted" ? '<span class="minus">−</span>' : "<span>·</span>";
+          // Only drawn files have a section to jump to.
+          const href = !unread && i < MAX_DRAWN_FILES ? ` href="#diff-${i}"` : "";
+          return `<li><a${href}>${mark}<span>${escape(pathOf(f))}</span>${counts(f)}</a></li>`;
+        })
+        .join("")}${unlisted ? `<li class="more">and ${plural(unlisted, "more file")}</li>` : ""}</ul></details>`
+    : "";
+  if (unread) {
+    const stats = `<p class="stats">${note}<b>${plural(files.length, "changed file")}</b>.</p>`;
+    return `${stats}<div class="box"><p class="note">${escape(unread)} The changed files are listed below.</p></div>${toc}`;
+  }
+  const blocks = files
+    .slice(0, MAX_DRAWN_FILES)
+    .map((f, i) => {
+      const label = f.status === "renamed" || f.status === "copied" ? `${escape(f.oldPath)} → ${escape(f.newPath)}` : escape(pathOf(f));
+      const badge = STATUS[f.status] ? `<span class="badge ${f.status}">${STATUS[f.status]}</span>` : "";
+      const mode = f.oldMode && f.newMode && f.oldMode !== f.newMode ? `<span class="badge">${f.oldMode} → ${f.newMode}</span>` : "";
+      let body: string;
+      if (f.binary) body = `<p class="note">Binary, or larger than 1 MiB: the change is not drawn.</p>`;
+      else body = diffTable(f) || `<p class="note">${f.status === "renamed" ? "File renamed without changes." : f.status === "mode" ? "Mode changed." : "Empty file."}</p>`;
+      return `<section class="box diff" id="diff-${i}"><div class="diffhead">${badge}<span class="p">${label}</span>${mode}${counts(f)}${diffBlocks(f.additions, f.deletions)}</div>${body}</section>`;
+    })
+    .join("");
+  const rest = files.length > MAX_DRAWN_FILES ? `<div class="box"><p class="note">The other ${plural(files.length - MAX_DRAWN_FILES, "changed file")} ${files.length - MAX_DRAWN_FILES === 1 ? "is" : "are"} listed above but not drawn: a page draws at most ${MAX_DRAWN_FILES}.</p></div>` : "";
+  const stats = `<p class="stats">${note}Showing <b>${plural(files.length, "changed file")}</b> with <span class="plus">${plural(adds, "addition")}</span> and <span class="minus">${plural(dels, "deletion")}</span>.</p>`;
+  return stats + toc + blocks + rest;
+}
+
+/** Message lines beyond which a commit page folds the message. */
+const MESSAGE_FOLD_LINES = 16;
+
+export function commitPage(r: Repo, c: Commit, files: FileDiff[]): Fragment {
+  // A long message is folded to its first lines; the checkbox unfolds it without script.
+  const lines = c.body ? c.body.split("\n").length : 0;
+  const message = c.body ? messageHtml(r, c.body) : "";
+  const body = !c.body
+    ? ""
+    : lines > MESSAGE_FOLD_LINES
+      ? `<div class="cbody"><input type="checkbox" id="cbody-more" class="sr"><pre>${message}</pre><label for="cbody-more" class="btn small"><span class="more">Show all ${grouped(lines)} lines</span><span class="less">Show less</span></label></div>`
+      : `<pre>${message}</pre>`;
+  const authorLine = personLine(c.author, "authored");
+  const committer = c.committer.name !== c.author.name || c.committer.email !== c.author.email ? ` · <span class="who">${escape(c.committer.name)}</span> committed ${date(c.committer.time)}` : "";
+  const parents = c.parents.length
+    ? `<span>${c.parents.length === 1 ? "parent" : `${c.parents.length} parents`} ${c.parents.map((p) => shaLink(r, p)).join(" ")}</span>`
+    : `<span>root commit</span>`;
+  const note = c.parents.length > 1 ? "Merge commit: the changes below are against its first parent. " : "";
+  return {
+    title: `${c.subject || "(no message)"} · ${short(c.oid)}`,
+    tab: "commits",
+    description: `Commit ${c.oid} by ${c.author.name}`,
+    html: `<article><div class="box"><div class="commit-hero"><h1>${subjectHtml(r, c.subject) || "<i>(no message)</i>"}</h1>${body}</div><div class="commit-meta"><span class="byline">${authorLine}${committer}</span><span class="right">${parents}<span>commit <code class="sha">${c.oid}</code></span>${copyButton(c.oid, "Copy full commit id")}</span></div></div>${diffSection(files, note)}</article>`,
+  };
+}
+
+/* ---------------------------------------------------------------- refs */
+
+export function refList(r: Repo, refs: Ref[], kind: "branches" | "tags"): Fragment {
+  const isBranch = kind === "branches";
+  const prefix = isBranch ? "refs/heads/" : "refs/tags/";
+  const rows = refs
+    .filter((x) => x.name.startsWith(prefix))
+    .map((x) => ({ ref: x, c: r.commits.get(x.commit) }))
+    .sort((a, b) => {
+      if (isBranch && a.ref.name === `refs/heads/${r.branch}`) return -1;
+      if (isBranch && b.ref.name === `refs/heads/${r.branch}`) return 1;
+      return (b.c?.committer.time ?? 0) - (a.c?.committer.time ?? 0) || a.ref.name.localeCompare(b.ref.name);
+    })
+    .map(({ ref, c }) => {
+      const name = ref.name.slice(prefix.length);
+      const dflt = isBranch && name === r.branch ? ` <span class="default">default</span>` : "";
+      const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)} · ${personLine(c.committer, "")}</div>` : "";
+      return `<li class="refrow"><div class="main"><a class="title" href="${r.base}/commit/${ref.commit}">${isBranch ? ICON.branch : ICON.tag} ${escape(name)}</a>${dflt}${sub}</div><div class="side">${shaLink(r, ref.commit)}</div></li>`;
+    });
+  const n = rows.length;
+  return {
+    title: isBranch ? "Branches" : "Tags",
+    tab: kind,
+    html: `<div class="toolbar"><span class="stat"><b>${grouped(n)}</b> ${isBranch ? (n === 1 ? "branch" : "branches") : n === 1 ? "tag" : "tags"}${isBranch ? "" : ", newest first"}</span></div>${n ? `<ul class="rows box">${rows.join("")}</ul>` : `<div class="box"><p class="note">No ${kind}.</p></div>`}`,
+  };
+}
+
+/* ---------------------------------------------------------------- issues and pull requests */
+
+export const ISSUES_PER_PAGE = 50;
+
+/**
+ * The GitHub import's attribution block of a record, when the record is the import's own: the
+ * importing principal wrote it. Anyone else's copy of such a block is ordinary text, so no one can
+ * appear under another login's name or date by pasting one.
+ */
+export function provenance(r: Repo, actor: string | null | undefined, body: unknown): Imported | undefined {
+  if (!r.importer || actor !== r.importer || typeof body !== "string") return undefined;
+  return imported(body);
+}
+
+/** Who opened a record, for display: the imported GitHub login, or the forge principal. */
+function opener(principal: string | null, prov: Imported | undefined) {
+  if (prov?.login) return { name: prov.login, html: `<span class="who">${escape(prov.login)}</span>` };
+  const p = principal ? `principal ${principal.slice(0, 8)}` : "unknown";
+  return { name: p, html: `<span class="who" title="${escape(principal ?? "")}">${escape(p)}</span>` };
+}
+
+const isoSeconds = (iso: string | undefined) => {
+  const ms = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(ms) ? ms / 1000 : undefined;
+};
+
+function stateIcon(kind: "issues" | "pulls", state: string) {
+  if (kind === "issues") return state === "open" ? `<span class="st-open">${ICON.issue}</span>` : `<span class="st-closed">${ICON.issueClosed}</span>`;
+  if (state === "merged") return `<span class="st-merged">${ICON.merged}</span>`;
+  return state === "open" ? `<span class="st-open">${ICON.pull}</span>` : `<span class="st-declined">${ICON.pullClosed}</span>`;
+}
+
+export interface ListItem {
+  number: number;
+  title: string;
+  state: string;
+  labels: string[];
+  comments: number;
+  principal: string | null;
+  prov?: Imported;
+}
+
+export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[], state: "open" | "closed", page: number, counts: { open: number; closed: number }): Fragment {
+  const pages = Math.max(1, Math.ceil(items.length / ISSUES_PER_PAGE));
+  const shown = items.slice((page - 1) * ISSUES_PER_PAGE, page * ISSUES_PER_PAGE);
+  const noun = kind === "issues" ? "issue" : "pull request";
+  const seg = `<div class="seg" role="tablist"><a href="${r.base}/${kind}/"${state === "open" ? ' aria-current="page"' : ""}>${stateIcon(kind, "open")}${grouped(counts.open)} Open</a><a href="${r.base}/${kind}/?state=closed"${state === "closed" ? ' aria-current="page"' : ""}>${kind === "issues" ? ICON.issueClosed : ICON.merged}${grouped(counts.closed)} Closed</a></div>`;
+  const rows = shown
+    .map((it) => {
+      const who = opener(it.principal, it.prov);
+      const when = isoSeconds(it.prov?.createdAt);
+      const labels = it.labels.map(labelPill).join(" ");
+      const comments = it.comments ? `<span class="side meta" title="${plural(it.comments, "comment")}">${ICON.comment}${grouped(it.comments)}</span>` : "";
+      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" href="${r.base}/${kind}/${it.number}">${escape(it.title)}</a> ${labels}<div class="sub">#${it.number} opened${when ? ` ${date(when)}` : ""} by ${who.html}${it.prov ? ` · <span class="imported">imported from GitHub</span>` : ""}</div></div>${comments}</li>`;
+    })
+    .join("");
+  const empty = `<div class="box"><p class="note">${state === "open" ? `No open ${noun}s.` : `No closed ${noun}s.`}${kind === "pulls" && !counts.open && !counts.closed ? " This repository has no pull requests on the forge yet." : ""}</p></div>`;
+  const q = (p: number) => {
+    const parts = [state === "closed" ? "state=closed" : "", p > 1 ? `page=${p}` : ""].filter(Boolean);
+    return parts.length ? `?${parts.join("&")}` : "";
+  };
+  return {
+    title: `${kind === "issues" ? "Issues" : "Pull requests"}${state === "closed" ? " (closed)" : ""}${page > 1 ? `, page ${page}` : ""}`,
+    tab: kind,
+    html: `<div class="toolbar">${seg}</div>${shown.length ? `<ul class="rows box">${rows}</ul>` : empty}${pager(`${r.base}/${kind}/`, page, pages, q)}`,
+  };
+}
+
+function post(r: Repo, who: { name: string; html: string }, when: number | undefined, body: string, url: string | undefined, tag = "") {
+  const text = body.trim() ? markdown(body, linkContext(r, "")) : `<p class="meta"><i>No description provided.</i></p>`;
+  const source = url ? ` · <a class="imported" href="${escape(url)}" rel="nofollow noopener">imported from GitHub</a>` : "";
+  return `<div class="post">${avatar(who.name)}<div class="box"><div class="boxhead">${who.html}${tag}<span class="meta">${when ? `commented ${date(when)}` : ""}${source}</span></div><div class="md">${text}</div></div></div>`;
+}
+
+function eventLine(icon: string, cls: string, html: string) {
+  return `<div class="event"><span class="dot ${cls}">${icon}</span><span>${html}</span></div>`;
+}
+
+export function issuePage(r: Repo, h: IssueHistory): Fragment {
+  const is = h.issue;
+  const openEvent = h.events.find((e) => e.action.name === "open");
+  const openProv = openEvent ? provenance(r, openEvent.actor, openEvent.action.body) : provenance(r, is.opened_by, is.body);
+  const who = opener(openEvent?.actor ?? is.opened_by, openProv);
+  // The import records one closing time, the last; only the last close event can carry it.
+  const lastClose = h.events.findLastIndex((e) => e.action.name === "close");
+  const timeline: string[] = [];
+  for (const [i, e] of h.events.entries()) {
+    const a = e.action;
+    const prov = provenance(r, e.actor, a.body);
+    if (a.name === "open") {
+      timeline.push(post(r, who, isoSeconds(openProv?.createdAt), openProv ? openProv.body : String(a.body ?? ""), openProv?.url, ` <span class="badge">author</span>`));
+    } else if (a.name === "comment") {
+      const by = opener(e.actor, prov);
+      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov ? prov.body : String(a.body ?? ""), prov?.url, by.name === who.name ? ` <span class="badge">author</span>` : ""));
+    } else if (a.name === "close") {
+      const when = i === lastClose && is.state !== "open" ? isoSeconds(openProv?.closedAt) : undefined;
+      const reason = openProv?.stateReason === "not_planned" ? " as not planned" : openProv?.stateReason === "completed" ? " as completed" : "";
+      timeline.push(eventLine(ICON.issueClosed, "closed", `<b>Closed</b>${reason}${when ? ` ${date(when)}` : ""}`));
+    } else if (a.name === "reopen") {
+      timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
+    } else {
+      const detail = Array.isArray(a.labels) ? ` ${a.labels.map((l) => labelPill(String(l))).join(" ")}` : typeof a.title === "string" ? `: ${escape(a.title)}` : "";
+      timeline.push(eventLine(ICON.history, "", `${escape(a.name.replace(/_/g, " "))}${detail}`));
+    }
+  }
+  const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
+  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>${escape(is.milestone)}</p></section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
+  return {
+    title: `${is.title} · Issue #${is.number}`,
+    tab: "issues",
+    description: `Issue #${is.number}: ${is.title}`,
+    html: `<div class="ihead"><h1>${escape(is.title)} <span>#${is.number}</span></h1><div class="sub">${state}<span>${who.html} opened this issue${openProv?.createdAt ? ` ${date(isoSeconds(openProv.createdAt)!)}` : ""} · ${plural(is.comments, "comment")}</span></div></div><div class="cols"><div class="timeline">${timeline.join("")}</div>${side}</div>`,
+  };
+}
+
+export function pullPage(r: Repo, h: PullHistory, commits: Commit[], files: FileDiff[] | undefined): Fragment {
+  const p = h.pull;
+  const d = p.data;
+  const prov = d ? provenance(r, p.opened_by, d.body) : undefined;
+  const who = opener(p.opened_by, prov);
+  const title = d?.title ?? `Pull request ${p.number}`;
+  const timeline: string[] = [post(r, who, isoSeconds(prov?.createdAt), prov ? prov.body : (d?.body ?? ""), prov?.url, ` <span class="badge">author</span>`)];
+  for (const c of h.comments) {
+    const cp = provenance(r, c.actor, c.body);
+    const by = opener(c.actor, cp);
+    timeline.push(post(r, by, isoSeconds(cp?.createdAt), cp ? cp.body : c.body, cp?.url));
+  }
+  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${shaLink(r, p.merge.merge_commit)}${prov?.closedAt ? ` ${date(isoSeconds(prov.closedAt)!)}` : ""}`));
+  else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", `<b>Closed</b>${prov?.closedAt ? ` ${date(isoSeconds(prov.closedAt)!)}` : ""}`));
+  const state = p.state === "open" ? `<span class="state open">${ICON.pull}Open</span>` : p.state === "merged" ? `<span class="state merged">${ICON.merged}Merged</span>` : `<span class="state declined">${ICON.pullClosed}Closed</span>`;
+  const refs = d ? `<code>${escape((d.target_ref ?? "").replace(/^refs\/heads\//, ""))}</code> ← <code>${escape((d.source_ref ?? "").replace(/^refs\/heads\//, ""))}</code>` : "";
+  const commitRows = commits.length
+    ? `<section><h2 class="h2">${plural(commits.length, "commit")}</h2><ul class="rows box">${commits
+        .map((c) => `<li><div class="main"><a class="title" href="${r.base}/commit/${c.oid}">${escape(c.subject)}</a><div class="sub">${personLine(c.author, "committed")}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
+        .join("")}</ul></section>`
+    : "";
+  const filesHtml = files ? `<section><h2 class="h2">Files changed</h2>${diffSection(files)}</section>` : d ? `<p class="note">The source commit ${short(d.source_tip)} is not in the mirror these pages are generated from, so its changes are not shown.</p>` : "";
+  const side = `<aside><section><h2>Labels</h2>${p.labels.length ? p.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>On the forge</h2><p class="prov">Forge record version ${p.version}. ${prov ? `Imported from <a href="${escape(prov.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
+  return {
+    title: `${title} · Pull request #${p.number}`,
+    tab: "pulls",
+    description: `Pull request #${p.number}: ${title}`,
+    html: `<div class="ihead"><h1>${escape(title)} <span>#${p.number}</span></h1><div class="sub">${state}<span>${who.html} wants to merge ${refs}</span></div></div><div class="cols"><div class="stack"><div class="timeline">${timeline.join("")}</div>${commitRows}${filesHtml}</div>${side}</div>`,
+  };
+}

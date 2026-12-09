@@ -35,8 +35,28 @@ const ASSETS = {
   },
 };
 
+// VIEWER_DIR: a directory `bun src/viewer/generate.ts --local <dir>` wrote, standing in for the
+// PAGES KV namespace (each value under the SHA-256 of its key, its metadata beside it).
+const viewerDir = process.env.VIEWER_DIR;
+const keyFile = (key: string) => join(viewerDir!, new Bun.CryptoHasher("sha256").update(key).digest("hex"));
+const viewerPages = viewerDir
+  ? {
+      async get(key: string) {
+        const f = keyFile(key);
+        return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : null;
+      },
+      async getWithMetadata(key: string) {
+        const f = keyFile(key);
+        if (!existsSync(f)) return { value: null, metadata: null };
+        const bytes = readFileSync(f);
+        return { value: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), metadata: JSON.parse(readFileSync(`${f}.json`, "utf8")).metadata };
+      },
+    }
+  : undefined;
+
 const env = {
   ASSETS,
+  PAGES: viewerPages,
   FORGE_ORIGIN: process.env.FORGE_ORIGIN ?? "",
   FORGE_ROUTE: process.env.FORGE_ROUTE ?? "",
   FORGE_TOKEN: process.env.FORGE_TOKEN ?? "",

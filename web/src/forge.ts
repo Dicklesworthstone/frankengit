@@ -1,13 +1,33 @@
 /**
- * /forge/: the lobby for the live forge. The forge itself is FrankenGit's own `fg serve-http` and
- * browser interface, reached at /forge/frankengit.git/ through worker.js and a Cloudflare Tunnel.
- * Its discovery page needs the site root, so this page stands in for it and links into the real UI.
+ * /forge/: the lobby for the repositories on FrankenGit's own forge. Each repository has fast
+ * generated pages at /forge/<slug>/ (src/viewer: built from the refs `fg serve-http` advertises and
+ * its own API, served from KV by worker.js). FrankenGit's own interface for this project is at
+ * /forge/frankengit.git/ through worker.js and a Cloudflare Tunnel; its discovery page needs the
+ * site root, so this page stands in for it and links into the real UI.
  */
 import { revision } from "./data";
 import { blob, forgeRepo } from "./layout";
 import { icon, terminal } from "./parts";
 
 export const forgeTitle = "Live forge";
+
+/** Repositories with generated pages at /forge/<slug>/ (src/viewer/generate.ts, one config each). */
+export const generatedRepos: readonly string[] = ["asupersync", "frankengit"];
+
+const repos: [slug: (typeof generatedRepos)[number], name: string, what: string, extra: string][] = [
+  [
+    "asupersync",
+    "Dicklesworthstone/asupersync",
+    "Async runtime for Rust where correctness is structural: region-owned tasks, cancel-correct protocols, capability-gated effects, and deterministic replay testing.",
+    "Its Git history, pushed into FrankenGit, and its GitHub issues, imported into the forge’s own tracker. The pages show what the forge holds",
+  ],
+  [
+    "frankengit",
+    "Dicklesworthstone/frankengit",
+    "This project: a Git-compatible, agent-native, repairable, self-hostable code forge.",
+    "Updated from main as it is pushed",
+  ],
+];
 
 const pages: [path: string, label: string, what: string][] = [
   ["ui/", "Source", "Browse the tree at any branch or tag, read files byte for byte, and download a directory as an archive"],
@@ -22,9 +42,19 @@ const pages: [path: string, label: string, what: string][] = [
 export function forgeBody() {
   return `<section class="forge-hero"><div class="wrap">
 <p class="kick"><span class="live-dot" aria-hidden="true"></span>Live · read-only</p>
-<h1 class="d2">The forge, <em class="g">serving itself</em>.</h1>
-<p class="lede">This is FrankenGit’s own HTTP server and browser interface, <code>fg serve-http</code>, serving this project’s repository. The pages below are the forge’s own HTML, scripts and stylesheet. This site adds one line at the top and supplies a read-only token, so you can browse and clone but not push. It runs on one machine behind a Cloudflare tunnel.</p>
+<h1 class="d2">Repositories on <em class="g">FrankenGit’s own forge</em>.</h1>
+<p class="lede">These repositories are hosted by <code>fg serve-http</code>, FrankenGit’s own server, on one machine behind a Cloudflare tunnel. Browse their code, history, issues and pull requests below. The pages are generated from the refs the forge advertises and from its own API, then served from Cloudflare’s edge, so each one opens at once.</p>
 <div class="forge-status" data-fig="forge" aria-live="polite"><span class="dot"></span><span data-forge-text>Checking the forge…</span></div>
+<ul class="forge-repos">${repos
+    .map(
+      ([slug, name, what, extra]) =>
+        `<li><a href="/forge/${slug}/"><b>${name}</b><span>${what}</span><small>${extra}</small>${icon("right")}</a></li>`,
+    )
+    .join("")}</ul>
+</div></section>
+<section class="forge-more"><div class="wrap">
+<h2 class="d3">FrankenGit’s <em class="g">own interface</em>.</h2>
+<p class="kicker">The same server has its own browser interface. For this project it is live below: the forge’s own HTML, scripts and stylesheet, answering each request from the repository as it is now. This site adds one line at the top and supplies a read-only token, so you can browse and clone but not push. Each page is computed on request on one machine, so it is slower than the pages above.</p>
 <ul class="forge-pages">${pages
     .map(([path, label, what]) => `<li><a href="${forgeRepo}/${path}"><b>${label}</b><span>${what}</span>${icon("right")}</a></li>`)
     .join("")}</ul>
@@ -34,7 +64,7 @@ export function forgeBody() {
     `$ git clone --depth 1 https://frankengit.com${forgeRepo}`,
     "$ cd frankengit && git fsck --strict",
   ])}</div>
-<div><h2 class="d3">What is running.</h2><dl class="built"><div><dt>Server</dt><dd><code>fg serve-http</code>, built from this repository. The status line above reads its branches and tags live</dd></div><div><dt>Access</dt><dd>Each page asks for a token. This site fills the field with a placeholder and hides it; its Worker replaces the credential on every request with one that can only read</dd></div><div><dt>Limits</dt><dd>16 requests at a time, the most <code>--max-in-flight</code> allows; pushes are refused because the token only reads</dd></div><div><dt>This page built at</dt><dd><code>${revision.commit.slice(0, 12)}</code></dd></div></dl>
+<div><h2 class="d3">What is running.</h2><dl class="built"><div><dt>Server</dt><dd><code>fg serve-http</code>, built from this repository. The status line above reads its branches and tags live</dd></div><div><dt>Access</dt><dd>The forge’s own pages ask for a token. This site fills the field with a placeholder and hides it; its Worker replaces the credential on every request with one that can only read</dd></div><div><dt>Fast pages</dt><dd>Generated by <code>web/src/viewer</code> from the refs the forge advertises, read from a Git mirror that holds the same object ids, and from the forge’s issue and pull request API; each page footer says when</dd></div><div><dt>Limits</dt><dd>16 requests at a time, the most <code>--max-in-flight</code> allows; pushes are refused because the token only reads</dd></div><div><dt>This page built at</dt><dd><code>${revision.commit.slice(0, 12)}</code></dd></div></dl>
 <p class="kicker small">The HTTP server is loopback-only by design; TLS and the public address come from Cloudflare. Supported team deployment is still open work: see <a class="txt" href="${blob("docs/REALITY_CHECK_AND_BRIDGE_PLAN.md")}">the reality check</a>.</p></div>
 </div></section>`;
 }

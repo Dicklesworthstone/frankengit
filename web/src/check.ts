@@ -5,6 +5,7 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { generatedRepos } from "./forge";
 
 const root = resolve(import.meta.dir, "..");
 const out = resolve(root, process.env.OUT_DIR ?? "out");
@@ -18,8 +19,10 @@ const walk = (dir: string): string[] =>
 
 const files = walk(out);
 const pages = files.filter((f) => f.endsWith(".html"));
-// /forge/frankengit.git/ is the live forge, passed through by worker.js rather than built here.
-const local = (url: string) => !/^(?:[a-z]+:|\/\/|#|data:)/i.test(url) && !url.startsWith("/forge/frankengit.git/");
+// /forge/frankengit.git/ is the live forge, passed through by worker.js rather than built here, and
+// /forge/<slug>/ for each generated repository is served by worker.js from KV.
+const served = ["/forge/frankengit.git/", ...generatedRepos.map((slug) => `/forge/${slug}/`)];
+const local = (url: string) => !/^(?:[a-z]+:|\/\/|#|data:)/i.test(url) && !served.some((prefix) => url.startsWith(prefix));
 const resolves = (url: string) => {
   const path = decodeURI(url.split(/[?#]/)[0]!);
   if (path === "" || path === "/") return existsSync(join(out, "index.html"));

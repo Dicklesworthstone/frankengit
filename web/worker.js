@@ -6,7 +6,11 @@
 //   forwarded request carries the read-only FORGE_TOKEN in place of whatever the client sent, so a
 //   browser or a stock Git client needs no credential, and nothing it sends can be more than a read.
 // - /forge/_status says whether the forge answers, with its live branch and tag counts.
+// - /forge/<slug>/* are pages generated from a forge's repository and stored in KV
+//   (src/viewer/generate.ts writes them; src/viewer/route.ts serves them).
 // - Everything else is the static site in ./out.
+import { viewer } from "./src/viewer/route.ts";
+
 const SITE = "frankengit.com";
 const PREFIX = "/forge/frankengit.git";
 
@@ -36,6 +40,10 @@ export default {
     }
     if (url.pathname === "/forge/_status") return status(env);
     if (url.pathname === PREFIX || url.pathname.startsWith(`${PREFIX}/`)) return forge(request, env, url);
+    if (url.pathname.startsWith("/forge/")) {
+      const generated = await viewer(request, env, url);
+      if (generated) return generated;
+    }
     return env.ASSETS.fetch(request);
   },
 };
