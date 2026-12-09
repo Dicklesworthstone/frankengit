@@ -842,3 +842,52 @@ fn a_fork_point_whose_tree_is_already_queued_by_a_later_commit_is_walked_at_once
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn every_commit_is_visited_before_the_trees_a_merged_side_line_passed() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = OneNode::init(scratch.config(format)).unwrap().0;
+        let (mut originals, main, files) = linear_history(format, "main", 30);
+        // A side line with its own 30-commit history, merged at the tip. The
+        // walk takes a merge's second parent first.
+        let (side_objects, _, side_files) = linear_history(format, "side", 30);
+        let side_tip = side_objects.last().unwrap().id;
+        originals.extend(side_objects);
+        let main_tree = tree(format, &[("f", files[29].id)]);
+        let merge = commit(format, main_tree.id, &[main[29].id, side_tip], "merge");
+        originals.push(merge.clone());
+        put(&node, &originals);
+        let v = fixture_validator(&node, &originals, &[merge.id], PackLimits::default());
+        let bases = ExternalBases {
+            bases: BTreeMap::new(),
+            read_bytes: 0,
+        };
+        // A branch created at main's commit 27: the merge (3 edges), the side
+        // line's commits (2 each, its first 1), then main's commits 29 and 28
+        // (2 each) reach it. Before, the walk expanded the side line's 30
+        // trees on its way back to the merge's first parent: 96 edges.
+        let branch = BTreeSet::from([main[27].id]);
+        for (budget, answer) in [(66, Ok(())), (65, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(frontier.authorize(&branch, &mut left, &mut || true), answer);
+        }
+        // Reusing that commit's snapshot adds its tree and parent (2) and the
+        // file (1).
+        let fork = BTreeSet::from([main[27].id, files[27].id]);
+        for (budget, answer) in [(69, Ok(())), (68, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(frontier.authorize(&fork, &mut left, &mut || true), answer);
+        }
+        // The trees set aside are still a proof path once no commit is left.
+        let side_file = BTreeSet::from([side_files[3].id]);
+        let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+        let mut left = 1000;
+        frontier
+            .authorize(&side_file, &mut left, &mut || true)
+            .unwrap();
+        node.shutdown().unwrap();
+    }
+}

@@ -283,12 +283,17 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
         // a fast-forward: a root commit's tree is walked at once, and its
         // parents are parked in `history`, one group per commit. When that
         // stack empties, phase two pushes the remaining roots and then the
-        // parked groups, so the first parked group pops first. From then on
-        // commit parents are visited ahead of their trees, which keeps file
-        // bodies out of the usual existing-ancestor branch creation path,
-        // except that a commit which is itself required has its tree walked
-        // before its parents, as a required root does in phase one. With no
-        // required root, phase one is empty and the walk is parents-first.
+        // parked groups, so the first parked group pops first. Phase two
+        // visits every reachable commit before any tree, which keeps file
+        // bodies out of the usual existing-ancestor branch creation path: a
+        // commit's tree is set aside in `trees`, and those are walked, the
+        // ones nearest the roots first, only once no commit is left. The stack
+        // alone does not order them so. When a merge's side line has been
+        // walked to its end, the trees it passed would pop before the merge's
+        // first parent, and a side line forking near the start of history
+        // brought every tree below it along. A commit that is itself required
+        // is the exception: its tree is walked at once, as a required root's
+        // is in phase one. With no required root, phase one is empty.
         //
         // An ordinary push reuses objects of the snapshot it extends: the old
         // tip and the unchanged entries of its new trees. Walking history
@@ -302,6 +307,7 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
         // a walk that finds nothing visits the same objects in either order.
         let mut pending = Vec::new();
         let mut history: Vec<Vec<GitOid>> = Vec::new();
+        let mut trees: Vec<GitOid> = Vec::new();
         let mut snapshots = true;
         let mut requirements = BTreeMap::new();
         let (wanted_roots, later_roots): (Vec<&GitOid>, Vec<&GitOid>) = self
@@ -323,6 +329,15 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
         // requirement is nevertheless checked, including after that visit.
         loop {
             let Some(id) = pending.pop() else {
+                if !trees.is_empty() {
+                    // No commit is left: walk the trees set aside, with the
+                    // first one set aside on top.
+                    pending
+                        .try_reserve(trees.len())
+                        .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
+                    pending.extend(trees.drain(..).rev());
+                    continue;
+                }
                 if !snapshots {
                     break;
                 }
@@ -397,18 +412,18 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
             // next, ahead of its parents, rather than after every older tree.
             let extends = wanted.remove(&id) && !snapshots && actual == ObjectType::Commit;
             // Stored edges are traversed deterministically (see the phases
-            // above). While snapshots are expanded, a commit's parents wait.
+            // above). While snapshots are expanded, a commit's parents wait;
+            // afterwards, its tree waits for every other commit.
             let mut parked = Vec::new();
             for (child, kind) in &edges {
                 if extends && *kind != ObjectType::Commit {
                     continue;
                 }
-                let stack =
-                    if snapshots && actual == ObjectType::Commit && *kind == ObjectType::Commit {
-                        &mut parked
-                    } else {
-                        &mut pending
-                    };
+                let stack = match (actual, *kind) {
+                    (ObjectType::Commit, ObjectType::Commit) if snapshots => &mut parked,
+                    (ObjectType::Commit, ObjectType::Tree) if !snapshots => &mut trees,
+                    _ => &mut pending,
+                };
                 enqueue(
                     *child,
                     Some(*kind),
