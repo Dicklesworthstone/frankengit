@@ -285,18 +285,21 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
         // stack empties, phase two pushes the remaining roots and then the
         // parked groups, so the first parked group pops first. From then on
         // commit parents are visited ahead of their trees, which keeps file
-        // bodies out of the usual existing-ancestor branch creation path.
-        // With no required root, phase one is empty and the walk is the
-        // plain parents-first walk.
+        // bodies out of the usual existing-ancestor branch creation path,
+        // except that a commit which is itself required has its tree walked
+        // before its parents, as a required root does in phase one. With no
+        // required root, phase one is empty and the walk is parents-first.
         //
         // An ordinary push reuses objects of the snapshot it extends: the old
         // tip and the unchanged entries of its new trees. Walking history
         // first read every commit and nearly every tree ever written before
         // reaching that snapshot, so the proof's cost grew with the
         // repository's age until it passed the edge budget and refused every
-        // push. The proof is unchanged: only objects reached from visible
-        // roots count, under the same edge and byte budgets, and a walk that
-        // finds nothing visits the same objects in either order.
+        // push. A branch that forks below every visible tip reuses the fork
+        // point's snapshot in the same way, and the fork point is a required
+        // commit but no root. The proof is unchanged: only objects reached
+        // from visible roots count, under the same edge and byte budgets, and
+        // a walk that finds nothing visits the same objects in either order.
         let mut pending = Vec::new();
         let mut history: Vec<Vec<GitOid>> = Vec::new();
         let mut snapshots = true;
@@ -387,25 +390,59 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
                 Ok((kind, edges))
             })?;
             check_kind(actual, expected)?;
-            wanted.remove(&id);
+            // A required commit that phase two reaches is a snapshot the push
+            // extends just as a required root is: typically the fork point of
+            // a branch that leaves history below every visible tip, whose
+            // unchanged entries the new commits reuse. Its tree is walked
+            // next, ahead of its parents, rather than after every older tree.
+            let extends = wanted.remove(&id) && !snapshots && actual == ObjectType::Commit;
             // Stored edges are traversed deterministically (see the phases
             // above). While snapshots are expanded, a commit's parents wait.
             let mut parked = Vec::new();
-            for (child, kind) in edges {
+            for (child, kind) in &edges {
+                if extends && *kind != ObjectType::Commit {
+                    continue;
+                }
                 let stack =
-                    if snapshots && actual == ObjectType::Commit && kind == ObjectType::Commit {
+                    if snapshots && actual == ObjectType::Commit && *kind == ObjectType::Commit {
                         &mut parked
                     } else {
                         &mut pending
                     };
                 enqueue(
-                    child,
-                    Some(kind),
+                    *child,
+                    Some(*kind),
                     stack,
                     &mut requirements,
                     &self.kinds,
                     deadline,
                 )?;
+            }
+            if extends {
+                for (child, kind) in edges {
+                    if kind == ObjectType::Commit {
+                        continue;
+                    }
+                    let queued = requirements.contains_key(&child);
+                    enqueue(
+                        child,
+                        Some(kind),
+                        &mut pending,
+                        &mut requirements,
+                        &self.kinds,
+                        deadline,
+                    )?;
+                    if queued {
+                        // Another commit with the same tree already queued it
+                        // beneath history. Walk it now as well; a repeated
+                        // visit re-reads one tree under the same budgets and
+                        // happens at most once per required commit.
+                        pending
+                            .try_reserve(1)
+                            .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
+                        pending.push(child);
+                    }
+                }
             }
             if !parked.is_empty() {
                 history

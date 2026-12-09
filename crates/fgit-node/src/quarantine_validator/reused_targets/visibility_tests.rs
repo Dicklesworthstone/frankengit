@@ -755,3 +755,90 @@ fn a_fast_forward_proves_reuse_from_the_snapshot_it_extends_before_any_history()
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn a_branch_from_below_every_tip_proves_reuse_from_its_fork_point_before_older_history() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = OneNode::init(scratch.config(format)).unwrap().0;
+        let (mut originals, main, files) = linear_history(format, "main", 30);
+        // Commit 27 is no ref's tip. A branch made there reuses it and its
+        // unchanged file, as a topic branch merged back long after does.
+        let hidden = raw(format, ObjectType::Blob, b"stored, never visible".to_vec());
+        originals.push(hidden.clone());
+        put(&node, &originals);
+        let tip = main.last().unwrap().id;
+        let v = fixture_validator(&node, &originals, &[tip], PackLimits::default());
+        let bases = ExternalBases {
+            bases: BTreeMap::new(),
+            read_bytes: 0,
+        };
+        let fork = main[27].id;
+        let reused = BTreeSet::from([fork, files[27].id]);
+        // Commits 29 and 28 lead to the fork point (2 edges each), which names
+        // its tree and parent (2); its tree names the file (1). Before, the
+        // walk read all 30 commits and then the trees of commits 0 to 27, 87
+        // edges, so the cost grew with the history below the fork point.
+        for (budget, answer) in [(7, Ok(())), (6, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(frontier.authorize(&reused, &mut left, &mut || true), answer);
+            if answer.is_ok() {
+                assert_eq!(left, 0);
+                assert_eq!(
+                    frontier.kind(files[27].id, &mut || true).unwrap(),
+                    ObjectType::Blob
+                );
+            }
+        }
+        // The fork point's own history remains a proof path after its tree.
+        let older_file = BTreeSet::from([fork, files[3].id]);
+        let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+        let mut left = 1000;
+        frontier
+            .authorize(&older_file, &mut left, &mut || true)
+            .unwrap();
+        // A selected object no visible root reaches is still refused, after the
+        // walk has seen the whole visible history.
+        let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+        let mut left = 1000;
+        assert_eq!(
+            frontier.authorize(&BTreeSet::from([fork, hidden.id]), &mut left, &mut || true),
+            Err(RefusalCode::ObjectClosureIncomplete)
+        );
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn a_fork_point_whose_tree_is_already_queued_by_a_later_commit_is_walked_at_once() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let node = OneNode::init(scratch.config(format)).unwrap().0;
+        let (mut originals, main, files) = linear_history(format, "main", 28);
+        let fork = main.last().unwrap().id;
+        // A later commit that changes nothing has the fork point's tree, so
+        // visiting it queues that tree beneath all older history.
+        let unchanged = tree(format, &[("f", files[27].id)]);
+        let empty = commit(format, unchanged.id, &[fork], "no change");
+        let later = raw(format, ObjectType::Blob, b"later\n".to_vec());
+        let later_tree = tree(format, &[("f", later.id)]);
+        let tip = commit(format, later_tree.id, &[empty.id], "later");
+        originals.extend([empty, later, later_tree, tip.clone()]);
+        put(&node, &originals);
+        let v = fixture_validator(&node, &originals, &[tip.id], PackLimits::default());
+        let bases = ExternalBases {
+            bases: BTreeMap::new(),
+            read_bytes: 0,
+        };
+        // The tip and the empty commit (2 edges each), the fork point (2) and
+        // its tree, walked again from the top of the stack (1).
+        let reused = BTreeSet::from([fork, files[27].id]);
+        for (budget, answer) in [(7, Ok(())), (6, Err(RefusalCode::ResourceBudgetExceeded))] {
+            let mut frontier = OriginalFrontier::new(&v, &bases).unwrap();
+            let mut left = budget;
+            assert_eq!(frontier.authorize(&reused, &mut left, &mut || true), answer);
+        }
+        node.shutdown().unwrap();
+    }
+}
