@@ -37,7 +37,16 @@ pub use partial_clone::unserved_filter_name;
 pub mod shallow;
 pub mod tags;
 
-const MAX_DISCLOSURE_EDGES: usize = 4_000_000;
+/// The default ceiling on typed edges (tree entries, commit tree and parent
+/// headers, tag targets) one visible-graph proof may charge. The proof walks the
+/// complete visible history, so a repository whose history passes this many
+/// edges cannot be fetched until the operator raises it explicitly with
+/// [`crate::NodeConfig::with_upload_visible_graph_edges`] (`--upload-max-graph-edges`).
+pub const DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES: usize = 4_000_000;
+/// The largest ceiling an operator may select. Each edge costs one verified
+/// typed read step in the walk; this keeps one proof's work finite.
+pub const MAX_UPLOAD_VISIBLE_GRAPH_EDGES: usize = 256 * 1024 * 1024;
+const MAX_DISCLOSURE_EDGES: usize = DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES;
 const DISCLOSURE_OPERATION: &str = "verify visible upload-pack graph";
 const VISIBLE_PROJECTION_CACHE_SCOPE: &[u8] = b"node/upload-visibility-cache/v1";
 
@@ -127,6 +136,9 @@ struct ProjectionKey<'a> {
     format: GitHashAlgorithm,
     limits: &'a PackLimits,
     maximum_object_bytes: usize,
+    /// The edge ceiling the projection was proven under: a projection proven
+    /// under a higher ceiling is not reused where a lower one applies.
+    max_edges: usize,
     roots: &'a [GitOid],
 }
 
@@ -149,6 +161,7 @@ struct StoredKey {
     format: GitHashAlgorithm,
     limits: PackLimits,
     maximum_object_bytes: usize,
+    max_edges: usize,
     roots: Vec<GitOid>,
 }
 
@@ -167,6 +180,7 @@ impl VisibleProjection {
                 format: key.format,
                 limits: key.limits.clone(),
                 maximum_object_bytes: key.maximum_object_bytes,
+                max_edges: key.max_edges,
                 roots: key.roots.to_vec(),
             }),
             closure: Arc::new(closure),
@@ -190,6 +204,7 @@ impl VisibleProjection {
             stored.format == key.format
                 && stored.limits == *key.limits
                 && stored.maximum_object_bytes == key.maximum_object_bytes
+                && stored.max_edges == key.max_edges
         })
     }
 
@@ -487,6 +502,7 @@ impl OneNode {
                 format: self.object_format,
                 limits: &self.selected_pack_limits,
                 maximum_object_bytes,
+                max_edges: self.service_config.upload_visible_graph_edges,
                 roots: &roots,
             });
         let cache = &self.service_config.upload_visibility_cache;
@@ -500,6 +516,7 @@ impl OneNode {
                     materialized.selected_closure().closure(),
                     roots.iter().copied(),
                     &self.selected_pack_limits,
+                    self.service_config.upload_visible_graph_edges,
                     seed.as_deref().map(VisibleProjection::memo).as_ref(),
                 )
                 .map(|graph| Arc::new(VisibleProjection::new(key.as_ref(), graph)))
@@ -758,21 +775,24 @@ fn project_visible_graph(
     roots: impl IntoIterator<Item = GitOid>,
     limits: &PackLimits,
 ) -> Result<VisibleGraph, NodePackMaterializationRefusal> {
-    walk_visible_graph(source, admitted, roots, limits, None)
+    walk_visible_graph(source, admitted, roots, limits, MAX_DISCLOSURE_EDGES, None)
 }
 
-/// Walks the visible graph from `roots`. With a `memo`, an object an earlier
-/// walk already read is not read again: its stored facts pass through the
-/// same checks, in the same order, as a read would (frankengit-8g42), so the
-/// result, including any refusal, equals an unseeded walk's.
+/// Walks the visible graph from `roots`, charging at most `max_edges` typed
+/// edges (still narrowed by the expanded-byte envelope). With a `memo`, an
+/// object an earlier walk already read is not read again: its stored facts
+/// pass through the same checks, in the same order, as a read would
+/// (frankengit-8g42), so the result, including any refusal, equals an
+/// unseeded walk's.
 fn walk_visible_graph(
     source: &impl VisibilitySource,
     admitted: &PermittedObjectClosure,
     roots: impl IntoIterator<Item = GitOid>,
     limits: &PackLimits,
+    max_edges: usize,
     memo: Option<&ProjectionMemo<'_>>,
 ) -> Result<VisibleGraph, NodePackMaterializationRefusal> {
-    let edge_budget = limits.max_total_expanded_bytes.min(MAX_DISCLOSURE_EDGES);
+    let edge_budget = limits.max_total_expanded_bytes.min(max_edges);
     walk_within_edge_budget(source, admitted, roots, limits, edge_budget, memo)
 }
 

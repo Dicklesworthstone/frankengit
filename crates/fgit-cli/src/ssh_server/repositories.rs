@@ -27,7 +27,7 @@ pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
   [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>]
   [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>]
-  [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]
+  [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--enable-ref-in-want] [--enable-object-info]
 
 The private table begins with frankengit-ssh-repositories-v1 and has eight fields:
   <tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>

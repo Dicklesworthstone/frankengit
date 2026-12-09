@@ -365,3 +365,98 @@ fn a_new_basis_reads_only_objects_the_previous_projection_never_read() {
         drop(scratch);
     }
 }
+
+#[test]
+fn the_graph_edge_ceiling_is_exact_operator_selected_and_part_of_the_reuse_key() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            config,
+            ..
+        } = fixture(format);
+        assert_eq!(
+            config.upload_visible_graph_edges(),
+            crate::DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES
+        );
+        let default = prepare(&node).unwrap();
+        node.shutdown().unwrap();
+
+        // Each probe is a fresh service with its own empty cache, so nothing
+        // is reused. The smallest sufficient ceiling is the proof's exact edge
+        // count; one less refuses, and anything at or above it proves the same
+        // graph as the default.
+        let probe = |edges: usize| {
+            let service = OneNode::open_existing(
+                independent_config(&scratch.0, format)
+                    .with_upload_visible_graph_edges(edges)
+                    .unwrap(),
+            )
+            .unwrap();
+            let answer = prepare(&service);
+            assert_eq!(service.upload_visibility_cache_stats(), (0, 1));
+            service.shutdown().unwrap();
+            answer
+        };
+        assert!(probe(1).is_err());
+        let (mut refused, mut served) = (1, 4096);
+        assert_same_projection(&default, &probe(served).unwrap());
+        while served - refused > 1 {
+            let middle = usize::midpoint(refused, served);
+            if probe(middle).is_ok() {
+                served = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        let exact = served;
+        assert!(probe(exact - 1).is_err());
+        assert_same_projection(&default, &probe(exact).unwrap());
+
+        // The ceiling is part of the reuse key. A configuration clone shares
+        // the default service's cache, yet one edge too few still refuses
+        // instead of reusing the projection proven under the larger ceiling,
+        // and exactly enough recomputes rather than reusing it.
+        let tight = OneNode::open_existing(
+            config
+                .clone()
+                .with_upload_visible_graph_edges(exact - 1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(prepare(&tight).is_err());
+        assert_eq!(tight.upload_visibility_cache_stats(), (0, 2));
+        tight.shutdown().unwrap();
+        let enough = OneNode::open_existing(
+            config
+                .clone()
+                .with_upload_visible_graph_edges(exact)
+                .unwrap(),
+        )
+        .unwrap();
+        let recomputed = prepare(&enough).unwrap();
+        assert_eq!(enough.upload_visibility_cache_stats(), (0, 3));
+        assert_same_projection(&default, &recomputed);
+        enough.shutdown().unwrap();
+
+        // Out-of-range selections are refused and leave the default in place.
+        for rejected in [0, crate::MAX_UPLOAD_VISIBLE_GRAPH_EDGES + 1] {
+            assert_eq!(
+                config
+                    .clone()
+                    .with_upload_visible_graph_edges(rejected)
+                    .err(),
+                Some(rejected)
+            );
+        }
+        assert_eq!(
+            config
+                .clone()
+                .with_upload_visible_graph_edges(crate::MAX_UPLOAD_VISIBLE_GRAPH_EDGES)
+                .unwrap()
+                .upload_visible_graph_edges(),
+            crate::MAX_UPLOAD_VISIBLE_GRAPH_EDGES
+        );
+        drop(scratch);
+    }
+}

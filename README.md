@@ -135,6 +135,13 @@ zero disables retention). Independently reopened request children reuse it,
 while each request still authenticates and selects its permitted objects. This
 retained-entry budget is additional to the delta window and is not a total RSS
 limit; the measurements above predate the cache.
+Before negotiating, every upload-pack session (ls-remote, fetch, clone) proves
+the complete visible graph at its exact head, charging one edge per tree entry
+and per commit tree or parent header. That proof stops at 4,000,000 edges by
+default, so a repository whose history is larger refuses every reader with 503
+until the operator raises `--upload-max-graph-edges <1..268435456>` on the
+serving command. A larger ceiling admits more work per head change; it changes
+nothing about what is disclosed.
 The three serving commands also retain fully verified received packs under
 `--received-pack-cache-mib <0..65536>` (128 MiB by default, zero disables).
 When a later fetch's freshly authorized object set matches one received pack

@@ -76,6 +76,7 @@ fn walk(
         &source.admitted(),
         roots.iter().copied(),
         limits,
+        MAX_DISCLOSURE_EDGES,
         memo.as_ref(),
     )
 }

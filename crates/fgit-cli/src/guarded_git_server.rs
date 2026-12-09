@@ -184,7 +184,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 12] = [
+pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 13] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
@@ -197,7 +197,34 @@ pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 12] = [
     "--pack-cache-mib",
     "--received-pack-cache-mib",
     "--require-lfs-payloads",
+    UPLOAD_GRAPH_EDGES_FLAG,
 ];
+
+/// The typed-edge ceiling of the visible-graph proof every upload-pack session
+/// runs (`fgit_node::NodeConfig::with_upload_visible_graph_edges`), shared by
+/// every transport. Unset keeps `fgit_node::DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES`.
+pub(crate) const UPLOAD_GRAPH_EDGES_FLAG: &str = "--upload-max-graph-edges";
+
+/// Apply [`UPLOAD_GRAPH_EDGES_FLAG`] when the operator names it.
+pub(crate) fn apply_upload_graph_edges(
+    configuration: NodeConfig,
+    flags: &BTreeMap<&str, &str>,
+) -> Result<NodeConfig, String> {
+    let Some(value) = flags.get(UPLOAD_GRAPH_EDGES_FLAG) else {
+        return Ok(configuration);
+    };
+    let out_of_range = || {
+        format!(
+            "invalid {UPLOAD_GRAPH_EDGES_FLAG}: expected 1..={}",
+            fgit_node::MAX_UPLOAD_VISIBLE_GRAPH_EDGES
+        )
+    };
+    let edges = usize::try_from(integer(value, UPLOAD_GRAPH_EDGES_FLAG, false)?)
+        .map_err(|_| out_of_range())?;
+    configuration
+        .with_upload_visible_graph_edges(edges)
+        .map_err(|_| out_of_range())
+}
 
 /// Optional protocol-v2 extensions, disabled by default like upstream Git.
 pub(crate) const UPLOAD_PACK_FEATURE_FLAGS: [&str; 2] =
@@ -268,6 +295,7 @@ pub(crate) fn apply_session_and_envelope_flags(
             fgit_cli::parse_received_pack_cache_mib(value).map_err(|error| error.to_string())?,
         );
     }
+    let configuration = apply_upload_graph_edges(configuration, flags)?;
     apply_receive_lfs_flag(apply_upload_pack_features(configuration, flags), flags)
 }
 
@@ -624,6 +652,43 @@ mod tests {
         ] {
             assert!(parse(&arguments(&flags)).is_err(), "{flags:?}");
         }
+    }
+
+    #[test]
+    fn the_upload_graph_edge_ceiling_is_explicit_bounded_and_unset_by_default() {
+        let edges = |flags: &[&str]| {
+            parse(&arguments(flags)).map(|p| p.configuration.upload_visible_graph_edges())
+        };
+        assert_eq!(
+            edges(&[]),
+            Ok(fgit_node::DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES)
+        );
+        let maximum = fgit_node::MAX_UPLOAD_VISIBLE_GRAPH_EDGES.to_string();
+        for (value, selected) in [
+            ("1", 1),
+            ("4000000", 4_000_000),
+            ("32000000", 32_000_000),
+            (maximum.as_str(), fgit_node::MAX_UPLOAD_VISIBLE_GRAPH_EDGES),
+        ] {
+            assert_eq!(edges(&[UPLOAD_GRAPH_EDGES_FLAG, value]), Ok(selected));
+        }
+        let above = (fgit_node::MAX_UPLOAD_VISIBLE_GRAPH_EDGES + 1).to_string();
+        for flags in [
+            vec![UPLOAD_GRAPH_EDGES_FLAG, "0"],
+            vec![UPLOAD_GRAPH_EDGES_FLAG, above.as_str()],
+            vec![UPLOAD_GRAPH_EDGES_FLAG, "18446744073709551616"],
+            vec![UPLOAD_GRAPH_EDGES_FLAG, "-1"],
+            vec![UPLOAD_GRAPH_EDGES_FLAG, "4e6"],
+            vec![UPLOAD_GRAPH_EDGES_FLAG, "8", UPLOAD_GRAPH_EDGES_FLAG, "9"],
+            vec![UPLOAD_GRAPH_EDGES_FLAG],
+        ] {
+            assert!(edges(&flags).is_err(), "{flags:?}");
+        }
+        assert!(
+            !parse(&arguments(&[UPLOAD_GRAPH_EDGES_FLAG, "32000000"]))
+                .unwrap()
+                .receive_enabled
+        );
     }
 
     #[test]

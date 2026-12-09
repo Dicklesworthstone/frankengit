@@ -237,6 +237,7 @@ mod received_pack_restore;
 pub use received_pack::{HybridPackReceipt, ReceivedPackReceipt};
 mod ssh;
 mod upload_visibility;
+pub use upload_visibility::{DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES};
 mod verified_reads;
 pub mod webhook;
 
@@ -8209,6 +8210,9 @@ pub struct NodeConfig {
     /// The last visible upload-pack projection, shared across service children
     /// and reused only at its exact authority basis (frankengit-8g42).
     upload_visibility_cache: Arc<upload_visibility::VisibleProjectionCache>,
+    /// The typed-edge ceiling of one visible upload-pack graph proof. Runtime-only
+    /// deployment policy, default [`DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES`].
+    upload_visible_graph_edges: usize,
     /// Optional protocol-v2 upload-pack extensions. Like upstream Git's
     /// uploadpack.allowRefInWant and transfer.advertiseObjectInfo settings,
     /// these default off. They do not authorize additional refs or objects.
@@ -8337,6 +8341,7 @@ impl NodeConfig {
                 fgit_graph::lexical::DEFAULT_LEXICAL_CACHE_BYTES,
             )),
             upload_visibility_cache: Arc::default(),
+            upload_visible_graph_edges: DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES,
             upload_pack_ref_in_want: false,
             upload_pack_object_info: false,
             git_daemon_session_timeout: GitDaemonSessionTimeout::DEFAULT,
@@ -8450,6 +8455,37 @@ impl NodeConfig {
     #[must_use]
     pub const fn upload_pack_object_info_enabled(&self) -> bool {
         self.upload_pack_object_info
+    }
+
+    /// Selects the typed-edge ceiling of the visible-graph proof that every
+    /// upload-pack session (ls-remote, fetch, clone) runs before negotiation.
+    ///
+    /// The proof walks the complete visible history at the session's exact
+    /// authority basis, so with the default of
+    /// [`DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES`] a repository
+    /// whose history has more tree entries and commit headers than that is
+    /// refused to every reader. Raising the ceiling admits more work per head
+    /// change; it changes nothing about what is disclosed, and the walk stays
+    /// narrowed by the selected-pack expanded-byte envelope, the session
+    /// deadline and the Database read ceiling. Runtime-only; nothing is
+    /// persisted. Values outside 1..=[`MAX_UPLOAD_VISIBLE_GRAPH_EDGES`]
+    /// are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejected value when it is zero or above the maximum.
+    pub fn with_upload_visible_graph_edges(mut self, edges: usize) -> Result<Self, usize> {
+        if edges == 0 || edges > MAX_UPLOAD_VISIBLE_GRAPH_EDGES {
+            return Err(edges);
+        }
+        self.upload_visible_graph_edges = edges;
+        Ok(self)
+    }
+
+    /// The typed-edge ceiling of one visible upload-pack graph proof.
+    #[must_use]
+    pub const fn upload_visible_graph_edges(&self) -> usize {
+        self.upload_visible_graph_edges
     }
 
     /// Selects the authenticated root layout for a newly created repository.
