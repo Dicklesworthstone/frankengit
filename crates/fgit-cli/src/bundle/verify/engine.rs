@@ -1,6 +1,6 @@
 //! Actual offline verification operation, separate from process signal/output ownership.
 use std::fmt::Write as _;
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::Read;
 use std::path::Path;
 
@@ -55,7 +55,8 @@ pub(crate) fn read_input(
     }
     // Trusted-local path, not a descriptor-relative sandbox against namespace
     // races. Object verification always consumes this one immutable owned copy.
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut file =
+        fgit_cli::bounded_file::open_readonly(path).map_err(|error| error.to_string())?;
     let before = file.metadata().map_err(|error| error.to_string())?;
     if !before.is_file() || !same_file(&named, &before) {
         return Err("bundle input changed while opening".into());

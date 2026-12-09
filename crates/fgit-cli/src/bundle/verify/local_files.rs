@@ -130,7 +130,8 @@ impl StableInput {
             );
         }
         checkpoint(live)?;
-        let file = File::open(path).map_err(|error| error.to_string())?;
+        let file =
+            fgit_cli::bounded_file::open_readonly(path).map_err(|error| error.to_string())?;
         let before = file.metadata().map_err(|error| error.to_string())?;
         if !before.is_file() || !same_input(&named, &before) {
             return Err("bundle input changed while opening".into());

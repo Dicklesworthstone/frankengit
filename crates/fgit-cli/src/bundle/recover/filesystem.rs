@@ -274,7 +274,8 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
                 path.display().to_string(),
             ));
         }
-        let mut file = File::open(path).map_err(|error| self.io("open existing body", error))?;
+        let mut file = fgit_cli::bounded_file::open_readonly(path)
+            .map_err(|error| self.io("open existing body", error))?;
         let before = file
             .metadata()
             .map_err(|error| self.io("inspect open body", error))?;
@@ -470,8 +471,8 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
             self.checkpoint()?;
         }
         self.inspect_body(root, body)?;
-        let file =
-            File::open(&final_path).map_err(|error| self.io("open published body", error))?;
+        let file = fgit_cli::bounded_file::open_readonly(&final_path)
+            .map_err(|error| self.io("open published body", error))?;
         file.sync_all()
             .map_err(|error| self.io("synchronize published body", error))?;
         drop(file);

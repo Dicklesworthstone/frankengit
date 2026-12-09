@@ -146,7 +146,7 @@ enum MigrationStage {
 #[cfg(unix)]
 fn read_existing(path: &Path) -> Result<Vec<u8>, String> {
     let meta = private_slot(path)?.ok_or("required retained migration file is missing")?;
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut file = fgit_cli::bounded_file::open_readonly(path).map_err(|e| e.to_string())?;
     same_file(&file, path, meta.len())?;
     let bytes = read_bounded(&mut file, MAX_BYTES)?;
     same_file(&file, path, bytes.len() as u64)?;
@@ -206,7 +206,7 @@ fn save_backup(path: &Path, bytes: &[u8], directory: &File) -> Result<(), String
         if read_existing(&backup)? != bytes {
             return Err("retained v1 backup differs; it was not overwritten".into());
         }
-        File::open(&backup)
+        fgit_cli::bounded_file::open_readonly(&backup)
             .and_then(|file| file.sync_all())
             .and_then(|()| directory.sync_all())
             .map_err(|e| format!("cannot confirm retained backup durability: {e}"))?;

@@ -225,3 +225,24 @@ fn non_ascii_hex_refuses_without_panicking_in_inline_or_host_key_parsing() {
         assert!(read_host_key(&fixture.host).is_err());
     }
 }
+
+#[test]
+fn host_key_reader_refuses_symlinks_and_oversized_files() {
+    let fixture = Fixture::new();
+    // Positive twin: valid 32-byte raw key and 64-char hex key succeed.
+    assert!(read_host_key(&fixture.host).is_ok());
+    fs::write(&fixture.host, format!("{}\n", "ab".repeat(32))).unwrap();
+    assert!(read_host_key(&fixture.host).is_ok());
+
+    // Oversized file refuses before parsing.
+    let oversized = fixture.root.join("oversized-host-key");
+    fs::write(&oversized, vec![b'a'; MAX_HOST_KEY_FILE_BYTES + 1]).unwrap();
+    let size_err = read_host_key(&oversized).unwrap_err();
+    assert!(size_err.contains("regular file"), "unexpected: {size_err}");
+
+    // Symlink refuses under O_NOFOLLOW / symlink_metadata.
+    let link = fixture.root.join("host-key.link");
+    std::os::unix::fs::symlink(&fixture.host, &link).unwrap();
+    let link_err = read_host_key(&link).unwrap_err();
+    assert!(link_err.contains("symlink"), "unexpected: {link_err}");
+}

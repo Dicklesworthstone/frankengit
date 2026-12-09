@@ -304,9 +304,12 @@ fn read_resolution_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
             "resolution input must be a bounded regular file, not a symlink or device".into(),
         );
     }
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let file = fgit_cli::bounded_file::open_readonly(path).map_err(|error| error.to_string())?;
     let opened = file.metadata().map_err(|error| error.to_string())?;
-    if !opened.is_file() || opened.len() > limit as u64 {
+    if !opened.is_file()
+        || opened.len() > limit as u64
+        || !fgit_cli::bounded_file::same_identity(&metadata, &opened)
+    {
         return Err("resolution input changed to a non-regular or oversized file".into());
     }
     let mut content = Vec::new();

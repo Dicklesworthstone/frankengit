@@ -17,8 +17,8 @@ use fgit_types::{
 };
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
 };
 
 const USAGE: &str = "usage: fg protection show <storage-root> <tenant-id> <repository-id> --trusted-local [--object-format sha1|sha256]\n\
@@ -469,23 +469,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 fn policy_file(path: &str, maximum: usize) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect policy file: {error}"))?;
-    if !metadata.is_file() || metadata.len() > maximum as u64 {
-        return Err(format!(
-            "policy file must be a regular file of at most {maximum} bytes"
-        ));
-    }
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("cannot open policy file: {error}"))?;
-    let mut bytes = Vec::new();
-    file.take(maximum as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read policy file: {error}"))?;
-    if bytes.len() > maximum {
-        return Err("policy file exceeded its byte limit while reading".into());
-    }
-    Ok(bytes)
+    fgit_cli::bounded_file::read_regular_bytes(Path::new(path), maximum, "policy file")
 }
 fn graph_bytes(text: &str) -> Result<[u8; 32], String> {
     if text.len() != 64

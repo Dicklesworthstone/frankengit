@@ -7,6 +7,7 @@ use fgit_types::{
     CANONICAL_CODEC_VERSION, DecisionSequence, GitHashAlgorithm, PrincipalId, RefusalCode,
     RefusalRecordId, RepositoryAuthorityHeadId, RepositoryCommitId,
 };
+use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 fn input(action: &str) -> Vec<String> {
     let mut args = vec![

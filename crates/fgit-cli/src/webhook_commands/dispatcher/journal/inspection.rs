@@ -3,7 +3,7 @@
 //! A complete concurrently written record may not yet be synced by its owner.
 
 use super::{
-    AsciiSlug, Entry, File, MAGIC, MAX_BYTES, MAX_RECORD, Path, State, checkpoint, decimal, unhex,
+    AsciiSlug, Entry, MAGIC, MAX_BYTES, MAX_RECORD, Path, State, checkpoint, decimal, unhex,
 };
 #[cfg(unix)]
 use std::io::Read;
@@ -54,14 +54,17 @@ fn exhausted(entry: &Entry, max_attempts: u32) -> bool {
 
 #[cfg(unix)]
 fn prefix(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
-    // Inspect the directory entry before opening so a FIFO or dangling link
-    // cannot become a blocking read or an invented empty journal.
-    checkpoint::private_slot(path)?.ok_or("dispatch inspection file disappeared")?;
-    let mut file =
-        File::open(path).map_err(|e| format!("dispatch inspection cannot open file: {e}"))?;
+    // Inspect the directory entry before opening with O_NOFOLLOW | O_NONBLOCK
+    // so a FIFO or dangling link cannot become a blocking read or invented journal.
+    let before = checkpoint::private_slot(path)?.ok_or("dispatch inspection file disappeared")?;
+    let mut file = fgit_cli::bounded_file::open_readonly(path)
+        .map_err(|e| format!("dispatch inspection cannot open file: {e}"))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > maximum {
-        return Err("dispatch inspection file exceeds its profile".into());
+    if !meta.is_file()
+        || meta.len() > maximum
+        || !fgit_cli::bounded_file::same_identity(&before, &meta)
+    {
+        return Err("dispatch inspection file changed or exceeds its profile".into());
     }
     let size = usize::try_from(meta.len()).map_err(|_| "dispatch inspection size overflow")?;
     let mut bytes = Vec::new();

@@ -14,8 +14,7 @@ use fgit_forge::event::issue::{
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
 use options::{Mutation, Operation, Options};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 const USAGE: &str = "\
@@ -510,30 +509,8 @@ fn write_read(output: &mut impl Write, report: &str) -> Result<(), String> {
         .map_err(|error| format!("issue report output failed: {error}"))
 }
 fn read_body_file(path: &Path) -> Result<String, String> {
-    // Stable operator-controlled regular files; not a hostile-filesystem API.
-    let before =
-        fs::symlink_metadata(path).map_err(|error| format!("issue body metadata: {error}"))?;
-    if !before.is_file() || before.len() > MAX_BODY_BYTES as u64 {
-        return Err(
-            "issue body must be a regular file of at most 65536 bytes, not a symlink or device"
-                .to_owned(),
-        );
-    }
-    let file = File::open(path).map_err(|error| format!("issue body open: {error}"))?;
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("issue body metadata: {error}"))?;
-    if !opened.is_file() || opened.len() > MAX_BODY_BYTES as u64 {
-        return Err("issue body changed to a non-regular or oversized file".to_owned());
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(MAX_BODY_BYTES + 1)
-        .map_err(|_| "issue body allocation refused")?;
-    file.take((MAX_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("issue body read: {error}"))?;
-    if bytes.len() > MAX_BODY_BYTES || bytes.contains(&0) {
+    let bytes = fgit_cli::bounded_file::read_regular_bytes(path, MAX_BODY_BYTES, "issue body")?;
+    if bytes.contains(&0) {
         return Err("issue body exceeds 65536 bytes or contains NUL".to_owned());
     }
     String::from_utf8(bytes)

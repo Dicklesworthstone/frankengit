@@ -5,6 +5,7 @@
 //! and `git-receive-pack`).
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
@@ -87,8 +88,11 @@ fn parse_hex_key_32(hex_str: &str, desc: &str) -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
+const MAX_HOST_KEY_FILE_BYTES: usize = 4096;
+
 fn read_host_key(path: &Path) -> Result<SigningKey, String> {
-    let content = fs::read(path).map_err(|e| format!("cannot read host key file: {e}"))?;
+    let content =
+        fgit_cli::bounded_file::read_regular_bytes(path, MAX_HOST_KEY_FILE_BYTES, "host key file")?;
     let key_bytes = if content.len() == 32 {
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&content);

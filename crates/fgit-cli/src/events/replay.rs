@@ -1,7 +1,6 @@
 //! Replay and verify schema-versioned issue event streams (`COMPREHENSIVE_PLAN` §24.5, `FG-045`).
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use fgit_codec::{DecodeLimits, decode_body, encode_body};
@@ -141,58 +140,9 @@ fn parse_args(args: &[String]) -> Result<(String, ProjectionMode), String> {
     Ok((path, mode))
 }
 
-fn open_regular_readonly(path: &Path) -> Result<File, String> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|error| format!("input open: {error}"))
-    }
-    #[cfg(not(unix))]
-    {
-        File::open(path).map_err(|error| format!("input open: {error}"))
-    }
-}
-
 fn read_regular_file(path: &Path) -> Result<String, String> {
-    let before = fs::symlink_metadata(path).map_err(|error| format!("input metadata: {error}"))?;
-    if !before.is_file() || before.len() > MAX_INPUT_BYTES as u64 {
-        return Err(
-            "input file must be a regular file of at most 4 MiB, not a symlink or device"
-                .to_owned(),
-        );
-    }
-    let file = open_regular_readonly(path)?;
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("input metadata: {error}"))?;
-    if !opened.is_file() || opened.len() > MAX_INPUT_BYTES as u64 {
-        return Err("input file changed to a non-regular or oversized file".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != opened.dev() || before.ino() != opened.ino() {
-            return Err("input file identity changed while opening".to_owned());
-        }
-    }
-    let mut bytes = Vec::new();
-    let reserve_len = usize::try_from(opened.len())
-        .unwrap_or(MAX_INPUT_BYTES)
-        .min(MAX_INPUT_BYTES)
-        + 1;
-    bytes
-        .try_reserve(reserve_len)
-        .map_err(|_| "input file allocation refused".to_owned())?;
-    file.take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("input read: {error}"))?;
-    if bytes.len() > MAX_INPUT_BYTES || bytes.contains(&0) {
+    let bytes = fgit_cli::bounded_file::read_regular_bytes(path, MAX_INPUT_BYTES, "input file")?;
+    if bytes.contains(&0) {
         return Err("input file exceeds 4 MiB limit or contains NUL".to_owned());
     }
     String::from_utf8(bytes).map_err(|_| "input file must be valid UTF-8".to_owned())
@@ -480,6 +430,7 @@ fn write_line(output: &mut impl Write, line: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn write_temp_ndjson(name: &str, contents: &str) -> std::path::PathBuf {

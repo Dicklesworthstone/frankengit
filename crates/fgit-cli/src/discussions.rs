@@ -9,8 +9,7 @@ use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
 use options::{MutationCommand, Operation};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -230,30 +229,9 @@ fn write_read(out: &mut impl Write, report: &str) -> Result<(), String> {
 }
 
 fn read_body_file(path: &Path) -> Result<String, String> {
-    // Stable, operator-controlled files; this interface does not claim hostile host isolation.
-    let metadata =
-        fs::symlink_metadata(path).map_err(|error| format!("discussion body metadata: {error}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_BODY_BYTES as u64 {
-        return Err(
-            "discussion body must be a regular file of at most 65536 bytes, not a symlink or device"
-                .into(),
-        );
-    }
-    let file = File::open(path).map_err(|error| format!("discussion body open: {error}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("discussion body metadata: {error}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_BODY_BYTES as u64 {
-        return Err("discussion body changed to a non-regular or oversized file".into());
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(MAX_BODY_BYTES + 1)
-        .map_err(|_| "discussion body allocation refused")?;
-    file.take((MAX_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("discussion body read: {error}"))?;
-    if bytes.len() > MAX_BODY_BYTES || bytes.contains(&0) {
+    let bytes =
+        fgit_cli::bounded_file::read_regular_bytes(path, MAX_BODY_BYTES, "discussion body")?;
+    if bytes.contains(&0) {
         return Err("discussion body exceeds 65536 bytes or contains NUL".into());
     }
     String::from_utf8(bytes)

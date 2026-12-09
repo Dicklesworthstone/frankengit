@@ -100,7 +100,7 @@ fn source_file(path: &Path) -> Result<File, ArtifactStorageError> {
     if !before.is_file() {
         return Err(ArtifactStorageError::UnsafePath);
     }
-    let file = File::open(path).map_err(io_error)?;
+    let file = fgit_cli::bounded_file::open_readonly(path).map_err(io_error)?;
     let after = file.metadata().map_err(io_error)?;
     if !after.is_file()
         || (before.dev(), before.ino(), before.len()) != (after.dev(), after.ino(), after.len())

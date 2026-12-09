@@ -11,7 +11,6 @@ use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{DecisionOutcome, Digest, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -291,61 +290,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 
-fn open_policy_frame_readonly(path: &Path) -> Result<File, String> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|error| format!("cannot open --verify-policy-frame: {error}"))
-    }
-    #[cfg(not(unix))]
-    {
-        File::open(path).map_err(|error| format!("cannot open --verify-policy-frame: {error}"))
-    }
-}
-
 fn read_policy_frame_file(path: &Path) -> Result<Vec<u8>, String> {
-    let before = fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
-    if !before.is_file() || before.len() > MAX_REF_POLICY_FRAME_BYTES as u64 {
-        return Err(format!(
-            "--verify-policy-frame must be a regular file of at most {MAX_REF_POLICY_FRAME_BYTES} bytes"
-        ));
-    }
-    let file = open_policy_frame_readonly(path)?;
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect --verify-policy-frame: {error}"))?;
-    if !opened.is_file() || opened.len() > MAX_REF_POLICY_FRAME_BYTES as u64 {
-        return Err("--verify-policy-frame changed to a non-regular or oversized file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != opened.dev() || before.ino() != opened.ino() {
-            return Err("--verify-policy-frame changed while opening".into());
-        }
-    }
-    let mut bytes = Vec::new();
-    let reserve_len = usize::try_from(opened.len())
-        .unwrap_or(MAX_REF_POLICY_FRAME_BYTES)
-        .min(MAX_REF_POLICY_FRAME_BYTES)
-        + 1;
-    bytes
-        .try_reserve(reserve_len)
-        .map_err(|_| "--verify-policy-frame allocation refused".to_owned())?;
-    file.take(MAX_REF_POLICY_FRAME_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read --verify-policy-frame: {error}"))?;
-    if bytes.len() > MAX_REF_POLICY_FRAME_BYTES {
-        return Err("--verify-policy-frame exceeds maximum size".into());
-    }
-    Ok(bytes)
+    fgit_cli::bounded_file::read_regular_bytes(
+        path,
+        MAX_REF_POLICY_FRAME_BYTES,
+        "--verify-policy-frame",
+    )
 }
 fn unhex_key(text: &str) -> Result<Vec<u8>, String> {
     if text.len() > 2 * MAX_IDEMPOTENCY_KEY_BYTES

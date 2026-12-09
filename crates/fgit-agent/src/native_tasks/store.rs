@@ -199,7 +199,7 @@ impl<'a> NativeTaskStore<'a> {
         // proves quiescence; a successful new barrier makes complete visible
         // bytes durable before this instance can confirm them.
         file.sync_all()
-            .and_then(|()| File::open(&directory)?.sync_all())
+            .and_then(|()| directory_handle.sync_all())
             .map_err(|_| NativeTaskRefusal::OutcomeUnknown)?;
         clock()?;
         let store = Self {

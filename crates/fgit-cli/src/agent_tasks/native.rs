@@ -363,10 +363,9 @@ fn perform(
                     let scope = scope.ok_or("--allow-operations is required")?;
                     let budget = budget.ok_or("--budget-bytes and --budget-cpu-micros required")?;
                     let expiry = LogicalTime::new(
-                        clock
-                            .now()
-                            .value()
-                            .checked_add(lifetime_secs * 1_000_000_000)
+                        lifetime_secs
+                            .checked_mul(1_000_000_000)
+                            .and_then(|nanos| clock.now().value().checked_add(nanos))
                             .ok_or("run lease expiry overflow")?,
                     );
                     let seed = IntentRun::new_authenticated(

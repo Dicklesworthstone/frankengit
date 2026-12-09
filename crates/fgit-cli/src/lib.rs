@@ -9,6 +9,7 @@ pub mod agent_credential_token;
 pub mod agent_recover;
 pub mod agent_settle;
 pub mod agent_tasks;
+pub mod bounded_file;
 pub mod mcp;
 
 mod at;

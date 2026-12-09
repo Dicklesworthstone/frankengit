@@ -147,7 +147,13 @@ impl StoredBeadsRequest {
         if !input.is_empty() {
             return Err("trailing bytes in prepared Beads request".into());
         }
-        if expires_at <= claimed_at || expected_envelope_id == [0; 32] {
+        if beads_id.is_empty()
+            || !Path::new(&beads_root).is_absolute()
+            || before_json.is_empty()
+            || approval_bytes == [0; 32]
+            || expires_at <= claimed_at
+            || expected_envelope_id == [0; 32]
+        {
             return Err("corrupt prepared Beads request bounds".into());
         }
         let value = Self {
@@ -1214,5 +1220,25 @@ mod tests {
         let mut bad_magic = encoded;
         bad_magic[0] ^= 1;
         assert!(StoredBeadsRequest::decode(&bad_magic).is_err());
+
+        // Empty beads_id, relative beads_root, empty before_json, and zero approval_root refuse.
+        let mut bad_id = original.clone();
+        bad_id.beads_id.clear();
+        assert!(StoredBeadsRequest::decode(&bad_id.encode().unwrap()).is_err());
+
+        let mut bad_root = original.clone();
+        bad_root.beads_root = "relative/.beads".into();
+        assert!(StoredBeadsRequest::decode(&bad_root.encode().unwrap()).is_err());
+
+        let mut bad_before = original.clone();
+        bad_before.before_json.clear();
+        assert!(StoredBeadsRequest::decode(&bad_before.encode().unwrap()).is_err());
+
+        let mut bad_approval = original;
+        bad_approval.approval_root = Digest::new(
+            DigestAlgorithm::Sha256.id(),
+            DigestBytes::try_new(&[0; 32]).unwrap(),
+        );
+        assert!(StoredBeadsRequest::decode(&bad_approval.encode().unwrap()).is_err());
     }
 }

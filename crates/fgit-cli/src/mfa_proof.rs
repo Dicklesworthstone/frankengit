@@ -1,8 +1,6 @@
 //! Pure-Rust helper for deriving Ed25519 MFA verifying keys and signing
 //! short-lived `X-FrankenGit-Mfa-Proof` HTTP step-up headers.
 
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
 use fgit_crypto::{DsseEd25519SigningKey, sha256_digest};
@@ -157,54 +155,7 @@ fn parse_u64(text: &str, flag: &str) -> Result<u64, String> {
 }
 
 fn read_small_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
-    let before =
-        fs::symlink_metadata(path).map_err(|error| format!("cannot inspect {label}: {error}"))?;
-    if !before.is_file() || before.len() > MAX_KEY_FILE_BYTES as u64 {
-        return Err(format!(
-            "{label} must be a regular file of at most {MAX_KEY_FILE_BYTES} bytes"
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.mode() & 0o077 != 0 {
-            return Err(format!(
-                "{label} must have private permissions (0600 or stricter)"
-            ));
-        }
-    }
-    let file = File::open(path).map_err(|error| format!("cannot open {label}: {error}"))?;
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {label}: {error}"))?;
-    if !opened.is_file() || opened.len() > MAX_KEY_FILE_BYTES as u64 {
-        return Err(format!(
-            "{label} changed to a non-regular or oversized file"
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.mode() & 0o077 != 0
-            || before.dev() != opened.dev()
-            || before.ino() != opened.ino()
-        {
-            return Err(format!(
-                "{label} changed or is not private (0600 or stricter)"
-            ));
-        }
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(MAX_KEY_FILE_BYTES + 1)
-        .map_err(|_| format!("{label} allocation refused"))?;
-    file.take(MAX_KEY_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {label}: {error}"))?;
-    if bytes.len() > MAX_KEY_FILE_BYTES {
-        return Err(format!("{label} exceeded size bound"));
-    }
-    Ok(bytes)
+    fgit_cli::bounded_file::read_private_regular_bytes(path, MAX_KEY_FILE_BYTES, label)
 }
 
 fn read_token_file(path: &Path) -> Result<[u8; 64], String> {
@@ -260,6 +211,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);

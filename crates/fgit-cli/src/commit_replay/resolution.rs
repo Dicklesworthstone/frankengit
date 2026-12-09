@@ -1,7 +1,7 @@
 //! Explicit replay-conflict choices. Host files are bounded local inputs, never
 //! instructions or authority. Core resolution owns path and conflict semantics.
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -152,9 +152,13 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
             "resolution input must be a bounded regular file, not a symlink or device".into(),
         );
     }
-    let mut file = File::open(path).map_err(|e| format!("resolution input open: {e}"))?;
+    let mut file = fgit_cli::bounded_file::open_readonly(path)
+        .map_err(|e| format!("resolution input open: {e}"))?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() || opened.len() > limit as u64 {
+    if !opened.is_file()
+        || opened.len() > limit as u64
+        || !fgit_cli::bounded_file::same_identity(&metadata, &opened)
+    {
         return Err("resolution input changed type or exceeded limit".into());
     }
     let mut out = Vec::new();

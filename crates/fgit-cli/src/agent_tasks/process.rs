@@ -126,10 +126,24 @@ impl<'a> BeadsProcess<'a> {
                     return Err(BeadsTransportRefusal::Policy);
                 }
                 use std::io::Read;
-                let mut bytes = Vec::new();
-                std::fs::File::open(metadata)
-                    .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut bytes))
+                let file = crate::bounded_file::open_readonly(&metadata)
                     .map_err(|_| BeadsTransportRefusal::Unavailable)?;
+                let opened = file
+                    .metadata()
+                    .map_err(|_| BeadsTransportRefusal::Unavailable)?;
+                if !opened.is_file()
+                    || opened.len() > 64 * 1024
+                    || !crate::bounded_file::same_identity(&info, &opened)
+                {
+                    return Err(BeadsTransportRefusal::Policy);
+                }
+                let mut bytes = Vec::new();
+                file.take(64 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| BeadsTransportRefusal::Unavailable)?;
+                if bytes.len() > 64 * 1024 {
+                    return Err(BeadsTransportRefusal::Policy);
+                }
                 let document =
                     fgit_schema::json::parse(&bytes).map_err(|_| BeadsTransportRefusal::Policy)?;
                 let object = document.object().ok_or(BeadsTransportRefusal::Policy)?;
