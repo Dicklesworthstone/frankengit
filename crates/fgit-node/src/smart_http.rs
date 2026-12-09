@@ -458,7 +458,9 @@ fn prestage_receive(
     ) else {
         return;
     };
-    let validator = validator.with_receive_staging(staging);
+    let validator = validator
+        .with_receive_blob_ceiling()
+        .with_receive_staging(staging);
     let mut handoff = ProductionReceiveQuarantineHandoff::new(validator, selected.basis().clone());
     let _advisory = quarantine.speculate(&mut handoff, live);
 }
@@ -1252,6 +1254,7 @@ impl OneNode {
                 },
             )
             .map_err(ReceiveError::AuthoritativeRefusal)?
+            .with_receive_blob_ceiling()
             .with_receive_staging(&staging);
         let mut handoff =
             ProductionReceiveQuarantineHandoff::new(validator, materialized.basis().clone());

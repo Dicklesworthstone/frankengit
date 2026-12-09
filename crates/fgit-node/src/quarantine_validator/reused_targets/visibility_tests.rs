@@ -203,6 +203,8 @@ fn fixture_validator<'a>(
         staging: None,
         resident: super::super::ResidentBudgets::DEFAULT,
         recent_resolver_results: false,
+        blob_ceiling: None,
+        oversized: std::sync::OnceLock::new(),
     }
 }
 fn put(node: &OneNode, objects: &[Raw]) {

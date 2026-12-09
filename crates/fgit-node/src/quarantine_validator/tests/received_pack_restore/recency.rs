@@ -380,7 +380,7 @@ fn mixed_quarantine_discovery_preserves_the_native_consumer_order() {
                 &mut ResolutionBudget::new(),
                 true,
                 &mut || true,
-                map_pack_error,
+                &map_pack_error,
                 |id, kind, body, parsed, _, _| {
                     assert_eq!(kind, ObjectType::Blob);
                     assert!(parsed.is_none());

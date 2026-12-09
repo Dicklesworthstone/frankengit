@@ -230,6 +230,8 @@ mod ancestry_metadata;
 pub use ancestry_metadata::persistent as graph_ancestry;
 mod event_history;
 mod quarantine_validator;
+mod receive_blob_ceiling;
+pub use receive_blob_ceiling::MAX_RECEIVE_BLOB_BYTES;
 mod receive_refusal;
 mod receive_staging;
 mod received_pack;
@@ -8230,6 +8232,10 @@ pub struct NodeConfig {
     /// Runtime-only deployment policy; the defaults are the documented
     /// compatibility profile and a deployment widens them explicitly.
     git_daemon_receive_limits: ReceiveLimits,
+    /// The operator's receive blob ceiling, or `None` to keep every pushed
+    /// object at the receive envelope's per-object bound
+    /// (frankengit-8llu). Runtime-only deployment policy.
+    receive_blob_limit: Option<usize>,
     /// The principal the git-daemon receive-pack lane publishes as, or `None`
     /// to keep the compatibility default: receive-pack refused as an
     /// unsupported service.
@@ -8348,6 +8354,7 @@ impl NodeConfig {
             git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout::DEFAULT,
             git_daemon_session_work_scaling: GitDaemonSessionWorkScaling::DEFAULT,
             git_daemon_receive_limits: default_receive_limits(),
+            receive_blob_limit: None,
             git_daemon_receive_principal: None,
             http_trusted_origin: None,
             http_protection_admin: false,
@@ -8821,6 +8828,38 @@ impl NodeConfig {
         self
     }
 
+    /// Selects the largest blob a push may carry (frankengit-8llu).
+    ///
+    /// Without it every pushed object is bounded by the receive envelope's
+    /// per-object limit, 32 MiB by default, so a repository holding a larger
+    /// file could not be pushed under any setting. The ceiling is exact for
+    /// blobs, including blobs reconstructed from deltas and the existing blobs
+    /// a thin pack names as delta bases. Commits, trees and tags keep the
+    /// buffered object ceiling: they are parsed and held for the closure walk.
+    /// The expanded-content, input and delta-work envelopes still bound the
+    /// whole push. The node applies the ceiling when it opens, so the other
+    /// receive setters may run in either order. A received blob is
+    /// reconstructed in memory, so the ceiling bounds that allocation; serving
+    /// such a blob back needs [`Self::with_selected_pack_blob_limit`].
+    /// Values outside 1..=[`MAX_RECEIVE_BLOB_BYTES`] are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejected value when it is zero or above the maximum.
+    pub fn with_git_daemon_receive_blob_limit(mut self, bytes: usize) -> Result<Self, usize> {
+        if bytes == 0 || bytes > MAX_RECEIVE_BLOB_BYTES {
+            return Err(bytes);
+        }
+        self.receive_blob_limit = Some(bytes);
+        Ok(self)
+    }
+
+    /// The operator's receive blob ceiling, if one was selected.
+    #[must_use]
+    pub const fn git_daemon_receive_blob_limit(&self) -> Option<usize> {
+        self.receive_blob_limit
+    }
+
     /// Selects the selected-pack write envelope in bytes: the total expanded
     /// content one emitted pack may carry (frankengit-e6jj). Packs stream
     /// through private scratch custody (frankengit-8xyq), so this bounds read
@@ -8928,12 +8967,14 @@ impl NodeConfig {
     }
 
     fn fabric_stored_object_limit(&self) -> u64 {
-        let maximum_blob_bytes =
-            match (self.selected_pack_blob_limit, self.bundle_import_blob_limit) {
-                (Some(selected), Some(import)) => Some(selected.max(import)),
-                (Some(limit), None) | (None, Some(limit)) => Some(limit),
-                (None, None) => None,
-            };
+        let maximum_blob_bytes = [
+            self.selected_pack_blob_limit,
+            self.bundle_import_blob_limit,
+            self.receive_blob_limit,
+        ]
+        .into_iter()
+        .flatten()
+        .max();
         let Some(maximum_blob_bytes) = maximum_blob_bytes else {
             return self.max_object_bytes;
         };
@@ -9787,7 +9828,10 @@ impl OneNode {
             git_daemon_receive_processing_timeout: config.git_daemon_receive_processing_timeout,
             git_daemon_session_work_scaling: config.git_daemon_session_work_scaling,
             git_daemon_receive_limits: sealable_receive_limits(
-                config.git_daemon_receive_limits.clone(),
+                receive_blob_ceiling::widened_receive_limits(
+                    config.git_daemon_receive_limits.clone(),
+                    config.receive_blob_limit,
+                ),
             ),
             git_daemon_receive_principal: config.git_daemon_receive_principal,
             serving_cell: config.serving_cell,
@@ -10960,6 +11004,7 @@ impl OneNode {
             .map_err(|code| {
                 NodeReceiveTransportRefusal::from(ReceiveError::AuthoritativeRefusal(code))
             })?
+            .with_receive_blob_ceiling()
             .with_receive_staging(&staging);
         let wire_limits = receive_context.limits.wire.clone();
         let mut receive = ReceivePack::new(receive_context)
@@ -12970,12 +13015,21 @@ impl OneNode {
         object_type: ObjectType,
         body: Vec<u8>,
     ) -> Result<VerifiedObject, NodeRefusal> {
+        self.verified_git_object_within(object_type, body, self.max_object_bytes)
+    }
+
+    /// [`Self::verified_git_object`] under an explicit size bound: a receive
+    /// validator places blobs up to the operator's receive blob ceiling
+    /// (frankengit-8llu). The fabric's own stored-object bound still applies.
+    pub(crate) fn verified_git_object_within(
+        &self,
+        object_type: ObjectType,
+        body: Vec<u8>,
+        maximum: u64,
+    ) -> Result<VerifiedObject, NodeRefusal> {
         let offered = u64::try_from(body.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
-        if offered > self.max_object_bytes {
-            return Err(NodeRefusal::ObjectTooLarge {
-                offered,
-                maximum: self.max_object_bytes,
-            });
+        if offered > maximum {
+            return Err(NodeRefusal::ObjectTooLarge { offered, maximum });
         }
         let object_kind = fabric_object_kind(object_type);
         let crypto_kind = crypto_object_kind(object_type);

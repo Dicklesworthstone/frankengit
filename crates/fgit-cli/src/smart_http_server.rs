@@ -42,7 +42,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
@@ -530,6 +530,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--processing-timeout-secs"
                     | "--receive-max-input-mib"
                     | "--receive-max-expanded-mib"
+                    | "--receive-max-blob-mib"
                     | "--pack-max-expanded-mib"
                     | "--upload-max-graph-edges"
                     | "--pack-max-blob-mib"
@@ -847,6 +848,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     config = crate::guarded_git_server::apply_session_work_scaling(config, &flags)?;
     config = crate::guarded_git_server::apply_upload_pack_features(config, &flags);
     config = crate::guarded_git_server::apply_upload_graph_edges(config, &flags)?;
+    config = crate::guarded_git_server::apply_receive_blob_limit(config, &flags)?;
     // Served packs stream through scratch custody (frankengit-8xyq), so the
     // node's default upload envelope stands unless the operator names one.
     if flags.contains_key("--pack-max-expanded-mib") {
@@ -1969,6 +1971,25 @@ mod tests {
         let mut args = arguments();
         args.extend(["--receive-max-expanded-mib".into(), "65537".into()]);
         assert!(parse(&args).is_err());
+    }
+
+    /// frankengit-8llu: serve-http takes the receive blob ceiling exactly as
+    /// fg serve and serve-ssh do, and leaves it unset by default.
+    #[test]
+    fn the_receive_blob_ceiling_has_the_same_explicit_opt_in_as_other_transports() {
+        let ceiling = |extra: &[&str]| {
+            let mut args = arguments();
+            args.extend(extra.iter().map(|value| (*value).to_owned()));
+            parse(&args).map(|options| options.config.git_daemon_receive_blob_limit())
+        };
+        assert_eq!(ceiling(&[]), Ok(None));
+        assert_eq!(
+            ceiling(&["--receive-max-blob-mib", "128"]),
+            Ok(Some(128 << 20))
+        );
+        for refused in ["0", "1025", "many"] {
+            assert!(ceiling(&["--receive-max-blob-mib", refused]).is_err());
+        }
     }
 
     #[test]

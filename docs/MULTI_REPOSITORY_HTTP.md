@@ -134,6 +134,7 @@ served pack profiles use the same flags and bounds as single-repository HTTP:
 ```text
 --receive-max-input-mib <1..1024>
 --receive-max-expanded-mib <1..65536>
+--receive-max-blob-mib <1..1024>
 --pack-max-expanded-mib <1..65536>
 --pack-max-blob-mib <non-zero>
 --pack-cache-mib <0..65536>

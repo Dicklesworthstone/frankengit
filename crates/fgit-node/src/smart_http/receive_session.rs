@@ -209,6 +209,7 @@ impl OneNode {
                 parse_limits,
             )
             .map_err(ReceiveError::AuthoritativeRefusal)?
+            .with_receive_blob_ceiling()
             .with_receive_staging(&staging);
         let wire_limits = receive_context.limits.wire.clone();
         let mut receive = ReceivePack::new(receive_context)?

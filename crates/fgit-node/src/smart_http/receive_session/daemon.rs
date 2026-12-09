@@ -539,6 +539,7 @@ impl OneNode {
                     },
                 )
                 .map_err(ReceiveError::AuthoritativeRefusal)?
+                .with_receive_blob_ceiling()
                 .with_receive_staging(&staging);
             let mut handoff =
                 ProductionReceiveQuarantineHandoff::new(validator, selected.basis().clone());

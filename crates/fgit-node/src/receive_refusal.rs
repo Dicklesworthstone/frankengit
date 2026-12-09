@@ -233,8 +233,12 @@ fn pack_cause(error: &PackError) -> Option<String> {
         PackError::EntryCountLimit { limit, .. } => {
             format!("push carries more than {limit} objects, this server's receive limit")
         }
+        // The framing scan meets a declared size; validation meets a delta's
+        // result or a thin pack's base (frankengit-8llu). The flag raises
+        // the bound for blobs only; commits, trees and tags keep theirs.
         PackError::ObjectSizeLimit { limit, .. } => format!(
-            "push carries an object larger than this server's receive limit of {limit} bytes"
+            "push carries an object larger than this server's receive limit of {limit} bytes \
+             (fg serve --receive-max-blob-mib raises it for blobs)"
         ),
         PackError::DeltaDepthLimit { limit, .. } => {
             format!("push carries a delta chain deeper than this server's limit of {limit}")
@@ -381,6 +385,19 @@ mod tests {
         assert!(
             request_cause(&work).is_some_and(|text| text.contains("--receive-max-expanded-mib"))
         );
+        // An object above the per-object bound, from the framing scan or from
+        // validation's handoff, names the bound and the blob flag
+        // (frankengit-8llu).
+        let object = PackError::ObjectSizeLimit {
+            actual: 36_766_590,
+            limit: 33_554_432,
+        };
+        let text = "push carries an object larger than this server's receive limit of \
+                    33554432 bytes (fg serve --receive-max-blob-mib raises it for blobs)";
+        assert_eq!(client_cause(&framing(object.clone())).as_deref(), Some(text));
+        let handoff = receive(ReceiveError::Pack(object));
+        assert_eq!(client_cause(&handoff).as_deref(), Some(text));
+        assert_eq!(request_cause(&handoff).as_deref(), Some(text));
         for code in [
             RefusalCode::ResourceBudgetExceeded,
             RefusalCode::DeltaBudgetExceeded,

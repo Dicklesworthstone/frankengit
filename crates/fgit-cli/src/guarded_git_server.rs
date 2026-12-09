@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
+const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
 
 struct Prepared {
     /// The operator explicitly accepted that any network peer can push as the
@@ -184,13 +184,14 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 13] = [
+pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 14] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
     "--processing-timeout-secs",
     "--receive-max-input-mib",
     "--receive-max-expanded-mib",
+    RECEIVE_BLOB_FLAG,
     "--pack-max-expanded-mib",
     "--pack-max-blob-mib",
     "--pack-compression",
@@ -223,6 +224,33 @@ pub(crate) fn apply_upload_graph_edges(
         .map_err(|_| out_of_range())?;
     configuration
         .with_upload_visible_graph_edges(edges)
+        .map_err(|_| out_of_range())
+}
+
+/// The largest blob a push may carry, in MiB
+/// (`fgit_node::NodeConfig::with_git_daemon_receive_blob_limit`), shared by
+/// every transport. Unset keeps the receive envelope's 32 MiB per-object bound
+/// for every object; commits, trees and tags keep it either way.
+pub(crate) const RECEIVE_BLOB_FLAG: &str = "--receive-max-blob-mib";
+
+/// Apply [`RECEIVE_BLOB_FLAG`] when the operator names it.
+pub(crate) fn apply_receive_blob_limit(
+    configuration: NodeConfig,
+    flags: &BTreeMap<&str, &str>,
+) -> Result<NodeConfig, String> {
+    let Some(value) = flags.get(RECEIVE_BLOB_FLAG) else {
+        return Ok(configuration);
+    };
+    let maximum = fgit_node::MAX_RECEIVE_BLOB_BYTES / 1_048_576;
+    let out_of_range = || format!("invalid {RECEIVE_BLOB_FLAG}: expected 1..={maximum}");
+    let mebibytes = integer(value, RECEIVE_BLOB_FLAG, false).map_err(|_| out_of_range())?;
+    let bytes = usize::try_from(mebibytes)
+        .ok()
+        .filter(|mebibytes| *mebibytes <= maximum)
+        .and_then(|mebibytes| mebibytes.checked_mul(1_048_576))
+        .ok_or_else(out_of_range)?;
+    configuration
+        .with_git_daemon_receive_blob_limit(bytes)
         .map_err(|_| out_of_range())
 }
 
@@ -271,6 +299,7 @@ pub(crate) fn apply_session_and_envelope_flags(
     if input.is_some() || expanded.is_some() {
         configuration = configuration.with_git_daemon_receive_byte_envelope(input, expanded);
     }
+    configuration = apply_receive_blob_limit(configuration, flags)?;
     if let Some(value) = flags.get("--pack-max-expanded-mib") {
         configuration =
             configuration.with_selected_pack_byte_envelope(mib(value, "--pack-max-expanded-mib")?);
@@ -686,6 +715,57 @@ mod tests {
         }
         assert!(
             !parse(&arguments(&[UPLOAD_GRAPH_EDGES_FLAG, "32000000"]))
+                .unwrap()
+                .receive_enabled
+        );
+    }
+
+    #[test]
+    fn the_receive_blob_ceiling_is_explicit_bounded_and_unset_by_default() {
+        let ceiling = |flags: &[&str]| {
+            parse(&arguments(flags)).map(|p| p.configuration.git_daemon_receive_blob_limit())
+        };
+        assert_eq!(ceiling(&[]), Ok(None));
+        let maximum_mib = fgit_node::MAX_RECEIVE_BLOB_BYTES >> 20;
+        let maximum = maximum_mib.to_string();
+        for (value, selected) in [
+            ("1", 1 << 20),
+            ("48", 48 << 20),
+            ("128", 128 << 20),
+            (maximum.as_str(), fgit_node::MAX_RECEIVE_BLOB_BYTES),
+        ] {
+            assert_eq!(ceiling(&[RECEIVE_BLOB_FLAG, value]), Ok(Some(selected)));
+        }
+        // The ceiling composes with the receive byte envelope in either order.
+        let with_envelope = parse(&arguments(&[
+            "--receive-max-input-mib",
+            "1024",
+            RECEIVE_BLOB_FLAG,
+            "128",
+            "--receive-max-expanded-mib",
+            "65536",
+        ]))
+        .unwrap()
+        .configuration;
+        assert_eq!(
+            with_envelope.git_daemon_receive_blob_limit(),
+            Some(128 << 20)
+        );
+        let above = (maximum_mib + 1).to_string();
+        for flags in [
+            vec![RECEIVE_BLOB_FLAG, "0"],
+            vec![RECEIVE_BLOB_FLAG, above.as_str()],
+            vec![RECEIVE_BLOB_FLAG, "18446744073709551616"],
+            vec![RECEIVE_BLOB_FLAG, "-1"],
+            vec![RECEIVE_BLOB_FLAG, "48M"],
+            vec![RECEIVE_BLOB_FLAG, "48", RECEIVE_BLOB_FLAG, "64"],
+            vec![RECEIVE_BLOB_FLAG],
+        ] {
+            assert!(ceiling(&flags).is_err(), "{flags:?}");
+        }
+        // Naming the ceiling does not by itself open the receive lane.
+        assert!(
+            !parse(&arguments(&[RECEIVE_BLOB_FLAG, "128"]))
                 .unwrap()
                 .receive_enabled
         );

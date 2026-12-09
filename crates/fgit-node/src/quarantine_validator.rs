@@ -15,6 +15,7 @@ mod reused_targets;
 mod typed_closure;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use fgit_admission::{
     AdmissionError, BasisBoundValidatedReceive, PermittedObjectClosure, QuarantineValidator,
@@ -36,6 +37,7 @@ use fgit_wire::receive::{
 };
 
 use crate::pack_spool::ObjectSpool;
+use crate::receive_blob_ceiling::ReceiveBlobCeiling;
 use crate::receive_staging::ReceiveStaging;
 use crate::{
     AuthoritySelectedClosure, MaterializedAdmission, NodeReceiveTransportRefusal, NodeRefusal,
@@ -113,9 +115,77 @@ impl<'node> ProductionReceiveQuarantineHandoff<'node> {
             &self.validator,
             deadline,
         )
-        .map_err(ReceiveError::AuthoritativeRefusal)?;
+        .map_err(|code| self.validator.receive_refusal(code))?;
         self.validated = Some(validated);
         Ok(())
+    }
+}
+
+impl ProductionQuarantineValidator<'_> {
+    /// The receive refusal for `code`. An object above a size bound is told
+    /// as that bound, exactly as the framing scan tells a declared size, so
+    /// the pusher learns the limit and the flag that raises it; every other
+    /// code is unchanged (frankengit-8llu).
+    fn receive_refusal(&self, code: RefusalCode) -> ReceiveError {
+        match (code, self.oversized.get()) {
+            (RefusalCode::ResourceBudgetExceeded, Some(object)) => {
+                ReceiveError::Pack(PackError::ObjectSizeLimit {
+                    actual: object.actual,
+                    limit: object.limit,
+                })
+            }
+            _ => ReceiveError::AuthoritativeRefusal(code),
+        }
+    }
+
+    /// Records that an object of `actual` bytes exceeded `limit` and returns
+    /// the resource refusal it is.
+    fn oversized(&self, actual: usize, limit: usize) -> RefusalCode {
+        // The first bound met is the one validation stopped at.
+        let _first = self.oversized.set(OversizedObject { actual, limit });
+        RefusalCode::ResourceBudgetExceeded
+    }
+
+    /// [`map_pack_error`] for this validator's own resolution: an object or
+    /// delta result above the per-object bound is recorded for the pusher.
+    fn pack_refusal(&self, error: PackError) -> RefusalCode {
+        match error {
+            PackError::ObjectSizeLimit { actual, limit } => self.oversized(actual, limit),
+            PackError::DeltaResultSizeLimit { declared, limit } => self.oversized(declared, limit),
+            other => map_pack_error(other),
+        }
+    }
+
+    /// The largest `object_type` body this validator admits under the
+    /// receive blob ceiling, or `None` without one.
+    fn ceiling_bound(&self, object_type: ObjectType) -> Option<usize> {
+        self.blob_ceiling.map(|ceiling| {
+            if object_type == ObjectType::Blob {
+                ceiling.blob
+            } else {
+                ceiling.metadata
+            }
+        })
+    }
+
+    /// Refuses a body above its type's bound under the receive blob ceiling.
+    fn check_ceiling(&self, object_type: ObjectType, length: usize) -> Result<(), RefusalCode> {
+        match self.ceiling_bound(object_type) {
+            Some(limit) if length > limit => Err(self.oversized(length, limit)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The placement bound for one verified object: blobs up to the receive
+    /// blob ceiling, everything else at the node's buffered object ceiling.
+    fn placement_limit(&self, object_type: ObjectType) -> u64 {
+        match (self.blob_ceiling, object_type) {
+            (Some(ceiling), ObjectType::Blob) => self
+                .node
+                .max_object_bytes
+                .max(u64::try_from(ceiling.blob).unwrap_or(u64::MAX)),
+            _ => self.node.max_object_bytes,
+        }
     }
 }
 
@@ -185,6 +255,20 @@ pub struct ProductionQuarantineValidator<'node> {
     /// Only optional cold custody replaces old resolver results in memory.
     /// Receive validation retains its original first-results/spill policy.
     recent_resolver_results: bool,
+    /// The operator's receive blob ceiling, applied only by receive
+    /// transports (frankengit-8llu). `None` keeps every type at the pack,
+    /// parse and buffered placement bounds.
+    blob_ceiling: Option<ReceiveBlobCeiling>,
+    /// The first object-size bound that refused this validation, so the
+    /// handoff can tell the pusher which limit it met (frankengit-8llu).
+    oversized: OnceLock<OversizedObject>,
+}
+
+/// An object larger than the bound that refused it.
+#[derive(Clone, Copy, Debug)]
+struct OversizedObject {
+    actual: usize,
+    limit: usize,
 }
 
 /// The visible ref roots of one materialized basis: every canonical ref the
@@ -285,6 +369,8 @@ impl<'node> ProductionQuarantineValidator<'node> {
             staging: None,
             resident: ResidentBudgets::DEFAULT,
             recent_resolver_results: false,
+            blob_ceiling: None,
+            oversized: OnceLock::new(),
         }
     }
 
@@ -327,7 +413,20 @@ impl<'node> ProductionQuarantineValidator<'node> {
             staging: Some(staging),
             resident: self.resident,
             recent_resolver_results: self.recent_resolver_results,
+            blob_ceiling: self.blob_ceiling,
+            oversized: self.oversized,
         }
+    }
+
+    /// Applies this node's receive blob ceiling, when the operator selected
+    /// one (frankengit-8llu). Receive transports call this; imports and
+    /// workspace publication keep their own envelopes. Blobs remain bounded by
+    /// this validator's pack limits too, which the node widened to the
+    /// ceiling for its receive envelope.
+    #[must_use]
+    pub(crate) fn with_receive_blob_ceiling(mut self) -> Self {
+        self.blob_ceiling = self.node.receive_blob_ceiling();
+        self
     }
 }
 
@@ -380,7 +479,15 @@ impl ProductionQuarantineValidator<'_> {
             return Ok(None);
         }
 
-        let read = self.node.read_git_object(id);
+        let read = if self.blob_ceiling.is_some() {
+            // A thin pack may name an existing blob above the buffered ceiling
+            // as its base (frankengit-8llu). The kind's own bound is checked
+            // below, before any copy.
+            self.node
+                .read_git_object_within(id, self.placement_limit(ObjectType::Blob))
+        } else {
+            self.node.read_git_object(id)
+        };
         checkpoint(deadline)?;
         let verified = read.map_err(|error| match error {
             NodeRefusal::Fabric(failure)
@@ -398,11 +505,15 @@ impl ProductionQuarantineValidator<'_> {
         })?;
         // The fabric owns its bounded read allocation. Refuse before making
         // an additional quarantine copy or accumulating another base body.
-        if verified.payload().len() > remaining_bytes
-            || verified.payload().len() > self.pack_limits.max_object_bytes
-            || verified.payload().len() > self.parse_limits.max_object_bytes
-        {
+        let length = verified.payload().len();
+        if length > remaining_bytes {
             return Err(RefusalCode::ResourceBudgetExceeded);
+        }
+        if length > self.pack_limits.max_object_bytes {
+            return Err(self.oversized(length, self.pack_limits.max_object_bytes));
+        }
+        if self.blob_ceiling.is_none() && length > self.parse_limits.max_object_bytes {
+            return Err(self.oversized(length, self.parse_limits.max_object_bytes));
         }
         let object_type = match verified.envelope().object_kind() {
             fgit_object_fabric::ObjectKind::Commit => ObjectType::Commit,
@@ -411,14 +522,28 @@ impl ProductionQuarantineValidator<'_> {
             fgit_object_fabric::ObjectKind::Tag => ObjectType::Tag,
             fgit_object_fabric::ObjectKind::Internal => return Err(RefusalCode::EvidenceInvalid),
         };
+        self.check_ceiling(object_type, length)?;
         let body = copy_bytes(verified.payload(), deadline)?;
+        // Under the ceiling a blob base may exceed the parse bound, which
+        // only sizes structured commit, tree and tag bodies.
+        let blob_parse_limits;
+        let parse_limits = match (self.blob_ceiling, object_type) {
+            (Some(ceiling), ObjectType::Blob) => {
+                blob_parse_limits = ParseLimits {
+                    max_object_bytes: self.parse_limits.max_object_bytes.max(ceiling.blob),
+                    ..self.parse_limits.clone()
+                };
+                &blob_parse_limits
+            }
+            _ => &self.parse_limits,
+        };
         verify_native_object_structure(
             self.node.object_format,
             object_type,
             &body,
             &id,
             AcceptanceProfile::GitCompatibleImport,
-            &self.parse_limits,
+            parse_limits,
         )
         .map_err(map_pack_error)?;
         Ok(Some(ExternalBase { object_type, body }))
@@ -520,8 +645,11 @@ impl ProductionQuarantineValidator<'_> {
         object_type: ObjectType,
         body: &[u8],
     ) -> Result<Option<ParsedObject>, RefusalCode> {
+        // Under the receive blob ceiling, blobs and metadata have their own
+        // bounds, and a blob is not sized by the parse limit.
+        self.check_ceiling(object_type, body.len())?;
         if object_type == ObjectType::Blob {
-            if body.len() > self.parse_limits.max_object_bytes {
+            if self.blob_ceiling.is_none() && body.len() > self.parse_limits.max_object_bytes {
                 return Err(map_pack_error(PackError::ObjectParse(
                     fgit_git_object::ObjectError::ObjectTooLarge {
                         limit: self.parse_limits.max_object_bytes,
@@ -563,7 +691,7 @@ impl ProductionQuarantineValidator<'_> {
             &mut ResolutionBudget::new(),
             false,
             deadline,
-            map_pack_error,
+            &|error| self.pack_refusal(error),
             |_, object_type, body, parsed, _, deadline| {
                 let object = VerifiedObject {
                     object_type,
@@ -591,7 +719,7 @@ impl ProductionQuarantineValidator<'_> {
         budget: &mut ResolutionBudget,
         cold_custody: bool,
         deadline: &mut D,
-        pack_refusal: fn(PackError) -> RefusalCode,
+        pack_refusal: &dyn Fn(PackError) -> RefusalCode,
         mut consume: impl FnMut(
             GitOid,
             ObjectType,
@@ -687,9 +815,10 @@ impl ProductionQuarantineValidator<'_> {
     ) -> Result<(), RefusalCode> {
         checkpoint(deadline)?;
         if let Some(staging) = self.staging {
+            let limit = self.placement_limit(object_type);
             let placed = self
                 .node
-                .verified_git_object(object_type, body)
+                .verified_git_object_within(object_type, body, limit)
                 .map_err(staging_refusal)?;
             if placed.identity() != id {
                 return Err(RefusalCode::NativeObjectIdMismatch);
@@ -752,9 +881,10 @@ impl ProductionQuarantineValidator<'_> {
                 {
                     self.flush_staging(&mut batch, deadline)?;
                 }
+                let limit = self.placement_limit(object.object_type);
                 let placed = self
                     .node
-                    .verified_git_object(object.object_type, body)
+                    .verified_git_object_within(object.object_type, body, limit)
                     .map_err(staging_refusal)?;
                 if placed.identity() != *id {
                     return Err(RefusalCode::NativeObjectIdMismatch);
@@ -889,6 +1019,8 @@ impl OneNode {
             staging: None,
             resident: ResidentBudgets::DEFAULT,
             recent_resolver_results: false,
+            blob_ceiling: None,
+            oversized: OnceLock::new(),
         })
     }
 }

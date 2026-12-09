@@ -164,7 +164,7 @@ impl ProductionQuarantineValidator<'_> {
             resolution_budget,
             matches!(restoration, Restoration::Received(_)),
             deadline,
-            restore_pack_refusal,
+            &restore_pack_refusal,
             |id, kind, bytes, _, budget, deadline| {
                 let position = hints
                     .binary_search_by_key(&id, |hint| hint.id)

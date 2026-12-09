@@ -212,7 +212,8 @@ session and one in-flight client; callers explicitly opt into larger non-zero
 `--max-sessions` and `--max-in-flight` bounds. The bring-up transcript below
 deliberately names the one-session bound. One pushed pack is bounded by the
 documented receive session envelope — size ceilings
-(`--receive-max-input-mib`, `--receive-max-expanded-mib`) and a
+(`--receive-max-input-mib`, `--receive-max-expanded-mib`), a 32 MiB
+per-object bound and a
 work-proportional ingress budget, `base + admitted bytes x rate` clamped to a
 hard ceiling (`--session-timeout-secs`, `--session-secs-per-mib`,
 `--session-max-extension-secs`). Processing expiry is reported within a fresh
@@ -226,7 +227,16 @@ remaining processing allowance; response delivery gets one fresh finite
 session allowance. A timeout cannot establish non-commit: retry the identical
 commands to recover the original outcome. With batched placement and concurrent
 staged-file sync (frankengit-pc9g), a 24,000-object push took 17.5 s at the
-default budgets on the development host. `fg serve-http` and `fg serve-ssh` now carry stock
+default budgets on the development host. A repository that holds a file
+larger than 32 MiB cannot be pushed until the operator raises
+`--receive-max-blob-mib <1..1024>` on the serving command (frankengit-8llu).
+The ceiling is exact for blobs, including blobs rebuilt from deltas and the
+existing blobs a thin pack builds on; commits, trees and tags keep the 32 MiB
+bound. A push over it is refused with the limit and the flag named. A pack
+that carries such blobs whole, not as deltas, can also need
+`--receive-max-input-mib` above its 64 MiB default. Each such blob is rebuilt
+in memory, and serving it back needs `--pack-max-blob-mib`.
+`fg serve-http` and `fg serve-ssh` now carry stock
 clone, fetch and push:
 - `fg serve-http` is loopback-only and uses an operator token or a scoped
   credentials file. Its [v2 credential format](docs/HTTP_REF_WRITE_SCOPES.md)

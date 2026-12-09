@@ -259,6 +259,8 @@ impl ProductionQuarantineValidator<'_> {
                 staging: self.staging,
                 resident: self.resident,
                 recent_resolver_results: self.recent_resolver_results,
+                blob_ceiling: self.blob_ceiling,
+                oversized: std::sync::OnceLock::new(),
             });
         }
         let validator = restricted.as_ref().unwrap_or(self);
