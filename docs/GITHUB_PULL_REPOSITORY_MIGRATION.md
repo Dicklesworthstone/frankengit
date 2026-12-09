@@ -122,8 +122,16 @@ published. A budget refusal leaves the output path available for a later explici
 preparation with sufficient capacity. Preparation never refreshes source data,
 repartitions batches, skips unsupported PRs or
 contacts the destination. Every destination counter uses exact u64 arithmetic.
-The starting number applies to the whole inventory: each batch begins at that
-number plus its original zero-based first-member index.
+With `number_start`, each batch begins at the starting number plus its original
+zero-based first-member index. To keep GitHub numbers across the whole repository,
+replace `number_start` with `numbering: 'source'`. An optional decimal-string
+`number_offset` shifts every source number equally across all batches. The
+preflight checks the highest actual source number plus that offset before
+creating any child. For example, with the default zero offset, successive
+batches containing #9, #17 and #47, #92 retain those four numbers.
+The `batch` and `requirements` commands report the first destination in
+`destination_number_start` and the exact ordered list in `destination_numbers`
+for source-numbered imports.
 
 The source collection is copied privately and revalidated. Each child under
 `batches/batch-NNNNNN` is an ordinary unchanged GitHub PR import job with its own

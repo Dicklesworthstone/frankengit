@@ -103,10 +103,19 @@ native PR writer in a private JSON file:
 }
 ```
 
-Destination numbers are consecutive in selected source-number order. The starting
-number is a canonical decimal string through the full native u64 range. Overflow
-refuses preparation. No collision search, automatic renumbering or actor-derived
-credential is used. The namespace is explicit, consists of nonempty ASCII
+With `number_start`, the importer assigns consecutive destination numbers in
+source-number order. To keep GitHub PR numbers, replace the `number_start` field
+with `"numbering": "source"`. For example, PRs #47 and #92 then open at #47
+and #92. This also preserves gaps occupied by issues in the original GitHub
+repository. To shift both numbers by the same amount, add `"number_offset": "1000"`.
+The same PRs then open at #1047 and #1092.
+
+`number_offset` defaults to `"0"` in source mode. Both the offset and the
+consecutive starting number use canonical decimal strings. Preparation checks
+every destination number against the native positive u64 range. An occupied
+number stops execution at the original open request.
+
+The namespace is explicit, consists of nonempty ASCII
 letter/digit/underscore/hyphen components, and ends in `/`. Each source PR gets
 separate `<namespace>pr-N/head` and `<namespace>pr-N/base` branches at its unchanged
 SHA-1 tips. Fork labels are retained as provenance, never converted into implicit

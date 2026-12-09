@@ -140,3 +140,29 @@ test('same-repository heads use their native branch while fork, deleted and clos
   assert.equal(historical.bootstrapRefs.length, 4);
   assert.deepEqual(historical.existingHeads, []);
 });
+
+test('source numbering preserves gaps and uses exact decimal offsets for every native command', async t => {
+  const upstream = await githubPeer(t, { pulls: [9, 17] });
+  const { capture } = await captureGithubPulls(upstream.options);
+  const { number_start, ...base } = target();
+  const selected = { ...base, numbering: 'source', labels: 'native' };
+  const compiled = compileGithubPullImport(capture, selected);
+  assert.deepEqual(compiled.mapping.map(r => [r.source, r.destination]), [[9, '9'], [17, '17']]);
+  for (const step of compiled.steps) assert.equal(step.number, String(step.source_number));
+  assert.deepEqual(compileGithubPullImport(capture, { ...selected, number_offset: '0' }), compiled);
+
+  const exact = { ...selected, number_offset: '18446744073709551598' };
+  assert.deepEqual(compileGithubPullImport(capture, exact).mapping.map(r => r.destination),
+    ['18446744073709551607', '18446744073709551615']);
+  assert.throws(() => compileGithubPullImport(capture, { ...exact, number_offset: '18446744073709551599' }), /u64/);
+  for (const delta of [{ number_start }, { numbering: 'discard' }, { number_offset: '01' },
+    { number_offset: -1 }, { number_offset: null }]) {
+    assert.throws(() => githubPullImportSelection({ ...selected, ...delta }));
+  }
+  assert.throws(() => githubPullImportSelection({ ...target(), number_offset: '1' }));
+  assert.throws(() => githubPullImportSelection(base));
+
+  // Selection bytes from the consecutive-number format at ae11783.
+  assert.equal(pullHash(Buffer.from(JSON.stringify(githubPullImportSelection(target())))),
+    '4d3243dd71c2f62a1adc9d382546b82a7fa6471371b0d84242997a7e9a28696f');
+});

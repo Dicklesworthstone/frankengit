@@ -10,7 +10,7 @@ import { directory, readPrivate, writeNew, syncDirectory, encode, digest, pin, s
 import { loadGithubPullCollection, collectionGuard, collectionRead, collectionLifetime, batchName }
   from './github-pull-collection-store.mjs';
 import { parseGithubPullCapture } from './github-pull-source.mjs';
-import { githubPullImportSelection, compileGithubPullImport, githubPullImportRequestBytes, collectGithubBranchTips } from './github-pull-import-plan.mjs';
+import { githubPullImportSelection, githubPullDestinationNumber, compileGithubPullImport, githubPullImportRequestBytes, collectGithubBranchTips } from './github-pull-import-plan.mjs';
 import { prepareGithubPullImport, loadGithubPullImport, executeGithubPullImport,
   githubPullBranchRequirements } from './github-pull-import.mjs';
 import { readImportJournal } from './native-pull-import-journal.mjs';
@@ -28,10 +28,8 @@ async function inventory(path,names,life) {
   if(expected.size)fail('missing_file');
 }
 function selectionAt(selection,first) {
+  if (selection.numbering === 'source') return selection;
   return githubPullImportSelection({...selection,number_start:pullU64(String(BigInt(selection.number_start)+BigInt(first)),1n)});
-}
-function window(selection,count) {
-  if(count)pullU64(String(BigInt(selection.number_start)+BigInt(count)-1n),1n);
 }
 async function captureAt(source,index,life) {
   life.check();await collectionGuard(source);
@@ -42,7 +40,9 @@ async function captureAt(source,index,life) {
 // The independently retained completion pin binds all source bytes, not merely
 // an inventory's names. Compile EVERY batch before creating any destination key.
 async function preflight(source,selection,maxSteps,maxBytes,life) {
-  window(selection,source.pulls);let steps=0,bytes=0;
+  const last = source.inventory.pulls.at(-1);
+  if (last) githubPullDestinationNumber(selection, last.number, source.pulls - 1);
+  let steps=0,bytes=0;
   const targetTips = new Map();
   for(let i=0;i<source.rows.length;i++) {
     const {capture}=await captureAt(source,i,life);
@@ -84,7 +84,7 @@ function manifest(value) {
   if(!isDeepStrictEqual(githubPullImportSelection(value.selection),value.selection))fail('selection');
   number(value.max_steps,1,L.steps,'migration_steps');number(value.max_request_bytes,1,L.requestBytes,'migration_bytes');
   number(value.pulls,0,10000,'migration_pulls');number(value.steps,0,value.max_steps,'migration_steps');
-  number(value.request_bytes,0,value.max_request_bytes,'migration_bytes');window(value.selection,value.pulls);
+  number(value.request_bytes,0,value.max_request_bytes,'migration_bytes');
   if(!Array.isArray(value.batches)||value.batches.length>L.batches)fail('batches');
   for(const [i,row] of value.batches.entries()) {
     pullFields(row,['batch','first_index','pulls','plan_sha256','capture_sha256','steps','request_bytes']);
@@ -134,7 +134,7 @@ async function contents(root,m,life,sealed,synchronize) {
   }
   if(steps!==m.steps||bytes!==m.request_bytes)fail('plan_totals');
   order(states);life.check();await directory(root,identity);await directory(children,childrenIdentity);
-  return {root,identity,childrenIdentity,identities,manifest:m,source:source.inventory.source,states};
+  return {root,identity,childrenIdentity,identities,manifest:m,source:source.inventory.source,inventory:source.inventory,states};
 }
 export async function loadGithubPullMigration(root,confirm,life,synchronize=false) {
   safePath(root);pin(confirm);life.check();const identity=await directory(root);
@@ -245,9 +245,13 @@ export async function githubPullMigrationBatch(raw, { includeRequirements = fals
     const loaded=await loadGithubPullMigration(o.workdir,o.confirm,life),index=number(o.batch,1,loaded.manifest.batches.length,'migration_batch')-1;
     const row=loaded.manifest.batches[index],workdir=join(o.workdir,'batches',slot(index));
     const requirements=!includeRequirements && o.principal===undefined?{}:await githubPullBranchRequirements({workdir,confirm:row.plan_sha256,principal:o.principal,...config(life)});
+    const { selection } = loaded.manifest;
+    const destinationNumbers = loaded.inventory.pulls.slice(row.first_index, row.first_index + row.pulls)
+      .map((pull, index) => githubPullDestinationNumber(selection, pull.number, row.first_index + index));
     return {...requirements,type:'github_pull_migration_batch',migration_sha256:o.confirm,batch:o.batch,
       workdir,plan_sha256:row.plan_sha256,capture_sha256:row.capture_sha256,pulls:row.pulls,
-      destination_number_start:selectionAt(loaded.manifest.selection,row.first_index).number_start,
+      destination_number_start:destinationNumbers[0],
+      ...(selection.numbering === 'source' ? { destination_numbers: destinationNumbers } : {}),
       network_accessed:false,mutation_submitted:false};
   } finally{life.close();}
 }

@@ -36,9 +36,18 @@ export function collectGithubBranchTips(tips, required, conflict = 'conflicting_
 }
 
 export function githubPullImportSelection(raw){
-  const required=['endpoint','scope','number_start','namespace'];
-  pullFields(raw,[...required,'merged','drafts','labels','open_targets','open_heads','max_steps','max_request_bytes'],required);
-  const scope=pullScope(raw.scope),endpoint=outcomeEndpoint(raw.endpoint),number_start=pullU64(raw.number_start,1n);
+  const required=['endpoint','scope','namespace'];
+  pullFields(raw,[...required,'number_start','numbering','number_offset','merged','drafts','labels','open_targets','open_heads','max_steps','max_request_bytes'],required);
+  const scope=pullScope(raw.scope),endpoint=outcomeEndpoint(raw.endpoint);
+  let numbering;
+  if (Object.hasOwn(raw, 'numbering')) {
+    if (raw.numbering !== 'source' || Object.hasOwn(raw, 'number_start')) fail('destination_numbering');
+    const offset = Object.hasOwn(raw, 'number_offset') ? pullU64(raw.number_offset) : '0';
+    numbering = { numbering: 'source', number_offset: offset };
+  } else {
+    if (Object.hasOwn(raw, 'number_offset')) fail('destination_numbering');
+    numbering = { number_start: pullU64(raw.number_start, 1n) };
+  }
   if(scope.object_format!=='sha1')fail('destination_hash_domain');
   // This deliberately narrow generated-name namespace has no escaping or lossy
   // conversion of GitHub fork/ref labels. Actual commands use the native codec.
@@ -47,14 +56,22 @@ export function githubPullImportSelection(raw){
   if(!['refuse','as-closed'].includes(merged)||!['refuse','as-ordinary'].includes(drafts))fail('lifecycle_consent');
   if (Object.hasOwn(raw, 'labels') && raw.labels !== 'native') fail('label_profile');
   if (Object.hasOwn(raw, 'open_heads') && raw.open_heads !== 'same-repository') fail('open_head_profile');
-  // Preserve the canonical bytes of selection manifests prepared before label import.
-  return {endpoint,scope,number_start,namespace:raw.namespace,merged,drafts,
+  // Keep the field order and bytes of previously prepared selections.
+  return {endpoint,scope,...numbering,namespace:raw.namespace,merged,drafts,
     ...(raw.labels === 'native' ? { labels: 'native' } : {}),
     ...(raw.open_heads === 'same-repository' ? { open_heads: 'same-repository' } : {}),
     ...(Object.hasOwn(raw, 'open_targets') ? { open_targets: openTargets(raw.open_targets, raw.namespace) } : {}),
     max_steps:pullSourceNumber(raw.max_steps??L.steps,1,L.steps),
     max_request_bytes:pullSourceNumber(raw.max_request_bytes??L.requestBytes,1,L.requestBytes)};
 }
+// Both capture and inventory validators require sorted, unique positive source numbers.
+export function githubPullDestinationNumber(selection, sourceNumber, index) {
+  const number = selection.numbering === 'source'
+    ? BigInt(sourceNumber) + BigInt(selection.number_offset)
+    : BigInt(selection.number_start) + BigInt(index);
+  return pullU64(number.toString(), 1n);
+}
+
 function parts(value){
   const bytes=Buffer.from(JSON.stringify(value)),result=[];
   for(let at=0;at<bytes.length;){let end=Math.min(at+32*1024,bytes.length);
@@ -89,7 +106,7 @@ export function compileGithubPullImport(rawCapture,rawSelection){
     steps.push({source_number:sourceNumber,...command});
   };
   for(const [index,entry] of capture.pulls.entries()){
-    const p=entry.pull,number=pullU64(String(BigInt(selection.number_start)+BigInt(index)),1n);
+    const p=entry.pull,number=githubPullDestinationNumber(selection,p.number,index);
     if(p.merged&&selection.merged!=='as-closed')fail('merged_requires_consent');
     if(p.draft&&selection.drafts!=='as-ordinary')fail('draft_requires_consent');
     let source_ref=`${selection.namespace}pr-${p.number}/head`;

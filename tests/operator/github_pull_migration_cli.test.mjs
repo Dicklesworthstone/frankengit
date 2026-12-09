@@ -167,3 +167,49 @@ test('branch creation requirements still need a principal and new output path', 
   assert.equal(await readFile(path, 'utf8'), 'keep existing bytes');
   assert.equal(f.peer.calls.length, 0);
 });
+
+test('sparse GitHub PR numbers survive batch selection, a lost reply and a later occupied number', async t => {
+  let dropped = false;
+  const f = await wholeMigrationFixture(t, {
+    prepare: false, pulls: [9, 17, 47, 92], batchSize: 2,
+    source: { discussions: 0, reviews: 0, inlines: 0 },
+    destination: { alter(call) {
+      if (call.recovery || call.action !== 'open') return;
+      if (call.number === '47' && !dropped) {
+        dropped = true;
+        call.res.destroy();
+        return false;
+      }
+      if (call.number === '92') Object.assign(call.value, { outcome: 'refused', repository_commit_id: null,
+        refusal_record_id: 'occupied', refusal_code: 'RefMismatch', refusal_code_point: 1 });
+    } },
+  });
+  delete f.input.selection.number_start;
+  f.input.selection.numbering = 'source';
+  f.input.selection.number_offset = '18446744073709551524'; // #92 would exceed u64 by one.
+  const overflow = await run(t, await preparation(f));
+  assert.equal(overflow.code, 2, overflow.stderr);
+  assert.match(JSON.parse(overflow.stderr).code, /u64/);
+  await assert.rejects(stat(f.workdir), { code: 'ENOENT' });
+  assert.equal(f.peer.calls.length, 0);
+
+  delete f.input.selection.number_offset;
+  f.prepared = value(await run(t, await preparation(f)));
+  for (const [i, numbers] of [['1', ['9', '17']], ['2', ['47', '92']]]) {
+    const child = value(await run(t, [...args(f, 'batch'), '--batch', i]));
+    assert.equal(child.destination_number_start, numbers[0]);
+    assert.deepEqual(child.destination_numbers, numbers);
+  }
+  const pending = value(await run(t, send(f)), 3);
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.current.number, '47');
+  const recovered = value(await run(t, [...args(f, 'recover'), '--token-file', f.tokenFile]), 3);
+  assert.equal(recovered.committed_steps, 5);
+  const refusal = value(await run(t, send(f)), 1);
+  assert.equal(refusal.state, 'refused');
+  assert.equal(refusal.current.number, '92');
+  assert.deepEqual(f.peer.mutations.map(m => [m.number, m.action]),
+    [['9', 'open'], ['9', 'comment'], ['17', 'open'], ['17', 'comment'],
+     ['47', 'open'], ['47', 'comment'], ['92', 'open']]);
+  assert.equal(f.peer.calls.filter(c => !c.recovery && c.key === pending.current.key).length, 1);
+});
