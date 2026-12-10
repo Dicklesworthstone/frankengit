@@ -792,6 +792,7 @@ fn check_registries(root: &Path, report: &mut Report) {
     check_compatibility_tiers(root, report);
     check_artifact_inventory(root, report);
     check_negative_evidence_ledger_parity(root, report);
+    let _ = load_plane_only_runtime_rules(root, report, false);
     claims::check(root, report);
 }
 
@@ -2641,6 +2642,7 @@ fn find_forbidden_lint_relaxation(text: &str) -> Option<String> {
 }
 
 fn check_rust_sources(root: &Path, report: &mut Report) {
+    let plane_only_rules = load_plane_only_runtime_rules(root, report, false);
     let mut files = Vec::new();
     collect_files(root, &mut files);
     for path in files
@@ -2660,6 +2662,7 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
             report.error(format!(
                 "first-party build script requires an explicit constitutional exception: {display}"
             ));
+            check_plane_only_build_script(&display, &text, &plane_only_rules, report);
         }
         let is_named_root = matches!(
             path.file_name().and_then(OsStr::to_str),
@@ -2834,6 +2837,7 @@ fn find_inline_assembly_construct(text: &str) -> Option<String> {
 fn check_manifests(root: &Path, report: &mut Report) {
     check_duplicate_active_dependency_patterns(root, report);
     let allowed_rules = load_allowed_dependency_rules(root, report);
+    let plane_only_rules = load_plane_only_runtime_rules(root, report, true);
     let allowed = allowed_rules
         .iter()
         .map(|rule| rule.crate_pattern.clone())
@@ -2862,7 +2866,16 @@ fn check_manifests(root: &Path, report: &mut Report) {
             check_manifest_dependency_sources(root, path, &display, &text, report);
         }
 
+        let mut reported_plane_rows = BTreeSet::new();
         for dependency in manifest_dependency_names(&text) {
+            if let Some(rule) = find_plane_runtime_in_dependency(&plane_only_rules, &dependency) {
+                reported_plane_rows.insert(rule.id.clone());
+                report.error(format!(
+                    "first-party manifest {display} depends on plane-only runtime `{dependency}` governed by `{}` (`{}`); plane-only runtimes may never enter fg",
+                    rule.id, rule.crate_pattern
+                ));
+                continue;
+            }
             match governing_allowed_dependency_rule(&allowed_rules, &dependency) {
                 None => {
                     report.error(format!(
@@ -2878,6 +2891,13 @@ fn check_manifests(root: &Path, report: &mut Report) {
                 Some(_) => {}
             }
         }
+        check_plane_only_manifest_references(
+            &display,
+            &text,
+            &plane_only_rules,
+            &reported_plane_rows,
+            report,
+        );
     }
 
     check_lockfile(root, &allowed, report);
@@ -6154,6 +6174,192 @@ fn decision_permits_direct_manifest_dependency(decision: &str) -> bool {
     decision.starts_with("allow") && !decision.starts_with("allow_transitive_")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaneOnlyRuntimeRule {
+    id: String,
+    crate_pattern: String,
+}
+
+fn load_plane_only_runtime_rules(
+    root: &Path,
+    report: &mut Report,
+    require_file: bool,
+) -> Vec<PlaneOnlyRuntimeRule> {
+    let path = root.join("registries/dependency_policy.tsv");
+    let Ok(text) = fs::read_to_string(&path) else {
+        if require_file {
+            report.error("cannot read dependency policy registry");
+        }
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let Some(fields) = dependency_policy_fields(line) else {
+            continue;
+        };
+        if fields[9] != "active" || fields[2] != "plane_only" {
+            continue;
+        }
+        if fields[3] != "external_tool" {
+            report.error(format!(
+                "registries/dependency_policy.tsv:{}: plane_only row `{}` (`{}`) must use decision `external_tool`, observed `{}`",
+                line_index + 1,
+                fields[0],
+                fields[1],
+                fields[3]
+            ));
+        }
+        rules.push(PlaneOnlyRuntimeRule {
+            id: fields[0].to_owned(),
+            crate_pattern: fields[1].to_owned(),
+        });
+    }
+    rules
+}
+
+fn plane_runtime_tokens(crate_pattern: &str) -> Vec<String> {
+    let base = crate_pattern.trim_end_matches('*').to_ascii_lowercase();
+    let mut tokens = Vec::new();
+    if !base.is_empty() {
+        tokens.push(base.clone());
+        let underscored = base.replace('-', "_");
+        if underscored != base {
+            tokens.push(underscored);
+        }
+    }
+    if base == "cloudflare-workers" {
+        tokens.push("workerd".to_owned());
+        tokens.push("wrangler".to_owned());
+    }
+    tokens
+}
+
+fn find_plane_runtime_in_dependency<'a>(
+    rules: &'a [PlaneOnlyRuntimeRule],
+    dependency: &str,
+) -> Option<&'a PlaneOnlyRuntimeRule> {
+    let lowered = dependency.to_ascii_lowercase();
+    rules.iter().find(|rule| {
+        if dependency_pattern_matches(&rule.crate_pattern, &lowered) {
+            return true;
+        }
+        plane_runtime_tokens(&rule.crate_pattern)
+            .iter()
+            .any(|token| {
+                lowered == *token
+                    || lowered.starts_with(&format!("{token}-"))
+                    || lowered.starts_with(&format!("{token}_"))
+            })
+    })
+}
+
+fn contains_bounded_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let lowered = haystack.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    let mut search = 0;
+    while let Some(offset) = lowered[search..].find(token) {
+        let start = search + offset;
+        let end = start + token.len();
+        search = start + lowered[start..].chars().next().map_or(1, char::len_utf8);
+        let prev_is_alnum = start > 0 && bytes[start - 1].is_ascii_alphanumeric();
+        let next_is_alnum = end < bytes.len() && bytes[end].is_ascii_alphanumeric();
+        if !prev_is_alnum && !next_is_alnum {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_toml_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if in_double {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                out.push(ch);
+                if ch == '\'' {
+                    in_single = false;
+                }
+            } else if ch == '#' {
+                break;
+            } else {
+                if ch == '"' {
+                    in_double = true;
+                } else if ch == '\'' {
+                    in_single = true;
+                }
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn check_plane_only_manifest_references(
+    display: &str,
+    text: &str,
+    rules: &[PlaneOnlyRuntimeRule],
+    already_reported_rows: &BTreeSet<String>,
+    report: &mut Report,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    let stripped = strip_toml_comments(text);
+    for rule in rules {
+        if already_reported_rows.contains(&rule.id) {
+            continue;
+        }
+        for token in plane_runtime_tokens(&rule.crate_pattern) {
+            if contains_bounded_token(&stripped, &token) {
+                report.error(format!(
+                    "first-party manifest {display} references plane-only runtime `{token}` governed by `{}` (`{}`); plane-only runtimes may never enter fg",
+                    rule.id, rule.crate_pattern
+                ));
+                break;
+            }
+        }
+    }
+}
+
+fn check_plane_only_build_script(
+    display: &str,
+    text: &str,
+    rules: &[PlaneOnlyRuntimeRule],
+    report: &mut Report,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    let code = strip_rust_comments(text);
+    for rule in rules {
+        for token in plane_runtime_tokens(&rule.crate_pattern) {
+            if contains_bounded_token(&code, &token) {
+                report.error(format!(
+                    "first-party build script {display} references plane-only runtime `{token}` governed by `{}` (`{}`); plane-only runtimes may never enter fg",
+                    rule.id, rule.crate_pattern
+                ));
+                break;
+            }
+        }
+    }
+}
+
 fn check_duplicate_active_dependency_patterns(root: &Path, report: &mut Report) {
     let path = root.join("registries/dependency_policy.tsv");
     let Ok(text) = fs::read_to_string(&path) else {
@@ -9311,6 +9517,24 @@ impl CanonicalBody for EvidenceRecordBody {
             !policies.is_empty(),
             "live active dependency policies must be non-empty"
         );
+        let plane_rules = load_plane_only_runtime_rules(root, &mut report, true);
+        assert!(
+            report.errors.is_empty(),
+            "live plane_only dependency policy rows must validate cleanly: {:?}",
+            report.errors
+        );
+        assert!(
+            plane_rules
+                .iter()
+                .any(|rule| rule.id == "DEP-266" && rule.crate_pattern == "cloudflare-workers"),
+            "live registry must register DEP-266 cloudflare-workers as plane_only: {plane_rules:?}"
+        );
+        assert!(
+            plane_rules
+                .iter()
+                .any(|rule| rule.id == "DEP-267" && rule.crate_pattern == "bun"),
+            "live registry must register DEP-267 bun as plane_only: {plane_rules:?}"
+        );
     }
 
     #[test]
@@ -9536,6 +9760,134 @@ impl CanonicalBody for EvidenceRecordBody {
             permitted.errors.is_empty(),
             "complete verification_lanes.tsv must pass: {:?}",
             permitted.errors
+        );
+    }
+
+    #[test]
+    fn plane_only_runtime_references_in_manifest_and_build_script_are_refused_with_row_id_and_path()
+    {
+        let workspace = fixture_workspace("admitted");
+        let registries_dir = workspace.root.join("registries");
+        fs::create_dir_all(&registries_dir).expect("create registries dir");
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-001\tasupersync\tproduction\tallow_direct_first_party\tconcurrency\tasupersync_0.4.9_transitive_direct_parent_asupersync\tresolved_none\tledgered\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-013\tfgit-*\tproduction\tallow_first_party\tarchitecture\tfirst-party\tworkspace_pinned\tmust_forbid_first_party_unsafe\tno_ffi\tactive\tabsent\tabsent\n",
+                "DEP-266\tcloudflare-workers\tplane_only\texternal_tool\tproduct-plane\towner ruling frankengit-epic-zy8q.1\tnot_linked_outside_fg\tnot_in_binary_outside_rust_universe\texternal_plane_runtime_no_rust_ffi_or_linkage\tactive\tnot_applicable\tnot_applicable\n",
+                "DEP-267\tbun\tplane_only\texternal_tool\tproduct-plane\towner ruling frankengit-epic-zy8q.1\tnot_linked_outside_fg\tnot_in_binary_outside_rust_universe\texternal_plane_runtime_no_rust_ffi_or_linkage\tactive\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write plane_only dependency_policy.tsv");
+
+        let manifest_path = workspace.root.join("crates/fgit-runtime/Cargo.toml");
+        let original_manifest = fs::read_to_string(&manifest_path).expect("read fixture manifest");
+
+        // Planted negative 1: first-party manifest depends on plane-only runtimes.
+        fs::write(
+            &manifest_path,
+            format!("{original_manifest}\ncloudflare-workers = \"0.1\"\nbun = \"0.1\"\n"),
+        )
+        .expect("write plane-dependent manifest");
+        let mut refused_deps = Report::new();
+        check_manifests(&workspace.root, &mut refused_deps);
+        assert_error(
+            &refused_deps,
+            "first-party manifest crates/fgit-runtime/Cargo.toml depends on plane-only runtime `cloudflare-workers` governed by `DEP-266` (`cloudflare-workers`)",
+        );
+        assert_error(
+            &refused_deps,
+            "first-party manifest crates/fgit-runtime/Cargo.toml depends on plane-only runtime `bun` governed by `DEP-267` (`bun`)",
+        );
+
+        // Planted negative 2: non-dependency manifest metadata names a plane tool (`wrangler`).
+        fs::write(
+            &manifest_path,
+            format!("{original_manifest}\n[package.metadata.plane]\ncli = \"wrangler\"\n"),
+        )
+        .expect("write wrangler metadata manifest");
+        let mut refused_meta = Report::new();
+        check_manifests(&workspace.root, &mut refused_meta);
+        assert_error(
+            &refused_meta,
+            "first-party manifest crates/fgit-runtime/Cargo.toml references plane-only runtime `wrangler` governed by `DEP-266` (`cloudflare-workers`)",
+        );
+
+        // Near-identical permitted twin: removes plane references while keeping
+        // benign words (`bundle`) and a comment explaining the boundary.
+        fs::write(
+            &manifest_path,
+            format!("{original_manifest}\n# bun and cloudflare-workers remain outside fg\n[package.metadata.bundle]\nkind = \"pack\"\n"),
+        )
+        .expect("write permitted manifest");
+        let mut permitted_manifest = Report::new();
+        check_manifests(&workspace.root, &mut permitted_manifest);
+        assert!(
+            permitted_manifest.errors.is_empty(),
+            "permitted twin manifest must pass check_manifests: {:?}",
+            permitted_manifest.errors
+        );
+
+        // Planted negative 3: first-party build.rs invokes plane-only runtimes.
+        let build_script_path = workspace.root.join("crates/fgit-runtime/build.rs");
+        fs::write(
+            &build_script_path,
+            "fn main() {\n    let _ = std::process::Command::new(\"bun\");\n    let _ = std::process::Command::new(\"workerd\");\n}\n",
+        )
+        .expect("write plane-invoking build.rs");
+        let mut refused_build = Report::new();
+        check_rust_sources(&workspace.root, &mut refused_build);
+        assert_error(
+            &refused_build,
+            "first-party build script crates/fgit-runtime/build.rs references plane-only runtime `workerd` governed by `DEP-266` (`cloudflare-workers`)",
+        );
+        assert_error(
+            &refused_build,
+            "first-party build script crates/fgit-runtime/build.rs references plane-only runtime `bun` governed by `DEP-267` (`bun`)",
+        );
+
+        // Near-identical permitted twin for build-script scanning: benign identifier
+        // (`bundle`) and comments produce zero plane-only runtime errors, and
+        // removing build.rs passes check_rust_sources cleanly.
+        let plane_rules = load_plane_only_runtime_rules(&workspace.root, &mut Report::new(), true);
+        let mut permitted_build_scan = Report::new();
+        check_plane_only_build_script(
+            "crates/fgit-runtime/build.rs",
+            "// bun and cloudflare-workers stay in the product plane\nfn main() { let _bundle = \"pack\"; }\n",
+            &plane_rules,
+            &mut permitted_build_scan,
+        );
+        assert!(
+            permitted_build_scan.errors.is_empty(),
+            "permitted build-script twin must emit zero plane-only errors: {:?}",
+            permitted_build_scan.errors
+        );
+        fs::remove_file(&build_script_path).expect("remove fixture build.rs");
+        let mut permitted_sources = Report::new();
+        check_rust_sources(&workspace.root, &mut permitted_sources);
+        assert!(
+            permitted_sources.errors.is_empty(),
+            "permitted workspace without build.rs must pass check_rust_sources: {:?}",
+            permitted_sources.errors
+        );
+
+        // Planted negative 4: promoting a plane_only row to `allow` must fail closed.
+        fs::write(
+            registries_dir.join("dependency_policy.tsv"),
+            concat!(
+                "# franken-registry-v2\n",
+                "id\tcrate_pattern\tscope\tdecision\towner\trationale\tfeature_policy\tunsafe_policy\tffi_policy\tstatus\tbuild_script\tproc_macro\n",
+                "DEP-267\tbun\tplane_only\tallow\tproduct-plane\tinvalid allow\tnot_linked_outside_fg\tnot_in_binary_outside_rust_universe\texternal_plane_runtime_no_rust_ffi_or_linkage\tactive\tnot_applicable\tnot_applicable\n",
+            ),
+        )
+        .expect("write invalid plane_only allow row");
+        let mut refused_policy = Report::new();
+        let _ = load_plane_only_runtime_rules(&workspace.root, &mut refused_policy, true);
+        assert_error(
+            &refused_policy,
+            "plane_only row `DEP-267` (`bun`) must use decision `external_tool`, observed `allow`",
         );
     }
 
