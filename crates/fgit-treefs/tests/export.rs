@@ -2104,6 +2104,94 @@ fn check_narrow_read_export_preserves_undisclosed_siblings<A: fgit_crypto::GitHa
             .is_ok(),
         "staging the identical symlink under SymlinkPolicy::DataOnly must succeed"
     );
+
+    // (d) Base-carried symlinks enforce the same source read scope, entry type
+    // verification, and SymlinkPolicy checks as base-carried files and overlay
+    // symlinks.
+    let mut out_of_scope_link = Overlay::new();
+    out_of_scope_link.put(
+        path(b"docs/agents/exfil-link"),
+        OverlayEntry::Symlink {
+            target: fgit_treefs::overlay::ContentRef::Base {
+                oid: root_link.digest_bytes().to_vec(),
+                from: path(b"top-link"),
+            },
+        },
+    );
+    let refused_oos_link = planner.plan(
+        &view,
+        &source,
+        &mut allow_symlink_cap,
+        &out_of_scope_link,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_oos_link, Err(ExportRefusal::Base(ref msg)) if msg.contains("read outside scope")),
+        "carrying an undisclosed base symlink must be refused; got {refused_oos_link:?}"
+    );
+
+    let mut file_as_symlink = Overlay::new();
+    file_as_symlink.put(
+        path(b"docs/agents/type-confused-link"),
+        OverlayEntry::Symlink {
+            target: fgit_treefs::overlay::ContentRef::Base {
+                oid: docs_readme.digest_bytes().to_vec(),
+                from: path(b"docs/readme.md"),
+            },
+        },
+    );
+    let refused_type_confusion = planner.plan(
+        &view,
+        &source,
+        &mut allow_symlink_cap,
+        &file_as_symlink,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_type_confusion, Err(ExportRefusal::Base(ref msg)) if msg.contains("does not match base entry")),
+        "carrying a regular file as a symlink must be refused; got {refused_type_confusion:?}"
+    );
+
+    let mut refuse_carried_link_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4e; 16]),
+        repository_id(),
+        vec![path(b"docs"), path(b"top-link")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::Refuse);
+    let refused_carried_link = planner.plan(
+        &view,
+        &source,
+        &mut refuse_carried_link_cap,
+        &out_of_scope_link,
+        0,
+        &never_cancelled(),
+    );
+    assert!(
+        matches!(refused_carried_link, Err(ExportRefusal::Base(ref msg)) if msg.contains("symlink refused")),
+        "carrying an in-scope base symlink under SymlinkPolicy::Refuse must be refused; got {refused_carried_link:?}"
+    );
+
+    let mut allow_carried_link_cap = TreeCapability::new(
+        WorkspaceId::from_bytes([0x4f; 16]),
+        repository_id(),
+        vec![path(b"docs"), path(b"top-link")],
+        vec![path(b"docs/agents")],
+    )
+    .with_symlink_policy(SymlinkPolicy::DataOnly);
+    let carried_link_plan = planner
+        .plan(
+            &view,
+            &source,
+            &mut allow_carried_link_cap,
+            &out_of_scope_link,
+            0,
+            &never_cancelled(),
+        )
+        .expect("carrying an in-scope base symlink under SymlinkPolicy::DataOnly must succeed");
+    assert_eq!(carried_link_plan.reused_base_objects(), 1);
 }
 
 #[test]

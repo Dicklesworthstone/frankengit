@@ -1275,10 +1275,21 @@ fn format_upload_error(
         Operation::Discover(_) => "discovery",
         Operation::Rpc(_) => "fetch",
     };
+    let detail: String = error
+        .to_string()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
     if started {
-        format!("Smart HTTP upload {phase} failed after starting response: {error}")
+        format!("Smart HTTP upload {phase} ended after starting response: {detail}")
     } else {
-        format!("Smart HTTP upload {phase} refused before response: {error}")
+        format!("Smart HTTP upload {phase} refused before response: {detail}")
     }
 }
 

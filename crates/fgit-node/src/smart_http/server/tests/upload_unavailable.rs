@@ -136,7 +136,7 @@ fn upload_refusal_operator_log_retains_phase_response_boundary_and_typed_cause()
         true,
         &transfer_deadline,
     );
-    assert!(mid_stream.starts_with("Smart HTTP upload fetch failed after starting response: "));
+    assert!(mid_stream.starts_with("Smart HTTP upload fetch ended after starting response: "));
     assert!(mid_stream.contains("materialize selected git pack"));
 
     let discovery = format_upload_error(
@@ -145,4 +145,18 @@ fn upload_refusal_operator_log_retains_phase_response_boundary_and_typed_cause()
         &transfer_deadline,
     );
     assert!(discovery.starts_with("Smart HTTP upload discovery refused before response: "));
+
+    let injected = NodeSmartHttpRefusal::from(crate::NodeGitDaemonServeRefusal::from(
+        crate::GitDaemonTransportRefusal::Io {
+            operation: "streaming upload response",
+            source: io::Error::other("wire detail\r\nforged-log-line\x1b[31m"),
+        },
+    ));
+    let sanitized = format_upload_error(Operation::Rpc(Service::UploadPack), true, &injected);
+    assert!(
+        !sanitized.chars().any(char::is_control),
+        "operator log line must strip control characters: {sanitized:?}"
+    );
+    assert!(sanitized.contains("wire detail"));
+    assert!(sanitized.contains("forged-log-line"));
 }
