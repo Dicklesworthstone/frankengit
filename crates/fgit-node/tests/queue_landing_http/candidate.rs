@@ -408,7 +408,7 @@ fn divergent_queue_candidate_lands_atomically_and_recovers_unknown_reply_after_r
             &format!("exact:{}", hex(candidate.data.target_ref.as_bytes())),
         );
         let form = candidate_form(&candidate, node.repository_incarnation_id());
-        let server = Server::start(node, &credentials, 3, false, true);
+        let server = Server::start(node, &credentials, 4, false, true);
         let historical = get(&server.client, "/api/v1/queues/1", 'a'); // 1
         status(&historical, 200);
         let pin = token(&historical);
@@ -436,7 +436,15 @@ fn divergent_queue_candidate_lands_atomically_and_recovers_unknown_reply_after_r
             true,
         ); // 3
         landed_candidate(&original, &candidate);
-        assert_eq!(server.finish().accepted_sessions(), 3);
+        assert_eq!(
+            get(
+                &server.client,
+                &format!("/api/v1/queues/1?expected_head={pin}"),
+                'a'
+            ),
+            historical
+        ); // 4: retained snapshot pin survives ordinary landing within one policy epoch
+        assert_eq!(server.finish().accepted_sessions(), 4);
 
         let node = reopen(&config);
         assert_eq!(generation(&node), original_generation + 1);
@@ -531,14 +539,16 @@ fn divergent_queue_candidate_lands_atomically_and_recovers_unknown_reply_after_r
             ),
             original
         ); // 1
-        assert_eq!(
-            get(
-                &server.client,
-                &format!("/api/v1/queues/1?expected_head={pin}"),
-                'a'
-            ),
-            historical
+        // Installing a stronger policy epoch invalidates older snapshot tokens
+        // rather than bypassing policy or silently substituting current state
+        // (docs/NATIVE_HTTP_QUEUES.md, metadata_snapshot.rs::same_read_epoch).
+        let stale_pin = get(
+            &server.client,
+            &format!("/api/v1/queues/1?expected_head={pin}"),
+            'a',
         ); // 2
+        status(&stale_pin, 409);
+        assert!(stale_pin.body.contains("\"code\":\"snapshot_moved\""));
         let recovered = lookup(&server.client, 'd', "candidate-lost-reply"); // 3
         status(&recovered, 200);
         let tx = original
