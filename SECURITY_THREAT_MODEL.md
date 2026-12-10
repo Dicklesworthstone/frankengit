@@ -452,7 +452,11 @@ object envelopes (`VERIFY_SPEC.md` §12).
   repository, or a recreated storage root inheriting an old route's grants;
 - capability serialized into logs/context/cache;
 - cross-site request forgery: a page in the operator's browser sends a
-  state-changing request that rides an ambient, browser-cached credential.
+  state-changing request that rides an ambient, browser-cached credential;
+- Profile 3 isolation-only direct-reach bypass: another host inside the private
+  network reaches a non-loopback `fg serve-http` listener directly without
+  traversing the load balancer, attempting to bypass proxy controls or spoof
+  forwarded headers (`frankengit-epic-zy8q.3`, `frankengit-epic-zy8q.78`).
 
 **Controls**
 
@@ -489,6 +493,20 @@ object envelopes (`VERIFY_SPEC.md` §12).
   origin (an external TLS terminator's), never from request headers; native
   APIs accept only explicit Bearer credentials, never ambient Basic ones
   (frankengit-root-doctrine-x2mv.4.31).
+- Profile 3 isolation-only serving mode (`frankengit-epic-zy8q.3`,
+  `frankengit-epic-zy8q.58`, `frankengit-epic-zy8q.78`) for load balancers
+  that cannot inject a per-installation proxy credential is ratified only under
+  four mandatory mitigations, all required together: (1) the cloud firewall or
+  security group admits the `fg` port only from the load balancer; (2) `fg`
+  logs at startup, at warn level, that the proxy hop is unauthenticated and the
+  boundary is network isolation; (3) in that mode `fg` trusts no forwarded
+  header for identity or authorization — only `fg`'s own bearer tokens and
+  signature-verified edge assertions authenticate, while forwarded headers
+  serve logs and origin checks only (`crates/fgit-cli/src/smart_http_server.rs:389-391`);
+  and (4) this threat-model entry records the private-network direct-reach
+  threat and these mitigations. The profile file names the mode explicitly and
+  `fg` refuses to start in any unratified mode; `fg` terminates no TLS under
+  this ruling (native TLS stays open under `frankengit-root-doctrine-x2mv.4.30`).
 - review-policy HTTP administration requires both its explicit deployment
   ceiling and independent protection scopes; ordinary code/review/merge grants
   imply neither inspection nor replacement. Remote callers cannot bootstrap

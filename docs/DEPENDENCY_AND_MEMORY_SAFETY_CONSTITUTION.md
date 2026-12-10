@@ -1,8 +1,8 @@
 # FrankenGit Dependency and Memory-Safety Constitution
 
 **Status:** normative constitution  
-**Version:** 1.1  
-**Last revised:** 2026-11-11
+**Version:** 1.2  
+**Last revised:** 2026-12-09
 
 FrankenGit is a clean-room, pure-Rust implementation of Git hosting and forge semantics. It does not wrap the C Git implementation, `libgit2`, JGit, Dulwich, or another production Git engine. It does not link C/C++ libraries through FFI to obtain protocol, packfile, diff, compression, storage, TLS, database, or sandbox behavior. Existing Git implementations are permitted only as separately executed differential oracles inside conformance lanes; they never enter a FrankenGit production process or define an internal data structure by ABI accident.
 
@@ -176,6 +176,21 @@ FrankenGit owns:
 - quarantine, reachability, collision defense, and resource limits.
 
 The C Git project remains a behavioral oracle and interoperability peer. It is never a linked library, embedded process, or hidden fallback. An unsupported FrankenGit operation returns a typed refusal; it does not shell out to Git and pretend the feature is native.
+
+### 8.1 Non-local serving profiles and TLS boundary
+
+Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.3` (satisfying the recording obligation of `frankengit-root-doctrine-x2mv.4.30` and `frankengit-epic-zy8q.78`), `fg` itself still terminates no TLS; pure-Rust native TLS inside `fg` remains open for later under `frankengit-root-doctrine-x2mv.4.30` option (a). Four non-local serving arrangements are ratified:
+
+1. **Profile 1 — Tunnel to loopback:** an operator tunnel forwarding to `fg serve-http` bound on loopback (ratified now; requires no new `fg` code).
+2. **Profile 2 — On-host TLS proxy to loopback:** a same-host TLS reverse proxy forwarding to `fg serve-http` bound on loopback (ratified now; requires no new `fg` code).
+3. **Profile 3 — Non-loopback listener behind an authenticated trusted proxy:** `fg serve-http` on a private non-loopback address behind a trusted proxy, ratified only with an authenticated proxy contract (`frankengit-epic-zy8q.58`): the proxy source IP range is checked at accept, and a per-installation proxy credential is compared in constant time.
+4. **Profile 3 — Isolation-only mode:** ratified for a cloud load balancer that cannot inject a per-installation request header, solely when all four mandatory conditions hold together:
+   - the cloud firewall or security group admits the `fg` port only from the load balancer;
+   - `fg` logs at startup, at warn level, that the proxy hop is unauthenticated and the boundary is network isolation;
+   - in that mode `fg` trusts no forwarded header for identity or authorization: only `fg`'s own bearer tokens and signature-verified edge assertions authenticate, and forwarded headers serve logs and origin checks only;
+   - [`SECURITY_THREAT_MODEL.md`](../SECURITY_THREAT_MODEL.md#75-authentication-capability-and-confused-deputy-attacks) records the threat (another host inside the private network reaching `fg` directly) and these four mitigations.
+
+The profile file names the serving mode explicitly, and `fg` refuses to start in any mode this ruling does not ratify (`frankengit-epic-zy8q.58` implements the serving-mode enforcement). Forwarded identity headers never authenticate in any serving profile (`crates/fgit-cli/src/smart_http_server.rs:389-391`): in every profile the client's bearer token (or signature-verified edge assertion) passes through to `fg`, which authenticates it directly.
 
 ## 9. Memory-safety release gate
 
