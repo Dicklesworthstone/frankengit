@@ -87,6 +87,15 @@ read-only mirror (`web/worker.js:4-7`).
   `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `Forwarded`, and
   any identity header. `fg` authorizes strictly from its own credentials file
   and checks browser `Origin`/`Host` against `--trusted-origin`.
+- **Limit: large clones.** Cloudflare's edge ends a request with HTTP 524 when
+  the origin sends no response within 100 seconds. `fg` writes nothing for a
+  fetch until the selected pack is fully prepared (frankengit-bqhn). A clone or
+  fetch whose pack takes longer than 100 s to prepare therefore fails through
+  this profile, even though `fg` itself would complete it. On 2026-12-09, a
+  full clone of this repository (6,203 commits) took 245 s on loopback before
+  its first byte. For such repositories, serve clients a shallow clone
+  (`git clone --depth 1`) through this profile, or use Profile 2 with a long
+  `proxy_read_timeout`, as in its worked example.
 
 ### Worked example (Profile 1)
 
