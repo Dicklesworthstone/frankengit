@@ -14,7 +14,7 @@ ratifies four serving profiles for non-local access:
 | Profile | Status in current `fg` | Bind address | Boundary |
 | --- | --- | --- | --- |
 | Profile 1: Cloudflare Tunnel to loopback | Implemented | `127.0.0.1:<port>` / `[::1]:<port>` | On-host tunnel daemon (`cloudflared`) |
-| Profile 2: On-host TLS proxy to loopback | Implemented | `127.0.0.1:<port>` / `[::1]:<port>` | On-host TLS proxy (Caddy, nginx, Envoy, HAProxy) |
+| Profile 2: On-host TLS proxy to loopback | Implemented | `127.0.0.1:<port>` / `[::1]:<port>` | On-host TLS proxy (worked example below: nginx) |
 | Profile 3: Authenticated trusted proxy on private interface | Planned (`frankengit-epic-zy8q.58`, not yet landed) | Private numeric address + `--trusted-proxy-profile` | Source CIDR + per-installation proxy credential |
 | Profile 3 (isolation-only mode) | Planned (`frankengit-epic-zy8q.58`, not yet landed) | Private numeric address + explicit isolation-only profile | Cloud firewall / security group + mandatory startup warning |
 
@@ -120,11 +120,19 @@ read-only mirror (`web/worker.js:4-7`).
      - service: http_status:404
    ```
 
-3. Verify with stock Git:
+3. Verify with stock Git. Because the documented listener requires credentials,
+   supply the bearer token via `http.extraHeader` (or let `git` prompt for any
+   username and the 64-hex token as the password):
 
    ```bash
-   git ls-remote https://git.example.com/22222222222222222222222222222222.git
+   git -c "http.extraHeader=Authorization: Bearer <64-hex-token>" \
+     ls-remote https://git.example.com/22222222222222222222222222222222.git
    ```
+
+   *(Note: Profile 1's tunnel config above is validated offline via
+   `cloudflared tunnel ingress validate` and `cloudflared tunnel ingress rule`
+   plus a direct loopback hop against `fg serve-http`; live Cloudflare-hosted
+   tunnels such as `frankengit.com` use remotely managed tunnel ingress.)*
 
 ---
 
@@ -154,31 +162,16 @@ proxy) or an L7 load balancer that re-encrypts TLS to the on-host proxy.
   The proxy may log them locally for access auditing, but `fg` never reads them
   for authentication or origin authorization.
 
-### Worked example (Profile 2 — Caddy)
+### Worked example (Profile 2 — nginx)
 
 Start `fg serve-http` on `127.0.0.1:8787` with
 `--trusted-origin https://git.example.com` (same command as Profile 1), and
-configure `/etc/caddy/Caddyfile`:
-
-```caddyfile
-git.example.com {
-    reverse_proxy http://127.0.0.1:8787 {
-        flush_interval -1
-        header_up Host {http.request.host}
-        header_up Authorization {http.request.header.Authorization}
-        transport http {
-            versions 1.1
-            keepalive off
-        }
-    }
-}
-```
-
-### Worked example (Profile 2 — nginx)
+configure an nginx TLS server block:
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name git.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/git.example.com/fullchain.pem;
@@ -198,6 +191,14 @@ server {
         proxy_pass http://127.0.0.1:8787;
     }
 }
+```
+
+Verify against the nginx TLS endpoint with stock Git (using the bearer header
+or interactive Basic auth with any username and the token as password):
+
+```bash
+git -c "http.extraHeader=Authorization: Bearer <64-hex-token>" \
+  ls-remote https://git.example.com/22222222222222222222222222222222.git
 ```
 
 ---
