@@ -10,8 +10,6 @@ mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
-use fgit_forge::event::pull_request::PullRequestAction;
-use fgit_forge::event::queue::DequeueReason;
 use fgit_forge::merge_queue::QueueCommandAction;
 use fgit_pack::full_bundle::{FullBundleInput, FullBundleLimits};
 use fgit_pack::{EntryKind, NativeChecksumVerifier, PackLimits, read_verified_pack};
@@ -331,46 +329,14 @@ fn indexed_guards_and_actual_reordering_cannot_silently_select_another_prefix() 
 fn later_conflict_or_already_integrated_pr_never_returns_a_shortened_artifact() {
     for format in FORMATS {
         for conflict in [true, false] {
-            let mut f = Fixture::new(format, conflict, true);
-            let queue_version = if conflict {
-                2
+            // Already integrated: two distinct canonical PRs name the same
+            // source, opened that way (a PR's source identity cannot change).
+            let mut f = if conflict {
+                Fixture::new(format, true, true)
             } else {
-                // Two distinct canonical PRs may point at the same source.
-                // Requeue the updated second PR through the actual commands.
-                native::change_queue(
-                    f.native.node(),
-                    2,
-                    QueueCommandAction::Dequeue {
-                        pull_request: native::pr(2),
-                        reason: DequeueReason::Withdrawn,
-                    },
-                    "prefix-http-remove-second",
-                );
-                f.entries[1].subject.source_ref = native::source_ref();
-                f.entries[1].subject.source_tip = f.native.source;
-                native::change_pull(
-                    f.native.node(),
-                    &f.entries[1],
-                    PullRequestAction::Update,
-                    false,
-                    "prefix-http-alias-pr",
-                );
-                f.entries[1].subject.pull_request_version = native::version(2);
-                native::change_queue(
-                    f.native.node(),
-                    3,
-                    QueueCommandAction::Enqueue {
-                        pull_request: native::pr(2),
-                        expected_pull_request_version: native::version(2),
-                        source_ref: native::source_ref(),
-                        head_tip: f.native.source,
-                        expected_target_tip: f.native.target,
-                        priority: 0,
-                    },
-                    "prefix-http-requeue-alias",
-                );
-                4
+                Fixture::new_alias(format, true)
             };
+            let queue_version = 2;
             let before = native::state(f.native.node());
             let one = f.form(&f.entries[..1], queue_version, "path-merge-v1");
             let both = f.form(&f.entries, queue_version, "path-merge-v1");

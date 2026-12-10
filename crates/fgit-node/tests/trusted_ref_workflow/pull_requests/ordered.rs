@@ -1,5 +1,6 @@
 //! Actual PR source history, executable original trees and retained recovery.
 use super::*;
+use fgit_node::{BundleRefMapping, LocalGitFetchUpdatePolicy};
 
 macro_rules! ordered_pr_poll {
     ($f:expr) => {{
@@ -197,27 +198,37 @@ fn changed_original_pr_metadata_cannot_forge_the_ordered_source_cursor() {
     }
 }
 
+/// Move the PR source branch from `old` to `new`, including non-fast-forward
+/// rewinds. Native branch transactions never force
+/// (docs/NATIVE_BRANCH_TRANSACTIONS.md: updates fast-forward, no force option),
+/// so a rewrite goes through the explicit mapped-fetch rewrite policy with an
+/// exact expected old value, as check_reporting/ancestors.rs `force_away` does.
 fn rewrite_source(f: &Fixture, old: GitOid, new: GitOid, key: &[u8]) {
+    let source = f.root.join("source");
+    for entry in fs::read_dir(source.join("refs/heads")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let branch = format!("rewrite-{new}");
+    fs::write(source.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+    fs::write(source.join("refs/heads").join(&branch), format!("{new}\n")).unwrap();
     let node = f.node();
-    let session = LoopbackReceiveSession::authenticated(
-        PrincipalId::from_bytes([0xb3; 16]),
-        IdempotencyKey::new(key.to_vec()).unwrap(),
-    );
-    let command = RefCommand {
-        name: reference(),
-        expected_old: ExpectedOld::Exactly(old),
-        proposed_new: ProposedNew::Update(new),
-        force: true,
-    };
     let result = node
         .runtime()
-        .block_on(node.admit_branch_updates_durable_in(
+        .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
             &node.command_request_context(None),
-            &session,
-            &[command],
-            Default::default(),
+            &source,
+            PrincipalId::from_bytes([0xb3; 16]),
+            key,
+            &[BundleRefMapping {
+                source: RefName::try_new(format!("refs/heads/{branch}").as_bytes()).unwrap(),
+                destination: reference(),
+                expected_old: Some(old),
+            }],
+            LocalGitFetchUpdatePolicy::AllowRewrites,
+            None,
         ))
         .unwrap();
+    assert_eq!(result.commands.len(), 1, "{result:?}");
     assert!(
         result.commands.iter().all(|command| {
             matches!(command.terminal.outcome, DecisionOutcome::Committed { .. })

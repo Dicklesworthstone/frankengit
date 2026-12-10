@@ -21,13 +21,22 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "fg-pr-http-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        // This file is compiled into several modules of one test binary
+        // (queue_landing_http includes it via support::base, rebase and
+        // squash), each with its own `NEXT`, so parallel tests can race for
+        // the same name. Take the next name instead of failing.
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "fg-pr-http-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("scratch directory {}: {error}", path.display()),
+            }
+        }
     }
     pub fn config(&self, format: GitHashAlgorithm) -> NodeConfig {
         NodeConfig::new(

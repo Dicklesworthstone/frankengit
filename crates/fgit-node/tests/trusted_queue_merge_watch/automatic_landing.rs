@@ -427,8 +427,20 @@ fn queue_reorder_after_ci_cannot_land_the_former_head() {
 
         let current = poll(&f, &merge).unwrap();
         let current_candidate = candidate(format, &current);
-        assert_ne!(current_candidate, first_candidate);
-        assert!(current.contains("\"pull_request\":\"1\""));
+        // The reorder selects a new execution event bound to the new head PR
+        // (NATIVE_MERGE_QUEUE_WORKFLOW_WATCH.md: a reorder cannot inherit
+        // another observation's event, even when the commit inputs are
+        // unchanged). The candidate commit differs only when its inputs do: a
+        // two-parent merge names the head PR's tip as second parent, while
+        // both sources here carry one tree, so their squash commits (target
+        // tip as sole parent, explicit metadata) are the same object. Either
+        // way the former head's run cannot land: CI runs again ("xx" below).
+        assert!(first.contains("\"pull_request\":\"2\""), "{first}");
+        assert!(current.contains("\"pull_request\":\"1\""), "{current}");
+        match style {
+            MergeCommitStyle::TwoParent => assert_ne!(current_candidate, first_candidate),
+            MergeCommitStyle::Squash => assert_eq!(current_candidate, first_candidate),
+        }
         assert_eq!(publish_checks(&f, &merge), 1);
         let before = position(&f);
         let landed = automatic(&f, &merge, OWNER, |_| Ok(()));

@@ -416,7 +416,13 @@ fn retained_sessions_carry_base_symlinks_across_appends_and_preserve_refused_sta
                 &RefVisibility::new(),
                 complete_capability(),
                 0,
-                ExportLimits::default(),
+                // Sessions admit at most 16,384 export objects and 32 MiB
+                // (GIT_TREE_FS.md); the unbounded default is refused at open.
+                ExportLimits {
+                    max_objects: 64,
+                    max_total_bytes: 64 * 1024,
+                    max_tree_entries: 64,
+                },
             ))
             .unwrap();
         let moved = node

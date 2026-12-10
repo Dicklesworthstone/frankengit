@@ -14,7 +14,10 @@ use fgit_wire::{
 };
 use std::convert::Infallible;
 
-const REFUSAL: &[u8] = b"ERR filter 'sparse:oid' not supported\n";
+/// Upstream's refusal for the named `uploadpackfilter.<name>` term.
+fn refusal(name: &str) -> Vec<u8> {
+    format!("ERR filter '{name}' not supported\n").into_bytes()
+}
 
 struct Repository {
     format: GitObjectFormat,
@@ -109,14 +112,28 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-fn refused_specs(format: GitObjectFormat) -> Vec<String> {
+/// Filter grammar this node still does not serve (docs/PARTIAL_CLONE_SERVING.md),
+/// with the upstream filter name each is refused under. Visible-blob
+/// `sparse:oid=<OID>` and `sparse:oid=<ref>:<path>` ARE served since 8777cfd38
+/// and 8e54222bb; revision operators, abbreviated object expressions and
+/// `sparse:path=` remain refused.
+fn refused_specs(format: GitObjectFormat) -> Vec<(String, &'static str)> {
     vec![
-        // The spelling a client sends for `--filter=sparse:oid=main:.sparse`.
-        "sparse:oid=main:.sparse".to_owned(),
-        // A full object id of this repository's format.
-        format!("sparse:oid={}", "2".repeat(format.digest_len() * 2)),
-        // A refused term nested inside a compound filter.
-        "combine:blob:none+sparse%3Aoid%3Dmain%3A.sparse".to_owned(),
+        // A revision operator in the ref part of `--filter=sparse:oid=<ref>:<path>`.
+        ("sparse:oid=main~1:.sparse".to_owned(), "sparse:oid"),
+        // An abbreviated object expression: shorter than a full id of this format.
+        (
+            format!("sparse:oid={}", "2".repeat(format.digest_len() * 2 - 1)),
+            "sparse:oid",
+        ),
+        // The same refused term nested inside a compound filter (`~` must be
+        // percent-encoded inside `combine:`).
+        (
+            "combine:blob:none+sparse%3Aoid%3Dmain%7E1%3A.sparse".to_owned(),
+            "sparse:oid",
+        ),
+        // Upstream removed `sparse:path`; this node never serves it.
+        ("sparse:path=.sparse".to_owned(), "sparse:path"),
     ]
 }
 
@@ -124,22 +141,20 @@ fn refused_specs(format: GitObjectFormat) -> Vec<String> {
 fn v2_unserved_filters_get_upstreams_err_before_any_pack_and_the_served_twin_builds_one() {
     for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
         let repository = repository(format);
-        for spec in refused_specs(format) {
+        for (spec, name) in refused_specs(format) {
             let (result, output, builds) = serve(&v2_fetch(&repository, &spec), &repository);
             assert!(
                 matches!(
                     result,
                     Err(GitDaemonServeError::Transport(
-                        GitDaemonTransportRefusal::UnservedFilter {
-                            filter: "sparse:oid"
-                        }
-                    ))
+                        GitDaemonTransportRefusal::UnservedFilter { filter }
+                    )) if filter == name
                 ),
                 "{format:?} {spec}: {result:?}"
             );
             assert_eq!(builds, 0, "{spec}: refused before any pack is built");
             assert!(
-                output.ends_with(&frame(REFUSAL)),
+                output.ends_with(&frame(&refusal(name))),
                 "{spec}: ERR is the last packet"
             );
             assert!(!contains(&output, b"packfile\n"), "{spec}: no pack section");
@@ -162,22 +177,20 @@ fn v2_unserved_filters_get_upstreams_err_before_any_pack_and_the_served_twin_bui
 #[test]
 fn v0_unserved_filters_get_upstreams_err_in_place_of_nak_and_the_served_twin_builds_one() {
     let repository = repository(GitObjectFormat::Sha1);
-    for spec in refused_specs(GitObjectFormat::Sha1) {
+    for (spec, name) in refused_specs(GitObjectFormat::Sha1) {
         let (result, output, builds) = serve(&v0_fetch(&repository, &spec), &repository);
         assert!(
             matches!(
                 result,
                 Err(GitDaemonServeError::Transport(
-                    GitDaemonTransportRefusal::UnservedFilter {
-                        filter: "sparse:oid"
-                    }
-                ))
+                    GitDaemonTransportRefusal::UnservedFilter { filter }
+                )) if filter == name
             ),
             "{spec}: {result:?}"
         );
         assert_eq!(builds, 0, "{spec}: refused before any pack is built");
         assert!(
-            output.ends_with(&frame(REFUSAL)),
+            output.ends_with(&frame(&refusal(name))),
             "{spec}: ERR is the last packet"
         );
         assert!(!contains(&output, b"NAK"), "{spec}: no negotiation answer");

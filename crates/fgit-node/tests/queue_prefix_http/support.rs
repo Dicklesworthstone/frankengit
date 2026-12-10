@@ -1,9 +1,13 @@
 //! Real server/client helpers around the canonical prefix fixture.
 use super::{http, native};
 use fgit_crypto::sha256_digest;
+use fgit_forge::AggregateVersion;
+use fgit_forge::event::pull_request::PullRequestAction;
+use fgit_forge::event::review::ReviewSubject;
+use fgit_forge::merge_queue::QueueCommandAction;
 use fgit_node::QueuePrefixEntry;
 use fgit_schema::json::{self, Value};
-use fgit_types::GitHashAlgorithm;
+use fgit_types::{GitHashAlgorithm, PolicyEpoch};
 use std::path::PathBuf;
 
 pub(super) const ROUTE: &str = "/api/v1/queues/1/prepare-prefix";
@@ -15,7 +19,60 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub fn new(format: GitHashAlgorithm, conflict: bool, queues: bool) -> Self {
-        let (mut native, mut entries) = native::fixture(format, conflict);
+        let (native, entries) = native::fixture(format, conflict);
+        Self::from_native(native, entries, queues)
+    }
+
+    /// The already-integrated shape: PR 2 is OPENED on PR 1's source ref and
+    /// tip. Two distinct canonical PRs may name one source, but a PR's source
+    /// identity can never change (docs/PULL_REQUEST_RETARGET.md), so the alias
+    /// is made at open time, never by retargeting PR 2 afterwards.
+    pub fn new_alias(format: GitHashAlgorithm, queues: bool) -> Self {
+        let native = native::Fixture::new(format, native::WORKFLOW);
+        let mut entries = Vec::new();
+        for number in [1, 2] {
+            let entry = QueuePrefixEntry {
+                subject: ReviewSubject {
+                    pull_request: native::pr(number),
+                    pull_request_version: AggregateVersion::FIRST,
+                    source_ref: native::source_ref(),
+                    target_ref: native::target_ref(),
+                    source_tip: native.source,
+                    target_tip: native.target,
+                    policy_epoch: PolicyEpoch::FIRST,
+                },
+                metadata: native::metadata(number),
+            };
+            native::change_pull(
+                native.node(),
+                &entry,
+                PullRequestAction::Open,
+                true,
+                &format!("prefix-http-alias-open-{number}"),
+            );
+            native::change_queue(
+                native.node(),
+                number - 1,
+                QueueCommandAction::Enqueue {
+                    pull_request: native::pr(number),
+                    expected_pull_request_version: AggregateVersion::FIRST,
+                    source_ref: native::source_ref(),
+                    head_tip: native.source,
+                    expected_target_tip: native.target,
+                    priority: 0,
+                },
+                &format!("prefix-http-alias-enqueue-{number}"),
+            );
+            entries.push(entry);
+        }
+        Self::from_native(native, entries, queues)
+    }
+
+    fn from_native(
+        mut native: native::Fixture,
+        mut entries: Vec<QueuePrefixEntry>,
+        queues: bool,
+    ) -> Self {
         for entry in &mut entries {
             entry.metadata = native::metadata(0);
         }

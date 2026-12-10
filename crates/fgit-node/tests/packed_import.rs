@@ -926,18 +926,35 @@ fn missing_pack_pair_refuses_without_advancing_authority() {
 
 #[test]
 fn alternates_refuse_without_advancing_authority() {
+    // On Unix the importer follows `objects/info/alternates`, and a missing
+    // donor refuses the attempt (docs/LOCAL_SOURCE_IMPORT_PROFILES.md, "Shared
+    // and reference clones"). Other hosts keep the typed unsupported refusal.
+    let donor = std::cell::OnceCell::new();
     assert_source_refusal(
         |repository| {
             let alternates = repository.root.join("objects/info/alternates");
             fs::create_dir_all(alternates.parent().expect("alternates parent exists"))
                 .expect("alternates parent creates");
-            fs::write(alternates, "/undeclared/object/source\n").expect("alternates writes");
+            let missing = repository.root.join("undeclared-object-source");
+            fs::write(&alternates, missing.as_os_str().as_encoded_bytes())
+                .expect("alternates writes");
+            donor
+                .set((alternates, missing))
+                .expect("the donor is recorded once");
         },
         |refusal| {
-            matches!(
-                refusal,
-                LooseGitImportRefusal::ObjectAlternatesUnsupported(_)
-            )
+            let (alternates, missing) = donor.get().expect("the mutation ran");
+            if cfg!(unix) {
+                matches!(
+                    refusal,
+                    LooseGitImportRefusal::Io { path, .. } if **path == *missing
+                )
+            } else {
+                matches!(
+                    refusal,
+                    LooseGitImportRefusal::ObjectAlternatesUnsupported(path) if **path == *alternates
+                )
+            }
         },
     );
 }

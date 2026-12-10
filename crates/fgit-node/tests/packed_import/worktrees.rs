@@ -63,22 +63,41 @@ fn packed_linked_worktrees_preserve_refs_native_objects_retry_and_cold_reopen() 
                 Err(NodeSourceImportRefusal::Staging(error))
                     if matches!(*error, LooseGitImportRefusal::Interrupted { .. })
             ));
-            // A linked layout never grants permission to use outside object
-            // alternates. The refused attempt leaves both authority and object
-            // placement untouched, and the same key can still succeed later.
+            // The common directory's alternates are honored like any other
+            // (on Unix; docs/LOCAL_SOURCE_IMPORT_PROFILES.md), so an entry
+            // naming a missing donor refuses the attempt. A relative entry
+            // resolves from the object directory holding `info/alternates`.
+            // The refused attempt leaves both authority and object placement
+            // untouched, and the same key can still succeed later.
             fs::create_dir_all(common.join("objects/info")).unwrap();
             let alternates = common.join("objects/info/alternates");
             fs::write(&alternates, "outside-object-database\n").unwrap();
-            assert!(matches!(
-                node.runtime().block_on(node.import_loose_git_directory_durable_in(
+            let missing = common.join("objects/outside-object-database");
+            let refused = node
+                .runtime()
+                .block_on(node.import_loose_git_directory_durable_in(
                     &node.import_request_context(None),
                     &worktree,
                     PrincipalId::from_bytes([0xc3; 16]),
                     b"linked-worktree-import",
-                )),
-                Err(NodeSourceImportRefusal::Staging(error))
-                    if matches!(*error, LooseGitImportRefusal::ObjectAlternatesUnsupported(_))
-            ));
+                ));
+            let expected = |error: &LooseGitImportRefusal| {
+                if cfg!(unix) {
+                    matches!(error, LooseGitImportRefusal::Io { path, .. } if **path == missing)
+                } else {
+                    matches!(
+                        error,
+                        LooseGitImportRefusal::ObjectAlternatesUnsupported(path) if **path == alternates
+                    )
+                }
+            };
+            assert!(
+                matches!(
+                    &refused,
+                    Err(NodeSourceImportRefusal::Staging(error)) if expected(error)
+                ),
+                "{refused:?}"
+            );
             fs::remove_file(alternates).unwrap();
             assert_eq!(
                 node.runtime().block_on(node.read_authority_head()).unwrap(),
