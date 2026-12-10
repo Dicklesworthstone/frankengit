@@ -255,7 +255,12 @@ pub use ssh::{
 };
 pub use webhook::{DeadLetterQueue, WebhookDeliveryDestination};
 
-pub use loose_import::{LocalGitFetchUpdatePolicy, LooseGitImportRefusal, StagedLooseGitImport};
+pub use loose_import::{
+    ESTIMATE_MODEL_VERSION, ESTIMATE_SCHEMA, EstimateByKind, EstimateComponents, EstimateObjects,
+    EstimateRefusal, EstimateTotals, FootprintEstimate, ImportAdmission, ImportAdmissionRefusal,
+    LocalGitFetchUpdatePolicy, LooseGitImportRefusal, MAX_IMPORT_EXPANDED_BYTES,
+    StagedLooseGitImport, estimate_local_git_repository, fgob_per_object_envelope_bytes,
+};
 pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{

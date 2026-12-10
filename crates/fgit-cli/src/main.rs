@@ -8,6 +8,7 @@ mod bundle;
 mod checkpoint;
 mod commit_replay;
 mod discussions;
+mod estimate_command;
 mod events;
 mod fsck;
 mod graph;
@@ -394,6 +395,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             &arguments[1..],
             fgit_cli::command_timeout_override_duration(),
         );
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "estimate")
+    {
+        return match estimate_command::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("fg: {error}");
+                ExitCode::from(2)
+            }
+        };
     }
     if arguments
         .first()

@@ -17,7 +17,13 @@ use source_io::read_through_first_excess_byte;
 #[cfg(test)]
 mod cancellation_tests;
 mod control;
+pub mod estimate;
 mod fetch;
+pub use estimate::{
+    ESTIMATE_MODEL_VERSION, ESTIMATE_SCHEMA, EstimateByKind, EstimateComponents, EstimateObjects,
+    EstimateRefusal, EstimateTotals, FootprintEstimate, ImportAdmission, ImportAdmissionRefusal,
+    MAX_IMPORT_EXPANDED_BYTES, estimate_local_git_repository, fgob_per_object_envelope_bytes,
+};
 pub use fetch::LocalGitFetchUpdatePolicy;
 pub mod graph;
 mod layout;
