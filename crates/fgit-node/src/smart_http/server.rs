@@ -24,6 +24,7 @@ mod issues;
 mod lfs;
 mod lifetime;
 mod maintenance;
+mod metrics;
 mod outcomes;
 mod protection;
 mod pulls;
@@ -692,6 +693,50 @@ impl OneNode {
             ));
         }
         let profiles = Arc::new(profiles);
+        let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
+        let mut storage_roots = Vec::new();
+        match profiles.as_ref() {
+            routing::Profiles::Single(profile) => {
+                profile
+                    .writers
+                    .attach_wait_histogram(metrics_registry.writer_wait_histogram());
+                storage_roots.push(profile.config.storage_root.clone());
+            }
+            routing::Profiles::Routed { routes, .. } => {
+                for profile in routes.values() {
+                    profile
+                        .writers
+                        .attach_wait_histogram(metrics_registry.writer_wait_histogram());
+                    storage_roots.push(profile.config.storage_root.clone());
+                }
+            }
+        }
+        let metrics_config = profiles.first().config.http_metrics().clone();
+        let mut metrics_listener = if let Some(listen_addr) = metrics_config.listen_address {
+            let started = metrics::MetricsListener::start(
+                listen_addr,
+                Arc::clone(&profiles),
+                Arc::clone(&metrics_registry),
+            )
+            .map_err(|source| io_error("bind Smart HTTP metrics listener", source))?;
+            let bound = started.local_addr();
+            if let Some(slot) = &metrics_config.bound_address {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
+            }
+            eprintln!(
+                "{{\"type\":\"smart_http_metrics_listening\",\"schema_version\":1,\"address\":\"{bound}\",\"url\":\"http://{bound}/metrics\"}}"
+            );
+            Some(started)
+        } else {
+            None
+        };
+        let mut metrics_sampler = metrics::MetricsSampler::start(
+            Arc::clone(&metrics_registry),
+            storage_roots,
+            metrics_config,
+        );
         listener
             .set_nonblocking(true)
             .map_err(|source| io_error("configure HTTP listener", source))?;
@@ -847,13 +892,15 @@ impl OneNode {
                 success: false,
             };
             let child_profiles = Arc::clone(&profiles);
+            let child_metrics = Arc::clone(&metrics_registry);
             match self.runtime.submit_blocking(move || {
                 let mut completion = completion;
-                completion.success = serve_connection_with_routes(
+                completion.success = serve_connection_with_routes_and_metrics(
                     stream,
                     deadline,
                     child_profiles.first(),
                     Some(&child_profiles),
+                    Some(&child_metrics),
                 );
             }) {
                 Ok(task) => pending.push(PendingSession {
@@ -881,6 +928,10 @@ impl OneNode {
         for child in pending {
             (child.join)();
         }
+        if let Some(listener) = &mut metrics_listener {
+            listener.stop_and_join();
+        }
+        metrics_sampler.stop_and_join();
         #[cfg(target_os = "linux")]
         if let (Some(worker), Some(observe)) = (workflow, on_workflow_drained)
             && let Err(error) = worker.finish(observe)
@@ -1208,6 +1259,27 @@ fn read_head(reader: &mut impl Read, limits: HttpLimits) -> Result<Vec<u8>, Stat
     }
 }
 
+struct CountingReader<'a> {
+    inner: DeadlineTcpStream<'a>,
+    metrics: Option<&'a metrics::MetricsRegistry>,
+}
+
+impl CountingReader<'_> {
+    fn cap_deadline(&mut self, deadline: Instant) {
+        self.inner.cap_deadline(deadline);
+    }
+}
+
+impl Read for CountingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if let Some(metrics) = self.metrics {
+            metrics.add_bytes_in(count as u64);
+        }
+        Ok(count)
+    }
+}
+
 struct ResponseWriter<'a> {
     inner: DeadlineTcpStream<'a>,
     timeout: GitDaemonSessionTimeout,
@@ -1442,12 +1514,25 @@ fn serve_connection(
     serve_connection_with_routes(stream, deadline, profile, None)
 }
 
+#[cfg(test)]
 fn serve_connection_with_routes(
-    mut stream: TcpStream,
+    stream: TcpStream,
     deadline: GitDaemonSessionDeadline,
     ingress: &Profile,
     routes: Option<&routing::Profiles>,
 ) -> bool {
+    serve_connection_with_routes_and_metrics(stream, deadline, ingress, routes, None)
+}
+
+fn serve_connection_with_routes_and_metrics(
+    mut stream: TcpStream,
+    deadline: GitDaemonSessionDeadline,
+    ingress: &Profile,
+    routes: Option<&routing::Profiles>,
+    metrics: Option<&Arc<metrics::MetricsRegistry>>,
+) -> bool {
+    let _in_flight = metrics.map(metrics::MetricsRegistry::begin_request);
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
     if stream.set_nonblocking(false).is_err() {
         return false;
     }
@@ -1456,7 +1541,11 @@ fn serve_connection_with_routes(
         return false;
     };
     let admission_deadline = deadline.clone();
-    let mut reader = DeadlineTcpStream::new(&mut stream, deadline.clone());
+    let metrics_ref = metrics.map(Arc::as_ref);
+    let mut reader = CountingReader {
+        inner: DeadlineTcpStream::new(&mut stream, deadline.clone()),
+        metrics: metrics_ref,
+    };
     let mut writer = ResponseWriter {
         inner: DeadlineTcpStream::new(&mut output, deadline),
         timeout: ingress.timeout,
@@ -1466,6 +1555,8 @@ fn serve_connection_with_routes(
         agent_bytes: 0,
     };
     let mut version = HttpVersion::Http11;
+    let mut service_class = metrics::ServiceClass::Unknown;
+    let mut metrics_handled = false;
     let mut native = false;
     let mut native_mutation = false;
     let mut protection_api = false;
@@ -1490,10 +1581,39 @@ fn serve_connection_with_routes(
         if refuses_cross_site(&envelope, local, ingress.config.http_trusted_origin()) {
             return Err(Status::CrossSite);
         }
+        if metrics::is_route(envelope.target) {
+            service_class = metrics::ServiceClass::Metrics;
+            metrics_handled = true;
+            writer.preserve_request_deadline = true;
+            let fallback;
+            let active_metrics = match metrics_ref {
+                Some(active) => active,
+                None => {
+                    fallback = metrics::MetricsRegistry::new();
+                    &fallback
+                }
+            };
+            let ctx = metrics::MetricsRequestContext {
+                ingress,
+                routes,
+                metrics: active_metrics,
+                peer_ip,
+                allow_loopback_unauth: false,
+            };
+            return metrics::serve_metrics_request(
+                &ctx,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &bytes[envelope.consumed..],
+                &mut writer,
+                &admission_deadline,
+            );
+        }
         // The deployment home is outside any individual repository route.
         // Discovery authenticates every catalog member independently and does
         // not lease a node or grant publication. Keep the original read deadline.
         if discovery::is_route(envelope.target) {
+            service_class = metrics::ServiceClass::Discovery;
             writer.preserve_request_deadline = true;
             return discovery::serve_head(
                 ingress,
@@ -1550,6 +1670,28 @@ fn serve_connection_with_routes(
                 .next()
                 .is_some_and(|path| path.contains("/api/v1/issues"));
         native_mutation = native && envelope.method == "POST" && !source_api;
+        if recovery {
+            service_class = metrics::ServiceClass::Outcomes;
+        } else if native {
+            service_class = metrics::ServiceClass::NativeApi;
+        } else {
+            let path = envelope.target.split('?').next().unwrap_or("");
+            if path.contains("/info/lfs") {
+                service_class = metrics::ServiceClass::Lfs;
+            } else if path.contains("/api/v1/artifacts") {
+                service_class = metrics::ServiceClass::Artifacts;
+            } else if path.ends_with("/ui") || path.contains("/ui/") {
+                service_class = metrics::ServiceClass::Browser;
+            } else if path.ends_with("/git-receive-pack")
+                || envelope.target.contains("service=git-receive-pack")
+            {
+                service_class = metrics::ServiceClass::GitReceive;
+            } else if path.ends_with("/git-upload-pack")
+                || envelope.target.contains("service=git-upload-pack")
+            {
+                service_class = metrics::ServiceClass::GitUpload;
+            }
+        }
         let profile = match routes {
             Some(routes) => routes.select(envelope.target).ok_or(Status::Unauthorized)?,
             None => ingress,
@@ -2115,6 +2257,9 @@ fn serve_connection_with_routes(
                                 &mut live,
                                 &mut writer,
                             )?;
+                            if let Some(active_metrics) = metrics_ref {
+                                active_metrics.record_push_accepted();
+                            }
                         }
                     }
                     Ok(())
@@ -2177,6 +2322,17 @@ fn serve_connection_with_routes(
         }
         result
     })();
+    if let Some(active_metrics) = metrics_ref {
+        match served {
+            Ok(()) => active_metrics.record_request(service_class, metrics::RequestOutcome::Ok),
+            Err(status) => {
+                active_metrics.record_request(service_class, metrics::RequestOutcome::Refused);
+                if !metrics_handled {
+                    active_metrics.record_refusal(status);
+                }
+            }
+        }
+    }
     if let Err(status) = served {
         // Never append a second response after any final response has started.
         // In particular, disconnect/cleanup never proves a mutation rolled back.
@@ -2209,6 +2365,9 @@ fn serve_connection_with_routes(
                 let _ = write_error(&mut writer, version, status, upload_unavailable);
             }
         }
+    }
+    if let Some(active_metrics) = metrics_ref {
+        active_metrics.add_bytes_out(writer.agent_bytes);
     }
     drop(writer);
     drop(reader);

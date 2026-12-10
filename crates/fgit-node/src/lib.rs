@@ -6457,11 +6457,65 @@ impl GitDaemonReceiveProcessingDeadline {
 /// until the store's retry bound (128 attempts, 46 s) left it undecided.
 pub(crate) const MAX_CONCURRENT_WRITERS: usize = 1;
 
+/// Fixed microsecond bucket upper bounds for `frankengit_writer_gate_wait_seconds`
+/// (`frankengit-epic-zy8q.66`). Uses integer microseconds only (zero floats).
+pub(crate) const WRITER_WAIT_BUCKET_MICROS: [u64; 12] = [
+    1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000,
+    5_000_000, 10_000_000,
+];
+
+/// Fixed decimal Prometheus `le` labels matching [`WRITER_WAIT_BUCKET_MICROS`].
+pub(crate) const WRITER_WAIT_BUCKET_LABELS: [&str; 12] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+];
+
+/// Lock-free atomic histogram of [`WriterGate`] acquisition wait times.
+#[derive(Debug)]
+pub(crate) struct WriterWaitHistogram {
+    buckets: [std::sync::atomic::AtomicU64; 12],
+    count: std::sync::atomic::AtomicU64,
+    sum_micros: std::sync::atomic::AtomicU64,
+}
+
+impl WriterWaitHistogram {
+    pub(crate) fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            count: std::sync::atomic::AtomicU64::new(0),
+            sum_micros: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn observe(&self, waited: Duration) {
+        let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sum_micros
+            .fetch_add(micros, std::sync::atomic::Ordering::Relaxed);
+        for (index, upper) in WRITER_WAIT_BUCKET_MICROS.iter().enumerate() {
+            if micros <= *upper {
+                self.buckets[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ([u64; 12], u64, u64) {
+        let buckets = std::array::from_fn(|index| {
+            self.buckets[index].load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let count = self.count.load(std::sync::atomic::Ordering::Relaxed);
+        let sum_micros = self.sum_micros.load(std::sync::atomic::Ordering::Relaxed);
+        (buckets, count, sum_micros)
+    }
+}
+
 /// A bounded, deadline-aware count of in-flight write admissions.
 pub(crate) struct WriterGate {
     active: Mutex<usize>,
     released: Condvar,
     limit: usize,
+    wait_histogram: std::sync::OnceLock<Arc<WriterWaitHistogram>>,
 }
 
 /// One held write admission; dropping it admits the next waiting writer.
@@ -6473,13 +6527,29 @@ impl WriterGate {
             active: Mutex::new(0),
             released: Condvar::new(),
             limit: limit.max(1),
+            wait_histogram: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wait_histogram(
+        limit: usize,
+        wait_histogram: Arc<WriterWaitHistogram>,
+    ) -> Self {
+        let gate = Self::new(limit);
+        let _ = gate.wait_histogram.set(wait_histogram);
+        gate
+    }
+
+    pub(crate) fn attach_wait_histogram(&self, wait_histogram: Arc<WriterWaitHistogram>) {
+        let _ = self.wait_histogram.set(wait_histogram);
     }
 
     /// Waits for a slot within `deadline`. `None` means the deadline passed
     /// first: nothing of the request was admitted, so the caller answers with
     /// a definite retry-later status, never an unknown outcome.
     pub(crate) fn acquire(&self, deadline: &GitDaemonSessionDeadline) -> Option<WriterPermit<'_>> {
+        let started = Instant::now();
         let mut active = self
             .active
             .lock()
@@ -6493,6 +6563,9 @@ impl WriterGate {
                 .0;
         }
         *active += 1;
+        if let Some(histogram) = self.wait_histogram.get() {
+            histogram.observe(started.elapsed());
+        }
         Some(WriterPermit(self))
     }
 
@@ -6504,6 +6577,9 @@ impl WriterGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (*active < self.limit).then(|| {
             *active += 1;
+            if let Some(histogram) = self.wait_histogram.get() {
+                histogram.observe(Duration::ZERO);
+            }
             WriterPermit(self)
         })
     }
@@ -8223,6 +8299,34 @@ impl fmt::Debug for CreationIdempotencyKeyInput {
     }
 }
 
+/// Operator-configured Prometheus metrics serving and off-path sampling options
+/// (`frankengit-epic-zy8q.66`).
+#[derive(Clone, Debug)]
+pub struct HttpMetricsConfig {
+    /// Optional dedicated loopback bind address (`--metrics-address 127.0.0.1:<port>`).
+    pub listen_address: Option<std::net::SocketAddr>,
+    /// Optional directory holding JSON `fg import` receipt files (`--import-receipts-dir`).
+    pub import_receipts_dir: Option<PathBuf>,
+    /// Optional latest backup receipt file or directory (`--backup-receipt-file`).
+    pub backup_receipt_path: Option<PathBuf>,
+    /// Background off-path storage/disk sampling interval (default 30s).
+    pub sample_interval: Duration,
+    /// Optional shared slot populated with the actual bound metrics address before readiness.
+    pub bound_address: Option<Arc<Mutex<Option<std::net::SocketAddr>>>>,
+}
+
+impl Default for HttpMetricsConfig {
+    fn default() -> Self {
+        Self {
+            listen_address: None,
+            import_receipts_dir: None,
+            backup_receipt_path: None,
+            sample_interval: Duration::from_secs(30),
+            bound_address: None,
+        }
+    }
+}
+
 /// Explicit inputs for initializing one embedded node.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -8364,6 +8468,9 @@ pub struct NodeConfig {
     /// Optional offline display-only support entitlement file path
     /// (`frankengit-epic-zy8q.65`). Never gates features, serving, or upgrades.
     support_entitlement_file: Option<PathBuf>,
+    /// Optional Prometheus `/metrics` listener and off-path sampler settings
+    /// (`frankengit-epic-zy8q.66`).
+    http_metrics: HttpMetricsConfig,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -8456,6 +8563,7 @@ impl NodeConfig {
             receive_lfs_root: None,
             workflow_artifact_root: None,
             support_entitlement_file: None,
+            http_metrics: HttpMetricsConfig::default(),
         }
     }
 
@@ -8698,6 +8806,27 @@ impl NodeConfig {
     #[must_use]
     pub fn support_entitlement_file(&self) -> Option<&Path> {
         self.support_entitlement_file.as_deref()
+    }
+
+    /// Configures Prometheus `/metrics` serving and off-path storage/receipt
+    /// sampling (`frankengit-epic-zy8q.66`).
+    #[must_use]
+    pub fn with_http_metrics(mut self, metrics: HttpMetricsConfig) -> Self {
+        self.http_metrics = metrics;
+        self
+    }
+
+    /// Returns the configured Prometheus `/metrics` serving and off-path
+    /// sampling options.
+    #[must_use]
+    pub const fn http_metrics(&self) -> &HttpMetricsConfig {
+        &self.http_metrics
+    }
+
+    /// Returns aggregate disposable pack-computation cache statistics.
+    #[must_use]
+    pub fn pack_cache_stats(&self) -> PackCacheStats {
+        self.pack_computation_cache.stats()
     }
 
     /// Enables the independently scoped HTTP review-protection API.

@@ -33,6 +33,7 @@ pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-address>
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
 
 The private table begins with frankengit-http-repositories-v1 and has eight fields:
   </tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>
@@ -272,6 +273,9 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--received-pack-cache-mib"
                     | "--trusted-origin"
                     | "--entitlement-file"
+                    | "--metrics-address"
+                    | "--import-receipts-dir"
+                    | "--backup-receipt-file"
                     | "--stop-file"
             )
         {
@@ -502,6 +506,9 @@ fn configuration(
     }
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(super::validate_entitlement_file_path(path)?);
+    }
+    if let Some(metrics_cfg) = super::parse_http_metrics_config(flags)? {
+        config = config.with_http_metrics(metrics_cfg);
     }
     Ok(config)
 }

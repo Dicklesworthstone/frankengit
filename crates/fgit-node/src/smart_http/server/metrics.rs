@@ -1,0 +1,1462 @@
+//! Non-disclosing Prometheus text (`0.0.4`) metrics, off-path background
+//! storage/disk/receipt sampling, and `/metrics` HTTP serving
+//! (`frankengit-epic-zy8q.66`).
+//!
+//! Privacy invariant: every metric label value comes from a closed Rust
+//! enumeration (except the single compile-time `build_sha` on
+//! `frankengit_build_info`). No label carries a route, repository or tenant
+//! name/ID, account, principal, token, or path.
+//!
+//! Performance invariant: storage-root walks, `rustix::fs::statvfs` volume
+//! probes, and import/backup receipt scans execute exclusively on a dedicated
+//! background thread and publish via lock-free atomics, so request threads
+//! never block on filesystem sampling.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fgit_wire::smart_http::{BodyFraming, HttpLimits, HttpVersion, head};
+
+use super::discovery;
+use super::routing::Profiles;
+use super::{Profile, Status, issues};
+use crate::{
+    DeadlineTcpStream, GitDaemonSessionDeadline, GitDaemonSessionTimeout,
+    GitDaemonSessionWorkScaling, HttpMetricsConfig, WRITER_WAIT_BUCKET_LABELS,
+    WRITER_WAIT_BUCKET_MICROS, WriterWaitHistogram,
+};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const METRICS_PATH: &str = "/metrics";
+const MAX_STORAGE_WALK_ENTRIES: usize = 65_536;
+const MAX_IMPORT_RECEIPT_FILES: usize = 4_096;
+const MAX_RECEIPT_BYTES: usize = 256 * 1024;
+const MAX_METRICS_HEAD_BYTES: usize = 16 * 1024;
+
+const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
+    Some(value) => value,
+    None => concat!("fgit-node/", env!("CARGO_PKG_VERSION")),
+};
+
+const SECURITY_HEADERS: &str = concat!(
+    "Cache-Control: no-store\r\n",
+    "Vary: Authorization\r\n",
+    "X-Content-Type-Options: nosniff\r\n",
+    "Referrer-Policy: no-referrer\r\n",
+);
+
+/// Coarse HTTP service class label (closed enumeration).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(super) enum ServiceClass {
+    GitUpload = 0,
+    GitReceive = 1,
+    NativeApi = 2,
+    Discovery = 3,
+    Browser = 4,
+    Lfs = 5,
+    Outcomes = 6,
+    Artifacts = 7,
+    Metrics = 8,
+    Unknown = 9,
+}
+
+impl ServiceClass {
+    pub(super) const ALL: [Self; 10] = [
+        Self::GitUpload,
+        Self::GitReceive,
+        Self::NativeApi,
+        Self::Discovery,
+        Self::Browser,
+        Self::Lfs,
+        Self::Outcomes,
+        Self::Artifacts,
+        Self::Metrics,
+        Self::Unknown,
+    ];
+
+    #[must_use]
+    pub(super) const fn as_label(self) -> &'static str {
+        match self {
+            Self::GitUpload => "git_upload",
+            Self::GitReceive => "git_receive",
+            Self::NativeApi => "native_api",
+            Self::Discovery => "discovery",
+            Self::Browser => "browser",
+            Self::Lfs => "lfs",
+            Self::Outcomes => "outcomes",
+            Self::Artifacts => "artifacts",
+            Self::Metrics => "metrics",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Coarse HTTP request outcome label (closed enumeration).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(super) enum RequestOutcome {
+    Ok = 0,
+    Refused = 1,
+}
+
+impl RequestOutcome {
+    pub(super) const ALL: [Self; 2] = [Self::Ok, Self::Refused];
+
+    #[must_use]
+    pub(super) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// Typed HTTP refusal cause label mapped exhaustively from [`Status`]
+/// (closed enumeration).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(super) enum RefusalCause {
+    BadRequest = 0,
+    Unauthorized = 1,
+    Forbidden = 2,
+    NotFound = 3,
+    Conflict = 4,
+    Precondition = 5,
+    TooLarge = 6,
+    HeaderTooLarge = 7,
+    MediaType = 8,
+    RangeNotSatisfiable = 9,
+    MethodNotAllowed = 10,
+    ExpectationFailed = 11,
+    Timeout = 12,
+    RateLimited = 13,
+    Unavailable = 14,
+    CrossSite = 15,
+}
+
+impl RefusalCause {
+    pub(super) const ALL: [Self; 16] = [
+        Self::BadRequest,
+        Self::Unauthorized,
+        Self::Forbidden,
+        Self::NotFound,
+        Self::Conflict,
+        Self::Precondition,
+        Self::TooLarge,
+        Self::HeaderTooLarge,
+        Self::MediaType,
+        Self::RangeNotSatisfiable,
+        Self::MethodNotAllowed,
+        Self::ExpectationFailed,
+        Self::Timeout,
+        Self::RateLimited,
+        Self::Unavailable,
+        Self::CrossSite,
+    ];
+
+    #[must_use]
+    pub(super) const fn from_status(status: Status) -> Option<Self> {
+        match status {
+            Status::Success | Status::NoContent | Status::PartialContent => None,
+            Status::BadRequest => Some(Self::BadRequest),
+            Status::Unauthorized => Some(Self::Unauthorized),
+            Status::Forbidden => Some(Self::Forbidden),
+            Status::NotFound => Some(Self::NotFound),
+            Status::Conflict => Some(Self::Conflict),
+            Status::Precondition => Some(Self::Precondition),
+            Status::TooLarge => Some(Self::TooLarge),
+            Status::HeaderTooLarge => Some(Self::HeaderTooLarge),
+            Status::MediaType => Some(Self::MediaType),
+            Status::RangeNotSatisfiable => Some(Self::RangeNotSatisfiable),
+            Status::Method => Some(Self::MethodNotAllowed),
+            Status::Expectation => Some(Self::ExpectationFailed),
+            Status::Timeout => Some(Self::Timeout),
+            Status::RateLimited => Some(Self::RateLimited),
+            Status::Unavailable => Some(Self::Unavailable),
+            Status::CrossSite => Some(Self::CrossSite),
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn as_label(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::Precondition => "precondition",
+            Self::TooLarge => "too_large",
+            Self::HeaderTooLarge => "header_too_large",
+            Self::MediaType => "media_type",
+            Self::RangeNotSatisfiable => "range_not_satisfiable",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::ExpectationFailed => "expectation_failed",
+            Self::Timeout => "timeout",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::CrossSite => "cross_site",
+        }
+    }
+}
+
+/// Coarse storage-root component label (closed enumeration).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StorageComponent {
+    Authority,
+    Objects,
+    Indexes,
+    Other,
+}
+
+impl StorageComponent {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 4] = [Self::Authority, Self::Objects, Self::Indexes, Self::Other];
+
+    #[must_use]
+    pub(super) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Objects => "objects",
+            Self::Indexes => "indexes",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Coarse import receipt outcome label (closed enumeration).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ImportOutcome {
+    Ok,
+    Failed,
+}
+
+impl ImportOutcome {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 2] = [Self::Ok, Self::Failed];
+
+    #[must_use]
+    pub(super) const fn as_label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// First-party Prometheus text format (`0.0.4`) encoder without floating point
+/// or external crates.
+#[derive(Default)]
+pub(super) struct PrometheusEncoder {
+    out: String,
+}
+
+impl PrometheusEncoder {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            out: String::with_capacity(4096),
+        }
+    }
+
+    pub(super) fn help(&mut self, name: &str, text: &str) {
+        self.out.push_str("# HELP ");
+        self.out.push_str(name);
+        self.out.push(' ');
+        push_escaped_help(&mut self.out, text);
+        self.out.push('\n');
+    }
+
+    pub(super) fn metric_type(&mut self, name: &str, kind: &str) {
+        self.out.push_str("# TYPE ");
+        self.out.push_str(name);
+        self.out.push(' ');
+        self.out.push_str(kind);
+        self.out.push('\n');
+    }
+
+    pub(super) fn sample_u64(&mut self, name: &str, labels: &[(&str, &str)], value: u64) {
+        self.push_metric_prefix(name, labels);
+        self.out.push_str(&value.to_string());
+        self.out.push('\n');
+    }
+
+    /// Encodes an integer microsecond total as exact fixed-point decimal seconds
+    /// (`secs.mmmmmm`) using integer division and remainder only.
+    pub(super) fn sample_micros_as_seconds(
+        &mut self,
+        name: &str,
+        labels: &[(&str, &str)],
+        micros: u64,
+    ) {
+        self.push_metric_prefix(name, labels);
+        let secs = micros / 1_000_000;
+        let frac = micros % 1_000_000;
+        self.out.push_str(&format!("{secs}.{frac:06}\n"));
+    }
+
+    fn push_metric_prefix(&mut self, name: &str, labels: &[(&str, &str)]) {
+        self.out.push_str(name);
+        if !labels.is_empty() {
+            self.out.push('{');
+            for (index, (key, value)) in labels.iter().enumerate() {
+                if index != 0 {
+                    self.out.push(',');
+                }
+                self.out.push_str(key);
+                self.out.push_str("=\"");
+                push_escaped_label_value(&mut self.out, value);
+                self.out.push('"');
+            }
+            self.out.push('}');
+        }
+        self.out.push(' ');
+    }
+
+    #[must_use]
+    pub(super) fn finish(self) -> String {
+        self.out
+    }
+}
+
+fn push_escaped_help(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn push_escaped_label_value(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Lock-free atomic snapshot populated off-path by [`MetricsSampler`].
+struct SampledAtomics {
+    authority_bytes: AtomicU64,
+    objects_bytes: AtomicU64,
+    indexes_bytes: AtomicU64,
+    other_bytes: AtomicU64,
+    volume_free_bytes: AtomicU64,
+    volume_total_bytes: AtomicU64,
+    imports_ok: AtomicU64,
+    imports_failed: AtomicU64,
+    backup_latest_age_secs: AtomicU64,
+    backup_present: AtomicU64,
+    samples_total: AtomicU64,
+    sample_errors_total: AtomicU64,
+}
+
+impl Default for SampledAtomics {
+    fn default() -> Self {
+        Self {
+            authority_bytes: AtomicU64::new(0),
+            objects_bytes: AtomicU64::new(0),
+            indexes_bytes: AtomicU64::new(0),
+            other_bytes: AtomicU64::new(0),
+            volume_free_bytes: AtomicU64::new(0),
+            volume_total_bytes: AtomicU64::new(0),
+            imports_ok: AtomicU64::new(0),
+            imports_failed: AtomicU64::new(0),
+            backup_latest_age_secs: AtomicU64::new(0),
+            backup_present: AtomicU64::new(0),
+            samples_total: AtomicU64::new(0),
+            sample_errors_total: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free listener-wide metrics registry shared across all routes of one
+/// `fg serve-http` process.
+pub(super) struct MetricsRegistry {
+    started_at: Instant,
+    requests: [AtomicU64; 20],
+    refusals: [AtomicU64; 16],
+    in_flight: AtomicUsize,
+    writer_wait: Arc<WriterWaitHistogram>,
+    pushes_accepted: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    sampled: SampledAtomics,
+}
+
+impl MetricsRegistry {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            requests: std::array::from_fn(|_| AtomicU64::new(0)),
+            refusals: std::array::from_fn(|_| AtomicU64::new(0)),
+            in_flight: AtomicUsize::new(0),
+            writer_wait: Arc::new(WriterWaitHistogram::new()),
+            pushes_accepted: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            sampled: SampledAtomics::default(),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn writer_wait_histogram(&self) -> Arc<WriterWaitHistogram> {
+        Arc::clone(&self.writer_wait)
+    }
+
+    pub(super) fn begin_request(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlightGuard {
+            registry: Arc::clone(self),
+        }
+    }
+
+    pub(super) fn record_request(&self, class: ServiceClass, outcome: RequestOutcome) {
+        let index = (class as usize) * 2 + (outcome as usize);
+        if let Some(slot) = self.requests.get(index) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_refusal(&self, status: Status) {
+        if let Some(cause) = RefusalCause::from_status(status) {
+            self.record_refusal_cause(cause);
+        }
+    }
+
+    pub(super) fn record_refusal_cause(&self, cause: RefusalCause) {
+        if let Some(slot) = self.refusals.get(cause as usize) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_push_accepted(&self) {
+        self.pushes_accepted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_bytes_in(&self, count: u64) {
+        self.bytes_in.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_bytes_out(&self, count: u64) {
+        self.bytes_out.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn apply_sample(&self, sample: &StorageSample) {
+        self.sampled
+            .authority_bytes
+            .store(sample.authority_bytes, Ordering::Relaxed);
+        self.sampled
+            .objects_bytes
+            .store(sample.objects_bytes, Ordering::Relaxed);
+        self.sampled
+            .indexes_bytes
+            .store(sample.indexes_bytes, Ordering::Relaxed);
+        self.sampled
+            .other_bytes
+            .store(sample.other_bytes, Ordering::Relaxed);
+        self.sampled
+            .volume_free_bytes
+            .store(sample.volume_free_bytes, Ordering::Relaxed);
+        self.sampled
+            .volume_total_bytes
+            .store(sample.volume_total_bytes, Ordering::Relaxed);
+        self.sampled
+            .imports_ok
+            .store(sample.imports_ok, Ordering::Relaxed);
+        self.sampled
+            .imports_failed
+            .store(sample.imports_failed, Ordering::Relaxed);
+        self.sampled
+            .backup_latest_age_secs
+            .store(sample.backup_latest_age_secs, Ordering::Relaxed);
+        self.sampled
+            .backup_present
+            .store(u64::from(sample.backup_present), Ordering::Relaxed);
+        self.sampled.samples_total.fetch_add(1, Ordering::Relaxed);
+        if sample.had_error {
+            self.sampled
+                .sample_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Renders all listener metrics in Prometheus text exposition format (`0.0.4`).
+    #[must_use]
+    pub(super) fn render_prometheus(&self, pack_hits: u64, pack_misses: u64) -> String {
+        let mut enc = PrometheusEncoder::new();
+
+        enc.help(
+            "frankengit_http_requests_total",
+            "Completed HTTP requests by coarse service class and outcome.",
+        );
+        enc.metric_type("frankengit_http_requests_total", "counter");
+        for class in ServiceClass::ALL {
+            for outcome in RequestOutcome::ALL {
+                let value = self.requests[(class as usize) * 2 + (outcome as usize)]
+                    .load(Ordering::Relaxed);
+                enc.sample_u64(
+                    "frankengit_http_requests_total",
+                    &[
+                        ("service_class", class.as_label()),
+                        ("outcome", outcome.as_label()),
+                    ],
+                    value,
+                );
+            }
+        }
+
+        enc.help(
+            "frankengit_http_refusals_total",
+            "Typed HTTP refusals by closed refusal cause.",
+        );
+        enc.metric_type("frankengit_http_refusals_total", "counter");
+        for cause in RefusalCause::ALL {
+            let value = self.refusals[cause as usize].load(Ordering::Relaxed);
+            enc.sample_u64(
+                "frankengit_http_refusals_total",
+                &[("cause", cause.as_label())],
+                value,
+            );
+        }
+
+        enc.help(
+            "frankengit_http_in_flight_requests",
+            "Current in-flight HTTP requests on the main listener.",
+        );
+        enc.metric_type("frankengit_http_in_flight_requests", "gauge");
+        let in_flight = u64::try_from(self.in_flight.load(Ordering::Relaxed)).unwrap_or(u64::MAX);
+        enc.sample_u64("frankengit_http_in_flight_requests", &[], in_flight);
+
+        enc.help(
+            "frankengit_writer_gate_wait_seconds",
+            "Time spent waiting for a repository writer-gate admission slot.",
+        );
+        enc.metric_type("frankengit_writer_gate_wait_seconds", "histogram");
+        let (buckets, total_count, total_micros) = self.writer_wait.snapshot();
+        let mut cumulative = 0_u64;
+        for (index, label) in WRITER_WAIT_BUCKET_LABELS.iter().enumerate() {
+            cumulative = cumulative.saturating_add(buckets[index]);
+            enc.sample_u64(
+                "frankengit_writer_gate_wait_seconds_bucket",
+                &[("le", label)],
+                cumulative,
+            );
+        }
+        enc.sample_u64(
+            "frankengit_writer_gate_wait_seconds_bucket",
+            &[("le", "+Inf")],
+            total_count,
+        );
+        enc.sample_micros_as_seconds("frankengit_writer_gate_wait_seconds_sum", &[], total_micros);
+        enc.sample_u64(
+            "frankengit_writer_gate_wait_seconds_count",
+            &[],
+            total_count,
+        );
+
+        enc.help(
+            "frankengit_git_pushes_accepted_total",
+            "Accepted Git Smart HTTP receive-pack RPC requests.",
+        );
+        enc.metric_type("frankengit_git_pushes_accepted_total", "counter");
+        enc.sample_u64(
+            "frankengit_git_pushes_accepted_total",
+            &[],
+            self.pushes_accepted.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_bytes_in_total",
+            "Total HTTP request bytes read by the gateway.",
+        );
+        enc.metric_type("frankengit_http_bytes_in_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_bytes_in_total",
+            &[],
+            self.bytes_in.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_http_bytes_out_total",
+            "Total HTTP response bytes written by the gateway.",
+        );
+        enc.metric_type("frankengit_http_bytes_out_total", "counter");
+        enc.sample_u64(
+            "frankengit_http_bytes_out_total",
+            &[],
+            self.bytes_out.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_pack_cache_hits_total",
+            "Aggregate pack-computation cache hits across served routes.",
+        );
+        enc.metric_type("frankengit_pack_cache_hits_total", "counter");
+        enc.sample_u64("frankengit_pack_cache_hits_total", &[], pack_hits);
+
+        enc.help(
+            "frankengit_pack_cache_misses_total",
+            "Aggregate pack-computation cache misses across served routes.",
+        );
+        enc.metric_type("frankengit_pack_cache_misses_total", "counter");
+        enc.sample_u64("frankengit_pack_cache_misses_total", &[], pack_misses);
+
+        enc.help(
+            "frankengit_process_uptime_seconds",
+            "Elapsed seconds since this HTTP listener started.",
+        );
+        enc.metric_type("frankengit_process_uptime_seconds", "gauge");
+        enc.sample_u64(
+            "frankengit_process_uptime_seconds",
+            &[],
+            self.started_at.elapsed().as_secs(),
+        );
+
+        enc.help(
+            "frankengit_build_info",
+            "Build identification carrying the compile-time build SHA.",
+        );
+        enc.metric_type("frankengit_build_info", "gauge");
+        enc.sample_u64("frankengit_build_info", &[("build_sha", BUILD_SHA)], 1);
+
+        enc.help(
+            "frankengit_storage_root_bytes",
+            "Sampled storage-root bytes by coarse component.",
+        );
+        enc.metric_type("frankengit_storage_root_bytes", "gauge");
+        for (component, value) in [
+            (
+                StorageComponent::Authority,
+                self.sampled.authority_bytes.load(Ordering::Relaxed),
+            ),
+            (
+                StorageComponent::Objects,
+                self.sampled.objects_bytes.load(Ordering::Relaxed),
+            ),
+            (
+                StorageComponent::Indexes,
+                self.sampled.indexes_bytes.load(Ordering::Relaxed),
+            ),
+            (
+                StorageComponent::Other,
+                self.sampled.other_bytes.load(Ordering::Relaxed),
+            ),
+        ] {
+            enc.sample_u64(
+                "frankengit_storage_root_bytes",
+                &[("component", component.as_label())],
+                value,
+            );
+        }
+
+        enc.help(
+            "frankengit_data_volume_free_bytes",
+            "Available non-root free bytes on the data volume sampled off-path.",
+        );
+        enc.metric_type("frankengit_data_volume_free_bytes", "gauge");
+        enc.sample_u64(
+            "frankengit_data_volume_free_bytes",
+            &[],
+            self.sampled.volume_free_bytes.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_data_volume_total_bytes",
+            "Total capacity bytes on the data volume sampled off-path.",
+        );
+        enc.metric_type("frankengit_data_volume_total_bytes", "gauge");
+        enc.sample_u64(
+            "frankengit_data_volume_total_bytes",
+            &[],
+            self.sampled.volume_total_bytes.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_imports_total",
+            "Count of sampled fg import receipts by outcome.",
+        );
+        enc.metric_type("frankengit_imports_total", "gauge");
+        for (outcome, value) in [
+            (
+                ImportOutcome::Ok,
+                self.sampled.imports_ok.load(Ordering::Relaxed),
+            ),
+            (
+                ImportOutcome::Failed,
+                self.sampled.imports_failed.load(Ordering::Relaxed),
+            ),
+        ] {
+            enc.sample_u64(
+                "frankengit_imports_total",
+                &[("outcome", outcome.as_label())],
+                value,
+            );
+        }
+
+        enc.help(
+            "frankengit_backup_latest_age_seconds",
+            "Age in seconds of the latest valid backup receipt sampled off-path.",
+        );
+        enc.metric_type("frankengit_backup_latest_age_seconds", "gauge");
+        enc.sample_u64(
+            "frankengit_backup_latest_age_seconds",
+            &[],
+            self.sampled.backup_latest_age_secs.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_backup_receipt_present",
+            "Whether a readable backup receipt is present (1) or missing (0).",
+        );
+        enc.metric_type("frankengit_backup_receipt_present", "gauge");
+        enc.sample_u64(
+            "frankengit_backup_receipt_present",
+            &[],
+            self.sampled.backup_present.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_metrics_samples_total",
+            "Completed off-path background storage and receipt sampling passes.",
+        );
+        enc.metric_type("frankengit_metrics_samples_total", "counter");
+        enc.sample_u64(
+            "frankengit_metrics_samples_total",
+            &[],
+            self.sampled.samples_total.load(Ordering::Relaxed),
+        );
+
+        enc.help(
+            "frankengit_metrics_sample_errors_total",
+            "Off-path background sampling passes that observed a read error.",
+        );
+        enc.metric_type("frankengit_metrics_sample_errors_total", "counter");
+        enc.sample_u64(
+            "frankengit_metrics_sample_errors_total",
+            &[],
+            self.sampled.sample_errors_total.load(Ordering::Relaxed),
+        );
+
+        let _ = WRITER_WAIT_BUCKET_MICROS;
+        enc.finish()
+    }
+}
+
+/// RAII drop guard keeping `frankengit_http_in_flight_requests` exact even on
+/// early return or panic unwind.
+pub(super) struct InFlightGuard {
+    registry: Arc<MetricsRegistry>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.registry.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Result of one off-path storage, data-volume, import, and backup sample pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct StorageSample {
+    pub(super) authority_bytes: u64,
+    pub(super) objects_bytes: u64,
+    pub(super) indexes_bytes: u64,
+    pub(super) other_bytes: u64,
+    pub(super) volume_free_bytes: u64,
+    pub(super) volume_total_bytes: u64,
+    pub(super) imports_ok: u64,
+    pub(super) imports_failed: u64,
+    pub(super) backup_latest_age_secs: u64,
+    pub(super) backup_present: bool,
+    pub(super) had_error: bool,
+}
+
+/// Background sampler thread that periodically inspects storage roots, volume
+/// free space (`rustix::fs::statvfs`), import receipts, and backup receipts
+/// completely off the HTTP request path.
+pub(super) struct MetricsSampler {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MetricsSampler {
+    pub(super) fn start(
+        registry: Arc<MetricsRegistry>,
+        roots: Vec<PathBuf>,
+        config: HttpMetricsConfig,
+    ) -> Self {
+        Self::start_with_hook(registry, roots, config, None)
+    }
+
+    pub(super) fn start_with_hook(
+        registry: Arc<MetricsRegistry>,
+        roots: Vec<PathBuf>,
+        config: HttpMetricsConfig,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_worker = Arc::clone(&stop);
+        let interval = config.sample_interval.max(Duration::from_millis(50));
+        let handle = thread::Builder::new()
+            .name("fgit-metrics-sampler".to_owned())
+            .spawn(move || {
+                loop {
+                    if let Some(callback) = &hook {
+                        callback();
+                    }
+                    let sample = collect_storage_sample(&roots, &config, current_unix_seconds());
+                    registry.apply_sample(&sample);
+                    let (lock, cvar) = &*stop_worker;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, interval)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    pub(super) fn stop_and_join(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        cvar.notify_all();
+        drop(guard);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MetricsSampler {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+pub(super) fn collect_storage_sample(
+    roots: &[PathBuf],
+    config: &HttpMetricsConfig,
+    now_unix: u64,
+) -> StorageSample {
+    let mut sample = StorageSample::default();
+    let unique_roots: BTreeSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let mut visited_entries = 0_usize;
+    for root in &unique_roots {
+        if !root.exists() {
+            continue;
+        }
+        walk_storage_root(root, &mut visited_entries, &mut sample);
+    }
+    if let Some(first_root) = unique_roots.iter().find(|path| path.exists()) {
+        match sample_volume_space(first_root) {
+            Ok((free, total)) => {
+                sample.volume_free_bytes = free;
+                sample.volume_total_bytes = total;
+            }
+            Err(()) => sample.had_error = true,
+        }
+    }
+    if let Some(dir) = &config.import_receipts_dir {
+        match sample_import_receipts(dir) {
+            Ok((ok, failed)) => {
+                sample.imports_ok = ok;
+                sample.imports_failed = failed;
+            }
+            Err(()) => sample.had_error = true,
+        }
+    }
+    if let Some(path) = &config.backup_receipt_path {
+        match sample_backup_receipt_age(path, now_unix) {
+            Ok(Some(age)) => {
+                sample.backup_present = true;
+                sample.backup_latest_age_secs = age;
+            }
+            Ok(None) => {
+                sample.backup_present = false;
+                sample.backup_latest_age_secs = 0;
+            }
+            Err(()) => {
+                sample.backup_present = false;
+                sample.backup_latest_age_secs = 0;
+                sample.had_error = true;
+            }
+        }
+    }
+    sample
+}
+
+fn walk_storage_root(root: &Path, visited: &mut usize, sample: &mut StorageSample) {
+    let mut stack = vec![(root.to_path_buf(), StorageComponent::Other)];
+    while let Some((dir, inherited)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            sample.had_error = true;
+            continue;
+        };
+        for entry_res in entries {
+            if *visited >= MAX_STORAGE_WALK_ENTRIES {
+                return;
+            }
+            *visited += 1;
+            let Ok(entry) = entry_res else {
+                sample.had_error = true;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                sample.had_error = true;
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let component = classify_storage_component(inherited, &name_str);
+            if meta.is_dir() {
+                stack.push((path, component));
+            } else if meta.is_file() {
+                let len = meta.len();
+                match component {
+                    StorageComponent::Authority => {
+                        sample.authority_bytes = sample.authority_bytes.saturating_add(len);
+                    }
+                    StorageComponent::Objects => {
+                        sample.objects_bytes = sample.objects_bytes.saturating_add(len);
+                    }
+                    StorageComponent::Indexes => {
+                        sample.indexes_bytes = sample.indexes_bytes.saturating_add(len);
+                    }
+                    StorageComponent::Other => {
+                        sample.other_bytes = sample.other_bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_storage_component(inherited: StorageComponent, name: &str) -> StorageComponent {
+    if inherited != StorageComponent::Other {
+        return inherited;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("authority")
+        || lower.ends_with(".fsqlite")
+        || lower.ends_with(".fsqlite-wal")
+        || lower.ends_with(".fsqlite-shm")
+    {
+        StorageComponent::Authority
+    } else if lower.contains("object") || lower.contains("pack") || lower.contains("fabric") {
+        StorageComponent::Objects
+    } else if lower.contains("index") || lower.contains("search") || lower.contains("symbol") {
+        StorageComponent::Indexes
+    } else {
+        StorageComponent::Other
+    }
+}
+
+#[cfg(unix)]
+fn sample_volume_space(path: &Path) -> Result<(u64, u64), ()> {
+    let stat = rustix::fs::statvfs(path).map_err(|_| ())?;
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let free = stat.f_bavail.saturating_mul(unit);
+    let total = stat.f_blocks.saturating_mul(unit);
+    Ok((free, total))
+}
+
+#[cfg(not(unix))]
+fn sample_volume_space(_path: &Path) -> Result<(u64, u64), ()> {
+    Ok((0, 0))
+}
+
+fn sample_import_receipts(dir: &Path) -> Result<(u64, u64), ()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(_) => return Err(()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(());
+    }
+    let entries = fs::read_dir(dir).map_err(|_| ())?;
+    let mut ok = 0_u64;
+    let mut failed = 0_u64;
+    let mut count = 0_usize;
+    for entry_res in entries {
+        if count >= MAX_IMPORT_RECEIPT_FILES {
+            break;
+        }
+        count += 1;
+        let Ok(entry) = entry_res else {
+            return Err(());
+        };
+        let path = entry.path();
+        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+            return Err(());
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) =
+            crate::bounded_file::read_regular_bytes(&path, MAX_RECEIPT_BYTES, "import receipt")
+        else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        match classify_import_receipt_text(text) {
+            ImportOutcome::Ok => ok = ok.saturating_add(1),
+            ImportOutcome::Failed => failed = failed.saturating_add(1),
+        }
+    }
+    Ok((ok, failed))
+}
+
+pub(super) fn classify_import_receipt_text(text: &str) -> ImportOutcome {
+    let compact: String = text
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    if compact.contains("\"outcome\":\"failed\"")
+        || compact.contains("\"outcome\":\"refused\"")
+        || compact.contains("\"outcome\":\"error\"")
+        || compact.contains("\"status\":\"failed\"")
+        || compact.contains("\"status\":\"refused\"")
+        || compact.contains("\"status\":\"error\"")
+    {
+        return ImportOutcome::Failed;
+    }
+    if compact.contains("\"outcome\":\"ok\"")
+        || compact.contains("\"outcome\":\"pass\"")
+        || compact.contains("\"outcome\":\"committed\"")
+        || compact.contains("\"status\":\"ok\"")
+        || compact.contains("\"status\":\"pass\"")
+        || compact.contains("\"type\":\"git_bundle_import\"")
+        || compact.contains("\"type\":\"import_receipt\"")
+    {
+        return ImportOutcome::Ok;
+    }
+    ImportOutcome::Failed
+}
+
+fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, ()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(());
+    }
+    if meta.is_file() {
+        let ts = extract_backup_receipt_timestamp(path, &meta)?;
+        return Ok(Some(now_unix.saturating_sub(ts)));
+    }
+    if !meta.is_dir() {
+        return Err(());
+    }
+    let entries = fs::read_dir(path).map_err(|_| ())?;
+    let mut newest: Option<u64> = None;
+    let mut count = 0_usize;
+    for entry_res in entries {
+        if count >= MAX_IMPORT_RECEIPT_FILES {
+            break;
+        }
+        count += 1;
+        let Ok(entry) = entry_res else {
+            return Err(());
+        };
+        let child = entry.path();
+        let Ok(child_meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if child_meta.file_type().is_symlink() || !child_meta.is_file() {
+            continue;
+        }
+        if let Ok(ts) = extract_backup_receipt_timestamp(&child, &child_meta) {
+            newest = Some(newest.map_or(ts, |current| current.max(ts)));
+        }
+    }
+    Ok(newest.map(|ts| now_unix.saturating_sub(ts)))
+}
+
+fn extract_backup_receipt_timestamp(path: &Path, meta: &fs::Metadata) -> Result<u64, ()> {
+    if let Ok(bytes) =
+        crate::bounded_file::read_regular_bytes(path, MAX_RECEIPT_BYTES, "backup receipt")
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(ts) = parse_json_u64_field(text, "created_at_unix")
+            .or_else(|| parse_json_u64_field(text, "timestamp_unix"))
+    {
+        return Ok(ts);
+    }
+    let modified = meta.modified().map_err(|_| ())?;
+    let secs = modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ())?
+        .as_secs();
+    Ok(secs)
+}
+
+fn parse_json_u64_field(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+pub(super) fn is_route(target: &str) -> bool {
+    target.split('?').next() == Some(METRICS_PATH)
+}
+
+pub(super) struct MetricsRequestContext<'a> {
+    pub(super) ingress: &'a Profile,
+    pub(super) routes: Option<&'a Profiles>,
+    pub(super) metrics: &'a MetricsRegistry,
+    pub(super) peer_ip: Option<IpAddr>,
+    pub(super) allow_loopback_unauth: bool,
+}
+
+/// Serves `GET /metrics` on either the main listener (`allow_loopback_unauth = false`)
+/// or the dedicated loopback metrics listener (`allow_loopback_unauth = true`).
+///
+/// An unauthenticated request from a non-loopback peer is always refused with
+/// `401 Unauthorized` before emitting any exposition bytes.
+pub(super) fn serve_metrics_request(
+    ctx: &MetricsRequestContext<'_>,
+    request: &head::Envelope<'_>,
+    raw_head: &[u8],
+    trailing: &[u8],
+    writer: &mut impl Write,
+    deadline: &GitDaemonSessionDeadline,
+) -> Result<(), Status> {
+    let result = (|| -> Result<String, Status> {
+        if request.method != "GET" {
+            return Err(Status::Method);
+        }
+        if request.target != METRICS_PATH
+            || request.git_protocol.is_some()
+            || request.expect_continue
+            || !trailing.is_empty()
+            || !matches!(
+                request.body,
+                BodyFraming::Empty | BodyFraming::ContentLength(0)
+            )
+        {
+            return Err(Status::BadRequest);
+        }
+        if deadline.expired() {
+            return Err(Status::Timeout);
+        }
+        let loopback_allowed =
+            ctx.allow_loopback_unauth && ctx.peer_ip.is_some_and(|ip| ip.is_loopback());
+        if !loopback_allowed {
+            let visible = discovery::authenticate_routes(
+                ctx.ingress,
+                ctx.routes,
+                request.authorization(),
+                raw_head,
+                &mut || !deadline.expired(),
+            )?;
+            for (_, profile, principal) in &visible {
+                if deadline.expired() {
+                    return Err(Status::Timeout);
+                }
+                profile
+                    .source_quota
+                    .evaluate(principal)
+                    .map_err(|_| Status::RateLimited)?;
+            }
+        }
+        let (pack_hits, pack_misses) = aggregate_pack_cache_stats(ctx.ingress, ctx.routes);
+        Ok(ctx.metrics.render_prometheus(pack_hits, pack_misses))
+    })();
+
+    match result {
+        Ok(body) => send_metrics_response(
+            writer,
+            request.version,
+            Status::Success,
+            "text/plain; version=0.0.4; charset=utf-8",
+            &body,
+        )
+        .map_err(|_| Status::Unavailable),
+        Err(status) => {
+            ctx.metrics.record_refusal(status);
+            let body = format!(
+                "{{\"type\":\"metrics_error\",\"schema_version\":1,\"code\":{},\"outcome_unknown\":false}}",
+                issues::quote(error_code(status)),
+            );
+            let _ = send_metrics_response(
+                writer,
+                request.version,
+                status,
+                "application/json; charset=utf-8",
+                &body,
+            );
+            Err(status)
+        }
+    }
+}
+
+fn aggregate_pack_cache_stats(ingress: &Profile, routes: Option<&Profiles>) -> (u64, u64) {
+    let mut hits = 0_u64;
+    let mut misses = 0_u64;
+    match routes {
+        Some(Profiles::Routed { routes, .. }) => {
+            for profile in routes.values() {
+                let stats = profile.config.pack_cache_stats();
+                hits = hits
+                    .saturating_add(stats.compression_hits)
+                    .saturating_add(stats.delta_hits);
+                misses = misses.saturating_add(stats.misses);
+            }
+        }
+        Some(Profiles::Single(profile)) => {
+            let stats = profile.config.pack_cache_stats();
+            hits = stats.compression_hits.saturating_add(stats.delta_hits);
+            misses = stats.misses;
+        }
+        None => {
+            let stats = ingress.config.pack_cache_stats();
+            hits = stats.compression_hits.saturating_add(stats.delta_hits);
+            misses = stats.misses;
+        }
+    }
+    (hits, misses)
+}
+
+fn error_code(status: Status) -> &'static str {
+    match status {
+        Status::Unauthorized => "authentication_required",
+        Status::Forbidden => "read_scope_required",
+        Status::Method => "method_not_allowed",
+        Status::Timeout => "request_timeout",
+        Status::RateLimited => "rate_limited",
+        Status::Unavailable => "metrics_unavailable",
+        _ => "invalid_request",
+    }
+}
+
+fn send_metrics_response(
+    writer: &mut impl Write,
+    version: HttpVersion,
+    status: Status,
+    media: &str,
+    body: &str,
+) -> io::Result<()> {
+    let version_str = match version {
+        HttpVersion::Http10 => "HTTP/1.0",
+        HttpVersion::Http11 => "HTTP/1.1",
+    };
+    let extra = match status {
+        Status::Unauthorized => "WWW-Authenticate: Bearer realm=\"frankengit\"\r\n",
+        Status::RateLimited => "Retry-After: 60\r\n",
+        Status::Method => "Allow: GET\r\n",
+        _ => "",
+    };
+    write!(
+        writer,
+        "{version_str} {}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}{extra}Connection: close\r\n\r\n{body}",
+        status.line(),
+        body.len()
+    )?;
+    writer.flush()
+}
+
+/// Dedicated loopback `/metrics` listener thread started when
+/// `--metrics-address` is configured, drained cleanly on shutdown.
+pub(super) struct MetricsListener {
+    bound_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MetricsListener {
+    pub(super) fn start(
+        listen_addr: SocketAddr,
+        profiles: Arc<Profiles>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Result<Self, io::Error> {
+        if !listen_addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metrics listener requires a loopback address",
+            ));
+        }
+        let listener = TcpListener::bind(listen_addr)?;
+        let bound_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("fgit-metrics-http".to_owned())
+            .spawn(move || {
+                while !stop_worker.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            serve_metrics_tcp_connection(
+                                stream,
+                                Some(peer.ip()),
+                                &profiles,
+                                &metrics,
+                            );
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            bound_addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    #[must_use]
+    pub(super) const fn local_addr(&self) -> SocketAddr {
+        self.bound_addr
+    }
+
+    pub(super) fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MetricsListener {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn serve_metrics_tcp_connection(
+    mut stream: TcpStream,
+    peer_ip: Option<IpAddr>,
+    profiles: &Profiles,
+    metrics: &MetricsRegistry,
+) {
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let Ok(mut output) = stream.try_clone() else {
+        return;
+    };
+    let deadline = GitDaemonSessionDeadline::new(
+        GitDaemonSessionTimeout::DEFAULT,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+    let mut reader = DeadlineTcpStream::new(&mut stream, deadline.clone());
+    let mut writer = DeadlineTcpStream::new(&mut output, deadline.clone());
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if buf.len().saturating_add(read) > MAX_METRICS_HEAD_BYTES {
+                    let _ = send_metrics_response(
+                        &mut writer,
+                        HttpVersion::Http11,
+                        Status::HeaderTooLarge,
+                        "application/json; charset=utf-8",
+                        "{\"type\":\"metrics_error\",\"schema_version\":1,\"code\":\"invalid_request\",\"outcome_unknown\":false}",
+                    );
+                    metrics.record_refusal(Status::HeaderTooLarge);
+                    metrics.record_request(ServiceClass::Metrics, RequestOutcome::Refused);
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let limits = HttpLimits::default();
+    let Ok(Some(envelope)) = head::parse(&buf, limits) else {
+        let _ = send_metrics_response(
+            &mut writer,
+            HttpVersion::Http11,
+            Status::BadRequest,
+            "application/json; charset=utf-8",
+            "{\"type\":\"metrics_error\",\"schema_version\":1,\"code\":\"invalid_request\",\"outcome_unknown\":false}",
+        );
+        metrics.record_refusal(Status::BadRequest);
+        metrics.record_request(ServiceClass::Metrics, RequestOutcome::Refused);
+        return;
+    };
+    let ctx = MetricsRequestContext {
+        ingress: profiles.first(),
+        routes: Some(profiles),
+        metrics,
+        peer_ip,
+        allow_loopback_unauth: true,
+    };
+    let outcome = serve_metrics_request(
+        &ctx,
+        &envelope,
+        &buf[..envelope.consumed],
+        &buf[envelope.consumed..],
+        &mut writer,
+        &deadline,
+    );
+    let metric_outcome = if outcome.is_ok() {
+        RequestOutcome::Ok
+    } else {
+        RequestOutcome::Refused
+    };
+    metrics.record_request(ServiceClass::Metrics, metric_outcome);
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}

@@ -1,0 +1,124 @@
+# FrankenGit Operator Metrics, Alert Rules, and Status Probes
+
+`fg serve-http` exposes Prometheus text-format (`0.0.4`) operational metrics
+written by a first-party, pure-Rust, zero-floating-point encoder (no external
+metrics crate). Metrics are strictly non-disclosing: every label comes from a
+closed enumeration and **no label ever carries a route, repository name or ID,
+tenant ID, account, principal, token, or filesystem path**.
+
+## Endpoints and access control
+
+1. **Main listener (`GET /metrics`):**
+   - Always available on `fg serve-http` behind the exact same 64-lowercase-hex
+     operator bearer credential and read-scope check used by
+     `/api/v1/repositories` and `/api/v1/installation/entitlement`.
+   - Unauthenticated requests (including any non-loopback peer without a valid
+     bearer token) are refused with `401 Unauthorized`
+     (`WWW-Authenticate: Bearer realm="frankengit"`) before emitting any metric
+     bytes.
+   - Valid tokens lacking read scope are refused with `403 Forbidden`.
+   - Non-`GET` methods return `405 Method Not Allowed` (`Allow: GET`); query
+     strings or unexpected framing return `400 Bad Request`.
+2. **Dedicated loopback listener (`--metrics-address 127.0.0.1:<port>` or `[::1]:<port>`):**
+   - Refuses any non-loopback bind address at startup.
+   - Allows loopback peers to scrape `GET /metrics` without a bearer credential.
+   - Refuses any non-loopback peer without a valid operator bearer credential
+     with `401 Unauthorized`.
+   - Drains cleanly alongside the main listener on `--stop-file` or bounded
+     session completion.
+
+Optional operator sampling flags on `fg serve-http` (single-repository and
+multi-repository catalog modes):
+
+- `--metrics-address <numeric-loopback-address>`: bind a dedicated loopback
+  `/metrics` listener (use `:0` for an ephemeral port; the bound endpoint is
+  reported via the `smart_http_metrics_listening` JSON event on `stderr`, and
+  also as `metrics_url` on `smart_http_listening` when startup binds the
+  metrics listener before readiness).
+- `--import-receipts-dir <directory>`: directory holding JSON `fg import`
+  receipts sampled off-path for `frankengit_imports_total{outcome}`.
+- `--backup-receipt-file <path>`: path to the latest backup receipt file (or
+  directory of receipt files) sampled off-path for
+  `frankengit_backup_latest_age_seconds` and
+  `frankengit_backup_receipt_present`.
+
+## Off-path sampling guarantee
+
+Storage-root byte accounting, `rustix::fs::statvfs` data-volume free-space
+probing (`DEP-118`, no new crate or feature), import-receipt scanning, and
+backup-receipt age checks execute exclusively on a dedicated background sampler
+thread on a fixed interval (default 30 seconds). The sampler publishes its
+results through lock-free atomics, so request threads never wait on disk walks
+or `statvfs`, and blocked storage sampling adds zero latency to Git or HTTP
+request handling.
+
+## Metric families
+
+| Metric family | Type | Labels (closed enumerations) | Description |
+| --- | --- | --- | --- |
+| `frankengit_http_requests_total` | counter | `service_class` (`git_upload`, `git_receive`, `native_api`, `discovery`, `browser`, `lfs`, `outcomes`, `artifacts`, `metrics`, `unknown`), `outcome` (`ok`, `refused`) | Completed HTTP requests by coarse service class and outcome. |
+| `frankengit_http_refusals_total` | counter | `cause` (`bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `precondition`, `too_large`, `header_too_large`, `media_type`, `range_not_satisfiable`, `method_not_allowed`, `expectation_failed`, `timeout`, `rate_limited`, `unavailable`, `cross_site`) | Typed HTTP refusals mapped exhaustively from `Status`. |
+| `frankengit_http_in_flight_requests` | gauge | *(none)* | Current number of in-flight HTTP requests on the main listener. |
+| `frankengit_writer_gate_wait_seconds` | histogram | `le` (`0.001`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `+Inf`) | Time spent waiting to acquire a repository `WriterGate` admission slot (`_bucket`, `_sum`, `_count`). |
+| `frankengit_git_pushes_accepted_total` | counter | *(none)* | Git Smart HTTP `git-receive-pack` RPC requests that completed cleanly. |
+| `frankengit_http_bytes_in_total` | counter | *(none)* | Total HTTP request bytes read by the gateway. |
+| `frankengit_http_bytes_out_total` | counter | *(none)* | Total HTTP response bytes written by the gateway. |
+| `frankengit_pack_cache_hits_total` | counter | *(none)* | Aggregate disposable pack-computation cache hits across served routes. |
+| `frankengit_pack_cache_misses_total` | counter | *(none)* | Aggregate disposable pack-computation cache misses across served routes. |
+| `frankengit_process_uptime_seconds` | gauge | *(none)* | Whole seconds elapsed since the listener started. |
+| `frankengit_build_info` | gauge | `build_sha` (compile-time build revision string) | Constant `1` identifying the running build SHA. |
+| `frankengit_storage_root_bytes` | gauge | `component` (`authority`, `objects`, `indexes`, `other`) | Sampled bytes on disk across configured storage roots by coarse component. |
+| `frankengit_data_volume_free_bytes` | gauge | *(none)* | Non-root available bytes on the data volume (`statvfs` `f_bavail * f_frsize`). |
+| `frankengit_data_volume_total_bytes` | gauge | *(none)* | Total bytes on the data volume (`statvfs` `f_blocks * f_frsize`). |
+| `frankengit_imports_total` | gauge | `outcome` (`ok`, `failed`) | Count of observed `fg import` receipts in `--import-receipts-dir` by outcome. |
+| `frankengit_backup_latest_age_seconds` | gauge | *(none)* | Age in whole seconds of the latest valid backup receipt observed at `--backup-receipt-file`. |
+| `frankengit_backup_receipt_present` | gauge | *(none)* | `1` when a valid backup receipt is present and readable, `0` otherwise. |
+| `frankengit_metrics_samples_total` | counter | *(none)* | Completed off-path background sampler passes. |
+| `frankengit_metrics_sample_errors_total` | counter | *(none)* | Background sampler passes that encountered a filesystem or receipt read error. |
+
+### Explicit non-disclosure boundary
+
+Per-repository, per-tenant, per-account, and per-principal metrics are
+intentionally **out of scope** on shared listeners because any label naming a
+route, repository, tenant, or principal would become an existence oracle.
+
+## Alert rules (`ops/metrics/alerts.yml`)
+
+| Alert | Severity | Condition | Duration |
+| --- | --- | --- | --- |
+| `FrankenGitDataVolumeLowSpace` | `warning` | `10% <= free / total < 20%` | `5m` |
+| `FrankenGitDataVolumeCriticalSpace` | `critical` | `free / total < 10%` | `2m` |
+| `FrankenGitHighRefusalRate` | `warning` | `sum by (cause) (rate(frankengit_http_refusals_total[5m])) > 0.5` | `5m` |
+| `FrankenGitImportFailed` | `critical` | `frankengit_imports_total{outcome="failed"} > 0` or `increase(...[15m]) > 0` | `0m` |
+| `FrankenGitBackupStale` | `critical` | `frankengit_backup_latest_age_seconds > 93600` (26 h) or `frankengit_backup_receipt_present == 0` | `5m` |
+| `FrankenGitListenerDown` | `critical` | `up{job="frankengit"} == 0` | `1m` |
+
+Validate and unit-test alert rules locally with Prometheus `promtool`:
+
+```bash
+promtool check rules ops/metrics/alerts.yml
+promtool test rules ops/metrics/alerts_test.yml
+```
+
+## External status probes (`scripts/ops/status_probe.py`)
+
+Run from outside the host against a dedicated probe repository:
+
+```bash
+python3 scripts/ops/status_probe.py \
+  --repo-url https://git.example.com/22222222222222222222222222222222.git \
+  --ui-url https://git.example.com/ui/ \
+  --metrics-url https://git.example.com/metrics \
+  --token-file /etc/frankengit/probe-token
+```
+
+Each probe (`git_clone_push`, `ui_shell`, `metrics_health`, and `import_queue`)
+emits one NDJSON line carrying `sha`, `metric_family`, `injected_failure`,
+`alert`, `probe`, `peer_class`, `outcome`, `refusal_cause`, and `elapsed_ms`.
+Exits `0` when every configured probe succeeds and `1` otherwise.
+
+## Licence
+
+FrankenGit is licensed under `LicenseRef-MIT-OpenAI-Anthropic-Rider` (the MIT
+licence plus the OpenAI/Anthropic rider; not OSI-approved open source — see
+[`docs/LICENSING_DECISION.md`](LICENSING_DECISION.md)).

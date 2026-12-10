@@ -1,0 +1,174 @@
+# Prometheus unit tests for ops/metrics/alerts.yml (frankengit-epic-zy8q.66).
+# Every injected failure is paired with a healthy run that fires zero alerts.
+# Run with: promtool test rules ops/metrics/alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Data volume free space: warning (<20%), critical (<10%), and paired healthy (>=20%)
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_data_volume_total_bytes'
+        values: '1000+0x15'
+      - series: 'frankengit_data_volume_free_bytes'
+        values: '150+0x15'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FrankenGitDataVolumeLowSpace
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: storage
+            exp_annotations:
+              summary: "FrankenGit data volume free space below 20%"
+              description: "Available bytes on the FrankenGit data volume fell below 20% of volume capacity."
+      - eval_time: 6m
+        alertname: FrankenGitDataVolumeCriticalSpace
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_data_volume_total_bytes'
+        values: '1000+0x15'
+      - series: 'frankengit_data_volume_free_bytes'
+        values: '50+0x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: FrankenGitDataVolumeCriticalSpace
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: storage
+            exp_annotations:
+              summary: "FrankenGit data volume free space below 10%"
+              description: "Available bytes on the FrankenGit data volume fell below 10% of volume capacity."
+      - eval_time: 4m
+        alertname: FrankenGitDataVolumeLowSpace
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_data_volume_total_bytes'
+        values: '1000+0x15'
+      - series: 'frankengit_data_volume_free_bytes'
+        values: '650+0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FrankenGitDataVolumeLowSpace
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FrankenGitDataVolumeCriticalSpace
+        exp_alerts: []
+
+  # 2. Refusal rate by typed cause: elevated (>0.5/s) vs paired healthy (<0.5/s)
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_http_refusals_total{cause="unauthorized"}'
+        values: '0+60x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FrankenGitHighRefusalRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: http
+              cause: unauthorized
+            exp_annotations:
+              summary: "FrankenGit HTTP refusal rate elevated for cause unauthorized"
+              description: "Typed HTTP refusals for cause=unauthorized exceeded 0.5 requests/second over 5 minutes."
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_http_refusals_total{cause="unauthorized"}'
+        values: '0+5x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FrankenGitHighRefusalRate
+        exp_alerts: []
+
+  # 3. Failed import receipt vs paired healthy imports (failed=0)
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_imports_total{outcome="ok"}'
+        values: '3+0x10'
+      - series: 'frankengit_imports_total{outcome="failed"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FrankenGitImportFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: import
+              outcome: failed
+            exp_annotations:
+              summary: "FrankenGit observed a failed import receipt"
+              description: "One or more fg import receipts reported outcome=failed."
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_imports_total{outcome="ok"}'
+        values: '5+0x10'
+      - series: 'frankengit_imports_total{outcome="failed"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FrankenGitImportFailed
+        exp_alerts: []
+
+  # 4. Stale backup (>26h = 93600s) + missing backup vs paired fresh backup (<26h)
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_receipt_present'
+        values: '1+0x10'
+      - series: 'frankengit_backup_latest_age_seconds'
+        values: '97200+60x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FrankenGitBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: backup
+            exp_annotations:
+              summary: "FrankenGit backup receipt is missing or older than 26 hours"
+              description: "Latest backup receipt age exceeded 93600 seconds (26 hours) or no valid backup receipt was observed."
+
+  - interval: 1m
+    input_series:
+      - series: 'frankengit_backup_receipt_present'
+        values: '1+0x10'
+      - series: 'frankengit_backup_latest_age_seconds'
+        values: '1800+60x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FrankenGitBackupStale
+        exp_alerts: []
+
+  # 5. Listener down (up==0) vs paired healthy listener (up==1)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="frankengit"}'
+        values: '0+0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FrankenGitListenerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: listener
+              job: frankengit
+            exp_annotations:
+              summary: "FrankenGit HTTP metrics scrape target is down"
+              description: "Prometheus could not scrape the FrankenGit listener for at least 1 minute."
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="frankengit"}'
+        values: '1+0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FrankenGitListenerDown
+        exp_alerts: []

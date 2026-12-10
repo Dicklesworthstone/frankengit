@@ -12,7 +12,8 @@ use fgit_crypto::sha256_digest;
 use fgit_node::index_maintenance::{IndexKind, MaintenanceConfig, MaintenanceGroup};
 use fgit_node::{
     AuthorityRetryPolicy, GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits,
-    GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
+    GitDaemonServerReceipt, GitDaemonSessionTimeout, HttpMetricsConfig, HttpTrustedOrigin,
+    NodeConfig, OneNode,
 };
 use fgit_types::{
     GitHashAlgorithm, PrincipalId, RefName, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -44,6 +45,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
    [--index-symbol-state-dir <private-directory>]
@@ -282,6 +284,10 @@ terminator in front of this listener.
 support entitlement file exposed at GET /api/v1/installation/entitlement to
 authenticated readers; an absent, malformed, or expired file never prevents
 startup or modifies serving behaviour (see docs/ENTITLEMENT_FILE.md).
+--metrics-address <numeric-loopback-address> binds a dedicated loopback /metrics
+Prometheus exposition listener (GET /metrics is also served on the main listener
+behind operator bearer credentials). --import-receipts-dir and --backup-receipt-file
+configure optional off-path background receipt sampling (see docs/METRICS.md).
 Stock Git pushes obtain a discovery-scoped retry URL. Native metadata mutations
 need a client-selected Idempotency-Key; reuse it only for the identical command.
 Rotation to a new token for the same principal preserves its retry identity.
@@ -544,6 +550,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--authority-retry-policy"
                     | "--trusted-origin"
                     | "--entitlement-file"
+                    | "--metrics-address"
+                    | "--import-receipts-dir"
+                    | "--backup-receipt-file"
                     | "--index-state-dir"
                     | "--index-symbol-state-dir"
                     | "--index-state"
@@ -916,6 +925,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(validate_entitlement_file_path(path)?);
     }
+    if let Some(metrics_cfg) = parse_http_metrics_config(&flags)? {
+        config = config.with_http_metrics(metrics_cfg);
+    }
     if let Some(incarnation) = flags.get("--expected-incarnation") {
         config = config.with_expected_repository_incarnation(
             RepositoryIncarnationId::from_hex(incarnation)
@@ -953,6 +965,55 @@ pub(super) fn validate_entitlement_file_path(value: &str) -> Result<PathBuf, Str
         );
     }
     Ok(PathBuf::from(value))
+}
+
+pub(super) fn parse_http_metrics_config(
+    flags: &BTreeMap<&str, &str>,
+) -> Result<Option<HttpMetricsConfig>, String> {
+    let listen_address = if let Some(raw) = flags.get("--metrics-address") {
+        let addr = raw
+            .parse::<SocketAddr>()
+            .map_err(|_| "--metrics-address requires a numeric IP:port loopback address")?;
+        if !addr.ip().is_loopback() {
+            return Err("serve-http refuses non-loopback metrics listeners".into());
+        }
+        Some(addr)
+    } else {
+        None
+    };
+    let import_receipts_dir = if let Some(raw) = flags.get("--import-receipts-dir") {
+        if raw.is_empty() || raw.len() > 4096 || raw.as_bytes().contains(&0) {
+            return Err(
+                "--import-receipts-dir must be a non-empty, non-NUL path of at most 4096 bytes"
+                    .into(),
+            );
+        }
+        Some(PathBuf::from(raw))
+    } else {
+        None
+    };
+    let backup_receipt_path = if let Some(raw) = flags.get("--backup-receipt-file") {
+        if raw.is_empty() || raw.len() > 4096 || raw.as_bytes().contains(&0) {
+            return Err(
+                "--backup-receipt-file must be a non-empty, non-NUL path of at most 4096 bytes"
+                    .into(),
+            );
+        }
+        Some(PathBuf::from(raw))
+    } else {
+        None
+    };
+    if listen_address.is_none() && import_receipts_dir.is_none() && backup_receipt_path.is_none() {
+        return Ok(None);
+    }
+    let bound_address = listen_address.map(|_| std::sync::Arc::new(std::sync::Mutex::new(None)));
+    Ok(Some(HttpMetricsConfig {
+        listen_address,
+        import_receipts_dir,
+        backup_receipt_path,
+        bound_address,
+        ..HttpMetricsConfig::default()
+    }))
 }
 
 fn parse_authority_retry_policy(value: &str) -> Result<AuthorityRetryPolicy, String> {
@@ -1060,6 +1121,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     let lfs_enabled = options.config.http_lfs_root().is_some();
     let lfs_payloads_required = options.config.receive_lfs_root().is_some();
     let artifacts_enabled = options.config.workflow_artifact_root().is_some();
+    let metrics_bound = options.config.http_metrics().bound_address.clone();
     #[cfg(target_os = "linux")]
     let workflow_enabled = options.workflow_service.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -1118,8 +1180,21 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         };
         let control = stop.as_ref().map(stop_file::StopControl::new);
         let report_ready = || -> io::Result<()> {
+            let metrics_field = metrics_bound
+                .as_ref()
+                .and_then(|slot| {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .map_or_else(String::new, |bound| {
+                    format!(
+                        ",\"metrics_url\":{}",
+                        quote(&format!("http://{bound}/metrics"))
+                    )
+                });
             let mut output = io::stdout().lock();
-            writeln!(output, "{{\"type\":\"smart_http_listening\",\"schema_version\":1,\"url\":{},\"receive_enabled\":{},\"issues_enabled\":{},\"discussions_enabled\":{},\"outcomes_enabled\":{},\"pulls_enabled\":{},\"source_enabled\":{},\"protection_enabled\":{},\"queues_enabled\":{},\"queue_landings_enabled\":{},\"lfs_enabled\":{},\"lfs_payloads_required\":{lfs_payloads_required},\"artifacts_enabled\":{},\"workflow_enabled\":{},\"repository_incarnation\":{},\"credential_mode\":{},\"lifetime\":{}}}",
+            writeln!(output, "{{\"type\":\"smart_http_listening\",\"schema_version\":1,\"url\":{},\"receive_enabled\":{},\"issues_enabled\":{},\"discussions_enabled\":{},\"outcomes_enabled\":{},\"pulls_enabled\":{},\"source_enabled\":{},\"protection_enabled\":{},\"queues_enabled\":{},\"queue_landings_enabled\":{},\"lfs_enabled\":{},\"lfs_payloads_required\":{lfs_payloads_required},\"artifacts_enabled\":{},\"workflow_enabled\":{},\"repository_incarnation\":{},\"credential_mode\":{},\"lifetime\":{}{metrics_field}}}",
             quote(&url), options.allow_receive, options.allow_issues, options.allow_discussions, options.allow_outcomes, options.allow_pulls,
             options.allow_source, options.allow_protection, options.allow_queues, options.allow_queue_landings, lfs_enabled, artifacts_enabled, workflow_enabled, quote(&node.repository_incarnation_id().to_string()), quote(mode), quote(if stop.is_some() { "continuous" } else { "bounded" }))
             .and_then(|()| output.flush())
@@ -2143,6 +2218,48 @@ mod tests {
         // Duplicate flag is refused.
         args.extend(["--entitlement-file".into(), "/tmp/second.json".into()]);
         assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn metrics_options_accept_loopback_and_refuse_non_loopback_address() {
+        assert_eq!(
+            parse(&arguments())
+                .unwrap()
+                .config
+                .http_metrics()
+                .listen_address,
+            None
+        );
+        let mut args = arguments();
+        args.extend([
+            "--metrics-address".into(),
+            "127.0.0.1:0".into(),
+            "--import-receipts-dir".into(),
+            "/tmp/imports".into(),
+            "--backup-receipt-file".into(),
+            "/tmp/backup.json".into(),
+        ]);
+        let parsed = parse(&args).unwrap();
+        assert_eq!(
+            parsed.config.http_metrics().listen_address,
+            Some("127.0.0.1:0".parse().unwrap())
+        );
+        assert_eq!(
+            parsed.config.http_metrics().import_receipts_dir.as_deref(),
+            Some(Path::new("/tmp/imports"))
+        );
+        assert_eq!(
+            parsed.config.http_metrics().backup_receipt_path.as_deref(),
+            Some(Path::new("/tmp/backup.json"))
+        );
+
+        let mut non_loopback = arguments();
+        non_loopback.extend(["--metrics-address".into(), "0.0.0.0:9100".into()]);
+        assert!(parse(&non_loopback).is_err());
+
+        let mut public_ip = arguments();
+        public_ip.extend(["--metrics-address".into(), "10.0.0.5:9100".into()]);
+        assert!(parse(&public_ip).is_err());
     }
     #[test]
     fn duplicate_flags_cannot_change_the_security_profile() {

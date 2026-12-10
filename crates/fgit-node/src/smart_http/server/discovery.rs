@@ -233,7 +233,7 @@ fn collect(
     )
 }
 
-fn authenticate_routes<'a>(
+pub(super) fn authenticate_routes<'a>(
     ingress: &'a Profile,
     routes: Option<&'a Profiles>,
     authorization: Option<&str>,

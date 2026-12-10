@@ -1,0 +1,78 @@
+# Prometheus alert rules for FrankenGit single-node HTTP service (frankengit-epic-zy8q.66).
+# Validate with:
+#   promtool check rules ops/metrics/alerts.yml
+#   promtool test rules ops/metrics/alerts_test.yml
+groups:
+  - name: frankengit_single_node_alerts
+    interval: 30s
+    rules:
+      - alert: FrankenGitDataVolumeLowSpace
+        expr: |
+          frankengit_data_volume_total_bytes > 0
+          and (frankengit_data_volume_free_bytes / frankengit_data_volume_total_bytes) < 0.20
+          and (frankengit_data_volume_free_bytes / frankengit_data_volume_total_bytes) >= 0.10
+        for: 5m
+        labels:
+          severity: warning
+          component: storage
+        annotations:
+          summary: "FrankenGit data volume free space below 20%"
+          description: "Available bytes on the FrankenGit data volume fell below 20% of volume capacity."
+
+      - alert: FrankenGitDataVolumeCriticalSpace
+        expr: |
+          frankengit_data_volume_total_bytes > 0
+          and (frankengit_data_volume_free_bytes / frankengit_data_volume_total_bytes) < 0.10
+        for: 2m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "FrankenGit data volume free space below 10%"
+          description: "Available bytes on the FrankenGit data volume fell below 10% of volume capacity."
+
+      - alert: FrankenGitHighRefusalRate
+        expr: |
+          sum by (cause) (rate(frankengit_http_refusals_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          component: http
+        annotations:
+          summary: "FrankenGit HTTP refusal rate elevated for cause {{ $labels.cause }}"
+          description: "Typed HTTP refusals for cause={{ $labels.cause }} exceeded 0.5 requests/second over 5 minutes."
+
+      - alert: FrankenGitImportFailed
+        expr: |
+          frankengit_imports_total{outcome="failed"} > 0
+          or increase(frankengit_imports_total{outcome="failed"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: import
+        annotations:
+          summary: "FrankenGit observed a failed import receipt"
+          description: "One or more fg import receipts reported outcome=failed."
+
+      - alert: FrankenGitBackupStale
+        expr: |
+          (frankengit_backup_receipt_present == 1 and frankengit_backup_latest_age_seconds > 93600)
+          or frankengit_backup_receipt_present == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: backup
+        annotations:
+          summary: "FrankenGit backup receipt is missing or older than 26 hours"
+          description: "Latest backup receipt age exceeded 93600 seconds (26 hours) or no valid backup receipt was observed."
+
+      - alert: FrankenGitListenerDown
+        expr: |
+          up{job="frankengit"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: listener
+        annotations:
+          summary: "FrankenGit HTTP metrics scrape target is down"
+          description: "Prometheus could not scrape the FrankenGit listener for at least 1 minute."

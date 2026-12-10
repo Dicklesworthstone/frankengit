@@ -1,0 +1,437 @@
+use super::*;
+
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::Barrier;
+
+use fgit_crypto::sha256_digest;
+use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_wire::smart_http::{HttpLimits, head};
+
+use super::super::credentials::{Binding, CredentialSource};
+use super::super::{RepositoryHttpService, RepositoryHttpServices, serve_connection_with_routes};
+use crate::node_lanes::NodeLanes;
+use crate::{NodeConfig, PushQuota, WriterGate};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fg-http-metrics-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write_private(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.0.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_profile(
+    scratch: &Scratch,
+    route: &str,
+    token: &str,
+    scopes: &str,
+    metrics: Arc<MetricsRegistry>,
+) -> (Profile, TenantId, RepositoryId, PrincipalId) {
+    let tenant = TenantId::from_bytes([0x11; 16]);
+    let repository = RepositoryId::from_bytes([0x22; 16]);
+    let incarnation = RepositoryIncarnationId::from_bytes([0x33; 16]);
+    let principal = PrincipalId::from_bytes([0x44; 16]);
+    let binding = Binding {
+        tenant,
+        repository,
+        incarnation,
+    };
+    let digest: String = sha256_digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let creds_path = scratch.write_private(
+        "credentials",
+        &format!(
+            "frankengit-http-credentials-v1 {tenant} {repository} {incarnation}\n{digest} {principal} {scopes}\n"
+        ),
+    );
+    let root = scratch.0.join("storage-root");
+    fs::create_dir_all(&root).unwrap();
+    let config =
+        NodeConfig::new(root, tenant, repository).with_expected_repository_incarnation(incarnation);
+    let writers = Arc::new(WriterGate::with_wait_histogram(
+        1,
+        metrics.writer_wait_histogram(),
+    ));
+    let profile = Profile {
+        nodes: Arc::new(NodeLanes::new(config.clone(), 0, "metrics test")),
+        config,
+        route: route.as_bytes().to_vec(),
+        credentials: CredentialSource::File {
+            path: creds_path,
+            binding,
+        },
+        services: RepositoryHttpServices::NONE.with(RepositoryHttpService::Source, true),
+        #[cfg(unix)]
+        lfs: None,
+        http: HttpLimits::default(),
+        maximum_response_bytes: 128 * 1024,
+        timeout: GitDaemonSessionTimeout::DEFAULT,
+        quota: Arc::new(PushQuota::default()),
+        outcome_quota: Arc::new(PushQuota::default()),
+        source_quota: Arc::new(PushQuota::default()),
+        writers,
+    };
+    (profile, tenant, repository, principal)
+}
+
+#[test]
+fn prometheus_encoder_escapes_help_and_labels_and_formats_micros_without_floats() {
+    let mut enc = PrometheusEncoder::new();
+    enc.help("test_metric", "line1\nwith\\slash");
+    enc.metric_type("test_metric", "counter");
+    enc.sample_u64("test_metric", &[("k", "a\"b\\c\nd")], 42);
+    enc.sample_micros_as_seconds("test_dur_seconds", &[], 1_005_007);
+    enc.sample_micros_as_seconds("test_dur_seconds", &[], 250);
+    let rendered = enc.finish();
+    assert!(rendered.contains("# HELP test_metric line1\\nwith\\\\slash\n"));
+    assert!(rendered.contains("# TYPE test_metric counter\n"));
+    assert!(rendered.contains("test_metric{k=\"a\\\"b\\\\c\\nd\"} 42\n"));
+    assert!(rendered.contains("test_dur_seconds 1.005007\n"));
+    assert!(rendered.contains("test_dur_seconds 0.000250\n"));
+}
+
+#[test]
+fn closed_label_enumerations_and_exhaustive_status_to_refusal_cause_mapping() {
+    assert_eq!(ServiceClass::ALL.len(), 10);
+    assert_eq!(RequestOutcome::ALL.len(), 2);
+    assert_eq!(RefusalCause::ALL.len(), 16);
+    assert_eq!(StorageComponent::ALL.len(), 4);
+    assert_eq!(ImportOutcome::ALL.len(), 2);
+
+    // Every non-2xx Status maps to a unique closed RefusalCause label.
+    let mut seen = BTreeSet::new();
+    for status in [
+        Status::BadRequest,
+        Status::Unauthorized,
+        Status::Forbidden,
+        Status::NotFound,
+        Status::Conflict,
+        Status::Precondition,
+        Status::TooLarge,
+        Status::HeaderTooLarge,
+        Status::MediaType,
+        Status::RangeNotSatisfiable,
+        Status::Method,
+        Status::Expectation,
+        Status::Timeout,
+        Status::RateLimited,
+        Status::Unavailable,
+        Status::CrossSite,
+    ] {
+        let cause = RefusalCause::from_status(status).expect("non-2xx status must map");
+        assert!(
+            seen.insert(cause.as_label()),
+            "duplicate cause label for {status:?}"
+        );
+    }
+    assert_eq!(seen.len(), RefusalCause::ALL.len());
+    for ok_status in [Status::Success, Status::NoContent, Status::PartialContent] {
+        assert_eq!(RefusalCause::from_status(ok_status), None);
+    }
+}
+
+#[test]
+fn metrics_access_control_refuses_unauth_non_loopback_permits_operator_and_loopback_and_discloses_nothing()
+ {
+    let scratch = Scratch::new();
+    let token = "a".repeat(64);
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (profile, tenant, repo, principal) = test_profile(
+        &scratch,
+        "/secret-org/secret-repo.git",
+        &token,
+        "read,receive",
+        Arc::clone(&metrics),
+    );
+    let routes = Profiles::Single(profile);
+    let deadline = GitDaemonSessionDeadline::new(
+        GitDaemonSessionTimeout::DEFAULT,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+
+    // Helper invoking serve_metrics_request with explicit peer IP and loopback policy.
+    let call = |raw: &[u8], peer: IpAddr, allow_loopback: bool| -> (Result<(), Status>, String) {
+        let parsed = head::parse(raw, HttpLimits::default()).unwrap().unwrap();
+        let mut out = Vec::new();
+        let ctx = MetricsRequestContext {
+            ingress: routes.first(),
+            routes: Some(&routes),
+            metrics: &metrics,
+            peer_ip: Some(peer),
+            allow_loopback_unauth: allow_loopback,
+        };
+        let res = serve_metrics_request(
+            &ctx,
+            &parsed,
+            &raw[..parsed.consumed],
+            &raw[parsed.consumed..],
+            &mut out,
+            &deadline,
+        );
+        (res, String::from_utf8(out).unwrap())
+    };
+
+    let unauth_req = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let auth_req = format!(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    let non_loopback = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    // 1. Non-loopback unauthenticated read is refused (401), even when loopback unauth is enabled.
+    let (res, resp) = call(unauth_req, non_loopback, true);
+    assert_eq!(res, Err(Status::Unauthorized));
+    assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+    assert!(resp.contains("WWW-Authenticate: Bearer realm=\"frankengit\""));
+    assert!(!resp.contains("frankengit_http_requests_total"));
+
+    // 2. Main listener unauthenticated read from loopback is ALSO refused (allow_loopback=false).
+    let (res, resp) = call(unauth_req, loopback, false);
+    assert_eq!(res, Err(Status::Unauthorized));
+    assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+
+    // 3. Permitted twin A: loopback read on dedicated loopback listener (allow_loopback=true).
+    let (res, loopback_resp) = call(unauth_req, loopback, true);
+    assert_eq!(res, Ok(()));
+    assert!(
+        loopback_resp.starts_with("HTTP/1.1 200 "),
+        "{loopback_resp}"
+    );
+    assert!(loopback_resp.contains("text/plain; version=0.0.4; charset=utf-8"));
+    assert!(loopback_resp.contains("frankengit_http_refusals_total{cause=\"unauthorized\"} 2\n"));
+
+    // 4. Permitted twin B: authenticated operator bearer read from non-loopback peer.
+    let (res, operator_resp) = call(auth_req.as_bytes(), non_loopback, false);
+    assert_eq!(res, Ok(()));
+    assert!(
+        operator_resp.starts_with("HTTP/1.1 200 "),
+        "{operator_resp}"
+    );
+    assert!(operator_resp.contains("frankengit_process_uptime_seconds "));
+    assert!(operator_resp.contains("frankengit_build_info{build_sha="));
+
+    // 5. Privacy non-disclosure scan: zero repository/tenant/principal/token leaks!
+    for forbidden in [
+        "secret-org",
+        "secret-repo",
+        &tenant.to_string(),
+        &repo.to_string(),
+        &principal.to_string(),
+        &token,
+    ] {
+        assert!(
+            !operator_resp.contains(forbidden) && !loopback_resp.contains(forbidden),
+            "exposition leaked sensitive identifier {forbidden}"
+        );
+    }
+    routes.close().unwrap();
+}
+
+#[test]
+fn off_path_sampler_collects_storage_volume_imports_and_backup_age() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("repo-root");
+    fs::create_dir_all(root.join("objects")).unwrap();
+    fs::create_dir_all(root.join("indexes")).unwrap();
+    fs::write(root.join("authority.fsqlite"), vec![1_u8; 1024]).unwrap();
+    fs::write(root.join("objects/pack-001.pack"), vec![2_u8; 2048]).unwrap();
+    fs::write(root.join("indexes/lexical.idx"), vec![3_u8; 512]).unwrap();
+    fs::write(root.join("misc.meta"), vec![4_u8; 128]).unwrap();
+
+    let imports_dir = scratch.0.join("imports");
+    fs::create_dir_all(&imports_dir).unwrap();
+    fs::write(
+        imports_dir.join("imp1.json"),
+        "{\"type\":\"git_bundle_import\",\"outcome\":\"ok\"}",
+    )
+    .unwrap();
+    fs::write(
+        imports_dir.join("imp2.json"),
+        "{\"type\":\"git_bundle_import\",\"outcome\":\"failed\"}",
+    )
+    .unwrap();
+
+    let backup_file = scratch.0.join("latest-backup.json");
+    let now = 1_800_100_000_u64;
+    fs::write(
+        &backup_file,
+        format!("{{\"created_at_unix\":{}}}", now - 97_200),
+    )
+    .unwrap();
+
+    let cfg = HttpMetricsConfig {
+        listen_address: None,
+        import_receipts_dir: Some(imports_dir),
+        backup_receipt_path: Some(backup_file),
+        sample_interval: Duration::from_secs(30),
+        bound_address: None,
+    };
+    let sample = collect_storage_sample(&[root], &cfg, now);
+    assert!(!sample.had_error);
+    assert_eq!(sample.authority_bytes, 1024);
+    assert_eq!(sample.objects_bytes, 2048);
+    assert_eq!(sample.indexes_bytes, 512);
+    assert_eq!(sample.other_bytes, 128);
+    #[cfg(unix)]
+    assert!(sample.volume_total_bytes > 0);
+    assert_eq!(sample.imports_ok, 1);
+    assert_eq!(sample.imports_failed, 1);
+    assert!(sample.backup_present);
+    assert_eq!(sample.backup_latest_age_secs, 97_200);
+}
+
+#[test]
+fn blocked_storage_sampler_adds_no_latency_or_blocking_to_http_requests() {
+    // Acceptance Criterion 4: serve real HTTP requests while storage/disk
+    // sampling is completely blocked on a barrier; requests finish immediately
+    // with zero dependency on the sampler thread.
+    let scratch = Scratch::new();
+    let token = "a".repeat(64);
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (profile, _, _, _) = test_profile(
+        &scratch,
+        "/tenant/repo.git",
+        &token,
+        "read",
+        Arc::clone(&metrics),
+    );
+    let root = profile.config.storage_root.clone();
+    let routes = Arc::new(Profiles::Single(profile));
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    let called = Arc::new(AtomicBool::new(false));
+    let called_hook = Arc::clone(&called);
+
+    let mut sampler = MetricsSampler::start_with_hook(
+        Arc::clone(&metrics),
+        vec![root],
+        HttpMetricsConfig {
+            sample_interval: Duration::from_millis(50),
+            ..HttpMetricsConfig::default()
+        },
+        Some(Arc::new(move || {
+            if !called_hook.swap(true, Ordering::SeqCst) {
+                entered_hook.wait();
+                release_hook.wait();
+            }
+        })),
+    );
+
+    // Wait until the background sampler thread is provably blocked inside sampling.
+    entered.wait();
+
+    let started = Instant::now();
+    let req_bytes = format!(
+        "GET /api/v1/repositories HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    let deadline = GitDaemonSessionDeadline::new(
+        GitDaemonSessionTimeout::DEFAULT,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+    for _ in 0..20 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes_ref = Arc::clone(&routes);
+        let d = deadline.clone();
+        let response = std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_connection_with_routes(stream, d, routes_ref.first(), Some(&routes_ref))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(req_bytes.as_bytes()).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut body = String::new();
+            client.read_to_string(&mut body).unwrap();
+            assert!(server.join().unwrap());
+            body
+        });
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "20 HTTP requests while sampler was blocked took too long: {elapsed:?}"
+    );
+
+    // Release the blocked sampler and verify clean shutdown.
+    release.wait();
+    sampler.stop_and_join();
+    assert!(metrics.sampled.samples_total.load(Ordering::Relaxed) >= 1);
+    routes.close().unwrap();
+}
+
+#[test]
+fn writer_gate_wait_histogram_records_real_contention_wait_time() {
+    let metrics = Arc::new(MetricsRegistry::new());
+    let gate = Arc::new(WriterGate::with_wait_histogram(
+        1,
+        metrics.writer_wait_histogram(),
+    ));
+    let deadline = GitDaemonSessionDeadline::new(
+        GitDaemonSessionTimeout::DEFAULT,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+    let first = gate.acquire(&deadline).unwrap();
+    let gate_bg = Arc::clone(&gate);
+    let d_bg = deadline.clone();
+    let waiter = thread::spawn(move || {
+        let _second = gate_bg.acquire(&d_bg).unwrap();
+    });
+    thread::sleep(Duration::from_millis(15));
+    drop(first);
+    waiter.join().unwrap();
+
+    let rendered = metrics.render_prometheus(3, 7);
+    assert!(
+        rendered.contains("frankengit_writer_gate_wait_seconds_count 2\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("frankengit_pack_cache_hits_total 3\n"));
+    assert!(rendered.contains("frankengit_pack_cache_misses_total 7\n"));
+    let (_, count, sum_micros) = metrics.writer_wait.snapshot();
+    assert_eq!(count, 2);
+    assert!(
+        sum_micros >= 10_000,
+        "expected >=10ms contention wait, got {sum_micros}us"
+    );
+}
