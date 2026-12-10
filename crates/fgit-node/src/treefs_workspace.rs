@@ -372,6 +372,13 @@ impl OneNode {
         capability
             .authorize_root(now)
             .map_err(|e| NodeWorkspaceRefusal::Manifest(SparseRefusal::Capability(e)))?;
+        if let PackContextCheckpoint::Stopped { budget_exhaustion } =
+            checkpoint_pack_context(request.authority())
+        {
+            return Err(NodeWorkspaceRefusal::Cancelled {
+                exhaustion: budget_exhaustion,
+            });
+        }
         let selected = self
             .materialize_admission_in(request)
             .await
