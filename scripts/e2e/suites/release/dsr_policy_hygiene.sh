@@ -79,11 +79,14 @@ dwp_copy_tree() {
   local dir
   for dir in crates registries docs ops scripts proofs tests; do
     if [[ -d "$DWP_REPO/$dir" ]]; then
-      cp -al "$DWP_REPO/$dir" "$root/$dir" 2>/dev/null || cp -a "$DWP_REPO/$dir" "$root/$dir"
+      # Copy into the parent in both branches: across filesystems cp -al
+      # creates "$root/$dir" before failing (EXDEV), and a fallback aimed at
+      # "$root/$dir" would then nest the tree as "$root/$dir/$dir".
+      cp -al "$DWP_REPO/$dir" "$root/" 2>/dev/null || cp -a "$DWP_REPO/$dir" "$root/"
     fi
   done
-  cp -al "$DWP_REPO/tools/registry-check" "$root/tools/registry-check" 2>/dev/null \
-    || cp -a "$DWP_REPO/tools/registry-check" "$root/tools/registry-check"
+  cp -al "$DWP_REPO/tools/registry-check" "$root/tools/" 2>/dev/null \
+    || cp -a "$DWP_REPO/tools/registry-check" "$root/tools/"
   if [[ -d "$DWP_REPO/.github/ISSUE_TEMPLATE" ]]; then
     cp -a "$DWP_REPO/.github/ISSUE_TEMPLATE" "$root/.github/ISSUE_TEMPLATE"
   fi
