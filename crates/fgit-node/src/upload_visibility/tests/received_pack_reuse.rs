@@ -681,22 +681,100 @@ fn a_conflict_after_native_validation_prevents_cache_publication_and_latches_fai
 }
 
 #[test]
-fn a_fresh_process_configuration_rebuilds_instead_of_trusting_stale_cache_state() {
+fn a_fresh_process_configuration_reuses_valid_cold_cache_and_rebuilds_when_corrupt() {
     let ReceivedFixture {
-        scratch, node, tip, ..
+        scratch,
+        node,
+        pack,
+        tip,
+        ..
     } = received_fixture(GitHashAlgorithm::Sha1, ExtraObject::None);
     node.shutdown().unwrap();
-    let config = NodeConfig::new(
-        scratch.0.clone(),
-        TenantId::from_bytes([0x62; 16]),
-        RepositoryId::from_bytes([0x63; 16]),
-    )
-    .with_object_format(GitHashAlgorithm::Sha1)
-    .with_received_pack_cache_bytes(0);
-    let node = OneNode::open_existing(config).unwrap();
+
+    let open_fresh = |storage: PathBuf| {
+        let config = NodeConfig::new(
+            storage,
+            TenantId::from_bytes([0x62; 16]),
+            RepositoryId::from_bytes([0x63; 16]),
+        )
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_received_pack_cache_bytes(2 * 1024 * 1024);
+        let mut reopened = OneNode::open_existing(config).unwrap();
+        let selected = reopened
+            .runtime()
+            .block_on(reopened.authenticate_authority_head())
+            .unwrap();
+        reopened
+            .bring_into_service(selected.receipt().generation())
+            .unwrap();
+        reopened
+    };
+
+    // A fresh process with the cache enabled reuses a valid persisted entry.
+    let node = open_fresh(scratch.0.clone());
     assert_eq!(node.received_pack_cache().retained_entries(), 0);
     let (head, selection) = prepare(&node, tip, true, |_| {}).unwrap();
     let payload = materialize(&node, &head, &selection);
+    #[cfg(unix)]
+    {
+        assert!(payload.receipt().received().is_some());
+        assert!(payload.receipt().writer().is_none());
+        assert_eq!(payload.into_bytes().unwrap(), pack);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pack;
+        assert!(payload.receipt().received().is_none());
+        assert_eq!(payload.receipt().writer().unwrap().object_count, 6);
+    }
+    node.shutdown().unwrap();
+
+    // Corrupting the persisted cold-cache slot forces a fresh process with the
+    // cache STILL enabled to refuse the stale/damaged slot and rebuild from
+    // canonical native objects.
+    let cache_root = scratch.0.join("received-pack-cache").join("v1");
+    let mut corrupted = 0_usize;
+    if let Ok(namespaces) = std::fs::read_dir(&cache_root) {
+        for namespace in namespaces.flatten() {
+            if let Ok(entries) = std::fs::read_dir(namespace.path()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("slot-") && name.ends_with(".rpack"))
+                    {
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        *bytes.last_mut().unwrap() ^= 1;
+                        std::fs::write(&path, bytes).unwrap();
+                        corrupted += 1;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    assert!(
+        corrupted >= 1,
+        "expected at least one persisted cold-cache slot to tamper"
+    );
+
+    let node = open_fresh(scratch.0.clone());
+    assert_eq!(node.received_pack_cache().retained_entries(), 0);
+    let (head, selection) = prepare(&node, tip, true, |_| {}).unwrap();
+    assert_eq!(
+        node.received_pack_cache().retained_entries(),
+        0,
+        "corrupt cold-cache slot must be refused during preparation"
+    );
+    let payload = materialize(&node, &head, &selection);
     assert!(payload.receipt().received().is_none());
     assert_eq!(payload.receipt().writer().unwrap().object_count, 6);
+    selective::assert_exact_selected_bytes(
+        &payload.into_bytes().unwrap(),
+        GitHashAlgorithm::Sha1,
+        &selection,
+        &BTreeMap::new(),
+    );
+    node.shutdown().unwrap();
 }
