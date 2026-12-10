@@ -6240,7 +6240,20 @@ fn find_plane_runtime_in_dependency<'a>(
 ) -> Option<&'a PlaneOnlyRuntimeRule> {
     let lowered = dependency.to_ascii_lowercase();
     rules.iter().find(|rule| {
-        if dependency_pattern_matches(&rule.crate_pattern, &lowered) {
+        let pattern = rule.crate_pattern.to_ascii_lowercase();
+        if dependency_pattern_matches(&pattern, &lowered) {
+            return true;
+        }
+        // Cloudflare's official crates.io Workers SDK crates are named
+        // `worker`, `worker-build`, `worker-sys`, and `worker-macros`. Match
+        // them as Cargo dependency names only (not prose tokens) so normal
+        // comments or identifiers containing "worker" never false-positive.
+        if pattern == "cloudflare-workers"
+            && matches!(
+                lowered.as_str(),
+                "worker" | "worker-build" | "worker-sys" | "worker-macros"
+            )
+        {
             return true;
         }
         plane_runtime_tokens(&rule.crate_pattern)
@@ -6275,37 +6288,79 @@ fn contains_bounded_token(haystack: &str, token: &str) -> bool {
 
 fn strip_toml_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        let mut in_double = false;
-        let mut in_single = false;
-        let mut escaped = false;
-        for ch in line.chars() {
-            if in_double {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut in_multi_double = false;
+    let mut in_multi_single = false;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let rest = &text[index..];
+        let ch = rest.chars().next().expect("valid UTF-8 char");
+        let ch_len = ch.len_utf8();
+        if in_multi_double {
+            if escaped {
                 out.push(ch);
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-            } else if in_single {
-                out.push(ch);
-                if ch == '\'' {
-                    in_single = false;
-                }
-            } else if ch == '#' {
-                break;
+                escaped = false;
+                index += ch_len;
+            } else if rest.starts_with("\"\"\"") {
+                out.push_str("\"\"\"");
+                in_multi_double = false;
+                index += 3;
             } else {
-                if ch == '"' {
-                    in_double = true;
-                } else if ch == '\'' {
-                    in_single = true;
+                if ch == '\\' {
+                    escaped = true;
                 }
                 out.push(ch);
+                index += ch_len;
             }
+        } else if in_multi_single {
+            if rest.starts_with("'''") {
+                out.push_str("'''");
+                in_multi_single = false;
+                index += 3;
+            } else {
+                out.push(ch);
+                index += ch_len;
+            }
+        } else if in_double {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' || ch == '\n' {
+                in_double = false;
+            }
+            index += ch_len;
+        } else if in_single {
+            out.push(ch);
+            if ch == '\'' || ch == '\n' {
+                in_single = false;
+            }
+            index += ch_len;
+        } else if ch == '#' {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+        } else if rest.starts_with("\"\"\"") {
+            out.push_str("\"\"\"");
+            in_multi_double = true;
+            index += 3;
+        } else if rest.starts_with("'''") {
+            out.push_str("'''");
+            in_multi_single = true;
+            index += 3;
+        } else {
+            if ch == '"' {
+                in_double = true;
+            } else if ch == '\'' {
+                in_single = true;
+            }
+            out.push(ch);
+            index += ch_len;
         }
-        out.push('\n');
     }
     out
 }
@@ -9802,10 +9857,33 @@ impl CanonicalBody for EvidenceRecordBody {
             "first-party manifest crates/fgit-runtime/Cargo.toml depends on plane-only runtime `bun` governed by `DEP-267` (`bun`)",
         );
 
-        // Planted negative 2: non-dependency manifest metadata names a plane tool (`wrangler`).
+        // Planted negative 1b: Cloudflare's official crates.io SDK crates
+        // (`worker`, `worker-build`) are also refused under `DEP-266`, while a
+        // multiline TOML string containing `# wrangler` is NOT treated as a
+        // comment.
         fs::write(
             &manifest_path,
-            format!("{original_manifest}\n[package.metadata.plane]\ncli = \"wrangler\"\n"),
+            format!("{original_manifest}\nworker = \"0.4\"\nworker-build = \"0.1\"\n"),
+        )
+        .expect("write cloudflare worker sdk manifest");
+        let mut refused_worker_sdk = Report::new();
+        check_manifests(&workspace.root, &mut refused_worker_sdk);
+        assert_error(
+            &refused_worker_sdk,
+            "first-party manifest crates/fgit-runtime/Cargo.toml depends on plane-only runtime `worker` governed by `DEP-266` (`cloudflare-workers`)",
+        );
+        assert_error(
+            &refused_worker_sdk,
+            "first-party manifest crates/fgit-runtime/Cargo.toml depends on plane-only runtime `worker-build` governed by `DEP-266` (`cloudflare-workers`)",
+        );
+
+        // Planted negative 2: non-dependency manifest metadata names a plane tool (`wrangler`)
+        // including inside a multiline TOML string after `#`.
+        fs::write(
+            &manifest_path,
+            format!(
+                "{original_manifest}\n[package.metadata.plane]\ncli = \"\"\"\n# wrangler\n\"\"\"\n"
+            ),
         )
         .expect("write wrangler metadata manifest");
         let mut refused_meta = Report::new();
@@ -9816,10 +9894,11 @@ impl CanonicalBody for EvidenceRecordBody {
         );
 
         // Near-identical permitted twin: removes plane references while keeping
-        // benign words (`bundle`) and a comment explaining the boundary.
+        // benign words (`bundle`, `worker` in metadata description) and a
+        // comment explaining the boundary.
         fs::write(
             &manifest_path,
-            format!("{original_manifest}\n# bun and cloudflare-workers remain outside fg\n[package.metadata.bundle]\nkind = \"pack\"\n"),
+            format!("{original_manifest}\n# bun and cloudflare-workers remain outside fg\n[package.metadata.bundle]\nkind = \"pack worker\"\n"),
         )
         .expect("write permitted manifest");
         let mut permitted_manifest = Report::new();

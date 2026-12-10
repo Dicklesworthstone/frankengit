@@ -1266,16 +1266,8 @@ impl UploadUnavailable {
     }
 }
 
-fn format_upload_error(
-    operation: Operation,
-    started: bool,
-    error: &NodeSmartHttpRefusal,
-) -> String {
-    let phase = match operation {
-        Operation::Discover(_) => "discovery",
-        Operation::Rpc(_) => "fetch",
-    };
-    let detail: String = error
+fn sanitize_operator_log_detail(detail: &impl std::fmt::Display) -> String {
+    detail
         .to_string()
         .chars()
         .map(|character| {
@@ -1285,7 +1277,19 @@ fn format_upload_error(
                 character
             }
         })
-        .collect();
+        .collect()
+}
+
+fn format_upload_error(
+    operation: Operation,
+    started: bool,
+    error: &NodeSmartHttpRefusal,
+) -> String {
+    let phase = match operation {
+        Operation::Discover(_) => "discovery",
+        Operation::Rpc(_) => "fetch",
+    };
+    let detail = sanitize_operator_log_detail(error);
     if started {
         format!("Smart HTTP upload {phase} ended after starting response: {detail}")
     } else {
@@ -2128,11 +2132,17 @@ fn serve_connection_with_routes(
                     if writer.started {
                         // A verdict on the received commands already reached
                         // the client as per-ref report-status (frankengit-87c7).
-                        eprintln!("Smart HTTP receive refused every command per ref: {error}");
+                        eprintln!(
+                            "Smart HTTP receive refused every command per ref: {}",
+                            sanitize_operator_log_detail(error)
+                        );
                     } else {
                         // The client sees only a status; the operator gets the
                         // typed cause, which separates contention from a fault.
-                        eprintln!("Smart HTTP receive ended without a reported outcome: {error}");
+                        eprintln!(
+                            "Smart HTTP receive ended without a reported outcome: {}",
+                            sanitize_operator_log_detail(error)
+                        );
                     }
                 } else if let Err(error) = &git_result
                     && request.operation.service() == Service::UploadPack

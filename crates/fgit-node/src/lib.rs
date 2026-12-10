@@ -10273,14 +10273,16 @@ impl OneNode {
             return self.pack_materialization_context();
         };
         let Some(remaining) = native.budget().remaining(self.runtime.now()).deadline else {
-            if native.cancel_reason().is_some() {
+            if native.is_cancel_requested() || native.cancel_reason().is_some() {
                 let cancelled = self.pack_materialization_context();
                 cancelled.cancel();
                 return cancelled;
             }
             return self.pack_materialization_context();
         };
-        if !remaining.is_zero() && native.cancel_reason().is_some() {
+        if !remaining.is_zero()
+            && (native.is_cancel_requested() || native.cancel_reason().is_some())
+        {
             let cancelled = self.pack_materialization_context();
             cancelled.cancel();
             return cancelled;
@@ -11294,7 +11296,14 @@ impl OneNode {
                 if stopped {
                     return false;
                 }
-                if request.authority().is_cancel_requested() {
+                if request.authority().is_cancel_requested()
+                    || request
+                        .authority()
+                        .attached_native_cx()
+                        .is_some_and(|native| {
+                            native.is_cancel_requested() || native.cancel_reason().is_some()
+                        })
+                {
                     stopped = true;
                     return false;
                 }
