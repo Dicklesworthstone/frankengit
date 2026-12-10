@@ -10256,6 +10256,50 @@ impl OneNode {
         context
     }
 
+    /// The Transfer context for one request-bounded pack export.
+    ///
+    /// Keeps the Transfer class's poll, cost, and priority floors as the
+    /// liveness backstop while inheriting whatever wall-clock time remains on
+    /// `request`, so `fg --timeout-secs <N> export` runs under the operator's
+    /// command clock rather than the Transfer class's fixed 300 s ceiling, and
+    /// shorter or cancelled request contexts bound pack assembly too.
+    fn pack_materialization_context_for_request(&self, request: &NodeRequestContext) -> FsqliteCx {
+        if request.authority().is_cancel_requested() {
+            let cancelled = self.pack_materialization_context();
+            cancelled.cancel();
+            return cancelled;
+        }
+        let Some(native) = request.authority().attached_native_cx() else {
+            return self.pack_materialization_context();
+        };
+        let Some(remaining) = native.budget().remaining(self.runtime.now()).deadline else {
+            if native.cancel_reason().is_some() {
+                let cancelled = self.pack_materialization_context();
+                cancelled.cancel();
+                return cancelled;
+            }
+            return self.pack_materialization_context();
+        };
+        if !remaining.is_zero() && native.cancel_reason().is_some() {
+            let cancelled = self.pack_materialization_context();
+            cancelled.cancel();
+            return cancelled;
+        }
+        let limits = ClassLimits {
+            timeout: Some(remaining),
+            ..self
+                .service_config
+                .runtime_budgets
+                .limits_for(SELECTED_PACK_BUDGET_CLASS)
+        };
+        let context = FsqliteCx::new();
+        context.set_native_cx(
+            self.runtime
+                .request_cx_with_budget(limits.at(self.runtime.now())),
+        );
+        context
+    }
+
     /// The Transfer context for one serving session's selected pack.
     ///
     /// The class poll and cost floors stay as the liveness backstop, but the
@@ -11241,13 +11285,17 @@ impl OneNode {
             .materialize_admission_in(request)
             .await
             .map_err(NodePackMaterializationRefusal::from)?;
-        let pack_context = self.pack_materialization_context();
+        let pack_context = self.pack_materialization_context_for_request(request);
         let database_exhaustion = Cell::new(None);
         let mut stopped = false;
         let mut transfer_exhaustion = None;
         let pack = {
             let mut is_live = || {
                 if stopped {
+                    return false;
+                }
+                if request.authority().is_cancel_requested() {
+                    stopped = true;
                     return false;
                 }
                 match checkpoint_pack_context(&pack_context) {
@@ -14450,6 +14498,113 @@ mod tests {
             }
         ));
         drop((long, expired));
+        node.shutdown().expect("node closes cleanly");
+    }
+
+    #[test]
+    fn a_request_bounded_export_pack_runs_on_the_request_clock_with_transfer_floors() {
+        let scratch = ScratchDirectory::new();
+        // A Transfer class whose flat wall clock is already spent proves that
+        // request-bounded export pack assembly inherits the request's clock
+        // (such as `fg --timeout-secs <N> export`) while retaining Transfer's
+        // poll quota floor.
+        let budgets = BudgetPolicy::finite_defaults()
+            .with_class_limits(
+                BudgetClass::Transfer,
+                ClassLimits::finite(Duration::ZERO, 1_000, 1_000),
+            )
+            .expect("an already-empty transfer deadline remains a valid bounded policy");
+        let (node, _) =
+            OneNode::init(test_config(scratch.path().to_path_buf()).with_runtime_budgets(budgets))
+                .expect("node initialization does not consume the transfer budget");
+
+        // A long operator command request overrides the flat Transfer wall clock
+        // while keeping Transfer's poll quota floor, and a real export succeeds.
+        let long_timeout = GitDaemonSessionTimeout::try_new(Duration::from_mins(30)).unwrap();
+        let long_request = node.command_request_context(Some(long_timeout));
+        let long_pack = node.pack_materialization_context_for_request(&long_request);
+        assert!(matches!(
+            checkpoint_pack_context(&long_pack),
+            PackContextCheckpoint::Live
+        ));
+        let long_remaining = long_pack
+            .attached_native_cx()
+            .expect("native context")
+            .budget()
+            .remaining(node.runtime.now());
+        assert!(
+            long_remaining
+                .deadline
+                .is_some_and(|left| left > Duration::from_secs(1700)),
+            "{long_remaining:?}"
+        );
+        assert!(long_remaining.polls.is_some_and(|polls| polls <= 1_000));
+        assert!(
+            node.runtime()
+                .block_on(node.authority_selected_pack_payload_in(&long_request))
+                .is_ok(),
+            "a live command request exports even when the flat Transfer wall clock is zero"
+        );
+
+        // A shorter operator timeout also bounds the Transfer pack context.
+        let short_timeout = GitDaemonSessionTimeout::try_new(Duration::from_secs(5)).unwrap();
+        let short_request = node.command_request_context(Some(short_timeout));
+        let short_pack = node.pack_materialization_context_for_request(&short_request);
+        let short_remaining = short_pack
+            .attached_native_cx()
+            .expect("native context")
+            .budget()
+            .remaining(node.runtime.now());
+        assert!(
+            short_remaining
+                .deadline
+                .is_some_and(|left| left <= Duration::from_secs(5)),
+            "{short_remaining:?}"
+        );
+
+        // Planted negatives: an expired or cancelled request stops the pack
+        // context and refuses `authority_selected_pack_payload_in`.
+        let tiny = GitDaemonSessionTimeout::try_new(Duration::from_millis(1)).unwrap();
+        let expired_request = node.command_request_context(Some(tiny));
+        std::thread::sleep(Duration::from_millis(20));
+        let expired_pack = node.pack_materialization_context_for_request(&expired_request);
+        assert!(matches!(
+            checkpoint_pack_context(&expired_pack),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: Some(Exhaustion::Deadline)
+            }
+        ));
+        assert!(
+            node.runtime()
+                .block_on(node.authority_selected_pack_payload_in(&expired_request))
+                .is_err()
+        );
+
+        let cancelled_request = node.command_request_context(Some(long_timeout));
+        cancelled_request.authority().cancel();
+        let cancelled_pack = node.pack_materialization_context_for_request(&cancelled_request);
+        assert!(matches!(
+            checkpoint_pack_context(&cancelled_pack),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: None
+            }
+        ));
+        assert!(
+            node.runtime()
+                .block_on(node.authority_selected_pack_payload_in(&cancelled_request))
+                .is_err()
+        );
+
+        drop((
+            long_pack,
+            long_request,
+            short_pack,
+            short_request,
+            expired_pack,
+            expired_request,
+            cancelled_pack,
+            cancelled_request,
+        ));
         node.shutdown().expect("node closes cleanly");
     }
 
