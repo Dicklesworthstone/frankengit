@@ -233,6 +233,26 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(ladder.export_flags(ladder.SMOKE_REPOSITORY), ladder.export_flags("frankengit"))
 
 
+class GitEnvironmentTest(unittest.TestCase):
+    """The clean git environment keeps the exec path a relocated oracle needs."""
+
+    def test_an_inherited_exec_path_survives_and_an_explicit_one_wins(self):
+        home = Path("/nonexistent-home")
+        saved = os.environ.get("GIT_EXEC_PATH")
+        self.addCleanup(lambda: os.environ.__setitem__("GIT_EXEC_PATH", saved) if saved is not None
+                        else os.environ.pop("GIT_EXEC_PATH", None))
+        os.environ.pop("GIT_EXEC_PATH", None)
+        self.assertNotIn("GIT_EXEC_PATH", ladder.GitClient("git", None, home).env())
+        os.environ["GIT_EXEC_PATH"] = "/oracle/libexec/git-core"
+        self.assertEqual(ladder.GitClient("git", None, home).env()["GIT_EXEC_PATH"],
+                         "/oracle/libexec/git-core")
+        self.assertEqual(ladder.GitClient("git", "/explicit", home).env()["GIT_EXEC_PATH"], "/explicit")
+        # Everything else stays isolated from the caller.
+        os.environ["GIT_DIR"] = "/caller-repo"
+        self.addCleanup(os.environ.pop, "GIT_DIR", None)
+        self.assertNotIn("GIT_DIR", ladder.GitClient("git", None, home).env())
+
+
 class MissingRungTest(unittest.TestCase):
     """A rung without prepared storage fails the lane, and the lane still writes
     every stage of every rung (acceptance 2)."""

@@ -340,8 +340,12 @@ class GitClient:
             "GIT_CONFIG_NOSYSTEM": "1",
             "LC_ALL": "C",
         }
-        if self.exec_path:
-            env["GIT_EXEC_PATH"] = self.exec_path
+        # A relocated oracle install finds its helpers (git-remote-http) only
+        # through GIT_EXEC_PATH, so a caller's own setting survives the clean
+        # environment unless --git-exec-path names another.
+        exec_path = self.exec_path or os.environ.get("GIT_EXEC_PATH")
+        if exec_path:
+            env["GIT_EXEC_PATH"] = exec_path
         return env
 
     def run(self, *args: str, input_text: str | None = None, check: bool = True,
