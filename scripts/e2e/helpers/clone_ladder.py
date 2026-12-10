@@ -108,6 +108,18 @@ def export_flags(repository: str) -> tuple[str, ...]:
         return PRODUCTION_EXPORT_FLAGS[repository]
     except KeyError:
         raise LadderError(f"no production export flags recorded for repository {repository!r}") from None
+
+
+def export_command_clock(repository: str) -> str:
+    """The `fg --timeout-secs` clock the export stage runs under.
+
+    `fg export` runs on the operator's command clock (frankengit-root-doctrine-x2mv.4.50),
+    300 s unless `fg --timeout-secs` selects another. No forge runs `fg export`, so the
+    ladder declares the clock its operator already grants a full served clone of the same
+    closure: the repository's `--session-timeout-secs` (frankengit-oyq1).
+    """
+    flags = serve_flags(repository)
+    return flags[flags.index("--session-timeout-secs") + 1]
 IMPORT_MAX_EXPANDED_MIB = "16384"
 
 MANIFEST_COLUMNS = (
@@ -569,12 +581,18 @@ def clone_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClien
     }
 
 
+def export_argv(fg: str, storage: Path, ids: RepoIds, pack: Path, repository: str) -> list[str]:
+    """`fg --timeout-secs <clock> export ...`: the global clock precedes the subcommand."""
+    return [fg, "--timeout-secs", export_command_clock(repository), "export", str(storage),
+            ids.tenant, ids.repository, str(pack), *export_flags(repository)]
+
+
 def export_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClient,
                  expected_refs: dict, expected_objects: tuple[int, str], repository: str) -> dict:
     pack = run_dir / "export.pack"
     flags = export_flags(repository)
-    argv = [args.fg, "export", str(rung_dir / "storage"), ids.tenant, ids.repository, str(pack),
-            *flags]
+    clock = export_command_clock(repository)
+    argv = export_argv(args.fg, rung_dir / "storage", ids, pack, repository)
     exit_code, timed_out, elapsed, cpu_ms, rss = run_measured(
         argv, args.export_timeout, run_dir / "export.stderr", run_dir / "export.stdout")
     stderr = (run_dir / "export.stderr").read_text(errors="replace")
@@ -612,6 +630,7 @@ def export_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClie
         "export_exit": exit_code,
         "export_stderr_tail": stderr[-600:],
         "export_flags": list(flags),
+        "export_command_clock_s": int(clock),
         **verdict.as_fields(),
     }
 

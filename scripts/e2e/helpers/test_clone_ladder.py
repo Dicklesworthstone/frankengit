@@ -206,6 +206,22 @@ class ManifestTest(unittest.TestCase):
             with self.assertRaises(ladder.LadderError):
                 lookup("not-a-forge")
 
+    def test_export_runs_on_the_forge_session_clock_given_before_the_subcommand(self):
+        # fg export runs on the operator command clock (300 s unless fg --timeout-secs);
+        # the ladder declares the clock each forge already grants a full served clone.
+        for repository, clock in (("frankengit", "900"), ("asupersync", "3600")):
+            with self.subTest(repository=repository):
+                serve = ladder.serve_flags(repository)
+                self.assertEqual(serve[serve.index("--session-timeout-secs") + 1], clock)
+                self.assertEqual(ladder.export_command_clock(repository), clock)
+                ids = ladder.RepoIds("aa" * 16, "bb" * 16, "cc" * 16)
+                argv = ladder.export_argv("fg", Path("/s"), ids, Path("/p.pack"), repository)
+                self.assertEqual(argv[:5], ["fg", "--timeout-secs", clock, "export", "/s"])
+                self.assertEqual(argv[5:8], ["aa" * 16, "bb" * 16, "/p.pack"])
+                self.assertEqual(tuple(argv[8:]), ladder.export_flags(repository))
+        with self.assertRaises(ladder.LadderError):
+            ladder.export_command_clock("not-a-forge")
+
     def test_the_smoke_repository_is_declared_with_the_base_flags(self):
         # clone_ladder_smoke.sh describes its rung as repository "generated";
         # without an entry its permitted twin fails as a harness error.
