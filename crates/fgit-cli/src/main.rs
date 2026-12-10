@@ -37,6 +37,7 @@ mod source_related;
 mod source_review;
 mod source_search;
 mod ssh_server;
+mod supervisor;
 mod tags;
 mod transaction_outcome;
 mod verify_object;
@@ -501,6 +502,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"smart_http_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "supervise")
+    {
+        return match supervisor::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"supervisor_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)

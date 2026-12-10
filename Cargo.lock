@@ -738,6 +738,7 @@ version = "0.0.1"
 name = "fgit-cli"
 version = "0.0.1"
 dependencies = [
+ "asupersync",
  "fgit-admission",
  "fgit-agent",
  "fgit-atp-git",

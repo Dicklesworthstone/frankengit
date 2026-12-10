@@ -90,6 +90,7 @@ suites-node-tag_lifecycle	frankengit-fg097-tags-wsi1	g2	scripts/e2e/suites/node/
 suites-node-time_travel	frankengit-fg038-time-travel-0hb.1	single-node	scripts/e2e/suites/node/time_travel.sh	linux	optional	mechanism	pass
 suites-obligations-quiescence	frankengit-fg012b-quiescence-oracle-jp5	single-node	scripts/e2e/suites/obligations/quiescence.sh	linux	optional	mechanism	pass
 suites-obligations-runtime_evidence	frankengit-fg011b-runtime-evidence-ng0l	g1	scripts/e2e/suites/obligations/runtime_evidence.sh	any	required	mechanism	pass
+suites-operator-hosted_topology	frankengit-epic-zy8q.44	single-node	scripts/e2e/suites/operator/hosted_topology.sh	linux	optional	mechanism	pass
 suites-policy-degradation_matrix	frankengit-fg088-degradation-matrix-3rvu	g6	scripts/e2e/suites/policy/degradation_matrix.sh	any	required	mechanism	pass
 suites-policy-policy_eval	frankengit-fg043a-policy-impl-b5n	single-node	scripts/e2e/suites/policy/policy_eval.sh	linux	optional	mechanism	pass
 suites-policy-policy_integrity	frankengit-root-doctrine-x2mv.4.6	single-node	scripts/e2e/suites/policy/policy_integrity.sh	linux	optional	mechanism	pass

@@ -17,6 +17,7 @@ name = "fg-mcp"
 path = "src/bin/fg-mcp.rs"
 
 [dependencies]
+asupersync.workspace = true
 fgit-admission.workspace = true
 fgit-agent.workspace = true
 fgit-atp-git.workspace = true
@@ -44,6 +45,8 @@ fgit-wire.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fgit-runner.workspace = true
+# DEP-118: process resource limits (prlimit64) and safe child signalling for `fg supervise`.
+rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]
 # DEP-118: private token reads reject symlinks/FIFOs before reading.
