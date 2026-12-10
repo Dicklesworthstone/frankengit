@@ -371,6 +371,7 @@ fn check_required_files(root: &Path, report: &mut Report) {
         "registries/invariants.tsv",
         "registries/negative_evidence.tsv",
         "registries/publication_primitives.tsv",
+        "registries/release_profiles.tsv",
         "registries/verification_lanes.tsv",
         ".github/workflows/docs-integrity.yml",
         "ops/dsr/frankengit.yaml.example",
@@ -572,6 +573,10 @@ fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
             ][..],
         ),
         (
+            "release_profiles.tsv",
+            &["profile", "owner_bead", "disposition", "non_claim"][..],
+        ),
+        (
             "verification_lanes.tsv",
             &[
                 "id",
@@ -744,7 +749,11 @@ fn check_registries(root: &Path, report: &mut Report) {
                     ));
                 }
             }
-            let id = fields[id_index].to_owned();
+            let id = if file_name == "release_profiles.tsv" {
+                format!("{}\t{}", fields[0], fields[1])
+            } else {
+                fields[id_index].to_owned()
+            };
             if !ids.insert(id.clone()) {
                 report.error(format!(
                     "duplicate registry id `{id}` at {display}:{}",
@@ -792,8 +801,146 @@ fn check_registries(root: &Path, report: &mut Report) {
     check_compatibility_tiers(root, report);
     check_artifact_inventory(root, report);
     check_negative_evidence_ledger_parity(root, report);
+    check_release_profiles(root, report);
     let _ = load_plane_only_runtime_rules(root, report, false);
     claims::check(root, report);
+}
+
+/// Validates `registries/release_profiles.tsv` against its profile documents and
+/// expected-suite manifests (`frankengit-epic-zy8q.56`).
+///
+/// Every row must declare `kept` (with `non_claim == "-"`) or `excluded` (with
+/// a concrete non-claim text). For `single-node`, every excluded owner and its
+/// published non-claim must appear in `docs/SINGLE_NODE_RELEASE_PROFILE.md`, and
+/// the distinct `owning_bead` set of `required` rows in
+/// `scripts/e2e/manifests/single-node.tsv` must equal the `kept` owner set.
+fn check_release_profiles(root: &Path, report: &mut Report) {
+    let path = root.join("registries/release_profiles.tsv");
+    let display = relative(root, &path);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let mut kept_single_node = BTreeSet::new();
+    let mut excluded_single_node: Vec<(String, String)> = Vec::new();
+    let mut saw_header = false;
+    for (line_index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() != 4 {
+            continue;
+        }
+        let profile = fields[0].trim();
+        let owner_bead = fields[1].trim();
+        let disposition = fields[2].trim();
+        let non_claim = fields[3].trim();
+        match disposition {
+            "kept" => {
+                if non_claim != "-" {
+                    report.error(format!(
+                        "{display}:{}: kept owner `{owner_bead}` must use `-` for non_claim, observed `{non_claim}`",
+                        line_index + 1
+                    ));
+                }
+                if profile == "single-node" {
+                    kept_single_node.insert(owner_bead.to_owned());
+                }
+            }
+            "excluded" => {
+                if non_claim.is_empty() || non_claim == "-" {
+                    report.error(format!(
+                        "{display}:{}: excluded owner `{owner_bead}` must state an explicit non_claim",
+                        line_index + 1
+                    ));
+                }
+                if profile == "single-node" {
+                    excluded_single_node.push((owner_bead.to_owned(), non_claim.to_owned()));
+                }
+            }
+            other => {
+                report.error(format!(
+                    "{display}:{}: invalid release profile disposition `{other}` for `{owner_bead}`; expected `kept` or `excluded`",
+                    line_index + 1
+                ));
+            }
+        }
+    }
+
+    if kept_single_node.is_empty() {
+        report.error(format!(
+            "{display}: profile `single-node` declares no `kept` owner rows"
+        ));
+        return;
+    }
+
+    let doc_path = root.join("docs/SINGLE_NODE_RELEASE_PROFILE.md");
+    match fs::read_to_string(&doc_path) {
+        Ok(doc) => {
+            for (owner_bead, non_claim) in &excluded_single_node {
+                if !doc.contains(owner_bead) {
+                    report.error(format!(
+                        "docs/SINGLE_NODE_RELEASE_PROFILE.md omits excluded single-node owner `{owner_bead}` from {display}"
+                    ));
+                }
+                if !doc.contains(non_claim) {
+                    report.error(format!(
+                        "docs/SINGLE_NODE_RELEASE_PROFILE.md omits non-claim text for excluded single-node owner `{owner_bead}`"
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            report.error(format!(
+                "cannot read docs/SINGLE_NODE_RELEASE_PROFILE.md required by {display}: {error}"
+            ));
+        }
+    }
+
+    let manifest_path = root.join("scripts/e2e/manifests/single-node.tsv");
+    match fs::read_to_string(&manifest_path) {
+        Ok(manifest) => {
+            let mut manifest_required_owners = BTreeSet::new();
+            for (line_index, line) in manifest.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let fields = line.split('\t').collect::<Vec<_>>();
+                if fields.len() != 8 {
+                    report.error(format!(
+                        "scripts/e2e/manifests/single-node.tsv:{}: expected 8 tab-separated columns, observed {}",
+                        line_index + 1,
+                        fields.len()
+                    ));
+                    continue;
+                }
+                if fields[5].trim() == "required" {
+                    manifest_required_owners.insert(fields[1].trim().to_owned());
+                }
+            }
+            for missing in kept_single_node.difference(&manifest_required_owners) {
+                report.error(format!(
+                    "scripts/e2e/manifests/single-node.tsv missing required suite row for kept owner `{missing}`"
+                ));
+            }
+            for extra in manifest_required_owners.difference(&kept_single_node) {
+                report.error(format!(
+                    "scripts/e2e/manifests/single-node.tsv declares required owner `{extra}` not listed as `kept` in {display}"
+                ));
+            }
+        }
+        Err(error) => {
+            report.error(format!(
+                "cannot read scripts/e2e/manifests/single-node.tsv required by {display}: {error}"
+            ));
+        }
+    }
 }
 
 /// The four classes that VERIFY_SPEC §4 makes a closed per-pack declaration.
@@ -2077,7 +2224,7 @@ fn check_verification_lanes_coverage(root: &Path, report: &mut Report) {
     }
 
     let mut required_lanes = usage_lanes;
-    for cross_cutting in ["tier-a", "lab-admission"] {
+    for cross_cutting in ["tier-a", "lab-admission", "release-single-node"] {
         if dispatched_lanes.contains(cross_cutting) {
             required_lanes.insert(cross_cutting.to_owned());
         }
@@ -10021,5 +10168,74 @@ impl CanonicalBody for EvidenceRecordBody {
             "live repository scripts/verify.sh and registries/verification_lanes.tsv must stay aligned: {:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn release_profiles_validation_checks_dispositions_non_claims_and_manifest_parity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut live_report = Report::new();
+        check_release_profiles(root, &mut live_report);
+        assert!(
+            live_report.errors.is_empty(),
+            "live repository release_profiles.tsv must match docs and single-node manifest: {:?}",
+            live_report.errors
+        );
+
+        let workspace = empty_fixture_workspace("release-profiles");
+        fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
+        fs::create_dir_all(workspace.root.join("docs")).expect("create docs");
+        fs::create_dir_all(workspace.root.join("scripts/e2e/manifests"))
+            .expect("create manifests");
+        fs::write(
+            workspace.root.join("docs/SINGLE_NODE_RELEASE_PROFILE.md"),
+            "Excluded: frankengit-excl — Excluded feature non-claim.\n",
+        )
+        .expect("write doc");
+        fs::write(
+            workspace
+                .root
+                .join("scripts/e2e/manifests/single-node.tsv"),
+            "suites-a-one\tfrankengit-kept\tg0\tscripts/e2e/suites/a/one.sh\tany\trequired\tmechanism\tpass\n",
+        )
+        .expect("write manifest");
+
+        // Clean twin passes.
+        fs::write(
+            workspace.root.join("registries/release_profiles.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "profile\towner_bead\tdisposition\tnon_claim\n",
+                "single-node\tfrankengit-excl\texcluded\tExcluded feature non-claim.\n",
+                "single-node\tfrankengit-kept\tkept\t-\n",
+            ),
+        )
+        .expect("write clean release_profiles");
+        let mut clean = Report::new();
+        check_release_profiles(&workspace.root, &mut clean);
+        assert!(clean.errors.is_empty(), "clean twin errors: {:?}", clean.errors);
+
+        // Planted negatives: bad disposition + excluded missing non-claim + doc omission + manifest mismatch.
+        fs::write(
+            workspace.root.join("registries/release_profiles.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "profile\towner_bead\tdisposition\tnon_claim\n",
+                "single-node\tfrankengit-bad\twaived\t-\n",
+                "single-node\tfrankengit-excl\texcluded\t-\n",
+                "single-node\tfrankengit-missing-doc\texcluded\tUndocumented non-claim.\n",
+                "single-node\tfrankengit-kept-extra\tkept\t-\n",
+            ),
+        )
+        .expect("write defective release_profiles");
+        let mut defective = Report::new();
+        check_release_profiles(&workspace.root, &mut defective);
+        assert_error(&defective, "invalid release profile disposition `waived`");
+        assert_error(&defective, "excluded owner `frankengit-excl` must state an explicit non_claim");
+        assert_error(&defective, "omits excluded single-node owner `frankengit-missing-doc`");
+        assert_error(&defective, "missing required suite row for kept owner `frankengit-kept-extra`");
+        assert_error(&defective, "declares required owner `frankengit-kept` not listed as `kept`");
     }
 }

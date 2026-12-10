@@ -1,0 +1,51 @@
+# franken-registry-v1
+profile	owner_bead	disposition	non_claim
+single-node	frankengit-fg000a-e2e-harness-4ci	kept	-
+single-node	frankengit-fg001b-checker-version-universe-hcs	kept	-
+single-node	frankengit-fg001c-checker-crate-graph-vvr	kept	-
+single-node	frankengit-fg005b-sqlite-crash-equiv-gda	kept	-
+single-node	frankengit-fg011b-runtime-evidence-ng0l	kept	-
+single-node	frankengit-fg019c-receivepack-adversarial-sht	kept	-
+single-node	frankengit-fg027b-doc-evidence-vsx	kept	-
+single-node	frankengit-fg028b-e2e-campaign-ld7	kept	-
+single-node	frankengit-fg029b-forge-evidence-bkk	kept	-
+single-node	frankengit-fg030c-agent-adversarial-diw	kept	-
+single-node	frankengit-fg033c-recovery-campaign-q7v	kept	-
+single-node	frankengit-fg034b-ci-corpus-kzi	kept	-
+single-node	frankengit-fg035-dsr-release-crz	kept	-
+single-node	frankengit-fg035-dsr-release-crz.1	kept	-
+single-node	frankengit-fg036b-distributed-faults-3ab	excluded	Distributed multi-region operation, network partitions, and region-loss failover are outside the single-node profile.
+single-node	frankengit-fg042c-account-security-evidence-9xq9	kept	-
+single-node	frankengit-fg043c-policy-evidence-vfrn	kept	-
+single-node	frankengit-fg044c-merge-evidence-utkg	kept	-
+single-node	frankengit-fg046b-webhook-ssrf-rdro	kept	-
+single-node	frankengit-fg047b-ssh-security-m9rr	kept	-
+single-node	frankengit-fg051b-doctor-evidence-hpw5	kept	-
+single-node	frankengit-fg053-lfs-i3h	excluded	Git LFS transfer and LFS payload custody are outside the single-node profile.
+single-node	frankengit-fg057b-crypto-keyabuse-mh89	kept	-
+single-node	frankengit-fg062-license-decision-cr5e	kept	-
+single-node	frankengit-fg066-security-campaign-soby	kept	-
+single-node	frankengit-fg070-calm-conformance-0ttf	kept	-
+single-node	frankengit-fg071-cross-tenant-oracle-nrpg	excluded	Multi-tenant isolation and cross-tenant existence-oracle defenses are outside the single-node, single-tenant profile.
+single-node	frankengit-fg072-verifier-independence-0vuk	kept	-
+single-node	frankengit-fg073-effect-broker-ledger-7kh3	kept	-
+single-node	frankengit-fg076-treefs-crash-matrix-mnmu	kept	-
+single-node	frankengit-fg077-raptorq-permeation-2zav.1	kept	-
+single-node	frankengit-fg078-scrub-scheduler-k57b	kept	-
+single-node	frankengit-fg083b-merge-queue-races-ipfh	kept	-
+single-node	frankengit-fg084-git-notes-9tos	kept	-
+single-node	frankengit-fg085b-submodule-nondelegation-s87u	kept	-
+single-node	frankengit-fg087-layer-checker-m1fv	kept	-
+single-node	frankengit-fg088-degradation-matrix-3rvu	kept	-
+single-node	frankengit-fg090-compat-ledger-u9y9	kept	-
+single-node	frankengit-fg092-inflate-codec-ff3u	kept	-
+single-node	frankengit-fg093c-projection-evidence-5qky	kept	-
+single-node	frankengit-fg095c-workflow-evidence-6opd	kept	-
+single-node	frankengit-fg097-tags-wsi1	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.82	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.83	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.84	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.85	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.86	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.87	kept	-
+single-node	frankengit-root-doctrine-x2mv.4.88	excluded	Networked ATP-Git multi-endpoint transfer is outside the single-node profile.

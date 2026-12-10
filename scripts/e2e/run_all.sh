@@ -508,7 +508,9 @@ if [ -n "$RA_PROFILE" ]; then
         S_MANIFEST_UNCOVERED_AREAS+=("$d_area")
       continue
     fi
-    ra_in_set "$d_id" "${S_MANIFEST_REQUIRED[@]}" || S_MANIFEST_UNREGISTERED+=("$d_id")
+    ra_in_set "$d_id" "${S_MANIFEST_REQUIRED[@]}" ||
+      ra_in_set "$d_id" "${S_MANIFEST_OPTIONAL[@]+"${S_MANIFEST_OPTIONAL[@]}"}" ||
+      S_MANIFEST_UNREGISTERED+=("$d_id")
   done
 
   if [ "${#S_MANIFEST_MISSING[@]}" -gt 0 ] || [ "${#S_MANIFEST_UNREGISTERED[@]}" -gt 0 ]; then

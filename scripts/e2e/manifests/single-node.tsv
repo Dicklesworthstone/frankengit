@@ -1,0 +1,175 @@
+# Single-node release profile expected-suite manifest -- profile: single-node
+# Owner bead: frankengit-epic-zy8q.56 (ratified by frankengit-epic-zy8q.2 on 2026-12-09)
+#
+# Required rows map 1:1 to the 45 kept FG-091 release-gate owners (all 49 FG-091
+# blocking dependencies minus the 4 owner-ruled single-node exclusions recorded in
+# registries/release_profiles.tsv and docs/SINGLE_NODE_RELEASE_PROFILE.md).
+#
+# Owners whose dedicated e2e suite does not exist yet are declared with their
+# expected script path under `required`, keeping `run_all.sh --profile single-node`
+# honestly red until those suites land. Sibling suites in claimed areas that are
+# outside the 45 kept FG-091 owners (including excluded multi-cell/ATP suites) are
+# explicitly listed as `optional` so every discovered suite in every claimed area
+# is accounted for and auditable in `manifest_optional`.
+#
+# columns, tab-separated:
+#   suite_id           the id run_all derives from the script path
+#   owning_bead        the capability bead that owns the suite
+#   gate               the gate/profile this entry belongs to
+#   script_path        repository-relative path
+#   targets            supported target classes, or "any"
+#   classification     required | optional
+#   proof_class        what a pass establishes, in claim-lattice terms
+#   expected_terminal  the terminal status a pass must carry
+suites-account_security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/account_security/account_security_corpus.sh	linux	required	security	pass
+suites-account_security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/account_security/auth_recovery_races.sh	linux	required	security	pass
+suites-adr-adr0010_reconciliation	frankengit-root-doctrine-x2mv.4.84	g0	scripts/e2e/suites/adr/adr0010_reconciliation.sh	any	required	mechanism	pass
+suites-adr-adr_contracts	frankengit-fg061-adr-sweep-hx4o	single-node	scripts/e2e/suites/adr/adr_contracts.sh	linux	optional	mechanism	pass
+suites-agent-agent_adversarial	frankengit-fg030c-agent-adversarial-diw	g4	scripts/e2e/suites/agent/agent_adversarial.sh	linux	required	security	pass
+suites-agent-agent_delegation	frankengit-fg074-agent-delegation-128n	single-node	scripts/e2e/suites/agent/agent_delegation.sh	linux	optional	mechanism	pass
+suites-agent-agent_principals	frankengit-root-doctrine-x2mv.4.34	single-node	scripts/e2e/suites/agent/agent_principals.sh	linux	optional	mechanism	pass
+suites-agent-effect_broker_ledger	frankengit-fg073-effect-broker-ledger-7kh3	g4	scripts/e2e/suites/agent/effect_broker_ledger.sh	any	required	security	pass
+suites-agent-source_publication	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/agent/source_publication.sh	linux	optional	mechanism	pass
+suites-agent-task_store_persistence	frankengit-audit-agent-task-store-xcu9	single-node	scripts/e2e/suites/agent/task_store_persistence.sh	linux	optional	mechanism	pass
+suites-agent-verifier_independence	frankengit-fg072-verifier-independence-0vuk	g4	scripts/e2e/suites/agent/verifier_independence.sh	any	required	security	pass
+suites-authority-creation_attempt_faults	frankengit-fg059-incarnations-migration-v6f	single-node	scripts/e2e/suites/authority/creation_attempt_faults.sh	linux	optional	mechanism	pass
+suites-authority-faults	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/authority/faults.sh	linux	optional	mechanism	pass
+suites-authority-seal_outcome_races	frankengit-fg007b-seal-races-ujf	single-node	scripts/e2e/suites/authority/seal_outcome_races.sh	linux	optional	mechanism	pass
+suites-authority-sqlite_crash_equivalence	frankengit-fg005b-sqlite-crash-equiv-gda	g1	scripts/e2e/suites/authority/sqlite_crash_equivalence.sh	linux	required	mechanism	pass
+suites-calm-calm_conformance	frankengit-fg070-calm-conformance-0ttf	g1	scripts/e2e/suites/calm/calm_conformance.sh	any	required	mechanism	pass
+suites-checker-constellation_gate	frankengit-fg001b-checker-version-universe-hcs	g0	scripts/e2e/suites/checker/constellation_gate.sh	any	required	mechanism	pass
+suites-checker-crate_graph_constitution	frankengit-fg001c-checker-crate-graph-vvr	g0	scripts/e2e/suites/checker/crate_graph_constitution.sh	any	required	mechanism	pass
+suites-checker-dependency_shadowing_gate	frankengit-root-doctrine-x2mv.4.83	g0	scripts/e2e/suites/checker/dependency_shadowing_gate.sh	any	required	mechanism	pass
+suites-checker-fastapi_admission_gate	frankengit-fg048c-fastapi-admission-hogb	single-node	scripts/e2e/suites/checker/fastapi_admission_gate.sh	linux	optional	mechanism	pass
+suites-checker-layer_constitution_gate	frankengit-fg087-layer-checker-m1fv	g0	scripts/e2e/suites/checker/layer_constitution_gate.sh	any	required	mechanism	pass
+suites-checker-native_linkage_observation	frankengit-audit-native-linkage-l0xt	single-node	scripts/e2e/suites/checker/native_linkage_observation.sh	linux	optional	mechanism	pass
+suites-checker-sqlmodel_admission_gate	frankengit-fg093a-sqlmodel-admission-cm7y	single-node	scripts/e2e/suites/checker/sqlmodel_admission_gate.sh	linux	optional	mechanism	pass
+suites-compaction-compaction_protocol	frankengit-fg079-compaction-protocol-8v5g	single-node	scripts/e2e/suites/compaction/compaction_protocol.sh	linux	optional	mechanism	pass
+suites-compaction-compaction_root_last_e2e	frankengit-root-doctrine-x2mv.4.87	g3	scripts/e2e/suites/compaction/compaction_root_last_e2e.sh	linux	required	mechanism	pass
+suites-constitution-derive_expansion_golden	frankengit-fg069-procmacro-audit-0gse	single-node	scripts/e2e/suites/constitution/derive_expansion_golden.sh	linux	optional	mechanism	pass
+suites-constitution-settled_decisions_gate	frankengit-root-doctrine-x2mv.4.85	g0	scripts/e2e/suites/constitution/settled_decisions_gate.sh	any	required	mechanism	pass
+suites-crypto-key_abuse	frankengit-fg057b-crypto-keyabuse-mh89	g5	scripts/e2e/suites/crypto/key_abuse.sh	any	required	security	pass
+suites-crypto-key_lifecycle	frankengit-fg057-crypto-keys-q04	single-node	scripts/e2e/suites/crypto/key_lifecycle.sh	linux	optional	mechanism	pass
+suites-deflate-inflate_bomb_corpus	frankengit-fg092-inflate-codec-ff3u	g2	scripts/e2e/suites/deflate/inflate_bomb_corpus.sh	any	required	security	pass
+suites-diff-merge_differential	frankengit-fg044c-merge-evidence-utkg	g3	scripts/e2e/suites/diff/merge_differential.sh	linux	required	differential	pass
+suites-doc-doc_equivalence	frankengit-fg027b-doc-evidence-vsx	g2	scripts/e2e/suites/doc/doc_equivalence.sh	any	required	mechanism	pass
+suites-forge-bisection	frankengit-fg038b-bisect-evidence-vnr	single-node	scripts/e2e/suites/forge/bisection.sh	linux	optional	mechanism	pass
+suites-forge-browser_markdown_csp	frankengit-root-doctrine-x2mv.4.11	single-node	scripts/e2e/suites/forge/browser_markdown_csp.sh	linux	optional	mechanism	pass
+suites-forge-discussions	frankengit-fg045-issues-notifications-n70	single-node	scripts/e2e/suites/forge/discussions.sh	linux	optional	mechanism	pass
+suites-forge-forge_merge_races	frankengit-fg029b-forge-evidence-bkk	g3	scripts/e2e/suites/forge/forge_merge_races.sh	linux	required	mechanism	pass
+suites-forge-issues_notifications	frankengit-fg045-issues-notifications-n70	single-node	scripts/e2e/suites/forge/issues_notifications.sh	linux	optional	mechanism	pass
+suites-forge-milestones	frankengit-fg045-issues-notifications-n70	single-node	scripts/e2e/suites/forge/milestones.sh	linux	optional	mechanism	pass
+suites-forge-pr_workflow_gaps	frankengit-root-doctrine-x2mv.4.20	single-node	scripts/e2e/suites/forge/pr_workflow_gaps.sh	linux	optional	mechanism	pass
+suites-forge-scoped_event_feed	frankengit-root-doctrine-x2mv.4.35	single-node	scripts/e2e/suites/forge/scoped_event_feed.sh	linux	optional	mechanism	pass
+suites-forge-webhook_delivery	frankengit-root-doctrine-x2mv.4.57	single-node	scripts/e2e/suites/forge/webhook_delivery.sh	linux	optional	mechanism	pass
+suites-git-object-notes_differential	frankengit-fg084-git-notes-9tos	g2	scripts/e2e/suites/git-object/notes_differential.sh	linux	required	differential	pass
+suites-git-object-object_differential	frankengit-fg015b-object-differential-nsf	single-node	scripts/e2e/suites/git-object/object_differential.sh	linux	optional	mechanism	pass
+suites-git-object-object_fuzz_smoke	frankengit-fg015c-object-fuzz-4zf	single-node	scripts/e2e/suites/git-object/object_fuzz_smoke.sh	linux	optional	mechanism	pass
+suites-harness-harness_json	frankengit-fg000a-e2e-harness-4ci	g0	scripts/e2e/suites/harness/harness_json.sh	any	required	mechanism	pass
+suites-harness-harness_mechanics	frankengit-fg000a-e2e-harness-4ci	g0	scripts/e2e/suites/harness/harness_mechanics.sh	any	required	mechanism	pass
+suites-harness-harness_portability	frankengit-fg000a-e2e-harness-4ci	g0	scripts/e2e/suites/harness/harness_portability.sh	any	required	mechanism	pass
+suites-license-license_consistency	frankengit-fg062-license-decision-cr5e	g6	scripts/e2e/suites/license/license_consistency.sh	any	required	mechanism	pass
+suites-node-command_time_policy	frankengit-root-doctrine-x2mv.4.50	single-node	scripts/e2e/suites/node/command_time_policy.sh	linux	optional	mechanism	pass
+suites-node-concurrent_writers	frankengit-root-doctrine-x2mv.4.27	single-node	scripts/e2e/suites/node/concurrent_writers.sh	linux	optional	mechanism	pass
+suites-node-continuous_git_transports	frankengit-root-doctrine-x2mv.4.32	single-node	scripts/e2e/suites/node/continuous_git_transports.sh	linux	optional	mechanism	pass
+suites-node-continuous_http	frankengit-root-doctrine-x2mv.4.8.	single-node	scripts/e2e/suites/node/continuous_http.sh	linux	optional	mechanism	pass
+suites-node-first_clone	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/node/first_clone.sh	linux	required	mechanism	pass
+suites-node-first_push	frankengit-hh37	single-node	scripts/e2e/suites/node/first_push.sh	linux	optional	mechanism	pass
+suites-node-http_signal_drain	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/node/http_signal_drain.sh	linux	optional	mechanism	pass
+suites-node-import_metadata_scale	frankengit-gzdy	single-node	scripts/e2e/suites/node/import_metadata_scale.sh	linux	optional	mechanism	pass
+suites-node-incarnation_lifecycle	frankengit-fg059-incarnations-migration-v6f	single-node	scripts/e2e/suites/node/incarnation_lifecycle.sh	linux	optional	mechanism	pass
+suites-node-incremental_fetch	frankengit-fg028b-e2e-campaign-ld7	g2	scripts/e2e/suites/node/incremental_fetch.sh	linux	required	differential	pass
+suites-node-issue_assignees	frankengit-root-doctrine-x2mv.4.39	single-node	scripts/e2e/suites/node/issue_assignees.sh	linux	optional	mechanism	pass
+suites-node-issue_labels	frankengit-root-doctrine-x2mv.4.39	single-node	scripts/e2e/suites/node/issue_labels.sh	linux	optional	mechanism	pass
+suites-node-multicell_faults	frankengit-fg036b-distributed-faults-3ab	single-node	scripts/e2e/suites/node/multicell_faults.sh	linux	optional	mechanism	pass
+suites-node-pull_request_reopen	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/node/pull_request_reopen.sh	linux	optional	mechanism	pass
+suites-node-sha256_repo_roundtrip	frankengit-fg058-sha256-repos-8td	single-node	scripts/e2e/suites/node/sha256_repo_roundtrip.sh	linux	optional	mechanism	pass
+suites-node-stock_http_receive	frankengit-fg091-release-gate-vem2	single-node	scripts/e2e/suites/node/stock_http_receive.sh	linux	optional	mechanism	pass
+suites-node-tag_lifecycle	frankengit-fg097-tags-wsi1	g2	scripts/e2e/suites/node/tag_lifecycle.sh	linux	required	mechanism	pass
+suites-node-time_travel	frankengit-fg038-time-travel-0hb.1	single-node	scripts/e2e/suites/node/time_travel.sh	linux	optional	mechanism	pass
+suites-obligations-quiescence	frankengit-fg012b-quiescence-oracle-jp5	single-node	scripts/e2e/suites/obligations/quiescence.sh	linux	optional	mechanism	pass
+suites-obligations-runtime_evidence	frankengit-fg011b-runtime-evidence-ng0l	g1	scripts/e2e/suites/obligations/runtime_evidence.sh	any	required	mechanism	pass
+suites-policy-degradation_matrix	frankengit-fg088-degradation-matrix-3rvu	g6	scripts/e2e/suites/policy/degradation_matrix.sh	any	required	mechanism	pass
+suites-policy-policy_eval	frankengit-fg043a-policy-impl-b5n	single-node	scripts/e2e/suites/policy/policy_eval.sh	linux	optional	mechanism	pass
+suites-policy-policy_integrity	frankengit-root-doctrine-x2mv.4.6	single-node	scripts/e2e/suites/policy/policy_integrity.sh	linux	optional	mechanism	pass
+suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	scripts/e2e/suites/policy/policy_rollout_replay.sh	any	required	mechanism	pass
+suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	scripts/e2e/suites/policy/protected_refs_breakglass.sh	any	required	mechanism	pass
+suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_crash_rebuild.sh	linux	required	mechanism	pass
+suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	scripts/e2e/suites/projection/projection_substrate.sh	linux	required	mechanism	pass
+suites-raptorq-checkpoint_profile	frankengit-fg077a-raptorq-microsegment-checkpoint-ko1i	single-node	scripts/e2e/suites/raptorq/checkpoint_profile.sh	linux	optional	mechanism	pass
+suites-raptorq-raptorq_drill	frankengit-fg024b-raptorq-campaigns-kp1	single-node	scripts/e2e/suites/raptorq/raptorq_drill.sh	linux	optional	mechanism	pass
+suites-raptorq-raptorq_failure_domain	frankengit-fg077-raptorq-permeation-2zav.1	g3	scripts/e2e/suites/raptorq/raptorq_failure_domain.sh	linux	required	fault	pass
+suites-recovery-authority_companions	frankengit-root-doctrine-x2mv.4.42	single-node	scripts/e2e/suites/recovery/authority_companions.sh	linux	optional	mechanism	pass
+suites-recovery-bundle_verify_differential	frankengit-root-doctrine-x2mv.4.44	single-node	scripts/e2e/suites/recovery/bundle_verify_differential.sh	linux	optional	mechanism	pass
+suites-recovery-doctor_evidence	frankengit-fg051b-doctor-evidence-hpw5	g6	scripts/e2e/suites/recovery/doctor_evidence.sh	linux	required	mechanism	pass
+suites-recovery-native_signed_bundle	frankengit-root-doctrine-x2mv.4.59	single-node	scripts/e2e/suites/recovery/native_signed_bundle.sh	linux	optional	mechanism	pass
+suites-recovery-recovery_incident_matrix	frankengit-fg033c-recovery-campaign-q7v	g3	scripts/e2e/suites/recovery/recovery_incident_matrix.sh	linux	required	fault	pass
+suites-recovery-repository_deletion_states	frankengit-fg059-incarnations-migration-v6f	single-node	scripts/e2e/suites/recovery/repository_deletion_states.sh	linux	optional	mechanism	pass
+suites-recovery-source_backup_preflight	frankengit-root-doctrine-x2mv.4.11	single-node	scripts/e2e/suites/recovery/source_backup_preflight.sh	linux	optional	mechanism	pass
+suites-release-compat_ledger	frankengit-fg090-compat-ledger-u9y9	g6	scripts/e2e/suites/release/compat_ledger.sh	linux	required	mechanism	pass
+suites-release-dsr_policy_hygiene	frankengit-fg035-dsr-release-crz.1	g6	scripts/e2e/suites/release/dsr_policy_hygiene.sh	any	required	mechanism	pass
+suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	scripts/e2e/suites/release/dsr_release_contract.sh	linux	required	mechanism	pass
+suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	scripts/e2e/suites/release/fast_lane_baseline.sh	linux	required	mechanism	pass
+suites-release-single_node_profile	frankengit-epic-zy8q.56	single-node	scripts/e2e/suites/release/single_node_profile.sh	linux	optional	mechanism	pass
+suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	scripts/e2e/suites/repair/scrub_scheduler.sh	linux	required	mechanism	pass
+suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	scripts/e2e/suites/repair/storage_maintenance_e2e.sh	linux	required	mechanism	pass
+suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	scripts/e2e/suites/runner/hostile_corpus.sh	linux	required	security	pass
+suites-security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/security/account_security_corpus.sh	linux	required	security	pass
+suites-security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/security/auth_recovery_races.sh	linux	required	security	pass
+suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	scripts/e2e/suites/security/resource_ceilings.sh	linux	required	security	pass
+suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	scripts/e2e/suites/security/submodule_nondelegation.sh	linux	required	security	pass
+suites-security-webhook_ssrf_corpus	frankengit-fg046b-webhook-ssrf-rdro	g5	scripts/e2e/suites/security/webhook_ssrf_corpus.sh	linux	required	security	pass
+suites-transport-atp_swarm_campaign	frankengit-fg023b-atp-paths-evidence-t3h	single-node	scripts/e2e/suites/transport/atp_swarm_campaign.sh	linux	optional	mechanism	pass
+suites-transport-atp_transfer_e2e	frankengit-root-doctrine-x2mv.4.22	single-node	scripts/e2e/suites/transport/atp_transfer_e2e.sh	linux	optional	mechanism	pass
+suites-transport-atp_trust_cache	frankengit-fg075-atp-trust-cache-5myo	single-node	scripts/e2e/suites/transport/atp_trust_cache.sh	linux	optional	mechanism	pass
+suites-transport-capability_parity	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/transport/capability_parity.sh	linux	optional	mechanism	pass
+suites-transport-pack_computation_cache	frankengit-grvl	single-node	scripts/e2e/suites/transport/pack_computation_cache.sh	linux	optional	mechanism	pass
+suites-transport-received_pack_reuse	frankengit-1tl9	single-node	scripts/e2e/suites/transport/received_pack_reuse.sh	linux	optional	mechanism	pass
+suites-transport-second_push_url	frankengit-epic-zy8q.37	single-node	scripts/e2e/suites/transport/second_push_url.sh	linux	optional	mechanism	pass
+suites-transport-smart_http_node_reuse	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/transport/smart_http_node_reuse.sh	linux	optional	mechanism	pass
+suites-transport-smart_http_smoke	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/transport/smart_http_smoke.sh	linux	optional	mechanism	pass
+suites-transport-ssh_git_compat	frankengit-root-doctrine-x2mv.4.4	single-node	scripts/e2e/suites/transport/ssh_git_compat.sh	linux	optional	mechanism	pass
+suites-transport-ssh_large_transfer	frankengit-root-doctrine-x2mv.4.4	single-node	scripts/e2e/suites/transport/ssh_large_transfer.sh	linux	optional	mechanism	pass
+suites-transport-ssh_transport_security	frankengit-fg047b-ssh-security-m9rr	g5	scripts/e2e/suites/transport/ssh_transport_security.sh	linux	required	security	pass
+suites-transport-stock_http_push_faults	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/transport/stock_http_push_faults.sh	linux	optional	mechanism	pass
+suites-transport-stock_push_verdicts	frankengit-87c7	single-node	scripts/e2e/suites/transport/stock_push_verdicts.sh	linux	optional	mechanism	pass
+suites-transport-stock_transport_capabilities	frankengit-root-doctrine-x2mv.4.33	single-node	scripts/e2e/suites/transport/stock_transport_capabilities.sh	linux	optional	mechanism	pass
+suites-transport-thin_fetch	frankengit-pazc	single-node	scripts/e2e/suites/transport/thin_fetch.sh	linux	optional	mechanism	pass
+suites-treefs-crash_matrix	frankengit-fg076-treefs-crash-matrix-mnmu	g2	scripts/e2e/suites/treefs/crash_matrix.sh	linux	required	fault	pass
+suites-treefs-export_crash	frankengit-fg076-treefs-crash-matrix-mnmu	g2	scripts/e2e/suites/treefs/export_crash.sh	linux	required	fault	pass
+suites-treefs-path_security	frankengit-fg026b-treefs-pathsec-37z	single-node	scripts/e2e/suites/treefs/path_security.sh	linux	optional	mechanism	pass
+suites-treefs-sparse_workspace_host	frankengit-audit-treefs-host-zb0q	single-node	scripts/e2e/suites/treefs/sparse_workspace_host.sh	linux	optional	mechanism	pass
+suites-wire-receivepack_adversarial	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_adversarial.sh	linux	required	differential	pass
+suites-wire-receivepack_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_differential.sh	linux	required	differential	pass
+suites-wire-receivepack_push_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	scripts/e2e/suites/wire/receivepack_push_differential.sh	linux	required	differential	pass
+suites-wire-shallow_partial_corpus	frankengit-fg018b-shallow-partial-9tl	single-node	scripts/e2e/suites/wire/shallow_partial_corpus.sh	linux	optional	mechanism	pass
+suites-wire-submodule_gitlink	frankengit-fg085-submodules-w2q9	single-node	scripts/e2e/suites/wire/submodule_gitlink.sh	linux	optional	mechanism	pass
+suites-wire-uploadpack_differential	frankengit-fg018c-uploadpack-differential-ehn	single-node	scripts/e2e/suites/wire/uploadpack_differential.sh	linux	optional	mechanism	pass
+suites-workflow-branch_filters	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/branch_filters.sh	linux	optional	mechanism	pass
+suites-workflow-continue_on_error	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/continue_on_error.sh	linux	optional	mechanism	pass
+suites-workflow-http_artifacts	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/http_artifacts.sh	linux	optional	mechanism	pass
+suites-workflow-http_service	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/http_service.sh	linux	optional	mechanism	pass
+suites-workflow-matrix_execution	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/matrix_execution.sh	linux	optional	mechanism	pass
+suites-workflow-merge_dispatch	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/merge_dispatch.sh	linux	optional	mechanism	pass
+suites-workflow-merge_queue_races	frankengit-fg083b-merge-queue-races-ipfh	g3	scripts/e2e/suites/workflow/merge_queue_races.sh	linux	required	fault	pass
+suites-workflow-process_groups	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/process_groups.sh	linux	optional	mechanism	pass
+suites-workflow-publish_run	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/publish_run.sh	linux	optional	mechanism	pass
+suites-workflow-pull_request_collection	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/pull_request_collection.sh	linux	optional	mechanism	pass
+suites-workflow-pull_request_merge_collection	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/pull_request_merge_collection.sh	linux	optional	mechanism	pass
+suites-workflow-pull_request_merge_service	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/pull_request_merge_service.sh	linux	optional	mechanism	pass
+suites-workflow-pull_request_merge_watch	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/pull_request_merge_watch.sh	linux	optional	mechanism	pass
+suites-workflow-pull_request_watch	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/pull_request_watch.sh	linux	optional	mechanism	pass
+suites-workflow-queue_merge_service	frankengit-fg083-merge-queue-3hz1	single-node	scripts/e2e/suites/workflow/queue_merge_service.sh	linux	optional	mechanism	pass
+suites-workflow-queue_merge_watch	frankengit-fg083-merge-queue-3hz1	single-node	scripts/e2e/suites/workflow/queue_merge_watch.sh	linux	optional	mechanism	pass
+suites-workflow-signal_drain	frankengit-root-doctrine-x2mv.4.38	single-node	scripts/e2e/suites/workflow/signal_drain.sh	linux	optional	mechanism	pass
+suites-workflow-squash_candidate	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/squash_candidate.sh	linux	optional	mechanism	pass
+suites-workflow-step_context	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/step_context.sh	linux	optional	mechanism	pass
+suites-workflow-stock_push_landing	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/stock_push_landing.sh	linux	optional	mechanism	pass
+suites-workflow-supervisor_loop	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/supervisor_loop.sh	linux	optional	mechanism	pass
+suites-workflow-watch	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/watch.sh	linux	optional	mechanism	pass
+suites-workflow-watch_ancestor_checks	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/watch_ancestor_checks.sh	linux	optional	mechanism	pass
+suites-workflow-watch_continuous	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/watch_continuous.sh	linux	optional	mechanism	pass
+suites-workflow-watch_publication	frankengit-root-doctrine-x2mv.4.12	single-node	scripts/e2e/suites/workflow/watch_publication.sh	linux	optional	mechanism	pass
+suites-workflow-workflow_crash_cancel	frankengit-fg095c-workflow-evidence-6opd	g2	scripts/e2e/suites/workflow/workflow_crash_cancel.sh	any	required	mechanism	pass
+suites-workflow-workflow_execution	frankengit-fg095c-workflow-evidence-6opd	g2	scripts/e2e/suites/workflow/workflow_execution.sh	any	required	mechanism	pass
+suites-workflow-workflow_lowering	frankengit-fg095c-workflow-evidence-6opd	g2	scripts/e2e/suites/workflow/workflow_lowering.sh	any	required	mechanism	pass

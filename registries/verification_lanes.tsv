@@ -11,3 +11,4 @@ LANE-008	./scripts/verify.sh operator	local_or_dsr_act	implemented_operator_camp
 LANE-009	./scripts/verify.sh e2e	local_or_dsr_act	product_e2e_binary_browser_js_receipts	yes	active
 LANE-010	./scripts/verify.sh proof	local_or_dsr_act	pinned_lean_fg041_proof_and_bridge_receipt	yes	active
 LANE-011	./scripts/verify.sh lab-admission	local_or_dsr_act	deterministic_pct_admission_schedule_receipt	no	active
+LANE-012	./scripts/verify.sh release-single-node	local_or_dsr_act	single_node_profile_manifest_and_owner_graph_receipt	yes	active
