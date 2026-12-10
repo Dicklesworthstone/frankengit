@@ -11,10 +11,13 @@
 //! - Derived indexes/caches never authorize deletion; an accelerator mismatch
 //!   refuses the entire page before any object is deleted.
 //! - Unreachable candidates retain their promised grace across runs. Physical
-//!   deletion fences native publication across its final authority and
-//!   placement checks and the unlink. Stage cleanup uses separate live custody.
-//! - Superseded derived lexical and symbol index bodies are swept against the
-//!   live authenticated index heads and reader pins, revalidated before unlink.
+//!   deletion fences native publication across its final async authority
+//!   revalidation and unlink (zero nested `block_on`). Stage cleanup uses
+//!   separate live custody.
+//! - Superseded `GRAPH-001` ancestry generations, unretained RaptorQ/compaction
+//!   microsegment artifacts, and superseded derived lexical/symbol index bodies
+//!   are swept against freshly authenticated authority roots and revalidated
+//!   asynchronously before unlink; unknown or foreign files are retained.
 
 mod grace;
 
@@ -78,9 +81,10 @@ impl Default for NodeGcOptions {
     }
 }
 
-/// Typed GC execution report across physical objects, abandoned staging and
-/// superseded derived index bodies.
-/// Generic cache counters remain zero until owning stores expose reclamation.
+/// Typed GC execution report across physical objects, abandoned staging,
+/// superseded ownership-bound caches (ancestry generations and unretained
+/// RaptorQ/compaction microsegment artifacts), and superseded derived index
+/// bodies. Unknown or unowned files are retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeGcReport {
     pub authority_head: RepositoryAuthorityHeadId,
@@ -111,16 +115,26 @@ pub struct NodeGcReport {
 
 struct DryRunPhysicalStore;
 
-/// Hold the publication fence across the final authority check and unlink.
-/// Taking a fresh head without this lease leaves a check-to-delete race with
-/// an admission that is about to make the same object canonical.
-struct NodePhysicalStore<'a>(&'a OneNode);
+#[derive(Clone, Copy)]
+enum LeaseFailure {
+    Busy,
+    Io(std::io::ErrorKind),
+}
 
-impl GcPhysicalStore for NodePhysicalStore<'_> {
+/// Executes physical object deletion under an exclusive publication fence
+/// already acquired by `run_gc_with_revalidation_hook_in` BEFORE its async
+/// authority revalidation, preventing both check-to-delete races and nested
+/// `block_on` calls.
+struct FencedPhysicalStore<'a> {
+    node: &'a OneNode,
+    lease_failure: Option<LeaseFailure>,
+}
+
+impl GcPhysicalStore for FencedPhysicalStore<'_> {
     fn capabilities(&self) -> FabricCapabilities {
         // The fabric implements both traits; the blanket GcPhysicalStore impl
         // returns this same value, so name the fabric's own method.
-        ImmutableObjectFabric::capabilities(&self.0.fabric)
+        ImmutableObjectFabric::capabilities(&self.node.fabric)
     }
 
     fn delete_if_authorized(
@@ -128,18 +142,16 @@ impl GcPhysicalStore for NodePhysicalStore<'_> {
         registry: &impl AuthenticatedRetentionRegistry,
         identity: GitOid,
     ) -> Result<DeletionReceipt, StoreRefusal> {
-        let _lease = self.0.try_object_gc_lease().map_err(|error| match error {
-            crate::object_publication::ObjectPublicationFenceRefusal::Busy => {
-                StoreRefusal::DeletionRetained
-            }
-            crate::object_publication::ObjectPublicationFenceRefusal::Io(error) => {
-                StoreRefusal::StorageIo {
+        if let Some(failure) = self.lease_failure {
+            return Err(match failure {
+                LeaseFailure::Busy => StoreRefusal::DeletionRetained,
+                LeaseFailure::Io(kind) => StoreRefusal::StorageIo {
                     operation: StorageOperation::RemoveBody,
-                    kind: error.kind(),
-                }
-            }
-        })?;
-        self.0.fabric.delete_if_unretained(registry, identity)
+                    kind,
+                },
+            });
+        }
+        self.node.fabric.delete_if_unretained(registry, identity)
     }
 }
 
@@ -159,9 +171,8 @@ impl GcPhysicalStore for DryRunPhysicalStore {
     }
 }
 
-struct NodeGcAuthority<'a, F: FnMut()> {
+struct NodeGcAuthority<'a> {
     node: &'a OneNode,
-    request: &'a NodeRequestContext,
     initial_epoch: GcEpoch,
     initial_retained: BTreeSet<GitOid>,
     held_objects: BTreeSet<GitOid>,
@@ -169,41 +180,18 @@ struct NodeGcAuthority<'a, F: FnMut()> {
     tombstone_log_path: std::path::PathBuf,
     apply: bool,
     injected_accelerator: Option<(GitOid, bool)>,
+    revalidated_head: RefCell<RepositoryAuthorityHeadId>,
     revalidated_retained: RefCell<BTreeSet<GitOid>>,
-    before_revalidate_hook: RefCell<Option<F>>,
     grace: RefCell<grace::GraceState>,
     live: &'a dyn Fn() -> bool,
 }
 
-impl<'a, F: FnMut()> NodeGcAuthority<'a, F> {
-    fn fresh_retained_set(&self) -> Result<BTreeSet<GitOid>, GcRefusal> {
-        if !(self.live)() {
-            return Err(GcRefusal::AuthorityEvidenceUnavailable);
-        }
-        let materialized = self
-            .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-            .map_err(|_| GcRefusal::AuthorityEvidenceUnavailable)?;
-        let mut retained = materialized.selected_closure().closure().objects().clone();
-        for &held in &self.held_objects {
-            retained.insert(held);
-        }
-        Ok(retained)
-    }
-}
-
-impl<F: FnMut()> AuthenticatedRetentionRegistry for NodeGcAuthority<'_, F> {
+impl AuthenticatedRetentionRegistry for NodeGcAuthority<'_> {
     fn revalidate_root(&self, proposal: &RetentionRootProposal) -> Result<(), StoreRefusal> {
         if !(self.live)() {
             return Err(StoreRefusal::RuntimeCheckpointRejected);
         }
-        let materialized = self
-            .node
-            .runtime()
-            .block_on(self.node.materialize_admission_in(self.request))
-            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
-        if materialized.basis().id() != proposal.authority_head() {
+        if *self.revalidated_head.borrow() != proposal.authority_head() {
             return Err(StoreRefusal::RetentionRevalidationFailed);
         }
         Ok(())
@@ -216,11 +204,7 @@ impl<F: FnMut()> AuthenticatedRetentionRegistry for NodeGcAuthority<'_, F> {
         if self.held_objects.contains(&object) {
             return Err(StoreRefusal::DeletionRetained);
         }
-        // Always check freshly revalidated authority state right at the deletion boundary!
-        let retained = self
-            .fresh_retained_set()
-            .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
-        if retained.contains(&object) {
+        if self.revalidated_retained.borrow().contains(&object) {
             return Err(StoreRefusal::DeletionRetained);
         }
         let mut grace = self.grace.borrow_mut();
@@ -231,17 +215,17 @@ impl<F: FnMut()> AuthenticatedRetentionRegistry for NodeGcAuthority<'_, F> {
             return Err(StoreRefusal::DeletionRetained);
         }
         // This callback runs with exclusive publication custody held by
-        // NodePhysicalStore. Never let an old mark survive an attempted unlink
-        // and later shorten the grace of a replacement of the same Git OID.
+        // run_gc_with_revalidation_hook_in across async revalidation and unlink.
+        // Never let an old mark survive an attempted unlink and later shorten
+        // the grace of a replacement of the same Git OID.
         grace
             .retire(object, &mut || (self.live)())
             .map_err(|_| StoreRefusal::RetentionRevalidationFailed)?;
-        *self.revalidated_retained.borrow_mut() = retained;
         Ok(())
     }
 }
 
-impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
+impl AuthenticatedGcAuthority for NodeGcAuthority<'_> {
     fn load_candidates(
         &self,
         after: Option<GitOid>,
@@ -305,13 +289,14 @@ impl<F: FnMut()> AuthenticatedGcAuthority for NodeGcAuthority<'_, F> {
         &self,
         tombstone: &GcTombstone,
     ) -> Result<GcCandidateRevalidation, GcRefusal> {
-        // Optional test/race hook invoked right before current-authority revalidation!
-        if let Some(mut hook) = self.before_revalidate_hook.borrow_mut().take() {
-            hook();
+        if !(self.live)() {
+            return Err(GcRefusal::AuthorityEvidenceUnavailable);
         }
-        let fresh_retained = self.fresh_retained_set()?;
-        *self.revalidated_retained.borrow_mut() = fresh_retained.clone();
-        if fresh_retained.contains(&tombstone.candidate().identity()) {
+        if self
+            .revalidated_retained
+            .borrow()
+            .contains(&tombstone.candidate().identity())
+        {
             return Ok(GcCandidateRevalidation::NowRetained);
         }
         Ok(GcCandidateRevalidation::StillUnretained)
@@ -445,7 +430,6 @@ impl OneNode {
 
         let authority = NodeGcAuthority {
             node: self,
-            request,
             initial_epoch: epoch,
             initial_retained: initial_retained.clone(),
             held_objects: options.held_objects.clone(),
@@ -453,17 +437,29 @@ impl OneNode {
             tombstone_log_path: self.maintenance_root().join("tombstones.log"),
             apply: options.apply,
             injected_accelerator: options.injected_accelerator_disagreement,
+            revalidated_head: RefCell::new(authority_head),
             revalidated_retained: RefCell::new(initial_retained),
-            before_revalidate_hook: RefCell::new(before_revalidate),
             grace: RefCell::new(grace),
             live: &live,
         };
+        let mut before_revalidate = before_revalidate;
 
         let mut retention_root_published = false;
         if options.apply {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
+            let fresh = self.materialize_admission_in(request).await.map_err(|_| {
+                StorageMaintenanceRefusal::Fabric(Box::new(
+                    StoreRefusal::RetentionRevalidationFailed,
+                ))
+            })?;
+            let mut fresh_retained = fresh.selected_closure().closure().objects().clone();
+            for &held in &options.held_objects {
+                fresh_retained.insert(held);
+            }
+            *authority.revalidated_head.borrow_mut() = fresh.basis().id();
+            *authority.revalidated_retained.borrow_mut() = fresh_retained;
             let _ = self.fabric.publish_retention_root(&authority, &proposal)?;
             retention_root_published = true;
         }
@@ -486,11 +482,56 @@ impl OneNode {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
+            if let Some(mut hook) = before_revalidate.take() {
+                hook();
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+            }
+            // Acquire the exclusive publication fence BEFORE revalidating
+            // authority asynchronously so no concurrent writer can commit a
+            // new head between revalidation and physical deletion, with zero
+            // nested `block_on` calls.
+            let page_lease = if options.apply {
+                match self.try_object_gc_lease() {
+                    Ok(lease) => Ok(Some(lease)),
+                    Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
+                        Err(LeaseFailure::Busy)
+                    }
+                    Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
+                        Err(LeaseFailure::Io(err.kind()))
+                    }
+                }
+            } else {
+                Ok(None)
+            };
+            let (_lease_guard, lease_failure) = match page_lease {
+                Ok(guard) => (guard, None),
+                Err(failure) => (None, Some(failure)),
+            };
+            let fresh = self.materialize_admission_in(request).await.map_err(|_| {
+                StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
+            })?;
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let mut fresh_retained = fresh.selected_closure().closure().objects().clone();
+            for &held in &options.held_objects {
+                fresh_retained.insert(held);
+            }
+            *authority.revalidated_head.borrow_mut() = fresh.basis().id();
+            *authority.revalidated_retained.borrow_mut() = fresh_retained;
+
             let outcome = if options.apply {
-                worker.sweep(&cx, &authority, &NodePhysicalStore(self), after)
+                let store = FencedPhysicalStore {
+                    node: self,
+                    lease_failure,
+                };
+                worker.sweep(&cx, &authority, &store, after)
             } else {
                 worker.sweep(&cx, &authority, &DryRunPhysicalStore, after)
             };
+            drop(_lease_guard);
             let report = match outcome {
                 Outcome::Ok(report) => report,
                 Outcome::Err(_) if !live() => return Err(StorageMaintenanceRefusal::Cancelled),
@@ -545,12 +586,33 @@ impl OneNode {
         let reclaimable_staging_bytes = staging.reclaimable_bytes;
         let freed_staging_bytes = staging.removed_bytes;
 
-        // Received-pack custody has its own bounded eviction protocol. Ancestry
-        // generations do not yet expose an ownership-aware reclamation API.
-        // A filename lacking the current head is not proof of supersession.
-        let superseded_cache_entries = 0;
-        let reclaimable_cache_bytes = 0_u64;
-        let freed_cache_bytes = 0_u64;
+        // Ownership-aware reclamation for superseded GRAPH-001 ancestry
+        // generations and unretained RaptorQ / compaction microsegment
+        // artifacts. Received-pack custody retains its own bounded eviction
+        // protocol, and unknown/foreign filenames are always retained.
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let ancestry_gc = self
+            .sweep_superseded_ancestry_generations_in(request, options.apply, &mut || live())
+            .await?;
+        let microseg_gc = self
+            .sweep_superseded_microsegment_artifacts_in(
+                request,
+                &options.held_objects,
+                options.apply,
+                &mut || live(),
+            )
+            .await?;
+        let superseded_cache_entries = ancestry_gc
+            .superseded_entries
+            .saturating_add(microseg_gc.superseded_entries);
+        let reclaimable_cache_bytes = ancestry_gc
+            .reclaimable_bytes
+            .saturating_add(microseg_gc.reclaimable_bytes);
+        let freed_cache_bytes = ancestry_gc
+            .freed_bytes
+            .saturating_add(microseg_gc.freed_bytes);
 
         // Derived lexical and symbol index bodies do have an ownership-aware
         // path: live authenticated index heads and reader pins are the roots.
@@ -600,5 +662,358 @@ impl OneNode {
             total_freed_bytes,
             gc_pages,
         })
+    }
+
+    /// Ownership-aware reclamation of RaptorQ (`.rq`) and compaction
+    /// (`.microseg`) artifacts whose authenticated `SegmentManifest` protects
+    /// zero objects in the freshly revalidated canonical retention closure.
+    /// Unknown names, symlinks, subdirectories, and artifacts whose manifest is
+    /// missing or still protects any retained/held object are always retained.
+    async fn sweep_superseded_microsegment_artifacts_in(
+        &self,
+        request: &NodeRequestContext,
+        held_objects: &BTreeSet<GitOid>,
+        apply: bool,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<MicrosegmentArtifactGcSummary, StorageMaintenanceRefusal> {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use super::raptorq_repair::{parse_manifest_id_hex, read_manifest_bounded_for_gc};
+
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let dirs = [
+            (self.maintenance_root().join("raptorq"), ".rq"),
+            (self.maintenance_root().join("compaction"), ".microseg"),
+        ];
+        let mut any_dir = false;
+        for (dir, _) in &dirs {
+            if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                any_dir = true;
+                break;
+            }
+        }
+        if !any_dir {
+            return Ok(MicrosegmentArtifactGcSummary::default());
+        }
+
+        let initial_materialized = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let mut initial_retained = initial_materialized
+            .selected_closure()
+            .closure()
+            .objects()
+            .clone();
+        for &held in held_objects {
+            initial_retained.insert(held);
+        }
+
+        let mut candidates: Vec<(PathBuf, fgit_types::SegmentManifestId, u64)> = Vec::new();
+        let mut scanned = 0_usize;
+        for (dir, suffix) in &dirs {
+            if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                continue;
+            }
+            let entries = fs::read_dir(dir).map_err(|err| StorageMaintenanceRefusal::Io {
+                operation: "read_microsegment_artifacts_dir",
+                detail: err.to_string(),
+            })?;
+            for entry in entries {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let entry = entry.map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "read_microsegment_artifacts_entry",
+                    detail: err.to_string(),
+                })?;
+                scanned = scanned.saturating_add(1);
+                if scanned > MAX_GC_PHYSICAL_SCAN {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "microsegment artifact GC scan bound exceeded",
+                    ));
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(stem) = name.strip_suffix(suffix) else {
+                    continue;
+                };
+                if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    continue;
+                }
+                let Ok(manifest_id) = parse_manifest_id_hex(stem) else {
+                    continue;
+                };
+                let Ok(manifest) = read_manifest_bounded_for_gc(self, manifest_id) else {
+                    // Fail closed: without an authenticated manifest we cannot
+                    // prove supersession.
+                    continue;
+                };
+                if manifest.entries().is_empty() {
+                    continue;
+                }
+                if manifest
+                    .entries()
+                    .iter()
+                    .all(|entry| !initial_retained.contains(&entry.object_identity()))
+                {
+                    candidates.push((path, manifest_id, meta.len()));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(MicrosegmentArtifactGcSummary::default());
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut summary = MicrosegmentArtifactGcSummary {
+            superseded_entries: candidates.len(),
+            reclaimable_bytes: candidates
+                .iter()
+                .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len)),
+            freed_bytes: 0,
+        };
+        if !apply {
+            return Ok(summary);
+        }
+
+        // Hold the exclusive publication fence across final async authority
+        // revalidation and unlinks. If a publisher or repair run holds the
+        // fence, defer safely without deleting anything.
+        let _gc_lease = match self.try_object_gc_lease() {
+            Ok(lease) => lease,
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
+                return Ok(summary);
+            }
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "acquire_gc_lease_for_microsegments",
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let fresh_materialized = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let mut fresh_retained = fresh_materialized
+            .selected_closure()
+            .closure()
+            .objects()
+            .clone();
+        for &held in held_objects {
+            fresh_retained.insert(held);
+        }
+
+        let mut deleted = 0_usize;
+        let mut reclaimable = 0_u64;
+        for (path, manifest_id, len) in candidates {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let Ok(manifest) = read_manifest_bounded_for_gc(self, manifest_id) else {
+                continue;
+            };
+            if manifest.entries().is_empty()
+                || manifest
+                    .entries()
+                    .iter()
+                    .any(|entry| fresh_retained.contains(&entry.object_identity()))
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    deleted = deleted.saturating_add(1);
+                    reclaimable = reclaimable.saturating_add(len);
+                    summary.freed_bytes = summary.freed_bytes.saturating_add(len);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "remove_superseded_microsegment_artifact",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+        summary.superseded_entries = deleted;
+        summary.reclaimable_bytes = reclaimable;
+        Ok(summary)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MicrosegmentArtifactGcSummary {
+    superseded_entries: usize,
+    reclaimable_bytes: u64,
+    freed_bytes: u64,
+}
+
+#[cfg(test)]
+mod microsegment_gc_tests {
+    use super::*;
+    use fgit_git_object::ObjectType;
+    use fgit_object_fabric::fabric::{
+        ManifestLimits, PlacementBackend, PlacementReceipt, SegmentManifest,
+    };
+    use fgit_object_fabric::{
+        CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
+    };
+    use fgit_resource::OpaqueHandle;
+    use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
+
+    use crate::storage_maintenance::{hex_encode, microsegment_limits};
+    use crate::{NodeConfig, OneNode, StoredObject};
+
+    #[test]
+    fn gc_reclaims_unretained_raptorq_and_compaction_artifacts_while_retaining_live_and_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "fg-microseg-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let config = NodeConfig::new(
+            dir.clone(),
+            TenantId::from_bytes([0x51; 16]),
+            RepositoryId::from_bytes([0x52; 16]),
+        )
+        .with_object_format(GitHashAlgorithm::Sha256)
+        .with_worker_threads(2);
+        let (mut node, _) = OneNode::init(config).expect("init");
+        let head = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .expect("head");
+        node.bring_into_service(head.receipt().generation())
+            .expect("bring into service");
+
+        // Place an unreferenced orphan object and register an authenticated
+        // SegmentManifest whose ONLY entry is that unreferenced orphan.
+        let orphan_bytes = b"superseded-microsegment-orphan-payload".to_vec();
+        let orphan_id = match node
+            .put_git_object(ObjectType::Blob, orphan_bytes)
+            .expect("put orphan")
+        {
+            StoredObject::Created(id) | StoredObject::AlreadyPresent(id) => id,
+        };
+        let whole = node.read_git_object(orphan_id).expect("read orphan");
+        let seg_limits = microsegment_limits(&node);
+        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+        builder
+            .push(SegmentRecordInput {
+                envelope: whole.envelope().clone(),
+                payload: whole.payload().to_vec(),
+            })
+            .expect("push orphan record");
+        let segment = builder.build().expect("build microsegment");
+        let reader = MicrosegmentReader::open(segment.as_bytes(), &CryptoDigest, &seg_limits)
+            .expect("open microsegment");
+        let placement = PlacementReceipt::new(
+            PlacementBackend::LocalFilesystem,
+            OpaqueHandle::new(&segment.segment_digest()).expect("locator"),
+            OpaqueHandle::new(b"local-node-raptorq-v1").expect("failure domain"),
+            OpaqueHandle::new(b"none").expect("encryption"),
+        );
+        let manifest = SegmentManifest::from_verified_segment(
+            &reader,
+            vec![placement],
+            &ManifestLimits::default(),
+        )
+        .expect("segment manifest");
+        let manifest_id = node
+            .fabric
+            .write_manifest(&manifest)
+            .expect("write manifest");
+
+        let stem = hex_encode(manifest_id.as_internal_object_id().digest().as_bytes());
+        let rq_dir = node.maintenance_root().join("raptorq");
+        let comp_dir = node.maintenance_root().join("compaction");
+        std::fs::create_dir_all(&rq_dir).expect("create rq dir");
+        std::fs::create_dir_all(&comp_dir).expect("create comp dir");
+
+        let superseded_rq = rq_dir.join(format!("{stem}.rq"));
+        let superseded_microseg = comp_dir.join(format!("{stem}.microseg"));
+        std::fs::write(&superseded_rq, b"superseded-rq-bundle").expect("write superseded rq");
+        std::fs::write(&superseded_microseg, b"superseded-microseg-bytes")
+            .expect("write superseded microseg");
+
+        // A valid-hex .rq whose manifest is absent from fabric must be retained fail-closed.
+        let missing_manifest_rq = rq_dir.join(format!("{}.rq", "ab".repeat(32)));
+        std::fs::write(&missing_manifest_rq, b"no-manifest-fail-closed").expect("write orphan rq");
+        // Unknown filenames must always be retained.
+        let unknown_rq = rq_dir.join("unknown-foreign.rq");
+        std::fs::write(&unknown_rq, b"unknown").expect("write unknown rq");
+
+        // Dry-run reports both superseded artifacts without deleting anything.
+        let dry = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect("dry gc");
+        assert_eq!(dry.superseded_cache_entries, 2);
+        assert_eq!(dry.freed_cache_bytes, 0);
+        assert!(superseded_rq.is_file());
+        assert!(superseded_microseg.is_file());
+
+        // Hold the orphan object: while held, neither artifact is superseded!
+        let mut holds = BTreeSet::new();
+        holds.insert(orphan_id);
+        let held_dry = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: false,
+                    held_objects: holds,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("held dry gc");
+        assert_eq!(held_dry.superseded_cache_entries, 0);
+
+        // Apply sweeps both unretained artifacts while retaining missing-manifest & unknown files.
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("apply gc");
+        assert_eq!(applied.superseded_cache_entries, 2);
+        assert!(applied.freed_cache_bytes > 0);
+        assert!(!superseded_rq.exists());
+        assert!(!superseded_microseg.exists());
+        assert!(missing_manifest_rq.is_file());
+        assert!(unknown_rq.is_file());
+
+        node.shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

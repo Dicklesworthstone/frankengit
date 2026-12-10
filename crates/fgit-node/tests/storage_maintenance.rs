@@ -1390,3 +1390,125 @@ fn gc_runs_natively_async_without_nested_block_on_alongside_concurrent_reads() {
     assert_eq!(post_count, 3);
     node.shutdown().expect("shutdown");
 }
+
+#[test]
+fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_files() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("ancestry-gc-retention");
+        let git_dir = scratch.0.join("src.git");
+        init_bare_git_dir(&git_dir, format);
+        let b1 = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            b"v1 ancestry payload\n",
+        );
+        let t1 = write_tree(&git_dir, format, vec![("100644", "a.txt".to_owned(), b1)]);
+        let c1 = write_commit(&git_dir, format, t1, &[], "first", 10);
+        fs::write(git_dir.join("refs/heads/main"), format!("{c1}\n")).expect("main");
+
+        let config = NodeConfig::new(scratch.0.join("node"), TENANT, REPO)
+            .with_object_format(format)
+            .with_worker_threads(2)
+            .with_persistent_graph_ancestry(true);
+        let (mut node, _) = OneNode::init(config).expect("init");
+        let head = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .expect("head");
+        node.bring_into_service(head.receipt().generation())
+            .expect("bring into service");
+        seed_node(&node, &git_dir, b"seed-h1");
+
+        let h1_status = node
+            .runtime()
+            .block_on(node.build_graph_ancestry_index_in(&node.request_context()))
+            .expect("build h1 ancestry");
+        assert!(h1_status.index_path.is_file());
+
+        // Advance canonical head H1 -> H2 and build H2 ancestry.
+        advance_gc_head(&node, &scratch.0, format, 1);
+        let h2_status = node
+            .runtime()
+            .block_on(node.build_graph_ancestry_index_in(&node.request_context()))
+            .expect("build h2 ancestry");
+        assert!(h2_status.index_path.is_file());
+        assert_ne!(h1_status.index_path, h2_status.index_path);
+
+        // Protect live closure with RaptorQ + compaction; also plant unknown foreign files.
+        let protected = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions::default(),
+            ))
+            .expect("protect live closure");
+        assert!(protected.microsegments_created >= 1);
+        let compacted = node
+            .runtime()
+            .block_on(node.compact_segments_in(
+                &node.request_context(),
+                NodeCompactionOptions {
+                    apply: true,
+                    ..NodeCompactionOptions::default()
+                },
+            ))
+            .expect("compact live closure");
+        assert!(compacted.output_segments >= 1);
+
+        let derived_dir = h1_status
+            .index_path
+            .parent()
+            .expect("derived-index-generations dir");
+        let unknown_idx = derived_dir.join("unknown-foreign.idx");
+        fs::write(&unknown_idx, b"unknown index file").expect("unknown idx");
+        let unknown_rq = node
+            .maintenance_root()
+            .join("raptorq")
+            .join("unknown-foreign.rq");
+        fs::write(&unknown_rq, b"unknown rq file").expect("unknown rq");
+
+        // Dry-run sees the superseded H1 .fggraph1 without deleting it.
+        let dry = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect("dry gc");
+        assert_eq!(dry.superseded_cache_entries, 1);
+        assert!(dry.reclaimable_cache_bytes > 0);
+        assert_eq!(dry.freed_cache_bytes, 0);
+        assert!(h1_status.index_path.is_file());
+
+        // Apply sweeps only superseded H1 .fggraph1 and retains H2, live .rq/.microseg, and unknowns.
+        let applied = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("apply gc");
+        assert_eq!(applied.superseded_cache_entries, 1);
+        assert!(applied.freed_cache_bytes > 0);
+        assert!(!h1_status.index_path.exists());
+        assert!(h2_status.index_path.is_file());
+        assert!(unknown_idx.is_file());
+        assert!(unknown_rq.is_file());
+
+        // Live RaptorQ/compaction artifacts must still scrub clean after GC.
+        let scrub =
+            node.runtime()
+                .block_on(node.scrub_selected_objects_local_in(
+                    &node.request_context(),
+                    ScrubQuery::default(),
+                ))
+                .expect("post-gc scrub");
+        assert!(
+            scrub.findings().is_empty(),
+            "post-gc scrub must have zero findings"
+        );
+        node.shutdown().expect("shutdown");
+    }
+}

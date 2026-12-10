@@ -1029,6 +1029,13 @@ fn unwrap_protected_bundle(
     Ok(ProtectedMicrosegment::decode_wire(&bytes[..split])?)
 }
 
+pub(super) fn read_manifest_bounded_for_gc(
+    node: &OneNode,
+    identity: SegmentManifestId,
+) -> Result<SegmentManifest, StorageMaintenanceRefusal> {
+    targets::read_manifest(node, identity)
+}
+
 pub(crate) fn parse_manifest_id_hex(
     hex_str: &str,
 ) -> Result<SegmentManifestId, StorageMaintenanceRefusal> {

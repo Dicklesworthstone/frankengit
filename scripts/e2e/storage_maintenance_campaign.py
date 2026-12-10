@@ -3,9 +3,9 @@
 
 Drives the compiled `fg` binary across SHA-1 and SHA-256 persisted repositories:
 1. Authenticated GC/retention (`fg gc` dry-run then `--apply`) reclaims planted
-   unreferenced physical objects, abandoned `staging/` residue, and superseded
-   `received-packs/` + `derived-index-generations/` caches while retaining every
-   live authority-reachable object.
+   unreferenced physical objects, abandoned custody-protocol `staging/` residue
+   (`leased-v1-...stage`), and superseded `GRAPH-001` ancestry generations while
+   retaining live objects, live ancestry, and every unknown/foreign file fail-closed.
 2. RaptorQ microsegment protection (`fg repair protect`) persists DUR-016
    (`microsegment_v1`) parity bundles and records measured storage amplification.
 3. Planted on-disk object bit-flip and physical object deletion are detected by
@@ -74,6 +74,43 @@ def run_format(binary: str, algorithm: str) -> dict:
             algorithm,
         ]
 
+        # Build GRAPH-001 ancestry at H1, advance authority head to H2 via a
+        # canonical issue open, and build GRAPH-001 ancestry at H2 so H1's
+        # .fggraph1 file is a genuinely superseded, ownership-bound generation.
+        h1_ancestry = document(invoke(binary, ["graph", "ancestry", "build", *common]))
+        h1_index_path = Path(h1_ancestry["index_path"])
+        require(h1_index_path.is_file(), f"missing H1 ancestry file {h1_index_path}")
+
+        invoke(
+            binary,
+            [
+                "issue",
+                "open",
+                node,
+                TENANT,
+                REPOSITORY,
+                "1",
+                "--trusted-local",
+                "--object-format",
+                algorithm,
+                "--principal",
+                PRINCIPAL,
+                "--idempotency-key",
+                "maint-advance-head",
+                "--expected-version",
+                "0",
+                "--title",
+                "Advance canonical head for GC ancestry supersession",
+                "--body",
+                "",
+            ],
+        )
+
+        h2_ancestry = document(invoke(binary, ["graph", "ancestry", "build", *common]))
+        h2_index_path = Path(h2_ancestry["index_path"])
+        require(h2_index_path.is_file(), f"missing H2 ancestry file {h2_index_path}")
+        require(h2_index_path != h1_index_path, "H2 ancestry path must differ from H1")
+
         # 1. Baseline bundle export before any maintenance or faults.
         before_bundle = root / "before.bundle"
         document(
@@ -94,23 +131,31 @@ def run_format(binary: str, algorithm: str) -> dict:
         )
         before_refs, before_objs = decode_export(before_bundle.read_bytes(), algorithm)
 
-        # 2. Plant orphan physical object + abandoned staging + superseded caches.
+        # 2. Plant orphan physical object + custody-protocol abandoned staging
+        #    (leased-v1) + unknown/foreign files that origin's custody contract
+        #    MUST retain untouched.
         existing_objects = find_canonical_object_files(node)
         orphan_hex = "fe" * (20 if algorithm == "sha1" else 32)
         orphan_file = existing_objects[0].parent / orphan_hex
         orphan_file.write_bytes(b"unreferenced-orphan-payload-for-gc-e2e")
 
-        staging_file = node / "staging" / "abandoned-upload.stage"
-        staging_file.parent.mkdir(parents=True, exist_ok=True)
-        staging_file.write_bytes(b"abandoned-staging-residue" * 4)
+        staging_dir = node / "staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        custody_stage = (
+            staging_dir
+            / "leased-v1-00000001-00000000000000000000000000000001-0000000000000001.stage"
+        )
+        custody_stage.write_bytes(b"abandoned-custody-staging-residue" * 4)
+        unknown_stage = staging_dir / "unknown-foreign.stage"
+        unknown_stage.write_bytes(b"unknown-foreign-stage-must-be-retained")
 
-        received_pack_file = node / "received-packs" / "superseded.pack"
-        received_pack_file.parent.mkdir(parents=True, exist_ok=True)
-        received_pack_file.write_bytes(b"superseded-pack-bytes" * 4)
+        unknown_pack = node / "received-packs" / "unknown-foreign.pack"
+        unknown_pack.parent.mkdir(parents=True, exist_ok=True)
+        unknown_pack.write_bytes(b"unknown-pack-must-be-retained")
 
-        derived_gen_dir = node / "derived-index-generations" / "gen-0"
-        derived_gen_dir.mkdir(parents=True, exist_ok=True)
-        (derived_gen_dir / "old.idx").write_bytes(b"superseded-index-bytes" * 4)
+        unknown_idx = node / "derived-index-generations" / "unknown-foreign.idx"
+        unknown_idx.parent.mkdir(parents=True, exist_ok=True)
+        unknown_idx.write_bytes(b"unknown-index-must-be-retained")
 
         # Dry-run GC must report reclaimable bytes and touch nothing on disk.
         gc_dry = document(invoke(binary, ["gc", *common]))
@@ -118,20 +163,32 @@ def run_format(binary: str, algorithm: str) -> dict:
         require(gc_dry["apply"] is False, "gc dry-run must report apply=false")
         require(gc_dry["total_reclaimable_bytes"] > 0, "gc dry-run must find reclaimable bytes")
         require(gc_dry["total_freed_bytes"] == 0, "gc dry-run must free 0 bytes")
-        require(orphan_file.exists() and staging_file.exists(), "gc dry-run must not delete files")
+        require(gc_dry["abandoned_staging_entries"] >= 1, "gc dry-run must find custody stage")
+        require(gc_dry["superseded_cache_entries"] >= 1, "gc dry-run must find superseded ancestry")
+        require(
+            orphan_file.exists() and custody_stage.exists() and h1_index_path.exists(),
+            "gc dry-run must not delete files",
+        )
 
-        # Apply GC must delete planted residue and preserve every live object.
+        # Apply GC must delete owned residue (orphan, leased-v1 stage, H1 ancestry)
+        # while retaining live H2 ancestry and every unknown/foreign entry.
         gc_apply = document(invoke(binary, ["gc", *common, "--apply"]))
         require(gc_apply["apply"] is True, "gc --apply must report apply=true")
         require(gc_apply["retention_root_published"] is True, "gc --apply must publish retention root")
         require(gc_apply["physically_deleted_objects"] >= 1, "gc --apply must delete orphan object")
-        require(gc_apply["abandoned_staging_entries"] >= 1, "gc --apply must sweep staging residue")
-        require(gc_apply["superseded_cache_entries"] >= 2, "gc --apply must sweep superseded caches")
+        require(gc_apply["abandoned_staging_entries"] >= 1, "gc --apply must sweep custody staging")
+        require(
+            gc_apply["superseded_cache_entries"] >= 1,
+            "gc --apply must sweep superseded GRAPH-001 ancestry generation",
+        )
         require(gc_apply["total_freed_bytes"] > 0, "gc --apply must free >0 bytes")
         require(not orphan_file.exists(), "orphan object must be removed by gc --apply")
-        require(not staging_file.exists(), "staging residue must be removed by gc --apply")
-        require(not received_pack_file.exists(), "received-pack residue must be removed")
-        require(not derived_gen_dir.exists(), "superseded derived-index gen must be removed")
+        require(not custody_stage.exists(), "custody-protocol stage must be removed by gc --apply")
+        require(not h1_index_path.exists(), "superseded H1 ancestry must be removed by gc --apply")
+        require(h2_index_path.exists(), "live H2 ancestry must be retained by gc --apply")
+        require(unknown_stage.exists(), "unknown foreign stage must be retained by gc --apply")
+        require(unknown_pack.exists(), "unknown foreign pack must be retained by gc --apply")
+        require(unknown_idx.exists(), "unknown foreign index must be retained by gc --apply")
 
         # 3. Protect node closure with RaptorQ microsegments.
         protect = document(invoke(binary, ["repair", "protect", *common]))

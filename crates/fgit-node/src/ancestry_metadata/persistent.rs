@@ -318,8 +318,10 @@ fn graph_view_id_string() -> String {
 
 /// Canonical derived path for the `GRAPH-001` file bound to one authority head.
 ///
-/// The filename binds this cache to an exact `authority_head`. Reclamation
-/// requires an owning-store protocol; `fg gc` preserves these generations.
+/// The filename binds this cache to an exact `authority_head`. `fg gc` reclaims
+/// superseded generations through the owning-store protocol in
+/// `OneNode::sweep_superseded_ancestry_generations_in` while retaining the
+/// current head and every unknown or foreign file fail-closed.
 pub(crate) fn persistent_index_path(
     storage_root: &Path,
     tenant: TenantId,
@@ -1861,4 +1863,193 @@ impl OneNode {
             elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         })
     }
+
+    /// Ownership-aware reclamation of superseded `GRAPH-001` ancestry
+    /// generation files under `<storage_root>/derived-index-generations/`.
+    ///
+    /// Retains the freshly authenticated current `RepositoryAuthorityHead`
+    /// generation file, every foreign/unknown filename, every symlink or
+    /// subdirectory, every in-flight `.tmp.` file, and every file belonging to
+    /// a different tenant/repository/incarnation/object-format. Revalidates
+    /// current authority asynchronously before unlinking when `apply` is true.
+    pub(crate) async fn sweep_superseded_ancestry_generations_in(
+        &self,
+        request: &NodeRequestContext,
+        apply: bool,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<AncestryGcSummary, crate::storage_maintenance::StorageMaintenanceRefusal> {
+        use crate::storage_maintenance::StorageMaintenanceRefusal;
+
+        const MAX_ANCESTRY_GC_SCAN: usize = 65_536;
+
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let dir = self.storage_root.join(DERIVED_DIR_NAME);
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AncestryGcSummary::default());
+            }
+            Err(err) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "stat_ancestry_generations_dir",
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if !dir_meta.file_type().is_dir() {
+            return Ok(AncestryGcSummary::default());
+        }
+
+        let initial_head = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?
+            .basis()
+            .id();
+        let initial_head_hex = hex_encode(initial_head.as_internal_object_id().digest().as_bytes());
+        let prefix = format!(
+            "{}-",
+            repo_file_prefix(
+                self.tenant_id,
+                self.repository_id,
+                self.repository_incarnation_id(),
+                self.object_format,
+            )
+        );
+
+        let entries = fs::read_dir(&dir).map_err(|err| StorageMaintenanceRefusal::Io {
+            operation: "read_ancestry_generations_dir",
+            detail: err.to_string(),
+        })?;
+        let mut candidates: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut scanned = 0_usize;
+        for entry in entries {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let entry = entry.map_err(|err| StorageMaintenanceRefusal::Io {
+                operation: "read_ancestry_generations_entry",
+                detail: err.to_string(),
+            })?;
+            scanned = scanned.saturating_add(1);
+            if scanned > MAX_ANCESTRY_GC_SCAN {
+                return Err(StorageMaintenanceRefusal::InvalidQuery(
+                    "ancestry generation GC scan bound exceeded",
+                ));
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(head_hex) = rest.strip_suffix(".fggraph1") else {
+                continue;
+            };
+            if head_hex.len() != 64
+                || !head_hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                continue;
+            }
+            if head_hex == initial_head_hex {
+                continue;
+            }
+            candidates.push((path, head_hex.to_owned(), meta.len()));
+        }
+
+        if candidates.is_empty() {
+            return Ok(AncestryGcSummary::default());
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut summary = AncestryGcSummary {
+            superseded_entries: candidates.len(),
+            reclaimable_bytes: candidates
+                .iter()
+                .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len)),
+            freed_bytes: 0,
+        };
+        if !apply {
+            return Ok(summary);
+        }
+
+        // Hold the exclusive publication fence across final async authority
+        // revalidation and unlinks so a concurrent head transition cannot make
+        // a candidate current mid-sweep. If a publisher holds the fence, defer
+        // safely without deleting anything.
+        let _gc_lease = match self.try_object_gc_lease() {
+            Ok(lease) => lease,
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
+                return Ok(summary);
+            }
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "acquire_gc_lease_for_ancestry_generations",
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let fresh_head = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?
+            .basis()
+            .id();
+        let fresh_head_hex = hex_encode(fresh_head.as_internal_object_id().digest().as_bytes());
+        let mut deleted = 0_usize;
+        let mut reclaimable = 0_u64;
+        for (path, head_hex, len) in candidates {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            if head_hex == fresh_head_hex {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    deleted = deleted.saturating_add(1);
+                    reclaimable = reclaimable.saturating_add(len);
+                    summary.freed_bytes = summary.freed_bytes.saturating_add(len);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "remove_superseded_ancestry_generation",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+        summary.superseded_entries = deleted;
+        summary.reclaimable_bytes = reclaimable;
+        Ok(summary)
+    }
+}
+
+/// Summary of ownership-aware `GRAPH-001` ancestry generation reclamation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AncestryGcSummary {
+    pub superseded_entries: usize,
+    pub reclaimable_bytes: u64,
+    pub freed_bytes: u64,
 }
