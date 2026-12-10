@@ -37,9 +37,10 @@ Include:
 
 ## Disclosure timeline
 
-Coordinated disclosure defaults to **90 days** from initial private report
+Proposed coordinated disclosure timeline: **90 days** from initial private report
 receipt (adjustable by mutual agreement for active exploitation or complex
-protocol fixes).
+protocol fixes), **pending owner confirmation** alongside the supported fix
+window before the first tagged single-node release.
 
 ## Release signing-key fingerprints
 

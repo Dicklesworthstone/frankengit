@@ -102,10 +102,10 @@ downloaded release bundle before installing:
 
 1. **Checksums:** Verify archive and binary digests against the signed
    `SHA256SUMS` manifest (`sha256sum -c SHA256SUMS`).
-2. **Ed25519 signature:** Verify the detached Ed25519 signature on `SHA256SUMS`
-   and the release manifest against the key fingerprint pinned in
-   [`SECURITY.md`](../SECURITY.md). Refuse any archive whose signature fails
-   or names an unpinned key.
+2. **Ed25519 signature (`minisign`):** Verify the detached `minisign` Ed25519
+   signature on `SHA256SUMS` against the public key pinned in
+   [`SECURITY.md`](../SECURITY.md) (`minisign -Vm SHA256SUMS -P <pinned public key>`).
+   Refuse any archive whose signature fails or names an unpinned key.
 3. **SBOM and provenance:** Inspect the accompanying CycloneDX/SPDX SBOM and
    DSR build provenance attestation to confirm the commit SHA, dated nightly
    toolchain (`rust-toolchain.toml`), target triple, and zero unadmitted native
