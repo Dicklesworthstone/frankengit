@@ -1,0 +1,20 @@
+# Clone-at-size ladder rungs (frankengit-epic-zy8q.53), ordered by expanded size.
+# objects / expanded_bytes: `git rev-list --objects <pinned_commit>` and the sum of
+#   `git cat-file --batch-check=%(objectsize)` over that set (the exact closure).
+# packed_bytes: `git pack-objects --revs --stdout` of that closure with Git 2.54.0
+#   (default window, delta reuse from the source repository), measured 2026-12-10.
+# storage_method: fg-import = `clone_ladder.py prepare` imports an exact-closure bare
+#   copy with `fg import --max-expanded-mib 16384` (one run, so <= 16,384 MiB);
+#   copied-storage-root = a copy of a crash-consistent ZFS snapshot of a storage root
+#   that reached the rung by staged stock pushes (rungs above 16,384 MiB).
+# frankengit-5102mib is the frankengit-1tl9 corpus (45,661 objects, 5,349,966,674 bytes).
+# frankengit-8288mib is the state frankengit-s1sk measured (69,155 objects, 8,288 MiB);
+#   exit test CG1b's threshold is this rung.
+# The asupersync rungs are first-parent commits of its main nearest 12 GiB and
+#   15.5 GiB, then its full history as served by the asupersync forge.
+rung	repository	pinned_commit	objects	expanded_bytes	packed_bytes	storage_method	source
+frankengit-5102mib	frankengit	1dc3bcbae3d5ecea8271c748eb43b8268eb2afad	45661	5349966674	34162295	fg-import	https://github.com/Dicklesworthstone/frankengit
+frankengit-8288mib	frankengit	6589b522a5f21fefb9f9fed62ab61011f7a994ad	69155	8691068160	58541265	fg-import	https://github.com/Dicklesworthstone/frankengit
+asupersync-12241mib	asupersync	d917f5155a329819ce1020cc8efaa4b9d2b373a0	37213	12836093793	42570075	fg-import	https://github.com/Dicklesworthstone/asupersync
+asupersync-15864mib	asupersync	45f0698906f4edd10fcc4effb5a916d04ab799f4	43340	16634913849	46660188	fg-import	https://github.com/Dicklesworthstone/asupersync
+asupersync-full	asupersync	793a56c1453546668c56501cceff1ac91c177601	207443	195744978295	392972810	copied-storage-root	https://github.com/Dicklesworthstone/asupersync

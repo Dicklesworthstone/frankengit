@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/e2e/helpers/clone_ladder.py (frankengit-epic-zy8q.53).
+
+Transcripts are recorded ones where the ladder's history has them:
+- REFUSAL_*: frankengit-s1sk's pre-fix control (fg 93158b57a, 2026-12-09), a
+  stock clone of this repository answered with HTTP 503, and the server's own
+  log line naming the typed cause;
+- UNLOGGED_503_*: frankengit-s1sk as filed (fg 62b09bd15), HTTP 503 with no
+  upload-pack cause in the server log;
+- DISCONNECT_*: frankengit-1tl9 (fg 1dc3bcba tree), the session deadline cut
+  the sideband mid-pack.
+Every refusal or failure case is paired with a pass of the same rung shape.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clone_ladder as ladder  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+REFUSAL_CLIENT = ("error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\n"
+                  "fatal: expected 'packfile'\n")
+REFUSAL_SERVER = ('{"type":"authority_retry_summary","schema_version":1}\n'
+                  "Smart HTTP upload fetch refused before response: "
+                  "Pack(EntryCountLimit { actual: 1000001, limit: 1000000 })\n")
+UNLOGGED_503_CLIENT = ("error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\n"
+                       "fatal: expected 'packfile'\n")
+UNLOGGED_503_SERVER = '{"type":"authority_retry_summary","schema_version":1}\n'
+DISCONNECT_CLIENT = "fatal: unexpected disconnect while reading sideband packet\nfatal: early EOF\n"
+STARTED_REFUSAL_SERVER = ("Smart HTTP upload fetch ended after starting response: "
+                          "session deadline exceeded\n")
+STARTED_REFUSAL_CLIENT = "remote: session deadline exceeded\nfatal: early EOF\n"
+
+
+def passing_clone():
+    return ladder.classify_clone(0, False, "", UNLOGGED_503_SERVER, True, True, True)
+
+
+class CloneClassifierTest(unittest.TestCase):
+    def test_pass_requires_every_check(self):
+        self.assertEqual(passing_clone().outcome, "pass")
+        for refs, objects, fsck in [(False, True, True), (True, False, True), (True, True, False)]:
+            with self.subTest(refs=refs, objects=objects, fsck=fsck):
+                verdict = ladder.classify_clone(0, False, "", "", refs, objects, fsck)
+                self.assertEqual((verdict.outcome, verdict.failure_kind),
+                                 ("failure", "verification_mismatch"))
+
+    def test_logged_typed_refusal_is_a_refusal_with_its_cause(self):
+        verdict = ladder.classify_clone(128, False, REFUSAL_CLIENT, REFUSAL_SERVER, None, None, None)
+        self.assertEqual(verdict.outcome, "refusal")
+        self.assertEqual(verdict.refusal_cause,
+                         "Pack(EntryCountLimit { actual: 1000001, limit: 1000000 })")
+        self.assertEqual(passing_clone().outcome, "pass")  # same rung shape, permitted twin
+
+    def test_refusal_after_the_response_started_keeps_its_cause(self):
+        verdict = ladder.classify_clone(128, False, STARTED_REFUSAL_CLIENT, STARTED_REFUSAL_SERVER,
+                                        None, None, None)
+        self.assertEqual((verdict.outcome, verdict.refusal_cause),
+                         ("refusal", "session deadline exceeded"))
+        self.assertEqual(passing_clone().outcome, "pass")
+
+    def test_503_without_a_logged_cause_is_cause_unlogged(self):
+        verdict = ladder.classify_clone(128, False, UNLOGGED_503_CLIENT, UNLOGGED_503_SERVER,
+                                        None, None, None)
+        self.assertEqual((verdict.outcome, verdict.failure_kind), ("failure", "cause_unlogged"))
+        self.assertIsNone(verdict.refusal_cause)
+        self.assertEqual(passing_clone().outcome, "pass")
+
+    def test_disconnect_without_a_cause_is_a_disconnect_failure(self):
+        verdict = ladder.classify_clone(128, False, DISCONNECT_CLIENT, "", None, None, None)
+        self.assertEqual((verdict.outcome, verdict.failure_kind), ("failure", "disconnect"))
+        self.assertEqual(passing_clone().outcome, "pass")
+
+    def test_timeout_is_a_failure_even_with_a_logged_cause(self):
+        verdict = ladder.classify_clone(None, True, "", REFUSAL_SERVER, None, None, None)
+        self.assertEqual((verdict.outcome, verdict.failure_kind), ("failure", "timeout"))
+
+
+class ExportClassifierTest(unittest.TestCase):
+    def passing(self):
+        return ladder.classify_export(0, False, "", True, True, True)
+
+    def test_typed_fg_refusal(self):
+        stderr = "fg: materialize selected git pack exhausted transfer runtime budget (deadline)\n"
+        verdict = ladder.classify_export(2, False, stderr, None, None, None)
+        self.assertEqual((verdict.outcome, verdict.refusal_cause),
+                         ("refusal", "materialize selected git pack exhausted transfer runtime budget (deadline)"))
+        self.assertEqual(self.passing().outcome, "pass")
+
+    def test_crash_signal_and_silent_exit_are_failures(self):
+        cases = [(101, "thread 'main' panicked at src/x.rs:1:1\n", "crash"),
+                 (-9, "", "signal_9"),
+                 (2, "", "cause_unlogged"),
+                 (1, "fg: something\n", "cause_unlogged")]
+        for code, stderr, kind in cases:
+            with self.subTest(code=code):
+                verdict = ladder.classify_export(code, False, stderr, None, None, None)
+                self.assertEqual((verdict.outcome, verdict.failure_kind), ("failure", kind))
+        self.assertEqual(self.passing().outcome, "pass")
+
+    def test_export_mismatch_and_timeout(self):
+        self.assertEqual(ladder.classify_export(0, False, "", True, False, True).failure_kind,
+                         "verification_mismatch")
+        self.assertEqual(ladder.classify_export(None, True, "", None, None, None).failure_kind, "timeout")
+
+
+class LiveGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fg-ladder-live-")
+        self.base = Path(self.tmp.name)
+        (self.base / "live" / "storage").mkdir(parents=True)
+        (self.base / "ladder" / "r1" / "storage").mkdir(parents=True)
+        os.symlink(self.base / "live" / "storage", self.base / "alias")
+        config = self.base / "live.tsv"
+        config.write_text(f"# live\nstorage\t{self.base / 'live' / 'storage'}\nlisten\t127.0.0.1:8091\n")
+        self.live = ladder.load_live([config])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_live_root_its_children_parents_and_aliases_refuse(self):
+        for candidate in [self.base / "live" / "storage", self.base / "live" / "storage" / "x",
+                          self.base / "live", self.base / "alias"]:
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(ladder.LiveTargetRefusal):
+                    ladder.check_not_live(candidate, "127.0.0.1:0", self.live)
+
+    def test_live_listener_refuses_and_a_ladder_root_starts(self):
+        with self.assertRaises(ladder.LiveTargetRefusal):
+            ladder.check_not_live(self.base / "ladder" / "r1" / "storage", "127.0.0.1:8091", self.live)
+        ladder.check_not_live(self.base / "ladder" / "r1" / "storage", "127.0.0.1:0", self.live)
+
+    def test_malformed_live_config_refuses(self):
+        bad = self.base / "bad.tsv"
+        bad.write_text("storage\trelative/path\n")
+        with self.assertRaises(ladder.LadderError):
+            ladder.load_live([bad])
+
+
+class RepoIdsTest(unittest.TestCase):
+    def test_preparation_without_ids_uses_the_generated_rung_ids(self):
+        ids = ladder.RepoIds.from_preparation({"method": "fg-import"})
+        self.assertEqual((ids.tenant, ids.repository, ids.principal),
+                         (ladder.TENANT, ladder.REPOSITORY, ladder.PRINCIPAL))
+        ids.validate()
+
+    def test_copied_root_ids_are_carried_and_malformed_ids_refuse(self):
+        record = {"tenant": "ab" * 16, "repository_id": "cd" * 16, "principal": "ef" * 16}
+        ids = ladder.RepoIds.from_preparation(record)
+        self.assertEqual(ids.repository, "cd" * 16)
+        ids.validate()
+        for bad in ["AB" * 16, "ab" * 15, "ab" * 16 + "0", "../" + "a" * 29]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ladder.LadderError):
+                    ladder.RepoIds(bad, "cd" * 16, "ef" * 16).validate()
+
+
+class ManifestTest(unittest.TestCase):
+    def write(self, text):
+        handle = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
+        handle.write(text)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return Path(handle.name)
+
+    HEADER = "\t".join(ladder.MANIFEST_COLUMNS) + "\n"
+    ROW = "r1\tfrankengit\t" + "a" * 40 + "\t10\t20\t30\tfg-import\tsrc\n"
+
+    def test_valid_manifest(self):
+        rungs = ladder.load_manifest(self.write("# c\n" + self.HEADER + self.ROW))
+        self.assertEqual([r.rung for r in rungs], ["r1"])
+
+    def test_invalid_manifests_refuse(self):
+        for text in [self.ROW, self.HEADER, self.HEADER + self.ROW.replace("a" * 40, "abc123"),
+                     self.HEADER + self.ROW + self.ROW, self.HEADER + self.ROW.replace("fg-import", "rsync")]:
+            with self.subTest(text=text[:40]):
+                with self.assertRaises(ladder.LadderError):
+                    ladder.load_manifest(self.write(text))
+
+    def test_committed_manifest_parses_and_is_ordered_by_size(self):
+        rungs = ladder.load_manifest(REPO_ROOT / "scripts/e2e/suites/transport/clone_ladder.tsv")
+        sizes = [r.expanded_bytes for r in rungs]
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertGreaterEqual(len(rungs), 4)
+        self.assertLess(sizes[0], 6 * 1024**3)
+        self.assertGreater(sizes[-1], 150 * 1024**3)
+
+
+if __name__ == "__main__":
+    unittest.main()
