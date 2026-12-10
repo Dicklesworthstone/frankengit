@@ -186,6 +186,22 @@ struct NodeGcAuthority<'a> {
     live: &'a dyn Fn() -> bool,
 }
 
+impl NodeGcAuthority<'_> {
+    fn page_has_unretained_candidates(&self, after: Option<GitOid>, limit: u16) -> bool {
+        let start = after.map_or(0, |cursor| {
+            self.candidates
+                .partition_point(|candidate| candidate.identity() <= cursor)
+        });
+        let end = start
+            .saturating_add(usize::from(limit))
+            .min(self.candidates.len());
+        self.candidates[start..end].iter().any(|candidate| {
+            let id = candidate.identity();
+            !self.initial_retained.contains(&id) && !self.held_objects.contains(&id)
+        })
+    }
+}
+
 impl AuthenticatedRetentionRegistry for NodeGcAuthority<'_> {
     fn revalidate_root(&self, proposal: &RetentionRootProposal) -> Result<(), StoreRefusal> {
         if !(self.live)() {
@@ -482,45 +498,51 @@ impl OneNode {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
+            let mut hook_ran = false;
             if let Some(mut hook) = before_revalidate.take() {
                 hook();
+                hook_ran = true;
                 if !live() {
                     return Err(StorageMaintenanceRefusal::Cancelled);
                 }
             }
-            // Acquire the exclusive publication fence BEFORE revalidating
-            // authority asynchronously so no concurrent writer can commit a
-            // new head between revalidation and physical deletion, with zero
-            // nested `block_on` calls.
-            let page_lease = if options.apply {
+            // Acquire the exclusive publication fence ONLY on pages that
+            // actually contain unretained physical object candidates so normal
+            // GC runs (e.g. derived-index GC with zero orphan Git objects)
+            // never contend with concurrent durable writers (frankengit-i4ot),
+            // while still fencing async revalidation + unlink with zero nested
+            // `block_on` calls whenever physical deletion is possible.
+            let page_needs_delete_fence = options.apply
+                && authority.page_has_unretained_candidates(after, options.max_candidates);
+            let (_lease_guard, lease_failure) = if page_needs_delete_fence {
                 match self.try_object_gc_lease() {
-                    Ok(lease) => Ok(Some(lease)),
+                    Ok(lease) => (Some(lease), None),
                     Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
-                        Err(LeaseFailure::Busy)
+                        (None, Some(LeaseFailure::Busy))
                     }
                     Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
-                        Err(LeaseFailure::Io(err.kind()))
+                        (None, Some(LeaseFailure::Io(err.kind())))
                     }
                 }
             } else {
-                Ok(None)
+                // Belt-and-suspenders: without an exclusive fence, no physical
+                // unlink is permitted on this page.
+                (None, Some(LeaseFailure::Busy))
             };
-            let (_lease_guard, lease_failure) = match page_lease {
-                Ok(guard) => (guard, None),
-                Err(failure) => (None, Some(failure)),
-            };
-            let fresh = self.materialize_admission_in(request).await.map_err(|_| {
-                StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
-            })?;
-            if !live() {
-                return Err(StorageMaintenanceRefusal::Cancelled);
+            if page_needs_delete_fence || hook_ran {
+                let fresh = self.materialize_admission_in(request).await.map_err(|_| {
+                    StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
+                })?;
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let mut fresh_retained = fresh.selected_closure().closure().objects().clone();
+                for &held in &options.held_objects {
+                    fresh_retained.insert(held);
+                }
+                *authority.revalidated_head.borrow_mut() = fresh.basis().id();
+                *authority.revalidated_retained.borrow_mut() = fresh_retained;
             }
-            let mut fresh_retained = fresh.selected_closure().closure().objects().clone();
-            for &held in &options.held_objects {
-                fresh_retained.insert(held);
-            }
-            *authority.revalidated_head.borrow_mut() = fresh.basis().id();
-            *authority.revalidated_retained.borrow_mut() = fresh_retained;
 
             let outcome = if options.apply {
                 let store = FencedPhysicalStore {

@@ -1984,22 +1984,13 @@ impl OneNode {
             return Ok(summary);
         }
 
-        // Hold the exclusive publication fence across final async authority
-        // revalidation and unlinks so a concurrent head transition cannot make
-        // a candidate current mid-sweep. If a publisher holds the fence, defer
-        // safely without deleting anything.
-        let _gc_lease = match self.try_object_gc_lease() {
-            Ok(lease) => lease,
-            Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
-                return Ok(summary);
-            }
-            Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
-                return Err(StorageMaintenanceRefusal::Io {
-                    operation: "acquire_gc_lease_for_ancestry_generations",
-                    detail: err.to_string(),
-                });
-            }
-        };
+        // Authority head IDs are cryptographically monotonic: once a head is
+        // superseded (`head_hex != initial_head_hex`), it can never become the
+        // current head again, and deleting a derived `.fggraph1` file never
+        // touches canonical Git objects. Revalidate current authority
+        // asynchronously without taking the canonical object-publication
+        // exclusive fence so concurrent durable writers are never blocked
+        // (frankengit-i4ot).
         if !live() {
             return Err(StorageMaintenanceRefusal::Cancelled);
         }

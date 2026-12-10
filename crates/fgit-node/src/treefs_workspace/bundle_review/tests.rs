@@ -131,7 +131,7 @@ fn fixture(format: GitHashAlgorithm) -> (Scratch, OneNode, Fixture) {
         idempotency_key: IdempotencyKey::new(b"inspect-fixture".to_vec()).unwrap(),
         object_format: format,
     };
-    let request = node.request_context();
+    let request = node.command_request_context(None);
     let outcome = node
         .runtime()
         .block_on(node.admit_validated_source_import_durable_in(
@@ -622,7 +622,7 @@ fn unchanged_large_parent_content_is_not_read_for_review_or_sparse_candidate_inp
         idempotency_key: IdempotencyKey::new(b"large-inspection-fixture".to_vec()).unwrap(),
         object_format: format,
     };
-    let request = node.request_context();
+    let request = node.command_request_context(None);
     let outcome = node
         .runtime()
         .block_on(node.admit_validated_source_import_durable_in(
