@@ -1338,8 +1338,47 @@ pub enum NodePackMaterializationRefusal {
     Pack(Box<PackWriteError>),
 }
 
+/// Which operator command's flag bounds a materialized pack, so an envelope
+/// refusal names the remedy for the command that hit it (frankengit-oyq1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackEnvelopeCommand {
+    /// A served clone or fetch: `fg serve --pack-max-expanded-mib`.
+    Serve,
+    /// A local `fg export`, which takes its own `--pack-max-expanded-mib`.
+    Export,
+}
+
 impl Display for NodePackMaterializationRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_for(formatter, PackEnvelopeCommand::Serve)
+    }
+}
+
+/// [`NodePackMaterializationRefusal`] as a given command reports it.
+struct RefusalFor<'a> {
+    refusal: &'a NodePackMaterializationRefusal,
+    command: PackEnvelopeCommand,
+}
+
+impl Display for RefusalFor<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.refusal.fmt_for(formatter, self.command)
+    }
+}
+
+impl NodePackMaterializationRefusal {
+    /// The refusal text for `command`. It differs from [`Display`] only for a
+    /// pack over its envelope, which names that command's own flag: a local
+    /// export must not be told to restart a server.
+    #[must_use]
+    pub fn display_for(&self, command: PackEnvelopeCommand) -> impl Display + '_ {
+        RefusalFor {
+            refusal: self,
+            command,
+        }
+    }
+
+    fn fmt_for(&self, formatter: &mut Formatter<'_>, command: PackEnvelopeCommand) -> fmt::Result {
         match self {
             Self::UnsupportedFetch(feature) => {
                 write!(formatter, "unsupported fetch feature: {feature}")
@@ -1373,10 +1412,10 @@ impl Display for NodePackMaterializationRefusal {
             // transports carry this public cause in a bounded Git ERR packet.
             Self::Pack(error) => match error.as_ref() {
                 PackWriteError::Pack(PackError::TotalExpandedLimit { actual, limit }) => {
-                    write_envelope_refusal(formatter, "objects", *actual, *limit)
+                    write_envelope_refusal(formatter, command, "objects", *actual, *limit)
                 }
                 PackWriteError::OutputLimit { attempted, limit } => {
-                    write_envelope_refusal(formatter, "pack output", *attempted, *limit)
+                    write_envelope_refusal(formatter, command, "pack output", *attempted, *limit)
                 }
                 PackWriteError::WindowCacheLimit { resident, limit } => write!(
                     formatter,
@@ -1424,14 +1463,25 @@ impl NodePackMaterializationRefusal {
 
 fn write_envelope_refusal(
     formatter: &mut Formatter<'_>,
+    command: PackEnvelopeCommand,
     what: &str,
     needed: usize,
     limit: usize,
 ) -> fmt::Result {
+    let (envelope, remedy) = match command {
+        PackEnvelopeCommand::Serve => (
+            "this server's upload envelope",
+            "fg serve --pack-max-expanded-mib",
+        ),
+        PackEnvelopeCommand::Export => (
+            "this export's pack envelope",
+            "fg export ... --pack-max-expanded-mib <MiB>",
+        ),
+    };
     write!(
         formatter,
-        "pack needs {} of {what}, over this server's upload envelope ({} of {what}); the \
-         operator can raise it with fg serve --pack-max-expanded-mib",
+        "pack needs {} of {what}, over {envelope} ({} of {what}); the operator can raise it \
+         with {remedy}",
         envelope_size(needed),
         envelope_size(limit)
     )

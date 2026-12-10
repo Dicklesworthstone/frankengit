@@ -349,3 +349,60 @@ fn only_deadline_refusals_report_that_a_clock_stopped_the_pack() {
         assert!(!other.ended_at_deadline(), "{other}");
     }
 }
+
+/// An envelope refusal names the flag of the command that hit it: a served
+/// clone keeps `fg serve --pack-max-expanded-mib` byte for byte, a local export
+/// names `fg export`. Every other refusal reads the same for both
+/// (frankengit-oyq1).
+#[test]
+fn envelope_refusals_name_the_command_that_hit_them() {
+    use crate::{NodePackMaterializationRefusal, PackEnvelopeCommand};
+    use fgit_pack::{PackError, PackWriteError};
+
+    let pack = |error| NodePackMaterializationRefusal::Pack(Box::new(error));
+    for (refusal, served) in [
+        (
+            pack(PackWriteError::Pack(PackError::TotalExpandedLimit {
+                actual: 2 << 20,
+                limit: 1 << 20,
+            })),
+            "pack needs 2 MiB of objects, over this server's upload envelope (1 MiB of objects); \
+             the operator can raise it with fg serve --pack-max-expanded-mib",
+        ),
+        (
+            pack(PackWriteError::OutputLimit {
+                attempted: 3 << 20,
+                limit: 2 << 20,
+            }),
+            "pack needs 3 MiB of pack output, over this server's upload envelope (2 MiB of pack \
+             output); the operator can raise it with fg serve --pack-max-expanded-mib",
+        ),
+    ] {
+        assert_eq!(refusal.to_string(), served);
+        assert_eq!(
+            refusal.display_for(PackEnvelopeCommand::Serve).to_string(),
+            served
+        );
+        let export = refusal.display_for(PackEnvelopeCommand::Export).to_string();
+        assert!(!export.contains("fg serve"), "{export}");
+        assert!(
+            export.contains("over this export's pack envelope ("),
+            "{export}"
+        );
+        assert!(
+            export.ends_with(
+                "the operator can raise it with fg export ... --pack-max-expanded-mib <MiB>"
+            ),
+            "{export}"
+        );
+    }
+    for other in [
+        pack(PackWriteError::Pack(PackError::DeadlineExceeded)),
+        NodePackMaterializationRefusal::UnsupportedFetch("filter"),
+    ] {
+        assert_eq!(
+            other.display_for(PackEnvelopeCommand::Export).to_string(),
+            other.to_string()
+        );
+    }
+}

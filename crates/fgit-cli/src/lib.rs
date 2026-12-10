@@ -342,7 +342,11 @@ impl Display for CliRefusal {
                 "invalid --pack-compression `{value}`: expected default or adaptive"
             ),
             Self::ExportMaterialization(error) => {
-                write!(formatter, "cannot materialize authority-selected export: {error}")?;
+                write!(
+                    formatter,
+                    "cannot materialize authority-selected export: {}",
+                    error.display_for(fgit_node::PackEnvelopeCommand::Export)
+                )?;
                 if error.ended_at_deadline() {
                     // fg export runs on the command clock (x2mv.4.50), not a
                     // per-byte budget, so a large repository needs a longer
@@ -3461,7 +3465,10 @@ mod command_time_policy_tests {
             .to_string()
         };
         let clock = refusal(PackError::DeadlineExceeded);
-        assert!(clock.starts_with("cannot materialize authority-selected export: "), "{clock}");
+        assert!(
+            clock.starts_with("cannot materialize authority-selected export: "),
+            "{clock}"
+        );
         assert!(
             clock.contains(&format!(
                 "the command clock ({} s) ran out",
@@ -3469,11 +3476,64 @@ mod command_time_policy_tests {
             )),
             "{clock}"
         );
-        assert!(clock.ends_with("fg --timeout-secs <seconds> export ..."), "{clock}");
+        assert!(
+            clock.ends_with("fg --timeout-secs <seconds> export ..."),
+            "{clock}"
+        );
 
-        let size = refusal(PackError::TotalExpandedLimit { actual: 2, limit: 1 });
-        assert!(size.starts_with("cannot materialize authority-selected export: "), "{size}");
+        let size = refusal(PackError::TotalExpandedLimit {
+            actual: 2,
+            limit: 1,
+        });
+        assert!(
+            size.starts_with("cannot materialize authority-selected export: "),
+            "{size}"
+        );
         assert!(!size.contains("--timeout-secs"), "{size}");
         assert!(!size.contains("command clock"), "{size}");
+    }
+
+    /// An export over its pack envelope names `fg export`'s own flag. It used
+    /// to tell the operator to raise `fg serve --pack-max-expanded-mib`, a
+    /// server the export never ran (asupersync full-history export, 2026-12-10).
+    /// The same refusal served to a clone keeps the serving remedy.
+    #[test]
+    fn export_envelope_refusal_names_the_export_flag_not_the_server() {
+        use super::CliRefusal;
+        use fgit_node::NodePackMaterializationRefusal;
+        use fgit_pack::{PackError, PackWriteError};
+
+        for error in [
+            PackWriteError::Pack(PackError::TotalExpandedLimit {
+                actual: 17_191_866_583,
+                limit: 16384 << 20,
+            }),
+            PackWriteError::OutputLimit {
+                attempted: 3 << 20,
+                limit: 2 << 20,
+            },
+        ] {
+            let node = NodePackMaterializationRefusal::Pack(Box::new(error));
+            let served = node.to_string();
+            assert!(
+                served.ends_with("the operator can raise it with fg serve --pack-max-expanded-mib"),
+                "{served}"
+            );
+            let export = CliRefusal::ExportMaterialization(Box::new(node)).to_string();
+            assert!(
+                export.ends_with(
+                    "pack needs 17191866583 bytes of objects, over this export's pack envelope \
+                     (16384 MiB of objects); the operator can raise it with fg export ... \
+                     --pack-max-expanded-mib <MiB>"
+                ) || export.ends_with(
+                    "pack needs 3 MiB of pack output, over this export's pack envelope (2 MiB of \
+                     pack output); the operator can raise it with fg export ... \
+                     --pack-max-expanded-mib <MiB>"
+                ),
+                "{export}"
+            );
+            assert!(!export.contains("fg serve"), "{export}");
+            assert!(!export.contains("command clock"), "{export}");
+        }
     }
 }
