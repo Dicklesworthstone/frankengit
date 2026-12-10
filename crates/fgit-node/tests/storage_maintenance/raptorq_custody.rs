@@ -356,7 +356,7 @@ fn more_than_4096_real_manifest_bundles_use_bounded_payload_pages() {
     let report = node
         .runtime()
         .block_on(node.scrub_and_repair_in(
-            &node.request_context(),
+            &node.command_request_context(None),
             NodeRepairOptions {
                 // The caller's upper bound cannot force all symbol payloads
                 // to be retained at once.

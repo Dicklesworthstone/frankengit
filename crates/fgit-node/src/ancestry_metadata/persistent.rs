@@ -2010,6 +2010,9 @@ impl OneNode {
             .basis()
             .id();
         let fresh_head_hex = hex_encode(fresh_head.as_internal_object_id().digest().as_bytes());
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            return Ok(AncestryGcSummary::default());
+        }
         let mut deleted = 0_usize;
         let mut reclaimable = 0_u64;
         for (path, head_hex, len) in candidates {

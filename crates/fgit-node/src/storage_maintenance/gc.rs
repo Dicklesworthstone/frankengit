@@ -684,9 +684,23 @@ impl OneNode {
         if !live() {
             return Err(StorageMaintenanceRefusal::Cancelled);
         }
+        let maintenance_root = self.maintenance_root();
+        match fs::symlink_metadata(&maintenance_root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(MicrosegmentArtifactGcSummary::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(MicrosegmentArtifactGcSummary::default());
+            }
+            Err(err) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "stat_maintenance_root",
+                    detail: err.to_string(),
+                });
+            }
+        }
         let dirs = [
-            (self.maintenance_root().join("raptorq"), ".rq"),
-            (self.maintenance_root().join("compaction"), ".microseg"),
+            (maintenance_root.join("raptorq"), ".rq"),
+            (maintenance_root.join("compaction"), ".microseg"),
         ];
         let mut any_dir = false;
         for (dir, _) in &dirs {
@@ -820,6 +834,9 @@ impl OneNode {
             fresh_retained.insert(held);
         }
 
+        if !fs::symlink_metadata(&maintenance_root).is_ok_and(|meta| meta.file_type().is_dir()) {
+            return Ok(MicrosegmentArtifactGcSummary::default());
+        }
         let mut deleted = 0_usize;
         let mut reclaimable = 0_u64;
         for (path, manifest_id, len) in candidates {
@@ -835,6 +852,11 @@ impl OneNode {
                     .iter()
                     .any(|entry| fresh_retained.contains(&entry.object_identity()))
             {
+                continue;
+            }
+            if !path.parent().is_some_and(|parent| {
+                fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())
+            }) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1012,6 +1034,62 @@ mod microsegment_gc_tests {
         assert!(!superseded_microseg.exists());
         assert!(missing_manifest_rq.is_file());
         assert!(unknown_rq.is_file());
+
+        // Replacing maintenance/raptorq or maintenance/ with a symlink to an
+        // external directory must never traverse the symlink or delete external
+        // matching filenames.
+        #[cfg(unix)]
+        {
+            let external = dir.join("external-victim");
+            let external_rq_dir = external.join("raptorq");
+            std::fs::create_dir_all(&external_rq_dir).expect("create external rq dir");
+            let victim_rq = external_rq_dir.join(format!("{stem}.rq"));
+            std::fs::write(&victim_rq, b"external-victim-rq").expect("write external victim");
+
+            // (a) Symlinked maintenance/raptorq subdirectory: run_gc_in retains external file.
+            std::fs::remove_dir_all(&rq_dir).expect("remove real raptorq dir");
+            std::os::unix::fs::symlink(&external_rq_dir, &rq_dir).expect("symlink raptorq dir");
+            let sym_sub = node
+                .runtime()
+                .block_on(node.run_gc_in(
+                    &node.request_context(),
+                    NodeGcOptions {
+                        apply: true,
+                        ..NodeGcOptions::default()
+                    },
+                ))
+                .expect("apply gc with symlinked raptorq subdir");
+            assert_eq!(sym_sub.superseded_cache_entries, 0);
+            assert_eq!(sym_sub.freed_cache_bytes, 0);
+            assert!(victim_rq.is_file());
+
+            // (b) Symlinked maintenance/ root: both run_gc_in and direct sweep fail closed.
+            std::fs::remove_dir_all(node.maintenance_root()).expect("remove real maintenance dir");
+            std::os::unix::fs::symlink(&external, node.maintenance_root())
+                .expect("symlink maintenance root");
+            let sym_root_err = node
+                .runtime()
+                .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+                .expect_err("gc refuses symlinked maintenance root");
+            assert!(matches!(
+                sym_root_err,
+                StorageMaintenanceRefusal::Io {
+                    operation: "open_gc_grace_directory",
+                    ..
+                }
+            ));
+            let direct = node
+                .runtime()
+                .block_on(node.sweep_superseded_microsegment_artifacts_in(
+                    &node.request_context(),
+                    &BTreeSet::new(),
+                    true,
+                    &mut || true,
+                ))
+                .expect("direct sweep ignores symlinked maintenance root");
+            assert_eq!(direct, MicrosegmentArtifactGcSummary::default());
+            assert!(victim_rq.is_file());
+        }
 
         node.shutdown().expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
