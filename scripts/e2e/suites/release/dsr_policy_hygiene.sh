@@ -47,7 +47,7 @@ dwp_resolve_checker() {
 }
 
 DWP_CHECKER=$(dwp_resolve_checker)
-fge_assert_cmd CHK-POL-001 'fgit-registry-check binary is executable' test -x "$DWP_CHECKER"
+fge_assert_cmd CHK-POL-019 'fgit-registry-check binary is executable' test -x "$DWP_CHECKER"
 fge_context checker_sha256 "$(fge_digest_file "$DWP_CHECKER")"
 
 dwp_copy_tree() {

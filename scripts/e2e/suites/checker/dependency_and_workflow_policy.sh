@@ -46,7 +46,7 @@ dwp_resolve_checker() {
 }
 
 DWP_CHECKER=$(dwp_resolve_checker)
-fge_assert_cmd CHK-POL-001 'fgit-registry-check binary is executable' test -x "$DWP_CHECKER"
+fge_assert_cmd CHK-POL-COMB-001 'fgit-registry-check binary is executable' test -x "$DWP_CHECKER"
 fge_context checker_sha256 "$(fge_digest_file "$DWP_CHECKER")"
 
 # Copy only the tracked-surface directories/files needed for constitution and
@@ -232,55 +232,55 @@ wf_rustup_output=$DWP_OUTPUT
 fge_phase assert
 
 # x2mv.4.83 assertions
-fge_assert_eq CHK-POL-010 0 "$const_clean_exit" \
+fge_assert_eq CHK-POL-COMB-010 0 "$const_clean_exit" \
   'clean constitution twin passes'
-fge_assert_contains CHK-POL-011 "$const_clean_output" \
+fge_assert_contains CHK-POL-COMB-011 "$const_clean_output" \
   'FrankenGit constitutional verification passed' \
   'clean constitution twin emits pass summary'
 
-fge_assert_ne CHK-POL-012 0 "$const_dup_exit" \
+fge_assert_ne CHK-POL-COMB-012 0 "$const_dup_exit" \
   'duplicate active crate_pattern exits non-zero'
-fge_assert_contains CHK-POL-013 "$const_dup_output" \
+fge_assert_contains CHK-POL-COMB-013 "$const_dup_output" \
   'duplicate active crate_pattern `asupersync` on `DEP-999` shadows/collides with `DEP-001`' \
   'duplicate active crate_pattern reports both row IDs'
 
-fge_assert_ne CHK-POL-014 0 "$const_direct_trans_exit" \
+fge_assert_ne CHK-POL-COMB-014 0 "$const_direct_trans_exit" \
   'direct manifest dependency governed only by allow_transitive row exits non-zero'
-fge_assert_contains CHK-POL-015 "$const_direct_trans_output" \
+fge_assert_contains CHK-POL-COMB-015 "$const_direct_trans_output" \
   'direct Cargo dependency `aead` in crates/fgit-types/Cargo.toml is governed only by transitive row `DEP-014`' \
   'direct-vs-transitive diagnostic names crate, manifest, and governing row'
 
-fge_assert_ne CHK-POL-016 0 "$const_phantom_exit" \
+fge_assert_ne CHK-POL-COMB-016 0 "$const_phantom_exit" \
   'active production allow_by_audit matching zero Cargo.lock packages exits non-zero'
-fge_assert_contains CHK-POL-017 "$const_phantom_output" \
+fge_assert_contains CHK-POL-COMB-017 "$const_phantom_output" \
   'active production allow row `DEP-998` (`phantom-unlinked-crate`) matches zero packages in Cargo.lock' \
   'zero-match allow_by_audit diagnostic names phantom row'
 
 # crz.1 assertions
-fge_assert_eq CHK-POL-020 0 "$wf_clean_exit" \
+fge_assert_eq CHK-POL-COMB-020 0 "$wf_clean_exit" \
   'clean workflow twin passes docs check'
-fge_assert_contains CHK-POL-021 "$wf_clean_output" \
+fge_assert_contains CHK-POL-COMB-021 "$wf_clean_output" \
   'FrankenGit constitutional verification passed' \
   'clean workflow twin emits pass summary'
 
-fge_assert_ne CHK-POL-022 0 "$wf_rch_exit" \
+fge_assert_ne CHK-POL-COMB-022 0 "$wf_rch_exit" \
   'workflow setting RCH_CARGO_WRAPPER_BYPASS exits non-zero'
-fge_assert_contains CHK-POL-023 "$wf_rch_output" \
+fge_assert_contains CHK-POL-COMB-023 "$wf_rch_output" \
   'prohibited RCH_CARGO_WRAPPER_BYPASS' \
   'workflow RCH bypass violation is named'
 
-fge_assert_ne CHK-POL-024 0 "$wf_hosted_exit" \
+fge_assert_ne CHK-POL-COMB-024 0 "$wf_hosted_exit" \
   'workflow using hosted Actions cache/upload-artifact exits non-zero'
-fge_assert_contains CHK-POL-025 "$wf_hosted_output" \
+fge_assert_contains CHK-POL-COMB-025 "$wf_hosted_output" \
   'prohibited hosted GitHub Actions service `actions/cache/restore@' \
   'workflow hosted cache violation is named'
-fge_assert_contains CHK-POL-026 "$wf_hosted_output" \
+fge_assert_contains CHK-POL-COMB-026 "$wf_hosted_output" \
   'prohibited hosted GitHub Actions service `actions/upload-artifact@' \
   'workflow hosted upload-artifact violation is named'
 
-fge_assert_ne CHK-POL-027 0 "$wf_rustup_exit" \
+fge_assert_ne CHK-POL-COMB-027 0 "$wf_rustup_exit" \
   'workflow hardcoding rustup toolchain install exits non-zero'
-fge_assert_contains CHK-POL-028 "$wf_rustup_output" \
+fge_assert_contains CHK-POL-COMB-028 "$wf_rustup_output" \
   'hardcodes `rustup toolchain install`' \
   'workflow hardcoded rustup violation is named'
 
