@@ -46,15 +46,24 @@ has `coverage_complete: false` and a nonempty omission inventory.
 An unborn reference still refuses because it does not select a commit.
 
 Files are sorted by raw path bytes, and each takes the positive document ID of
-its position in that order within this generation. Segment capacity alone may
-trigger deterministic left-first bisection. No malformed document can be skipped
-by splitting. At most 1,024 build attempts and 1 GiB of input reprocessing are
-admitted, alongside the 256-segment and 128 MiB encoded-index ceilings. Source
+its position in that order within this generation. Documents are packed into
+segments first-fit, by the same `fgit_graph::lexical::pack_segments` in the full
+build and the incremental refresh, so both cut a corpus identically. Each attempt
+offers up to 2,048 documents from the current position. When a segment-capacity
+bound refuses document k, the first k documents fit together and become the
+segment, and packing resumes at k. No other refusal cuts a window, so no
+malformed document can be skipped by splitting. A document is processed at most
+three times. The earlier left-first bisection re-read a large file once per
+halving level, and on beads_rust (21 files of 1-8 MiB) it exceeded the 1 GiB
+reprocessing budget. At most 1,024 build attempts and 1 GiB of input
+reprocessing are admitted, alongside the 256-segment and 128 MiB encoded-index
+ceilings. Source
 buffers are dropped before the asynchronous staging phase. This is bounded
 whole-tree rebuilding, not incremental/tombstone indexing or a claim of bounded
 peak RSS/throughput.
 
-One file can exceed a segment by itself, and then no split can place it: its own
+One file can exceed a segment by itself, refused with nothing before it, and
+then no packing can place it: its own
 distinct terms pass the 32,768-term segment dictionary, or its own encoding
 passes the 1 MiB segment bound. Such a file is recorded as an authenticated
 `segment_terms` or `segment_bytes` omission with its exact path, blob, byte

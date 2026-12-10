@@ -102,8 +102,10 @@ its segment count ceiling. Inverted posting metadata is charged to a separate
 64 MiB modeled-size bound; allocator overhead/RSS is not claimed to equal that
 number. Each immutable segment remains individually bounded before decoding.
 The preparation still obeys 20,000 documents, 256 MiB total source, 8 MiB per
-file, 256 segments and 128 MiB encoded index data. Deterministic capacity-only
-splitting is bounded to 1,024 attempts and 1 GiB of modeled source/copy work.
+file, 256 segments and 128 MiB encoded index data. Segments are cut by the
+same deterministic first-fit packing as a full build, so a refresh and a
+rebuild of one corpus agree; it is bounded to 1,024 attempts and 1 GiB of
+modeled source/copy work.
 
 Native source-size limits include reused files. Fetch counters and fetch quota
 charges instead count bytes actually read. A word longer than the profile's

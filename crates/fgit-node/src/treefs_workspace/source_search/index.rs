@@ -11,8 +11,8 @@ use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalError, LexicalIndexStore, LexicalNamespace,
     LexicalOmission, LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment,
-    LexicalSource, LexicalTokenProfile, MAX_DOCUMENTS, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_ATTEMPTS,
-    MAX_SEGMENT_BUILD_WORK, MAX_SEGMENTS, PreparedLexicalIndex, SourceDocument,
+    LexicalSource, LexicalTokenProfile, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_WORK,
+    PreparedLexicalIndex, SegmentRefusal, SourceDocument, pack_segments,
 };
 use fgit_graph::{
     GenerationActivation, GenerationReadLimits, GenerationRecovery, GraphGenerationId,
@@ -30,9 +30,12 @@ fn live(request: &NodeRequestContext) -> Result<(), NodeWorkspaceRefusal> {
     }
 }
 
-/// Split only segment-capacity failures, never malformed content or missing
-/// source. Tree bytes are read once. Bisection is deterministic; its additional
-/// hashing/tokenization is independently bounded and cancellable.
+/// Pack the inventory into segments first-fit (fgit_graph::lexical::pack_segments).
+/// Only segment-capacity refusals cut a window, never malformed content or
+/// missing source. Tree bytes are read once. Packing is deterministic; its
+/// additional hashing/tokenization is bounded by MAX_SEGMENT_BUILD_WORK, charged
+/// for a whole window before each attempt and refunded for the documents the
+/// attempt did not reach, and is cancellable.
 ///
 /// A single verified document that exceeds a segment's own capacity is added
 /// to `omissions` as a typed receipt (frankengit-1v5k), and its ID stays
@@ -48,75 +51,51 @@ fn segments(
     if !request_live() {
         return Err(LexicalError::Cancelled.into());
     }
-    let mut output = Vec::new();
-    let mut attempts = 0usize;
+    let cost = |input: &Document| input.bytes.len() + input.path.len();
     let mut rescanned = 0usize;
-    let mut encoded_bytes = 0usize;
-    for (group, chunk) in documents.chunks(MAX_DOCUMENTS).enumerate() {
-        let first = group * MAX_DOCUMENTS;
-        let mut pending = vec![(first, chunk)];
-        while let Some((offset, inputs)) = pending.pop() {
-            if !request_live() {
-                return Err(LexicalError::Cancelled.into());
-            }
-            attempts += 1;
-            if attempts > MAX_SEGMENT_BUILD_ATTEMPTS {
-                return Err(LexicalError::Limit("segment build attempts").into());
-            }
-            let bytes: usize = inputs
-                .iter()
-                .map(|input| input.bytes.len() + input.path.len())
-                .sum();
+    let packing = pack_segments(
+        documents,
+        |window, position| {
+            let offered: usize = window.iter().map(cost).sum();
             rescanned = rescanned
-                .checked_add(bytes)
+                .checked_add(offered)
                 .filter(|n| *n <= MAX_SEGMENT_BUILD_WORK)
-                .ok_or(LexicalError::Limit("segment build byte work"))?;
-            let built = LexicalSegment::build_with_profile(
+                .ok_or(SegmentRefusal {
+                    error: LexicalError::Limit("segment build byte work"),
+                    admitted: 0,
+                })?;
+            let built = LexicalSegment::build_prefix_with_profile(
                 token_profile,
                 namespace,
-                offset as u64 + 1,
-                inputs.iter().map(|input| SourceDocument {
+                position as u64 + 1,
+                window.iter().map(|input| SourceDocument {
                     path: &input.path,
                     blob: input.blob,
                     content: &input.bytes,
                 }),
                 request_live,
             );
-            match built {
-                Ok(segment) => {
-                    if output.len() == MAX_SEGMENTS {
-                        return Err(LexicalError::Limit("index segments").into());
-                    }
-                    encoded_bytes = encoded_bytes
-                        .checked_add(segment.encode(request_live)?.len())
-                        .filter(|n| *n <= MAX_INDEX_BYTES)
-                        .ok_or(LexicalError::Limit("index bytes"))?;
-                    output.push(segment);
-                }
-                Err(LexicalError::Limit(
-                    "documents" | "dictionary terms" | "postings" | "segment bytes",
-                )) if inputs.len() > 1 => {
-                    let middle = inputs.len() / 2;
-                    pending.push((offset + middle, &inputs[middle..]));
-                    pending.push((offset, &inputs[..middle]));
-                }
-                Err(error) => match inputs {
-                    [input] => match LexicalOmission::for_segment_capacity(
-                        &error,
-                        &input.path,
-                        input.blob,
-                        input.bytes.len(),
-                    ) {
-                        Some(omission) => omissions.push(omission),
-                        None => return Err(error.into()),
-                    },
-                    _ => return Err(error.into()),
-                },
+            if let Err(refusal) = &built {
+                // Refund the documents after the refused one: never read.
+                let reached = (refusal.admitted + 1).min(window.len());
+                rescanned -= window[reached..].iter().map(cost).sum::<usize>();
             }
-        }
-    }
+            built
+        },
+        |input, error| {
+            LexicalOmission::for_segment_capacity(error, &input.path, input.blob, input.bytes.len())
+        },
+    )?;
+    omissions.extend(packing.omissions);
     omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    Ok(output)
+    let mut encoded_bytes = 0usize;
+    for segment in &packing.segments {
+        encoded_bytes = encoded_bytes
+            .checked_add(segment.encode(request_live)?.len())
+            .filter(|n| *n <= MAX_INDEX_BYTES)
+            .ok_or(LexicalError::Limit("index bytes"))?;
+    }
+    Ok(packing.segments)
 }
 
 impl OneNode {

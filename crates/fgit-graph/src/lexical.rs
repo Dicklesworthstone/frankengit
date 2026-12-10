@@ -16,8 +16,10 @@
 //! This derived graph cannot authorize a read or publish repository state.
 
 mod encoding;
+mod packing;
 mod stored;
 mod tokenizer;
+pub use packing::{SegmentPacking, SegmentRefusal, is_segment_capacity_refusal, pack_segments};
 pub use stored::scoped;
 pub use stored::{
     DEFAULT_LEXICAL_CACHE_BYTES, IndexError, IndexedLexicalReport, LexicalIndexStore,
@@ -230,6 +232,42 @@ impl LexicalSegment {
         documents: impl IntoIterator<Item = SourceDocument<'a>>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<Self, LexicalError> {
+        Self::build_prefix_with_profile(token_profile, namespace, first_id, documents, live)
+            .map_err(|refusal| refusal.error)
+    }
+
+    /// [`Self::build_with_profile`], reporting with a refusal how many leading
+    /// documents were completely admitted before it. A capacity refusal with
+    /// `admitted == k` means the first `k` documents fit one segment together;
+    /// when the final encoding refuses, every document was admitted. This is
+    /// what [`pack_segments`] cuts on (frankengit-1v5k).
+    pub fn build_prefix_with_profile<'a>(
+        token_profile: LexicalTokenProfile,
+        namespace: LexicalNamespace,
+        first_id: u64,
+        documents: impl IntoIterator<Item = SourceDocument<'a>>,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<Self, SegmentRefusal> {
+        let mut admitted = 0;
+        Self::build_counting(
+            token_profile,
+            namespace,
+            first_id,
+            documents,
+            live,
+            &mut admitted,
+        )
+        .map_err(|error| SegmentRefusal { error, admitted })
+    }
+
+    fn build_counting<'a>(
+        token_profile: LexicalTokenProfile,
+        namespace: LexicalNamespace,
+        first_id: u64,
+        documents: impl IntoIterator<Item = SourceDocument<'a>>,
+        live: &mut impl FnMut() -> bool,
+        admitted: &mut usize,
+    ) -> Result<Self, LexicalError> {
         check(live)?;
         token_profile.validate()?;
         if first_id == 0 {
@@ -243,6 +281,7 @@ impl LexicalSegment {
         };
         let (mut source_bytes, mut postings, mut encoded_bound) = (0usize, 0usize, 128usize);
         for document in documents {
+            *admitted = result.documents.len();
             check(live)?;
             if result.documents.len() == MAX_DOCUMENTS {
                 return Err(LexicalError::Limit("documents"));
@@ -332,6 +371,7 @@ impl LexicalSegment {
                 })?;
             }
         }
+        *admitted = result.documents.len();
         check(live)?;
         if result.documents.is_empty() {
             return Err(LexicalError::Invalid("empty segment"));

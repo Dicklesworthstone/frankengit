@@ -7,12 +7,12 @@ use super::{
     AsyncAuthorityStore, AuthorityStore, BTreeMap, Entry, GenerationActivation, GitOid,
     ImmutableRead, IndexError, IndexedDocument, LexicalError, LexicalIndexStore, LexicalOmission,
     LexicalReadLimits, LexicalSegment, LexicalSelection, LexicalSource, LexicalTokenProfile,
-    MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS,
-    MAX_SEGMENT_BUILD_ATTEMPTS, MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SEGMENTS,
-    MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex, SegmentRef, SourceDocument,
-    StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid, payload,
-    payload_key,
+    MAX_FILE_BYTES, MAX_INDEX_BYTES, MAX_INDEX_DOCUMENTS, MAX_POSTINGS, MAX_SEGMENT_BUILD_WORK,
+    MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, PreparedLexicalIndex, SegmentRef,
+    SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid,
+    payload, payload_key,
 };
+use crate::lexical::{SegmentRefusal, pack_segments};
 
 /// A complete new inventory row. `None` explicitly requests the exact prior
 /// path/blob's postings. `Some(&[])` is a freshly read empty blob, not reuse.
@@ -230,12 +230,16 @@ impl LexicalReuse {
         })
     }
 
+    /// Builds one segment from `rows`, recording in `admitted` how many leading
+    /// rows were completely admitted when it refuses (all of them when the
+    /// final encoding refuses), which is where packing cuts (frankengit-1v5k).
     fn segment(
         &self,
         rows: &[RefreshDocument<'_>],
         first: usize,
         work: &mut usize,
         live: &mut impl FnMut() -> bool,
+        admitted: &mut usize,
     ) -> Result<LexicalSegment, LexicalError> {
         let mut result = LexicalSegment {
             namespace: self.source.namespace,
@@ -245,6 +249,7 @@ impl LexicalReuse {
         };
         let (mut postings, mut encoded_bound) = (0, 128);
         for (offset, &row) in rows.iter().enumerate() {
+            *admitted = offset;
             check(live)?;
             let cost = match row.content {
                 Some(bytes) => bytes.len() + row.path.len() + 64,
@@ -296,6 +301,7 @@ impl LexicalReuse {
                 target.lengths.extend(columns.lengths);
             }
         }
+        *admitted = rows.len();
         result.encode(live)?;
         check(live)?;
         Ok(result)
@@ -389,58 +395,43 @@ impl LexicalReuse {
             bounded_add(&mut total_bytes, bytes, MAX_SOURCE_BYTES, "source bytes")?;
         }
         stats.prior_documents_not_reused = self.documents.len() - stats.reused_documents;
-        let (mut parts, mut attempts, mut encoded_bytes) = (Vec::new(), 0, 0);
-        for (group, chunk) in rows.chunks(MAX_DOCUMENTS).enumerate() {
-            let mut pending = vec![(group * MAX_DOCUMENTS, chunk)];
-            while let Some((first, input)) = pending.pop() {
-                check(live)?;
-                attempts += 1;
-                if attempts > MAX_SEGMENT_BUILD_ATTEMPTS {
-                    return Err(IndexError::Lexical(LexicalError::Limit(
-                        "segment build attempts",
-                    )));
-                }
-                match self.segment(input, first, &mut stats.build_work_bytes, live) {
-                    Ok(segment) => {
-                        if parts.len() == MAX_SEGMENTS {
-                            return Err(LexicalError::Limit("index segments").into());
-                        }
-                        bounded_add(
-                            &mut encoded_bytes,
-                            segment.encode(live)?.len(),
-                            MAX_INDEX_BYTES,
-                            "index bytes",
-                        )?;
-                        parts.push(segment);
-                    }
-                    Err(LexicalError::Limit(
-                        "documents" | "dictionary terms" | "postings" | "segment bytes",
-                    )) if input.len() > 1 => {
-                        let middle = input.len() / 2;
-                        pending.push((first + middle, &input[middle..]));
-                        pending.push((first, &input[..middle]));
-                    }
-                    // A fresh document over a segment's capacity by itself is a
-                    // typed omission and its ID stays unused (frankengit-1v5k).
-                    // A reused document already fit a predecessor segment, so
-                    // its refusal, like every other, still fails the build.
-                    Err(error) => match input {
-                        [row] => match row.content.and_then(|bytes| {
-                            LexicalOmission::for_segment_capacity(
-                                &error,
-                                row.path,
-                                row.blob,
-                                bytes.len(),
-                            )
-                        }) {
-                            Some(omission) => omissions.push(omission),
-                            None => return Err(error.into()),
-                        },
-                        _ => return Err(error.into()),
-                    },
-                }
-            }
+        // First-fit packing shared with the full build, so a refresh cuts a
+        // corpus exactly as a rebuild of it does (frankengit-1v5k).
+        let packing = pack_segments(
+            rows,
+            |window, position| {
+                let mut admitted = 0;
+                self.segment(
+                    window,
+                    position,
+                    &mut stats.build_work_bytes,
+                    live,
+                    &mut admitted,
+                )
+                .map_err(|error| SegmentRefusal { error, admitted })
+            },
+            // A fresh document over a segment's capacity by itself is a typed
+            // omission and its ID stays unused. A reused document already fit a
+            // predecessor segment, so its refusal, like every other, still
+            // fails the build.
+            |row, error| {
+                row.content.and_then(|bytes| {
+                    LexicalOmission::for_segment_capacity(error, row.path, row.blob, bytes.len())
+                })
+            },
+        )?;
+        let mut encoded_bytes = 0;
+        for segment in &packing.segments {
+            check(live)?;
+            bounded_add(
+                &mut encoded_bytes,
+                segment.encode(live)?.len(),
+                MAX_INDEX_BYTES,
+                "index bytes",
+            )?;
         }
+        omissions.extend(packing.omissions);
+        let parts = packing.segments;
         omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         let prepared = PreparedLexicalIndex::with_profile(
             self.token_profile,
