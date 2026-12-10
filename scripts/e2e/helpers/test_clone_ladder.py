@@ -206,6 +206,14 @@ class ManifestTest(unittest.TestCase):
             with self.assertRaises(ladder.LadderError):
                 lookup("not-a-forge")
 
+    def test_the_smoke_repository_is_declared_with_the_base_flags(self):
+        # clone_ladder_smoke.sh describes its rung as repository "generated";
+        # without an entry its permitted twin fails as a harness error.
+        smoke = (REPO_ROOT / "scripts/e2e/suites/transport/clone_ladder_smoke.sh").read_text()
+        self.assertIn(f"--repository {ladder.SMOKE_REPOSITORY} ", smoke)
+        self.assertEqual(ladder.serve_flags(ladder.SMOKE_REPOSITORY), ladder.BASE_SERVE_FLAGS)
+        self.assertEqual(ladder.export_flags(ladder.SMOKE_REPOSITORY), ladder.export_flags("frankengit"))
+
 
 if __name__ == "__main__":
     unittest.main()

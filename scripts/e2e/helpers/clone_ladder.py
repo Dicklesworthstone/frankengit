@@ -71,8 +71,13 @@ BASE_SERVE_FLAGS = (
     "--pack-cache-mib", "1024",
     "--session-timeout-secs", "900",
 )
+# `generated` is the smoke suite's synthetic repository (clone_ladder_smoke.sh,
+# `describe --repository generated`): no forge serves it, so it takes the base
+# flags. Any other undeclared repository refuses rather than guessing.
+SMOKE_REPOSITORY = "generated"
 PRODUCTION_SERVE_FLAGS = {
     "frankengit": BASE_SERVE_FLAGS,
+    SMOKE_REPOSITORY: BASE_SERVE_FLAGS,
     "asupersync": (
         "--max-in-flight", "16",
         "--pack-max-expanded-mib", "16384",
@@ -85,6 +90,7 @@ PRODUCTION_SERVE_FLAGS = {
 # `fg export` takes the pack bounds of the same forge.
 PRODUCTION_EXPORT_FLAGS = {
     "frankengit": ("--pack-max-expanded-mib", "16384"),
+    SMOKE_REPOSITORY: ("--pack-max-expanded-mib", "16384"),
     "asupersync": ("--pack-max-expanded-mib", "16384", "--pack-max-blob-mib", "128"),
 }
 
