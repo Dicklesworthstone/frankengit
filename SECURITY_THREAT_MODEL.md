@@ -453,6 +453,12 @@ object envelopes (`VERIFY_SPEC.md` §12).
 - capability serialized into logs/context/cache;
 - cross-site request forgery: a page in the operator's browser sends a
   state-changing request that rides an ambient, browser-cached credential;
+- Profile 3 authenticated trusted-proxy private-hop exposure: the private hop
+  between an external TLS-terminating load balancer and a non-loopback
+  `fg serve-http` listener is plaintext HTTP carrying client bearer tokens;
+  another host on the private network remains in the threat model and could
+  attempt direct connections, header forgery, or secret replay
+  (`frankengit-epic-zy8q.58`);
 - Profile 3 isolation-only direct-reach bypass: another host inside the private
   network reaches a non-loopback `fg serve-http` listener directly without
   traversing the load balancer, attempting to bypass proxy controls or spoof
@@ -493,6 +499,22 @@ object envelopes (`VERIFY_SPEC.md` §12).
   origin (an external TLS terminator's), never from request headers; native
   APIs accept only explicit Bearer credentials, never ambient Basic ones
   (frankengit-root-doctrine-x2mv.4.31).
+- Profile 3 authenticated trusted-proxy serving mode (`frankengit-epic-zy8q.58`,
+  [`docs/TRUSTED_PROXY_PROFILE.md`](docs/TRUSTED_PROXY_PROFILE.md)): a
+  non-loopback `fg serve-http` listener starts only on an admitted private
+  numeric address matching an operator-owned private profile file (`0600`,
+  regular file, single link, no final symlink). Enforcement runs in order:
+  (1) normalized source-CIDR allowlist check at `accept` before reading any
+  request byte (closing out-of-range connections immediately and counting the
+  refusal); (2) constant-time SHA-256 verification of the declared proxy
+  credential header against a per-request-reread private secret file before
+  cross-site checks, route lookup, or repository authentication (failing closed
+  on missing/invalid secret replacements with no fallback). `X-Forwarded-Proto`
+  and `Forwarded` `proto`/`host` are honored only after both checks pass and
+  only for browser origin checks and logs; forwarded identity headers never
+  authenticate. Because the private hop remains plaintext HTTP carrying client
+  bearer tokens, other hosts on the private network stay in the threat model
+  and network isolation/VPC firewalls remain complementary defense in depth.
 - Profile 3 isolation-only serving mode (`frankengit-epic-zy8q.3`,
   `frankengit-epic-zy8q.58`, `frankengit-epic-zy8q.78`) for load balancers
   that cannot inject a per-installation proxy credential is ratified only under

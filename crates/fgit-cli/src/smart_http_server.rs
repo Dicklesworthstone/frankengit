@@ -31,8 +31,9 @@ mod workflow;
 #[cfg(all(test, unix))]
 mod token_file_tests;
 
-const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository-id> <loopback-address>
+const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository-id> <loopback-or-trusted-proxy-address>
   --trusted-local (--token-file <path> --principal <id> | --credentials-file <path>)
+  [--trusted-proxy-profile <private-file>]
   [--allow-receive] [--allow-issues] [--allow-discussions] [--allow-outcomes] [--allow-pulls] [--allow-source]
   [--allow-protection] [--enable-default-branch-admin] [--allow-queues] [--allow-queue-landings]
   [--lfs-root <private-directory>] [--artifact-root <absolute-private-directory>]
@@ -479,10 +480,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let repository = RepositoryId::from_hex(&arguments[2]).map_err(|_| "invalid repository ID")?;
     let listen: SocketAddr = arguments[3]
         .parse()
-        .map_err(|_| "expected a numeric loopback socket address")?;
-    if !listen.ip().is_loopback() {
-        return Err("serve-http refuses non-loopback plaintext listeners".into());
-    }
+        .map_err(|_| "expected a numeric socket address")?;
     let mut flags = BTreeMap::new();
     let mut index_refs = Vec::new();
     let mut workflow_inputs = Vec::new();
@@ -549,6 +547,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
                     | "--trusted-origin"
+                    | "--trusted-proxy-profile"
                     | "--entitlement-file"
                     | "--metrics-address"
                     | "--import-receipts-dir"
@@ -648,6 +647,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             return Err(format!("duplicate serve-http option {name}"));
         }
     }
+    let trusted_proxy =
+        crate::guarded_git_server::parse_http_trusted_proxy_profile(&flags, listen)?;
     if !flags.contains_key("--trusted-local") {
         return Err(
             "--trusted-local is required for this operator-owned capability profile".into(),
@@ -922,6 +923,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         config = config.with_http_trusted_origin(
             HttpTrustedOrigin::try_new(origin).map_err(|refusal| refusal.to_string())?,
         );
+    }
+    if let Some(trusted_proxy) = trusted_proxy {
+        config = config.with_http_trusted_proxy(trusted_proxy);
     }
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(

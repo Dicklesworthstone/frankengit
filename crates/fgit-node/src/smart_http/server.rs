@@ -41,6 +41,7 @@ pub use routing::{
     idle_retention_per_route,
 };
 mod stock_receive;
+pub mod trusted_proxy;
 mod upload_liveness;
 
 use std::io::{self, Read, Write};
@@ -558,7 +559,16 @@ impl OneNode {
         let address = listener
             .local_addr()
             .map_err(|source| io_error("inspect HTTP listener", source))?;
-        if !address.ip().is_loopback() {
+        if let Some(trusted_proxy) = self.service_config.http_trusted_proxy() {
+            trusted_proxy
+                .check_bound_address(address)
+                .map_err(|error| {
+                    io_error(
+                        "configure Smart HTTP service",
+                        io::Error::new(io::ErrorKind::InvalidInput, error),
+                    )
+                })?;
+        } else if !address.ip().is_loopback() {
             return Err(invalid_configuration(
                 "Smart HTTP requires a loopback listener",
             ));
@@ -666,7 +676,16 @@ impl OneNode {
         let address = listener
             .local_addr()
             .map_err(|source| io_error("inspect HTTP listener", source))?;
-        if !address.ip().is_loopback() {
+        let trusted_proxy = profiles.first().config.http_trusted_proxy().cloned();
+        if let Some(tp) = &trusted_proxy {
+            tp.check_bound_address(address).map_err(|error| {
+                io_error(
+                    "configure Smart HTTP service",
+                    io::Error::new(io::ErrorKind::InvalidInput, error),
+                )
+            })?;
+            tp.emit_startup_log(address);
+        } else if !address.ip().is_loopback() {
             return Err(invalid_configuration(
                 "Smart HTTP requires a loopback listener",
             ));
@@ -954,7 +973,7 @@ impl OneNode {
                 self.runtime.wait_for(Duration::from_millis(1));
                 continue;
             }
-            let (stream, _) = match listener.accept() {
+            let (stream, peer) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -968,6 +987,31 @@ impl OneNode {
             };
             accepted += 1;
             last_activity = Instant::now();
+            // Stage 1 (accept): check trusted-proxy source CIDR before reading
+            // a single request byte or scheduling a request worker.
+            if let Some(tp) = &trusted_proxy
+                && !tp.allows_peer(peer.ip())
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+                drop(stream);
+                refused.fetch_add(1, Ordering::Relaxed);
+                metrics_registry.record_request(
+                    metrics::ServiceClass::Unknown,
+                    metrics::RequestOutcome::Refused,
+                );
+                metrics_registry.record_refusal_cause(metrics::RefusalCause::ProxyRefused);
+                trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
+                    listener: Some(address),
+                    peer_class: "out_of_range",
+                    stage: "accept",
+                    credential_check: "skipped",
+                    outcome: "refused",
+                    refusal_cause: Some("peer_not_in_allowed_cidr"),
+                    forwarded: None,
+                    elapsed_ms: 0,
+                });
+                continue;
+            }
             // Queue time counts against ingress: a queued peer does not acquire
             // a new wall-clock allowance when a blocking worker becomes free.
             let deadline = GitDaemonSessionDeadline::new(
@@ -1171,6 +1215,8 @@ enum Status {
     Unavailable,
     /// A state-changing request from another site (frankengit-root-doctrine-x2mv.4.31).
     CrossSite,
+    /// Trusted-proxy Stage 2 credential refusal before routing/auth (`frankengit-epic-zy8q.58`).
+    ProxyAuthRefused,
 }
 impl Status {
     const fn line(self) -> &'static str {
@@ -1194,6 +1240,7 @@ impl Status {
             Self::RateLimited => "429 Too Many Requests",
             Self::Unavailable => "503 Service Unavailable",
             Self::CrossSite => "403 Forbidden",
+            Self::ProxyAuthRefused => "403 Forbidden",
         }
     }
 }
@@ -1570,6 +1617,8 @@ fn write_error(
         }
     } else if status == Status::CrossSite {
         "cross-site request refused: its Origin (or Sec-Fetch-Site) is not this server; nothing was changed\n"
+    } else if status == Status::ProxyAuthRefused {
+        "trusted-proxy request refused: missing or invalid proxy credential\n"
     } else {
         "Smart HTTP request refused\n"
     };
@@ -1610,10 +1659,20 @@ fn write_error(
 /// Own origins come from the accepted socket's local address and the
 /// operator's configuration, never from a request header, so no request can
 /// name itself as this server.
+#[cfg(test)]
 fn refuses_cross_site(
     envelope: &head::Envelope<'_>,
     local: Option<SocketAddr>,
     trusted: Option<&HttpTrustedOrigin>,
+) -> bool {
+    refuses_cross_site_with_forwarded(envelope, local, trusted, None)
+}
+
+fn refuses_cross_site_with_forwarded(
+    envelope: &head::Envelope<'_>,
+    local: Option<SocketAddr>,
+    trusted: Option<&HttpTrustedOrigin>,
+    forwarded: Option<&trusted_proxy::ForwardedOrigin>,
 ) -> bool {
     #[cfg(unix)]
     let overridden_upload = lfs::overrides_read_method(envelope);
@@ -1632,11 +1691,15 @@ fn refuses_cross_site(
     let own = |authority: &str| {
         listener(authority)
             || trusted.is_some_and(|trusted| authority.eq_ignore_ascii_case(trusted.authority()))
+            || forwarded
+                .and_then(|fwd| fwd.host.as_deref())
+                .is_some_and(|host| authority.eq_ignore_ascii_case(host))
     };
     match envelope.origin {
         Some(origin) if origin != "null" => {
             !(origin.strip_prefix("http://").is_some_and(listener)
-                || trusted.is_some_and(|trusted| origin.eq_ignore_ascii_case(trusted.as_str())))
+                || trusted.is_some_and(|trusted| origin.eq_ignore_ascii_case(trusted.as_str()))
+                || forwarded.is_some_and(|fwd| fwd.matches_browser_origin(origin, envelope.host)))
         }
         _ if site.is_some_and(|site| site.eq_ignore_ascii_case("same-origin")) => {
             !envelope.host.is_some_and(own)
@@ -1749,6 +1812,11 @@ fn serve_connection_with_routes_and_metrics(
     let mut recovery = false;
     let mut recovery_error = None;
     let mut upload_unavailable = None;
+    let req_started = Instant::now();
+    let trusted_proxy_active = ingress.config.http_trusted_proxy().is_some();
+    let mut proxy_credential_check: &'static str = "skipped";
+    let mut proxy_forwarded: Option<trusted_proxy::ForwardedOrigin> = None;
+    let mut proxy_logged = false;
     let served = (|| -> Result<(), Status> {
         let limits = routes.map_or(ingress.http, routing::Profiles::http_limits);
         let bytes = read_head(&mut reader, limits)?;
@@ -1757,7 +1825,44 @@ fn serve_connection_with_routes_and_metrics(
         // adapter can reveal whether the configured repository route matched.
         let envelope = head::parse(&bytes, limits)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
-        if refuses_cross_site(&envelope, local, ingress.config.http_trusted_origin()) {
+        // Stage 2 (proxy_auth): verify proxy credential in constant time before
+        // cross-site checks, routing, or repository authentication. Forwarded
+        // headers are extracted ONLY if this check passes.
+        if let Some(tp) = ingress.config.http_trusted_proxy() {
+            match tp.verify_request_head(&bytes[..envelope.consumed]) {
+                trusted_proxy::ProxyAuthOutcome::Passed {
+                    credential_check,
+                    forwarded,
+                } => {
+                    proxy_credential_check = credential_check;
+                    proxy_forwarded = forwarded;
+                }
+                trusted_proxy::ProxyAuthOutcome::Refused {
+                    credential_check,
+                    refusal_cause,
+                } => {
+                    proxy_credential_check = credential_check;
+                    proxy_logged = true;
+                    trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
+                        listener: local,
+                        peer_class: "in_range",
+                        stage: "proxy_auth",
+                        credential_check,
+                        outcome: "refused",
+                        refusal_cause: Some(refusal_cause),
+                        forwarded: None,
+                        elapsed_ms: req_started.elapsed().as_millis(),
+                    });
+                    return Err(Status::ProxyAuthRefused);
+                }
+            }
+        }
+        if refuses_cross_site_with_forwarded(
+            &envelope,
+            local,
+            ingress.config.http_trusted_origin(),
+            proxy_forwarded.as_ref(),
+        ) {
             return Err(Status::CrossSite);
         }
         if metrics::is_route(envelope.target) {
@@ -2501,6 +2606,31 @@ fn serve_connection_with_routes_and_metrics(
         }
         result
     })();
+    if trusted_proxy_active && !proxy_logged {
+        let (stage, outcome, refusal_cause) = match served {
+            Ok(()) => ("auth", "pass", None),
+            Err(Status::NotFound) => ("route", "refused", Some("route_not_found")),
+            Err(Status::CrossSite) => ("route", "refused", Some("cross_site_refused")),
+            Err(Status::Unauthorized) => ("auth", "refused", Some("unauthorized")),
+            Err(Status::Forbidden) => ("auth", "refused", Some("forbidden")),
+            Err(Status::BadRequest) => ("route", "refused", Some("bad_request")),
+            Err(status) => (
+                "auth",
+                "refused",
+                metrics::RefusalCause::from_status(status).map(metrics::RefusalCause::as_label),
+            ),
+        };
+        trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
+            listener: local,
+            peer_class: "in_range",
+            stage,
+            credential_check: proxy_credential_check,
+            outcome,
+            refusal_cause,
+            forwarded: proxy_forwarded.as_ref(),
+            elapsed_ms: req_started.elapsed().as_millis(),
+        });
+    }
     if let Some(active_metrics) = metrics_ref {
         match served {
             Ok(()) => active_metrics.record_request(service_class, metrics::RequestOutcome::Ok),
@@ -3257,5 +3387,75 @@ mod tests {
             assert_eq!(bearer_only(Some(refused)), None, "{refused}");
         }
         assert_eq!(bearer_only(None), None);
+    }
+
+    #[test]
+    fn trusted_proxy_forwarded_origin_controls_browser_origin_checks_and_403_has_no_auth_challenge()
+    {
+        let local = Some(SocketAddr::from(([10, 0, 1, 10], 8443)));
+        let bytes = concat!(
+            "POST /repo.git/api/v1/issues HTTP/1.1\r\n",
+            "Host: 10.0.1.10:8443\r\n",
+            "Origin: https://git.example.com\r\n",
+            "X-Forwarded-User: forged-admin\r\n",
+            "\r\n",
+        );
+        let envelope = head::parse(bytes.as_bytes(), HttpLimits::default())
+            .unwrap()
+            .unwrap();
+        // Without a verified proxy ForwardedOrigin (e.g. failed proxy check or
+        // loopback mode), the external Origin is refused.
+        assert!(refuses_cross_site_with_forwarded(
+            &envelope, local, None, None
+        ));
+
+        // With a verified ForwardedOrigin matching scheme+host, Origin is accepted.
+        let verified = trusted_proxy::ForwardedOrigin {
+            proto: "https",
+            host: Some("git.example.com".to_owned()),
+        };
+        assert!(!refuses_cross_site_with_forwarded(
+            &envelope,
+            local,
+            None,
+            Some(&verified),
+        ));
+
+        // Scheme mismatch or host mismatch stays refused.
+        let wrong_proto = trusted_proxy::ForwardedOrigin {
+            proto: "http",
+            host: Some("git.example.com".to_owned()),
+        };
+        assert!(refuses_cross_site_with_forwarded(
+            &envelope,
+            local,
+            None,
+            Some(&wrong_proto),
+        ));
+        let wrong_host = trusted_proxy::ForwardedOrigin {
+            proto: "https",
+            host: Some("other.example.com".to_owned()),
+        };
+        assert!(refuses_cross_site_with_forwarded(
+            &envelope,
+            local,
+            None,
+            Some(&wrong_host),
+        ));
+
+        // ProxyAuthRefused emits non-disclosing 403 without WWW-Authenticate.
+        let mut response = Vec::new();
+        write_error(
+            &mut response,
+            HttpVersion::Http11,
+            Status::ProxyAuthRefused,
+            None,
+        )
+        .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(!head.contains("WWW-Authenticate"));
+        assert!(body.starts_with("trusted-proxy request refused"));
     }
 }

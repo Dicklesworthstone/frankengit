@@ -357,6 +357,36 @@ pub(crate) fn parse_http_metrics_config(
     }))
 }
 
+/// Parses and validates optional `--trusted-proxy-profile <file>` shared by
+/// single-repository and catalog `fg serve-http` modes (`frankengit-epic-zy8q.58`).
+///
+/// Without a profile, non-loopback binds are refused unchanged. With a profile,
+/// the private profile file is validated under private-file rules and must
+/// match `listen` exactly.
+pub(crate) fn parse_http_trusted_proxy_profile(
+    flags: &BTreeMap<&str, &str>,
+    listen: SocketAddr,
+) -> Result<Option<fgit_node::HttpTrustedProxyProfile>, String> {
+    let Some(raw_path) = flags.get("--trusted-proxy-profile") else {
+        if !listen.ip().is_loopback() {
+            return Err("serve-http refuses non-loopback plaintext listeners".into());
+        }
+        return Ok(None);
+    };
+    if raw_path.is_empty() || raw_path.len() > 4096 || raw_path.as_bytes().contains(&0) {
+        return Err(
+            "--trusted-proxy-profile must be a non-empty, non-NUL path of at most 4096 bytes"
+                .into(),
+        );
+    }
+    let profile = fgit_node::HttpTrustedProxyProfile::load(std::path::Path::new(raw_path))
+        .map_err(|error| error.to_string())?;
+    profile
+        .check_requested_bind(listen)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(profile))
+}
+
 /// Apply [`SESSION_AND_ENVELOPE_FLAGS`] to a node configuration.
 pub(crate) fn apply_session_and_envelope_flags(
     mut configuration: NodeConfig,

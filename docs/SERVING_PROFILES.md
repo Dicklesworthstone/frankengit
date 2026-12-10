@@ -15,8 +15,8 @@ ratifies four serving profiles for non-local access:
 | --- | --- | --- | --- |
 | Profile 1: Cloudflare Tunnel to loopback | Implemented | `127.0.0.1:<port>` / `[::1]:<port>` | On-host tunnel daemon (`cloudflared`) |
 | Profile 2: On-host TLS proxy to loopback | Implemented | `127.0.0.1:<port>` / `[::1]:<port>` | On-host TLS proxy (worked example below: nginx) |
-| Profile 3: Authenticated trusted proxy on private interface | Planned (`frankengit-epic-zy8q.58`, not yet landed) | Private numeric address + `--trusted-proxy-profile` | Source CIDR + per-installation proxy credential |
-| Profile 3 (isolation-only mode) | Planned (`frankengit-epic-zy8q.58`, not yet landed) | Private numeric address + explicit isolation-only profile | Cloud firewall / security group + mandatory startup warning |
+| Profile 3: Authenticated trusted proxy on private interface | Implemented (`frankengit-epic-zy8q.58`, [`docs/TRUSTED_PROXY_PROFILE.md`](TRUSTED_PROXY_PROFILE.md)) | Private numeric address + `--trusted-proxy-profile` | Source CIDR + per-installation proxy credential |
+| Profile 3 (isolation-only mode) | Implemented (`frankengit-epic-zy8q.58`, [`docs/TRUSTED_PROXY_PROFILE.md`](TRUSTED_PROXY_PROFILE.md)) | Private numeric address + explicit isolation-only profile | Cloud firewall / security group + mandatory startup warning |
 
 ## Rules common to every profile
 
@@ -235,17 +235,20 @@ git -c "http.extraHeader=Authorization: Bearer <64-hex-token>" \
 
 ## Profile 3: Private-interface listener behind an authenticated trusted proxy
 
-> **Not yet implemented.** Tracked in `frankengit-epic-zy8q.58`. Until
-> `frankengit-epic-zy8q.58` lands, `fg serve-http` refuses every non-loopback
-> bind address with `serve-http refuses non-loopback plaintext listeners`. Do
-> not attempt to bypass loopback checks; use Profile 1 or Profile 2 today.
+Implemented in `frankengit-epic-zy8q.58`; see
+[`docs/TRUSTED_PROXY_PROFILE.md`](TRUSTED_PROXY_PROFILE.md) for the full
+profile file syntax, secret rotation procedure, structured log schema, and
+non-claims. Without `--trusted-proxy-profile`, `fg serve-http` still refuses
+every non-loopback bind address with
+`serve-http refuses non-loopback plaintext listeners`.
 
-When `frankengit-epic-zy8q.58` lands, operators running behind a cloud load
-balancer that terminates TLS and connects over a private network interface will
-start `fg serve-http <private-numeric-address> --trusted-proxy-profile <file>`:
+Operators running behind a cloud load balancer that terminates TLS and connects
+over a private network interface start
+`fg serve-http <private-numeric-address> --trusted-proxy-profile <file>` (in
+either single-repository or `--repositories-file` catalog mode):
 
 - **Bind address:** exact private numeric IP and port named inside the private
-  profile file (`0600`, regular file, no final symlink, bounded size).
+  profile file (`0600`, regular file, single link, no final symlink, bounded size).
 - **What the proxy must do:**
   - Originate connections from one of the declared proxy source CIDR ranges.
   - Inject the declared per-installation proxy credential header on every
@@ -255,25 +258,23 @@ start `fg serve-http <private-numeric-address> --trusted-proxy-profile <file>`:
 - **Checks in `fg`:**
   1. Source-CIDR check at `accept` before reading a single request byte.
   2. Constant-time digest comparison of the proxy credential header before any
-     routing or repository authentication.
+     cross-site check, routing, or repository authentication.
 - **Headers honoured vs ignored:** `X-Forwarded-Proto` and the `proto`/`host`
   fields of `Forwarded` are honoured for origin checks and operator logs **only**
   after both proxy checks succeed. Identity headers (`X-Forwarded-User`, etc.)
   remain ignored and never authenticate.
-- **Credential rotation:** atomic rename of the profile/secret file, re-read
-  per request with fail-closed behaviour on missing or invalid replacements.
-
-See `frankengit-epic-zy8q.58` (and its future `docs/TRUSTED_PROXY_PROFILE.md`)
-for implementation status and verification receipts.
+- **Credential rotation:** atomic rename of the secret file, re-read per
+  request with fail-closed behaviour on missing or invalid replacements.
 
 ---
 
 ## Profile 3 (isolation-only mode)
 
-> **Not yet implemented.** Tracked in `frankengit-epic-zy8q.58` and ratified in
-> [`SECURITY_THREAT_MODEL.md`](../SECURITY_THREAT_MODEL.md) under
-> `frankengit-epic-zy8q.3` and `frankengit-epic-zy8q.78`. Until
-> `frankengit-epic-zy8q.58` lands, non-loopback binds are refused.
+Implemented in `frankengit-epic-zy8q.58` and ratified in
+[`SECURITY_THREAT_MODEL.md`](../SECURITY_THREAT_MODEL.md) §7.5 under
+`frankengit-epic-zy8q.3` and `frankengit-epic-zy8q.78`. See
+[`docs/TRUSTED_PROXY_PROFILE.md`](TRUSTED_PROXY_PROFILE.md) for the exact
+`mode=isolation_only` profile syntax.
 
 Where a cloud load balancer cannot inject a per-installation proxy credential
 header, the 2026-12-09 ruling permits an explicit isolation-only mode inside
@@ -295,6 +296,8 @@ Any mode not explicitly ratified by the owner ruling refuses to start.
 
 ## Related documents
 
+- [`docs/TRUSTED_PROXY_PROFILE.md`](TRUSTED_PROXY_PROFILE.md) — Profile 3
+  authenticated trusted-proxy and isolation-only contract, rotation, and logs.
 - [`SECURITY_THREAT_MODEL.md`](../SECURITY_THREAT_MODEL.md) — threat model and
   Profile 3 isolation-only controls.
 - [`docs/MULTI_REPOSITORY_HTTP.md`](MULTI_REPOSITORY_HTTP.md) — catalog mode

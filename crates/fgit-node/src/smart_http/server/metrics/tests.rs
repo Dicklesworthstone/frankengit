@@ -130,7 +130,7 @@ fn prometheus_encoder_escapes_help_and_labels_and_formats_micros_without_floats(
 fn closed_label_enumerations_and_exhaustive_status_to_refusal_cause_mapping() {
     assert_eq!(ServiceClass::ALL.len(), 10);
     assert_eq!(RequestOutcome::ALL.len(), 2);
-    assert_eq!(RefusalCause::ALL.len(), 16);
+    assert_eq!(RefusalCause::ALL.len(), 17);
     assert_eq!(StorageComponent::ALL.len(), 4);
     assert_eq!(ImportOutcome::ALL.len(), 2);
 
@@ -153,6 +153,7 @@ fn closed_label_enumerations_and_exhaustive_status_to_refusal_cause_mapping() {
         Status::RateLimited,
         Status::Unavailable,
         Status::CrossSite,
+        Status::ProxyAuthRefused,
     ] {
         let cause = RefusalCause::from_status(status).expect("non-2xx status must map");
         assert!(

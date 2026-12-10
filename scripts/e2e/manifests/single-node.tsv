@@ -139,6 +139,7 @@ suites-transport-stock_http_push_faults	frankengit-root-doctrine-x2mv.4.8	single
 suites-transport-stock_push_verdicts	frankengit-87c7	single-node	scripts/e2e/suites/transport/stock_push_verdicts.sh	linux	optional	mechanism	pass
 suites-transport-stock_transport_capabilities	frankengit-root-doctrine-x2mv.4.33	single-node	scripts/e2e/suites/transport/stock_transport_capabilities.sh	linux	optional	mechanism	pass
 suites-transport-thin_fetch	frankengit-pazc	single-node	scripts/e2e/suites/transport/thin_fetch.sh	linux	optional	mechanism	pass
+suites-transport-trusted_proxy	frankengit-epic-zy8q.58	single-node	scripts/e2e/suites/transport/trusted_proxy.sh	linux	optional	security	pass
 suites-treefs-crash_matrix	frankengit-fg076-treefs-crash-matrix-mnmu	g2	scripts/e2e/suites/treefs/crash_matrix.sh	linux	required	fault	pass
 suites-treefs-export_crash	frankengit-fg076-treefs-crash-matrix-mnmu	g2	scripts/e2e/suites/treefs/export_crash.sh	linux	required	fault	pass
 suites-treefs-path_security	frankengit-fg026b-treefs-pathsec-37z	single-node	scripts/e2e/suites/treefs/path_security.sh	linux	optional	mechanism	pass

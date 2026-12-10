@@ -220,6 +220,10 @@ pub mod smart_http;
 /// HTTP `search-initial`/`context-initial` for an in-process host (see the fn).
 pub use smart_http::{source_agent_context_json, source_index_json, source_retrieval_json};
 mod termination;
+pub use smart_http::server::trusted_proxy::{
+    CidrRange, ForwardedHeaderPolicy, HttpTrustedProxyProfile, TrustedProxyConfigError,
+    TrustedProxyMode,
+};
 pub use smart_http::{
     HttpTrustedOrigin, HttpTrustedOriginRefusal, NodeSmartHttpDiscovery, NodeSmartHttpRefusal,
     NodeSmartHttpUploadReceipt,
@@ -8661,6 +8665,9 @@ pub struct NodeConfig {
     /// the listener's own origins. Runtime-only deployment policy
     /// (frankengit-root-doctrine-x2mv.4.31).
     http_trusted_origin: Option<HttpTrustedOrigin>,
+    /// Optional owner-ratified trusted-proxy serving profile for private
+    /// non-loopback `fg serve-http` listeners (`frankengit-epic-zy8q.58`).
+    http_trusted_proxy: Option<HttpTrustedProxyProfile>,
     /// Explicit runtime-only ceiling for the scoped HTTP review-protection API.
     /// Disabled by default; token scopes and current administrators still apply.
     http_protection_admin: bool,
@@ -8773,6 +8780,7 @@ impl NodeConfig {
             receive_blob_limit: None,
             git_daemon_receive_principal: None,
             http_trusted_origin: None,
+            http_trusted_proxy: None,
             http_protection_admin: false,
             http_default_branch_admin: false,
             http_queue_management: false,
@@ -9018,6 +9026,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn http_trusted_origin(&self) -> Option<&HttpTrustedOrigin> {
         self.http_trusted_origin.as_ref()
+    }
+
+    /// Configures an owner-ratified trusted-proxy serving profile for
+    /// non-loopback private numeric HTTP listeners (`frankengit-epic-zy8q.58`).
+    #[must_use]
+    pub fn with_http_trusted_proxy(mut self, profile: HttpTrustedProxyProfile) -> Self {
+        self.http_trusted_proxy = Some(profile);
+        self
+    }
+
+    /// Returns the configured trusted-proxy serving profile, if any.
+    #[must_use]
+    pub const fn http_trusted_proxy(&self) -> Option<&HttpTrustedProxyProfile> {
+        self.http_trusted_proxy.as_ref()
     }
 
     /// Configures the optional offline display-only support entitlement file path

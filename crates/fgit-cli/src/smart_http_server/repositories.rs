@@ -23,8 +23,9 @@ const HEADER: &str = "frankengit-http-repositories-v1";
 const MAX_TABLE_BYTES: usize = 256 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
-pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-address>
+pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy-address>
   --trusted-local --repositories-file <absolute-private-file>
+  [--trusted-proxy-profile <private-file>]
   [--allow-receive] [--allow-issues] [--allow-outcomes] [--allow-pulls] [--allow-source]
   [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--idle-timeout-secs <1..86400>] [--session-timeout-secs <1..3600>]
@@ -74,6 +75,7 @@ struct Options<'a> {
     idle_timeout: Duration,
     stop: Option<PathBuf>,
     reload: Option<PathBuf>,
+    trusted_proxy: Option<fgit_node::HttpTrustedProxyProfile>,
     flags: BTreeMap<&'a str, &'a str>,
 }
 
@@ -235,10 +237,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     }
     let listen: SocketAddr = arguments[0]
         .parse()
-        .map_err(|_| "expected a numeric loopback socket address")?;
-    if !listen.ip().is_loopback() {
-        return Err("serve-http refuses non-loopback plaintext listeners".into());
-    }
+        .map_err(|_| "expected a numeric socket address")?;
     let mut flags = BTreeMap::new();
     let mut index = 1;
     while index < arguments.len() {
@@ -277,6 +276,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--trusted-origin"
+                    | "--trusted-proxy-profile"
                     | "--entitlement-file"
                     | "--metrics-address"
                     | "--import-receipts-dir"
@@ -305,6 +305,8 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
             return Err(format!("duplicate serve-http catalog option {name}"));
         }
     }
+    let trusted_proxy =
+        crate::guarded_git_server::parse_http_trusted_proxy_profile(&flags, listen)?;
     if !flags.contains_key("--trusted-local") {
         return Err(
             "--trusted-local is required for this operator-owned capability profile".into(),
@@ -354,6 +356,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         idle_timeout,
         stop,
         reload,
+        trusted_proxy,
         flags,
     })
 }
@@ -517,6 +520,9 @@ fn configuration(
         config = config.with_http_trusted_origin(
             HttpTrustedOrigin::try_new(origin).map_err(|error| error.to_string())?,
         );
+    }
+    if let Some(trusted_proxy) = &options.trusted_proxy {
+        config = config.with_http_trusted_proxy(trusted_proxy.clone());
     }
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(

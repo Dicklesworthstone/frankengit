@@ -142,10 +142,11 @@ pub(super) enum RefusalCause {
     RateLimited = 13,
     Unavailable = 14,
     CrossSite = 15,
+    ProxyRefused = 16,
 }
 
 impl RefusalCause {
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::BadRequest,
         Self::Unauthorized,
         Self::Forbidden,
@@ -162,6 +163,7 @@ impl RefusalCause {
         Self::RateLimited,
         Self::Unavailable,
         Self::CrossSite,
+        Self::ProxyRefused,
     ];
 
     #[must_use]
@@ -184,6 +186,7 @@ impl RefusalCause {
             Status::RateLimited => Some(Self::RateLimited),
             Status::Unavailable => Some(Self::Unavailable),
             Status::CrossSite => Some(Self::CrossSite),
+            Status::ProxyAuthRefused => Some(Self::ProxyRefused),
         }
     }
 
@@ -206,6 +209,7 @@ impl RefusalCause {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::CrossSite => "cross_site",
+            Self::ProxyRefused => "proxy_refused",
         }
     }
 }
@@ -389,8 +393,8 @@ impl Default for SampledAtomics {
 /// `fg serve-http` process.
 pub(super) struct MetricsRegistry {
     started_at: Instant,
-    requests: [AtomicU64; 20],
-    refusals: [AtomicU64; 16],
+    requests: [AtomicU64; ServiceClass::ALL.len() * RequestOutcome::ALL.len()],
+    refusals: [AtomicU64; RefusalCause::ALL.len()],
     in_flight: AtomicUsize,
     writer_wait: Arc<WriterWaitHistogram>,
     pushes_accepted: AtomicU64,
