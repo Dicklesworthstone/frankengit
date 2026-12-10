@@ -6,8 +6,13 @@
 use crate::{GitDaemonTransportRefusal, NodePackMaterializationRefusal};
 use fgit_pack::{PackError, PackWriteError};
 
-pub(super) fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<u8>> {
-    let message = match refusal {
+/// Whether an operator-configured serving bound refused the request: the
+/// pack envelope, its output cap, the delta window or the per-object limit.
+/// Retrying cannot succeed until the operator raises it, so Smart HTTP gives
+/// this cause in place of its generic retry advice (frankengit-ryqh).
+pub(super) fn is_configured_bound(refusal: &NodePackMaterializationRefusal) -> bool {
+    matches!(
+        refusal,
         NodePackMaterializationRefusal::Pack(error)
             if matches!(
                 error.as_ref(),
@@ -15,10 +20,13 @@ pub(super) fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<
                     PackError::TotalExpandedLimit { .. } | PackError::ObjectSizeLimit { .. }
                 ) | PackWriteError::OutputLimit { .. }
                     | PackWriteError::WindowCacheLimit { .. }
-            ) =>
-        {
-            refusal.to_string()
-        }
+            )
+    )
+}
+
+pub(super) fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<u8>> {
+    let message = match refusal {
+        refusal if is_configured_bound(refusal) => refusal.to_string(),
         NodePackMaterializationRefusal::BudgetClassExhausted { .. } => refusal.to_string(),
         // UnsupportedFetch can also carry internal explanations. Only these
         // request grammar and profile labels are part of the public Git error.

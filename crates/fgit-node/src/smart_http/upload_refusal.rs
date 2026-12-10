@@ -5,7 +5,28 @@
 
 use super::NodeSmartHttpRefusal;
 use crate::NodeGitDaemonServeRefusal;
-use crate::upload_refusal::{pack_line, transport_line};
+use crate::upload_refusal::{is_configured_bound, pack_line, transport_line};
+
+/// The public cause of a refusal raised before any response by an
+/// operator-configured serving bound, without its `ERR ` framing
+/// (frankengit-ryqh). Retrying cannot clear such a bound, so it replaces
+/// the generic retry advice of a 503. Every other cause keeps that advice.
+pub(super) fn configured_bound_message(refusal: &NodeSmartHttpRefusal) -> Option<Vec<u8>> {
+    let pack = match refusal {
+        NodeSmartHttpRefusal::Pack(refusal) => refusal.as_ref(),
+        NodeSmartHttpRefusal::Serve(refusal) => match refusal.as_ref() {
+            NodeGitDaemonServeRefusal::Pack(refusal) => refusal.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !is_configured_bound(pack) {
+        return None;
+    }
+    let line = pack_line(pack)?;
+    let text = line.strip_prefix(b"ERR ").unwrap_or(&line);
+    Some(text.strip_suffix(b"\n").unwrap_or(text).to_vec())
+}
 
 pub(super) fn line(refusal: &NodeSmartHttpRefusal) -> Option<Vec<u8>> {
     match refusal {

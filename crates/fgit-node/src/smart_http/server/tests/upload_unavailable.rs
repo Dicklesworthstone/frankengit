@@ -1,4 +1,5 @@
 use super::*;
+use fgit_pack::{PackError, PackWriteError};
 
 fn exchange_unavailable(profile: &Profile, request: &[u8]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,6 +110,83 @@ fn only_the_typed_upload_session_deadline_gives_the_operator_flag() {
         .unwrap();
         let response = std::str::from_utf8(&response).unwrap();
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, expected);
+    }
+}
+
+/// frankengit-ryqh: a configured serving bound cannot clear on retry, so its
+/// public cause replaces the retry advice. A refusal that is not such a bound
+/// (an unreadable stored object, a Database deadline) keeps the advice, and
+/// never discloses its local cause.
+#[test]
+fn a_configured_serving_bound_gives_its_cause_and_other_reads_keep_retry_advice() {
+    let unreadable_id = fgit_types::native::GitOid::from_hex(
+        fgit_types::native::GitHashAlgorithm::Sha1,
+        "1234567890123456789012345678901234567890",
+    )
+    .unwrap();
+    let serve = |error: PackWriteError| {
+        NodeSmartHttpRefusal::from(crate::NodeGitDaemonServeRefusal::from(
+            crate::NodePackMaterializationRefusal::from(error),
+        ))
+    };
+    let retry = "repository read unavailable; retry the fetch\n";
+    for (refusal, expected) in [
+        (
+            serve(PackWriteError::Pack(PackError::ObjectSizeLimit {
+                actual: 36_847_600,
+                limit: 32 * 1024 * 1024,
+            })),
+            "an object of 36847600 bytes is over this server's per-object limit (32 MiB); the operator can raise the blob limit with fg serve --pack-max-blob-mib\n",
+        ),
+        (
+            NodeSmartHttpRefusal::from(crate::NodePackMaterializationRefusal::from(
+                PackWriteError::Pack(PackError::TotalExpandedLimit {
+                    actual: 2 * 1024 * 1024,
+                    limit: 1024 * 1024,
+                }),
+            )),
+            "pack needs 2 MiB of objects, over this server's upload envelope (1 MiB of objects); the operator can raise it with fg serve --pack-max-expanded-mib\n",
+        ),
+        (
+            serve(PackWriteError::CanonicalObjectUnreadable {
+                id: unreadable_id,
+                cause: "storage I/O failed",
+            }),
+            retry,
+        ),
+        (
+            serve(PackWriteError::MissingCanonicalObject(unreadable_id)),
+            retry,
+        ),
+        (serve(PackWriteError::TemporaryReadRefused), retry),
+        (
+            NodeSmartHttpRefusal::from(crate::NodeGitDaemonServeRefusal::from(
+                crate::NodePackMaterializationRefusal::BudgetClassExhausted {
+                    class: fgit_runtime::BudgetClass::Database,
+                    dimension: fgit_runtime::Exhaustion::Deadline,
+                    operation: "verify visible upload-pack graph",
+                },
+            )),
+            retry,
+        ),
+    ] {
+        let mut response = Vec::new();
+        write_error(
+            &mut response,
+            HttpVersion::Http11,
+            Status::Unavailable,
+            Some(UploadUnavailable::from_refusal(&refusal)),
+        )
+        .unwrap();
+        let response = std::str::from_utf8(&response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert_eq!(body, expected, "{refusal:?}");
+        assert!(
+            !body.contains("1234567890"),
+            "no object identity is disclosed"
+        );
     }
 }
 

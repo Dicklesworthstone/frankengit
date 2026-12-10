@@ -1380,6 +1380,16 @@ impl Display for NodePackMaterializationRefusal {
                     envelope_size(*resident),
                     envelope_size(*limit)
                 ),
+                // A selected blob over the planner's ceiling, or a stored
+                // object over the fabric's stored-file bound (frankengit-ryqh),
+                // which counts the object's framing and envelope too.
+                PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit }) => write!(
+                    formatter,
+                    "an object of {} is over this server's per-object limit ({}); the \
+                     operator can raise the blob limit with fg serve --pack-max-blob-mib",
+                    envelope_size(*actual),
+                    envelope_size(*limit)
+                ),
                 _ => Display::fmt(error, formatter),
             },
         }
@@ -3973,6 +3983,62 @@ struct VerifiedFabricPackSource<'a> {
     session_is_live: Option<&'a dyn Fn() -> bool>,
 }
 
+/// How one durable object-fabric read refusal reaches the pack writer
+/// (frankengit-ryqh). Only an absent file is a missing object. Every size
+/// bound is a size bound. A stored-file refusal counts the object's
+/// independently bounded framing and envelope in both of its numbers, so the
+/// operator sees the bound that `--pack-max-blob-mib` raises instead of a
+/// report of data loss. A rejected runtime checkpoint is a stop. Any other
+/// refusal is an object that is present but could not be read or verified.
+fn fabric_read_refusal(id: GitOid, error: StoreRefusal, payload_limit: usize) -> PackWriteError {
+    let bytes = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+    match error {
+        StoreRefusal::ObjectAbsent => PackWriteError::MissingCanonicalObject(id),
+        StoreRefusal::StreamingBudgetExceeded { offered, .. } => PackError::ObjectSizeLimit {
+            actual: bytes(offered),
+            limit: payload_limit,
+        }
+        .into(),
+        StoreRefusal::StoredObjectTooLarge { offered, maximum } => PackError::ObjectSizeLimit {
+            actual: bytes(offered),
+            limit: bytes(maximum),
+        }
+        .into(),
+        StoreRefusal::RuntimeCheckpointRejected => PackError::DeadlineExceeded.into(),
+        StoreRefusal::StorageIo { .. } => PackWriteError::CanonicalObjectUnreadable {
+            id,
+            cause: "storage I/O failed",
+        },
+        StoreRefusal::PayloadCommitmentMismatch
+        | StoreRefusal::NativeObjectIdentityMismatch
+        | StoreRefusal::StoredObjectIdentityCollision
+        | StoreRefusal::StoredObjectReconstructionMismatch { .. } => {
+            PackWriteError::CanonicalObjectUnreadable {
+                id,
+                cause: "stored bytes failed verification",
+            }
+        }
+        StoreRefusal::NamespaceMismatch => PackWriteError::CanonicalObjectUnreadable {
+            id,
+            cause: "stored under another repository namespace",
+        },
+        StoreRefusal::MalformedStoredObject
+        | StoreRefusal::InvalidMagic
+        | StoreRefusal::UnknownVersion(_)
+        | StoreRefusal::Truncated
+        | StoreRefusal::TrailingBytes
+        | StoreRefusal::LengthOverflow
+        | StoreRefusal::Codec(_) => PackWriteError::CanonicalObjectUnreadable {
+            id,
+            cause: "stored framing or envelope is malformed",
+        },
+        _ => PackWriteError::CanonicalObjectUnreadable {
+            id,
+            cause: "stored object refused",
+        },
+    }
+}
+
 impl VerifiedFabricPackSource<'_> {
     /// Large selected blobs have their own chunked path. Raising that serving
     /// envelope never raises the allocation/parser ceiling for metadata or
@@ -4071,15 +4137,7 @@ impl VerifiedFabricPackSource<'_> {
     }
 
     fn object_read_refusal(&self, id: GitOid, error: StoreRefusal) -> PackWriteError {
-        match error {
-            StoreRefusal::StreamingBudgetExceeded { offered, .. } => {
-                PackWriteError::from(PackError::ObjectSizeLimit {
-                    actual: usize::try_from(offered).unwrap_or(usize::MAX),
-                    limit: self.buffered_object_limit(),
-                })
-            }
-            _ => PackWriteError::MissingCanonicalObject(id),
-        }
+        fabric_read_refusal(id, error, self.buffered_object_limit())
     }
 
     /// The kind and exact length of one stored object, from its envelope
@@ -4107,15 +4165,8 @@ impl VerifiedFabricPackSource<'_> {
         if !self.database_read_is_live() {
             return Err(PackError::DeadlineExceeded.into());
         }
-        let header = read.map_err(|error| match error {
-            StoreRefusal::StreamingBudgetExceeded { offered, .. } => {
-                PackWriteError::from(PackError::ObjectSizeLimit {
-                    actual: usize::try_from(offered).unwrap_or(usize::MAX),
-                    limit: maximum_payload_bytes,
-                })
-            }
-            _ => PackWriteError::MissingCanonicalObject(*id),
-        })?;
+        let header =
+            read.map_err(|error| fabric_read_refusal(*id, error, maximum_payload_bytes))?;
         let length =
             usize::try_from(header.payload_length).map_err(|_| PackError::ObjectSizeLimit {
                 actual: usize::MAX,
@@ -4140,18 +4191,7 @@ impl VerifiedFabricPackSource<'_> {
         let verified = self
             .fabric
             .verify_object_integrity_bounded(*id, maximum_payload_bytes as u64, &mut live)
-            .map_err(|error| match error {
-                StoreRefusal::StreamingBudgetExceeded { offered, .. } => {
-                    PackWriteError::from(PackError::ObjectSizeLimit {
-                        actual: usize::try_from(offered).unwrap_or(usize::MAX),
-                        limit: maximum_payload_bytes,
-                    })
-                }
-                StoreRefusal::RuntimeCheckpointRejected => {
-                    PackWriteError::from(PackError::DeadlineExceeded)
-                }
-                _ => PackWriteError::MissingCanonicalObject(*id),
-            })?;
+            .map_err(|error| fabric_read_refusal(*id, error, maximum_payload_bytes))?;
         self.session_checkpoint()?;
         if !self.database_read_is_live() {
             return Err(PackError::DeadlineExceeded.into());
@@ -4195,7 +4235,8 @@ impl VerifiedFabricPackSource<'_> {
         if !self.database_read_is_live() {
             return Err(PackError::DeadlineExceeded.into());
         }
-        let stream = opened.map_err(|_| PackWriteError::MissingCanonicalObject(*id))?;
+        let stream =
+            opened.map_err(|error| fabric_read_refusal(*id, error, self.maximum_object_bytes))?;
         let length =
             usize::try_from(stream.declared_length()).map_err(|_| PackError::ObjectSizeLimit {
                 actual: usize::MAX,
@@ -4416,9 +4457,11 @@ impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
                     kind: io::ErrorKind::Interrupted,
                     ..
                 }) => {}
-                Err(_) => {
-                    return Err(PackWriteError::MissingCanonicalObject(
+                Err(error) => {
+                    return Err(fabric_read_refusal(
                         self.stream.identity(),
+                        error,
+                        self.source.maximum_object_bytes,
                     ));
                 }
                 Ok(count) => return Ok(count),

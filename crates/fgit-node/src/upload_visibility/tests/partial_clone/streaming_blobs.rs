@@ -359,9 +359,14 @@ fn a_blob_above_32_mib_uses_verified_file_chunks_and_never_enters_buffered_loadi
         None,
         &mut || true,
     );
+    // The corrupt body is present: it refuses as unreadable, never as an
+    // absent object (frankengit-ryqh).
     assert!(
         matches!(refused, Err(NodePackMaterializationRefusal::Pack(error))
-        if matches!(*error, PackWriteError::MissingCanonicalObject(observed) if observed == id))
+        if matches!(*error, PackWriteError::CanonicalObjectUnreadable {
+            id: observed,
+            cause: "stored bytes failed verification",
+        } if observed == id))
     );
     assert_eq!(spool_names(&scratch.0), 0);
     drop(request);

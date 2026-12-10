@@ -36,7 +36,7 @@ fn assert_body_limit(
         allowed,
         refused,
         version,
-        "ERR Pack(ObjectSizeLimit { actual: 4096, limit: 4095 })\n",
+        "ERR an object of 4096 bytes is over this server's per-object limit (4095 bytes); the operator can raise the blob limit with fg serve --pack-max-blob-mib\n",
     );
 }
 
@@ -220,7 +220,10 @@ fn oversized_blob_metadata_still_requires_the_exact_stored_length() {
                     &**pack,
                     NodePackMaterializationRefusal::Pack(error) if matches!(
                         &**error,
-                        PackWriteError::MissingCanonicalObject(id) if *id == large
+                        PackWriteError::CanonicalObjectUnreadable {
+                            id,
+                            cause: "stored framing or envelope is malformed",
+                        } if *id == large
                     )
                 )
             ),

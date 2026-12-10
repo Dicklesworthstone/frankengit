@@ -180,7 +180,10 @@ fn a_corrupt_owned_candidate_never_falls_back_and_post_read_cancellation_still_w
         }
         .with_staging(&staging);
         assert!(matches!(source.read_object(&id),
-            Err(fgit_pack::PackWriteError::MissingCanonicalObject(missing)) if missing == id));
+            Err(fgit_pack::PackWriteError::CanonicalObjectUnreadable {
+                id: unreadable,
+                cause: "stored framing or envelope is malformed",
+            }) if unreadable == id));
         let probes = Cell::new(0);
         let live = || {
             let next = probes.get() + 1;

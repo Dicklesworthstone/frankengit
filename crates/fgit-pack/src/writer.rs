@@ -1329,6 +1329,18 @@ pub enum PackWriteError {
     },
     /// A requested edge in the canonical closure had no immutable object body.
     MissingCanonicalObject(ObjectId),
+    /// A canonical object's stored bytes could not be read or verified: a
+    /// storage I/O fault, malformed framing or envelope, or bytes that do not
+    /// verify as the requested identity (frankengit-ryqh). The object may
+    /// well be present, so this is never evidence that it is absent, and it
+    /// is not a resource bound. `cause` is the source's fixed category for
+    /// the operator log; it carries no stored bytes or paths.
+    CanonicalObjectUnreadable {
+        /// Requested canonical identity.
+        id: ObjectId,
+        /// Fixed category chosen by the object source.
+        cause: &'static str,
+    },
     /// The caller-selected object list named one native object more than once.
     DuplicateSelectedObject(ObjectId),
     /// A generated pack would exceed the caller's declared output budget.
@@ -3653,6 +3665,14 @@ mod tests {
             PackWriteError::MissingCompressionReceipt,
             PackWriteError::CompressionReceiptMismatch,
             PackWriteError::StreamingEncoderUnsupported,
+            PackWriteError::CanonicalObjectUnreadable {
+                id: ObjectId::from_hex(
+                    ObjectFormat::Sha1,
+                    "1234567890123456789012345678901234567890",
+                )
+                .unwrap(),
+                cause: "storage I/O failed",
+            },
             PackWriteError::SourceReadOverflow {
                 count: 2,
                 capacity: 1,

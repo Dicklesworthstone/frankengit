@@ -1485,10 +1485,13 @@ impl crate::UploadResponseWriter for ResponseWriter<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum UploadUnavailable {
     Repository,
     SessionDeadline,
+    /// An operator-configured serving bound refused the read before any
+    /// response; this is its allowlisted public cause (frankengit-ryqh).
+    ConfiguredBound(String),
 }
 
 impl UploadUnavailable {
@@ -1501,6 +1504,9 @@ impl UploadUnavailable {
             )
         {
             return Self::SessionDeadline;
+        }
+        if let Some(message) = super::upload_refusal::configured_bound_message(error) {
+            return Self::ConfiguredBound(String::from_utf8_lossy(&message).into_owned());
         }
         Self::Repository
     }
@@ -1547,10 +1553,15 @@ fn write_error(
         HttpVersion::Http10 => "HTTP/1.0",
         HttpVersion::Http11 => "HTTP/1.1",
     };
+    let configured_bound;
     let body = if status == Status::Unavailable {
         match upload {
             Some(UploadUnavailable::SessionDeadline) => {
                 "upload-pack session deadline exceeded; the operator can raise --session-timeout-secs\n"
+            }
+            Some(UploadUnavailable::ConfiguredBound(message)) => {
+                configured_bound = format!("{message}\n");
+                configured_bound.as_str()
             }
             Some(UploadUnavailable::Repository) => "repository read unavailable; retry the fetch\n",
             None => {

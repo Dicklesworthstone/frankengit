@@ -829,7 +829,10 @@ fn a_corrupted_blob_body_is_still_advertised_but_never_packed() {
                 &**pack,
                 NodePackMaterializationRefusal::Pack(error) if matches!(
                     **error,
-                    PackWriteError::MissingCanonicalObject(id) if id == blob
+                    PackWriteError::CanonicalObjectUnreadable {
+                        id,
+                        cause: "stored bytes failed verification",
+                    } if id == blob
                 )
             )
         ),

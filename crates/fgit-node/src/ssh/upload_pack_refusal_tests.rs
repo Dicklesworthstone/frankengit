@@ -293,7 +293,7 @@ fn git_and_ssh_prepare_or_report_resource_limits_before_any_pack_prefix() {
             ),
             (
                 base.clone().with_selected_pack_blob_limit(1024),
-                Some("ObjectSizeLimit"),
+                Some("--pack-max-blob-mib"),
             ),
             (base.clone().with_selected_pack_byte_envelope(8192), None),
         ] {
