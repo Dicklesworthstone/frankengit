@@ -76,7 +76,7 @@ def fixture(root, fmt):
     identity = "Fixture <fixture@example.invalid>"
     base = store("commit", commit_body(tree, [], identity, identity, 1, "base\n"))
     (root / REFERENCE).write_text(base + "\n")
-    return dict(base=base, tree=tree, readme=readme, keep=keep, before=before)
+    return dict(base=base, tree=tree, nested=nested, readme=readme, keep=keep, before=before)
 
 
 def expected_candidate(fmt, source, spec):
@@ -87,7 +87,8 @@ def expected_candidate(fmt, source, spec):
         ("100644", "README.md", source["readme"]), ("40000", "src", nested)]))
     body = commit_body(tree, [source["base"]], spec["author"], spec["committer"],
                        spec["timestamp"], spec["message"])
-    return dict(commit=native_oid(fmt, "commit", body), tree=tree, body=body, after=after)
+    return dict(commit=native_oid(fmt, "commit", body), tree=tree, nested=nested, body=body,
+                after=after)
 
 
 def unified_patch(path, before, after):
@@ -139,11 +140,19 @@ def check_review(report, fmt, source, expected, bundle):
         type="source_review", complete=True, node_closed=True, tenant_id=TENANT,
         repository_id=REPOSITORY, object_format=fmt, comparison="direct",
         requested_before=source["base"], requested_after=expected["commit"],
-        before_tree=source["tree"], after_tree=expected["tree"], entry_count=1,
+        before_tree=source["tree"], after_tree=expected["tree"], entry_count=2,
     ).items():
         require(review[key] == value, f"native candidate review: {key}")
-    require(len(review["entries"]) == 1, "only the explicitly granted file changed")
-    entry = review["entries"][0]
+    # docs/SOURCE_REVIEW_COMMAND.md: entries are sorted by raw path and a changed
+    # directory is an explicit record beside its changed children, so entry_count
+    # is not a count of regular files. Exactly the granted file and its parent.
+    require(len(review["entries"]) == 2, "only the granted file and its parent directory changed")
+    directory, entry = review["entries"]
+    require(directory["path_hex"] == b"src".hex() and directory["change"] == "Modified",
+            "native comparison must record the changed parent directory")
+    require(directory["before"] == dict(oid=source["nested"], mode="040000")
+            and directory["after"] == dict(oid=expected["nested"], mode="040000"),
+            "parent directory record carries both exact subtree ids and the tree mode")
     require(entry["path_hex"] == TARGET.encode().hex() and entry["change"] == "Modified",
             "native comparison must identify the nested target")
     require(entry["before"] == dict(oid=source["before"], mode="100644"), "original blob")

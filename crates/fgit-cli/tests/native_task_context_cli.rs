@@ -342,10 +342,38 @@ fn context_backed_task_claims_retain_original_source_across_fresh_processes_and_
         assert_eq!(fs::read(&journal).unwrap(), after_claim);
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
 
+        // A pin for a different request reaches the retained-request comparison
+        // and refuses without disclosing context. It is derived from the real pin
+        // (first hex digit changed), so it differs and is never the zero digest.
+        let pinned = observe[observe
+            .iter()
+            .position(|arg| arg == "--expected-request")
+            .unwrap()
+            + 1]
+        .clone();
+        let first = if pinned.starts_with('1') { "2" } else { "1" };
         let mut unpinned = observe.clone();
-        replace(&mut unpinned, "--expected-request", "00".repeat(32));
+        replace(
+            &mut unpinned,
+            "--expected-request",
+            format!("{first}{}", &pinned[1..]),
+        );
         let refused = invoke(&unpinned, 2);
         assert!(!refused.object().unwrap().contains_key("source_context"));
+        // Twin: the all-zero digest is not a retained pin at all. Option parsing
+        // refuses it on stderr before any journal or node is opened.
+        let mut zero = observe.clone();
+        replace(&mut zero, "--expected-request", "00".repeat(32));
+        let output = Command::new(env!("CARGO_BIN_EXE_fg"))
+            .args(&zero)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("zero commitment is not a retained pin")
+        );
         let node = reopen(&config);
         assert_eq!(generation(&node), advanced_generation);
         node.shutdown().unwrap();

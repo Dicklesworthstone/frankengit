@@ -127,6 +127,13 @@ original node-owned patch custody. An occupied attempt is never silently
 replayed, including after command-output failure or restart. Preserve the
 reported continuation and receipt pins independently.
 
+The candidate workflow reads current source, so `check-patch` brings the
+reopened node into `VerifiedReadOnly` before it can create that attempt, as
+candidate preparation does. If the node cannot authenticate its authority head,
+the command refuses with `native source read activation refused` and creates no
+attempt. `recover-check` stays passive and never activates reads or receive
+intake.
+
 ## Recover without rerunning
 
 Repeat the exact original and check selectors using `recover-check`, and add:

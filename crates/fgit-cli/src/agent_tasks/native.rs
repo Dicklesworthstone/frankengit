@@ -189,15 +189,19 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
     let request = node.command_request_context(Some(
         GitDaemonSessionTimeout::try_new(lifetime).map_err(|error| error.to_string())?,
     ));
-    // Indexed context and workspace candidate preparation both need current
-    // source reads. Activate before a candidate can consume its one attempt.
-    // Passive recovery does not select source or enable receive intake.
+    // Indexed context, workspace candidate preparation and the candidate check
+    // workflow all need current source reads. Activate before a candidate or a
+    // check can consume its one attempt: a check refused for want of reads would
+    // otherwise burn its grant and leave a slot needing reconciliation.
+    // Passive recovery (including recover-check) does not select source or
+    // enable receive intake.
     let read_activation_error = if matches!(
         &options.action,
         Action::PrepareClaim {
             context_spec: Some(_),
             ..
         } | Action::PreparePatch { .. }
+            | Action::CheckPatch(_)
     ) {
         node.runtime()
             .block_on(node.authenticate_authority_head_in(&request))

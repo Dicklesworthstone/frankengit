@@ -565,8 +565,11 @@ def run_case(fg, directory, fmt):
         root_tree, [candidate_commit], spec["author"], spec["committer"],
         spec["timestamp"] + 1, "Successor after checked task publication\n"))
     (source / REFERENCE).write_text(successor + "\n")
+    # Updating an existing ref needs an explicit mapping with its exact old value
+    # (docs/LOCAL_GIT_FETCH.md); an unmapped import only creates absent refs.
     invoke(["import", node, TENANT, REPOSITORY, SPONSOR,
-            "task-publication-successor", source], decode=False)
+            "task-publication-successor", source,
+            "--map", REFERENCE, REFERENCE, candidate_commit], decode=False)
     successor_source, successor_refs = source_token(), refs()
     require(successor_source != published_source and successor_refs != published_refs
             and successor.encode() in successor_refs,
