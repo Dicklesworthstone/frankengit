@@ -101,9 +101,10 @@ read-only mirror (`web/worker.js:4-7`).
     gap longer than 5.1 s on the fetch connection;
   - with `--upload-keepalive-secs 0`, the proxy cut the fetch at 60 s before
     any byte, and git failed with `RPC failed; curl 52 Empty reply from server`;
-  - a refusal after keepalives began reached git as
-    `remote: <cause>` (here a flat 90 s session envelope ending preparation),
-    not as a silent disconnect;
+  - a refusal after keepalives began reached git as `remote: <cause>`, not as
+    a silent disconnect (here the 15 s database budget ended preparation:
+    with `--session-secs-per-mib 0` the selected pack earns no extension of
+    that budget);
   - when the client was killed at 40 s, `fg` stopped preparing at its next
     keepalive write and drained in 2.7 s; with keepalives off it noticed only
     when the pack was ready, 198 s later.
