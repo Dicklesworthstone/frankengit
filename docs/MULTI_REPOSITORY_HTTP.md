@@ -141,6 +141,7 @@ served pack profiles use the same flags and bounds as single-repository HTTP:
 --pack-cache-mib <0..65536>
 --received-pack-cache-mib <0..65536>
 --upload-max-graph-edges <1..268435456>
+--upload-keepalive-secs <0..300>
 ```
 
 Global credential, principal and incarnation options are refused in catalog

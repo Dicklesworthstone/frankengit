@@ -87,15 +87,35 @@ read-only mirror (`web/worker.js:4-7`).
   `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `Forwarded`, and
   any identity header. `fg` authorizes strictly from its own credentials file
   and checks browser `Origin`/`Host` against `--trusted-origin`.
-- **Limit: large clones.** Cloudflare's edge ends a request with HTTP 524 when
-  the origin sends no response within 100 seconds. `fg` writes nothing for a
-  fetch until the selected pack is fully prepared (frankengit-bqhn). A clone or
-  fetch whose pack takes longer than 100 s to prepare therefore fails through
-  this profile, even though `fg` itself would complete it. On 2026-12-09, a
-  full clone of this repository (6,203 commits) took 245 s on loopback before
-  its first byte. For such repositories, serve clients a shallow clone
-  (`git clone --depth 1`) through this profile, or use Profile 2 with a long
-  `proxy_read_timeout`, as in its worked example.
+- **Large clones: pack preparation.** Cloudflare's edge ends a request with
+  HTTP 524 when the origin sends no response within 100 seconds, and a proxy
+  with an idle timeout cuts a response that stalls. Since 0f07fa922
+  (frankengit-bqhn), `fg` sends upload-pack keepalives while it prepares a
+  selected pack, the way upstream Git's `uploadpack.keepAlive` does: once
+  preparation outlasts `--upload-keepalive-secs` (default 5, zero disables),
+  the negotiation reply goes out and an empty sideband packet follows every
+  interval until the pack is ready. Measured on 2026-12-10 with stock Git
+  2.54.0 cloning a 69,155-object repository (8,288 MiB expanded) through a
+  local proxy that cuts any connection idle for 60 s:
+  - with the default, the clone completed in 260 s, `git fsck` clean, with no
+    gap longer than 5.1 s on the fetch connection;
+  - with `--upload-keepalive-secs 0`, the proxy cut the fetch at 60 s before
+    any byte, and git failed with `RPC failed; curl 52 Empty reply from server`;
+  - a refusal after keepalives began reached git as
+    `remote: <cause>` (here a flat 90 s session envelope ending preparation),
+    not as a silent disconnect;
+  - when the client was killed at 40 s, `fg` stopped preparing at its next
+    keepalive write and drained in 2.7 s; with keepalives off it noticed only
+    when the pack was ready, 198 s later.
+
+  These runs used a local idle-timeout proxy, not Cloudflare itself.
+- **Limit: large clones, discovery.** Keepalives start after negotiation. The
+  ref advertisement and the visible-graph proof before it send nothing until
+  they finish (9.8 to 20 s for the repository above), so a repository whose
+  discovery outlasts the edge's 100 s still fails through this profile
+  (frankengit-bwhf). For such repositories, serve clients a shallow clone
+  (`git clone --depth 1`) or use Profile 2 with a long `proxy_read_timeout`,
+  as in its worked example.
 
 ### Worked example (Profile 1)
 

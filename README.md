@@ -142,6 +142,15 @@ default, so a repository whose history is larger refuses every reader with 503
 until the operator raises `--upload-max-graph-edges <1..268435456>` on the
 serving command. A larger ceiling admits more work per head change; it changes
 nothing about what is disclosed.
+While a selected pack is prepared, the three serving commands send upload-pack
+keepalives the way upstream Git's `uploadpack.keepAlive` does: once preparation
+outlasts `--upload-keepalive-secs <0..300>` (default 5, zero disables), the
+negotiation reply goes out and an empty sideband packet follows every interval
+until the pack is ready, so a proxy's idle timeout does not cut a long clone. A
+refusal after that point reaches the client as a sideband error message, and a
+failed keepalive write stops the preparation. The visible-graph proof runs
+before negotiation and is not covered
+([serving profiles](docs/SERVING_PROFILES.md)).
 The three serving commands also retain fully verified received packs under
 `--received-pack-cache-mib <0..65536>` (128 MiB by default, zero disables).
 When a later fetch's freshly authorized object set matches one received pack

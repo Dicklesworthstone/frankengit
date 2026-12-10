@@ -10,7 +10,7 @@ pack fetch's time to first byte and longest silence, the server's logged upload
 outcome lines, and (on success) refs/object-set equality and `git fsck --strict`.
 
 usage: proxied_clone.py --fg FG --rung-dir DIR --repository NAME --work DIR --idle-timeout S
-                        [--serve-flag FLAG ...] [--git GIT] [--timeout S]
+                        [--serve-flag FLAG ...] [--git GIT [--git-exec-path DIR]] [--timeout S]
 """
 
 from __future__ import annotations
@@ -28,6 +28,20 @@ import clone_ladder as ladder  # noqa: E402
 PROXY = Path(__file__).resolve().parent / "idle_timeout_proxy.py"
 
 
+def merged_flags(base: tuple[str, ...], extra: list[str]) -> tuple[str, ...]:
+    """The forge's (flag, value) pairs, with --serve-flag pairs replacing a flag's value.
+
+    fg refuses a repeated flag, so an override (say a shorter --session-timeout-secs)
+    must replace the forge's value rather than follow it.
+    """
+    if len(base) % 2 or len(extra) % 2:
+        raise SystemExit("serve flags are flag/value pairs; give --serve-flag twice per flag")
+    pairs = dict(zip(base[0::2], base[1::2]))
+    for flag, value in zip(extra[0::2], extra[1::2]):
+        pairs[flag] = value
+    return tuple(item for pair in pairs.items() for item in pair)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--fg", required=True)
@@ -38,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--idle-timeout", required=True)
     parser.add_argument("--serve-flag", action="append", default=[])
     parser.add_argument("--git", default="git")
+    parser.add_argument("--git-exec-path", help="GIT_EXEC_PATH for a relocated --git (its HTTP helper)")
     parser.add_argument("--timeout", type=float, default=1800)
     args = parser.parse_args(argv)
 
@@ -46,9 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     prep = json.loads((rung_dir / "prepare.json").read_text())
     ids = ladder.RepoIds.from_preparation(prep)
     ids.validate()
-    git = ladder.GitClient(args.git, None, work)
+    git = ladder.GitClient(args.git, args.git_exec_path, work)
     expected_refs = ladder.read_expected_refs(rung_dir)
-    flags = ladder.serve_flags(args.repository) + tuple(args.serve_flag)
+    flags = merged_flags(ladder.serve_flags(args.repository), args.serve_flag)
     server = ladder.start_server(args.fg, rung_dir / "storage", work, "127.0.0.1:0", flags, ids)
     authority, _, path = server.url.split("://", 1)[1].partition("/")
     upstream_port = authority.rsplit(":", 1)[1]
@@ -80,7 +95,11 @@ def main(argv: list[str] | None = None) -> int:
             result["fsck_result"] = fsck_result
     finally:
         (work / "proxy.stop").write_text("")
+        # How long the server takes to drain once asked: a preparation the client
+        # abandoned must stop, not run to completion first.
+        stopping = time.monotonic()
         result["server_exit"] = ladder.stop_server(server)
+        result["server_stop_ms"] = int((time.monotonic() - stopping) * 1000)
         try:
             proxy.wait(timeout=30)
         except subprocess.TimeoutExpired:
