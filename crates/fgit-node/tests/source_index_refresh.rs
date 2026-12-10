@@ -554,3 +554,94 @@ fn new_source_over_one_segment_is_a_typed_omission_and_the_rest_still_refreshes(
     );
     node.shutdown().unwrap();
 }
+
+#[test]
+fn scoped_build_and_refresh_omit_a_file_over_one_segment_in_both_formats() {
+    use fgit_graph::lexical::scoped::LexicalScope;
+    let search = |node: &OneNode, coverage: &LexicalScope| {
+        let query = LexicalQuery::new(LexicalChannel::Content, &[b"needle".to_vec()], &[]).unwrap();
+        node.runtime()
+            .block_on(node.search_scoped_source_index_local_in(
+                &node.request_context(),
+                &reference(),
+                coverage,
+                None,
+                None,
+                None,
+                None,
+                &query,
+                None,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap()
+            .index
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let (node, base) = fixture(&root, format);
+        // 32,769 distinct words: one more than a segment's dictionary admits.
+        let words: Vec<String> = (0..=32_768).map(|n| format!("w{n}")).collect();
+        let patch = format!(
+            "diff --git a/bad b/bad\nnew file mode 100644\n--- /dev/null\n+++ b/bad\n@@ -0,0 +1 @@\n+{}\n",
+            words.join(" ")
+        );
+        edit(&node, base, patch.as_bytes(), b"scoped-over-capacity");
+        let build = |coverage: &LexicalScope| {
+            node.runtime()
+                .block_on(node.build_scoped_source_index_local_in(
+                    &node.outbox_delivery_context(),
+                    &reference(),
+                    coverage,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                ))
+                .unwrap()
+                .1
+        };
+        // The scope holding the over-capacity file indexes its neighbour and
+        // reports the file as a segment_terms omission.
+        let coverage = LexicalScope::new(&[b"bad".to_vec(), b"run".to_vec()]).unwrap();
+        let first = build(&coverage);
+        let report = search(&node, &coverage);
+        assert_eq!(
+            report
+                .results
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_slice())
+                .collect::<Vec<_>>(),
+            [b"run".as_slice()]
+        );
+        assert!(!report.coverage_complete);
+        assert_eq!(report.omissions.len(), 1);
+        assert_eq!(report.omissions[0].path, b"bad");
+        assert_eq!(report.omissions[0].reason.as_str(), "segment_terms");
+        assert_eq!(report.omissions[0].limit, 32_768);
+        // Twin: the same tree scoped without that file is complete.
+        let narrow = LexicalScope::new(&[b"run".to_vec()]).unwrap();
+        build(&narrow);
+        let complete = search(&node, &narrow);
+        assert!(complete.coverage_complete);
+        assert!(complete.omissions.is_empty());
+        // A scoped refresh reads the omitted file again and re-omits it.
+        let (_, _, stats) = node
+            .runtime()
+            .block_on(node.refresh_scoped_source_index_local_in(
+                &node.outbox_delivery_context(),
+                &reference(),
+                &coverage,
+                None,
+                None,
+                first.generation_id,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        assert_eq!((stats.rebuilt_documents, stats.reused_documents), (1, 1));
+        assert_eq!(search(&node, &coverage).omissions, report.omissions);
+        node.shutdown().unwrap();
+    }
+}
