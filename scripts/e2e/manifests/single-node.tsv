@@ -39,6 +39,7 @@ suites-authority-sqlite_crash_equivalence	frankengit-fg005b-sqlite-crash-equiv-g
 suites-calm-calm_conformance	frankengit-fg070-calm-conformance-0ttf	g1	scripts/e2e/suites/calm/calm_conformance.sh	any	required	mechanism	pass
 suites-checker-constellation_gate	frankengit-fg001b-checker-version-universe-hcs	g0	scripts/e2e/suites/checker/constellation_gate.sh	any	required	mechanism	pass
 suites-checker-crate_graph_constitution	frankengit-fg001c-checker-crate-graph-vvr	g0	scripts/e2e/suites/checker/crate_graph_constitution.sh	any	required	mechanism	pass
+suites-checker-dependency_and_workflow_policy	frankengit-root-doctrine-x2mv.4.83	single-node	scripts/e2e/suites/checker/dependency_and_workflow_policy.sh	any	optional	mechanism	pass
 suites-checker-dependency_shadowing_gate	frankengit-root-doctrine-x2mv.4.83	g0	scripts/e2e/suites/checker/dependency_shadowing_gate.sh	any	required	mechanism	pass
 suites-checker-fastapi_admission_gate	frankengit-fg048c-fastapi-admission-hogb	single-node	scripts/e2e/suites/checker/fastapi_admission_gate.sh	linux	optional	mechanism	pass
 suites-checker-layer_constitution_gate	frankengit-fg087-layer-checker-m1fv	g0	scripts/e2e/suites/checker/layer_constitution_gate.sh	any	required	mechanism	pass
