@@ -1,0 +1,34 @@
+# FrankenGit Storage Amplification Ladder (frankengit-epic-zy8q.49)
+#
+# Twelve public GitHub repositories pinned by URL and exact 40-hex commit,
+# covering all four ADR-0004 corpus classes (docs/ADR-0004-SEGMENT-AND-COMPACTION-PROFILES.md):
+#   - agent_driven_small_write : high small-write frequency, agent-written histories (incl. frankengit & asupersync)
+#   - large_deep_history       : conventional deep-history code repositories
+#   - binary_heavy             : repositories with substantial binary asset / image blobs
+#   - many_small_repositories  : small public repositories measured individually and aggregated as one tenant set
+#
+# Ownership: frankengit-epic-zy8q.49 owns this manifest. Downstream consumers
+# (frankengit-epic-zy8q.47 fg estimate, frankengit-epic-zy8q.50 delta prototype,
+# frankengit-epic-zy8q.13 CG2b) read this file at its pinned baseline commit
+# without editing it. Any later ladder change is recorded as a new baseline run.
+#
+# Columns (tab-separated):
+#   repo          stable short identifier
+#   corpus_class  agent_driven_small_write | large_deep_history | binary_heavy | many_small_repositories
+#   history_kind  agent_written | conventional
+#   pinned_commit exact 40-hex SHA-1 commit measured (exact reachable closure)
+#   source_url    publicly reachable HTTPS Git URL (anonymous clone supported)
+#   notes         brief rationale for corpus coverage
+repo	corpus_class	history_kind	pinned_commit	source_url	notes
+frankengit	agent_driven_small_write	agent_written	1dc3bcbae3d5ecea8271c748eb43b8268eb2afad	https://github.com/Dicklesworthstone/frankengit	Matches clone_ladder frankengit-5102mib rung (~5.1 GiB expanded, agent-written with .beads/issues.jsonl)
+asupersync	agent_driven_small_write	agent_written	793a56c1453546668c56501cceff1ac91c177601	https://github.com/Dicklesworthstone/asupersync	Matches clone_ladder asupersync-full rung (~182 GiB expanded, exceeds 16384 MiB import profile -> refusal + predicted)
+beads_rust	agent_driven_small_write	agent_written	ce6872c9f2ff188e19338cafca3b0ecf876250fe	https://github.com/Dicklesworthstone/beads_rust	Agent-written Rust CLI with frequent bead and JSONL updates
+jq	large_deep_history	conventional	2fea8e4358d4ec3b126d2ee427149da66280648a	https://github.com/jqlang/jq	Conventional C codebase with >10 years of history
+ripgrep	large_deep_history	conventional	3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f	https://github.com/BurntSushi/ripgrep	Conventional Rust codebase with deep commit history
+serde	large_deep_history	conventional	0233d417233589e5429d6235cacdb93d738d543a	https://github.com/serde-rs/serde	Conventional Rust serialization library with long history
+image	binary_heavy	conventional	e70e9fe5073f4b298a33b72993847241a8eaaca6	https://github.com/image-rs/image	Binary-heavy Rust image codec suite with PNG/JPEG/GIF/TIFF/WebP fixtures
+rust-artwork	binary_heavy	conventional	7b54b6689dc310db2f301d7bcda847f016bd447c	https://github.com/rust-lang/rust-artwork	Binary-heavy artwork repository dominated by PNG and SVG assets
+thiserror	many_small_repositories	conventional	aa7e8161d55acd7792f4e3d1d9b1b3052134dfaf	https://github.com/dtolnay/thiserror	Small crate in many-small-repositories tenant set
+anyhow	many_small_repositories	conventional	d31ea48146d747359f550c4df79914b9c75aeefe	https://github.com/dtolnay/anyhow	Small crate in many-small-repositories tenant set
+memchr	many_small_repositories	conventional	9a179612d1a534ccd33546b9b21b44cc4ab3dfa6	https://github.com/BurntSushi/memchr	Small crate in many-small-repositories tenant set
+serde_json	many_small_repositories	conventional	fb0e0849a5f39efdf2847519d762fd130ec9f290	https://github.com/serde-rs/json	Small crate in many-small-repositories tenant set
