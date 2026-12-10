@@ -84,7 +84,7 @@ fn canonical_pr_activity_prefix_covers_reviews_comments_merge_and_restart() {
                 )
                 + &row('c', FOREIGN, "pulls-read,reviews-read,notifications-write")),
         );
-        let server = Server::start(node, &credentials, 24, true, false);
+        let server = Server::start(node, &credentials, 25, true, false);
         let client = &server.client;
         open(client, &candidate); // 1
         let initial = get(client, "/api/v1/notifications/pulls/1", 'a'); // 2
@@ -237,26 +237,35 @@ fn canonical_pr_activity_prefix_covers_reviews_comments_merge_and_restart() {
         assert!(included.body.contains("\"mode\":\"muted\""));
         accepted(&send(
             client,
-            "merge",
-            'a',
-            "merge-pr",
-            &merge_form(&candidate, &[]),
+            "reviews/approve",
+            'b',
+            "reapprove-vote",
+            &review_form(&candidate, 2),
             Some(&candidate.bundle),
             false,
         )); // 23
-        let merged = get(client, "/api/v1/notifications/pulls/1", 'a'); // 24
-        activity(&merged, 6, Some(3), Some(5), true);
+        accepted(&send(
+            client,
+            "merge",
+            'a',
+            "merge-pr",
+            &merge_form(&candidate, &[REVIEWER]),
+            Some(&candidate.bundle),
+            false,
+        )); // 24
+        let merged = get(client, "/api/v1/notifications/pulls/1", 'a'); // 25
+        activity(&merged, 7, Some(3), Some(6), true);
         assert!(merged.body.contains("\"state\":\"merged\""));
-        assert_eq!(server.finish().accepted_sessions(), 24);
+        assert_eq!(server.finish().accepted_sessions(), 25);
 
         let node = reopen(&configuration);
         let before = generation(&node);
         let server = Server::start(node, &credentials, 4, true, false);
         activity(
             &get(&server.client, "/api/v1/notifications/pulls/1", 'a'),
-            6,
+            7,
             Some(3),
-            Some(5),
+            Some(6),
             true,
         ); // 1
         let muted = get(&server.client, "/api/v1/notifications/pulls/1", 'c'); // 2
@@ -273,9 +282,9 @@ fn canonical_pr_activity_prefix_covers_reviews_comments_merge_and_restart() {
         ); // 3
         activity(
             &get(&server.client, "/api/v1/notifications/pulls/1", 'b'),
-            6,
+            7,
             None,
-            Some(6),
+            Some(7),
             true,
         ); // 4
         assert_eq!(server.finish().accepted_sessions(), 4);

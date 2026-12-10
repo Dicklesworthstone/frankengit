@@ -77,22 +77,42 @@ fn append_comment_accepts_only_exact_body_bytes_and_never_discards_preconditions
     };
     assert_eq!(intent.number.get(), 7);
     assert_eq!(intent.body, "Hello 🦀\r\n%2f");
-    for body in [
-        "",
-        "body=",
-        "body=+",
-        "body=%00",
-        "body=%ff",
-        "body=%",
-        "body=one&body=two",
-        "body=one&expected_version=1",
-        "body=one&expected_version=0",
-        "body=one&title=changed",
-        "body=one&principal=attacker",
-        "body=one&number=8",
+    for (body, expected_code) in [
+        ("", "body_required"),
+        ("body=", "invalid_discussion_content"),
+        ("body=+", "invalid_discussion_content"),
+        ("body=%00", "nul_not_allowed"),
+        ("body=%ff", "invalid_utf8"),
+        ("body=%", "invalid_percent_escape"),
+        ("body=one&body=two", "duplicate_field"),
+        (
+            "body=one&expected_version=1",
+            "unknown_or_inapplicable_field",
+        ),
+        (
+            "body=one&expected_version=0",
+            "unknown_or_inapplicable_field",
+        ),
+        ("body=one&title=changed", "unknown_or_inapplicable_field"),
+        (
+            "body=one&principal=attacker",
+            "unknown_or_inapplicable_field",
+        ),
+        ("body=one&number=8", "unknown_or_inapplicable_field"),
     ] {
-        assert!(request.command(body.as_bytes()).is_err(), "{body}");
+        let error = match request.command(body.as_bytes()) {
+            Ok(_) => panic!("expected 400 refusal for {body}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, Status::BadRequest, "{body}");
+        assert_eq!(error.code, expected_code, "{body}");
     }
+    let ceiling = match request.command(b"a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9") {
+        Ok(_) => panic!("expected 413 refusal above discussion field ceiling"),
+        Err(error) => error,
+    };
+    assert_eq!(ceiling.status, Status::TooLarge);
+    assert_eq!(ceiling.code, "resource_limit");
     let strict_head = wire("POST", "/7/comment", body.len());
     let strict = parse(&strict_head).unwrap();
     assert!(

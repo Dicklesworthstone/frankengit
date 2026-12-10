@@ -141,12 +141,17 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ApiError> {
     }
 }
 
+/// Bound form parsing well below DoS ceilings while still allowing
+/// forbidden, unknown, or duplicate fields (for example `expected_version`
+/// sent to `append-comment`) to be classified as 400 rather than 413.
+const MAX_DISCUSSION_FORM_FIELDS: usize = 8;
+
 fn append_comment(
     number: DiscussionNumber,
     body: &[u8],
 ) -> Result<DiscussionCommentIntent, ApiError> {
     let mut text = None;
-    for (key, value) in issues::parse_form(body, 1)? {
+    for (key, value) in issues::parse_form(body, MAX_DISCUSSION_FORM_FIELDS)? {
         match key.as_str() {
             "body" => once(&mut text, value)?,
             _ => return Err(ApiError::bad("unknown_or_inapplicable_field")),
@@ -168,7 +173,7 @@ pub(super) fn command(
     body: &[u8],
 ) -> Result<DiscussionCommand, ApiError> {
     let (mut version, mut title, mut text) = (None, None, None);
-    for (key, value) in issues::parse_form(body, 3)? {
+    for (key, value) in issues::parse_form(body, MAX_DISCUSSION_FORM_FIELDS)? {
         match key.as_str() {
             "expected_version" => once(&mut version, issues::parse_decimal(&value)?)?,
             "title" if matches!(name, "open" | "edit") => once(&mut title, value)?,
