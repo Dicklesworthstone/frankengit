@@ -101,13 +101,19 @@ Reuse loading shares the existing catalog/segment byte allowance and has to fit
 its segment count ceiling. Inverted posting metadata is charged to a separate
 64 MiB modeled-size bound; allocator overhead/RSS is not claimed to equal that
 number. Each immutable segment remains individually bounded before decoding.
-The preparation still obeys 20,000 documents, 64 MiB total source, 8 MiB per
-file, 128 segments and 32 MiB encoded index data. Deterministic capacity-only
-splitting is bounded to 256 attempts and 256 MiB of modeled source/copy work.
+The preparation still obeys 20,000 documents, 256 MiB total source, 8 MiB per
+file, 256 segments and 128 MiB encoded index data. Deterministic capacity-only
+splitting is bounded to 1,024 attempts and 1 GiB of modeled source/copy work.
 
 Native source-size limits include reused files. Fetch counters and fetch quota
-charges instead count bytes actually read. Unsupported input, such as a 129-byte
-word in a new file, refuses the whole preparation. Fresh source buffers and old
+charges instead count bytes actually read. A word longer than the profile's
+128-byte term bound is retained without postings (c7679132). A new or changed
+file whose own distinct terms or encoding exceed one segment (32,768 terms or
+1 MiB) becomes a `segment_terms` or `segment_bytes` omission in the successor,
+and is read and judged again by the next refresh, never reused
+(frankengit-1v5k, [Native source indexing](NATIVE_SOURCE_INDEX.md)). Malformed
+or forged content and the shared limits above still refuse the whole
+preparation. Fresh source buffers and old
 posting buffers are dropped before asynchronous successor staging. Async reads
 receive the invocation's context and cancellation is checked around bounded
 work; dropping a future is not a runtime drain/containment protocol.
@@ -137,8 +143,8 @@ TreeFS authoring/admission, file-backed authority and HTTP harness. They cover
 same-source refresh/reopen, actual multi-file edits and rebuild comparison,
 forge-only staleness recovery through HTTP, reuse-inclusive limits, stale
 predecessors, source refusals/cancellation, old-generation continuation/recovery,
-mode-only changes, renamed paths, and unsupported new content without partial
-activation. One operator test checks explicit refresh arguments. They are tests
+mode-only changes, renamed paths, and a new file over one segment's capacity
+recorded as a typed omission while every other file refreshes. One operator test checks explicit refresh arguments. They are tests
 of the implementation, not a claim that those scenarios were executed here.
 
 Rust/Cargo/rustfmt are unavailable in this implementation environment. These

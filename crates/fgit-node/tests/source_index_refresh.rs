@@ -509,36 +509,48 @@ fn mode_only_changes_reuse_postings_but_rename_is_a_fresh_path() {
 }
 
 #[test]
-fn unsupported_new_source_keeps_the_old_generation_and_does_not_omit_the_file() {
+fn new_source_over_one_segment_is_a_typed_omission_and_the_rest_still_refreshes() {
     let root = Scratch::new();
     let (node, base) = fixture(&root, GitHashAlgorithm::Sha1);
     let first = build(&node, None);
     // More distinct words than one segment's dictionary admits (MAX_TERMS,
-    // 32 768). A single over-long word no longer makes a source unsupported
-    // (c7679132); it is retained without postings.
+    // 32 768). Until frankengit-1v5k this file refused the whole refresh and
+    // left the old generation active; no split can place it, so it is now a
+    // disclosed segment_terms omission. (A single over-long word is retained
+    // without postings since c7679132.) Malformed content and shared limits
+    // still refuse without partial publication: see
+    // source_and_index_resource_limits_apply_to_reused_rows_without_partial_publication.
     let words: Vec<String> = (0..=32_768).map(|n| format!("w{n}")).collect();
+    let content = format!("{}\n", words.join(" "));
     let patch = format!(
         "diff --git a/bad b/bad\nnew file mode 100644\n--- /dev/null\n+++ b/bad\n@@ -0,0 +1 @@\n+{}\n",
         words.join(" ")
     );
     edit(&node, base, patch.as_bytes(), b"refresh-unsupported");
     let before = generation(&node);
-    let refused = format!(
-        "{:?}",
-        refresh(&node, &first, Default::default()).unwrap_err()
-    );
-    assert!(refused.contains("dictionary terms"), "{refused}");
-    let observed = node
-        .runtime()
-        .block_on(node.recover_source_index_local_in(
-            &node.request_context(),
-            &reference(),
-            first.generation_id,
-            None,
-            Default::default(),
-        ))
-        .unwrap();
-    assert!(matches!(observed, GenerationRecovery::Active { .. }));
+    let (_, refreshed, stats) = refresh(&node, &first, Default::default()).unwrap();
+    assert_eq!((stats.rebuilt_documents, stats.reused_documents), (1, 5));
+    // A new index generation; repository state is never published by a refresh.
+    assert_ne!(refreshed.generation_id, first.generation_id);
     assert_eq!(generation(&node), before);
+    let report = query(&node, LexicalChannel::Content, b"needle");
+    assert!(!report.results.hits.is_empty());
+    assert!(report.results.hits.iter().all(|hit| hit.path != b"bad"));
+    assert!(!report.coverage_complete);
+    assert_eq!(report.omissions.len(), 1);
+    let omission = &report.omissions[0];
+    assert_eq!(omission.path, b"bad");
+    assert_eq!(omission.reason.as_str(), "segment_terms");
+    assert_eq!(omission.limit, 32_768);
+    assert_eq!(omission.source_bytes, content.len());
+    assert_eq!(report.validate_coverage().unwrap(), content.len());
+    // A refresh never reuses an omission: it reads the file again and reaches
+    // the same receipt, while the other files are reused.
+    let (_, _, again) = refresh(&node, &refreshed, Default::default()).unwrap();
+    assert_eq!((again.rebuilt_documents, again.reused_documents), (1, 5));
+    assert_eq!(
+        query(&node, LexicalChannel::Content, b"needle").omissions,
+        report.omissions
+    );
     node.shutdown().unwrap();
 }
