@@ -9,9 +9,10 @@ use super::{
     MAX_IMPORT_TOTAL_INDEX_BYTES, NativeChecksumVerifier, OsStr, OsString, PackError, PackLimits,
     ParseLimits, ParsedDeltaBase, Path, PathBuf, ResolutionBudget, StreamPackEntry,
     StreamPackError, apply_delta_to_charged_base_with_budget, fs, import_pack_limits, io_refusal,
-    is_ignored_pack_accelerator, object_type_from_base_entry, open_regular_bounded,
-    pack_input_limit, pack_refusal, parse_limits, parse_pack_header, path_metadata, profile,
-    read_regular_bounded, read_streamed_pack, spool, verify_native_object_structure,
+    is_git_temporary_pack_file, is_ignored_pack_accelerator, object_type_from_base_entry,
+    open_regular_bounded, pack_input_limit, pack_refusal, parse_limits, parse_pack_header,
+    path_metadata, profile, read_regular_bounded, read_streamed_pack, spool,
+    verify_native_object_structure,
 };
 use fgit_pack::{SourcePackIndex, SourcePackIndexEntry};
 use std::io::{Read, Seek, SeekFrom};
@@ -164,7 +165,10 @@ impl PackedObjectSources {
                     path: Box::new(path),
                 });
             }
-            if file_name == OsStr::new("multi-pack-index") || is_ignored_pack_accelerator(&path) {
+            if file_name == OsStr::new("multi-pack-index")
+                || is_ignored_pack_accelerator(&path)
+                || is_git_temporary_pack_file(file_name)
+            {
                 continue;
             }
             let Some(extension) = path.extension().and_then(OsStr::to_str) else {

@@ -74,6 +74,31 @@ pub(super) fn is_ignored_pack_accelerator(path: &Path) -> bool {
     )
 }
 
+/// Git's pack-directory temporaries: `odb_mkstemp` names them
+/// `tmp_<kind>_XXXXXX` while index-pack, pack-objects or a fetch writes, and
+/// an interrupted writer leaves them behind. Git's readers never open them
+/// (only a renamed `pack-*.pack` with its `.idx` is an object source), `git
+/// count-objects -v` reports them as garbage, and `git prune` deletes them.
+/// A ref can never name an object that exists only in one, because Git moves
+/// a ref only after the pack is renamed into place, so skipping them cannot
+/// hide a needed object: a missing object still refuses at closure
+/// validation. Only this exact shape qualifies; any other unknown entry
+/// remains a typed refusal.
+pub(super) fn is_git_temporary_pack_file(file_name: &OsStr) -> bool {
+    let Some(rest) = file_name
+        .to_str()
+        .and_then(|name| name.strip_prefix("tmp_"))
+    else {
+        return false;
+    };
+    let Some((kind, suffix)) = rest.split_once('_') else {
+        return false;
+    };
+    matches!(kind, "pack" | "idx" | "rev" | "mtimes" | "bitmap")
+        && suffix.len() == 6
+        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum BoundedInputClass {
     PackOrIndex,

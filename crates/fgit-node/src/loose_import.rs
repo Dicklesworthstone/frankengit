@@ -30,9 +30,9 @@ mod refusal;
 mod source_io;
 pub use refusal::LooseGitImportRefusal;
 use source_io::{
-    BoundedInputClass, import_pack_limits, io_refusal, is_ignored_pack_accelerator,
-    open_regular_bounded, pack_input_limit, pack_refusal, parse_limits, path_metadata,
-    read_local_object, read_regular_bounded,
+    BoundedInputClass, import_pack_limits, io_refusal, is_git_temporary_pack_file,
+    is_ignored_pack_accelerator, open_regular_bounded, pack_input_limit, pack_refusal,
+    parse_limits, path_metadata, read_local_object, read_regular_bounded,
 };
 mod profile;
 use packed_sources::PackedObjectSources;
