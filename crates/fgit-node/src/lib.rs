@@ -1396,6 +1396,28 @@ impl Display for NodePackMaterializationRefusal {
     }
 }
 
+impl NodePackMaterializationRefusal {
+    /// Whether a wall clock, rather than a size, quota or content check,
+    /// stopped the pack: a Deadline exhaustion of an inherited budget class,
+    /// or the planner/writer observing its deadline. A local command reports
+    /// this as its command clock running out (frankengit-oyq1).
+    #[must_use]
+    pub fn ended_at_deadline(&self) -> bool {
+        match self {
+            Self::BudgetClassExhausted { dimension, .. } => *dimension == Exhaustion::Deadline,
+            Self::Pack(error) => matches!(
+                error.as_ref(),
+                PackWriteError::Pack(PackError::DeadlineExceeded)
+            ),
+            Self::UnsupportedFetch(_)
+            | Self::DisclosureGraph(_)
+            | Self::Admission(_)
+            | Self::RequestedWantOutsideClosure(_)
+            | Self::RequestedWantObjectFormatMismatch { .. } => false,
+        }
+    }
+}
+
 fn write_envelope_refusal(
     formatter: &mut Formatter<'_>,
     what: &str,

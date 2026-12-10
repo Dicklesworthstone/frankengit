@@ -342,7 +342,19 @@ impl Display for CliRefusal {
                 "invalid --pack-compression `{value}`: expected default or adaptive"
             ),
             Self::ExportMaterialization(error) => {
-                write!(formatter, "cannot materialize authority-selected export: {error}")
+                write!(formatter, "cannot materialize authority-selected export: {error}")?;
+                if error.ended_at_deadline() {
+                    // fg export runs on the command clock (x2mv.4.50), not a
+                    // per-byte budget, so a large repository needs a longer
+                    // one selected up front (frankengit-oyq1).
+                    write!(
+                        formatter,
+                        "; the command clock ({} s) ran out: rerun with a longer one, \
+                         fg --timeout-secs <seconds> export ...",
+                        command_timeout_duration().as_secs()
+                    )?;
+                }
+                Ok(())
             }
             Self::ExportDestination => {
                 formatter.write_str("export destination must name a new file")
@@ -3431,5 +3443,37 @@ mod command_time_policy_tests {
             offenders.is_empty(),
             "command paths must use fgit_cli::command_request_context: {offenders:?}"
         );
+    }
+
+    /// A clock-stopped export names the command clock and the flag that
+    /// lengthens it; a size refusal of the same export does not, because a
+    /// longer clock cannot fix it (frankengit-oyq1).
+    #[test]
+    fn export_deadline_refusal_names_the_command_clock_and_a_size_refusal_does_not() {
+        use super::{CliRefusal, command_timeout_duration};
+        use fgit_node::NodePackMaterializationRefusal;
+        use fgit_pack::{PackError, PackWriteError};
+
+        let refusal = |error| {
+            CliRefusal::ExportMaterialization(Box::new(NodePackMaterializationRefusal::Pack(
+                Box::new(PackWriteError::Pack(error)),
+            )))
+            .to_string()
+        };
+        let clock = refusal(PackError::DeadlineExceeded);
+        assert!(clock.starts_with("cannot materialize authority-selected export: "), "{clock}");
+        assert!(
+            clock.contains(&format!(
+                "the command clock ({} s) ran out",
+                command_timeout_duration().as_secs()
+            )),
+            "{clock}"
+        );
+        assert!(clock.ends_with("fg --timeout-secs <seconds> export ..."), "{clock}");
+
+        let size = refusal(PackError::TotalExpandedLimit { actual: 2, limit: 1 });
+        assert!(size.starts_with("cannot materialize authority-selected export: "), "{size}");
+        assert!(!size.contains("--timeout-secs"), "{size}");
+        assert!(!size.contains("command clock"), "{size}");
     }
 }

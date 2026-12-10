@@ -314,3 +314,38 @@ fn stopped_transfer_contexts_earn_no_upload_allowance_or_replacement() {
     assert!(context.is_cancel_requested());
     node.shutdown().unwrap();
 }
+
+/// A clock stopped the pack only for a Deadline exhaustion or the writer's own
+/// deadline; size, quota and content refusals are not clock refusals, so a
+/// command does not tell the operator to raise its clock for them
+/// (frankengit-oyq1).
+#[test]
+fn only_deadline_refusals_report_that_a_clock_stopped_the_pack() {
+    use crate::NodePackMaterializationRefusal;
+    use fgit_pack::{PackError, PackWriteError};
+
+    let budget = |class, dimension| NodePackMaterializationRefusal::BudgetClassExhausted {
+        class,
+        dimension,
+        operation: crate::SELECTED_PACK_MATERIALIZATION_OPERATION,
+    };
+    let pack = |error| NodePackMaterializationRefusal::Pack(Box::new(error));
+    for clock in [
+        budget(BudgetClass::Transfer, Exhaustion::Deadline),
+        budget(BudgetClass::Database, Exhaustion::Deadline),
+        pack(PackWriteError::Pack(PackError::DeadlineExceeded)),
+    ] {
+        assert!(clock.ended_at_deadline(), "{clock}");
+    }
+    for other in [
+        budget(BudgetClass::Transfer, Exhaustion::PollQuota),
+        budget(BudgetClass::Database, Exhaustion::CostQuota),
+        pack(PackWriteError::Pack(PackError::TotalExpandedLimit {
+            actual: 2,
+            limit: 1,
+        })),
+        NodePackMaterializationRefusal::UnsupportedFetch("filter"),
+    ] {
+        assert!(!other.ended_at_deadline(), "{other}");
+    }
+}
