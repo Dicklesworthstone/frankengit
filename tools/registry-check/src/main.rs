@@ -2691,10 +2691,9 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
         // wholesale would miss the case this check exists for, a mechanism's own
         // unit test accumulating in float. Scoping to `src/` is the honest first
         // slice, and the gap is named rather than papered over.
-        let is_production_source = path
-            .components()
-            .any(|component| component.as_os_str() == OsStr::new("src"));
-        if is_production_source && let Some(token) = find_floating_point_construct(&text) {
+        if is_production_source(root, path)
+            && let Some(token) = find_floating_point_construct(&text)
+        {
             report.error(format!(
                 "floating point is excluded from canonical scalars; \
                  forbidden construct `{token}` in {display}"
@@ -2722,6 +2721,18 @@ fn check_rust_sources(root: &Path, report: &mut Report) {
             }
         }
     }
+}
+
+/// Whether `path` is production source for the float gate: some component of
+/// its path RELATIVE TO `root` is `src`. Classifying by the absolute path made
+/// the answer depend on where the repository is checked out: under any
+/// ancestor directory named `src`, every `tests/` file counted as production
+/// source (frankengit-4p13).
+fn is_production_source(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .any(|component| component.as_os_str() == OsStr::new("src"))
 }
 
 /// Scans production Rust for floating-point, which `CanonicalScalar` excludes
@@ -7693,6 +7704,33 @@ impl CanonicalBody for EvidenceRecordBody {
         assert!(
             find_floating_point_construct(&source).is_none(),
             "prose that forbids a float must not be read as a use of one"
+        );
+    }
+
+    #[test]
+    fn production_source_is_decided_by_the_path_below_the_checkout_root() {
+        // A checkout whose own ancestor is named `src` (a verifier export such
+        // as `/build/v/src`) must not turn every `tests/` file into production
+        // source: the check is about the repository's layout, not its location.
+        let root = Path::new("/build/verifier/src");
+        assert!(
+            !is_production_source(
+                root,
+                &root.join("crates/fgit-pack/tests/writer_benchmark.rs")
+            ),
+            "a tests/ file is not production source because an ancestor is named src"
+        );
+        // Twin under the same root: real crate source is still swept.
+        assert!(
+            is_production_source(root, &root.join("crates/fgit-pack/src/lib.rs")),
+            "crate src/ under a src-named ancestor is still production source"
+        );
+        assert!(
+            !is_production_source(
+                Path::new("/data/projects/frankengit"),
+                Path::new("/data/projects/frankengit/crates/fgit-pack/tests/writer_benchmark.rs")
+            ),
+            "an ordinary checkout keeps tests/ outside the sweep"
         );
     }
 
