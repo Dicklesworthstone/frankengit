@@ -808,38 +808,48 @@ def command_prepare(args) -> int:
     return 0
 
 
-# The one refusal the advertise step retries: a cold root's first visible-graph
-# proof can outrun its Database budget and pass on the next walk
-# (frankengit-xz5l). Prepare only collects the advertised refs; the lane's clone
-# stage is still a single attempt, so its records keep that refusal visible.
+# The one refusal the advertise step retries: the first server started on a
+# freshly copied root refused every listing with this cause at about 15 s, while
+# a server started minutes later on the same root passed (frankengit-xz5l). Each
+# retry therefore starts a new server after a pause. Prepare only collects the
+# advertised refs; the lane's clone stage is still a single attempt, so its
+# records keep that refusal visible.
 COLD_PROOF_REFUSAL = "exhausted database runtime budget"
 ADVERTISE_ATTEMPTS = 3
+ADVERTISE_RETRY_PAUSE_S = 60.0
 
 
 def advertised_refs(args, rung_dir: Path, git: GitClient, ids: RepoIds,
-                    flags: tuple[str, ...], attempts: list[dict] | None = None) -> dict[str, str]:
+                    flags: tuple[str, ...], attempts: list[dict] | None = None,
+                    pause=time.sleep) -> dict[str, str]:
     """The refs fg advertises for the rung; `attempts` receives one entry per ls-remote."""
     run_dir = rung_dir / "advertise"
     run_dir.mkdir(exist_ok=True)
     attempts = [] if attempts is None else attempts
-    server = start_server(args.fg, rung_dir / "storage", run_dir, "127.0.0.1:0", flags, ids)
-    try:
-        remote = server.url.replace("://", f"://git:{server.token}@", 1)
-        while True:
-            logged_before = server.stderr_path.read_text(errors="replace").count(COLD_PROOF_REFUSAL)
+    began = time.monotonic()
+    while True:
+        if attempts:
+            pause(ADVERTISE_RETRY_PAUSE_S)
+        attempt_dir = run_dir if not attempts else run_dir / f"retry-{len(attempts)}"
+        attempt_dir.mkdir(exist_ok=True)
+        server = start_server(args.fg, rung_dir / "storage", attempt_dir, "127.0.0.1:0", flags, ids)
+        try:
+            remote = server.url.replace("://", f"://git:{server.token}@", 1)
             started = time.monotonic()
             listed = git.run("ls-remote", "--refs", remote, timeout=600, check=False)
-            cold = server.stderr_path.read_text(errors="replace").count(COLD_PROOF_REFUSAL) > logged_before
-            attempts.append({"exit": listed.returncode, "elapsed_ms": int((time.monotonic() - started) * 1000),
-                             "refusal": "database_deadline" if cold else None})
-            if listed.returncode == 0:
-                listing = listed.stdout
-                break
-            if not cold or len(attempts) >= ADVERTISE_ATTEMPTS:
-                raise LadderError(f"ls-remote of the prepared rung failed (exit {listed.returncode}) "
-                                  f"after {len(attempts)} attempt(s); see {server.stderr_path}")
-    finally:
-        stop_server(server)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+        finally:
+            stop_server(server)
+        cold = COLD_PROOF_REFUSAL in server.stderr_path.read_text(errors="replace")
+        attempts.append({"exit": listed.returncode, "elapsed_ms": elapsed_ms,
+                         "started_after_s": round(started - began, 1),
+                         "refusal": "database_deadline" if cold else None})
+        if listed.returncode == 0:
+            listing = listed.stdout
+            break
+        if not cold or len(attempts) >= ADVERTISE_ATTEMPTS:
+            raise LadderError(f"ls-remote of the prepared rung failed (exit {listed.returncode}); "
+                              f"attempts {json.dumps(attempts)}; see {server.stderr_path}")
     refs = {}
     for line in listing.splitlines():
         oid, _, name = line.partition("\t")

@@ -216,68 +216,80 @@ class ManifestTest(unittest.TestCase):
 
 
 class AdvertiseRetryTest(unittest.TestCase):
-    """The advertise step retries only a logged cold-proof refusal (frankengit-xz5l)."""
+    """The advertise step retries only a logged cold-proof refusal (frankengit-xz5l),
+    each time on a new server after a pause."""
 
     COLD = ("Smart HTTP upload discovery refused before response: verify visible upload-pack "
             "graph exhausted database runtime budget (deadline)\n")
     OTHER = "Smart HTTP upload discovery refused before response: MissingCanonicalObject(...)\n"
 
     def run_with(self, outcomes):
-        """Run advertised_refs against a fake listener; outcomes are (exit, server log line)."""
+        """Run advertised_refs against fake listeners; outcomes are (exit, server log line)."""
         tmp = tempfile.TemporaryDirectory(prefix="fg-ladder-advertise-")
         self.addCleanup(tmp.cleanup)
         scratch = Path(tmp.name)
-        stderr = scratch / "serve.stderr"
-        stderr.write_text("")
-        server = ladder.Server.__new__(ladder.Server)
-        object.__setattr__(server, "url", "http://127.0.0.1:1/repo.git")
-        object.__setattr__(server, "token", "t")
-        object.__setattr__(server, "stderr_path", stderr)
-        calls = []
+        servers, calls, pauses, stopped = [], [], [], []
+
+        def start_server(fg, storage, run_dir, listen, flags, ids):
+            stderr = run_dir / "serve.stderr"
+            stderr.write_text("")
+            server = ladder.Server.__new__(ladder.Server)
+            object.__setattr__(server, "url", "http://127.0.0.1:1/repo.git")
+            object.__setattr__(server, "token", "t")
+            object.__setattr__(server, "stderr_path", stderr)
+            servers.append(server)
+            return server
 
         class FakeGit:
             def run(self, *args, check=True, timeout=None, input_text=None):
                 exit_code, line = outcomes[len(calls)]
                 calls.append(args)
-                with stderr.open("a") as log:
+                with servers[-1].stderr_path.open("a") as log:
                     log.write(line)
                 stdout = "aa\trefs/heads/main\n" if exit_code == 0 else ""
                 return ladder.subprocess.CompletedProcess(args, exit_code, stdout, "")
 
         saved = ladder.start_server, ladder.stop_server
-        ladder.start_server = lambda *args, **kwargs: server
-        ladder.stop_server = lambda _server: 0
+        ladder.start_server = start_server
+        ladder.stop_server = lambda server: stopped.append(server)
         attempts = []
         try:
             args = type("Args", (), {"fg": "fg"})()
-            refs = ladder.advertised_refs(args, scratch, FakeGit(), None, (), attempts)
+            refs = ladder.advertised_refs(args, scratch, FakeGit(), None, (), attempts,
+                                          pause=pauses.append)
         except ladder.LadderError as error:
             refs = error
         finally:
             ladder.start_server, ladder.stop_server = saved
-        return refs, attempts, len(calls)
+        self.assertEqual(stopped, servers)  # every server started is stopped
+        return refs, attempts, len(calls), servers, pauses
 
-    def test_a_cold_refusal_is_retried_and_recorded_then_passes(self):
-        refs, attempts, calls = self.run_with([(128, self.COLD), (0, "")])
+    def test_a_cold_refusal_is_retried_on_a_new_server_after_a_pause(self):
+        refs, attempts, calls, servers, pauses = self.run_with([(128, self.COLD), (0, "")])
         self.assertEqual(refs, {"refs/heads/main": "aa"})
-        self.assertEqual(calls, 2)
+        self.assertEqual((calls, len(servers)), (2, 2))
+        self.assertNotEqual(servers[0].stderr_path, servers[1].stderr_path)
+        self.assertEqual(pauses, [ladder.ADVERTISE_RETRY_PAUSE_S])
         self.assertEqual([a["refusal"] for a in attempts], ["database_deadline", None])
         self.assertEqual([a["exit"] for a in attempts], [128, 0])
 
-    def test_a_first_pass_is_one_attempt(self):
-        refs, attempts, calls = self.run_with([(0, "")])
-        self.assertEqual((refs, calls, attempts[0]["refusal"]), ({"refs/heads/main": "aa"}, 1, None))
+    def test_a_first_pass_is_one_attempt_without_a_pause(self):
+        refs, attempts, calls, servers, pauses = self.run_with([(0, "")])
+        self.assertEqual((refs, calls, len(servers), pauses), ({"refs/heads/main": "aa"}, 1, 1, []))
+        self.assertIsNone(attempts[0]["refusal"])
 
     def test_any_other_failure_is_not_retried(self):
-        refs, attempts, calls = self.run_with([(128, self.OTHER), (0, "")])
+        refs, attempts, calls, servers, pauses = self.run_with([(128, self.OTHER), (0, "")])
         self.assertIsInstance(refs, ladder.LadderError)
-        self.assertEqual((calls, attempts[0]["refusal"]), (1, None))
+        self.assertEqual((calls, len(servers), pauses, attempts[0]["refusal"]), (1, 1, [], None))
 
-    def test_cold_refusals_stop_after_the_attempt_limit(self):
-        refs, attempts, calls = self.run_with([(128, self.COLD)] * 4)
+    def test_cold_refusals_stop_after_the_attempt_limit_and_report_every_attempt(self):
+        refs, attempts, calls, servers, pauses = self.run_with([(128, self.COLD)] * 4)
         self.assertIsInstance(refs, ladder.LadderError)
         self.assertEqual(calls, ladder.ADVERTISE_ATTEMPTS)
+        self.assertEqual(len(pauses), ladder.ADVERTISE_ATTEMPTS - 1)
         self.assertTrue(all(a["refusal"] == "database_deadline" for a in attempts))
+        self.assertIn('"refusal": "database_deadline"', str(refs))
 
 if __name__ == "__main__":
     unittest.main()
