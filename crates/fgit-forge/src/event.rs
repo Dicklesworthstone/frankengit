@@ -21,6 +21,7 @@ pub mod evolution;
 pub mod issue;
 pub mod milestone;
 pub mod notification;
+pub mod plane_channel;
 pub mod protection;
 pub mod pull_request;
 pub mod pull_request_comment;
@@ -64,6 +65,7 @@ const KIND_REPOSITORY_PRINCIPAL_KIND_REF_POLICY_CHANGED: u32 = 28;
 const KIND_NATIVE_PULL_REQUEST_LABELS_ADDED: u32 = 29;
 const KIND_MERGE_POLICY_PROTECTION_CHANGED: u32 = 30;
 const KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED: u32 = 31;
+const KIND_PLANE_CHANNEL_SEQUENCE_ADVANCED: u32 = 32;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -148,6 +150,8 @@ const fn invalid_native(field: &'static str) -> CodecRefusal {
 pub enum ForgeEventPayload {
     /// Sponsored metadata authentication grant or its permanent revocation.
     AgentCredentialChangedNative(agent_credential::NativeAgentCredentialEvent),
+    /// Strictly increasing per-key sequence advance on the signed web-plane channel.
+    PlaneChannelSequenceAdvancedNative(plane_channel::NativePlaneChannelEvent),
     /// Canonical protection replacement: historical unanimous-review kind 9,
     /// required-check kind 13, explicit review-quorum kind 14, queue kind 19,
     /// exact-candidate check kind 21, or path-review kind 26.
@@ -205,6 +209,7 @@ impl ForgeEventPayload {
     pub fn kind(&self) -> u32 {
         match self {
             Self::AgentCredentialChangedNative(_) => KIND_NATIVE_AGENT_CREDENTIAL_CHANGED,
+            Self::PlaneChannelSequenceAdvancedNative(_) => KIND_PLANE_CHANNEL_SEQUENCE_ADVANCED,
             Self::PullRequestOpened { .. } => KIND_OPENED,
             Self::PullRequestHeadAdvanced { .. } => KIND_HEAD_ADVANCED,
             Self::MergeCommitted { .. } => KIND_MERGE_COMMITTED,
@@ -280,6 +285,11 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
         AggregateId::AgentCredential(id) => {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_AGENT_CREDENTIAL);
+            out.write_raw(id.as_bytes());
+        }
+        AggregateId::PlaneChannelKey(id) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_PLANE_CHANNEL_KEY);
             out.write_raw(id.as_bytes());
         }
         AggregateId::NotificationPreference { principal, issue } => {
@@ -393,6 +403,14 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
             Ok(AggregateId::AgentCredential(
                 agent_credential::AgentCredentialId::try_new(bytes)
                     .ok_or_else(|| invalid_native("aggregate.agent_credential"))?,
+            ))
+        }
+        crate::aggregate::AGGREGATE_KIND_PLANE_CHANNEL_KEY => {
+            let mut bytes = [0_u8; 32];
+            bytes.copy_from_slice(input.take("aggregate.plane_channel_key", 32)?);
+            Ok(AggregateId::PlaneChannelKey(
+                plane_channel::PlaneKeyId::try_new(bytes)
+                    .ok_or_else(|| invalid_native("aggregate.plane_channel_key"))?,
             ))
         }
         crate::aggregate::AGGREGATE_KIND_DISCUSSION_NOTIFICATION_PREFERENCE => {
@@ -541,6 +559,7 @@ fn validate_queue(event: &ForgeEvent) -> Result<(), CodecRefusal> {
 
 fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal> {
     agent_credential::validate_event(event)?;
+    plane_channel::validate_event(event)?;
     discussion::validate_event(event)?;
     milestone::validate_event(event)?;
     notification::validate_event(event)?;
@@ -562,6 +581,7 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
     out.write_scalar(event.payload.kind());
     match &event.payload {
         ForgeEventPayload::AgentCredentialChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::PlaneChannelSequenceAdvancedNative(record) => record.write(out)?,
         ForgeEventPayload::PullRequestOpened {
             source_ref,
             target_ref,
@@ -626,6 +646,11 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_NATIVE_AGENT_CREDENTIAL_CHANGED => ForgeEventPayload::AgentCredentialChangedNative(
             agent_credential::NativeAgentCredentialEvent::read(input)?,
         ),
+        KIND_PLANE_CHANNEL_SEQUENCE_ADVANCED => {
+            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(
+                plane_channel::NativePlaneChannelEvent::read(input)?,
+            )
+        }
         KIND_OPENED => ForgeEventPayload::PullRequestOpened {
             source_ref: input.read_bytes("source_ref")?.to_vec(),
             target_ref: input.read_bytes("target_ref")?.to_vec(),
@@ -749,6 +774,7 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         payload,
     };
     agent_credential::validate_event(&event)?;
+    plane_channel::validate_event(&event)?;
     validate_issue(&event)?;
     discussion::validate_event(&event)?;
     milestone::validate_event(&event)?;

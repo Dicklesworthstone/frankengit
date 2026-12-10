@@ -45,6 +45,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
@@ -548,6 +549,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--authority-retry-policy"
                     | "--trusted-origin"
                     | "--trusted-proxy-profile"
+                    | "--plane-keys-file"
+                    | "--plane-staging-root"
                     | "--entitlement-file"
                     | "--metrics-address"
                     | "--import-receipts-dir"
@@ -926,6 +929,27 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     }
     if let Some(trusted_proxy) = trusted_proxy {
         config = config.with_http_trusted_proxy(trusted_proxy);
+    }
+    match (
+        flags.get("--plane-keys-file"),
+        flags.get("--plane-staging-root"),
+    ) {
+        (Some(keys_file), staging_root) => {
+            if !listen.ip().is_loopback() {
+                return Err(
+                    "--plane-keys-file requires a loopback listen address (plane channel is loopback-only)"
+                        .into(),
+                );
+            }
+            config = config.with_plane_channel(fgit_node::PlaneChannelConfig {
+                keys_file: PathBuf::from(*keys_file),
+                staging_root: staging_root.map(PathBuf::from),
+            });
+        }
+        (None, Some(_)) => {
+            return Err("--plane-staging-root requires --plane-keys-file".into());
+        }
+        (None, None) => {}
     }
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(
@@ -2593,5 +2617,32 @@ mod tests {
                 flag == "--allow-protection"
             );
         }
+    }
+
+    #[test]
+    fn plane_channel_cli_flags_enforce_loopback_and_staging_pairing() {
+        let mut args = arguments();
+        args.extend([
+            "--plane-keys-file".into(),
+            "plane.keys".into(),
+            "--plane-staging-root".into(),
+            "plane-staging".into(),
+        ]);
+        let options = parse(&args).unwrap();
+        let cfg = options.config.plane_channel().unwrap();
+        assert_eq!(cfg.keys_file, PathBuf::from("plane.keys"));
+        assert_eq!(cfg.staging_root, Some(PathBuf::from("plane-staging")));
+
+        let mut staging_only = arguments();
+        staging_only.extend(["--plane-staging-root".into(), "plane-staging".into()]);
+        assert!(parse(&staging_only).is_err());
+
+        let mut provisioning = arguments()[..5].to_vec();
+        provisioning.extend([
+            "--print-credentials-header".into(),
+            "--plane-keys-file".into(),
+            "plane.keys".into(),
+        ]);
+        assert!(parse(&provisioning).is_err());
     }
 }

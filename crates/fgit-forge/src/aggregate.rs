@@ -150,6 +150,8 @@ impl fmt::Display for ExpectedVersion {
 pub enum AggregateId {
     /// Immutable sponsored credential followed by at most one revocation.
     AgentCredential(crate::event::agent_credential::AgentCredentialId),
+    /// Per-key high-water sequence stream for the signed web-plane channel.
+    PlaneChannelKey(crate::event::plane_channel::PlaneKeyId),
     /// One repository-scoped review-protection policy stream.
     ReviewProtection,
     /// One pull request. Encoded bare, with no tag.
@@ -225,6 +227,8 @@ pub(crate) const AGGREGATE_KIND_AGENT_CREDENTIAL: u32 = 13;
 pub(crate) const AGGREGATE_KIND_PULL_REQUEST_NOTIFICATION_PREFERENCE: u32 = 14;
 /// Label state is disjoint from content, reviews and conversation.
 pub(crate) const AGGREGATE_KIND_PULL_REQUEST_LABELS: u32 = 15;
+/// Per-key high-water sequence stream for the signed web-plane channel.
+pub(crate) const AGGREGATE_KIND_PLANE_CHANNEL_KEY: u32 = 16;
 impl From<DiscussionNumber> for AggregateId {
     fn from(number: DiscussionNumber) -> Self {
         Self::Discussion(number)
@@ -269,6 +273,7 @@ impl fmt::Display for AggregateId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AgentCredential(id) => formatter.write_str(&id.aggregate_label()),
+            Self::PlaneChannelKey(id) => formatter.write_str(&id.aggregate_label()),
             Self::ReviewProtection => formatter.write_str("review-protection"),
             Self::Issue(number) => write!(formatter, "issue/{number}"),
             Self::PullRequest(number) => write!(formatter, "pull-request/{number}"),

@@ -621,6 +621,10 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(15);
             out.write_text("ForgeEntityId", labels.label().as_str())?;
         }
+        ForgeEventKind::PlaneChannelSequenceAdvanced { channel } => {
+            out.write_raw_byte(16);
+            out.write_text("ForgeEntityId", channel.label().as_str())?;
+        }
         ForgeEventKind::WorkflowCheckObserved { check, source } => {
             out.write_raw_byte(8);
             out.write_text("ForgeEntityId", check.label().as_str())?;

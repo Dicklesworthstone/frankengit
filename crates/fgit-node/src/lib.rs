@@ -22,6 +22,13 @@ pub mod agent_journal;
 pub mod agent_publication;
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod plane_channel;
+pub use plane_channel::{
+    PLANE_CHANNEL_LOG_SCHEMA, PLANE_CHANNEL_RESPONSE_SCHEMA, PLANE_MESSAGE_PAYLOAD_TYPE,
+    PinnedPlaneKey, PlaneAdmissionReceipt, PlaneChannelConfig, PlaneChannelRefusal,
+    PlaneIntentKind, PlaneKeyRing, PlaneMessage, RevokeAgentCredentialIntent, StagedFileRef,
+    VerifiedPlaneIntent, VerifiedPlaneMessage, derive_plane_idempotency_key, verify_signed_frame,
+};
 
 /// Guarded, checkpointed lexical and symbol maintenance on an explicitly owned
 /// service lane. Standalone, HTTP and MCP services share this controller.
@@ -8723,6 +8730,9 @@ pub struct NodeConfig {
     /// Optional owner-ratified trusted-proxy serving profile for private
     /// non-loopback `fg serve-http` listeners (`frankengit-epic-zy8q.58`).
     http_trusted_proxy: Option<HttpTrustedProxyProfile>,
+    /// Optional operator-owned signed plane channel configuration for inbound
+    /// loopback-only typed intents and staged files (`frankengit-epic-zy8q.25`).
+    plane_channel: Option<PlaneChannelConfig>,
     /// Explicit runtime-only ceiling for the scoped HTTP review-protection API.
     /// Disabled by default; token scopes and current administrators still apply.
     http_protection_admin: bool,
@@ -8836,6 +8846,7 @@ impl NodeConfig {
             git_daemon_receive_principal: None,
             http_trusted_origin: None,
             http_trusted_proxy: None,
+            plane_channel: None,
             http_protection_admin: false,
             http_default_branch_admin: false,
             http_queue_management: false,
@@ -9095,6 +9106,19 @@ impl NodeConfig {
     #[must_use]
     pub const fn http_trusted_proxy(&self) -> Option<&HttpTrustedProxyProfile> {
         self.http_trusted_proxy.as_ref()
+    }
+
+    /// Configures the loopback-only signed plane channel (`frankengit-epic-zy8q.25`).
+    #[must_use]
+    pub fn with_plane_channel(mut self, config: PlaneChannelConfig) -> Self {
+        self.plane_channel = Some(config);
+        self
+    }
+
+    /// Returns the configured signed plane channel, if any.
+    #[must_use]
+    pub const fn plane_channel(&self) -> Option<&PlaneChannelConfig> {
+        self.plane_channel.as_ref()
     }
 
     /// Configures the optional offline display-only support entitlement file path

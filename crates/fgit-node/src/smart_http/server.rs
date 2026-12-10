@@ -26,6 +26,7 @@ mod lifetime;
 mod maintenance;
 mod metrics;
 mod outcomes;
+mod plane_channel;
 mod protection;
 mod pulls;
 mod queues;
@@ -573,6 +574,24 @@ impl OneNode {
                 "Smart HTTP requires a loopback listener",
             ));
         }
+        if let Some(plane_cfg) = self.service_config.plane_channel() {
+            if !address.ip().is_loopback() {
+                return Err(invalid_configuration(
+                    "signed plane channel requires a loopback listener",
+                ));
+            }
+            crate::plane_channel::PlaneKeyRing::load_file(
+                &plane_cfg.keys_file,
+                self.tenant_id,
+                self.repository_id,
+            )
+            .map_err(|detail| {
+                io_error(
+                    "configure Smart HTTP plane channel",
+                    io::Error::new(io::ErrorKind::InvalidInput, detail),
+                )
+            })?;
+        }
         if self.cell_state() != CellState::Serving {
             return Err(invalid_configuration(
                 "bring the HTTP node into service before listening",
@@ -689,6 +708,24 @@ impl OneNode {
             return Err(invalid_configuration(
                 "Smart HTTP requires a loopback listener",
             ));
+        }
+        if let Some(plane_cfg) = self.service_config.plane_channel() {
+            if !address.ip().is_loopback() {
+                return Err(invalid_configuration(
+                    "signed plane channel requires a loopback listener",
+                ));
+            }
+            crate::plane_channel::PlaneKeyRing::load_file(
+                &plane_cfg.keys_file,
+                self.tenant_id,
+                self.repository_id,
+            )
+            .map_err(|detail| {
+                io_error(
+                    "configure Smart HTTP plane channel",
+                    io::Error::new(io::ErrorKind::InvalidInput, detail),
+                )
+            })?;
         }
         if self.cell_state() != CellState::Serving {
             return Err(invalid_configuration(
@@ -1989,6 +2026,16 @@ fn serve_connection_with_routes_and_metrics(
         };
         let envelope = head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        if plane_channel::is_route(envelope.target, &profile.route) {
+            return plane_channel::serve(
+                profile,
+                &envelope,
+                &bytes[envelope.consumed..],
+                &mut reader,
+                &mut writer,
+                local,
+            );
+        }
         let agent_profile = agent::authenticate(
             profile,
             &envelope,

@@ -117,6 +117,7 @@ suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	scri
 suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	scripts/e2e/suites/runner/hostile_corpus.sh	linux	required	security	pass
 suites-security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/security/account_security_corpus.sh	linux	required	security	pass
 suites-security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/security/auth_recovery_races.sh	linux	required	security	pass
+suites-security-plane_channel	frankengit-epic-zy8q.25	single-node	scripts/e2e/suites/security/plane_channel.sh	linux	optional	security	pass
 suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	scripts/e2e/suites/security/resource_ceilings.sh	linux	required	security	pass
 suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	scripts/e2e/suites/security/submodule_nondelegation.sh	linux	required	security	pass
 suites-security-webhook_ssrf_corpus	frankengit-fg046b-webhook-ssrf-rdro	g5	scripts/e2e/suites/security/webhook_ssrf_corpus.sh	linux	required	security	pass

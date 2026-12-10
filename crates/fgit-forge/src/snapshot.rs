@@ -481,6 +481,7 @@ pub fn apply_forge_event_to_prs(
                 prs.remove(&num);
             }
             ForgeEventPayload::AgentCredentialChangedNative(_)
+            | ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_)
             | ForgeEventPayload::ReviewProtectionChanged(_)
             | ForgeEventPayload::IssueChangedNative(_)
             | ForgeEventPayload::MilestoneChangedNative(_)

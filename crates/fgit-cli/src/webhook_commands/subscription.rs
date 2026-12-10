@@ -20,6 +20,12 @@ pub(super) fn require_subscription(
                         .into(),
                 );
             }
+            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
+                return Err(
+                    "private plane-channel sequence records cannot be delivered by repository webhooks"
+                        .into(),
+                );
+            }
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 return Err(
                     "private notification preferences cannot be delivered by repository webhooks"

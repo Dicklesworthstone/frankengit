@@ -44,6 +44,7 @@ mod metadata_read_tests;
 pub mod milestones;
 pub mod notifications;
 pub mod objects;
+pub mod plane_channel;
 mod policy_configuration;
 pub mod policy_preparation;
 pub mod prepare;

@@ -364,6 +364,10 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(15);
             write_slug(out, "ForgeEntityId", labels.label())?;
         }
+        ForgeEventKind::PlaneChannelSequenceAdvanced { channel } => {
+            out.write_raw_byte(16);
+            write_slug(out, "ForgeEntityId", channel.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -442,6 +446,9 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         15 => Ok(ForgeEventKind::PullRequestLabelsChanged {
             labels: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        16 => Ok(ForgeEventKind::PlaneChannelSequenceAdvanced {
+            channel: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

@@ -229,6 +229,11 @@ pub enum ForgeEventKind {
     PullRequestLabelsChanged {
         labels: ForgeEntityId,
     },
+    /// Per-key high-water sequence advance on the signed web-plane channel.
+    /// Always published atomically in the same RCR as its accepted intent.
+    PlaneChannelSequenceAdvanced {
+        channel: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -247,6 +252,7 @@ impl ForgeEventKind {
             | Self::NotificationPreferenceChanged { .. }
             | Self::AgentCredentialChanged { .. }
             | Self::PullRequestLabelsChanged { .. }
+            | Self::PlaneChannelSequenceAdvanced { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -273,6 +279,7 @@ impl ForgeEventKind {
             Self::NotificationPreferenceChanged { preference } => *preference,
             Self::AgentCredentialChanged { credential } => *credential,
             Self::PullRequestLabelsChanged { labels } => *labels,
+            Self::PlaneChannelSequenceAdvanced { channel } => *channel,
         }
     }
 }

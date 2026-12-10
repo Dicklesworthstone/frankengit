@@ -81,6 +81,9 @@ pub const fn classify_event(
             ForgeEventPayload::AgentCredentialChangedNative(_) => {
                 ForgeOperation::AgentCredentialChange
             }
+            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
+                ForgeOperation::PlaneChannelAdvance
+            }
             ForgeEventPayload::PullRequestOpened { .. } => ForgeOperation::PullRequestOpen,
             ForgeEventPayload::PullRequestHeadAdvanced { .. } => {
                 ForgeOperation::PullRequestHeadAdvance
