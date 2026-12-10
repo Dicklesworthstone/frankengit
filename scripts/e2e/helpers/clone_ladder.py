@@ -56,15 +56,52 @@ TENANT = "11111111111111111111111111111111"
 REPOSITORY = "22222222222222222222222222222222"
 PRINCIPAL = "33333333333333333333333333333333"
 
-# The pack flags of the public forge's `fg serve-http` (forge.sh serve on the
-# host that serves frankengit.com). Recorded verbatim in every clone record.
-PRODUCTION_SERVE_FLAGS = (
+# The upload flags each public forge's `fg serve-http` runs with on the host that
+# serves frankengit.com (forge.sh serve, plus SERVE_EXTRA in that forge's site.env),
+# by manifest repository. Recorded verbatim in every clone record. The asupersync
+# forge raises two upload bounds its history needs: a 35.1 MiB blob
+# (.beads/issues.jsonl at 3be80e0d) is over the default --pack-max-blob-mib, and
+# the visibility proof over its history is over the default
+# --upload-max-graph-edges. With the defaults, discovery of that storage refuses
+# before any ref is advertised. Its receive-only flags (--receive-*,
+# --processing-timeout-secs) are left out: the ladder never receives.
+BASE_SERVE_FLAGS = (
     "--max-in-flight", "16",
     "--pack-max-expanded-mib", "16384",
     "--pack-cache-mib", "1024",
     "--session-timeout-secs", "900",
 )
-PRODUCTION_EXPORT_FLAGS = ("--pack-max-expanded-mib", "16384")
+PRODUCTION_SERVE_FLAGS = {
+    "frankengit": BASE_SERVE_FLAGS,
+    "asupersync": (
+        "--max-in-flight", "16",
+        "--pack-max-expanded-mib", "16384",
+        "--pack-cache-mib", "1024",
+        "--session-timeout-secs", "3600",
+        "--upload-max-graph-edges", "33554432",
+        "--pack-max-blob-mib", "128",
+    ),
+}
+# `fg export` takes the pack bounds of the same forge.
+PRODUCTION_EXPORT_FLAGS = {
+    "frankengit": ("--pack-max-expanded-mib", "16384"),
+    "asupersync": ("--pack-max-expanded-mib", "16384", "--pack-max-blob-mib", "128"),
+}
+
+
+def serve_flags(repository: str) -> tuple[str, ...]:
+    """The live forge's upload flags for a manifest repository; unknown ones refuse."""
+    try:
+        return PRODUCTION_SERVE_FLAGS[repository]
+    except KeyError:
+        raise LadderError(f"no production serve flags recorded for repository {repository!r}") from None
+
+
+def export_flags(repository: str) -> tuple[str, ...]:
+    try:
+        return PRODUCTION_EXPORT_FLAGS[repository]
+    except KeyError:
+        raise LadderError(f"no production export flags recorded for repository {repository!r}") from None
 IMPORT_MAX_EXPANDED_MIB = "16384"
 
 MANIFEST_COLUMNS = (
@@ -476,9 +513,9 @@ def stop_server(server: Server) -> int | None:
 
 
 def clone_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClient,
-                expected_refs: dict, expected_objects: tuple[int, str]) -> dict:
-    server = start_server(args.fg, rung_dir / "storage", run_dir, args.listen, PRODUCTION_SERVE_FLAGS,
-                          ids)
+                expected_refs: dict, expected_objects: tuple[int, str], repository: str) -> dict:
+    flags = serve_flags(repository)
+    server = start_server(args.fg, rung_dir / "storage", run_dir, args.listen, flags, ids)
     remote = server.url.replace("://", f"://git:{server.token}@", 1)
     mirror = run_dir / "mirror.git"
     start = time.monotonic()
@@ -521,16 +558,17 @@ def clone_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClien
         "client_stderr_tail": (client_stderr or "")[-600:],
         "server_exit": serve_exit,
         "server_log_causes": [m.group(0) for m in UPLOAD_CAUSE.finditer(server_log)][-3:],
-        "serve_flags": list(PRODUCTION_SERVE_FLAGS),
+        "serve_flags": list(flags),
         **verdict.as_fields(),
     }
 
 
 def export_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClient,
-                 expected_refs: dict, expected_objects: tuple[int, str]) -> dict:
+                 expected_refs: dict, expected_objects: tuple[int, str], repository: str) -> dict:
     pack = run_dir / "export.pack"
+    flags = export_flags(repository)
     argv = [args.fg, "export", str(rung_dir / "storage"), ids.tenant, ids.repository, str(pack),
-            *PRODUCTION_EXPORT_FLAGS]
+            *flags]
     exit_code, timed_out, elapsed, cpu_ms, rss = run_measured(
         argv, args.export_timeout, run_dir / "export.stderr", run_dir / "export.stdout")
     stderr = (run_dir / "export.stderr").read_text(errors="replace")
@@ -567,7 +605,7 @@ def export_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClie
         "objects_equal": objects_equal,
         "export_exit": exit_code,
         "export_stderr_tail": stderr[-600:],
-        "export_flags": list(PRODUCTION_EXPORT_FLAGS),
+        "export_flags": list(flags),
         **verdict.as_fields(),
     }
 
@@ -659,7 +697,8 @@ def command_run(args) -> int:
             run_dir.mkdir(parents=True)
             runner = clone_stage if stage == "clone" else export_stage
             try:
-                result = runner(args, ids, rung_dir, run_dir, git, expected_refs, expected_objects)
+                result = runner(args, ids, rung_dir, run_dir, git, expected_refs, expected_objects,
+                                rung.repository)
             except (LadderError, subprocess.SubprocessError, OSError) as error:
                 result = {"stage": stage, "outcome": "failure", "failure_kind": "harness_error",
                           "refusal_cause": None, "harness_error": str(error)[-600:]}
@@ -744,7 +783,7 @@ def command_prepare(args) -> int:
                        check=True)
         record.update({"copied_from": str(copy_from), "source_git_dir": args.source_git,
                        "source_repository": args.source_git})
-        refs = advertised_refs(args, rung_dir, git, ids)
+        refs = advertised_refs(args, rung_dir, git, ids, serve_flags(rung.repository))
         if refs.get("refs/heads/main") != rung.pinned_commit:
             raise LadderError(f"copied storage main {refs.get('refs/heads/main')} != pinned {rung.pinned_commit}")
         # The object-set oracle is the source repository; every advertised tip must be in it.
@@ -761,11 +800,11 @@ def command_prepare(args) -> int:
     return 0
 
 
-def advertised_refs(args, rung_dir: Path, git: GitClient, ids: RepoIds) -> dict[str, str]:
+def advertised_refs(args, rung_dir: Path, git: GitClient, ids: RepoIds,
+                    flags: tuple[str, ...]) -> dict[str, str]:
     run_dir = rung_dir / "advertise"
     run_dir.mkdir(exist_ok=True)
-    server = start_server(args.fg, rung_dir / "storage", run_dir, "127.0.0.1:0", PRODUCTION_SERVE_FLAGS,
-                          ids)
+    server = start_server(args.fg, rung_dir / "storage", run_dir, "127.0.0.1:0", flags, ids)
     try:
         remote = server.url.replace("://", f"://git:{server.token}@", 1)
         listing = git.run("ls-remote", "--refs", remote, timeout=600).stdout

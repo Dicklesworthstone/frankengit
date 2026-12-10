@@ -190,6 +190,22 @@ class ManifestTest(unittest.TestCase):
         self.assertLess(sizes[0], 6 * 1024**3)
         self.assertGreater(sizes[-1], 150 * 1024**3)
 
+    def test_every_committed_rung_has_its_forge_flags_and_an_unknown_repository_refuses(self):
+        rungs = ladder.load_manifest(REPO_ROOT / "scripts/e2e/suites/transport/clone_ladder.tsv")
+        for rung in rungs:
+            with self.subTest(rung=rung.rung):
+                serve = ladder.serve_flags(rung.repository)
+                export = ladder.export_flags(rung.repository)
+                self.assertIn("--pack-max-expanded-mib", serve)
+                self.assertIn("--pack-max-expanded-mib", export)
+                self.assertFalse(any(flag.startswith("--receive-") for flag in serve))
+        # The asupersync forge serves a 35.1 MiB blob; its export must read it too.
+        for flags in (ladder.serve_flags("asupersync"), ladder.export_flags("asupersync")):
+            self.assertEqual(flags[flags.index("--pack-max-blob-mib") + 1], "128")
+        for lookup in (ladder.serve_flags, ladder.export_flags):
+            with self.assertRaises(ladder.LadderError):
+                lookup("not-a-forge")
+
 
 if __name__ == "__main__":
     unittest.main()
