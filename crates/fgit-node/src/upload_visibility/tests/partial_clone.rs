@@ -942,6 +942,17 @@ fn visible_graph_selection_matches_the_fabric_walk_and_reads_nothing() {
 /// The plan-then-write pack for `ids` over the node's own verified fabric,
 /// with the node's selected-pack limits: the oracle for the streamed path.
 fn planned_pack(node: &OneNode, ids: &[GitOid], profile: PackWriteProfile) -> Vec<u8> {
+    planned_pack_with_blob_path_hashes(node, ids, profile, &BTreeMap::new())
+}
+
+/// [`planned_pack`] with `blob_path_hashes` overlaid as the pack-order hints
+/// of those blobs; every other object keeps the fabric's own metadata.
+fn planned_pack_with_blob_path_hashes(
+    node: &OneNode,
+    ids: &[GitOid],
+    profile: PackWriteProfile,
+    blob_path_hashes: &BTreeMap<GitOid, u64>,
+) -> Vec<u8> {
     let limits = node.selected_pack_limits.clone();
     let database_context = FsqliteCx::new();
     let database_exhaustion = Cell::new(None);
@@ -953,8 +964,18 @@ fn planned_pack(node: &OneNode, ids: &[GitOid], profile: PackWriteProfile) -> Ve
         database_exhaustion: &database_exhaustion,
         session_is_live: None,
     };
+    let ordered = fgit_pack::PackOrderingSource::new(&source, |id: &GitOid| {
+        blob_path_hashes
+            .get(id)
+            .map(|&path_hash| fgit_pack::PackOrderKey {
+                id: *id,
+                object_type: ObjectType::Blob,
+                recency: 0,
+                path_hash,
+            })
+    });
     let plan = PackPlanner::new(node.object_format, profile, limits.clone())
-        .plan_selected(&source, ids, &mut || true)
+        .plan_selected(&ordered, ids, &mut || true)
         .unwrap();
     PackWriter::new(limits)
         .write(&plan, &mut || true)
@@ -989,6 +1010,7 @@ fn served_and_exported_packs_stream_and_equal_the_planned_pack() {
             config,
             public,
             private,
+            private_blob,
             visible,
             ..
         } = fixture_with_configuration(format, b"current public content".to_vec(), |config| {
@@ -1014,9 +1036,40 @@ fn served_and_exported_packs_stream_and_equal_the_planned_pack() {
             .unwrap()
             .into_bytes()
             .unwrap();
+        // frankengit-s1sk: an export groups each blob under the basename of the
+        // tree entry naming it. The exported closure keeps the deleted branch's
+        // objects, so all three fixture trees name a blob: `common`, `private`
+        // and `public`. The hint is the frozen formula,
+        // SHA-256("frankengit/pack-basename-path-hash/v1\0" || name)[..8]
+        // big-endian, computed here rather than through the export.
+        let hint = |name: &[u8]| {
+            use fgit_crypto::{DigestHasher, Sha256Hasher};
+            let mut hash = Sha256Hasher::new();
+            hash.update(b"frankengit/pack-basename-path-hash/v1\0");
+            hash.update(name);
+            u64::from_be_bytes(hash.finish()[..8].try_into().unwrap())
+        };
+        let common = git_object_id(format, GitObjectKind::Blob, b"common ancestor body");
+        let public_blob = git_object_id(format, GitObjectKind::Blob, b"current public content");
+        assert_eq!(closure.len(), 9);
+        assert!(
+            [common, private_blob, public_blob]
+                .iter()
+                .all(|id| closure.contains(id))
+        );
+        let blob_path_hashes = BTreeMap::from([
+            (common, hint(b"common")),
+            (private_blob, hint(b"private")),
+            (public_blob, hint(b"public")),
+        ]);
         assert_eq!(
             exported,
-            planned_pack(&node, &closure, PackWriteProfile::COMPRESSED_V5)
+            planned_pack_with_blob_path_hashes(
+                &node,
+                &closure,
+                PackWriteProfile::COMPRESSED_V5,
+                &blob_path_hashes,
+            )
         );
         assert_eq!(spool_names(&scratch.0), 0);
         node.shutdown().unwrap();
