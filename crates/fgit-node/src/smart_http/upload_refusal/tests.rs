@@ -166,3 +166,43 @@ fn git_error_is_fully_bounded_before_an_http_success_head_is_written() {
     body.extend_from_slice(b"\r\n0\r\n\r\n");
     assert_eq!(&response[split + 4..], body);
 }
+
+#[test]
+fn band_three_after_an_early_prefix_carries_the_same_public_text_and_nothing_private() {
+    // frankengit-bqhn: once keepalives released the prefix, a refusal can
+    // only be a band-3 message. It is the allowlisted line without framing.
+    for refusal in [
+        NodeSmartHttpRefusal::from(envelope_refusal()),
+        NodeSmartHttpRefusal::from(NodeGitDaemonServeRefusal::from(
+            GitDaemonTransportRefusal::SessionDeadlineExceeded {
+                operation: "build selected git pack",
+            },
+        )),
+    ] {
+        let public = line(&refusal).unwrap();
+        let text = sideband_message(&refusal);
+        assert_eq!(
+            [b"ERR ".as_slice(), &text, b"\n"].concat(),
+            public,
+            "{refusal:?}"
+        );
+    }
+    // Every other cause stays in the operator log: one fixed sentence.
+    let hidden = GitOid::from_hex(
+        GitHashAlgorithm::Sha1,
+        "1234567890123456789012345678901234567890",
+    )
+    .unwrap();
+    for refusal in [
+        NodePackMaterializationRefusal::RequestedWantOutsideClosure(hidden).into(),
+        NodePackMaterializationRefusal::UnsupportedFetch("private implementation detail").into(),
+        NodePackMaterializationRefusal::from(PackWriteError::TemporaryReadRefused).into(),
+    ] {
+        assert!(line(&refusal).is_none());
+        let text = sideband_message(&refusal);
+        assert_eq!(text, UNLISTED_SIDEBAND_MESSAGE, "{refusal:?}");
+        let shown = String::from_utf8(text).unwrap();
+        assert!(!shown.contains("1234567890"));
+        assert!(!shown.contains("private"));
+    }
+}

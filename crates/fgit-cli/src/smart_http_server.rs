@@ -42,7 +42,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
@@ -542,6 +542,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--receive-max-blob-mib"
                     | "--pack-max-expanded-mib"
                     | "--upload-max-graph-edges"
+                    | "--upload-keepalive-secs"
                     | "--pack-max-blob-mib"
                     | "--pack-compression"
                     | "--pack-cache-mib"
@@ -861,6 +862,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     config = crate::guarded_git_server::apply_session_work_scaling(config, &flags)?;
     config = crate::guarded_git_server::apply_upload_pack_features(config, &flags);
     config = crate::guarded_git_server::apply_upload_graph_edges(config, &flags)?;
+    config = crate::guarded_git_server::apply_upload_keepalive(config, &flags)?;
     config = crate::guarded_git_server::apply_receive_blob_limit(config, &flags)?;
     // Served packs stream through scratch custody (frankengit-8xyq), so the
     // node's default upload envelope stands unless the operator names one.
@@ -1916,12 +1918,28 @@ mod tests {
             ("--receive-max-input-mib", "1025"),
             ("--pack-max-expanded-mib", "0"),
             ("--pack-max-expanded-mib", "65537"),
+            ("--upload-keepalive-secs", "301"),
         ] {
             let mut args = arguments();
             args.extend([flag.into(), value.into()]);
             assert!(parse(&args).is_err(), "{flag}");
         }
     }
+    #[test]
+    fn http_upload_keepalives_default_on_and_the_operator_can_disable_them() {
+        let keepalive = |extra: &[&str]| {
+            let mut args = arguments();
+            args.extend(extra.iter().map(|value| (*value).to_owned()));
+            parse(&args).map(|options| options.config.upload_keepalive().interval())
+        };
+        assert_eq!(keepalive(&[]), Ok(Some(Duration::from_secs(5))));
+        assert_eq!(keepalive(&["--upload-keepalive-secs", "0"]), Ok(None));
+        assert_eq!(
+            keepalive(&["--upload-keepalive-secs", "30"]),
+            Ok(Some(Duration::from_secs(30)))
+        );
+    }
+
     #[test]
     fn http_upload_session_can_disable_work_extension() {
         let baseline = parse(&arguments()).unwrap().config;

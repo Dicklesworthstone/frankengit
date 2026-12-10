@@ -466,3 +466,206 @@ fn native_git_stream_round_trips_through_chunked_http_without_buffering_a_pack()
         assert_eq!(decoded, expected);
     }
 }
+
+// frankengit-bqhn: a pending response may release its prefix and keepalives
+// before the pack exists, then continue with the exact bound tail.
+
+fn drain<S: PackPayloadSource + ?Sized>(
+    stream: &mut fgit_wire::smart_http::response::UploadResponse<'_, S>,
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    while let Some(chunk) = stream.next_chunk(&mut || true).unwrap() {
+        output.extend(chunk);
+    }
+    output
+}
+
+fn source_for(format: GitObjectFormat, calls: &Cell<usize>) -> Source<'_> {
+    Source {
+        bytes: pack(format),
+        offset: 0,
+        fragment: 7,
+        calls,
+    }
+}
+
+#[test]
+fn pending_response_bound_without_early_output_is_byte_identical_to_into_response() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        for version in [
+            ProtocolVersion::V0,
+            ProtocolVersion::V1,
+            ProtocolVersion::V2,
+        ] {
+            for sideband in [false, true] {
+                let (calls, twin_calls) = (Cell::new(0), Cell::new(0));
+                let (mut source, mut twin) =
+                    (source_for(format, &calls), source_for(format, &twin_calls));
+                let expected = drain(
+                    &mut reply(format, version, sideband, true)
+                        .into_response(Some(&mut twin), WireLimits::default(), 1 << 20)
+                        .unwrap(),
+                );
+                let pending = reply(format, version, sideband, true)
+                    .into_pending_response(WireLimits::default(), 1 << 20)
+                    .unwrap();
+                assert!(!pending.started());
+                assert_eq!(
+                    pending.supports_keepalive(),
+                    sideband || version == ProtocolVersion::V2
+                );
+                let mut stream = pending.bind(Some(&mut source)).unwrap();
+                assert_eq!(drain(&mut stream), expected);
+                assert_eq!(stream.emitted_bytes(), expected.len() as u64);
+            }
+        }
+    }
+}
+
+#[test]
+fn released_prefix_and_keepalives_precede_the_exact_pack_tail() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        for version in [ProtocolVersion::V0, ProtocolVersion::V2] {
+            let twin_calls = Cell::new(0);
+            let mut twin = source_for(format, &twin_calls);
+            let plain = reply(format, version, true, true);
+            let prefix = plain.prefix().to_vec();
+            let plain = drain(
+                &mut plain
+                    .into_response(Some(&mut twin), WireLimits::default(), 1 << 20)
+                    .unwrap(),
+            );
+
+            let mut pending = reply(format, version, true, true)
+                .into_pending_response(WireLimits::default(), 1 << 20)
+                .unwrap();
+            // Nothing may follow a partially released prefix.
+            assert!(matches!(
+                pending.keepalive(),
+                Err(RpcError::KeepaliveUnavailable)
+            ));
+            let mut early = Vec::new();
+            while let Some(chunk) = pending.next_prefix_chunk().unwrap() {
+                early.extend(chunk);
+            }
+            assert_eq!(early, prefix);
+            assert!(pending.started());
+            for _ in 0..3 {
+                let keepalive = pending.keepalive().unwrap();
+                assert_eq!(keepalive, b"0005\x01");
+                early.extend(keepalive);
+            }
+            assert_eq!(pending.emitted_bytes(), (prefix.len() + 15) as u64);
+
+            let calls = Cell::new(0);
+            let mut source = source_for(format, &calls);
+            let mut stream = pending.bind(Some(&mut source)).unwrap();
+            early.extend(drain(&mut stream));
+            let mut expected = prefix.clone();
+            expected.extend_from_slice(b"0005\x010005\x010005\x01");
+            expected.extend_from_slice(&plain[prefix.len()..]);
+            assert_eq!(early, expected);
+            assert_eq!(stream.emitted_bytes(), expected.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn early_output_is_refused_without_a_sideband_pack_paired_with_sideband() {
+    // A v0 pack without side-band-64k cannot carry anything before the pack.
+    let mut raw = reply(GitObjectFormat::Sha1, ProtocolVersion::V0, false, true)
+        .into_pending_response(WireLimits::default(), 1 << 20)
+        .unwrap();
+    assert!(!raw.supports_keepalive());
+    assert!(matches!(
+        raw.next_prefix_chunk(),
+        Err(RpcError::KeepaliveUnavailable)
+    ));
+    assert!(matches!(
+        raw.keepalive(),
+        Err(RpcError::KeepaliveUnavailable)
+    ));
+    assert!(matches!(
+        raw.fatal(b"x"),
+        Err(RpcError::KeepaliveUnavailable)
+    ));
+    assert!(!raw.started());
+    // A negotiation-only reply wants no pack at all.
+    let mut negotiation = reply(GitObjectFormat::Sha1, ProtocolVersion::V2, true, false)
+        .into_pending_response(WireLimits::default(), 1 << 20)
+        .unwrap();
+    assert!(!negotiation.supports_keepalive());
+    assert!(matches!(
+        negotiation.next_prefix_chunk(),
+        Err(RpcError::KeepaliveUnavailable)
+    ));
+    // The permitted twin: the same v0 request with side-band-64k.
+    let mut sideband = reply(GitObjectFormat::Sha1, ProtocolVersion::V0, true, true)
+        .into_pending_response(WireLimits::default(), 1 << 20)
+        .unwrap();
+    assert!(sideband.next_prefix_chunk().unwrap().is_some());
+    assert!(sideband.next_prefix_chunk().unwrap().is_none());
+    assert!(sideband.keepalive().is_ok());
+}
+
+#[test]
+fn fatal_after_the_prefix_is_one_band_three_message_and_a_flush_and_spends_the_response() {
+    let mut pending = reply(GitObjectFormat::Sha1, ProtocolVersion::V2, true, true)
+        .into_pending_response(WireLimits::default(), 1 << 20)
+        .unwrap();
+    assert!(matches!(
+        pending.fatal(b"early"),
+        Err(RpcError::KeepaliveUnavailable)
+    ));
+    while pending.next_prefix_chunk().unwrap().is_some() {}
+    pending.keepalive().unwrap();
+    let before = pending.emitted_bytes();
+    let bytes = pending
+        .fatal(b"upload-pack: selected pack exceeds the\r\nenvelope\0")
+        .unwrap();
+    let text = b"upload-pack: selected pack exceeds the  envelope ";
+    let mut expected = wire(&[Packet::Data([&[3u8][..], text].concat())]);
+    expected.extend_from_slice(b"0000");
+    assert_eq!(bytes, expected);
+    assert_eq!(pending.emitted_bytes(), before + expected.len() as u64);
+    assert!(matches!(pending.keepalive(), Err(RpcError::FailedRequest)));
+    let calls = Cell::new(0);
+    let mut source = source_for(GitObjectFormat::Sha1, &calls);
+    assert!(matches!(
+        pending.bind(Some(&mut source)),
+        Err(RpcError::FailedRequest)
+    ));
+    assert_eq!(calls.get(), 0);
+
+    // Long messages are cut to the daemon session's 512-byte bound.
+    let mut long = reply(GitObjectFormat::Sha1, ProtocolVersion::V0, true, true)
+        .into_pending_response(WireLimits::default(), 1 << 20)
+        .unwrap();
+    while long.next_prefix_chunk().unwrap().is_some() {}
+    let bytes = long.fatal(&[b'a'; 2000]).unwrap();
+    assert_eq!(bytes.len(), 4 + 1 + 512 + 4);
+}
+
+#[test]
+fn keepalives_spend_the_aggregate_body_budget_and_keep_the_flush_reserved() {
+    let prefix_len = reply(GitObjectFormat::Sha1, ProtocolVersion::V0, true, true)
+        .prefix()
+        .len() as u64;
+    // Room for the prefix, two keepalives and the reserved flush, no more.
+    let budget = prefix_len + 10 + 4;
+    let mut pending = reply(GitObjectFormat::Sha1, ProtocolVersion::V0, true, true)
+        .into_pending_response(WireLimits::default(), budget)
+        .unwrap();
+    while pending.next_prefix_chunk().unwrap().is_some() {}
+    pending.keepalive().unwrap();
+    pending.keepalive().unwrap();
+    assert!(matches!(pending.keepalive(), Err(RpcError::OutputLimit)));
+    // An over-budget response is spent; it cannot go on to bind a pack.
+    assert!(matches!(pending.keepalive(), Err(RpcError::FailedRequest)));
+    let calls = Cell::new(0);
+    let mut source = source_for(GitObjectFormat::Sha1, &calls);
+    assert!(matches!(
+        pending.bind(Some(&mut source)),
+        Err(RpcError::FailedRequest)
+    ));
+}

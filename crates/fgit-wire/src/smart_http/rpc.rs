@@ -41,6 +41,10 @@ pub enum RpcError {
     MissingPack,
     UnexpectedPack,
     EmptyPackChunk,
+    /// A pending response was asked for early output it cannot carry: its
+    /// pack does not travel in sideband, or keepalive or fatal output was
+    /// requested before the whole prefix had been released (frankengit-bqhn).
+    KeepaliveUnavailable,
 }
 impl Display for RpcError {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {

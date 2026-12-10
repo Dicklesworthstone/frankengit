@@ -5,7 +5,7 @@
 use fgit_cli::CliOutcome;
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonSessionTimeout,
-    GitDaemonSessionWorkScaling, NodeConfig, OneNode, RepositoryResolutionInput,
+    GitDaemonSessionWorkScaling, NodeConfig, OneNode, RepositoryResolutionInput, UploadKeepalive,
 };
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
+const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--require-lfs-payloads <absolute-private-directory>]";
 
 struct Prepared {
     /// The operator explicitly accepted that any network peer can push as the
@@ -184,7 +184,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 14] = [
+pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
@@ -199,6 +199,7 @@ pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 14] = [
     "--received-pack-cache-mib",
     "--require-lfs-payloads",
     UPLOAD_GRAPH_EDGES_FLAG,
+    UPLOAD_KEEPALIVE_FLAG,
 ];
 
 /// The typed-edge ceiling of the visible-graph proof every upload-pack session
@@ -225,6 +226,33 @@ pub(crate) fn apply_upload_graph_edges(
     configuration
         .with_upload_visible_graph_edges(edges)
         .map_err(|_| out_of_range())
+}
+
+/// How often an upload session writes a keepalive while its selected pack is
+/// still being prepared (`fgit_node::NodeConfig::with_upload_keepalive`,
+/// frankengit-bqhn), shared by every transport. Unset keeps upstream's
+/// five-second `uploadpack.keepAlive` default; `0` disables keepalives.
+pub(crate) const UPLOAD_KEEPALIVE_FLAG: &str = "--upload-keepalive-secs";
+
+/// Apply [`UPLOAD_KEEPALIVE_FLAG`]; unset selects the five-second default.
+pub(crate) fn apply_upload_keepalive(
+    configuration: NodeConfig,
+    flags: &BTreeMap<&str, &str>,
+) -> Result<NodeConfig, String> {
+    let seconds = match flags.get(UPLOAD_KEEPALIVE_FLAG) {
+        None => UploadKeepalive::DEFAULT_SECS,
+        Some(value) => {
+            let seconds = integer(value, UPLOAD_KEEPALIVE_FLAG, true)?;
+            if seconds > UploadKeepalive::MAX_SECS {
+                return Err(format!(
+                    "invalid {UPLOAD_KEEPALIVE_FLAG}: expected 0..={}",
+                    UploadKeepalive::MAX_SECS
+                ));
+            }
+            seconds
+        }
+    };
+    Ok(configuration.with_upload_keepalive(UploadKeepalive::from_secs(seconds)))
 }
 
 /// The largest blob a push may carry, in MiB
@@ -386,6 +414,7 @@ pub(crate) fn apply_session_and_envelope_flags(
         );
     }
     let configuration = apply_upload_graph_edges(configuration, flags)?;
+    let configuration = apply_upload_keepalive(configuration, flags)?;
     apply_receive_lfs_flag(apply_upload_pack_features(configuration, flags), flags)
 }
 
@@ -741,6 +770,32 @@ mod tests {
             vec!["--pack-max-blob-mib"],
         ] {
             assert!(parse(&arguments(&flags)).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn upload_keepalives_default_to_five_seconds_and_zero_disables_them() {
+        let keepalive = |flags: &[&str]| {
+            parse(&arguments(flags)).map(|p| p.configuration.upload_keepalive().interval())
+        };
+        assert_eq!(keepalive(&[]), Ok(Some(Duration::from_secs(5))));
+        assert_eq!(keepalive(&[UPLOAD_KEEPALIVE_FLAG, "0"]), Ok(None));
+        assert_eq!(
+            keepalive(&[UPLOAD_KEEPALIVE_FLAG, "1"]),
+            Ok(Some(Duration::from_secs(1)))
+        );
+        assert_eq!(
+            keepalive(&[UPLOAD_KEEPALIVE_FLAG, "300"]),
+            Ok(Some(Duration::from_secs(300)))
+        );
+        for flags in [
+            vec![UPLOAD_KEEPALIVE_FLAG, "301"],
+            vec![UPLOAD_KEEPALIVE_FLAG, "-1"],
+            vec![UPLOAD_KEEPALIVE_FLAG, "1.5"],
+            vec![UPLOAD_KEEPALIVE_FLAG, "5", UPLOAD_KEEPALIVE_FLAG, "6"],
+            vec![UPLOAD_KEEPALIVE_FLAG],
+        ] {
+            assert!(keepalive(&flags).is_err(), "{flags:?}");
         }
     }
 

@@ -110,7 +110,7 @@ fn request(version: u8, format: GitHashAlgorithm, want: &str) -> Vec<u8> {
 fn serve(
     bytes: &[u8],
     repository: &impl UploadPackRepository,
-    writer: &mut impl Write,
+    writer: &mut (impl Write + Send),
 ) -> (
     Result<GitDaemonSessionOutcome, GitDaemonServeError<Infallible>>,
     usize,

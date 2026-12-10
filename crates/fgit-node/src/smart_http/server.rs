@@ -1461,6 +1461,30 @@ impl Write for ResponseWriter<'_> {
     }
 }
 
+/// Early upload output (the prefix and keepalives written while the pack is
+/// prepared, frankengit-bqhn) belongs to the preparation's work clock. It must
+/// neither start nor spend this response's finite output phase, which begins
+/// when the pack or a terminal refusal follows.
+impl crate::UploadResponseWriter for ResponseWriter<'_> {
+    fn bound_preparation_write(&mut self, until: Instant) {
+        if !self.preserve_request_deadline {
+            self.inner
+                .restart_deadline(GitDaemonSessionDeadline::ending_at(until));
+        }
+        self.started = true;
+    }
+
+    fn begin_output_phase(&mut self) {
+        if !self.preserve_request_deadline {
+            self.inner.restart_deadline(GitDaemonSessionDeadline::new(
+                self.timeout,
+                GitDaemonSessionWorkScaling::FLAT,
+            ));
+        }
+        self.started = true;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum UploadUnavailable {
     Repository,

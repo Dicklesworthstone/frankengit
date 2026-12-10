@@ -6,7 +6,7 @@ use fgit_wire::smart_http::rpc::RpcError;
 use fgit_wire::smart_http::{BodyDecoder, BodyFraming, HttpLimits, parse_head};
 use std::io::{self, Cursor};
 
-fn fetch_body(format: GitHashAlgorithm, version: u8, want: &str) -> Vec<u8> {
+pub(super) fn fetch_body(format: GitHashAlgorithm, version: u8, want: &str) -> Vec<u8> {
     let mut packets = Vec::new();
     if version == 2 {
         packets.extend([
@@ -26,7 +26,7 @@ fn fetch_body(format: GitHashAlgorithm, version: u8, want: &str) -> Vec<u8> {
     encode_packets(&packets, &WireLimits::default()).unwrap()
 }
 
-fn http_head(node: &OneNode, version: u8, body_len: usize, http: &str) -> Vec<u8> {
+pub(super) fn http_head(node: &OneNode, version: u8, body_len: usize, http: &str) -> Vec<u8> {
     format!(
         "POST {}/git-upload-pack {http}\r\nHost: loopback\r\nGit-Protocol: version={version}\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {body_len}\r\n\r\n",
         String::from_utf8_lossy(node.git_daemon_repository_path().as_bytes())
@@ -34,7 +34,7 @@ fn http_head(node: &OneNode, version: u8, body_len: usize, http: &str) -> Vec<u8
     .into_bytes()
 }
 
-fn response_body(response: &[u8], http: &str) -> Vec<u8> {
+pub(super) fn response_body(response: &[u8], http: &str) -> Vec<u8> {
     let boundary = response
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")
@@ -248,6 +248,7 @@ impl Write for BrokenWriter {
         Ok(())
     }
 }
+impl crate::UploadResponseWriter for BrokenWriter {}
 
 #[test]
 fn http_response_failure_remains_a_typed_io_error() {

@@ -3,16 +3,15 @@
 use super::*;
 use crate::{
     GitDaemonRepositoryPath, GitDaemonRequest, GitDaemonServeError, GitDaemonService,
-    GitDaemonSessionOutcome, serve_git_daemon_upload_pack_after_greeting,
+    GitDaemonSessionOutcome, UploadKeepalive, serve_git_daemon_upload_pack_after_greeting,
 };
 use fgit_types::GitHashAlgorithm;
 use fgit_wire::{
     AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, PackPayloadSource, Packet,
     UploadPackRepository, UploadPackVersion, WireError, WireLimits, encode_packets,
 };
-use std::cell::RefCell;
 use std::io::{self, Cursor, Read, Write};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 struct Repository(Vec<AdvertisedRef>);
 impl UploadPackRepository for Repository {
@@ -37,10 +36,10 @@ impl PackPayloadSource for Payload {
     }
 }
 
-struct RecordingWriter(Rc<RefCell<Vec<u8>>>);
+struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
 impl Write for RecordingWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
+        self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -51,7 +50,7 @@ impl Write for RecordingWriter {
 struct InteractiveReader {
     first: Cursor<Vec<u8>>,
     second: Cursor<Vec<u8>>,
-    output: Rc<RefCell<Vec<u8>>>,
+    output: Arc<Mutex<Vec<u8>>>,
     intermediate: Vec<u8>,
     observed: bool,
 }
@@ -62,7 +61,7 @@ impl Read for InteractiveReader {
             return Ok(count);
         }
         assert!(
-            self.output.borrow().ends_with(&self.intermediate),
+            self.output.lock().unwrap().ends_with(&self.intermediate),
             "the client must receive the intermediate response before sending its next round"
         );
         self.observed = true;
@@ -124,18 +123,18 @@ fn intermediate_negotiation_is_not_held_for_pack_preparation() {
                     Capabilities::parse_v1(b"multi_ack", &WireLimits::default()).unwrap(),
                 )
             };
-            let output = Rc::new(RefCell::new(Vec::new()));
+            let output = Arc::new(Mutex::new(Vec::new()));
             let mut reader = InteractiveReader {
                 first: Cursor::new(first),
                 second: Cursor::new(second),
-                output: Rc::clone(&output),
+                output: Arc::clone(&output),
                 intermediate,
                 observed: false,
             };
             let mut builds = 0;
             let outcome = serve_git_daemon_upload_pack_after_greeting(
                 &mut reader,
-                &mut RecordingWriter(Rc::clone(&output)),
+                &mut RecordingWriter(Arc::clone(&output)),
                 GitDaemonRequest {
                     repository_path: GitDaemonRepositoryPath::parse(b"/repo.git").unwrap(),
                     service: GitDaemonService::UploadPack(version),
@@ -144,12 +143,14 @@ fn intermediate_negotiation_is_not_held_for_pack_preparation() {
                 caps,
                 WireLimits::default(),
                 None,
+                UploadKeepalive::DISABLED,
                 pack_line,
                 |_, _| -> Result<Payload, GitDaemonServeError<NodePackMaterializationRefusal>> {
                     builds += 1;
                     assert!(
                         !output
-                            .borrow()
+                            .lock()
+                            .unwrap()
                             .windows(9)
                             .any(|bytes| bytes == b"packfile\n")
                     );
@@ -175,7 +176,8 @@ fn intermediate_negotiation_is_not_held_for_pack_preparation() {
             .unwrap();
             assert!(
                 output
-                    .borrow()
+                    .lock()
+                    .unwrap()
                     .ends_with(&packets(&[Packet::Data(expected)]))
             );
         }
@@ -225,6 +227,7 @@ fn a_failed_diagnostic_write_retains_the_original_resource_refusal() {
         Capabilities::default(),
         WireLimits::default(),
         None,
+        UploadKeepalive::DISABLED,
         pack_line,
         |_, _| -> Result<Payload, _> {
             Err(GitDaemonServeError::Pack(
@@ -302,6 +305,7 @@ fn an_unknown_builder_failure_keeps_its_prefix_and_fatal_after_work_expires() {
             Capabilities::parse_v1(b"side-band-64k", &WireLimits::default()).unwrap(),
             WireLimits::default(),
             Some(&deadline),
+            UploadKeepalive::DISABLED,
             |_| None,
             |_, _| -> Result<Payload, GitDaemonServeError<&'static str>> {
                 deadline.shared.admitted_bytes.store(0, Ordering::Relaxed);
@@ -342,3 +346,5 @@ fn an_unknown_builder_failure_keeps_its_prefix_and_fatal_after_work_expires() {
         assert!(!deadline.note_selected_upload_work(usize::MAX));
     }
 }
+
+mod keepalive;

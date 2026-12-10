@@ -880,7 +880,7 @@ impl OneNode {
         served && delivered && cleanup.is_ok()
     }
 
-    fn serve_ssh_upload_pack<R: Read, W: Write>(
+    fn serve_ssh_upload_pack<R: Read, W: Write + Send>(
         &self,
         reader: &mut R,
         writer: &mut W,
@@ -949,6 +949,7 @@ impl OneNode {
             capabilities,
             limits,
             Some(deadline),
+            self.upload_keepalive,
             crate::upload_refusal::pack_line,
             |_request, pack_request| {
                 let pack_context = self.session_pack_materialization_context(deadline);

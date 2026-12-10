@@ -238,6 +238,8 @@ mod received_pack;
 mod received_pack_restore;
 pub use received_pack::{HybridPackReceipt, ReceivedPackReceipt};
 mod ssh;
+mod upload_keepalive;
+pub use upload_keepalive::{UploadKeepalive, UploadResponseWriter};
 mod upload_visibility;
 pub use upload_visibility::{DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES};
 mod verified_reads;
@@ -6310,6 +6312,10 @@ struct GitDaemonSessionDeadlineShared {
     verified_fabric_bytes: AtomicU64,
     /// One finite terminal-write phase, independent of the expired work clock.
     terminal_response: OnceLock<Instant>,
+    /// Set when an early upload write failed while the selected pack was
+    /// still being prepared (frankengit-bqhn): nobody is left to serve, so
+    /// the work clock reads as spent and every liveness check stops the work.
+    abandoned: AtomicBool,
 }
 
 impl GitDaemonSessionDeadline {
@@ -6323,8 +6329,18 @@ impl GitDaemonSessionDeadline {
                 selected_upload_bytes: AtomicU64::new(0),
                 verified_fabric_bytes: AtomicU64::new(0),
                 terminal_response: OnceLock::new(),
+                abandoned: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// A flat deadline that ends at `until`: the remaining allowance of
+    /// another clock, for writes that belong to that clock (frankengit-bqhn).
+    fn ending_at(until: Instant) -> Self {
+        Self::new(
+            GitDaemonSessionTimeout(until.saturating_duration_since(Instant::now())),
+            GitDaemonSessionWorkScaling::FLAT,
+        )
     }
 
     /// Charges bytes received from the client to the work-scaled envelope.
@@ -6360,7 +6376,20 @@ impl GitDaemonSessionDeadline {
             .saturating_add(self.scaling.extension(admitted.saturating_add(selected)))
     }
 
+    /// Marks the session's client as gone (frankengit-bqhn). The work clock
+    /// reads as spent from now on; a terminal phase already begun keeps its
+    /// own finite deadline.
+    fn abandon(&self) {
+        self.shared.abandoned.store(true, Ordering::Release);
+    }
+
     fn remaining(&self) -> io::Result<Duration> {
+        if self.shared.abandoned.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "upload client went away while its pack was prepared",
+            ));
+        }
         let remaining = self.budget().saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -7248,7 +7277,7 @@ pub fn serve_git_daemon_upload_pack<R, W, BuildPack, Payload, PackError>(
 ) -> Result<GitDaemonSessionOutcome, GitDaemonServeError<PackError>>
 where
     R: Read,
-    W: Write,
+    W: Write + Send,
     BuildPack: FnMut(&GitDaemonRequest, &PackRequest) -> Result<Payload, PackError>,
     Payload: PackPayloadSource,
     PackError: Display,
@@ -7263,6 +7292,7 @@ where
         capabilities,
         limits,
         None,
+        UploadKeepalive::DISABLED,
         |_| None,
         |request, pack_request| {
             build_pack(request, pack_request).map_err(GitDaemonServeError::Pack)
@@ -7284,12 +7314,13 @@ pub(crate) fn serve_git_daemon_upload_pack_after_greeting<R, W, BuildPack, Paylo
     capabilities: Capabilities,
     limits: WireLimits,
     session_deadline: Option<&GitDaemonSessionDeadline>,
+    keepalive: UploadKeepalive,
     public_pack_refusal: fn(&PackError) -> Option<Vec<u8>>,
     mut build_pack: BuildPack,
 ) -> Result<GitDaemonSessionOutcome, GitDaemonServeError<PackError>>
 where
     R: Read,
-    W: Write,
+    W: Write + Send,
     BuildPack:
         FnMut(&GitDaemonRequest, &PackRequest) -> Result<Payload, GitDaemonServeError<PackError>>,
     Payload: PackPayloadSource,
@@ -7309,6 +7340,7 @@ where
             capabilities.contains(b"filter"),
             limits,
             session_deadline,
+            keepalive,
             public_pack_refusal,
             build_pack,
         );
@@ -7411,35 +7443,17 @@ where
                     GitDaemonTransportRefusal::IncompleteNegotiation,
                 ));
             }
-            check_selected_pack_deadline(writer, &limits, session_deadline)
-                .map_err(GitDaemonServeError::Transport)?;
-            let mut payload = match build_pack(&request, &pack_request) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    report_selected_pack_refusal(
-                        writer,
-                        &pack_request,
-                        &error,
-                        &transition.output,
-                        public_pack_refusal,
-                        &limits,
-                        session_deadline,
-                    );
-                    return Err(error);
-                }
-            };
-            check_selected_pack_deadline(writer, &limits, session_deadline)
-                .map_err(GitDaemonServeError::Transport)?;
-            write_packet_group(writer, &transition.output, &limits)
-                .map_err(GitDaemonServeError::Transport)?;
-            emit_pack_payload(
+            serve_selected_pack(
                 writer,
-                &mut payload,
+                &request,
                 &pack_request,
+                &transition.output,
+                keepalive,
+                public_pack_refusal,
                 &limits,
                 session_deadline,
-            )
-            .map_err(GitDaemonServeError::Transport)?;
+                &mut build_pack,
+            )?;
             return Ok(GitDaemonSessionOutcome::Pack(GitDaemonSessionReceipt {
                 request,
                 pack_request,
@@ -7465,12 +7479,13 @@ fn serve_v2_upload_pack_after_greeting<R, W, BuildPack, Payload, PackError>(
     supports_filter: bool,
     limits: WireLimits,
     session_deadline: Option<&GitDaemonSessionDeadline>,
+    keepalive: UploadKeepalive,
     public_pack_refusal: fn(&PackError) -> Option<Vec<u8>>,
     mut build_pack: BuildPack,
 ) -> Result<GitDaemonSessionOutcome, GitDaemonServeError<PackError>>
 where
     R: Read,
-    W: Write,
+    W: Write + Send,
     BuildPack:
         FnMut(&GitDaemonRequest, &PackRequest) -> Result<Payload, GitDaemonServeError<PackError>>,
     Payload: PackPayloadSource,
@@ -7563,35 +7578,17 @@ where
                     metadata_completed = true;
                 }
                 WireEvent::PackRequested(pack_request) => {
-                    check_selected_pack_deadline(writer, &limits, session_deadline)
-                        .map_err(GitDaemonServeError::Transport)?;
-                    let mut payload = match build_pack(&request, &pack_request) {
-                        Ok(payload) => payload,
-                        Err(error) => {
-                            report_selected_pack_refusal(
-                                writer,
-                                &pack_request,
-                                &error,
-                                &transition.output,
-                                public_pack_refusal,
-                                &limits,
-                                session_deadline,
-                            );
-                            return Err(error);
-                        }
-                    };
-                    check_selected_pack_deadline(writer, &limits, session_deadline)
-                        .map_err(GitDaemonServeError::Transport)?;
-                    write_packet_group(writer, &transition.output, &limits)
-                        .map_err(GitDaemonServeError::Transport)?;
-                    emit_pack_payload(
+                    serve_selected_pack(
                         writer,
-                        &mut payload,
+                        &request,
                         &pack_request,
+                        &transition.output,
+                        keepalive,
+                        public_pack_refusal,
                         &limits,
                         session_deadline,
-                    )
-                    .map_err(GitDaemonServeError::Transport)?;
+                        &mut build_pack,
+                    )?;
                     return Ok(GitDaemonSessionOutcome::Pack(GitDaemonSessionReceipt {
                         request,
                         pack_request,
@@ -7608,6 +7605,159 @@ where
             ));
         }
     }
+}
+
+/// Builds one selected pack and writes it after the deferred negotiation
+/// prefix (the final ACK/NAK, or the v2 sections through `packfile`).
+///
+/// With keepalives enabled and a sideband pack, a preparation that stays
+/// quiet for one interval releases the prefix early and then writes one empty
+/// band-1 packet per interval, as upstream's `uploadpack.keepAlive`
+/// (frankengit-bqhn). Early writes share the session's work clock. A refusal
+/// after the prefix can only be a band-3 message; one before it keeps the
+/// existing ERR-before-prefix behavior.
+fn serve_selected_pack<W, BuildPack, Payload, PackError>(
+    writer: &mut W,
+    request: &GitDaemonRequest,
+    pack_request: &PackRequest,
+    deferred_output: &[Packet],
+    keepalive: UploadKeepalive,
+    public_pack_refusal: fn(&PackError) -> Option<Vec<u8>>,
+    limits: &WireLimits,
+    session_deadline: Option<&GitDaemonSessionDeadline>,
+    build_pack: &mut BuildPack,
+) -> Result<(), GitDaemonServeError<PackError>>
+where
+    W: Write + Send,
+    BuildPack:
+        FnMut(&GitDaemonRequest, &PackRequest) -> Result<Payload, GitDaemonServeError<PackError>>,
+    Payload: PackPayloadSource,
+    PackError: Display,
+{
+    check_selected_pack_deadline(writer, limits, session_deadline)
+        .map_err(GitDaemonServeError::Transport)?;
+    let interval = if pack_request.options.sideband_64k() {
+        keepalive.interval()
+    } else {
+        None
+    };
+    let mut early = DaemonEarlyOutput {
+        writer: &mut *writer,
+        deferred_output,
+        limits,
+        deadline: session_deadline,
+        started: false,
+    };
+    let (built, keepalive_failure) = upload_keepalive::prepare_with_keepalive(
+        interval,
+        &mut early,
+        DaemonEarlyOutput::beat,
+        || build_pack(request, pack_request),
+    )
+    .map_err(|source| {
+        GitDaemonServeError::Transport(GitDaemonTransportRefusal::Io {
+            operation: "start the upload keepalive thread",
+            source,
+        })
+    })?;
+    let started = early.started;
+    if let Some(error) = keepalive_failure {
+        // The client went away (or the write missed the work clock) while
+        // the pack was prepared; the abandoned deadline stopped the work.
+        return Err(GitDaemonServeError::Transport(error));
+    }
+    let mut payload = match built {
+        Ok(payload) => payload,
+        Err(error) if started => {
+            let message = match &error {
+                GitDaemonServeError::Transport(error) => upload_refusal::transport_line(error),
+                GitDaemonServeError::Pack(error) => public_pack_refusal(error),
+            }
+            .map_or_else(|| error.to_string(), |line| sideband_text(&line));
+            let _ = emit_terminal_pack_refusal(
+                writer,
+                pack_request,
+                &message,
+                limits,
+                session_deadline,
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            report_selected_pack_refusal(
+                writer,
+                pack_request,
+                &error,
+                deferred_output,
+                public_pack_refusal,
+                limits,
+                session_deadline,
+            );
+            return Err(error);
+        }
+    };
+    if started {
+        if let Err(error) = check_session_deadline(session_deadline, "build selected git pack") {
+            if let Some(line) = upload_refusal::transport_line(&error) {
+                let _ = emit_terminal_pack_refusal(
+                    writer,
+                    pack_request,
+                    &sideband_text(&line),
+                    limits,
+                    session_deadline,
+                );
+            }
+            return Err(GitDaemonServeError::Transport(error));
+        }
+    } else {
+        check_selected_pack_deadline(writer, limits, session_deadline)
+            .map_err(GitDaemonServeError::Transport)?;
+        write_packet_group(writer, deferred_output, limits)
+            .map_err(GitDaemonServeError::Transport)?;
+    }
+    emit_pack_payload(writer, &mut payload, pack_request, limits, session_deadline)
+        .map_err(GitDaemonServeError::Transport)
+}
+
+/// The output an upload session's keepalive thread may write while the
+/// selected pack is prepared (frankengit-bqhn).
+struct DaemonEarlyOutput<'a, W> {
+    writer: &'a mut W,
+    deferred_output: &'a [Packet],
+    limits: &'a WireLimits,
+    deadline: Option<&'a GitDaemonSessionDeadline>,
+    started: bool,
+}
+
+impl<W: Write> DaemonEarlyOutput<'_, W> {
+    /// The deferred prefix the first time, then one empty band-1 packet. A
+    /// failed write abandons the session deadline, which the preparation's
+    /// liveness checks observe.
+    fn beat(&mut self) -> Result<(), GitDaemonTransportRefusal> {
+        if self.deadline.is_some_and(GitDaemonSessionDeadline::expired) {
+            // The work clock is spent: the preparation is about to refuse on
+            // it, and no early byte may race that report.
+            return Ok(());
+        }
+        let result = if self.started {
+            write_packet_group(self.writer, &[Packet::Data(vec![1])], self.limits)
+        } else {
+            write_packet_group(self.writer, self.deferred_output, self.limits)
+                .inspect(|()| self.started = true)
+        };
+        if result.is_err() {
+            if let Some(deadline) = self.deadline {
+                deadline.abandon();
+            }
+        }
+        result
+    }
+}
+
+/// The text of an allowlisted `ERR` line without its framing, for band 3.
+fn sideband_text(line: &[u8]) -> String {
+    let text = line.strip_prefix(b"ERR ").unwrap_or(line);
+    String::from_utf8_lossy(text.strip_suffix(b"\n").unwrap_or(text)).into_owned()
 }
 
 /// Accepts and completes one git-daemon upload-pack connection.
@@ -7656,6 +7806,7 @@ where
         capabilities,
         limits,
         Some(&deadline),
+        UploadKeepalive::DISABLED,
         |_| None,
         |request, pack_request| {
             build_pack(request, pack_request).map_err(GitDaemonServeError::Pack)
@@ -8411,6 +8562,8 @@ pub struct NodeConfig {
     /// these default off. They do not authorize additional refs or objects.
     upload_pack_ref_in_want: bool,
     upload_pack_object_info: bool,
+    /// Keepalives while an upload's selected pack is prepared (frankengit-bqhn).
+    upload_keepalive: UploadKeepalive,
     git_daemon_session_timeout: GitDaemonSessionTimeout,
     git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout,
     /// Work-proportional extension of the git-daemon session envelope: the
@@ -8547,6 +8700,7 @@ impl NodeConfig {
             upload_visible_graph_edges: DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES,
             upload_pack_ref_in_want: false,
             upload_pack_object_info: false,
+            upload_keepalive: UploadKeepalive::DISABLED,
             git_daemon_session_timeout: GitDaemonSessionTimeout::DEFAULT,
             git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout::DEFAULT,
             git_daemon_session_work_scaling: GitDaemonSessionWorkScaling::DEFAULT,
@@ -8692,6 +8846,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn upload_visible_graph_edges(&self) -> usize {
         self.upload_visible_graph_edges
+    }
+
+    /// How often an upload session writes a keepalive while its selected pack
+    /// is still being prepared.
+    #[must_use]
+    pub const fn upload_keepalive(&self) -> UploadKeepalive {
+        self.upload_keepalive
     }
 
     /// Selects the authenticated root layout for a newly created repository.
@@ -8988,6 +9149,24 @@ impl NodeConfig {
         session_timeout: GitDaemonSessionTimeout,
     ) -> Self {
         self.git_daemon_session_timeout = session_timeout;
+        self
+    }
+
+    /// Selects how often an upload session writes a keepalive while its
+    /// selected pack is still being prepared (frankengit-bqhn).
+    ///
+    /// Once preparation has been quiet for one interval, the session writes
+    /// the deferred negotiation prefix (the final ACK/NAK, or the v2 sections
+    /// through `packfile`) and then an empty band-1 packet each interval, as
+    /// upstream's `uploadpack.keepAlive`, so that a proxy's idle timeout does
+    /// not cut a long preparation. Only a pack sent in sideband can be kept
+    /// alive; without sideband nothing precedes the pack, as upstream. A
+    /// refusal after the prefix travels on band 3. The default is
+    /// [`UploadKeepalive::DISABLED`]; `fg serve-http` and `fg serve` default
+    /// to five seconds.
+    #[must_use]
+    pub const fn with_upload_keepalive(mut self, keepalive: UploadKeepalive) -> Self {
+        self.upload_keepalive = keepalive;
         self
     }
 
@@ -9563,6 +9742,7 @@ pub struct OneNode {
     max_object_bytes: u64,
     segment_limits: SegmentLimits,
     selected_pack_limits: PackLimits,
+    upload_keepalive: UploadKeepalive,
     git_daemon_session_timeout: GitDaemonSessionTimeout,
     git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout,
     git_daemon_session_work_scaling: GitDaemonSessionWorkScaling,
@@ -10058,6 +10238,7 @@ impl OneNode {
             max_object_bytes: config.max_object_bytes,
             segment_limits: config.segment_limits,
             selected_pack_limits: config.selected_pack_limits.clone(),
+            upload_keepalive: config.upload_keepalive,
             git_daemon_session_timeout: config.git_daemon_session_timeout,
             git_daemon_receive_processing_timeout: config.git_daemon_receive_processing_timeout,
             git_daemon_session_work_scaling: config.git_daemon_session_work_scaling,
@@ -12422,6 +12603,7 @@ impl OneNode {
             capabilities,
             limits,
             Some(&deadline),
+            self.upload_keepalive,
             upload_refusal::pack_line,
             |_request, pack_request| {
                 let pack_context = self.session_pack_materialization_context(&deadline);

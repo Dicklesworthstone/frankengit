@@ -22,11 +22,13 @@ use std::fmt::{self, Display, Formatter};
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use fgit_admission::{AdmissionLimits, AdmissionResult};
 use fgit_wire::receive::{
     ReceiveCancellation, ReceiveContext, ReceiveError, ReceiveLimits, SignedPushProfile,
 };
+use fgit_wire::smart_http::response::PendingUploadResponse;
 use fgit_wire::smart_http::rpc::{
     ReceiveRpc, RpcError, UploadRpc, receive_discovery, upload_discovery,
 };
@@ -41,7 +43,8 @@ use super::{
     GitDaemonTransportRefusal, LoopbackReceiveSession, NodeAdmissionViewRefusal,
     NodeGitDaemonServeRefusal, NodePackMaterializationRefusal, NodeReceiveTransportRefusal,
     OneNode, PackContextCheckpoint, ProductionReceiveQuarantineHandoff, SELECTED_PACK_BUDGET_CLASS,
-    SELECTED_PACK_MATERIALIZATION_OPERATION, checkpoint_pack_context, git_daemon_capabilities,
+    SELECTED_PACK_MATERIALIZATION_OPERATION, UploadResponseWriter, checkpoint_pack_context,
+    git_daemon_capabilities,
 };
 
 /// Complete successful Smart HTTP discovery response.
@@ -378,6 +381,92 @@ fn write_response_part<W: Write>(
         .map_err(|source| NodeSmartHttpRefusal::Io { operation, source })
 }
 
+/// The response state an upload session's keepalive thread may write while
+/// the selected pack is prepared (frankengit-bqhn). Only that thread touches
+/// it until the preparation returns; the session reads it after the join.
+struct EarlyUploadResponse<'a, W> {
+    writer: &'a mut W,
+    pending: &'a mut PendingUploadResponse,
+    encoder: &'a mut ResponseEncoder,
+    head: &'a str,
+    work: &'a GitDaemonSessionDeadline,
+}
+
+impl<W: UploadResponseWriter> EarlyUploadResponse<'_, W> {
+    /// One keepalive tick. A failed write abandons the work clock, which the
+    /// preparation's liveness check observes, and ends the keepalives.
+    fn beat(&mut self) -> Result<(), NodeSmartHttpRefusal> {
+        let result = self.tick();
+        if result.is_err() {
+            self.work.abandon();
+        }
+        result
+    }
+
+    /// The HTTP head and the whole negotiation prefix the first time, then
+    /// one empty band-1 packet.
+    fn tick(&mut self) -> Result<(), NodeSmartHttpRefusal> {
+        // Once the work allowance is spent, the preparation is about to
+        // refuse on its own clock; no early byte may race that report.
+        let Ok(remaining) = self.work.remaining() else {
+            return Ok(());
+        };
+        self.writer
+            .bound_preparation_write(Instant::now() + remaining);
+        if self.pending.started() {
+            let packet = self.pending.keepalive()?;
+            self.write(&packet, "write upload-pack keepalive")?;
+        } else {
+            write_response_part(self.writer, self.head.as_bytes(), "write smart HTTP head")?;
+            while let Some(chunk) = self.pending.next_prefix_chunk()? {
+                self.write(&chunk, "write upload-pack prefix")?;
+            }
+        }
+        self.writer
+            .flush()
+            .map_err(|source| NodeSmartHttpRefusal::Io {
+                operation: "flush upload-pack keepalive",
+                source,
+            })
+    }
+
+    fn write(&mut self, body: &[u8], operation: &'static str) -> Result<(), NodeSmartHttpRefusal> {
+        write_framed(self.writer, self.encoder, body, operation)
+    }
+}
+
+fn write_framed<W: Write>(
+    writer: &mut W,
+    encoder: &mut ResponseEncoder,
+    body: &[u8],
+    operation: &'static str,
+) -> Result<(), NodeSmartHttpRefusal> {
+    let framed = encoder.push(body)?;
+    write_response_part(writer, framed.prefix.as_bytes(), "write HTTP chunk prefix")?;
+    write_response_part(writer, framed.data, operation)?;
+    write_response_part(writer, framed.suffix, "write HTTP chunk suffix")
+}
+
+/// Ends an upload response whose prefix went out early but whose pack was
+/// refused: one band-3 message and the closing flush, then the HTTP body's
+/// normal end, as upstream's http-backend does when pack-objects fails. Only
+/// allowlisted causes are shown to Git; the operator log keeps every cause.
+fn write_upload_fatal<W: Write>(
+    writer: &mut W,
+    pending: &mut PendingUploadResponse,
+    encoder: &mut ResponseEncoder,
+    refusal: &NodeSmartHttpRefusal,
+) -> Result<(), NodeSmartHttpRefusal> {
+    let bytes = pending.fatal(&upload_refusal::sideband_message(refusal))?;
+    write_framed(writer, encoder, &bytes, "write upload-pack refusal")?;
+    let terminal = encoder.finish()?;
+    write_response_part(writer, terminal, "finish smart HTTP response")?;
+    writer.flush().map_err(|source| NodeSmartHttpRefusal::Io {
+        operation: "flush upload-pack refusal",
+        source,
+    })
+}
+
 /// Git RPC failures are successful HTTP exchanges carrying a single ERR
 /// packet. Bound and frame the entire packet before emitting the HTTP head,
 /// withholding every negotiation prefix and pack byte.
@@ -606,7 +695,7 @@ impl OneNode {
         writer: &mut W,
     ) -> Result<NodeSmartHttpUploadReceipt, NodeSmartHttpRefusal>
     where
-        W: Write,
+        W: UploadResponseWriter,
         C: ReceiveCancellation,
     {
         self.smart_http_upload_body_in(
@@ -641,7 +730,7 @@ impl OneNode {
     ) -> Result<NodeSmartHttpUploadReceipt, NodeSmartHttpRefusal>
     where
         R: Read,
-        W: Write,
+        W: UploadResponseWriter,
         C: ReceiveCancellation,
     {
         self.smart_http_upload_body_in(
@@ -666,7 +755,7 @@ impl OneNode {
         writer: &mut W,
     ) -> Result<NodeSmartHttpUploadReceipt, NodeSmartHttpRefusal>
     where
-        W: Write,
+        W: UploadResponseWriter,
         C: ReceiveCancellation,
     {
         if !self.smart_http_route_matches(request) {
@@ -740,6 +829,12 @@ impl OneNode {
             .into());
         }
         let pack_requested = reply.pack_request().is_some();
+        let pack_request = reply.pack_request().cloned();
+        // The response envelope is validated before preparation; the pack is
+        // bound once it exists. A preparation that outlasts the keepalive
+        // interval releases the negotiation prefix early (frankengit-bqhn).
+        let mut pending =
+            reply.into_pending_response(wire_limits.clone(), maximum_response_bytes)?;
 
         // The network peer must not spend the budget reserved for selecting
         // and verifying its pack. Only contexts change here: the authenticated
@@ -749,96 +844,137 @@ impl OneNode {
             self.git_daemon_session_work_scaling,
         );
         let node_request = self.upload_request_context(&deadline);
+        let head = success_head(request, None);
+        let mut encoder = ResponseEncoder::new(request.http_version, None, maximum_response_bytes)?;
+        let keepalive = if pending.supports_keepalive() {
+            self.upload_keepalive.interval()
+        } else {
+            None
+        };
 
-        // Construct the whole selected pack before writing HTTP success. The
-        // current pack writer has its own explicit memory envelope; this HTTP
-        // adapter does not introduce another pack-sized buffer.
-        let pack_result = (|| -> Result<_, NodeSmartHttpRefusal> {
-            let pack = if let Some(pack_request) = reply.pack_request() {
-                let pack_context = self.session_pack_materialization_context(&deadline);
-                let database_exhaustion = Cell::new(None);
-                let mut stopped = false;
-                let session_deadline_expired = Cell::new(false);
-                let mut transfer_exhaustion = None;
-                let pack = {
-                    let session_is_live = || {
-                        if deadline.expired() {
-                            session_deadline_expired.set(true);
-                            false
-                        } else {
-                            true
-                        }
-                    };
-                    let mut is_live = || {
-                        if stopped {
-                            return false;
-                        }
-                        if !cancellation.checkpoint() || !session_is_live() {
-                            stopped = true;
-                            return false;
-                        }
-                        match checkpoint_pack_context(&pack_context) {
-                            PackContextCheckpoint::Live => true,
-                            PackContextCheckpoint::Stopped { budget_exhaustion } => {
-                                stopped = true;
-                                transfer_exhaustion = budget_exhaustion;
+        // Construct the whole selected pack before writing HTTP success, unless
+        // the keepalive interval elapses first. The current pack writer has its
+        // own explicit memory envelope; this HTTP adapter does not introduce
+        // another pack-sized buffer.
+        let mut early = EarlyUploadResponse {
+            writer: &mut *writer,
+            pending: &mut pending,
+            encoder: &mut encoder,
+            head: &head,
+            work: &deadline,
+        };
+        let (pack_result, keepalive_failure) = crate::upload_keepalive::prepare_with_keepalive(
+            keepalive,
+            &mut early,
+            EarlyUploadResponse::beat,
+            || -> Result<_, NodeSmartHttpRefusal> {
+                let pack = if let Some(pack_request) = pack_request.as_ref() {
+                    let pack_context = self.session_pack_materialization_context(&deadline);
+                    let database_exhaustion = Cell::new(None);
+                    let mut stopped = false;
+                    let session_deadline_expired = Cell::new(false);
+                    let mut transfer_exhaustion = None;
+                    let pack = {
+                        let session_is_live = || {
+                            if deadline.expired() {
+                                session_deadline_expired.set(true);
                                 false
+                            } else {
+                                true
                             }
-                        }
-                    };
-                    self.prepare_upload_pack_selection(
-                        &materialized,
-                        &disclosure,
-                        pack_request,
-                        &deadline,
-                        &pack_context,
-                        node_request.authority(),
-                        &database_exhaustion,
-                        &mut is_live,
-                    )
-                    .and_then(|prepared| {
-                        self.materialize_prepared_upload_pack(
+                        };
+                        let mut is_live = || {
+                            if stopped {
+                                return false;
+                            }
+                            if !cancellation.checkpoint() || !session_is_live() {
+                                stopped = true;
+                                return false;
+                            }
+                            match checkpoint_pack_context(&pack_context) {
+                                PackContextCheckpoint::Live => true,
+                                PackContextCheckpoint::Stopped { budget_exhaustion } => {
+                                    stopped = true;
+                                    transfer_exhaustion = budget_exhaustion;
+                                    false
+                                }
+                            }
+                        };
+                        self.prepare_upload_pack_selection(
                             &materialized,
-                            &prepared,
+                            &disclosure,
+                            pack_request,
+                            &deadline,
+                            &pack_context,
                             node_request.authority(),
                             &database_exhaustion,
-                            Some(&session_is_live),
                             &mut is_live,
                         )
-                    })
-                };
-                if deadline.expired() || session_deadline_expired.get() {
-                    return Err(NodeGitDaemonServeRefusal::from(
-                        GitDaemonTransportRefusal::SessionDeadlineExceeded {
+                        .and_then(|prepared| {
+                            self.materialize_prepared_upload_pack(
+                                &materialized,
+                                &prepared,
+                                node_request.authority(),
+                                &database_exhaustion,
+                                Some(&session_is_live),
+                                &mut is_live,
+                            )
+                        })
+                    };
+                    if deadline.expired() || session_deadline_expired.get() {
+                        return Err(NodeGitDaemonServeRefusal::from(
+                            GitDaemonTransportRefusal::SessionDeadlineExceeded {
+                                operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
+                            },
+                        )
+                        .into());
+                    }
+                    if let Some(dimension) = database_exhaustion.get() {
+                        return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
+                            class: BudgetClass::Database,
+                            dimension,
                             operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
-                        },
-                    )
-                    .into());
-                }
-                if let Some(dimension) = database_exhaustion.get() {
-                    return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
-                        class: BudgetClass::Database,
-                        dimension,
-                        operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
+                        }
+                        .into());
                     }
-                    .into());
-                }
-                if let Some(dimension) = transfer_exhaustion {
-                    return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
-                        class: SELECTED_PACK_BUDGET_CLASS,
-                        dimension,
-                        operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
+                    if let Some(dimension) = transfer_exhaustion {
+                        return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
+                            class: SELECTED_PACK_BUDGET_CLASS,
+                            dimension,
+                            operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
+                        }
+                        .into());
                     }
-                    .into());
-                }
-                Some(pack?)
-            } else {
-                None
-            };
-            Ok(pack)
-        })();
+                    Some(pack?)
+                } else {
+                    None
+                };
+                Ok(pack)
+            },
+        )
+        .map_err(|source| NodeSmartHttpRefusal::Io {
+            operation: "start the upload keepalive thread",
+            source,
+        })?;
+        let started = pending.started();
+        if let Some(error) = keepalive_failure {
+            // The early response broke off while the pack was prepared: the
+            // client went away or the write missed the work clock. The latch
+            // already stopped the preparation, and nothing more can follow.
+            return Err(error);
+        }
         let mut pack = match pack_result {
             Ok(pack) => pack,
+            Err(refusal) if started => {
+                // Once the prefix is out, band 3 is the only way left to
+                // report the refusal; the HTTP status is already 200. The
+                // same allowlist decides which causes Git may display.
+                writer.begin_output_phase();
+                if cancellation.checkpoint() {
+                    let _ = write_upload_fatal(writer, &mut pending, &mut encoder, &refusal);
+                }
+                return Err(refusal);
+            }
             Err(refusal) => {
                 // A Git client discards an ordinary HTTP failure body. Report
                 // bounded operator-actionable pack refusals in Git framing,
@@ -861,14 +997,12 @@ impl OneNode {
             }
         };
 
-        let head = success_head(request, None);
-        let mut response =
-            reply.into_response(pack.as_mut(), wire_limits, maximum_response_bytes)?;
-        let mut encoder = ResponseEncoder::new(request.http_version, None, maximum_response_bytes)?;
-        if let Err(error) = write_response_part(writer, head.as_bytes(), "write smart HTTP head") {
-            response.abort();
-            return Err(error);
+        if started {
+            writer.begin_output_phase();
+        } else {
+            write_response_part(writer, head.as_bytes(), "write smart HTTP head")?;
         }
+        let mut response = pending.bind(pack.as_mut())?;
         while let Some(body) = response.next_chunk(cancellation)? {
             let framed = encoder.push(&body)?;
             if let Err(error) =
