@@ -12391,6 +12391,14 @@ impl OneNode {
         // without reading any blob bodies during planning.
         let collect_export_path_hints = fetch.is_none() && client_wants.is_none();
         let mut export_path_hashes: BTreeMap<GitOid, u64> = BTreeMap::new();
+        // Objects whose header is read here declare their full size, the
+        // quantity the writer sums against the selected-pack envelope. A local
+        // export reads every header, so it knows the whole closure's expanded
+        // size before any body: refuse an over-envelope export here, naming
+        // that size, instead of after the writer has read bodies up to the
+        // limit and reported only the bytes it had reached (frankengit-86h3).
+        // Path-hint tree bodies are not read once the refusal is certain.
+        let mut planned_object_bytes = 0usize;
         for id in &ids {
             if !is_live() {
                 return Err(PackWriteError::from(PackError::DeadlineExceeded).into());
@@ -12399,13 +12407,15 @@ impl OneNode {
             let object_type = match known {
                 Some(kind) => kind,
                 None => {
-                    source
+                    let (kind, size) = source
                         .read_object_header_within(id, limits.max_object_bytes)
-                        .map_err(NodePackMaterializationRefusal::from)?
-                        .0
+                        .map_err(NodePackMaterializationRefusal::from)?;
+                    planned_object_bytes = planned_object_bytes.saturating_add(size);
+                    kind
                 }
             };
-            if collect_export_path_hints && object_type == ObjectType::Tree {
+            let over_envelope = planned_object_bytes > limits.max_total_expanded_bytes;
+            if collect_export_path_hints && !over_envelope && object_type == ObjectType::Tree {
                 let (actual_type, body) = source
                     .read_object_within(id, ceiling.as_ref())
                     .map_err(NodePackMaterializationRefusal::from)?;
@@ -12446,6 +12456,13 @@ impl OneNode {
                 recency: 0,
                 path_hash: fetch.map_or(0, |(scope, _)| scope.path_hash_of(id)),
             });
+        }
+        if planned_object_bytes > limits.max_total_expanded_bytes {
+            return Err(PackWriteError::from(PackError::TotalExpandedLimit {
+                actual: planned_object_bytes,
+                limit: limits.max_total_expanded_bytes,
+            })
+            .into());
         }
         if collect_export_path_hints && !export_path_hashes.is_empty() {
             for key in &mut keys {

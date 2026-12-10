@@ -153,3 +153,95 @@ fn quiet_uploads_report_the_envelope_and_clone_when_only_that_limit_is_raised() 
         );
     }
 }
+
+/// `fg export` sizes the whole selected closure from object headers before it
+/// reads a body, so an export over its envelope is refused up front and names
+/// the full size the closure needs (frankengit-86h3). Before, the writer
+/// refused only after reading bodies up to the limit, reporting the bytes it
+/// had reached. On the asupersync full history that took 950 s and reported
+/// 17.19 GB of 195.75 GB. Exactly at the envelope the export still completes,
+/// byte for byte as without one.
+#[test]
+fn export_over_its_envelope_reports_the_whole_closure_and_exactly_at_it_completes() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let seeded = config(&scratch, format);
+        let server = Server::start(initialized(seeded.clone()), 1, true, 1);
+        let (commit, input, _) = commit_pack_with_blob(format, vec![b'x'; 4096]);
+        let zero = "0".repeat(commit.as_bytes().len() * 2);
+        let create = packets(
+            format!(
+                "{zero} {commit} refs/heads/topic\0report-status object-format={}",
+                format.as_str()
+            )
+            .into_bytes(),
+            &input,
+        );
+        let create_request = request(
+            &server,
+            "POST",
+            "/git-receive-pack",
+            &post_headers(
+                "receive-pack",
+                create.len(),
+                "Idempotency-Key: export-envelope-seed\r\n",
+            ),
+            &create,
+        );
+        let created = response_body(&exchange(&server, &create_request, 4096));
+        assert!(
+            created
+                .windows(b"ok refs/heads/topic".len())
+                .any(|part| part == b"ok refs/heads/topic")
+        );
+        server.finish();
+
+        let export = |envelope: Option<usize>| {
+            let config = match envelope {
+                Some(bytes) => seeded.clone().with_selected_pack_byte_envelope(bytes),
+                None => seeded.clone(),
+            };
+            let node = reopen(config);
+            let request = node.command_request_context(None);
+            let result = node
+                .runtime()
+                .block_on(node.authority_selected_pack_payload_in(&request))
+                .map(|payload| payload.into_bytes().unwrap());
+            node.shutdown().unwrap();
+            result
+        };
+        let unbounded = export(None).expect("the default envelope exports the closure");
+        let verified = fgit_pack::read_verified_pack(
+            &unbounded,
+            format,
+            &fgit_pack::PackLimits::default(),
+            &mut || true,
+            &fgit_pack::NativeChecksumVerifier,
+        )
+        .unwrap();
+        let total: usize = verified
+            .entries()
+            .iter()
+            .map(|entry| entry.inflated.len())
+            .sum();
+        assert!(verified.entries().len() >= 3 && total > 4096);
+        // One byte, and one byte short: both refuse with the whole closure's
+        // size. With one byte the writer would have stopped at its first object.
+        for envelope in [1, total - 1] {
+            match export(Some(envelope)) {
+                Err(fgit_node::NodePackMaterializationRefusal::Pack(error)) => assert!(
+                    matches!(
+                        error.as_ref(),
+                        fgit_pack::PackWriteError::Pack(fgit_pack::PackError::TotalExpandedLimit {
+                            actual,
+                            limit,
+                        }) if *actual == total && *limit == envelope
+                    ),
+                    "{envelope}: {error:?}"
+                ),
+                other => panic!("{envelope}: expected an envelope refusal, got {other:?}"),
+            }
+        }
+        assert_eq!(export(Some(total)).unwrap(), unbounded);
+    }
+}
