@@ -111,11 +111,11 @@ for (const [name, change] of Object.entries(corrupt)) test(`symbol corruption fa
 });
 
 test('every supported omission diagnostic is retained and prevents complete coverage', () => {
-  for (const reason of ['file_bytes', 'invalid_utf8', 'unsupported_identifier', 'unterminated_comment', 'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit', 'table_bytes']) {
+  for (const reason of ['file_bytes', 'invalid_utf8', 'unsupported_identifier', 'unterminated_comment', 'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit', 'table_bytes', 'declaration_limit']) {
     const q = symbolInput(), r = nativeSymbols(q), s = r.retrieval.symbols.result;
     const o = { path_hex: hex('omitted.rs'), blob: 'f'.repeat(40), source_bytes: 20, reason,
       byte_offset: ['file_bytes', 'table_bytes'].includes(reason) ? null : 19,
-      limit: reason === 'file_bytes' ? 10 : reason === 'table_bytes' ? 1048576 : null };
+      limit: reason === 'file_bytes' ? 10 : reason === 'table_bytes' ? 1048576 : reason === 'declaration_limit' ? 20000 : null };
     Object.assign(s, { schema_version: 2, index_profile: 'rust-declaration-omissions-v1', coverage_complete: false,
       coverage_scope: 'recorded-rust-files', omitted_files: 1, omitted_source_bytes: 20, omissions: [o] });
     assemble(r, q, FILES); const checked = validate(r, q);

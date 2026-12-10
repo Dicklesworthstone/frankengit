@@ -76,6 +76,17 @@ test('file and table size omissions use independent closed diagnostics and bound
       const bad = { ...f, reply: structuredClone(f.reply) }; edit(bad.reply); assert.throws(() => validate(bad));
     }
   }
+  const f = fixture(), entry = omission();
+  Object.assign(entry, { reason: 'declaration_limit', source_bytes: 200, byte_offset: 120, limit: 20_000 });
+  partialReply(f.reply, [entry]);
+  const parsed = validate(f);
+  assert.equal(parsed.omissions[0].reason, 'declaration_limit');
+  assert.equal(parsed.omissions[0].offset, 120);
+  assert.equal(parsed.omissions[0].limit, 20_000);
+  for (const edit of [r => { r.omissions[0].limit = 19_999; }, r => { r.omissions[0].byte_offset = null; },
+    r => { r.omissions[0].byte_offset = 201; }]) {
+    const bad = { ...f, reply: structuredClone(f.reply) }; edit(bad.reply); assert.throws(() => validate(bad));
+  }
 });
 
 test('invalid omission data cannot replace a valid snapshot or advance a retained checkpoint', async () => {

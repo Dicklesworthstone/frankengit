@@ -334,7 +334,7 @@ fn repository_limit_counts_verified_reuse_and_directory_size_fallback_retains_al
 }
 
 #[test]
-fn per_file_table_limit_stays_fatal_and_cannot_be_forged_in_a_larger_manifest() {
+fn per_file_declaration_limit_omits_only_that_file_and_cannot_be_forged_in_a_manifest() {
     for format in [Format::Sha1, Format::Sha256] {
         let exact = "fn f(){}\n".repeat(engine::MAX_DECLARATIONS);
         let (doc, _) = document(format, b"a.rs", exact.as_bytes());
@@ -352,15 +352,37 @@ fn per_file_table_limit_stays_fatal_and_cannot_be_forged_in_a_larger_manifest() 
             Err(Error::Invalid("document catalog"))
         ));
     }
-    let body = "fn f(){}\n"
+    // frankengit-v3wo: a single file passing the per-file declaration ceiling
+    // (20,000) is omitted with a typed DeclarationLimit exclusion while every
+    // other file in the snapshot is still indexed.
+    let oversized = "fn f(){}\n"
         .repeat(engine::MAX_DECLARATIONS + 1)
         .into_bytes();
-    let fixture = Fixture::new(&[(b"a.rs".to_vec(), body)]);
-    assert!(matches!(
-        fixture.prepare(None),
-        Err(Error::Table(table::Error::Syntax(engine::Error {
-            kind: engine::ErrorKind::DeclarationLimit,
-            ..
-        })))
-    ));
+    let sibling = b"pub fn KeptSymbol() {}\n".to_vec();
+    let fixture = Fixture::new(&[
+        (b"a_huge.rs".to_vec(), oversized.clone()),
+        (b"b_kept.rs".to_vec(), sibling),
+    ]);
+    let prepared = fixture
+        .prepare(None)
+        .expect("single over-limit declaration file must omit itself, not the whole snapshot");
+    let (manifest, tables) = prepared.finish(fixture.source.clone(), &|| false).unwrap();
+    assert_eq!(manifest.documents().len(), 1);
+    assert_eq!(manifest.documents()[0].path, b"b_kept.rs");
+    assert_eq!(manifest.declarations(), 1);
+    assert_eq!(tables.len(), 1);
+    assert_eq!(manifest.omissions().len(), 1);
+    let omission = &manifest.omissions()[0];
+    assert_eq!(omission.path, b"a_huge.rs");
+    assert_eq!(omission.source_bytes, oversized.len());
+    assert_eq!(omission.reason, OmissionReason::DeclarationLimit);
+    assert_eq!(omission.limit, Some(engine::MAX_DECLARATIONS));
+    assert!(
+        omission
+            .byte_offset
+            .is_some_and(|offset| offset <= oversized.len())
+    );
+    let encoded = manifest.encode(&|| false).unwrap();
+    let decoded = Manifest::decode(&encoded.bytes, encoded.root, &|| false).unwrap();
+    assert_eq!(decoded.omissions(), manifest.omissions());
 }

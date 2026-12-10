@@ -26,9 +26,15 @@ files are included; symlinks and gitlinks are counted but never followed.
 An otherwise valid blob exceeding `max_file_bytes` is verified and recorded
 with its exact path, blob, byte count and applied limit as an authenticated
 omission. It still consumes file, fetch and total-source budgets. This lets
-remaining files be indexed without claiming complete source coverage. The
-host's object limit and shared allocation budget still constrain intake before
-allocation; metadata retains its separate 8 MiB ceiling.
+remaining files be indexed without claiming complete source coverage. When a
+stored blob exceeds the buffered `max_object_bytes` ceiling while remaining
+within the node's admitted stored-object ceiling (for example, raised by
+`--receive-max-blob-mib`), the remaining snapshot corpus budget, and the
+remaining fetch budget, the builder verifies every byte against its native
+identity and strong commitment via bounded chunked streaming without buffering
+the full payload in memory before recording the `file_bytes` omission. The
+admitted stored-object ceiling and shared fetch/corpus budgets still constrain
+intake; metadata retains its separate 8 MiB ceiling.
 Missing objects, unsupported paths/modes, incomplete scope, cancellation or
 exhausted budgets fail the entire build. Words beyond the selected token
 profile's representable bounds are consumed whole without false prefix/suffix

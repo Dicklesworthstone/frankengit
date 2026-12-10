@@ -4122,6 +4122,54 @@ impl VerifiedFabricPackSource<'_> {
         Ok((native_object_type(header.kind)?, length))
     }
 
+    /// Streams one stored blob in bounded chunks through the fabric's
+    /// cryptographic verifier and returns its exact verified byte length
+    /// without buffering the body in memory (frankengit-v3wo).
+    fn verify_blob_length_within(
+        &self,
+        id: &GitOid,
+        maximum_payload_bytes: usize,
+    ) -> Result<(ObjectType, usize), PackWriteError> {
+        self.session_checkpoint()?;
+        if !self.database_read_is_live() {
+            return Err(PackError::DeadlineExceeded.into());
+        }
+        let mut live = || self.session_checkpoint().is_ok() && self.database_read_is_live();
+        let verified = self
+            .fabric
+            .verify_object_integrity_bounded(*id, maximum_payload_bytes as u64, &mut live)
+            .map_err(|error| match error {
+                StoreRefusal::StreamingBudgetExceeded { offered, .. } => {
+                    PackWriteError::from(PackError::ObjectSizeLimit {
+                        actual: usize::try_from(offered).unwrap_or(usize::MAX),
+                        limit: maximum_payload_bytes,
+                    })
+                }
+                StoreRefusal::RuntimeCheckpointRejected => {
+                    PackWriteError::from(PackError::DeadlineExceeded)
+                }
+                _ => PackWriteError::MissingCanonicalObject(*id),
+            })?;
+        self.session_checkpoint()?;
+        if !self.database_read_is_live() {
+            return Err(PackError::DeadlineExceeded.into());
+        }
+        let object_type = native_object_type(verified.object_kind())?;
+        let length =
+            usize::try_from(verified.payload_length()).map_err(|_| PackError::ObjectSizeLimit {
+                actual: usize::MAX,
+                limit: maximum_payload_bytes,
+            })?;
+        if length > maximum_payload_bytes {
+            return Err(PackError::ObjectSizeLimit {
+                actual: length,
+                limit: maximum_payload_bytes,
+            }
+            .into());
+        }
+        Ok((object_type, length))
+    }
+
     fn open_blob_within<'s>(
         &'s self,
         id: &GitOid,

@@ -307,7 +307,7 @@ function exactSymbolReply(reply, selected, q, scope = null, pin = null, minimum 
 }
 
 const omissionReasons = new Set(['file_bytes', 'invalid_utf8', 'unsupported_identifier', 'unterminated_comment',
-  'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit', 'table_bytes']);
+  'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit', 'table_bytes', 'declaration_limit']);
 function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
   const fields = ['coverage_complete', 'coverage_scope', 'omitted_files', 'omitted_source_bytes', 'omissions'];
   if (!partial) {
@@ -335,6 +335,10 @@ function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
       if (raw.byte_offset !== null || sourceBytes <= limit) fail('Invalid file-size omission.');
     } else if (raw.reason === 'table_bytes') {
       if (raw.byte_offset !== null || raw.limit !== 1024 * 1024 || sourceBytes > FILE_LIMIT) fail('Invalid table-size omission.');
+      limit = raw.limit;
+    } else if (raw.reason === 'declaration_limit') {
+      offset = integer(raw.byte_offset, 'omitted source offset', 0, sourceBytes);
+      if (raw.limit !== 20_000 || sourceBytes > FILE_LIMIT) fail('Invalid declaration-limit omission.');
       limit = raw.limit;
     } else {
       offset = integer(raw.byte_offset, 'omitted source offset', 0, sourceBytes);

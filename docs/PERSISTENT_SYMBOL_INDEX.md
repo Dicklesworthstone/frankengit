@@ -68,12 +68,19 @@ Native symbol build and refresh distinguish the per-file **indexing** ceiling
 from the blob-verification **intake** ceiling. They may read a blob up to the
 selected finite corpus allowance, bounded additionally by the node's configured
 object limit and remaining shared fetch budget, before recording `file_bytes`.
+When a stored blob exceeds the buffered `max_object_bytes` ceiling while
+remaining within the node's admitted stored-object ceiling (for example, raised
+by `--receive-max-blob-mib`), the remaining snapshot corpus budget, and the
+remaining fetch budget, the builder verifies every byte against its native
+identity and strong commitment via bounded chunked streaming without buffering
+the full payload in memory, then records `file_bytes`.
 The original bytes must still verify against the selected native identity.
 Commit and tree reads keep their separate 8 MiB metadata ceiling. Ordinary live
 search keeps its per-file allocation ceiling; it does not acquire this
-index-builder intake allowance. A source exceeding the corpus, host-object or
-remaining fetch allowance still refuses the operation before the publication
-barrier, rather than being represented as an authenticated omission.
+index-builder intake allowance. A source exceeding the corpus, admitted
+stored-object, or remaining fetch allowance still refuses the operation before
+the publication barrier, rather than being represented as an authenticated
+omission.
 
 | Reason | Meaning | Diagnostic |
 | --- | --- | --- |
@@ -86,11 +93,12 @@ barrier, rather than being represented as an authenticated omission.
 | `depth_limit` | A file exceeds the scanner's local nesting bound. | Source offset; null limit. |
 | `name_limit` | A file contains a declaration name exceeding the supported bound. | Source offset; null limit. |
 | `table_bytes` | Its complete declaration table cannot fit a 1 MiB payload. | `limit`: 1048576; `byte_offset`: null. |
+| `declaration_limit` | One file exceeds the per-file 20,000 declaration limit while the shared 131,072 snapshot declaration budget still has room. | Source offset; `limit`: 20000. |
 
 No declaration from a failed file survives, including declarations recognized
 before its failure. Its consumed scanner work and source-fetch bytes remain
-charged. Shared work/declaration exhaustion is fatal; it cannot be relabeled as
-a local omission. The full current inventory still fits 20,000 regular files,
+charged. Shared work exhaustion or exhausting the shared 131,072 snapshot
+declaration budget is fatal; neither can be relabeled as a local omission. The full current inventory still fits 20,000 regular files,
 256 MiB of Rust source including omissions, the existing native fetch/allocation
 ceiling, and existing manifest/index byte limits. A blob that cannot be read
 within those independent limits still refuses the whole operation. Omission

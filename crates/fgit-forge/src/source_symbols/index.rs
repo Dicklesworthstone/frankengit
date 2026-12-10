@@ -12,7 +12,7 @@ use fgit_codec::{
     decode_body, encode_body,
 };
 use fgit_crypto::{GitHashAlgorithm, GitObjectKind, git_object_id};
-use fgit_treefs::{BaseView, ObjectSource, TreeCapability, TreePath};
+use fgit_treefs::{BaseView, ObjectSource, ObjectSourceError, TreeCapability, TreePath};
 use fgit_types::{
     Digest, DomainTag, GitHashAlgorithm as Format, GitOid, GitOidSha1, GitOidSha256,
     InternalObjectId, RefName, RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId,
@@ -739,9 +739,57 @@ pub fn prepare_with_reuse<A: GitHashAlgorithm, S: ObjectSource<A>>(
             corpus.reused += 1;
             continue;
         }
-        let bytes = base
-            .read_object(source, &blob, GitObjectKind::Blob, &grant)
-            .map_err(|e| SearchError::Source(Box::new(e)))?;
+        let bytes = match base.read_object(source, &blob, GitObjectKind::Blob, &grant) {
+            Ok(bytes) => bytes,
+            Err(ObjectSourceError::TooLarge { observed, .. })
+                if observed > limits.max_file_bytes =>
+            {
+                let remaining_total = limits
+                    .max_total_bytes
+                    .checked_sub(referenced.max(corpus.source.bytes_read))
+                    .ok_or(Error::Limit("source bytes"))?;
+                if observed > remaining_total {
+                    return Err(Error::Limit("source bytes"));
+                }
+                let verified_len = base
+                    .verify_oversized_blob_length(source, &blob, &grant, remaining_total)
+                    .map_err(|e| SearchError::Source(Box::new(e)))?;
+                check(cancelled)?;
+                capability
+                    .charge_fetch(verified_len as u64)
+                    .map_err(SearchError::Capability)?;
+                add(
+                    &mut referenced,
+                    verified_len,
+                    limits.max_total_bytes,
+                    "source bytes",
+                )?;
+                add(
+                    &mut corpus.source.bytes_read,
+                    verified_len,
+                    limits.max_total_bytes,
+                    "source bytes",
+                )?;
+                corpus.source.files_read += 1;
+                if verified_len <= limits.max_file_bytes {
+                    return Err(SearchError::Source(Box::new(ObjectSourceError::TooLarge {
+                        observed: verified_len,
+                        limit: limits.max_file_bytes,
+                    }))
+                    .into());
+                }
+                corpus.omissions.push(Omission {
+                    path: path.as_bytes().to_vec(),
+                    blob: native,
+                    source_bytes: verified_len,
+                    reason: OmissionReason::FileBytes,
+                    byte_offset: None,
+                    limit: Some(limits.max_file_bytes),
+                });
+                continue;
+            }
+            Err(e) => return Err(SearchError::Source(Box::new(e)).into()),
+        };
         check(cancelled)?;
         capability
             .charge_fetch(bytes.len() as u64)
@@ -783,9 +831,28 @@ pub fn prepare_with_reuse<A: GitHashAlgorithm, S: ObjectSource<A>>(
         let table = match table::Table::build(&bytes, &mut budget, cancelled) {
             Ok(table) => table,
             Err(error) => {
-                let Some(omission) =
+                // Per-file declaration ceiling (20,000 in one file while the
+                // snapshot-wide 131,072 ceiling still has room) omits only this
+                // file as a disclosed exclusion (frankengit-v3wo). Exhausting
+                // the shared snapshot ceiling still refuses the whole build.
+                let omission = if let table::Error::Syntax(syntax) = &error
+                    && syntax.kind == engine::ErrorKind::DeclarationLimit
+                    && budget.declarations < MAX_INDEX_DECLARATIONS
+                    && budget.declarations.saturating_sub(prior_declarations)
+                        == engine::MAX_DECLARATIONS
+                {
+                    Some(Omission {
+                        path: path.as_bytes().to_vec(),
+                        blob,
+                        source_bytes: bytes.len(),
+                        reason: OmissionReason::DeclarationLimit,
+                        byte_offset: Some(syntax.byte_offset),
+                        limit: Some(engine::MAX_DECLARATIONS),
+                    })
+                } else {
                     Omission::from_table_error(path.as_bytes(), blob, bytes.len(), &error)
-                else {
+                };
+                let Some(omission) = omission else {
                     return Err(Error::Table(error));
                 };
                 // Discard the entire failed file, including earlier declarations.

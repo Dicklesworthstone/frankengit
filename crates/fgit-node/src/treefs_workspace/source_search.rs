@@ -639,6 +639,41 @@ impl<A: GitHashAlgorithm> ObjectSource<A> for SearchSource<'_, '_> {
         self.objects.set(self.objects.get() + 1);
         Ok(body)
     }
+
+    fn verify_oversized_blob_length(
+        &self,
+        id: &fgit_crypto::GitOid<A>,
+        grant: &ReadGrant,
+        maximum_bytes: usize,
+    ) -> Result<usize, ObjectSourceError> {
+        let refused = |reason: &str| ObjectSourceError::Refused {
+            reason: reason.to_owned(),
+        };
+        if !workspace_request_live(self.request) {
+            return Err(refused("search cancelled"));
+        }
+        if self.objects.get() >= READ_OBJECTS || self.bytes.get() >= READ_BYTES {
+            return Err(refused("search object-read budget exceeded"));
+        }
+        let ceiling = maximum_bytes
+            .min(self.max_bytes)
+            .min(READ_BYTES - self.bytes.get());
+        let observed = self
+            .source
+            .verify_oversized_blob_length::<A>(id, grant, ceiling)?;
+        if !workspace_request_live(self.request) {
+            return Err(refused("search cancelled"));
+        }
+        let total = self
+            .bytes
+            .get()
+            .checked_add(observed)
+            .filter(|n| *n <= READ_BYTES)
+            .ok_or_else(|| refused("search object-read byte budget exceeded"))?;
+        self.bytes.set(total);
+        self.objects.set(self.objects.get() + 1);
+        Ok(observed)
+    }
 }
 
 #[cfg(test)]

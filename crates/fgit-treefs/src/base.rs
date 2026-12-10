@@ -98,6 +98,22 @@ pub trait ObjectSource<A: GitHashAlgorithm> {
         kind: GitObjectKind,
         grant: &ReadGrant,
     ) -> Result<Vec<u8>, ObjectSourceError>;
+
+    /// Verifies the canonical byte length of a blob that exceeds buffered read
+    /// ceilings without holding its full body in memory.
+    ///
+    /// Implementations must cryptographically verify every byte of `oid`
+    /// against its native Git blob identity before returning `Ok(length)`.
+    fn verify_oversized_blob_length(
+        &self,
+        _oid: &GitOid<A>,
+        _grant: &ReadGrant,
+        _maximum_bytes: usize,
+    ) -> Result<usize, ObjectSourceError> {
+        Err(ObjectSourceError::Refused {
+            reason: "streaming blob verification unavailable".to_owned(),
+        })
+    }
 }
 
 /// What the base holds at one path.
@@ -352,6 +368,34 @@ impl<A: GitHashAlgorithm> BaseView<A> {
             });
         }
         Ok(bytes)
+    }
+
+    /// Verifies one oversized blob's canonical length without buffering its
+    /// body in memory.
+    ///
+    /// Enforces the same directory-traversal grant restriction as
+    /// [`Self::read_object`]. The source must cryptographically verify every
+    /// byte against `oid` before returning `Ok(length)`.
+    pub fn verify_oversized_blob_length<S: ObjectSource<A>>(
+        &self,
+        source: &S,
+        oid: &GitOid<A>,
+        grant: &ReadGrant,
+        maximum_bytes: usize,
+    ) -> Result<usize, ObjectSourceError> {
+        if matches!(grant.scope(), GrantScope::DirectoryTraversal(_)) {
+            return Err(ObjectSourceError::Refused {
+                reason: "directory traversal does not authorize payload bytes".to_owned(),
+            });
+        }
+        let observed = source.verify_oversized_blob_length(oid, grant, maximum_bytes)?;
+        if observed > maximum_bytes {
+            return Err(ObjectSourceError::TooLarge {
+                observed,
+                limit: maximum_bytes,
+            });
+        }
+        Ok(observed)
     }
 
     /// Refuses a capability minted for a different repository.

@@ -200,4 +200,43 @@ fn authenticated_unknown_omission_tags_still_refuse_and_global_errors_never_skip
     .unwrap();
     assert_eq!(table_limit.reason, OmissionReason::TableBytes);
     assert!(table_limit.validate(format).is_ok());
+
+    let decl_limit = Omission {
+        path: b"many.rs".to_vec(),
+        blob: entry.blob,
+        source_bytes: 32,
+        reason: OmissionReason::DeclarationLimit,
+        byte_offset: Some(24),
+        limit: Some(engine::MAX_DECLARATIONS),
+    };
+    assert!(decl_limit.validate(format).is_ok());
+    let mut encoded = Encoder::new();
+    decl_limit.write(&mut encoded).unwrap();
+    let round_tripped = Omission::read(
+        &mut Decoder::new(&encoded.into_bytes(), decode_limits()),
+        format,
+    )
+    .unwrap();
+    assert_eq!(round_tripped, decl_limit);
+    assert_eq!(round_tripped.reason.as_str(), "declaration_limit");
+    for bad in [
+        Omission {
+            limit: Some(engine::MAX_DECLARATIONS - 1),
+            ..decl_limit.clone()
+        },
+        Omission {
+            limit: None,
+            ..decl_limit.clone()
+        },
+        Omission {
+            byte_offset: None,
+            ..decl_limit.clone()
+        },
+        Omission {
+            byte_offset: Some(33),
+            ..decl_limit
+        },
+    ] {
+        assert!(bad.validate(format).is_err());
+    }
 }

@@ -213,3 +213,95 @@ fn a_file_above_eight_mib_is_omitted_at_default_limits_but_host_limits_still_ref
         node.shutdown().unwrap();
     }
 }
+
+#[test]
+fn streamed_blob_above_buffered_limit_is_verified_and_omitted_while_snapshot_limits_refuse() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let config = root.config(format);
+        let maximum = SearchLimits::default().max_file_bytes;
+        let text = vec![b'x'; maximum + 1];
+        let (node, commit) = fixture_with_text(&root, format, config.clone(), &text);
+        let before = generation(&node);
+        let first = build(&node, None);
+        node.shutdown().unwrap();
+
+        // frankengit-v3wo: mirror a serve-http node whose buffered
+        // max_object_bytes is below the stored blob while the admitted
+        // streamed-blob ceiling covers it (as on asupersync with a 45 MB
+        // .beads/issues.jsonl above the 32 MiB buffered read ceiling).
+        let streamed_config = config
+            .with_max_object_bytes(maximum as u64)
+            .with_git_daemon_receive_blob_limit(maximum * 2)
+            .expect("2x max_file_bytes is a valid receive blob ceiling");
+        let node = reopen(&streamed_config);
+        let q = query(LexicalChannel::Content, &[b"needle"], &[]);
+        let (_, second) = node
+            .runtime()
+            .block_on(node.build_source_index_local_in(
+                &node.outbox_delivery_context(),
+                &reference(),
+                None,
+                Some(commit),
+                Some(first.generation_id),
+                Default::default(),
+            ))
+            .expect("streamed blob above buffered ceiling is verified and omitted");
+        let streamed = search(&node, &q).unwrap();
+        assert_eq!(streamed.generation, second);
+        assert_eq!(streamed.indexed_documents, 4);
+        assert_eq!(streamed.results.hits.len(), 3);
+        assert!(!streamed.coverage_complete);
+        assert_eq!(streamed.omissions.len(), 1);
+        assert_eq!(streamed.omissions[0].path, b"alpha.txt");
+        assert_eq!(streamed.omissions[0].source_bytes, maximum + 1);
+        assert_eq!(
+            streamed.omissions[0].reason,
+            LexicalOmissionReason::FileBytes
+        );
+        assert_eq!(streamed.omissions[0].limit, maximum);
+        assert_eq!(streamed.validate_coverage().unwrap(), maximum + 1);
+
+        let (_, third, stats) = node
+            .runtime()
+            .block_on(node.refresh_source_index_local_in(
+                &node.outbox_delivery_context(),
+                &reference(),
+                None,
+                Some(commit),
+                second.generation_id,
+                Default::default(),
+                Default::default(),
+            ))
+            .expect("incremental refresh retains stream-verified oversized omission");
+        assert_eq!(stats.reused_documents, 4);
+        let refreshed = search(&node, &q).unwrap();
+        assert_eq!(refreshed.generation, third);
+        assert_eq!(refreshed.omissions, streamed.omissions);
+
+        // A snapshot-wide source-byte ceiling still refuses the whole build.
+        let mut called = false;
+        let refused_snapshot = node
+            .runtime()
+            .block_on(node.build_source_index_guarded_local_in(
+                &node.outbox_delivery_context(),
+                &reference(),
+                None,
+                None,
+                Some(third.generation_id),
+                SearchLimits {
+                    max_total_bytes: maximum,
+                    ..Default::default()
+                },
+                &mut |_| {
+                    called = true;
+                    Ok(())
+                },
+            ));
+        assert!(refused_snapshot.is_err());
+        assert!(!called);
+        assert_eq!(search(&node, &q).unwrap().generation, third);
+        assert_eq!(generation(&node), before);
+        node.shutdown().unwrap();
+    }
+}

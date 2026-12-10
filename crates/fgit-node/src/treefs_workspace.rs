@@ -575,6 +575,44 @@ impl NodeTreeSource<'_> {
         }
         Ok(body)
     }
+
+    fn verify_oversized_blob_length<A: GitHashAlgorithm>(
+        &self,
+        oid: &GitOid<A>,
+        grant: &ReadGrant,
+        maximum_bytes: usize,
+    ) -> Result<usize, ObjectSourceError> {
+        if grant.workspace_id() != self.workspace {
+            return Err(refused("workspace grant mismatch"));
+        }
+        let hex: String = oid
+            .digest_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let id = AnyOid::from_hex(self.inner.object_format, &hex)
+            .map_err(|_| refused("object format mismatch"))?;
+        if !self.selected.closure().objects().contains(&id) {
+            return Err(refused("object is outside the authority-selected closure"));
+        }
+        let (actual, length) = self
+            .inner
+            .verify_blob_length_within(&id, maximum_bytes)
+            .map_err(|error| match error {
+                crate::PackWriteError::Pack(crate::PackError::ObjectSizeLimit {
+                    actual,
+                    limit,
+                }) => ObjectSourceError::TooLarge {
+                    observed: actual,
+                    limit,
+                },
+                other => refused(&other.to_string()),
+            })?;
+        if actual != ObjectType::Blob {
+            return Err(refused("object kind mismatch"));
+        }
+        Ok(length)
+    }
 }
 impl<A: GitHashAlgorithm> ObjectSource<A> for NodeTreeSource<'_> {
     fn read_object(
@@ -584,6 +622,15 @@ impl<A: GitHashAlgorithm> ObjectSource<A> for NodeTreeSource<'_> {
         grant: &ReadGrant,
     ) -> Result<Vec<u8>, ObjectSourceError> {
         self.read_object::<A>(oid, kind, grant)
+    }
+
+    fn verify_oversized_blob_length(
+        &self,
+        oid: &GitOid<A>,
+        grant: &ReadGrant,
+        maximum_bytes: usize,
+    ) -> Result<usize, ObjectSourceError> {
+        self.verify_oversized_blob_length::<A>(oid, grant, maximum_bytes)
     }
 }
 fn refused(reason: &str) -> ObjectSourceError {

@@ -19,6 +19,7 @@ pub enum OmissionReason {
     DepthLimit,
     NameLimit,
     TableBytes,
+    DeclarationLimit,
 }
 impl OmissionReason {
     #[must_use]
@@ -33,6 +34,7 @@ impl OmissionReason {
             Self::DepthLimit => "depth_limit",
             Self::NameLimit => "name_limit",
             Self::TableBytes => "table_bytes",
+            Self::DeclarationLimit => "declaration_limit",
         }
     }
     const fn tag(self) -> u8 {
@@ -46,6 +48,7 @@ impl OmissionReason {
             Self::DepthLimit => 7,
             Self::NameLimit => 8,
             Self::TableBytes => 9,
+            Self::DeclarationLimit => 10,
         }
     }
     const fn read(tag: u8) -> Result<Self, Error> {
@@ -59,6 +62,7 @@ impl OmissionReason {
             7 => Self::DepthLimit,
             8 => Self::NameLimit,
             9 => Self::TableBytes,
+            10 => Self::DeclarationLimit,
             _ => return Err(Error::Invalid("omission reason")),
         })
     }
@@ -96,6 +100,13 @@ impl Omission {
             OmissionReason::TableBytes => {
                 self.byte_offset.is_none()
                     && self.limit == Some(MAX_PAYLOAD)
+                    && self.source_bytes <= engine::MAX_FILE_BYTES
+            }
+            OmissionReason::DeclarationLimit => {
+                self.limit == Some(engine::MAX_DECLARATIONS)
+                    && self
+                        .byte_offset
+                        .is_some_and(|offset| offset <= self.source_bytes)
                     && self.source_bytes <= engine::MAX_FILE_BYTES
             }
             _ => {

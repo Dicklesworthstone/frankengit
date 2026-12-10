@@ -352,6 +352,9 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
         if (omission.byte_offset !== null || omission.source_bytes <= omission.limit) fail('invalid_context_symbol_omission');
       } else if (omission.reason === 'table_bytes') {
         if (omission.byte_offset !== null || omission.limit !== 1024 * 1024 || omission.source_bytes > LIMITS.file) fail('invalid_context_symbol_omission');
+      } else if (omission.reason === 'declaration_limit') {
+        if (omission.limit !== 20000 || omission.source_bytes > LIMITS.file) fail('invalid_context_symbol_omission');
+        count(omission.byte_offset, omission.source_bytes);
       } else {
         if (!syntax.includes(omission.reason) || omission.limit !== null || omission.source_bytes > LIMITS.file) fail('invalid_context_symbol_omission');
         count(omission.byte_offset, omission.source_bytes);

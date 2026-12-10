@@ -8,7 +8,9 @@ use super::super::{
 };
 use fgit_crypto::{GitHashAlgorithm, GitObjectKind, NativeObjectIdentity};
 use fgit_graph::lexical::{LexicalOmission, LexicalOmissionReason};
-use fgit_treefs::{BaseEntry, BaseError, BaseView, ObjectSource, TreeCapability, TreePath};
+use fgit_treefs::{
+    BaseEntry, BaseError, BaseView, ObjectSource, ObjectSourceError, TreeCapability, TreePath,
+};
 use fgit_types::{GitHashAlgorithm as Format, GitOid};
 use std::collections::BTreeMap;
 
@@ -118,9 +120,49 @@ impl LocalSearch for InventoryRequest {
             let grant = capability
                 .authorize_read(&path, now)
                 .map_err(SearchError::Capability)?;
-            let body = base
-                .read_object(source, &blob, GitObjectKind::Blob, &grant)
-                .map_err(|error| SearchError::Source(Box::new(error)))?;
+            let body = match base.read_object(source, &blob, GitObjectKind::Blob, &grant) {
+                Ok(body) => body,
+                Err(ObjectSourceError::TooLarge { observed, .. })
+                    if observed > limits.max_file_bytes =>
+                {
+                    let remaining_total = limits
+                        .max_total_bytes
+                        .checked_sub(inventory.source.bytes_read)
+                        .ok_or(SearchError::Budget("index source bytes"))?;
+                    if observed > remaining_total {
+                        return Err(SearchError::Budget("index source bytes"));
+                    }
+                    let verified_len = base
+                        .verify_oversized_blob_length(source, &blob, &grant, remaining_total)
+                        .map_err(|error| SearchError::Source(Box::new(error)))?;
+                    check(cancelled)?;
+                    capability
+                        .charge_fetch(verified_len as u64)
+                        .map_err(SearchError::Capability)?;
+                    inventory.source.bytes_read = inventory
+                        .source
+                        .bytes_read
+                        .checked_add(verified_len)
+                        .filter(|n| *n <= limits.max_total_bytes)
+                        .ok_or(SearchError::Budget("index source bytes"))?;
+                    inventory.source.files_read += 1;
+                    if verified_len <= limits.max_file_bytes {
+                        return Err(SearchError::Source(Box::new(ObjectSourceError::TooLarge {
+                            observed: verified_len,
+                            limit: limits.max_file_bytes,
+                        })));
+                    }
+                    inventory.omissions.push(LexicalOmission {
+                        path: path.as_bytes().to_vec(),
+                        blob: native::<A>(&blob)?,
+                        source_bytes: verified_len,
+                        reason: LexicalOmissionReason::FileBytes,
+                        limit: limits.max_file_bytes,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(SearchError::Source(Box::new(error))),
+            };
             check(cancelled)?;
             capability
                 .charge_fetch(body.len() as u64)

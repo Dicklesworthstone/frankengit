@@ -7,8 +7,8 @@ use super::super::super::{search_error, workspace_request_live};
 use super::super::{index_error, live};
 use super::{
     BTreeMap, BaseView, Discovery, Format, GitHashAlgorithm, GitObjectKind, GitOid, LocalSearch,
-    ObjectSource, SearchCompletion, SearchError, SearchLimits, SourceQuery, SourceSearchReport,
-    TreeCapability, check, discover, discover_selected, native,
+    ObjectSource, ObjectSourceError, SearchCompletion, SearchError, SearchLimits, SourceQuery,
+    SourceSearchReport, TreeCapability, check, discover, discover_selected, native,
 };
 use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_crypto::{Sha1, Sha256};
@@ -166,22 +166,58 @@ impl LocalSearch for Request<'_> {
             {
                 (None, length)
             } else {
-                let body = base
-                    .read_object(source, &oid, GitObjectKind::Blob, &grant)
-                    .map_err(|error| SearchError::Source(Box::new(error)))?;
-                check(cancelled)?;
-                capability
-                    .charge_fetch(body.len() as u64)
-                    .map_err(SearchError::Capability)?;
-                result.source.files_read += 1;
-                result.source.bytes_read = result
-                    .source
-                    .bytes_read
-                    .checked_add(body.len())
-                    .filter(|n| *n <= limits.max_total_bytes)
-                    .ok_or(SearchError::Budget("index source bytes"))?;
-                let length = body.len();
-                (Some(body), length)
+                match base.read_object(source, &oid, GitObjectKind::Blob, &grant) {
+                    Ok(body) => {
+                        check(cancelled)?;
+                        capability
+                            .charge_fetch(body.len() as u64)
+                            .map_err(SearchError::Capability)?;
+                        result.source.files_read += 1;
+                        result.source.bytes_read = result
+                            .source
+                            .bytes_read
+                            .checked_add(body.len())
+                            .filter(|n| *n <= limits.max_total_bytes)
+                            .ok_or(SearchError::Budget("index source bytes"))?;
+                        let length = body.len();
+                        (Some(body), length)
+                    }
+                    Err(ObjectSourceError::TooLarge { observed, .. })
+                        if observed > limits.max_file_bytes =>
+                    {
+                        let remaining_total = limits
+                            .max_total_bytes
+                            .checked_sub(corpus_bytes.max(result.source.bytes_read))
+                            .ok_or(SearchError::Budget("index source bytes"))?;
+                        if observed > remaining_total {
+                            return Err(SearchError::Budget("index source bytes"));
+                        }
+                        let verified_len = base
+                            .verify_oversized_blob_length(source, &oid, &grant, remaining_total)
+                            .map_err(|error| SearchError::Source(Box::new(error)))?;
+                        check(cancelled)?;
+                        capability
+                            .charge_fetch(verified_len as u64)
+                            .map_err(SearchError::Capability)?;
+                        result.source.files_read += 1;
+                        result.source.bytes_read = result
+                            .source
+                            .bytes_read
+                            .checked_add(verified_len)
+                            .filter(|n| *n <= limits.max_total_bytes)
+                            .ok_or(SearchError::Budget("index source bytes"))?;
+                        if verified_len <= limits.max_file_bytes {
+                            return Err(SearchError::Source(Box::new(
+                                ObjectSourceError::TooLarge {
+                                    observed: verified_len,
+                                    limit: limits.max_file_bytes,
+                                },
+                            )));
+                        }
+                        (None, verified_len)
+                    }
+                    Err(error) => return Err(SearchError::Source(Box::new(error))),
+                }
             };
             // Source-size ceilings include reused rows, even though fetch
             // counters and capability fetch charges include only actual I/O.
