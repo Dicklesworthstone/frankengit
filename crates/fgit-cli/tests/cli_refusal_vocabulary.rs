@@ -537,6 +537,13 @@ fn every_cli_refusal_variant() -> Vec<(&'static str, CliRefusal, Cause)> {
             Cause::Causeless,
         ),
         (
+            // A rejected operator value; nothing underneath failed, like
+            // InvalidServeLimit. Added by 9f32eaa55 without a corpus entry.
+            "InvalidPackCompression",
+            CliRefusal::InvalidPackCompression("zstd".to_owned()),
+            Cause::Causeless,
+        ),
+        (
             "ExportMaterialization",
             CliRefusal::ExportMaterialization(Box::new(NodePackMaterializationRefusal::Admission(
                 Box::new(AdmissionMaterializationRefusal::HeadAbsent),
