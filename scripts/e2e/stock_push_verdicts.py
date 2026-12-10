@@ -122,7 +122,12 @@ def campaign(fg: str, git: str, transport: str, root: Path, env: dict[str, str])
         stop.touch()
         process.wait(timeout=120)
         facts["server_drained_exit"] = process.returncode
-        facts["server_log"] = err.read_text()[-2000:]
+        full_log = err.read_text()
+        facts["server_log"] = full_log[-2000:]
+        if transport == "http":
+            facts["server_log_reports_per_ref_refusal"] = (
+                "refused every command per ref" in full_log
+            )
     finally:
         if process.poll() is None:
             process.kill()
@@ -144,8 +149,6 @@ def main() -> int:
                          "git": checked([options.git, "--version"], env)}
         for transport in ("http", "git"):
             summary.update(campaign(fg, options.git, transport, root, env))
-        summary["http_server_log_reports_per_ref_refusal"] = (
-            "refused every command per ref" in summary["http_server_log"])
     except BaseException:
         print(json.dumps({"type": "stock_push_verdicts_failed", "artifacts": str(root)}),
               flush=True)
