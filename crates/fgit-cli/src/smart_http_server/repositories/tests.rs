@@ -692,3 +692,122 @@ fn route_lfs_custody_is_required_before_readiness_and_grants_no_transfer_endpoin
     node.shutdown().unwrap();
     assert_eq!(fs::read_dir(row.lfs.unwrap()).unwrap().count(), 0);
 }
+
+#[test]
+fn reload_file_option_parses_refuses_stop_collision_and_redivides_cache_budgets() {
+    let args = arguments(&[
+        "--continuous",
+        "--stop-file",
+        "/run/frankengit/http.stop",
+        "--reload-file",
+        "/run/frankengit/http.reload",
+        "--pack-cache-mib",
+        "64",
+        "--received-pack-cache-mib",
+        "32",
+    ]);
+    let options = parse(&args).unwrap();
+    assert_eq!(
+        options.reload.as_deref(),
+        Some(Path::new("/run/frankengit/http.reload"))
+    );
+
+    // Same path for --stop-file and --reload-file must be refused.
+    let colliding = arguments(&[
+        "--continuous",
+        "--stop-file",
+        "/run/frankengit/same.ctl",
+        "--reload-file",
+        "/run/frankengit/same.ctl",
+    ]);
+    assert!(parse(&colliding).is_err());
+
+    // Cache budgets redivide across active route count.
+    let row = record();
+    let one = configuration(&row, &options, 1).unwrap();
+    let two = configuration(&row, &options, 2).unwrap();
+    let four = configuration(&row, &options, 4).unwrap();
+    assert_eq!(one.pack_cache_bytes(), 64 * 1024 * 1024);
+    assert_eq!(two.pack_cache_bytes(), 32 * 1024 * 1024);
+    assert_eq!(four.pack_cache_bytes(), 16 * 1024 * 1024);
+    assert_eq!(one.received_pack_cache_bytes(), 32 * 1024 * 1024);
+    assert_eq!(two.received_pack_cache_bytes(), 16 * 1024 * 1024);
+    assert_eq!(four.received_pack_cache_bytes(), 8 * 1024 * 1024);
+}
+
+#[test]
+fn prepare_reload_catalog_reuses_full_validator_and_classifies_failures_without_paths() {
+    let (scratch_a, row_a) = repository(GitHashAlgorithm::Sha1);
+    let mut row_b = record();
+    row_b.route = "/team/second.git".into();
+    row_b.tenant = TenantId::from_bytes([0x55; 16]);
+    row_b.root = scratch_a.0.join("repo-b");
+    row_b.credentials = scratch_a.0.join("second.credentials");
+    let (node_b, _) = OneNode::init(
+        NodeConfig::new(row_b.root.clone(), row_b.tenant, row_b.repository)
+            .with_object_format(GitHashAlgorithm::Sha256)
+            .with_worker_threads(2),
+    )
+    .unwrap();
+    row_b.incarnation = node_b.repository_incarnation_id();
+    node_b.shutdown().unwrap();
+    private_write(&row_b.credentials, &credentials(&row_b));
+
+    let table_path = scratch_a.0.join("catalog.table");
+    let format_row = |r: &Record| {
+        format!(
+            "{} {} {} {} {} {} read-only -",
+            r.route,
+            r.root.display(),
+            r.tenant,
+            r.repository,
+            r.incarnation,
+            r.credentials.display()
+        )
+    };
+    private_write(
+        &table_path,
+        table(&[format_row(&row_a), format_row(&row_b)]).as_slice(),
+    );
+    let table_str = table_path.to_string_lossy().into_owned();
+    let args: Vec<String> = vec![
+        "127.0.0.1:0".into(),
+        "--trusted-local".into(),
+        "--repositories-file".into(),
+        table_str,
+    ];
+    let options = parse(&args).unwrap();
+    let valid_routes = prepare_reload_catalog(&options).unwrap();
+    assert_eq!(valid_routes.len(), 2);
+
+    // Duplicate route fails closed with DuplicateRoute.
+    let mut dup_row = row_b.clone();
+    dup_row.route = row_a.route.clone();
+    fs::write(
+        &table_path,
+        table(&[format_row(&row_a), format_row(&dup_row)]),
+    )
+    .unwrap();
+    assert_eq!(
+        prepare_reload_catalog(&options).unwrap_err(),
+        CatalogReloadFailure::DuplicateRoute
+    );
+
+    // Stale incarnation fails closed with RoutePreparationFailed.
+    let mut stale_row = row_a.clone();
+    let mut bytes = *stale_row.incarnation.as_bytes();
+    bytes[0] ^= 0xff;
+    stale_row.incarnation = RepositoryIncarnationId::from_bytes(bytes);
+    fs::write(&table_path, table(&[format_row(&stale_row)])).unwrap();
+    assert_eq!(
+        prepare_reload_catalog(&options).unwrap_err(),
+        CatalogReloadFailure::RoutePreparationFailed
+    );
+
+    // Malformed syntax fails closed with InvalidTableSyntax.
+    fs::write(&table_path, b"not-a-valid-header\n").unwrap();
+    assert_eq!(
+        prepare_reload_catalog(&options).unwrap_err(),
+        CatalogReloadFailure::InvalidTableSyntax
+    );
+}

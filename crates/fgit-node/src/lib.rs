@@ -224,7 +224,7 @@ pub use smart_http::{
     HttpTrustedOrigin, HttpTrustedOriginRefusal, NodeSmartHttpDiscovery, NodeSmartHttpRefusal,
     NodeSmartHttpUploadReceipt,
 };
-pub use termination::TerminationSignals;
+pub use termination::{ReloadSignals, TerminationSignals};
 mod aggregate_history;
 mod ancestry_metadata;
 pub use ancestry_metadata::persistent as graph_ancestry;

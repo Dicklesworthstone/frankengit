@@ -102,7 +102,8 @@ fg serve-http 127.0.0.1:8080 \
   --trusted-local --repositories-file /etc/frankengit/http-repositories \
   --allow-receive --allow-issues --allow-outcomes --allow-pulls --allow-source \
   --max-in-flight 8 \
-  --continuous --stop-file /run/frankengit/http.stop
+  --continuous --stop-file /run/frankengit/http.stop \
+  --reload-file /run/frankengit/http.reload
 ```
 
 The first example repository has URL
@@ -258,8 +259,60 @@ retarget an existing route. Storage parents, catalogs and credential files remai
 operator-controlled inputs; this is not protection against a privileged host
 operator replacing all authority inputs.
 
-Catalog routes and deployment ceilings are fixed until controlled restart.
-Changing a credential table does not change the route or its incarnation.
+## Live catalog reload
+
+Catalog membership and per-route service ceilings can be updated without
+restarting the listener or draining unaffected routes. Atomically replace the
+private file passed to `--repositories-file`, then trigger a reload through
+either of two service-lifetime controls:
+
+- **`--reload-file <absent-path>`:** an operator-owned control file that must
+  be absent at startup and distinct from `--stop-file`. `fg` never creates,
+  removes, or modifies this file. Creating the regular file (or updating or
+  atomically replacing it to a new file metadata stamp) triggers one reload;
+  removing and recreating it triggers a subsequent reload.
+- **`SIGHUP` (Unix):** sending `SIGHUP` to the `fg serve-http` process triggers
+  a reload of the startup `--repositories-file` path.
+
+Every reload follows a strict validate-before-swap discipline:
+
+1. **Complete pre-swap validation:** the replacement table is read and validated
+   with the exact startup rules (v1 header, every row, 1..64 routes, disjoint
+   canonical roots, expected incarnations, live credential tables, required LFS
+   roots, duplicate routes, duplicate `(tenant, repository, incarnation)`
+   triples). Every added or kept route is opened and incarnation-authenticated
+   before it can become visible.
+2. **Fail-closed refusal:** any error refuses the entire reload, leaves the
+   currently active catalog serving unchanged, and emits a non-disclosing
+   `catalog_reload_refused` JSON event (`schema_version: 1`, `reload_generation`,
+   `routes_before`, `in_flight`, closed `cause`, `elapsed_ms`) on `stderr` with
+   no route paths, filesystem paths, or identities.
+3. **Atomic swap and budget redivision:** once validated, the listener swaps in
+   the new catalog atomically for subsequent requests. Per-route pack, received-
+   pack, ancestry metadata, and idle node retention budgets are redivided across
+   the new route count while the global `--max-in-flight` ceiling remains
+   unchanged. A `catalog_reloaded` JSON event (`schema_version: 1`,
+   `reload_generation`, `routes_before`, `routes_after`, `routes`, `added`,
+   `removed`, `in_flight`, `elapsed_ms`) is emitted on `stderr` with no paths
+   or identities.
+4. **In-flight preservation and removed-route drain:** requests already
+   dispatched keep their captured route entry, node configuration, and
+   incarnation until completion. New requests to a removed route receive the
+   exact same response as an unconfigured path (creating no existence oracle).
+   Once every in-flight request referencing a retired catalog generation
+   finishes, that generation's node pools close immediately. An accepted push
+   on a removed route may still commit while draining, and its outcome remains
+   recoverable through `fg outcome`.
+5. **Incarnation replacement safety:** removing a path and re-adding it (or
+   replacing it in place) with a different repository or incarnation counts as
+   both removed and added, allocates a fresh node pool bound to the new
+   incarnation, and never serves through the old node.
+6. **Serialization and shutdown precedence:** reloads run strictly serialized on
+   the accept loop, and any reload arriving during shutdown is refused with
+   `cause: "shutting_down"`.
+
+Changing a route's credential table still takes effect per request without
+triggering a catalog reload.
 
 ## Resource and shutdown behavior
 
@@ -304,6 +357,5 @@ completed verification gate or a pinned upstream Git differential qualification.
 Discovery tests cover full credential-file checks, cross-tenant and incarnation
 isolation, live rotation and revocation, exact root routing, complete failures,
 bounded responses, read quota separation, public static shells, and browser
-disconnect/deadline races. Canonical account/team lifecycle, discovering routes
-outside the configured catalog, dynamic catalog reload and multi-repository
-workflow/index controllers remain separate work.
+disconnect/deadline races. Canonical account/team lifecycle, discovering routes outside the configured
+catalog, and multi-repository workflow/index controllers remain separate work.

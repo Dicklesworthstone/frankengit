@@ -21,6 +21,70 @@ use std::task::{Context, Poll, Waker};
 
 use asupersync::signal::{Signal, sigint, sigterm};
 
+/// Process-wide SIGHUP handler on Unix, polled as edge-triggered reload requests.
+///
+/// Unlike [`TerminationSignals`], reload requests do not latch forever: draining
+/// pending deliveries lets a long-lived listener process multiple catalog reloads
+/// across its lifetime. A library entry point never installs this handler; the
+/// executable chooses whether to arm it before readiness.
+pub struct ReloadSignals {
+    #[cfg(unix)]
+    hangup: RefCell<Signal>,
+}
+
+impl std::fmt::Debug for ReloadSignals {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReloadSignals")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReloadSignals {
+    /// Installs the SIGHUP reload handler on Unix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the platform does not support SIGHUP or signal
+    /// registration fails.
+    pub fn install() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                hangup: RefCell::new(asupersync::signal::sighup()?),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SIGHUP reload signal is only supported on Unix",
+            ))
+        }
+    }
+
+    /// Returns `true` if one or more SIGHUP deliveries arrived since the last
+    /// poll, coalescing queued signals into one reload trigger. Never blocks.
+    pub fn take_requested(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let mut seen = false;
+            for _ in 0..64 {
+                if delivered(&self.hangup) {
+                    seen = true;
+                } else {
+                    break;
+                }
+            }
+            seen
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// Process-wide SIGTERM and SIGINT handlers, read as one latched stop request.
 pub struct TerminationSignals {
     terminate: RefCell<Signal>,

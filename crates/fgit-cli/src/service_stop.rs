@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fgit_node::TerminationSignals;
+use fgit_node::{ReloadSignals, TerminationSignals};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -134,6 +134,167 @@ impl<'a> StopControl<'a> {
             return Ok(true);
         }
         self.file.should_stop()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(unix))]
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    }
+}
+
+/// Operator-owned reload trigger file for catalog-mode `fg serve-http`.
+///
+/// Must be absent at startup, like [`StopFile`]. Never reads file contents,
+/// creates, removes, or rewrites the file. Creating the regular file (or
+/// updating/atomically replacing it to a new metadata stamp) triggers one
+/// reload; removing and recreating it triggers another. Non-regular entries or
+/// parent directory replacement fail closed.
+pub(crate) struct ReloadFile {
+    path: PathBuf,
+    parent: PathBuf,
+    parent_metadata: fs::Metadata,
+    last_poll: Cell<Option<Instant>>,
+    seen: Cell<Option<FileStamp>>,
+}
+
+impl ReloadFile {
+    /// Refuse a pre-existing reload entry BEFORE opening repositories or binding.
+    pub(crate) fn arm(path: &Path) -> io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service reload path needs a file name",
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = fs::canonicalize(parent)?;
+        let parent_metadata = fs::symlink_metadata(&parent)?;
+        if !parent_metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service reload parent is not a directory",
+            ));
+        }
+        let control = Self {
+            path: parent.join(name),
+            parent,
+            parent_metadata,
+            last_poll: Cell::new(None),
+            seen: Cell::new(None),
+        };
+        if control.inspect()?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "service reload file already exists",
+            ));
+        }
+        Ok(control)
+    }
+
+    pub(crate) fn canonical_path(&self) -> &Path {
+        &self.path
+    }
+
+    fn inspect(&self) -> io::Result<Option<FileStamp>> {
+        let parent = fs::symlink_metadata(&self.parent)?;
+        if !parent.is_dir() || !same_directory(&parent, &self.parent_metadata) {
+            return Err(io::Error::other("service reload directory changed"));
+        }
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(file_stamp(&metadata))),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service reload entry must be a regular file, not a link or special file",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn take_reload_request(&self) -> io::Result<bool> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&self, now: Instant) -> io::Result<bool> {
+        if self
+            .last_poll
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < POLL_INTERVAL)
+        {
+            return Ok(false);
+        }
+        self.last_poll.set(Some(now));
+        let current = self.inspect()?;
+        let previous = self.seen.replace(current);
+        Ok(match (previous, current) {
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => old != new,
+            (_, None) => false,
+        })
+    }
+}
+
+/// Combines optional `--reload-file` observation and Unix SIGHUP handling.
+pub(crate) struct ReloadControl<'a> {
+    file: Option<&'a ReloadFile>,
+    signals: Option<ReloadSignals>,
+}
+
+impl<'a> ReloadControl<'a> {
+    pub(crate) fn new(file: Option<&'a ReloadFile>) -> Self {
+        let signals = ReloadSignals::install().ok();
+        Self { file, signals }
+    }
+
+    pub(crate) fn take_reload_request(&self) -> io::Result<bool> {
+        let signal_requested = self
+            .signals
+            .as_ref()
+            .is_some_and(ReloadSignals::take_requested);
+        let file_requested = match self.file {
+            Some(file) => file.take_reload_request()?,
+            None => false,
+        };
+        Ok(signal_requested || file_requested)
     }
 }
 
@@ -337,5 +498,75 @@ mod tests {
         assert!(!control.inspect().unwrap());
         fs::write(parent.join("stop"), b"").unwrap();
         assert!(control.inspect().unwrap());
+    }
+
+    #[test]
+    fn reload_file_refuses_preexisting_triggers_once_per_update_and_rearms_after_removal() {
+        let dir = Directory::new();
+        let path = dir.0.join("reload");
+        fs::write(&path, b"stale").unwrap();
+        assert_eq!(
+            ReloadFile::arm(&path).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::remove_file(&path).unwrap();
+
+        let control = ReloadFile::arm(&path).unwrap();
+        assert_eq!(
+            control.canonical_path().file_name(),
+            Some(std::ffi::OsStr::new("reload"))
+        );
+        let combined = ReloadControl::new(Some(&control));
+        assert!(!combined.take_reload_request().unwrap());
+        let now = Instant::now();
+        assert!(!control.poll_at(now).unwrap());
+
+        // Creating the file triggers one reload; subsequent polls while unchanged do not repeat.
+        fs::write(&path, b"gen1").unwrap();
+        assert!(control.poll_at(now + POLL_INTERVAL).unwrap());
+        assert!(!control.poll_at(now + POLL_INTERVAL * 2).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"gen1");
+
+        // Replacing contents (different length/stamp) triggers a second reload.
+        fs::write(&path, b"generation-2").unwrap();
+        assert!(control.poll_at(now + POLL_INTERVAL * 3).unwrap());
+        assert!(!control.poll_at(now + POLL_INTERVAL * 4).unwrap());
+
+        // Removing the file does not trigger, and recreating it triggers again.
+        fs::remove_file(&path).unwrap();
+        assert!(!control.poll_at(now + POLL_INTERVAL * 5).unwrap());
+        fs::write(&path, b"gen3").unwrap();
+        assert!(control.poll_at(now + POLL_INTERVAL * 6).unwrap());
+        assert!(!combined.take_reload_request().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_file_rejects_symlinks_directories_and_replaced_parent() {
+        use std::os::unix::fs::symlink;
+        let dir = Directory::new();
+        let parent = dir.0.join("ctl");
+        let moved = dir.0.join("ctl-old");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("reload");
+        let target = dir.0.join("target");
+        fs::write(&target, b"untouched").unwrap();
+        let control = ReloadFile::arm(&path).unwrap();
+
+        symlink(&target, &path).unwrap();
+        assert!(control.inspect().is_err());
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        assert!(control.inspect().is_err());
+        fs::remove_dir(&path).unwrap();
+
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert_eq!(
+            control.inspect().unwrap_err().to_string(),
+            "service reload directory changed"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
     }
 }

@@ -20,7 +20,120 @@ use super::{
 use crate::node_lanes::NodeLanes;
 use crate::{
     GitDaemonRepositoryPath, GitDaemonServerLimits, GitDaemonServerReceipt, NodeRefusal, OneNode,
+    RepositoryResolutionInput, WriterWaitHistogram,
 };
+
+/// Result of diffing two validated HTTP repository catalogs by `(route, identity)`.
+///
+/// A route whose `(tenant_id, repository_id, incarnation)` changed counts as
+/// both removed and added because the old node pool is retired and never reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CatalogReloadDiff {
+    pub routes_before: usize,
+    pub routes_after: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Closed, non-disclosing refusal cause for a failed live catalog reload.
+///
+/// No variant ever carries a route path, filesystem path, tenant ID,
+/// repository ID, incarnation ID, or credential material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogReloadFailure {
+    ShuttingDown,
+    InvalidReloadControl,
+    ReadTableFailed,
+    InvalidTableSyntax,
+    RouteLimitExceeded,
+    DuplicateRoute,
+    DuplicateIdentity,
+    OverlappingRoots,
+    RoutePreparationFailed,
+    CatalogValidationFailed,
+}
+
+impl CatalogReloadFailure {
+    /// Stable closed string emitted as `cause` on `catalog_reload_refused`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ShuttingDown => "shutting_down",
+            Self::InvalidReloadControl => "invalid_reload_control",
+            Self::ReadTableFailed => "read_table_failed",
+            Self::InvalidTableSyntax => "invalid_table_syntax",
+            Self::RouteLimitExceeded => "route_limit_exceeded",
+            Self::DuplicateRoute => "duplicate_route",
+            Self::DuplicateIdentity => "duplicate_identity",
+            Self::OverlappingRoots => "overlapping_roots",
+            Self::RoutePreparationFailed => "route_preparation_failed",
+            Self::CatalogValidationFailed => "catalog_validation_failed",
+        }
+    }
+}
+
+/// Result of polling an operator-owned catalog reload trigger from the accept loop.
+pub enum CatalogReloadRequest {
+    /// No reload was requested since the previous poll.
+    None,
+    /// A reload was requested and evaluated into either a validated route list
+    /// ready for atomic swap or a closed non-disclosing refusal cause.
+    Requested(Result<Vec<HttpRepositoryRoute>, CatalogReloadFailure>),
+}
+
+/// Computes the exact route/identity diff between two validated route lists.
+#[must_use]
+pub fn diff_catalog_routes(
+    before: &[HttpRepositoryRoute],
+    after: &[HttpRepositoryRoute],
+) -> CatalogReloadDiff {
+    let before_map: BTreeMap<&str, (TenantId, RepositoryId, RepositoryIncarnationId)> = before
+        .iter()
+        .map(|route| (route.path.as_str(), route.identity))
+        .collect();
+    let after_map: BTreeMap<&str, (TenantId, RepositoryId, RepositoryIncarnationId)> = after
+        .iter()
+        .map(|route| (route.path.as_str(), route.identity))
+        .collect();
+    diff_identity_maps(&before_map, &after_map)
+}
+
+fn diff_identity_maps<K: Ord, V: Eq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> CatalogReloadDiff {
+    let mut added = 0_usize;
+    let mut removed = 0_usize;
+    for (path, identity) in before {
+        if after.get(path) != Some(identity) {
+            removed += 1;
+        }
+    }
+    for (path, identity) in after {
+        if before.get(path) != Some(identity) {
+            added += 1;
+        }
+    }
+    CatalogReloadDiff {
+        routes_before: before.len(),
+        routes_after: after.len(),
+        added,
+        removed,
+    }
+}
+
+/// Computes the per-route idle node retention share for a validated catalog.
+///
+/// The global `max_in_flight` listener ceiling stays unchanged across reloads;
+/// idle pool retention is redivided across the active route count.
+#[must_use]
+pub const fn idle_retention_per_route(max_in_flight: usize, route_count: usize) -> usize {
+    if route_count == 0 {
+        0
+    } else {
+        max_in_flight / route_count
+    }
+}
 
 /// A finite catalog shares the listener's separate global concurrency bound.
 pub const MAX_HTTP_REPOSITORY_ROUTES: usize = 64;
@@ -223,12 +336,12 @@ impl Profiles {
         Self::Single(profile)
     }
 
-    fn routed(
+    pub(super) fn routed(
         routes: Vec<HttpRepositoryRoute>,
         max_in_flight: usize,
     ) -> Result<Self, NodeSmartHttpRefusal> {
         HttpRepositoryRoute::validate_catalog(&routes)?;
-        let idle_capacity = max_in_flight / routes.len();
+        let idle_capacity = idle_retention_per_route(max_in_flight, routes.len());
         let mut ingress = routes[0].profile.http;
         let mut selected = BTreeMap::new();
         for route in routes {
@@ -248,6 +361,80 @@ impl Profiles {
             routes: selected,
             ingress,
         })
+    }
+
+    pub(super) fn route_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Routed { routes, .. } => routes.len(),
+        }
+    }
+
+    pub(super) fn attach_wait_histogram(&self, histogram: Arc<WriterWaitHistogram>) {
+        match self {
+            Self::Single(profile) => profile.writers.attach_wait_histogram(histogram),
+            Self::Routed { routes, .. } => {
+                for profile in routes.values() {
+                    profile
+                        .writers
+                        .attach_wait_histogram(Arc::clone(&histogram));
+                }
+            }
+        }
+    }
+
+    pub(super) fn storage_roots(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Single(profile) => vec![profile.config.storage_root.clone()],
+            Self::Routed { routes, .. } => routes
+                .values()
+                .map(|profile| profile.config.storage_root.clone())
+                .collect(),
+        }
+    }
+
+    pub(super) fn diff_against(&self, next: &Self) -> CatalogReloadDiff {
+        let extract = |profiles: &Self| -> BTreeMap<
+            String,
+            (TenantId, RepositoryId, Option<RepositoryIncarnationId>),
+        > {
+            match profiles {
+                Self::Single(profile) => {
+                    let mut map = BTreeMap::new();
+                    map.insert(
+                        String::from_utf8_lossy(&profile.route).into_owned(),
+                        (
+                            profile.config.tenant_id,
+                            profile.config.repository_id,
+                            profile
+                                .config
+                                .resolution_input
+                                .map(RepositoryResolutionInput::repository_incarnation_id),
+                        ),
+                    );
+                    map
+                }
+                Self::Routed { routes, .. } => routes
+                    .iter()
+                    .map(|(path, profile)| {
+                        (
+                            path.clone(),
+                            (
+                                profile.config.tenant_id,
+                                profile.config.repository_id,
+                                profile
+                                    .config
+                                    .resolution_input
+                                    .map(RepositoryResolutionInput::repository_incarnation_id),
+                            ),
+                        )
+                    })
+                    .collect(),
+            }
+        };
+        let before = extract(self);
+        let after = extract(next);
+        diff_identity_maps(&before, &after)
     }
 
     pub(super) fn first(&self) -> &Profile {
@@ -346,6 +533,58 @@ impl OneNode {
             Profiles::routed(routes, max_in_flight)?,
             lifetime::Acceptance::UntilStopped(should_stop),
             Controllers::default(),
+        )
+    }
+
+    /// Serve an explicit repository catalog on a bounded loopback listener with
+    /// serialized live catalog reload support.
+    pub fn serve_http_repositories_bounded_with_reload(
+        &self,
+        listener: &TcpListener,
+        limits: GitDaemonServerLimits,
+        routes: Vec<HttpRepositoryRoute>,
+        idle_timeout: Duration,
+        poll_reload: &dyn Fn() -> CatalogReloadRequest,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_profiles_lifetime(
+            listener,
+            limits.max_in_flight(),
+            Profiles::routed(routes, limits.max_in_flight())?,
+            lifetime::Acceptance::Bounded {
+                max_sessions: limits.max_sessions(),
+                idle_timeout,
+            },
+            Controllers {
+                reload: Some(poll_reload),
+                ..Controllers::default()
+            },
+        )
+    }
+
+    /// Serve an explicit repository catalog until stop with serialized live
+    /// catalog reload support.
+    ///
+    /// Valid reloads swap atomically for subsequent connections while in-flight
+    /// requests keep their captured route/incarnation until completion, after
+    /// which retired route node pools close. Invalid reloads or reloads during
+    /// shutdown are refused without disturbing the active catalog.
+    pub fn serve_http_repositories_until_stopped_with_reload(
+        &self,
+        listener: &TcpListener,
+        max_in_flight: usize,
+        routes: Vec<HttpRepositoryRoute>,
+        should_stop: &dyn Fn() -> std::io::Result<bool>,
+        poll_reload: &dyn Fn() -> CatalogReloadRequest,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_profiles_lifetime(
+            listener,
+            max_in_flight,
+            Profiles::routed(routes, max_in_flight)?,
+            lifetime::Acceptance::UntilStopped(should_stop),
+            Controllers {
+                reload: Some(poll_reload),
+                ..Controllers::default()
+            },
         )
     }
 }

@@ -343,7 +343,7 @@ fn blocked_storage_sampler_adds_no_latency_or_blocking_to_http_requests() {
 
     let mut sampler = MetricsSampler::start_with_hook(
         Arc::clone(&metrics),
-        vec![root],
+        Arc::new(std::sync::RwLock::new(vec![root])),
         HttpMetricsConfig {
             sample_interval: Duration::from_millis(50),
             ..HttpMetricsConfig::default()

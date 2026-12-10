@@ -35,15 +35,19 @@ mod source;
 mod workflow;
 pub use source::{source_agent_context_json, source_index_json, source_retrieval_json};
 mod routing;
-pub use routing::{HttpRepositoryRoute, HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES};
+pub use routing::{
+    CatalogReloadDiff, CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute,
+    HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES, diff_catalog_routes,
+    idle_retention_per_route,
+};
 mod stock_receive;
 mod upload_liveness;
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use fgit_authority::IdempotencyKey;
@@ -98,6 +102,7 @@ type WorkflowDrainObserver<'a> =
 struct Controllers<'a> {
     maintenance: Option<crate::index_maintenance::MaintenanceGroup>,
     on_ready: Option<&'a dyn Fn() -> io::Result<()>>,
+    reload: Option<&'a dyn Fn() -> routing::CatalogReloadRequest>,
     #[cfg(target_os = "linux")]
     workflow: Option<crate::workflow_watch::WorkflowWatchConfig>,
     #[cfg(target_os = "linux")]
@@ -692,30 +697,18 @@ impl OneNode {
                 "workflow service requires a terminal observation callback",
             ));
         }
-        let profiles = Arc::new(profiles);
+        let mut profiles = Arc::new(profiles);
         let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
-        let mut storage_roots = Vec::new();
-        match profiles.as_ref() {
-            routing::Profiles::Single(profile) => {
-                profile
-                    .writers
-                    .attach_wait_histogram(metrics_registry.writer_wait_histogram());
-                storage_roots.push(profile.config.storage_root.clone());
-            }
-            routing::Profiles::Routed { routes, .. } => {
-                for profile in routes.values() {
-                    profile
-                        .writers
-                        .attach_wait_histogram(metrics_registry.writer_wait_histogram());
-                    storage_roots.push(profile.config.storage_root.clone());
-                }
-            }
-        }
+        profiles.attach_wait_histogram(metrics_registry.writer_wait_histogram());
+        let shared_profiles = Arc::new(RwLock::new(Arc::clone(&profiles)));
+        let shared_roots = Arc::new(RwLock::new(profiles.storage_roots()));
+        let mut retired_profiles: Vec<Arc<routing::Profiles>> = Vec::new();
+        let mut reload_generation: u64 = 0;
         let metrics_config = profiles.first().config.http_metrics().clone();
         let mut metrics_listener = if let Some(listen_addr) = metrics_config.listen_address {
             let started = metrics::MetricsListener::start(
                 listen_addr,
-                Arc::clone(&profiles),
+                Arc::clone(&shared_profiles),
                 Arc::clone(&metrics_registry),
             )
             .map_err(|source| io_error("bind Smart HTTP metrics listener", source))?;
@@ -734,7 +727,7 @@ impl OneNode {
         };
         let mut metrics_sampler = metrics::MetricsSampler::start(
             Arc::clone(&metrics_registry),
-            storage_roots,
+            Arc::clone(&shared_roots),
             metrics_config,
         );
         listener
@@ -830,6 +823,7 @@ impl OneNode {
                     index += 1;
                 }
             }
+            sweep_retired_profiles(&mut retired_profiles);
             // Check lifetime control even while all connection slots are full.
             if maintenance
                 .as_ref()
@@ -854,10 +848,106 @@ impl OneNode {
             // accepted request. The common epilogue joins every child.
             match acceptance.keep_accepting(accepted, pending.len(), last_activity.elapsed()) {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => {
+                    if let Some(poll_reload) = controllers.reload {
+                        let started = Instant::now();
+                        if !matches!(poll_reload(), routing::CatalogReloadRequest::None) {
+                            emit_catalog_reload_refused(
+                                reload_generation,
+                                profiles.route_count(),
+                                pending.len(),
+                                routing::CatalogReloadFailure::ShuttingDown,
+                                started.elapsed(),
+                            );
+                        }
+                    }
+                    break;
+                }
                 Err(error) => {
                     failure = Some(io_error("poll HTTP service stop", error));
                     break;
+                }
+            }
+            // Reloads run strictly serialized on the single accept-loop thread.
+            if let Some(poll_reload) = controllers.reload {
+                let reload_started = Instant::now();
+                match poll_reload() {
+                    routing::CatalogReloadRequest::None => {}
+                    routing::CatalogReloadRequest::Requested(Ok(new_routes)) => {
+                        match acceptance.keep_accepting(
+                            accepted,
+                            pending.len(),
+                            last_activity.elapsed(),
+                        ) {
+                            Ok(false) => {
+                                emit_catalog_reload_refused(
+                                    reload_generation,
+                                    profiles.route_count(),
+                                    pending.len(),
+                                    routing::CatalogReloadFailure::ShuttingDown,
+                                    reload_started.elapsed(),
+                                );
+                                break;
+                            }
+                            Err(error) => {
+                                emit_catalog_reload_refused(
+                                    reload_generation,
+                                    profiles.route_count(),
+                                    pending.len(),
+                                    routing::CatalogReloadFailure::ShuttingDown,
+                                    reload_started.elapsed(),
+                                );
+                                failure = Some(io_error("poll HTTP service stop", error));
+                                break;
+                            }
+                            Ok(true) => {}
+                        }
+                        match routing::Profiles::routed(new_routes, max_in_flight) {
+                            Ok(new_profiles_val) => {
+                                new_profiles_val.attach_wait_histogram(
+                                    metrics_registry.writer_wait_histogram(),
+                                );
+                                let new_roots = new_profiles_val.storage_roots();
+                                let diff = profiles.diff_against(&new_profiles_val);
+                                let new_arc = Arc::new(new_profiles_val);
+                                let old_arc =
+                                    std::mem::replace(&mut profiles, Arc::clone(&new_arc));
+                                *shared_profiles
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new_arc;
+                                *shared_roots
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new_roots;
+                                retired_profiles.push(old_arc);
+                                sweep_retired_profiles(&mut retired_profiles);
+                                reload_generation = reload_generation.saturating_add(1);
+                                emit_catalog_reloaded(
+                                    reload_generation,
+                                    diff,
+                                    pending.len(),
+                                    reload_started.elapsed(),
+                                );
+                            }
+                            Err(_) => {
+                                emit_catalog_reload_refused(
+                                    reload_generation,
+                                    profiles.route_count(),
+                                    pending.len(),
+                                    routing::CatalogReloadFailure::CatalogValidationFailed,
+                                    reload_started.elapsed(),
+                                );
+                            }
+                        }
+                    }
+                    routing::CatalogReloadRequest::Requested(Err(cause)) => {
+                        emit_catalog_reload_refused(
+                            reload_generation,
+                            profiles.route_count(),
+                            pending.len(),
+                            cause,
+                            reload_started.elapsed(),
+                        );
+                    }
                 }
             }
             if pending.len() >= max_in_flight {
@@ -932,6 +1022,8 @@ impl OneNode {
             listener.stop_and_join();
         }
         metrics_sampler.stop_and_join();
+        drop(shared_profiles);
+        drop(shared_roots);
         #[cfg(target_os = "linux")]
         if let (Some(worker), Some(observe)) = (workflow, on_workflow_drained)
             && let Err(error) = worker.finish(observe)
@@ -954,6 +1046,17 @@ impl OneNode {
                 ),
                 None => error,
             });
+        }
+        for retired in retired_profiles.drain(..) {
+            if let Err(error) = retired.close() {
+                log_cleanup(&error);
+                failure.get_or_insert_with(|| {
+                    io_error(
+                        "close retired Smart HTTP repository nodes",
+                        io::Error::other(error.to_string()),
+                    )
+                });
+            }
         }
         if let Err(error) = profiles.close() {
             log_cleanup(&error);
@@ -990,6 +1093,47 @@ impl OneNode {
             refused_sessions,
         })
     }
+}
+
+fn sweep_retired_profiles(retired: &mut Vec<Arc<routing::Profiles>>) {
+    let mut index = 0;
+    while index < retired.len() {
+        if Arc::strong_count(&retired[index]) == 1 {
+            let old = retired.swap_remove(index);
+            if let Err(error) = old.close() {
+                log_cleanup(&error);
+            }
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn emit_catalog_reloaded(
+    reload_generation: u64,
+    diff: routing::CatalogReloadDiff,
+    in_flight: usize,
+    elapsed: Duration,
+) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    eprintln!(
+        "{{\"type\":\"catalog_reloaded\",\"schema_version\":1,\"reload_generation\":{reload_generation},\"routes_before\":{},\"routes_after\":{},\"routes\":{},\"added\":{},\"removed\":{},\"in_flight\":{in_flight},\"elapsed_ms\":{elapsed_ms}}}",
+        diff.routes_before, diff.routes_after, diff.routes_after, diff.added, diff.removed,
+    );
+}
+
+fn emit_catalog_reload_refused(
+    reload_generation: u64,
+    routes_before: usize,
+    in_flight: usize,
+    cause: routing::CatalogReloadFailure,
+    elapsed: Duration,
+) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    eprintln!(
+        "{{\"type\":\"catalog_reload_refused\",\"schema_version\":1,\"reload_generation\":{reload_generation},\"routes_before\":{routes_before},\"in_flight\":{in_flight},\"cause\":\"{}\",\"elapsed_ms\":{elapsed_ms}}}",
+        cause.as_str(),
+    );
 }
 
 fn credential_error(error: CredentialFailure) -> NodeSmartHttpRefusal {

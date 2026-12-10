@@ -268,6 +268,67 @@ pub(crate) fn apply_upload_pack_features(
         .with_upload_pack_object_info(flags.contains_key("--enable-object-info"))
 }
 
+/// Validates an `--entitlement-file` path for single-repository and catalog HTTP modes.
+pub(crate) fn validate_entitlement_file_path(value: &str) -> Result<std::path::PathBuf, String> {
+    if value.is_empty() || value.len() > 4096 || value.as_bytes().contains(&0) {
+        return Err(
+            "--entitlement-file must be a non-empty, non-NUL path of at most 4096 bytes".into(),
+        );
+    }
+    Ok(std::path::PathBuf::from(value))
+}
+
+/// Parses optional Prometheus `/metrics` listener and off-path sampler flags
+/// shared by single-repository and catalog HTTP modes.
+pub(crate) fn parse_http_metrics_config(
+    flags: &BTreeMap<&str, &str>,
+) -> Result<Option<fgit_node::HttpMetricsConfig>, String> {
+    let listen_address = if let Some(raw) = flags.get("--metrics-address") {
+        let addr = raw
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| "--metrics-address requires a numeric IP:port loopback address")?;
+        if !addr.ip().is_loopback() {
+            return Err("serve-http refuses non-loopback metrics listeners".into());
+        }
+        Some(addr)
+    } else {
+        None
+    };
+    let import_receipts_dir = if let Some(raw) = flags.get("--import-receipts-dir") {
+        if raw.is_empty() || raw.len() > 4096 || raw.as_bytes().contains(&0) {
+            return Err(
+                "--import-receipts-dir must be a non-empty, non-NUL path of at most 4096 bytes"
+                    .into(),
+            );
+        }
+        Some(std::path::PathBuf::from(raw))
+    } else {
+        None
+    };
+    let backup_receipt_path = if let Some(raw) = flags.get("--backup-receipt-file") {
+        if raw.is_empty() || raw.len() > 4096 || raw.as_bytes().contains(&0) {
+            return Err(
+                "--backup-receipt-file must be a non-empty, non-NUL path of at most 4096 bytes"
+                    .into(),
+            );
+        }
+        Some(std::path::PathBuf::from(raw))
+    } else {
+        None
+    };
+    if listen_address.is_none() && import_receipts_dir.is_none() && backup_receipt_path.is_none() {
+        return Ok(None);
+    }
+    let bound_address = listen_address.map(|_| std::sync::Arc::new(std::sync::Mutex::new(None)));
+    Ok(Some(fgit_node::HttpMetricsConfig {
+        listen_address,
+        import_receipts_dir,
+        backup_receipt_path,
+        bound_address,
+        ..fgit_node::HttpMetricsConfig::default()
+    }))
+}
+
 /// Apply [`SESSION_AND_ENVELOPE_FLAGS`] to a node configuration.
 pub(crate) fn apply_session_and_envelope_flags(
     mut configuration: NodeConfig,

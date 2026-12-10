@@ -290,6 +290,7 @@ impl OneNode {
                 workflow: Some(workflow),
                 on_workflow_drained: Some(on_workflow_drained),
                 on_ready: Some(on_ready),
+                reload: None,
             },
         )
     }
@@ -365,6 +366,7 @@ impl OneNode {
                 workflow: Some(workflow),
                 on_workflow_drained: Some(on_workflow_drained),
                 on_ready: Some(on_ready),
+                reload: None,
             },
         )
     }

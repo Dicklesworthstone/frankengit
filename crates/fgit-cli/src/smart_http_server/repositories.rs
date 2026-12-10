@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fgit_node::smart_http::server::{
-    HttpRepositoryRoute, HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES,
+    CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute, HttpRepositoryServices,
+    MAX_HTTP_REPOSITORY_ROUTES,
 };
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
@@ -29,6 +30,7 @@ pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-address>
   [--idle-timeout-secs <1..86400>] [--session-timeout-secs <1..3600>]
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--processing-timeout-secs <1..3600>] [--continuous --stop-file <absent-path>]
+  [--reload-file <absent-path>]
   [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>]
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--enable-ref-in-want] [--enable-object-info]
@@ -43,7 +45,8 @@ receive,issues,outcomes,pulls,source. Every selected service also requires its
 --allow-* listener flag and the requesting token's independent credential scope.
 No service implies another. Git reads always require the selected route's read
 credential. At most 64 disjoint existing repositories are accepted. Catalog
-paths are exact, fixed until restart, and never filesystem lookup paths. Live
+paths are exact and never filesystem lookup paths; trigger live catalog reload
+via --reload-file or SIGHUP (Unix) without restarting the listener. Live
 credential tables reload at each request. The last field enables receive LFS
 payload custody only; it grants no LFS transfer endpoint or credential scope.
 No global credential, principal, incarnation, LFS, artifact, index or workflow
@@ -70,6 +73,7 @@ struct Options<'a> {
     limits: GitDaemonServerLimits,
     idle_timeout: Duration,
     stop: Option<PathBuf>,
+    reload: Option<PathBuf>,
     flags: BTreeMap<&'a str, &'a str>,
 }
 
@@ -277,6 +281,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--import-receipts-dir"
                     | "--backup-receipt-file"
                     | "--stop-file"
+                    | "--reload-file"
             )
         {
             return Err(format!(
@@ -322,6 +327,12 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                 .into(),
         ),
     };
+    let reload = flags.get("--reload-file").map(|path| PathBuf::from(*path));
+    if let (Some(stop_path), Some(reload_path)) = (&stop, &reload)
+        && stop_path == reload_path
+    {
+        return Err("--reload-file must be distinct from --stop-file".into());
+    }
     let limits = GitDaemonServerLimits::try_new(
         number(&flags, "--max-sessions", 1024, 1_000_000)? as usize,
         number(&flags, "--max-in-flight", 4, 16)? as usize,
@@ -341,6 +352,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         limits,
         idle_timeout,
         stop,
+        reload,
         flags,
     })
 }
@@ -505,9 +517,11 @@ fn configuration(
         );
     }
     if let Some(path) = flags.get("--entitlement-file") {
-        config = config.with_support_entitlement_file(super::validate_entitlement_file_path(path)?);
+        config = config.with_support_entitlement_file(
+            crate::guarded_git_server::validate_entitlement_file_path(path)?,
+        );
     }
-    if let Some(metrics_cfg) = super::parse_http_metrics_config(flags)? {
+    if let Some(metrics_cfg) = crate::guarded_git_server::parse_http_metrics_config(flags)? {
         config = config.with_http_metrics(metrics_cfg);
     }
     Ok(config)
@@ -551,6 +565,53 @@ fn open_route(
     }
 }
 
+fn classify_table_error(error: &str) -> CatalogReloadFailure {
+    if error.contains("exceeds 64 routes") {
+        CatalogReloadFailure::RouteLimitExceeded
+    } else if error.contains("duplicate HTTP route path") {
+        CatalogReloadFailure::DuplicateRoute
+    } else if error.contains("duplicate HTTP repository identity") {
+        CatalogReloadFailure::DuplicateIdentity
+    } else if error.contains("cannot inspect")
+        || error.contains("cannot open")
+        || error.contains("cannot read")
+        || error.contains("changed while")
+        || error.contains("private regular file")
+        || error.contains("exceeds 256 KiB")
+        || error.contains("Unix private-file profile")
+    {
+        CatalogReloadFailure::ReadTableFailed
+    } else {
+        CatalogReloadFailure::InvalidTableSyntax
+    }
+}
+
+/// Reread, validate, prepare, and authenticate a complete replacement catalog
+/// before atomic swap. On any error, no active catalog state is modified and
+/// a closed non-disclosing refusal cause is returned.
+fn prepare_reload_catalog(
+    options: &Options<'_>,
+) -> Result<Vec<HttpRepositoryRoute>, CatalogReloadFailure> {
+    let mut records = read_table(&options.table).map_err(|error| classify_table_error(&error))?;
+    resolve_roots(&mut records).map_err(|_| CatalogReloadFailure::OverlappingRoots)?;
+    let configurations = records
+        .iter()
+        .map(|record| configuration(record, options, records.len()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CatalogReloadFailure::RoutePreparationFailed)?;
+    let mut routes = Vec::with_capacity(records.len());
+    for (record, config) in records.iter().zip(configurations) {
+        let (node, route) = open_route(record, config, options.services)
+            .map_err(|_| CatalogReloadFailure::RoutePreparationFailed)?;
+        node.shutdown()
+            .map_err(|_| CatalogReloadFailure::RoutePreparationFailed)?;
+        routes.push(route);
+    }
+    HttpRepositoryRoute::validate_catalog(&routes)
+        .map_err(|_| CatalogReloadFailure::CatalogValidationFailed)?;
+    Ok(routes)
+}
+
 pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
     let options = parse(arguments)?;
     let mut records = read_table(&options.table)?;
@@ -565,6 +626,23 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
         .map(|path| crate::service_stop::StopFile::arm(path))
         .transpose()
         .map_err(|error| format!("cannot arm HTTP stop control: {error}"))?;
+    let reload_file = options
+        .reload
+        .as_ref()
+        .map(|path| crate::service_stop::ReloadFile::arm(path))
+        .transpose()
+        .map_err(|error| format!("cannot arm HTTP reload control: {error}"))?;
+    if let (Some(stop_path), Some(armed_reload)) = (&options.stop, &reload_file)
+        && let Ok(stop_parent) = stop_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+        && let Some(stop_name) = stop_path.file_name()
+        && stop_parent.join(stop_name) == armed_reload.canonical_path()
+    {
+        return Err("--reload-file must be distinct from --stop-file".into());
+    }
     let mut configurations = configurations.into_iter();
     let first = configurations
         .next()
@@ -580,6 +658,7 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
         }
         HttpRepositoryRoute::validate_catalog(&routes).map_err(|error| error.to_string())?;
         let control = stop.as_ref().map(crate::service_stop::StopControl::new);
+        let reload_control = crate::service_stop::ReloadControl::new(reload_file.as_ref());
         if let Some(control) = &control
             && control
                 .should_stop()
@@ -595,19 +674,28 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
             routes.len(), if control.is_some() { "continuous" } else { "bounded" })
             .and_then(|()| output.flush()).map_err(|error| format!("cannot report HTTP readiness: {error}"))?;
         drop(output);
+        let poll_reload = || match reload_control.take_reload_request() {
+            Ok(false) => CatalogReloadRequest::None,
+            Ok(true) => CatalogReloadRequest::Requested(prepare_reload_catalog(&options)),
+            Err(_) => {
+                CatalogReloadRequest::Requested(Err(CatalogReloadFailure::InvalidReloadControl))
+            }
+        };
         if let Some(control) = control {
-            anchor.serve_http_repositories_until_stopped(
+            anchor.serve_http_repositories_until_stopped_with_reload(
                 &listener,
                 options.limits.max_in_flight(),
                 routes,
                 &|| control.should_stop(),
+                &poll_reload,
             )
         } else {
-            anchor.serve_http_repositories_bounded(
+            anchor.serve_http_repositories_bounded_with_reload(
                 &listener,
                 options.limits,
                 routes,
                 options.idle_timeout,
+                &poll_reload,
             )
         }
         .map_err(|error| error.to_string())

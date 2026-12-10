@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -798,7 +798,7 @@ pub(super) struct MetricsSampler {
 impl MetricsSampler {
     pub(super) fn start(
         registry: Arc<MetricsRegistry>,
-        roots: Vec<PathBuf>,
+        roots: Arc<RwLock<Vec<PathBuf>>>,
         config: HttpMetricsConfig,
     ) -> Self {
         Self::start_with_hook(registry, roots, config, None)
@@ -806,7 +806,7 @@ impl MetricsSampler {
 
     pub(super) fn start_with_hook(
         registry: Arc<MetricsRegistry>,
-        roots: Vec<PathBuf>,
+        roots: Arc<RwLock<Vec<PathBuf>>>,
         config: HttpMetricsConfig,
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
@@ -820,7 +820,12 @@ impl MetricsSampler {
                     if let Some(callback) = &hook {
                         callback();
                     }
-                    let sample = collect_storage_sample(&roots, &config, current_unix_seconds());
+                    let current_roots = roots
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let sample =
+                        collect_storage_sample(&current_roots, &config, current_unix_seconds());
                     registry.apply_sample(&sample);
                     let (lock, cvar) = &*stop_worker;
                     let guard = lock
@@ -1314,7 +1319,7 @@ pub(super) struct MetricsListener {
 impl MetricsListener {
     pub(super) fn start(
         listen_addr: SocketAddr,
-        profiles: Arc<Profiles>,
+        profiles: Arc<RwLock<Arc<Profiles>>>,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, io::Error> {
         if !listen_addr.ip().is_loopback() {
@@ -1334,10 +1339,15 @@ impl MetricsListener {
                 while !stop_worker.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, peer)) => {
+                            let active = Arc::clone(
+                                &*profiles
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            );
                             serve_metrics_tcp_connection(
                                 stream,
                                 Some(peer.ip()),
-                                &profiles,
+                                &active,
                                 &metrics,
                             );
                         }

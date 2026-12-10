@@ -104,6 +104,11 @@ on Unix, unreadable control paths, symlinks, directories and special entries fai
 closed through the draining error path. Detection is latched. A stopped service
 does not resume if the file is subsequently removed.
 
+Catalog-mode `fg serve-http --repositories-file` pairs that controller with live
+catalog reload controls (`--reload-file <absent-path>` and Unix `SIGHUP`), which
+reread and validate the startup catalog file without restarting the listener; see
+[Multiple repositories on one HTTP listener](MULTI_REPOSITORY_HTTP.md).
+
 The accepting thread inspects stop state even when every worker slot is occupied.
 On stop it closes its owned listener before joining accepted children. New peers
 therefore see a closed listening socket during drain, while already accepted

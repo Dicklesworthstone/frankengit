@@ -124,6 +124,7 @@ suites-transport-atp_swarm_campaign	frankengit-fg023b-atp-paths-evidence-t3h	sin
 suites-transport-atp_transfer_e2e	frankengit-root-doctrine-x2mv.4.22	single-node	scripts/e2e/suites/transport/atp_transfer_e2e.sh	linux	optional	mechanism	pass
 suites-transport-atp_trust_cache	frankengit-fg075-atp-trust-cache-5myo	single-node	scripts/e2e/suites/transport/atp_trust_cache.sh	linux	optional	mechanism	pass
 suites-transport-capability_parity	frankengit-root-doctrine-x2mv.4.8	single-node	scripts/e2e/suites/transport/capability_parity.sh	linux	optional	mechanism	pass
+suites-transport-catalog_reload	frankengit-epic-zy8q.67	single-node	scripts/e2e/suites/transport/catalog_reload.sh	linux	optional	mechanism	pass
 suites-transport-clone_ladder	frankengit-epic-zy8q.53	single-node	scripts/e2e/suites/transport/clone_ladder.sh	linux	optional	benchmark	pass
 suites-transport-clone_ladder_smoke	frankengit-epic-zy8q.53	single-node	scripts/e2e/suites/transport/clone_ladder_smoke.sh	linux	optional	mechanism	pass
 suites-transport-pack_computation_cache	frankengit-grvl	single-node	scripts/e2e/suites/transport/pack_computation_cache.sh	linux	optional	mechanism	pass
