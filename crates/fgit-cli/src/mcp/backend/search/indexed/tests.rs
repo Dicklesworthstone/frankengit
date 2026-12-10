@@ -528,6 +528,58 @@ fn partial(rows: Vec<Value>) -> Object {
 }
 
 #[test]
+fn segment_capacity_omissions_bind_their_one_fixed_limit() {
+    let query = parse(&base()).unwrap();
+    let row = |reason: &str, limit: u64, source_bytes: u64| {
+        let mut row = omission(1);
+        let fields = object_mut(&mut row);
+        fields.insert("reason".into(), text(reason));
+        fields.insert("limit".into(), json::number(limit));
+        fields.insert("source_bytes".into(), json::number(source_bytes));
+        row
+    };
+    let report = |row: Value| {
+        let source_bytes = row.object().unwrap()["source_bytes"].clone();
+        let mut doc = partial(vec![row]);
+        doc.insert("omitted_source_bytes".into(), source_bytes);
+        doc.insert("hits".into(), Value::Array(vec![]));
+        doc.insert("returned_hits".into(), json::number(0));
+        doc
+    };
+    const FILE: u64 = 8 * 1024 * 1024;
+    for (reason, limit, source_bytes) in [
+        ("segment_terms", 32_768, 129),
+        ("segment_bytes", 1024 * 1024, 129),
+        ("segment_bytes", 1024 * 1024, FILE),
+        ("file_bytes", 128, 129),
+    ] {
+        let value = decoded(report(row(reason, limit, source_bytes)), &query).unwrap();
+        assert_eq!(
+            value.object().unwrap()["coverage_complete"],
+            Value::Bool(false)
+        );
+    }
+    // Near-identical forgeries: another limit, a swapped or unknown reason, or
+    // a size the per-file bound would already have excluded.
+    for (reason, limit, source_bytes) in [
+        ("segment_terms", 32_767, 129),
+        ("segment_terms", 1024 * 1024, 129),
+        ("segment_bytes", 32_768, 129),
+        ("segment_bytes", 1024 * 1024, FILE + 1),
+        ("segment_postings", 65_536, 129),
+        ("file_bytes", 129, 129),
+    ] {
+        assert_eq!(
+            decoded(report(row(reason, limit, source_bytes)), &query)
+                .unwrap_err()
+                .code,
+            "invalid_index_report",
+            "{reason} {limit} {source_bytes}"
+        );
+    }
+}
+
+#[test]
 fn pagination_completion_never_erases_whole_corpus_omissions() {
     let query = parse(&base()).unwrap();
     let mut doc = partial(vec![omission(1)]);

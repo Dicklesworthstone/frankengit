@@ -760,3 +760,291 @@ fn hit_and_omission_bytes_use_one_exact_retained_result_allowance() {
         }
     }
 }
+
+/// Two reused documents around one fresh `src/big.rs`, in raw path order.
+fn refresh_rows(needle: GitOid, content: &[u8], blob: GitOid) -> [RefreshDocument<'_>; 3] {
+    [
+        RefreshDocument {
+            path: b"src/a.rs",
+            blob: needle,
+            content: None,
+        },
+        RefreshDocument {
+            path: b"src/big.rs",
+            blob,
+            content: Some(content),
+        },
+        RefreshDocument {
+            path: b"src/c.rs",
+            blob: needle,
+            content: None,
+        },
+    ]
+}
+
+/// `count` distinct ASCII words of exactly `width` bytes.
+fn words(count: usize, width: usize) -> Vec<u8> {
+    (0..count)
+        .flat_map(|n| format!("w{n:0>pad$} ", pad = width - 1).into_bytes())
+        .collect()
+}
+
+#[test]
+fn only_a_single_document_segment_capacity_refusal_becomes_a_typed_omission() {
+    let format = GitHashAlgorithm::Sha256;
+    let blob = git_object_id(format, GitObjectKind::Blob, b"big");
+    for (error, reason, limit, name) in [
+        (
+            LexicalError::Limit("dictionary terms"),
+            LexicalOmissionReason::SegmentTerms,
+            MAX_TERMS,
+            "segment_terms",
+        ),
+        (
+            LexicalError::Limit("segment bytes"),
+            LexicalOmissionReason::SegmentBytes,
+            MAX_SEGMENT_BYTES,
+            "segment_bytes",
+        ),
+    ] {
+        let omission =
+            LexicalOmission::for_segment_capacity(&error, b"src/big.rs", blob, 70_000).unwrap();
+        assert_eq!(
+            omission,
+            LexicalOmission {
+                path: b"src/big.rs".to_vec(),
+                blob,
+                source_bytes: 70_000,
+                reason,
+                limit,
+            }
+        );
+        assert_eq!(omission.reason.as_str(), name);
+        omission.validate(format).unwrap();
+        assert!(omission.validate(GitHashAlgorithm::Sha1).is_err());
+        // The diagnostics are exact: another limit, an empty file, or one the
+        // per-file bound would already have excluded cannot carry this reason.
+        for broken in [
+            LexicalOmission {
+                limit: limit - 1,
+                ..omission.clone()
+            },
+            LexicalOmission {
+                source_bytes: 0,
+                ..omission.clone()
+            },
+            LexicalOmission {
+                source_bytes: MAX_FILE_BYTES + 1,
+                ..omission.clone()
+            },
+        ] {
+            assert!(matches!(
+                broken.validate(format),
+                Err(IndexError::Lexical(LexicalError::Invalid(
+                    "omission diagnostics"
+                )))
+            ));
+        }
+    }
+    // A single document cannot exceed the posting or document bounds before
+    // the dictionary; those, shared budgets, malformed content and
+    // cancellation never become omissions.
+    for error in [
+        LexicalError::Limit("postings"),
+        LexicalError::Limit("documents"),
+        LexicalError::Limit("file bytes"),
+        LexicalError::Limit("source bytes"),
+        LexicalError::Limit("refresh build work"),
+        LexicalError::NativeIdentityMismatch,
+        LexicalError::Invalid("document path order"),
+        LexicalError::Cancelled,
+    ] {
+        assert_eq!(
+            LexicalOmission::for_segment_capacity(&error, b"src/big.rs", blob, 70_000),
+            None
+        );
+    }
+}
+
+#[test]
+fn refresh_omits_a_fresh_file_over_segment_capacity_and_indexes_its_twin() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let partial = prepared(format);
+        let store = MemoryAuthorityStore::new(StoreInstanceId::from_raw(1010));
+        let index = LexicalIndexStore::new(
+            &store,
+            partial.source().namespace,
+            partial.source().reference.clone(),
+        )
+        .unwrap();
+        index.publish(&partial, None, &mut || true).unwrap();
+        let selection = index
+            .select(None, None, Default::default(), &mut || true)
+            .unwrap();
+        let reuse = index
+            .load_refresh_base(&selection, Default::default(), &mut || true)
+            .unwrap();
+        let needle = git_object_id(format, GitObjectKind::Blob, b"needle");
+        // 6-byte words reach the 32,768-term dictionary bound before the
+        // segment byte bound; 100-byte words reach the byte bound first.
+        for (over, under, reason) in [
+            (
+                words(MAX_TERMS + 232, 6),
+                words(MAX_TERMS - 768, 6),
+                LexicalOmissionReason::SegmentTerms,
+            ),
+            (
+                words(9_000, 100),
+                words(8_000, 100),
+                LexicalOmissionReason::SegmentBytes,
+            ),
+        ] {
+            let (over, under) = (over.as_slice(), under.as_slice());
+            let rows = |content, blob| refresh_rows(needle, content, blob);
+            let over_blob = git_object_id(format, GitObjectKind::Blob, over);
+            let (omitting, stats) = reuse
+                .prepare_with_omissions(
+                    partial.source().clone(),
+                    &rows(over, over_blob),
+                    1,
+                    partial.omissions().to_vec(),
+                    &mut || true,
+                )
+                .unwrap();
+            assert_eq!((stats.reused_documents, stats.rebuilt_documents), (2, 1));
+            assert_eq!(omitting.document_count(), 2);
+            // Merged with the caller's file_bytes receipt in raw path order
+            // ("src/big.rs" < "src/b\xff.rs").
+            assert_eq!(
+                omitting.omissions(),
+                [
+                    LexicalOmission {
+                        path: b"src/big.rs".to_vec(),
+                        blob: over_blob,
+                        source_bytes: over.len(),
+                        reason,
+                        limit: reason.segment_limit().unwrap(),
+                    },
+                    partial.omissions()[0].clone(),
+                ]
+            );
+            // Persisted, decoded and searched: the other files still answer
+            // and the omitted one is reported, never silently absent.
+            let payload = omitting
+                .metadata
+                .iter()
+                .find(|p| p.kind == "manifest")
+                .unwrap();
+            let decoded = Manifest::decode(
+                &payload.bytes,
+                payload.root,
+                omitting.source().namespace,
+                &mut || true,
+            )
+            .unwrap();
+            assert_eq!(decoded.omissions, omitting.omissions());
+            let fresh = MemoryAuthorityStore::new(StoreInstanceId::from_raw(1011));
+            let published = LexicalIndexStore::new(
+                &fresh,
+                omitting.source().namespace,
+                omitting.source().reference.clone(),
+            )
+            .unwrap();
+            published.publish(&omitting, None, &mut || true).unwrap();
+            let report = search(&published, b"needle", 10);
+            assert_eq!(
+                report
+                    .results
+                    .hits
+                    .iter()
+                    .map(|hit| hit.path.as_slice())
+                    .collect::<Vec<_>>(),
+                [b"src/a.rs".as_slice(), b"src/c.rs"]
+            );
+            assert!(!report.coverage_complete);
+            assert_eq!(report.omissions, omitting.omissions());
+            assert_eq!(
+                report.validate_coverage().unwrap(),
+                over.len() + partial.omissions()[0].source_bytes
+            );
+            // The near-identical file under the bound is indexed in place.
+            let under_blob = git_object_id(format, GitObjectKind::Blob, under);
+            let (indexed, _) = reuse
+                .prepare_with_omissions(
+                    partial.source().clone(),
+                    &rows(under, under_blob),
+                    1,
+                    partial.omissions().to_vec(),
+                    &mut || true,
+                )
+                .unwrap();
+            assert_eq!(indexed.document_count(), 3);
+            assert_eq!(indexed.omissions(), partial.omissions());
+            // Over capacity but not the blob it claims: still a whole-build
+            // refusal, because identity is verified before tokenization.
+            assert!(matches!(
+                reuse.prepare_with_omissions(
+                    partial.source().clone(),
+                    &rows(over, under_blob),
+                    1,
+                    partial.omissions().to_vec(),
+                    &mut || true,
+                ),
+                Err(IndexError::Lexical(LexicalError::NativeIdentityMismatch))
+            ));
+        }
+    }
+}
+
+#[test]
+fn persisted_segment_capacity_reasons_bind_their_limits_and_unknown_codes_refuse() {
+    let format = GitHashAlgorithm::Sha1;
+    let source = source(format);
+    let omission = LexicalOmission::for_segment_capacity(
+        &LexicalError::Limit("dictionary terms"),
+        b"src/z.rs",
+        git_object_id(format, GitObjectKind::Blob, b"many words"),
+        b"many words".len(),
+    )
+    .unwrap();
+    let partial = PreparedLexicalIndex::with_omissions(
+        source.clone(),
+        vec![segment(&source)],
+        0,
+        vec![omitted(format, b"src/b\xff.rs"), omission],
+        &mut || true,
+    )
+    .unwrap();
+    let payload = partial
+        .metadata
+        .iter()
+        .find(|p| p.kind == "manifest")
+        .unwrap();
+    let frame = decode_body::<OmissionManifestFrame>(&payload.bytes, decode_limits()).unwrap();
+    // The last omission ends with its reason byte and an 8-byte limit.
+    let reason_at = frame.0.len() - 9;
+    assert_eq!(frame.0[reason_at], 2);
+    for (code, refusal) in [
+        (2, None),
+        // segment_bytes cannot carry the dictionary bound as its limit.
+        (3, Some("omission diagnostics")),
+        // The next unassigned code is refused, not read as a known reason.
+        (4, Some("omission reason")),
+    ] {
+        let mut changed = OmissionManifestFrame(frame.0.clone());
+        changed.0[reason_at] = code;
+        let decoded = Manifest::decode(
+            &encode_body(&changed).unwrap(),
+            payload_root(&changed).unwrap(),
+            source.namespace,
+            &mut || true,
+        );
+        match refusal {
+            None => assert_eq!(decoded.unwrap().omissions, partial.omissions()),
+            Some(reason) => assert!(matches!(
+                decoded,
+                Err(IndexError::Lexical(LexicalError::Invalid(found))) if found == reason
+            )),
+        }
+    }
+}

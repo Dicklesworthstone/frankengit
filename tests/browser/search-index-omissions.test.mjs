@@ -96,6 +96,31 @@ test('lexical v2 rejects missing, forged, overlapping or unbounded omission inve
   }
 });
 
+test('segment-capacity omissions carry their one fixed limit and forged twins refuse', () => {
+  // One file alone over an index segment's 1 MiB encoding or 32,768-term
+  // dictionary (frankengit-1v5k), next to an ordinary per-file omission.
+  const f = fixture(), q = indexQuery(input()), FILE = 8 * 1024 * 1024;
+  const segment = (reason, limit, path) => ({ ...omission('sha1', Buffer.from(path)), reason, limit });
+  const base = partialReply(reply(f, q), [segment('segment_bytes', 1024 * 1024, 'data/big.json'),
+    segment('segment_terms', 32_768, 'data/words.txt'), omission()]);
+  const value = validate(f, base, q);
+  assert.equal(value.coverageComplete, false);
+  assert.deepEqual(value.omissions.map(entry => [entry.reason, entry.limit, entry.offset]),
+    [['segment_bytes', 1024 * 1024, null], ['segment_terms', 32_768, null], ['file_bytes', 64, null]]);
+  const atFileBound = structuredClone(base);
+  atFileBound.omissions[0].source_bytes = FILE; atFileBound.omitted_source_bytes += FILE - 128;
+  assert.doesNotThrow(() => validate(f, atFileBound, q));
+  const edits = [
+    r => { r.omissions[0].limit = 1024 * 1024 - 1; }, r => { r.omissions[1].limit = 32_767; },
+    r => { r.omissions[0].reason = 'segment_terms'; }, r => { r.omissions[1].reason = 'segment_bytes'; },
+    r => { r.omissions[1].reason = 'segment_postings'; }, r => { r.omissions[1].reason = 'Segment_terms'; },
+    r => { r.omissions[0].source_bytes = FILE + 1; r.omitted_source_bytes += FILE + 1 - 128; },
+  ];
+  for (const edit of edits) {
+    const bad = structuredClone(base); edit(bad); assert.throws(() => validate(f, bad, q), edit.toString());
+  }
+});
+
 test('indexed file inventory and retained-result ceilings include omissions with exact boundary twins', () => {
   const f = fixture(), q = indexQuery(input()), entry = omission();
   const corpus = partialReply(reply(f, q), [entry]);

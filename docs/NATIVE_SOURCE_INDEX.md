@@ -45,13 +45,35 @@ An index whose regular files are all omitted is also queryable, but explicitly
 has `coverage_complete: false` and a nonempty omission inventory.
 An unborn reference still refuses because it does not select a commit.
 
-Files are sorted by raw path bytes and assigned consecutive positive document
-IDs within this generation. Segment capacity alone may trigger deterministic
-left-first bisection. No malformed document can be skipped by splitting. At
-most 256 build attempts and 256 MiB of input reprocessing are admitted, alongside
-the existing 128-segment/32-MiB encoded-index ceilings. Source buffers are dropped
-before the asynchronous staging phase. This is bounded whole-tree rebuilding,
-not incremental/tombstone indexing or a claim of bounded peak RSS/throughput.
+Files are sorted by raw path bytes, and each takes the positive document ID of
+its position in that order within this generation. Segment capacity alone may
+trigger deterministic left-first bisection. No malformed document can be skipped
+by splitting. At most 1,024 build attempts and 1 GiB of input reprocessing are
+admitted, alongside the 256-segment and 128 MiB encoded-index ceilings. Source
+buffers are dropped before the asynchronous staging phase. This is bounded
+whole-tree rebuilding, not incremental/tombstone indexing or a claim of bounded
+peak RSS/throughput.
+
+One file can exceed a segment by itself, and then no split can place it: its own
+distinct terms pass the 32,768-term segment dictionary, or its own encoding
+passes the 1 MiB segment bound. Such a file is recorded as an authenticated
+`segment_terms` or `segment_bytes` omission with its exact path, blob, byte
+count and that fixed bound as `limit` (32768 or 1048576). Its document ID stays
+unused and its neighbours keep theirs, so the rest of the tree is indexed and
+the generation reports `coverage_complete: false`. Only these two single-file
+bounds become omissions. The builder verifies a blob's native identity before
+tokenizing it, so a file that is not the blob it names still fails the build,
+as do the shared attempt, work, segment-count and index-byte budgets. A refresh
+never reuses such an omission: the next generation reads and tokenizes the file
+again. Before frankengit-1v5k one such file failed the whole build; in the
+2026-12-10 storage ladder that refused the beads_rust (`segment bytes`) and
+rust-artwork (`dictionary terms`) indexes.
+
+Persisted omission reason codes are 1 `file_bytes`, 2 `segment_terms` and
+3 `segment_bytes`. Each code fixes how its `limit` is validated on decode, and
+an unknown code refuses the manifest. A reader that predates codes 2 and 3 thus
+refuses such a generation as an invalid omission reason rather than misreading
+it.
 
 All payloads are staged before the existing generation authority activates the
 root. The return carries the exact original source and confirmed activation.

@@ -346,7 +346,7 @@ export function mount(document, location, options = {}) {
     const bytes = omissions.reduce((total, entry) => total + entry.sourceBytes, 0);
     section.append(element('h3', `${omissions.length} omitted ${lexical ? '' : 'Rust '}files · ${bytes} source bytes`),
       element('p', lexical
-        ? 'Source coverage is incomplete. These whole files exceeded the recorded file byte limit and contributed no content or path words. Omissions cover the whole recorded corpus, independently of the words or path filter and match pagination.'
+        ? 'Source coverage is incomplete. These whole files exceeded the recorded file byte limit, or alone exceeded one index segment’s distinct-word or encoded-size limit, and contributed no content or path words. Omissions cover the whole recorded corpus, independently of the words or path filter and match pagination.'
         : 'Coverage is incomplete for the recorded Rust corpus. These whole files contributed no declarations. Omissions cover the whole recorded corpus, independently of the name or path filter and match pagination.'),
       element('p', lexical
         ? 'No matching indexed documents does not establish absence in omitted files. The recorded limits describe the index build, independently of this query’s file-navigation limit. Valid indexed results remain usable.'
@@ -356,7 +356,9 @@ export function mount(document, location, options = {}) {
       rows.replaceChildren(); paging.replaceChildren();
       const end = Math.min(omissions.length, at + PAGE_MATCHES);
       for (let i = at; i < end; i++) {
-        const entry = omissions[i], diagnostic = entry.offset === null ? `limit ${entry.limit} bytes` : `byte ${entry.offset}`;
+        const entry = omissions[i], diagnostic = entry.offset !== null ? `byte ${entry.offset}`
+          : entry.reason === 'segment_terms' ? `limit ${entry.limit} distinct words in one index segment`
+          : entry.reason === 'segment_bytes' ? `limit ${entry.limit} bytes in one index segment` : `limit ${entry.limit} bytes`;
         rows.append(element('li', `${display(unhex(entry.pathHex))} · ${entry.reason.replaceAll('_', ' ')} · ${entry.sourceBytes} bytes · ${diagnostic} · native blob ${entry.blob}`));
       }
       if (at > 0) paging.append(button('Previous omitted files', () => page(Math.max(0, at - PAGE_MATCHES))));

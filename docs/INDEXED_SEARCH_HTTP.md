@@ -128,9 +128,13 @@ replace the generation used by the query. Responses explicitly report
 An omission-bearing generation returns `schema_version: 2` and the additional
 `index_profile: ascii-word-postings-omissions-v1`, `coverage_complete: false`,
 `omitted_files`, `omitted_source_bytes` and `omissions`. Each omission carries
-`path_hex`, native `blob`, verified `source_bytes`, `reason: file_bytes` and
-the applied `limit`. Counts describe the complete indexed scope, independently
-of the query's path filter. A v1 response remains byte-compatible and represents
+`path_hex`, native `blob`, verified `source_bytes`, a `reason` and the applied
+`limit`. `file_bytes` means the blob exceeded the selected per-file byte bound.
+`segment_terms` (`limit` 32768) and `segment_bytes` (`limit` 1048576) mean the
+file alone exceeded one index segment's term dictionary or encoded size, so it
+could not be indexed by itself; see [Native source indexing](NATIVE_SOURCE_INDEX.md).
+Counts describe the complete indexed scope, independently of the query's path
+filter. A v1 response remains byte-compatible and represents
 complete regular-file coverage under the original profile.
 
 The same extension applies to explicit current-source revalidation; its query

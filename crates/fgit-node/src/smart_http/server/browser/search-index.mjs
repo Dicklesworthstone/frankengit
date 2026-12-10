@@ -162,7 +162,7 @@ function lexicalOmissions(reply, format, partial, stats, matchedPaths, retained)
     const sourceBytes = integer(raw.source_bytes, 'omitted source bytes', 1, INDEX_SOURCE_BYTES);
     const limit = integer(raw.limit, 'omitted file limit', 1, FILE_LIMIT);
     if (path.filter(byte => byte === 47).length >= 64 || raw.path_hex <= previous ||
-        matchedPaths.has(raw.path_hex) || /^0+$/.test(blob) || raw.reason !== 'file_bytes' || sourceBytes <= limit) {
+        matchedPaths.has(raw.path_hex) || /^0+$/.test(blob) || !lexicalOmissionDiagnostic(raw.reason, sourceBytes, limit)) {
       fail('Invalid omitted indexed path, identity or file-size diagnostic.');
     }
     bytes += sourceBytes; retained += path.length + 96;
@@ -172,6 +172,14 @@ function lexicalOmissions(reply, format, partial, stats, matchedPaths, retained)
   });
   if (reply.omitted_source_bytes !== bytes) fail('Omitted indexed source-byte accounting changed.');
   return omissions;
+}
+// A file over the selected per-file bound, or one admitted file that alone
+// exceeds a fixed index-segment bound: 32,768 distinct terms or 1 MiB encoded
+// (docs/NATIVE_SOURCE_INDEX.md). Each reason binds exactly one limit.
+const LEXICAL_SEGMENT_LIMITS = new Map([['segment_terms', 32_768], ['segment_bytes', 1024 * 1024]]);
+function lexicalOmissionDiagnostic(reason, sourceBytes, limit) {
+  if (reason === 'file_bytes') return sourceBytes > limit;
+  return LEXICAL_SEGMENT_LIMITS.get(reason) === limit && sourceBytes <= FILE_LIMIT;
 }
 export async function verifyIndexedFile(bytes, hit, q, algorithm, crypto, checkpoint) {
   checkpoint();

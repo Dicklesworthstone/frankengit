@@ -163,15 +163,16 @@ impl OneNode {
             tree: inventory.source.source_tree,
         };
         let mut request_live = || workspace_request_live(request);
+        let mut omissions = std::mem::take(&mut inventory.omissions);
         let parts = segments(
             source.namespace,
             &inventory.documents,
             token_profile,
+            &mut omissions,
             &mut request_live,
         )
         .map_err(index_error)?;
         let excluded = inventory.source.non_regular_entries;
-        let omissions = std::mem::take(&mut inventory.omissions);
         drop(inventory); // Source file buffers are not retained during async staging.
         let prepared = PreparedScopedLexicalIndex::with_profile(
             token_profile,

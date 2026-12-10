@@ -177,6 +177,19 @@ test('empty indexed matches with omitted files remain a visibly incomplete sourc
   assert.match(f.status(), /source coverage is incomplete/); assert.equal(f.next(), undefined);
   assert.equal(f.get('results').all('article').length, 0); assert.equal(f.calls.length, 1);
 });
+test('segment-capacity omissions name the index segment bound each file exceeded', async () => {
+  const segment = (reason, limit, path) => ({ ...omission('sha1', Buffer.from(path)), reason, limit });
+  const entries = [segment('segment_bytes', 1024 * 1024, 'data/big.json'), segment('segment_terms', 32_768, 'data/words.txt'),
+    omission()];
+  const f = fixture({ respond: (call, _, q) => response(partialReply(page(q, []), entries)) });
+  await f.app.connect(); await f.app.search();
+  assert.match(f.status(), /source coverage is incomplete: 3 files omitted/);
+  assert.match(f.results(), /3 omitted files/); assert.match(f.results(), /one index segment’s distinct-word or encoded-size limit/);
+  assert.match(f.results(), /data\/big\.json · segment bytes · 128 bytes · limit 1048576 bytes in one index segment · native blob/);
+  assert.match(f.results(), /data\/words\.txt · segment terms · 128 bytes · limit 32768 distinct words in one index segment · native blob/);
+  assert.match(f.results(), /oversized\.bin · file bytes · 128 bytes · limit 64 bytes · native blob/);
+  assert.equal(f.calls.length, 1);
+});
 test('malformed omission metadata clears displayed hits without replacing the retained source pin', async () => {
   let invalid = false;
   const f = fixture({ respond: (call, _, q) => {

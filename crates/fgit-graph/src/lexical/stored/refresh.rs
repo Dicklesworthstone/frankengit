@@ -327,7 +327,7 @@ impl LexicalReuse {
         source: LexicalSource,
         rows: &[RefreshDocument<'_>],
         excluded: usize,
-        omissions: Vec<LexicalOmission>,
+        mut omissions: Vec<LexicalOmission>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(PreparedLexicalIndex, LexicalRefreshStats), IndexError> {
         check(live)?;
@@ -420,10 +420,28 @@ impl LexicalReuse {
                         pending.push((first + middle, &input[middle..]));
                         pending.push((first, &input[..middle]));
                     }
-                    Err(error) => return Err(error.into()),
+                    // A fresh document over a segment's capacity by itself is a
+                    // typed omission and its ID stays unused (frankengit-1v5k).
+                    // A reused document already fit a predecessor segment, so
+                    // its refusal, like every other, still fails the build.
+                    Err(error) => match input {
+                        [row] => match row.content.and_then(|bytes| {
+                            LexicalOmission::for_segment_capacity(
+                                &error,
+                                row.path,
+                                row.blob,
+                                bytes.len(),
+                            )
+                        }) {
+                            Some(omission) => omissions.push(omission),
+                            None => return Err(error.into()),
+                        },
+                        _ => return Err(error.into()),
+                    },
                 }
             }
         }
+        omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         let prepared = PreparedLexicalIndex::with_profile(
             self.token_profile,
             source,

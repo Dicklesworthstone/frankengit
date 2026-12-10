@@ -16,6 +16,21 @@ fn invalid() -> ToolError {
 fn required_text<'a>(fields: &'a Object, name: &str) -> Result<&'a str, ToolError> {
     fields.get(name).and_then(Value::text).ok_or_else(invalid)
 }
+/// A lexical omission names one reason, and each reason binds exactly one
+/// limit (docs/NATIVE_SOURCE_INDEX.md): `file_bytes` is a file over the
+/// selected per-file bound; `segment_terms` and `segment_bytes` are one admitted
+/// file that alone exceeds an index segment's 32,768-term dictionary or 1 MiB
+/// encoding (frankengit-1v5k).
+fn lexical_omission_diagnostic(reason: &str, source_bytes: u64, limit: u64) -> bool {
+    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let segment = |bound: u64| limit == bound && (1..=MAX_FILE_BYTES).contains(&source_bytes);
+    match reason {
+        "file_bytes" => limit > 0 && source_bytes > limit,
+        "segment_terms" => segment(32_768),
+        "segment_bytes" => segment(1024 * 1024),
+        _ => false,
+    }
+}
 fn rows(value: Option<&Value>) -> Result<&[Value], ToolError> {
     match value {
         Some(Value::Array(rows)) => Ok(rows),
@@ -185,9 +200,7 @@ fn coverage(fields: &mut Object, profile: LexicalTokenProfile) -> Result<(), Too
                 };
                 let source_bytes = counter(row, "source_bytes", false, u64::MAX)?;
                 let limit = counter(row, "limit", false, u64::MAX)?;
-                if limit == 0
-                    || source_bytes <= limit
-                    || required_text(row, "reason")? != "file_bytes"
+                if !lexical_omission_diagnostic(required_text(row, "reason")?, source_bytes, limit)
                 {
                     return Err(invalid());
                 }

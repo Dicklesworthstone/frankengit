@@ -10,8 +10,8 @@ use super::{
 use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalError, LexicalIndexStore, LexicalNamespace,
-    LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment, LexicalSource,
-    LexicalTokenProfile, MAX_DOCUMENTS, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_ATTEMPTS,
+    LexicalOmission, LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment,
+    LexicalSource, LexicalTokenProfile, MAX_DOCUMENTS, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_ATTEMPTS,
     MAX_SEGMENT_BUILD_WORK, MAX_SEGMENTS, PreparedLexicalIndex, SourceDocument,
 };
 use fgit_graph::{
@@ -33,10 +33,16 @@ fn live(request: &NodeRequestContext) -> Result<(), NodeWorkspaceRefusal> {
 /// Split only segment-capacity failures, never malformed content or missing
 /// source. Tree bytes are read once. Bisection is deterministic; its additional
 /// hashing/tokenization is independently bounded and cancellable.
+///
+/// A single verified document that exceeds a segment's own capacity is added
+/// to `omissions` as a typed receipt (frankengit-1v5k), and its ID stays
+/// unused, so one file cannot fail the whole tree. `omissions` is left in path
+/// order. Every other refusal still fails the build.
 fn segments(
     namespace: LexicalNamespace,
     documents: &[Document],
     token_profile: LexicalTokenProfile,
+    omissions: &mut Vec<LexicalOmission>,
     request_live: &mut impl FnMut() -> bool,
 ) -> Result<Vec<LexicalSegment>, IndexError> {
     if !request_live() {
@@ -94,10 +100,22 @@ fn segments(
                     pending.push((offset + middle, &inputs[middle..]));
                     pending.push((offset, &inputs[..middle]));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => match inputs {
+                    [input] => match LexicalOmission::for_segment_capacity(
+                        &error,
+                        &input.path,
+                        input.blob,
+                        input.bytes.len(),
+                    ) {
+                        Some(omission) => omissions.push(omission),
+                        None => return Err(error.into()),
+                    },
+                    _ => return Err(error.into()),
+                },
             }
         }
     }
+    omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok(output)
 }
 
@@ -257,15 +275,16 @@ impl OneNode {
             tree: inventory.source.source_tree,
         };
         let mut request_live = || workspace_request_live(request);
+        let mut omissions = std::mem::take(&mut inventory.omissions);
         let parts = segments(
             source.namespace,
             &inventory.documents,
             token_profile,
+            &mut omissions,
             &mut request_live,
         )
         .map_err(index_error)?;
         let excluded = inventory.source.non_regular_entries;
-        let omissions = std::mem::take(&mut inventory.omissions);
         drop(inventory); // Source file buffers are not retained during async staging.
         let prepared = PreparedLexicalIndex::with_profile(
             token_profile,
@@ -504,6 +523,7 @@ mod tests {
             namespace(),
             &documents,
             LexicalTokenProfile::AsciiWordV1,
+            &mut Vec::new(),
             &mut || true,
         )
         .unwrap();
@@ -524,6 +544,7 @@ mod tests {
             namespace(),
             &documents,
             LexicalTokenProfile::AsciiWordV1,
+            &mut Vec::new(),
             &mut || true,
         )
         .unwrap();
@@ -532,6 +553,110 @@ mod tests {
                 left.encode(&mut || true).unwrap(),
                 right.encode(&mut || true).unwrap()
             );
+        }
+    }
+    /// `count` distinct ASCII words of exactly `width` bytes.
+    fn words(count: usize, width: usize) -> Vec<u8> {
+        (0..count)
+            .flat_map(|n| format!("w{n:0>pad$} ", pad = width - 1).into_bytes())
+            .collect()
+    }
+    #[test]
+    fn one_file_over_segment_capacity_is_omitted_and_its_twin_is_indexed() {
+        use fgit_graph::lexical::{LexicalOmissionReason, MAX_TERMS};
+        let format = namespace().object_format;
+        let inventory = LexicalOmission {
+            path: b"c".to_vec(),
+            blob: git_object_id(format, GitObjectKind::Blob, b"oversized"),
+            source_bytes: 9,
+            reason: LexicalOmissionReason::FileBytes,
+            limit: 2,
+        };
+        // 6-byte words reach the dictionary bound first, 100-byte words the
+        // segment byte bound (the rust-artwork and beads_rust refusals).
+        for (over, under, reason) in [
+            (
+                words(MAX_TERMS + 232, 6),
+                words(MAX_TERMS - 768, 6),
+                LexicalOmissionReason::SegmentTerms,
+            ),
+            (
+                words(9_000, 100),
+                words(8_000, 100),
+                LexicalOmissionReason::SegmentBytes,
+            ),
+        ] {
+            let tree = |big: Vec<u8>| {
+                vec![
+                    document(b"a", b"alpha".to_vec()),
+                    document(b"big", big),
+                    document(b"z", b"omega".to_vec()),
+                ]
+            };
+            let documents = tree(over.clone());
+            let mut omissions = vec![inventory.clone()];
+            let parts = segments(
+                namespace(),
+                &documents,
+                LexicalTokenProfile::AsciiWordV1,
+                &mut omissions,
+                &mut || true,
+            )
+            .unwrap();
+            // The neighbours keep their absolute IDs; the omitted ID is unused.
+            assert_eq!(
+                parts
+                    .iter()
+                    .flat_map(|part| part.documents())
+                    .map(|doc| (doc.id, doc.path.as_slice()))
+                    .collect::<Vec<_>>(),
+                [(1, b"a".as_slice()), (3, b"z".as_slice())]
+            );
+            // Merged with the inventory's receipt and left in path order.
+            assert_eq!(
+                omissions,
+                [
+                    LexicalOmission {
+                        path: b"big".to_vec(),
+                        blob: documents[1].blob,
+                        source_bytes: over.len(),
+                        reason,
+                        limit: reason.segment_limit().unwrap(),
+                    },
+                    inventory.clone(),
+                ]
+            );
+            let mut twin = vec![inventory.clone()];
+            let parts = segments(
+                namespace(),
+                &tree(under),
+                LexicalTokenProfile::AsciiWordV1,
+                &mut twin,
+                &mut || true,
+            )
+            .unwrap();
+            assert_eq!(
+                parts
+                    .iter()
+                    .flat_map(|part| part.documents())
+                    .map(|doc| doc.id)
+                    .collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            assert_eq!(twin, [inventory.clone()]);
+            // Over capacity but not the blob it names: the whole build refuses.
+            let mut forged = tree(over);
+            forged[1].blob = git_object_id(format, GitObjectKind::Blob, b"other");
+            assert!(matches!(
+                segments(
+                    namespace(),
+                    &forged,
+                    LexicalTokenProfile::AsciiWordV1,
+                    &mut Vec::new(),
+                    &mut || true
+                ),
+                Err(IndexError::Lexical(LexicalError::NativeIdentityMismatch))
+            ));
         }
     }
     #[test]
@@ -544,6 +669,7 @@ mod tests {
             namespace(),
             &docs,
             LexicalTokenProfile::AsciiWordV1,
+            &mut Vec::new(),
             &mut || true,
         )
         .unwrap();
@@ -561,6 +687,7 @@ mod tests {
                 namespace(),
                 &docs,
                 LexicalTokenProfile::AsciiWordV1,
+                &mut Vec::new(),
                 &mut || true
             ),
             Err(IndexError::Lexical(LexicalError::NativeIdentityMismatch))
@@ -573,6 +700,7 @@ mod tests {
                 namespace(),
                 &[],
                 LexicalTokenProfile::AsciiWordV1,
+                &mut Vec::new(),
                 &mut || true
             )
             .unwrap()
@@ -584,6 +712,7 @@ mod tests {
                 namespace(),
                 &docs,
                 LexicalTokenProfile::AsciiWordV1,
+                &mut Vec::new(),
                 &mut || false
             ),
             Err(IndexError::Lexical(LexicalError::Cancelled))
@@ -593,6 +722,7 @@ mod tests {
                 namespace(),
                 &docs,
                 LexicalTokenProfile::AsciiWordV1,
+                &mut Vec::new(),
                 &mut || true
             )
             .unwrap()[0]
