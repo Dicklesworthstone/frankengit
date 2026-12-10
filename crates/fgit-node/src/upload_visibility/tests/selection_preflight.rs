@@ -563,3 +563,507 @@ fn preflight_allows_streamed_blob_metadata_above_the_buffered_body_cap() {
     );
     node.shutdown().unwrap();
 }
+
+#[test]
+fn selection_honors_configured_graph_edge_budget_above_pack_entry_cap_with_refusal_twin() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let base_config = NodeConfig::new(
+            scratch.0.clone(),
+            TenantId::from_bytes([0x71; 16]),
+            RepositoryId::from_bytes([0x72; 16]),
+        )
+        .with_object_format(format);
+        let allowed_config = base_config
+            .clone()
+            .with_upload_visible_graph_edges(9)
+            .unwrap();
+        let (mut node, _) = OneNode::init(allowed_config).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let blob = node
+            .put_git_object(ObjectType::Blob, b"shared-edge-dense-leaf".to_vec())
+            .unwrap()
+            .identity();
+        let tree_entries: Vec<(&[u8], Vec<u8>, GitOid)> = (0..8)
+            .map(|index| (b"100644".as_slice(), format!("f{index}").into_bytes(), blob))
+            .collect();
+        let entry_refs: Vec<(&[u8], &[u8], GitOid)> = tree_entries
+            .iter()
+            .map(|(mode, name, id)| (*mode, name.as_slice(), *id))
+            .collect();
+        let tree = node
+            .put_git_object(ObjectType::Tree, tree_bytes(&entry_refs))
+            .unwrap()
+            .identity();
+        let commit = node
+            .put_git_object(ObjectType::Commit, commit_bytes(tree, &[]))
+            .unwrap()
+            .identity();
+        let objects = BTreeSet::from([blob, tree, commit]);
+        let zero = GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap();
+        let updates = [SourceRefUpdate {
+            old: zero,
+            new: commit,
+            ref_name: b"refs/heads/main".to_vec(),
+        }];
+        let closure = ValidatedClosure {
+            object_closure_root: permitted_object_closure_root(&PermittedObjectClosure::new(
+                objects.clone(),
+            ))
+            .unwrap(),
+            objects: objects.clone(),
+        };
+        let receipt = SourceImportReceipt {
+            object_format: format,
+            object_count: u32::try_from(closure.objects.len()).unwrap(),
+            delete_only: false,
+            origin: SourceImportOrigin::LocalGitDirectory,
+        };
+        let validated = validate_source_import(&updates, &receipt, closure).unwrap();
+        let admission_context = AdmissionContext {
+            head_key: node.head_key.clone(),
+            tenant_id: node.tenant_id(),
+            repository_id: node.repository_id(),
+            principal_id: PrincipalId::from_bytes([0x73; 16]),
+            idempotency_key: IdempotencyKey::new(b"edge-dense-fixture-import".to_vec()).unwrap(),
+            object_format: format,
+        };
+        let request_context = node.request_context();
+        node.runtime()
+            .block_on(node.admit_validated_source_import_durable_in(
+                &request_context,
+                &admission_context,
+                &validated,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+
+        // 3 unique objects, 9 graph edges (commit -> tree plus 8 tree -> blob).
+        // PackLimits::max_entries = 3 is strictly below the 9-edge graph while
+        // --upload-max-graph-edges = 9 admits it.
+        node.selected_pack_limits.max_entries = 3;
+        let materialized = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&request_context))
+            .unwrap();
+        let deadline = GitDaemonSessionDeadline::new(
+            GitDaemonSessionTimeout::DEFAULT,
+            GitDaemonSessionWorkScaling::DEFAULT,
+        );
+        let mut scope = node
+            .prepare_visible_upload_pack(
+                &request_context,
+                &materialized,
+                &WireLimits::default(),
+                &deadline,
+            )
+            .unwrap();
+        assert_eq!(scope.max_edges(), 9);
+        let request = fetch(commit);
+        let pack_context = node.session_pack_materialization_context(&deadline);
+        let prepared = node
+            .prepare_upload_pack_selection(
+                &materialized,
+                &scope,
+                &request,
+                &deadline,
+                &pack_context,
+                request_context.authority(),
+                &Cell::new(None),
+                &mut || true,
+            )
+            .unwrap();
+        assert_eq!(selected_ids(&prepared.keys), objects);
+        let actual = node
+            .materialize_prepared_upload_pack(
+                &materialized,
+                &prepared,
+                request_context.authority(),
+                &Cell::new(None),
+                None,
+                &mut || true,
+            )
+            .unwrap()
+            .into_bytes()
+            .unwrap();
+        let prior = node
+            .materialize_selected_pack_in_scope(
+                &materialized,
+                scope.closure_for(&materialized).unwrap(),
+                Some((&scope, &request)),
+                Some(&request.wants),
+                &request.haves,
+                crate::selected_fetch_write_profile(&request),
+                request_context.authority(),
+                &Cell::new(None),
+                None,
+                &mut || true,
+            )
+            .unwrap()
+            .into_bytes()
+            .unwrap();
+        assert_eq!(actual, prior);
+
+        // Paired refusal twin at exact - 1 edges: both selection paths refuse
+        // with the true configured edge ceiling rather than max_entries.
+        scope.max_edges = 8;
+        let preflight_refusal = scope
+            .prepare_selection(
+                &request,
+                &node.selected_pack_limits,
+                usize::MAX,
+                &mut |_, _| panic!("ordinary filters never read a pattern blob"),
+                &mut || true,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &preflight_refusal,
+                NodePackMaterializationRefusal::Pack(error)
+                    if matches!(error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 9, limit: 8 }))
+            ),
+            "{preflight_refusal:?}"
+        );
+        let scope_refusal = node
+            .materialize_selected_pack_in_scope(
+                &materialized,
+                scope.closure_for(&materialized).unwrap(),
+                Some((&scope, &request)),
+                Some(&request.wants),
+                &request.haves,
+                crate::selected_fetch_write_profile(&request),
+                request_context.authority(),
+                &Cell::new(None),
+                None,
+                &mut || true,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &scope_refusal,
+                NodePackMaterializationRefusal::Pack(error)
+                    if matches!(error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 9, limit: 8 }))
+            ),
+            "{scope_refusal:?}"
+        );
+        node.shutdown().unwrap();
+
+        // Disclosure walk with the same exact - 1 budget refuses consistently.
+        let narrowed =
+            OneNode::open_existing(base_config.with_upload_visible_graph_edges(8).unwrap())
+                .unwrap();
+        let narrowed_context = narrowed.request_context();
+        let narrowed_materialized = narrowed
+            .runtime()
+            .block_on(narrowed.materialize_admission_in(&narrowed_context))
+            .unwrap();
+        let disclosure_refusal = narrowed
+            .prepare_visible_upload_pack(
+                &narrowed_context,
+                &narrowed_materialized,
+                &WireLimits::default(),
+                &deadline,
+            )
+            .err()
+            .expect("disclosure walk at edge budget - 1 must refuse");
+        assert!(
+            matches!(
+                &disclosure_refusal,
+                crate::NodeGitDaemonServeRefusal::Pack(error)
+                    if matches!(
+                        error.as_ref(),
+                        NodePackMaterializationRefusal::DisclosureGraph(
+                            RefusalCode::ResourceBudgetExceeded
+                        )
+                    )
+            ),
+            "{disclosure_refusal:?}"
+        );
+        narrowed.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn default_pack_limits_allow_over_one_million_edges_within_default_upload_graph_budget() {
+    let Fixture {
+        scratch: _scratch,
+        node,
+        ..
+    } = fixture(GitHashAlgorithm::Sha1);
+    let context = node.request_context();
+    let materialized = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&context))
+        .unwrap();
+    let deadline = GitDaemonSessionDeadline::new(
+        GitDaemonSessionTimeout::DEFAULT,
+        GitDaemonSessionWorkScaling::DEFAULT,
+    );
+    let mut scope = node
+        .prepare_visible_upload_pack(&context, &materialized, &WireLimits::default(), &deadline)
+        .unwrap();
+    scope.repository.shallow_proof = None;
+    assert_eq!(scope.max_edges(), crate::DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES);
+
+    // Mirrors a history with >1,000,000 tree/commit edges across far fewer
+    // unique objects (frankengit-s1sk): 1,000 blobs, 1,050 trees referencing
+    // all 1,000 blobs, and a 1,050-commit linear chain (3,100 objects,
+    // 1,052,099 inspected edges).
+    let mut objects = BTreeMap::new();
+    let mut blob_edges = Vec::with_capacity(1_000);
+    for index in 0..1_000_u32 {
+        let id = git_object_id(
+            GitHashAlgorithm::Sha1,
+            crypto_object_kind(ObjectType::Blob),
+            format!("blob-{index}").as_bytes(),
+        );
+        objects.insert(
+            id,
+            crate::upload_visibility::partial_clone::FilterObject {
+                kind: ObjectType::Blob,
+                commit_time: None,
+                size: 8,
+                edges: Vec::new(),
+            },
+        );
+        blob_edges.push((id, ObjectType::Blob));
+    }
+    let mut previous_commit: Option<GitOid> = None;
+    for index in 0..1_050_u32 {
+        let tree_id = git_object_id(
+            GitHashAlgorithm::Sha1,
+            crypto_object_kind(ObjectType::Tree),
+            format!("tree-{index}").as_bytes(),
+        );
+        objects.insert(
+            tree_id,
+            crate::upload_visibility::partial_clone::FilterObject {
+                kind: ObjectType::Tree,
+                commit_time: None,
+                size: 64,
+                edges: blob_edges.clone(),
+            },
+        );
+        let mut commit_edges = vec![(tree_id, ObjectType::Tree)];
+        if let Some(parent) = previous_commit {
+            commit_edges.push((parent, ObjectType::Commit));
+        }
+        let commit_id = git_object_id(
+            GitHashAlgorithm::Sha1,
+            crypto_object_kind(ObjectType::Commit),
+            format!("commit-{index}").as_bytes(),
+        );
+        objects.insert(
+            commit_id,
+            crate::upload_visibility::partial_clone::FilterObject {
+                kind: ObjectType::Commit,
+                commit_time: Some(i64::from(index)),
+                size: 128,
+                edges: commit_edges,
+            },
+        );
+        previous_commit = Some(commit_id);
+    }
+    let tip = previous_commit.unwrap();
+    let all_ids: BTreeSet<GitOid> = objects.keys().copied().collect();
+    assert_eq!(all_ids.len(), 3_100);
+    scope.closure = Arc::new(PermittedObjectClosure::new(all_ids.clone()));
+    scope.objects = Arc::new(objects);
+    scope.path_hashes = Arc::new(BTreeMap::new());
+
+    let default_limits = PackLimits::default();
+    assert_eq!(default_limits.max_entries, 1_000_000);
+    let (keys, held, _) = scope
+        .prepare_selection(
+            &fetch(tip),
+            &default_limits,
+            usize::MAX,
+            &mut |_, _| panic!("ordinary filters never read a pattern blob"),
+            &mut || true,
+        )
+        .unwrap();
+    assert_eq!(selected_ids(&keys), all_ids);
+    assert!(held.is_empty());
+
+    // Paired refusal twin: the pre-fix 1,000,000 edge cap refuses at edge
+    // 1,000,001 on the exact same graph and request.
+    scope.max_edges = usize::try_from(default_limits.max_entries).unwrap();
+    let refusal = scope
+        .prepare_selection(
+            &fetch(tip),
+            &default_limits,
+            usize::MAX,
+            &mut |_, _| panic!("ordinary filters never read a pattern blob"),
+            &mut || true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &refusal,
+            NodePackMaterializationRefusal::Pack(error)
+                if matches!(error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit {
+                    actual: 1_000_001,
+                    limit: 1_000_000,
+                }))
+        ),
+        "{refusal:?}"
+    );
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn authority_export_groups_repeated_file_versions_by_basename_for_delta_packing() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let config = NodeConfig::new(
+            scratch.0.clone(),
+            TenantId::from_bytes([0x74; 16]),
+            RepositoryId::from_bytes([0x75; 16]),
+        )
+        .with_object_format(format);
+        let (mut node, _) = OneNode::init(config).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+
+        let mut objects = BTreeSet::new();
+        // 48 distinct unrelated blobs ensure random OID order scatters the
+        // repeated `issues.jsonl` versions across the 32-entry delta window
+        // unless export derives basename_path_hash hints from admitted trees.
+        let mut noise_entries: Vec<(&[u8], Vec<u8>, GitOid)> = Vec::new();
+        for index in 0..48_u32 {
+            let mut body = Vec::with_capacity(2048);
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(index + 1);
+            for _ in 0..256 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                body.extend_from_slice(&state.to_le_bytes());
+            }
+            let blob = node
+                .put_git_object(ObjectType::Blob, body)
+                .unwrap()
+                .identity();
+            objects.insert(blob);
+            noise_entries.push((
+                b"100644".as_slice(),
+                format!("z-noise-{index:02}.bin").into_bytes(),
+                blob,
+            ));
+        }
+
+        // 8 versions of a 16 KiB pseudo-random base `issues.jsonl`, each
+        // differing by one trailing record (128 KiB total expanded).
+        let mut base_issues = Vec::with_capacity(16 * 1024);
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        for _ in 0..2048 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            base_issues.extend_from_slice(&state.to_le_bytes());
+        }
+        let mut previous_commit: Option<GitOid> = None;
+        for rev in 0..8_u32 {
+            let mut body = base_issues.clone();
+            body.extend_from_slice(format!("\nrev-{rev:02}\n").as_bytes());
+            let issues_blob = node
+                .put_git_object(ObjectType::Blob, body)
+                .unwrap()
+                .identity();
+            objects.insert(issues_blob);
+            let mut entries: Vec<(&[u8], &[u8], GitOid)> = Vec::with_capacity(49);
+            entries.push((
+                b"100644".as_slice(),
+                b"issues.jsonl".as_slice(),
+                issues_blob,
+            ));
+            for (mode, name, id) in &noise_entries {
+                entries.push((*mode, name.as_slice(), *id));
+            }
+            let tree = node
+                .put_git_object(ObjectType::Tree, tree_bytes(&entries))
+                .unwrap()
+                .identity();
+            objects.insert(tree);
+            let parents: Vec<GitOid> = previous_commit.into_iter().collect();
+            let commit = node
+                .put_git_object(ObjectType::Commit, commit_bytes(tree, &parents))
+                .unwrap()
+                .identity();
+            objects.insert(commit);
+            previous_commit = Some(commit);
+        }
+        let tip = previous_commit.unwrap();
+        let zero = GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap();
+        let updates = [SourceRefUpdate {
+            old: zero,
+            new: tip,
+            ref_name: b"refs/heads/main".to_vec(),
+        }];
+        let closure = ValidatedClosure {
+            object_closure_root: permitted_object_closure_root(&PermittedObjectClosure::new(
+                objects.clone(),
+            ))
+            .unwrap(),
+            objects: objects.clone(),
+        };
+        let receipt = SourceImportReceipt {
+            object_format: format,
+            object_count: u32::try_from(closure.objects.len()).unwrap(),
+            delete_only: false,
+            origin: SourceImportOrigin::LocalGitDirectory,
+        };
+        let validated = validate_source_import(&updates, &receipt, closure).unwrap();
+        let admission_context = AdmissionContext {
+            head_key: node.head_key.clone(),
+            tenant_id: node.tenant_id(),
+            repository_id: node.repository_id(),
+            principal_id: PrincipalId::from_bytes([0x76; 16]),
+            idempotency_key: IdempotencyKey::new(b"export-delta-fixture-import".to_vec()).unwrap(),
+            object_format: format,
+        };
+        let request = node.request_context();
+        node.runtime()
+            .block_on(node.admit_validated_source_import_durable_in(
+                &request,
+                &admission_context,
+                &validated,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+
+        let payload = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&request))
+            .unwrap();
+        let writer = payload.receipt().writer().unwrap().clone();
+        assert_eq!(writer.object_count as usize, objects.len());
+        assert!(
+            writer.delta_count >= 7,
+            "{format:?}: expected >= 7 deltas across 8 versions of issues.jsonl, got {}",
+            writer.delta_count
+        );
+        let bytes = payload.into_bytes().unwrap();
+        assert_eq!(bytes.len(), writer.output_bytes);
+        // 48 * 2 KiB incompressible noise (~96 KiB) + 1 full 16 KiB base +
+        // 7 tiny deltas + trees/commits must stay far below the ~224 KiB
+        // full-base size that results when issues.jsonl versions miss the window.
+        assert!(
+            bytes.len() < 140 * 1024,
+            "{format:?}: expected compact delta-packed export (<140 KiB), got {} bytes",
+            bytes.len()
+        );
+        let body = fgit_pack::validate_pack_trailer(
+            &bytes,
+            format,
+            &node.selected_pack_limits,
+            &fgit_pack::NativeChecksumVerifier,
+        )
+        .unwrap();
+        assert_eq!(
+            fgit_pack::parse_pack_header(body, &node.selected_pack_limits)
+                .unwrap()
+                .object_count as usize,
+            objects.len()
+        );
+        node.shutdown().unwrap();
+    }
+}

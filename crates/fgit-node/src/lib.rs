@@ -4873,9 +4873,16 @@ impl PermittedClosureTraversalSource for VerifiedFabricPackSource<'_> {
 }
 
 fn entry_limit_error(actual: usize, limits: &PackLimits) -> PackWriteError {
+    traversal_limit_error(
+        actual,
+        usize::try_from(limits.max_entries).unwrap_or(usize::MAX),
+    )
+}
+
+fn traversal_limit_error(actual: usize, limit: usize) -> PackWriteError {
     PackError::EntryCountLimit {
         actual: u32::try_from(actual).unwrap_or(u32::MAX),
-        limit: limits.max_entries,
+        limit: u32::try_from(limit).unwrap_or(u32::MAX),
     }
     .into()
 }
@@ -4902,7 +4909,7 @@ fn reachable_within_permitted_closure_bounded(
     closure: &PermittedObjectClosure,
     roots: &[GitOid],
     policy: UnpermittedRootPolicy,
-    limits: &PackLimits,
+    _limits: &PackLimits,
     traversal_limits: ClosureTraversalLimits,
 ) -> Result<BTreeSet<GitOid>, NodePackMaterializationRefusal> {
     let mut visited = BTreeSet::new();
@@ -4944,11 +4951,11 @@ fn reachable_within_permitted_closure_bounded(
         }
         let next_nodes = visited.len().saturating_add(1);
         if next_nodes > traversal_limits.unique_nodes {
-            return Err(entry_limit_error(next_nodes, limits).into());
+            return Err(traversal_limit_error(next_nodes, traversal_limits.unique_nodes).into());
         }
         let next_frontier = frontier.len().saturating_add(1);
         if next_frontier > traversal_limits.frontier {
-            return Err(entry_limit_error(next_frontier, limits).into());
+            return Err(traversal_limit_error(next_frontier, traversal_limits.frontier).into());
         }
         // Insert on enqueue: cycles and duplicate edges cannot grow either
         // the frontier or the unique-node accounting after this point.
@@ -4976,18 +4983,24 @@ fn reachable_within_permitted_closure_bounded(
                 ))
             })?;
             if inspected_edges > traversal_limits.inspected_edges {
-                return Err(entry_limit_error(inspected_edges, limits).into());
+                return Err(traversal_limit_error(
+                    inspected_edges,
+                    traversal_limits.inspected_edges,
+                )
+                .into());
             }
             if !closure.objects().contains(&reference) || visited.contains(&reference) {
                 continue;
             }
             let next_nodes = visited.len().saturating_add(1);
             if next_nodes > traversal_limits.unique_nodes {
-                return Err(entry_limit_error(next_nodes, limits).into());
+                return Err(
+                    traversal_limit_error(next_nodes, traversal_limits.unique_nodes).into(),
+                );
             }
             let next_frontier = frontier.len().saturating_add(1);
             if next_frontier > traversal_limits.frontier {
-                return Err(entry_limit_error(next_frontier, limits).into());
+                return Err(traversal_limit_error(next_frontier, traversal_limits.frontier).into());
             }
             visited.insert(reference);
             frontier.insert(reference);
@@ -5056,6 +5069,30 @@ fn selected_pack_ids_and_held(
     client_haves: &[GitOid],
     limits: &PackLimits,
 ) -> Result<(Vec<GitOid>, BTreeSet<GitOid>), NodePackMaterializationRefusal> {
+    selected_pack_ids_and_held_with_edge_limit(
+        source,
+        closure,
+        client_wants,
+        client_haves,
+        limits,
+        usize::try_from(limits.max_entries).unwrap_or(usize::MAX),
+    )
+}
+
+/// [`selected_pack_ids_and_held`] with an explicit inspected-edge ceiling so
+/// upload-pack selection honors the same `--upload-max-graph-edges` budget
+/// that admitted the visible disclosure graph (frankengit-s1sk), while
+/// preserving independent unique-node and frontier bounds from `limits`.
+fn selected_pack_ids_and_held_with_edge_limit(
+    source: &impl PermittedClosureTraversalSource,
+    closure: &PermittedObjectClosure,
+    client_wants: Option<&[GitOid]>,
+    client_haves: &[GitOid],
+    limits: &PackLimits,
+    max_inspected_edges: usize,
+) -> Result<(Vec<GitOid>, BTreeSet<GitOid>), NodePackMaterializationRefusal> {
+    let mut traversal_limits = ClosureTraversalLimits::from(limits);
+    traversal_limits.inspected_edges = max_inspected_edges;
     // `None` is the explicit local authority-materialization mode. `Some`,
     // including `Some(&[])`, is the wire mode: an empty client want set selects
     // nothing and must never be mistaken for authority permission to copy P.
@@ -5063,20 +5100,22 @@ fn selected_pack_ids_and_held(
     // without allocating a duplicate full closure.
     let included = match client_wants {
         None => None,
-        Some(wants) => Some(reachable_within_permitted_closure(
+        Some(wants) => Some(reachable_within_permitted_closure_bounded(
             source,
             closure,
             wants,
             UnpermittedRootPolicy::RejectWant,
             limits,
+            traversal_limits,
         )?),
     };
-    let excluded = reachable_within_permitted_closure(
+    let excluded = reachable_within_permitted_closure_bounded(
         source,
         closure,
         client_haves,
         UnpermittedRootPolicy::IgnoreHave,
         limits,
+        traversal_limits,
     )?;
 
     let maximum = usize::try_from(limits.max_entries).unwrap_or(usize::MAX);
@@ -11822,13 +11861,16 @@ impl OneNode {
                 (Vec::new(), BTreeSet::new())
             } else if let Some((scope, _)) = fetch {
                 // The disclosure proof already holds every visible edge, so
-                // want and have reachability reads no object (frankengit-8xyq).
-                selected_pack_ids_and_held(
+                // want and have reachability reads no object (frankengit-8xyq),
+                // and honors the same graph-edge budget that admitted the
+                // visible graph (frankengit-s1sk).
+                selected_pack_ids_and_held_with_edge_limit(
                     &scope.selection_source(&served),
                     disclosure_closure,
                     client_wants,
                     client_haves,
                     &limits,
+                    scope.max_edges(),
                 )?
             } else {
                 selected_pack_ids_and_held(
@@ -11877,7 +11919,17 @@ impl OneNode {
                 },
             ))
         })?;
+        // Local authority export (`fg export`, where `fetch` and `client_wants`
+        // are both `None`) derives the same deterministic basename grouping
+        // hints from admitted trees as upload-pack (frankengit-s1sk), so
+        // repeated versions of large tracked files cluster in the delta window
+        // without reading any blob bodies during planning.
+        let collect_export_path_hints = fetch.is_none() && client_wants.is_none();
+        let mut export_path_hashes: BTreeMap<GitOid, u64> = BTreeMap::new();
         for id in &ids {
+            if !is_live() {
+                return Err(PackWriteError::from(PackError::DeadlineExceeded).into());
+            }
             let known = fetch.and_then(|(scope, _)| scope.kind_of(id));
             let object_type = match known {
                 Some(kind) => kind,
@@ -11888,12 +11940,54 @@ impl OneNode {
                         .0
                 }
             };
+            if collect_export_path_hints && object_type == ObjectType::Tree {
+                let (actual_type, body) = source
+                    .read_object_within(id, ceiling.as_ref())
+                    .map_err(NodePackMaterializationRefusal::from)?;
+                if actual_type == ObjectType::Tree {
+                    let entries = parse_tree(
+                        &body,
+                        AcceptanceProfile::GitCompatibleImport,
+                        &source.parse_limits(),
+                    )
+                    .map_err(|error| {
+                        NodePackMaterializationRefusal::from(PackWriteError::from(
+                            PackError::ObjectParse(error),
+                        ))
+                    })?;
+                    for entry in entries {
+                        if !is_live() {
+                            return Err(PackWriteError::from(PackError::DeadlineExceeded).into());
+                        }
+                        if is_gitlink_tree_mode(&entry.mode) {
+                            continue;
+                        }
+                        let entry_id = source
+                            .native_reference_from_bytes(&entry.object_id)
+                            .map_err(NodePackMaterializationRefusal::from)?;
+                        if disclosure_closure.objects().contains(&entry_id) {
+                            let hint = fgit_pack::basename_path_hash(&entry.name);
+                            export_path_hashes
+                                .entry(entry_id)
+                                .and_modify(|current| *current = (*current).min(hint))
+                                .or_insert(hint);
+                        }
+                    }
+                }
+            }
             keys.push(PackOrderKey {
                 id: *id,
                 object_type,
                 recency: 0,
                 path_hash: fetch.map_or(0, |(scope, _)| scope.path_hash_of(id)),
             });
+        }
+        if collect_export_path_hints && !export_path_hashes.is_empty() {
+            for key in &mut keys {
+                if let Some(&hint) = export_path_hashes.get(&key.id) {
+                    key.path_hash = hint;
+                }
+            }
         }
         keys.sort_unstable_by_key(|key| key.id);
         self.stream_selected_pack(

@@ -13,7 +13,7 @@ use super::{
     PackRequest, PackWriteError, ParseLimits, ParsedObject, PermittedClosureTraversalSource,
     PermittedObjectClosure, PublicationBasis, RefusalCode, RwLock, UploadPackRepository,
     VerifiedFabricPackSource, WireError, WireLimits, entry_limit_error, parse_object_body,
-    selected_pack_ids_and_held,
+    selected_pack_ids_and_held_with_edge_limit,
 };
 #[cfg(test)]
 use super::{
@@ -28,7 +28,7 @@ use super::{
     permitted_object_closure_root, validate_source_import,
 };
 #[cfg(test)]
-use super::{CanonicalBlobReader, PackPayloadSource};
+use super::{CanonicalBlobReader, PackPayloadSource, selected_pack_ids_and_held};
 use fgit_pack::basename_path_hash;
 use std::cell::RefCell;
 pub(crate) mod object_info;
@@ -240,6 +240,11 @@ pub struct VisibleUploadPack {
     /// authorize membership or retain names; body verification still governs
     /// every selected object. Unnamed roots retain the zero hint.
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
+    /// Configured visible-graph edge ceiling that admitted this projection
+    /// (`--upload-max-graph-edges`), reused by want/have closure selection
+    /// so graphs admitted above `PackLimits::max_entries` do not false-refuse
+    /// during selection (frankengit-s1sk).
+    max_edges: usize,
 }
 
 impl VisibleUploadPack {
@@ -262,12 +267,13 @@ impl VisibleUploadPack {
                 objects: &self.objects,
                 live: RefCell::new(&mut *live),
             };
-            selected_pack_ids_and_held(
+            selected_pack_ids_and_held_with_edge_limit(
                 &source,
                 &self.closure,
                 Some(&request.wants),
                 &request.haves,
                 limits,
+                self.max_edges,
             )?
         };
         self.select_partial(&mut ids, request, limits, load_pattern, live)?;
@@ -384,6 +390,11 @@ impl VisibleUploadPack {
     /// A packing hint from verified visible tree metadata, never authority.
     pub(super) fn path_hash_of(&self, id: &GitOid) -> u64 {
         self.path_hashes.get(id).copied().unwrap_or(0)
+    }
+
+    /// Configured graph-edge ceiling for this visible upload-pack view.
+    pub(super) const fn max_edges(&self) -> usize {
+        self.max_edges
     }
 
     /// Pack selection over this proof's verified graph (frankengit-8xyq).
@@ -577,6 +588,7 @@ impl OneNode {
             objects,
             facts: Arc::clone(&projection.facts),
             path_hashes: Arc::clone(&projection.path_hashes),
+            max_edges: self.service_config.upload_visible_graph_edges,
         })
     }
 }
