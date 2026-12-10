@@ -12,6 +12,8 @@ Transcripts are recorded ones where the ladder's history has them:
 Every refusal or failure case is paired with a pass of the same rung shape.
 """
 
+import argparse
+import json
 import os
 import sys
 import tempfile
@@ -229,6 +231,58 @@ class ManifestTest(unittest.TestCase):
         self.assertIn(f"--repository {ladder.SMOKE_REPOSITORY} ", smoke)
         self.assertEqual(ladder.serve_flags(ladder.SMOKE_REPOSITORY), ladder.BASE_SERVE_FLAGS)
         self.assertEqual(ladder.export_flags(ladder.SMOKE_REPOSITORY), ladder.export_flags("frankengit"))
+
+
+class MissingRungTest(unittest.TestCase):
+    """A rung without prepared storage fails the lane, and the lane still writes
+    every stage of every rung (acceptance 2)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fg-ladder-missing-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def lane(self, prepared: tuple[str, ...]) -> tuple[int, list[dict]]:
+        manifest = self.base / "ladder.tsv"
+        rows = "".join(f"{name}\tfrankengit\t{'a' * 40}\t{n}\t{n * 2}\t{n * 3}\tfg-import\tsrc\n"
+                       for n, name in ((10, "r1"), (20, "r2")))
+        manifest.write_text("\t".join(ladder.MANIFEST_COLUMNS) + "\n" + rows)
+        live = self.base / "live.tsv"
+        live.write_text(f"storage\t{self.base / 'live-root'}\nlisten\t127.0.0.1:8091\n")
+        fg = self.base / "fg"
+        fg.write_bytes(b"never executed: no rung reaches a stage")
+        root = self.base / "root"
+        for name in prepared:
+            (root / name / "storage").mkdir(parents=True)
+            (root / name / "prepare.json").write_text("{}")
+        out = self.base / "out.ndjson"
+        args = argparse.Namespace(
+            manifest=str(manifest), rungs=None, live_config=[str(live)], root=str(root),
+            listen="127.0.0.1:0", stages="clone,export", git="git", git_exec_path=None,
+            work=str(self.base / "work"), fg=str(fg), fg_sha="0" * 9, run_id="t", out=str(out))
+        code = ladder.command_run(args)
+        return code, [json.loads(line) for line in out.read_text().splitlines()]
+
+    def test_a_missing_rung_fails_the_lane_and_every_rung_is_still_written(self):
+        code, records = self.lane(prepared=())
+        self.assertEqual(code, 1)
+        self.assertEqual([(r["rung"], r["stage"]) for r in records],
+                         [("r1", "clone"), ("r1", "export"), ("r2", "clone"), ("r2", "export")])
+        for record in records:
+            self.assertEqual((record["outcome"], record["failure_kind"]),
+                             ("failure", "rung_storage_missing"))
+            self.assertEqual(record["sha"], "0" * 9)
+
+    def test_only_the_rung_without_storage_is_recorded_as_missing(self):
+        # Twin: r2's storage exists, so it is not "missing"; with no source
+        # repository behind it, its stages fail for that reason instead.
+        code, records = self.lane(prepared=("r2",))
+        self.assertEqual(code, 1)
+        kinds = {(r["rung"], r["stage"]): r["failure_kind"] for r in records}
+        self.assertEqual(kinds, {("r1", "clone"): "rung_storage_missing",
+                                 ("r1", "export"): "rung_storage_missing",
+                                 ("r2", "clone"): "expected_set_unavailable",
+                                 ("r2", "export"): "expected_set_unavailable"})
 
 
 class AdvertiseRetryTest(unittest.TestCase):
