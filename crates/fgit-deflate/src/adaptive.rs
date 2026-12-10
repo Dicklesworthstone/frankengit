@@ -99,7 +99,7 @@ fn limited_lengths<const N: usize>(
     current.extend(0..symbol_count);
     for _ in 1..max_bits {
         let package_start = arena.len();
-        for pair in current.chunks_exact(2) {
+        for pair in current.as_chunks::<2>().0 {
             charge(1)?;
             let weight = arena[pair[0]]
                 .weight

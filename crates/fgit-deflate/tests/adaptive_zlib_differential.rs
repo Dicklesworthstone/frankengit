@@ -38,7 +38,7 @@ sys.stderr.write("Python %s; zlib build %s, runtime %s; %d bidirectional cases\n
                  (sys.version.split()[0], zlib.ZLIB_VERSION, zlib.ZLIB_RUNTIME_VERSION, cases))
 "#;
 
-fn random(state: &mut u64) -> u64 {
+const fn random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
