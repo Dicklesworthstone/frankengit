@@ -372,7 +372,10 @@ fn read_blob(node: &OneNode, id: GitOid) -> Vec<u8> {
         }
         body.extend_from_slice(&buffer[..read]);
     }
-    assert!(stream.is_verified(), "native identity and commitment verify");
+    assert!(
+        stream.is_verified(),
+        "native identity and commitment verify"
+    );
     body
 }
 
@@ -538,7 +541,11 @@ fn the_ceiling_is_exact_for_blobs_and_leaves_commits_at_the_buffered_bound() {
     let whole = content(5, LARGE);
     let mut pack = Pack::new(format);
     pack.full(KIND_BLOB, &whole);
-    let body = push_body(format, &[("whole", blob_id(format, &whole))], &pack.finish());
+    let body = push_body(
+        format,
+        &[("whole", blob_id(format, &whole))],
+        &pack.finish(),
+    );
     let mut output = Vec::new();
     let result = post(&node, b"one-byte-over", &body, &mut output);
     assert_refused_as_oversize(result, &output, LARGE - 1);
@@ -604,7 +611,11 @@ fn received_large_blobs_are_served_back_and_received_again() {
         config(&target, format, Some(CEILING))
             .with_git_daemon_receive_byte_envelope(Some(128 * MIB), None),
     );
-    let body = push_body(format, &[("a", ids[0]), ("b", ids[1]), ("c", ids[2])], &served);
+    let body = push_body(
+        format,
+        &[("a", ids[0]), ("b", ids[1]), ("c", ids[2])],
+        &served,
+    );
     let mut output = Vec::new();
     let outcome = post(&node, b"served", &body, &mut output).unwrap();
     assert_committed(&outcome, 3);

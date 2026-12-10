@@ -479,7 +479,8 @@ fn every_want_must_reach_a_common_have_through_eligible_history_edges() {
             // The wanted tag peels to a merge. Only its second parent reaches
             // the client's commit. The other want initially has no common path.
             repo.history.insert(id(1), vec![(id(4), ObjectType::Tag)]);
-            repo.history.insert(id(4), vec![(id(5), ObjectType::Commit)]);
+            repo.history
+                .insert(id(4), vec![(id(5), ObjectType::Commit)]);
             repo.history.insert(
                 id(5),
                 vec![(id(6), ObjectType::Commit), (id(2), ObjectType::Commit)],
@@ -492,7 +493,8 @@ fn every_want_must_reach_a_common_have_through_eligible_history_edges() {
                     acknowledgments(&[id(2)])
                 );
             }
-            repo.history.insert(id(3), vec![(id(2), ObjectType::Commit)]);
+            repo.history
+                .insert(id(3), vec![(id(2), ObjectType::Commit)]);
             let response = submit(&mut machine(&repo, http), &repo, &args);
             assert_eq!(selected(&response).wants, [id(1), id(3)]);
             assert_eq!(selected(&response).haves, [id(2)]);
@@ -521,7 +523,11 @@ fn exhausting_the_ancestry_probe_keeps_negotiation_open_for_done() {
     let response = submit(&mut upload, &repo, &[repo.want(1), repo.have(2)]);
     assert_eq!(response.output, acknowledgments(&[id(2)]));
     assert!(response.events.is_empty());
-    let done = submit(&mut upload, &repo, &[repo.want(1), repo.have(2), data(b"done\n")]);
+    let done = submit(
+        &mut upload,
+        &repo,
+        &[repo.want(1), repo.have(2), data(b"done\n")],
+    );
     assert_eq!(selected(&done).haves, [id(2)]);
 }
 

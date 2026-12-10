@@ -10,7 +10,8 @@ mod tests;
 use super::super::{head, head_token};
 use super::*;
 use fgit_forge::preparation::replay::{
-    ReplayCoordinates, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile, ReplayRequest,
+    ReplayCoordinates, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile,
+    ReplayRequest,
 };
 use fgit_forge::preparation::resolution::{
     ConflictResolution, ResolutionChoice, ResolutionError, ResolutionKind, ResolvedPath,

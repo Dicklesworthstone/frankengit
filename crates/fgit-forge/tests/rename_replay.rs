@@ -13,8 +13,8 @@ use preparation::rebase::{
 };
 use preparation::renames::RenameRefusal;
 use preparation::replay::{
-    PreparedReplay, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile,
-    ReplayRequest, prepare_replay, prepare_replay_with_profile, prepare_resolved_replay,
+    PreparedReplay, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile, ReplayRequest,
+    prepare_replay, prepare_replay_with_profile, prepare_resolved_replay,
     prepare_resolved_replay_with_profile,
 };
 use preparation::resolution::{ConflictResolution, ResolutionChoice, ResolutionError};
@@ -31,13 +31,15 @@ use support::{BASE, FIRST, File, MERGED_FIRST, Source, TARGET, THIRD, metadata};
 const EXACT: ReplayProfile = ReplayProfile::ExactRenamesV1;
 const PATH: ReplayProfile = ReplayProfile::PathMergeV1;
 const MOVED: &[u8] = b"new/nested/raw-\xff";
-const FINAL: &[u8] =
-    b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
+const FINAL: &[u8] = b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
 
 impl RebaseObjectSource for Source {
     fn rebase_metadata(&self, id: GitOid) -> Result<RebaseCommitMetadata, MergeSourceError> {
         self.checkpoint()?;
-        let (kind, body) = self.objects.get(&id).ok_or(MergeSourceError::Unavailable(id))?;
+        let (kind, body) = self
+            .objects
+            .get(&id)
+            .ok_or(MergeSourceError::Unavailable(id))?;
         if *kind != GitObjectKind::Commit {
             return Err(MergeSourceError::InvalidObject(id));
         }
@@ -71,13 +73,22 @@ fn raw_commit(s: &mut Source, files: &[File<'_>], parent: GitOid, message: &[u8]
     );
     body.extend_from_slice(message);
     let id = git_object_id(s.format, GitObjectKind::Commit, &body);
-    s.commits.insert(id, CommitInput { tree, parents: vec![parent] });
+    s.commits.insert(
+        id,
+        CommitInput {
+            tree,
+            parents: vec![parent],
+        },
+    );
     s.objects.insert(id, (GitObjectKind::Commit, body));
     id
 }
 
 fn committer() -> RebaseCommitter {
-    RebaseCommitter { identity: "Rebaser <rebaser@example.invalid>".into(), timestamp: 101 }
+    RebaseCommitter {
+        identity: "Rebaser <rebaser@example.invalid>".into(),
+        timestamp: 101,
+    }
 }
 
 fn request(target: GitOid, selected: GitOid) -> ReplayRequest {
@@ -144,7 +155,10 @@ fn assert_complete_objects(s: &Source, objects: &[PlannedMergeObject], head: Git
         if !seen.insert(id) {
             continue;
         }
-        let (kind, body) = imported.objects.get(&id).expect("complete native dependency closure");
+        let (kind, body) = imported
+            .objects
+            .get(&id)
+            .expect("complete native dependency closure");
         assert_eq!(git_object_id(s.format, *kind, body), id);
         match kind {
             GitObjectKind::Commit => {
@@ -174,11 +188,19 @@ fn assert_replay_parent(s: &Source, plan: &PreparedReplay) {
     let mut expected = format!(
         "tree {}\nparent {}\nauthor {} {} +0000\ncommitter {} {} +0000\n\n",
         plan.tree, plan.coordinates.request.target, m.author, m.timestamp, m.committer, m.timestamp,
-    ).into_bytes();
+    )
+    .into_bytes();
     expected.extend_from_slice(&m.message);
-    let commit = plan.objects.iter().find(|object| object.id == plan.commit).unwrap();
+    let commit = plan
+        .objects
+        .iter()
+        .find(|object| object.id == plan.commit)
+        .unwrap();
     assert_eq!(commit.body, expected);
-    assert_eq!(plan.commit, git_object_id(s.format, GitObjectKind::Commit, &expected));
+    assert_eq!(
+        plan.commit,
+        git_object_id(s.format, GitObjectKind::Commit, &expected)
+    );
     assert_complete_objects(s, &plan.objects, plan.commit);
 }
 
@@ -200,14 +222,29 @@ fn exact_cherry_pick_carries_edits_and_modes_across_moves_on_either_side() {
                 "not the selected patch",
             );
             r.source_tip = later;
-            let legacy = prepare_replay(&s, format, r, &metadata(), PreparationLimits::default()).unwrap();
-            assert_eq!(legacy, pick(&s, r, PATH, PreparationLimits::default()).unwrap());
+            let legacy =
+                prepare_replay(&s, format, r, &metadata(), PreparationLimits::default()).unwrap();
+            assert_eq!(
+                legacy,
+                pick(&s, r, PATH, PreparationLimits::default()).unwrap()
+            );
             assert!(matches!(legacy, ReplayPreparation::Conflicted { .. }));
             let plan = clean(pick(&s, r, EXACT, PreparationLimits::default()));
-            assert_eq!(plan.tree, expected_tree(&s, &[(MOVED, b"edited\n", 0o100755)]));
+            assert_eq!(
+                plan.tree,
+                expected_tree(&s, &[(MOVED, b"edited\n", 0o100755)])
+            );
             assert_eq!(plan.coordinates.request, r);
-            assert_eq!(plan, clean(pick(&s, r, EXACT, PreparationLimits::default())));
-            assert!(!plan.objects.iter().any(|o| o.id == later || o.id == r.selected_commit));
+            assert_eq!(
+                plan,
+                clean(pick(&s, r, EXACT, PreparationLimits::default()))
+            );
+            assert!(
+                !plan
+                    .objects
+                    .iter()
+                    .any(|o| o.id == later || o.id == r.selected_commit)
+            );
             assert_replay_parent(&s, &plan);
         }
     }
@@ -225,7 +262,10 @@ fn exact_revert_transports_inverse_content_and_inverse_moves() {
         );
         r.direction = ReplayDirection::Revert;
         let plan = clean(pick(&s, r, EXACT, PreparationLimits::default()));
-        assert_eq!(plan.tree, expected_tree(&s, &[(MOVED, b"before\n", 0o100755)]));
+        assert_eq!(
+            plan.tree,
+            expected_tree(&s, &[(MOVED, b"before\n", 0o100755)])
+        );
         assert_replay_parent(&s, &plan);
 
         // The selected commit moved a file; its inverse moves later edits back.
@@ -237,7 +277,10 @@ fn exact_revert_transports_inverse_content_and_inverse_moves() {
         );
         r.direction = ReplayDirection::Revert;
         let plan = clean(pick(&s, r, EXACT, PreparationLimits::default()));
-        assert_eq!(plan.tree, expected_tree(&s, &[(b"old/file", b"later edit\n", 0o100755)]));
+        assert_eq!(
+            plan.tree,
+            expected_tree(&s, &[(b"old/file", b"later edit\n", 0o100755)])
+        );
         assert_replay_parent(&s, &plan);
     }
 }
@@ -245,14 +288,26 @@ fn exact_revert_transports_inverse_content_and_inverse_moves() {
 fn resolution_fixture(format: GitHashAlgorithm) -> (Source, ReplayRequest) {
     pair(
         format,
-        &[(b"old/file", b"base\n", 0o100644), (b"conflict", b"base\n", 0o100644)],
-        &[(MOVED, b"base\n", 0o100755), (b"conflict", b"target\n", 0o100644)],
-        &[(b"old/file", b"changed\n", 0o100644), (b"conflict", b"source\n", 0o100644)],
+        &[
+            (b"old/file", b"base\n", 0o100644),
+            (b"conflict", b"base\n", 0o100644),
+        ],
+        &[
+            (MOVED, b"base\n", 0o100755),
+            (b"conflict", b"target\n", 0o100644),
+        ],
+        &[
+            (b"old/file", b"changed\n", 0o100644),
+            (b"conflict", b"source\n", 0o100644),
+        ],
     )
 }
 
 fn recipe(choice: ResolutionChoice) -> ConflictResolution {
-    ConflictResolution { path: b"conflict".to_vec(), choice }
+    ConflictResolution {
+        path: b"conflict".to_vec(),
+        choice,
+    }
 }
 
 #[test]
@@ -274,14 +329,24 @@ fn explicit_resolution_reuses_aligned_trees_and_accepts_only_actual_conflicts() 
             (ResolutionChoice::Theirs, Some(b"source\n".as_slice())),
             (ResolutionChoice::Delete, None),
             (
-                ResolutionChoice::File { mode: 0o100644, bytes: b"resolved\0\xff\r\n".to_vec() },
+                ResolutionChoice::File {
+                    mode: 0o100644,
+                    bytes: b"resolved\0\xff\r\n".to_vec(),
+                },
                 Some(b"resolved\0\xff\r\n".as_slice()),
             ),
         ] {
             let choices = [recipe(choice)];
             let result = prepare_resolved_replay_with_profile(
-                &s, format, r, &choices, &metadata(), PreparationLimits::default(), EXACT,
-            ).unwrap();
+                &s,
+                format,
+                r,
+                &choices,
+                &metadata(),
+                PreparationLimits::default(),
+                EXACT,
+            )
+            .unwrap();
             assert_eq!(result.resolutions.len(), 1);
             assert_eq!(result.resolutions[0].conflict, conflicts[0]);
             let plan = clean(Ok(result.outcome));
@@ -305,7 +370,10 @@ fn explicit_resolution_reuses_aligned_trees_and_accepts_only_actual_conflicts() 
         ));
         let extra = [
             recipe(ResolutionChoice::Theirs),
-            ConflictResolution { path: MOVED.to_vec(), choice: ResolutionChoice::Delete },
+            ConflictResolution {
+                path: MOVED.to_vec(),
+                choice: ResolutionChoice::Delete,
+            },
         ];
         assert!(matches!(
             prepare_resolved_replay_with_profile(
@@ -314,25 +382,61 @@ fn explicit_resolution_reuses_aligned_trees_and_accepts_only_actual_conflicts() 
             Err(ReplayError::Resolution(error))
                 if matches!(*error, ResolutionError::NonConflictPath(ref path) if path == MOVED)
         ));
-        assert_eq!(s.objects, original_objects, "preparation never installs its candidates");
+        assert_eq!(
+            s.objects, original_objects,
+            "preparation never installs its candidates"
+        );
     }
 }
 
 fn rebase_fixture(format: GitHashAlgorithm) -> (Source, RebaseRequest, Vec<GitOid>, Vec<GitOid>) {
     let mut s = Source::new(format);
-    let stable = (b"stable/keep".as_slice(), b"original\0bytes".as_slice(), 0o100644);
+    let stable = (
+        b"stable/keep".as_slice(),
+        b"original\0bytes".as_slice(),
+        0o100644,
+    );
     let upstream = s.write_commit(&[(b"old/file", BASE, 0o100644), stable], &[], "upstream");
-    let onto = s.write_commit(&[(b"old/file", TARGET, 0o100755), stable], &[upstream], "onto");
-    let first = raw_commit(&mut s, &[(MOVED, BASE, 0o100644), stable], upstream, b"move\r\n\xff");
-    let second = raw_commit(&mut s, &[(MOVED, FIRST, 0o100644), stable], first, b"edit\0second");
-    let third = raw_commit(&mut s, &[(MOVED, THIRD, 0o100644), stable], second, b"third\n");
-    let empty = raw_commit(&mut s, &[(MOVED, THIRD, 0o100644), stable], third, b"originally empty");
+    let onto = s.write_commit(
+        &[(b"old/file", TARGET, 0o100755), stable],
+        &[upstream],
+        "onto",
+    );
+    let first = raw_commit(
+        &mut s,
+        &[(MOVED, BASE, 0o100644), stable],
+        upstream,
+        b"move\r\n\xff",
+    );
+    let second = raw_commit(
+        &mut s,
+        &[(MOVED, FIRST, 0o100644), stable],
+        first,
+        b"edit\0second",
+    );
+    let third = raw_commit(
+        &mut s,
+        &[(MOVED, THIRD, 0o100644), stable],
+        second,
+        b"third\n",
+    );
+    let empty = raw_commit(
+        &mut s,
+        &[(MOVED, THIRD, 0o100644), stable],
+        third,
+        b"originally empty",
+    );
     let expected = [TARGET, MERGED_FIRST, FINAL, FINAL]
         .map(|body| expected_tree(&s, &[(MOVED, body, 0o100755), stable]))
         .to_vec();
     (
         s,
-        RebaseRequest { source_tip: empty, upstream, onto, empty: EmptyCommitPolicy::Stop },
+        RebaseRequest {
+            source_tip: empty,
+            upstream,
+            onto,
+            empty: EmptyCommitPolicy::Stop,
+        },
         vec![first, second, third, empty],
         expected,
     )
@@ -356,9 +460,16 @@ fn assert_rebase_metadata(s: &Source, plan: &PreparedRebase) {
         }
         body.push(b'\n');
         body.extend_from_slice(&original.message);
-        let actual = plan.objects.iter().find(|o| o.id == step.rewritten).unwrap();
+        let actual = plan
+            .objects
+            .iter()
+            .find(|o| o.id == step.rewritten)
+            .unwrap();
         assert_eq!(actual.body, body);
-        assert_eq!(step.rewritten, git_object_id(s.format, GitObjectKind::Commit, &body));
+        assert_eq!(
+            step.rewritten,
+            git_object_id(s.format, GitObjectKind::Commit, &body)
+        );
         parent = step.rewritten;
     }
     assert_eq!(plan.commit, parent);
@@ -369,33 +480,75 @@ fn assert_rebase_metadata(s: &Source, plan: &PreparedRebase) {
 fn complete_rebase_retains_generated_parents_and_reuses_generated_tree_and_blob_bytes() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (s, r, originals, expected) = rebase_fixture(format);
-        let legacy = prepare_rebase(&s, format, r, &committer(), PreparationLimits::default()).unwrap();
+        let legacy =
+            prepare_rebase(&s, format, r, &committer(), PreparationLimits::default()).unwrap();
         assert_eq!(
             legacy,
-            prepare_rebase_with_profile(&s, format, r, &committer(), PreparationLimits::default(), PATH).unwrap()
+            prepare_rebase_with_profile(
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits::default(),
+                PATH
+            )
+            .unwrap()
         );
-        assert!(matches!(legacy, RebasePreparation::Stopped { reason: RebaseStop::Conflicted(_), .. }));
-        let plan = clean_rebase(prepare_rebase_with_profile(
-            &s, format, r, &committer(), PreparationLimits::default(), EXACT,
+        assert!(matches!(
+            legacy,
+            RebasePreparation::Stopped {
+                reason: RebaseStop::Conflicted(_),
+                ..
+            }
         ));
-        assert_eq!(plan.steps.iter().map(|step| step.original).collect::<Vec<_>>(), originals);
-        assert_eq!(plan.steps.iter().map(|step| step.tree).collect::<Vec<_>>(), expected);
+        let plan = clean_rebase(prepare_rebase_with_profile(
+            &s,
+            format,
+            r,
+            &committer(),
+            PreparationLimits::default(),
+            EXACT,
+        ));
+        assert_eq!(
+            plan.steps
+                .iter()
+                .map(|step| step.original)
+                .collect::<Vec<_>>(),
+            originals
+        );
+        assert_eq!(
+            plan.steps.iter().map(|step| step.tree).collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(plan.steps[3].kind, RebaseStepKind::PreservedEmpty);
         assert_eq!(plan.tree, expected[3]);
         assert_rebase_metadata(&s, &plan);
         assert_eq!(
             plan,
             clean_rebase(prepare_rebase_with_profile(
-                &s, format, r, &committer(), PreparationLimits::default(), EXACT,
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits::default(),
+                EXACT,
             ))
         );
         assert!(matches!(
             prepare_rebase_with_profile(
-                &s, format, r, &committer(),
-                PreparationLimits { max_content_merges: 1, ..PreparationLimits::default() },
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits {
+                    max_content_merges: 1,
+                    ..PreparationLimits::default()
+                },
                 EXACT,
             ),
-            Err(RebaseError::Preparation(PreparationError::Budget("content merges")))
+            Err(RebaseError::Preparation(PreparationError::Budget(
+                "content merges"
+            )))
         ));
     }
 }
@@ -408,38 +561,107 @@ fn resolved_rebase_keeps_original_recipe_bindings_and_every_earlier_parent_depen
         let upstream = s.commits[&first].parents[0];
         let second = raw_commit(
             &mut s,
-            &[(b"old/file", b"later\n", 0o100644), (b"conflict", b"source second\n", 0o100644)],
+            &[
+                (b"old/file", b"later\n", 0o100644),
+                (b"conflict", b"source second\n", 0o100644),
+            ],
             first,
             b"second with conflict\xff",
         );
-        let r = RebaseRequest { source_tip: second, upstream, onto: replay.target, empty: EmptyCommitPolicy::Stop };
-        let recipes: Vec<_> = [(first, b"resolved one\n".as_slice()), (second, b"resolved two\n".as_slice())]
-            .into_iter()
-            .map(|(original, bytes)| RebaseCommitResolution {
-                original,
-                paths: vec![recipe(ResolutionChoice::File { mode: 0o100644, bytes: bytes.to_vec() })],
-            })
-            .collect();
+        let r = RebaseRequest {
+            source_tip: second,
+            upstream,
+            onto: replay.target,
+            empty: EmptyCommitPolicy::Stop,
+        };
+        let recipes: Vec<_> = [
+            (first, b"resolved one\n".as_slice()),
+            (second, b"resolved two\n".as_slice()),
+        ]
+        .into_iter()
+        .map(|(original, bytes)| RebaseCommitResolution {
+            original,
+            paths: vec![recipe(ResolutionChoice::File {
+                mode: 0o100644,
+                bytes: bytes.to_vec(),
+            })],
+        })
+        .collect();
         let resolved = prepare_resolved_rebase_with_profile(
-            &s, format, r, &committer(), PreparationLimits::default(), &recipes, EXACT,
-        ).unwrap();
-        assert_eq!(resolved.resolutions.iter().map(|row| row.original).collect::<Vec<_>>(), vec![first, second]);
+            &s,
+            format,
+            r,
+            &committer(),
+            PreparationLimits::default(),
+            &recipes,
+            EXACT,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved
+                .resolutions
+                .iter()
+                .map(|row| row.original)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
         let plan = clean_rebase(Ok(resolved.preparation));
-        assert_eq!(plan.steps[0].tree, expected_tree(&s, &[(MOVED, b"changed\n", 0o100755), (b"conflict", b"resolved one\n", 0o100644)]));
-        assert_eq!(plan.steps[1].tree, expected_tree(&s, &[(MOVED, b"later\n", 0o100755), (b"conflict", b"resolved two\n", 0o100644)]));
+        assert_eq!(
+            plan.steps[0].tree,
+            expected_tree(
+                &s,
+                &[
+                    (MOVED, b"changed\n", 0o100755),
+                    (b"conflict", b"resolved one\n", 0o100644)
+                ]
+            )
+        );
+        assert_eq!(
+            plan.steps[1].tree,
+            expected_tree(
+                &s,
+                &[
+                    (MOVED, b"later\n", 0o100755),
+                    (b"conflict", b"resolved two\n", 0o100644)
+                ]
+            )
+        );
         assert_rebase_metadata(&s, &plan);
         let partial = prepare_resolved_rebase_with_profile(
-            &s, format, r, &committer(), PreparationLimits::default(), &recipes[..1], EXACT,
-        ).unwrap();
-        assert!(matches!(partial.preparation, RebasePreparation::Stopped { original, reason: RebaseStop::Conflicted(_), .. } if original == second));
-        assert!(prepare_resolved_rebase(
-            &s, format, r, &committer(), PreparationLimits::default(), &recipes,
-        ).is_err());
+            &s,
+            format,
+            r,
+            &committer(),
+            PreparationLimits::default(),
+            &recipes[..1],
+            EXACT,
+        )
+        .unwrap();
+        assert!(
+            matches!(partial.preparation, RebasePreparation::Stopped { original, reason: RebaseStop::Conflicted(_), .. } if original == second)
+        );
+        assert!(
+            prepare_resolved_rebase(
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits::default(),
+                &recipes,
+            )
+            .is_err()
+        );
         let mut wrong = recipes.clone();
         wrong[0].original = plan.steps[0].rewritten;
         assert!(matches!(
             prepare_resolved_rebase_with_profile(
-                &s, format, r, &committer(), PreparationLimits::default(), &wrong, EXACT,
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits::default(),
+                &wrong,
+                EXACT,
             ),
             Err(RebaseError::ResolutionOutsideSuffix(_))
         ));
@@ -450,11 +672,48 @@ fn resolved_rebase_keeps_original_recipe_bindings_and_every_earlier_parent_depen
 fn ambiguous_divergent_deleted_occupied_and_attribute_moves_never_fall_back() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let cases: Vec<(Vec<File<'_>>, Vec<File<'_>>, Vec<File<'_>>, u8)> = vec![
-            (vec![(b"old", b"base", 0o100644)], vec![(b"left", b"base", 0o100644)], vec![(b"right", b"base", 0o100644)], 0),
-            (vec![(b"old", b"base", 0o100644)], vec![(b"new", b"base", 0o100644)], vec![], 1),
-            (vec![(b"a", b"base", 0o100644), (b"b", b"base", 0o100644)], vec![(b"new", b"base", 0o100644)], vec![(b"a", b"edited", 0o100644), (b"b", b"base", 0o100644)], 2),
-            (vec![(b"old", b"base", 0o100644)], vec![(b"new", b"base", 0o100644)], vec![(b"old", b"edited", 0o100644), (b"new", b"occupied", 0o100644)], 3),
-            (vec![(b"old", b"base", 0o100644), (b".gitattributes", b"* merge=custom\n", 0o100644)], vec![(b"new", b"base", 0o100644), (b".gitattributes", b"* merge=custom\n", 0o100644)], vec![(b"old", b"edited", 0o100644), (b".gitattributes", b"* merge=custom\n", 0o100644)], 4),
+            (
+                vec![(b"old", b"base", 0o100644)],
+                vec![(b"left", b"base", 0o100644)],
+                vec![(b"right", b"base", 0o100644)],
+                0,
+            ),
+            (
+                vec![(b"old", b"base", 0o100644)],
+                vec![(b"new", b"base", 0o100644)],
+                vec![],
+                1,
+            ),
+            (
+                vec![(b"a", b"base", 0o100644), (b"b", b"base", 0o100644)],
+                vec![(b"new", b"base", 0o100644)],
+                vec![(b"a", b"edited", 0o100644), (b"b", b"base", 0o100644)],
+                2,
+            ),
+            (
+                vec![(b"old", b"base", 0o100644)],
+                vec![(b"new", b"base", 0o100644)],
+                vec![
+                    (b"old", b"edited", 0o100644),
+                    (b"new", b"occupied", 0o100644),
+                ],
+                3,
+            ),
+            (
+                vec![
+                    (b"old", b"base", 0o100644),
+                    (b".gitattributes", b"* merge=custom\n", 0o100644),
+                ],
+                vec![
+                    (b"new", b"base", 0o100644),
+                    (b".gitattributes", b"* merge=custom\n", 0o100644),
+                ],
+                vec![
+                    (b"old", b"edited", 0o100644),
+                    (b".gitattributes", b"* merge=custom\n", 0o100644),
+                ],
+                4,
+            ),
         ];
         for (base, target, applied, kind) in cases {
             let (s, r) = pair(format, &base, &target, &applied);
@@ -479,7 +738,10 @@ fn ambiguous_divergent_deleted_occupied_and_attribute_moves_never_fall_back() {
             &[(b"old", b"edited", 0o100644)],
         );
         let plan = clean(pick(&s, r, EXACT, PreparationLimits::default()));
-        assert_eq!(plan.tree, expected_tree(&s, &[(b"new", b"edited", 0o100644)]));
+        assert_eq!(
+            plan.tree,
+            expected_tree(&s, &[(b"new", b"edited", 0o100644)])
+        );
         assert_replay_parent(&s, &plan);
     }
 }
@@ -495,10 +757,22 @@ fn root_selection_no_change_and_rebase_empty_policies_keep_their_meaning() {
             pick(&s, r, EXACT, PreparationLimits::default()).unwrap(),
             prepare_replay(&s, format, r, &metadata(), PreparationLimits::default()).unwrap()
         );
-        let inaccessible = s.write_commit(&[(b"private", b"no disclosure", 0o100644)], &[], "outside selected history");
+        let inaccessible = s.write_commit(
+            &[(b"private", b"no disclosure", 0o100644)],
+            &[],
+            "outside selected history",
+        );
         s.seen.borrow_mut().clear();
         assert!(matches!(
-            pick(&s, ReplayRequest { selected_commit: inaccessible, ..r }, EXACT, PreparationLimits::default()),
+            pick(
+                &s,
+                ReplayRequest {
+                    selected_commit: inaccessible,
+                    ..r
+                },
+                EXACT,
+                PreparationLimits::default()
+            ),
             Err(ReplayError::CommitOutsideSourceHistory)
         ));
         assert!(!s.seen.borrow().contains(&inaccessible));
@@ -508,16 +782,43 @@ fn root_selection_no_change_and_rebase_empty_policies_keep_their_meaning() {
         let onto = s.write_commit(&moved, &[base], "target move");
         let source = s.write_commit(&moved, &[base], "same source move");
         assert!(matches!(
-            pick(&s, request(onto, source), EXACT, PreparationLimits::default()).unwrap(),
+            pick(
+                &s,
+                request(onto, source),
+                EXACT,
+                PreparationLimits::default()
+            )
+            .unwrap(),
             ReplayPreparation::NoChange { .. }
         ));
-        for empty in [EmptyCommitPolicy::Stop, EmptyCommitPolicy::Drop, EmptyCommitPolicy::Keep] {
-            let r = RebaseRequest { source_tip: source, upstream: base, onto, empty };
+        for empty in [
+            EmptyCommitPolicy::Stop,
+            EmptyCommitPolicy::Drop,
+            EmptyCommitPolicy::Keep,
+        ] {
+            let r = RebaseRequest {
+                source_tip: source,
+                upstream: base,
+                onto,
+                empty,
+            };
             let result = prepare_rebase_with_profile(
-                &s, format, r, &committer(), PreparationLimits::default(), EXACT,
-            ).unwrap();
+                &s,
+                format,
+                r,
+                &committer(),
+                PreparationLimits::default(),
+                EXACT,
+            )
+            .unwrap();
             match empty {
-                EmptyCommitPolicy::Stop => assert!(matches!(result, RebasePreparation::Stopped { reason: RebaseStop::BecameEmpty, .. })),
+                EmptyCommitPolicy::Stop => assert!(matches!(
+                    result,
+                    RebasePreparation::Stopped {
+                        reason: RebaseStop::BecameEmpty,
+                        ..
+                    }
+                )),
                 EmptyCommitPolicy::Drop => {
                     let plan = clean_rebase(Ok(result));
                     assert_eq!(plan.commit, onto);
@@ -533,14 +834,18 @@ fn root_selection_no_change_and_rebase_empty_policies_keep_their_meaning() {
 fn replay_cancelled(error: ReplayError) -> bool {
     match error {
         ReplayError::Preparation(error) => error.is_cancelled(),
-        ReplayError::Resolution(error) => matches!(*error, ResolutionError::Preparation(error) if error.is_cancelled()),
+        ReplayError::Resolution(error) => {
+            matches!(*error, ResolutionError::Preparation(error) if error.is_cancelled())
+        }
         _ => false,
     }
 }
 fn rebase_cancelled(error: RebaseError) -> bool {
     match error {
         RebaseError::Preparation(error) => error.is_cancelled(),
-        RebaseError::Resolution { error, .. } => matches!(error, ResolutionError::Preparation(error) if error.is_cancelled()),
+        RebaseError::Resolution { error, .. } => {
+            matches!(error, ResolutionError::Preparation(error) if error.is_cancelled())
+        }
         _ => false,
     }
 }
@@ -552,22 +857,50 @@ fn cancellation_at_every_exercised_checkpoint_and_shared_limits_return_no_candid
         let choices = [recipe(ResolutionChoice::Theirs)];
         s.polls.set(0);
         prepare_resolved_replay_with_profile(
-            &s, format, r, &choices, &metadata(), PreparationLimits::default(), EXACT,
-        ).unwrap();
+            &s,
+            format,
+            r,
+            &choices,
+            &metadata(),
+            PreparationLimits::default(),
+            EXACT,
+        )
+        .unwrap();
         let polls = s.polls.get();
         for stop in 1..=polls {
             s.polls.set(0);
             s.stop.set(stop);
             s.seen.borrow_mut().clear();
-            assert!(replay_cancelled(prepare_resolved_replay_with_profile(
-                &s, format, r, &choices, &metadata(), PreparationLimits::default(), EXACT,
-            ).unwrap_err()), "replay checkpoint {stop}");
+            assert!(
+                replay_cancelled(
+                    prepare_resolved_replay_with_profile(
+                        &s,
+                        format,
+                        r,
+                        &choices,
+                        &metadata(),
+                        PreparationLimits::default(),
+                        EXACT,
+                    )
+                    .unwrap_err()
+                ),
+                "replay checkpoint {stop}"
+            );
         }
         s.stop.set(usize::MAX);
         for limits in [
-            PreparationLimits { max_tree_entries: 1, ..PreparationLimits::default() },
-            PreparationLimits { max_objects: 1, ..PreparationLimits::default() },
-            PreparationLimits { max_output_bytes: 1, ..PreparationLimits::default() },
+            PreparationLimits {
+                max_tree_entries: 1,
+                ..PreparationLimits::default()
+            },
+            PreparationLimits {
+                max_objects: 1,
+                ..PreparationLimits::default()
+            },
+            PreparationLimits {
+                max_output_bytes: 1,
+                ..PreparationLimits::default()
+            },
         ] {
             assert!(matches!(
                 pick(&s, r, EXACT, limits),
@@ -576,15 +909,34 @@ fn cancellation_at_every_exercised_checkpoint_and_shared_limits_return_no_candid
         }
         let (s, r, _, _) = rebase_fixture(format);
         s.polls.set(0);
-        prepare_rebase_with_profile(&s, format, r, &committer(), PreparationLimits::default(), EXACT).unwrap();
+        prepare_rebase_with_profile(
+            &s,
+            format,
+            r,
+            &committer(),
+            PreparationLimits::default(),
+            EXACT,
+        )
+        .unwrap();
         let polls = s.polls.get();
         for stop in 1..=polls {
             s.polls.set(0);
             s.stop.set(stop);
             s.seen.borrow_mut().clear();
-            assert!(rebase_cancelled(prepare_rebase_with_profile(
-                &s, format, r, &committer(), PreparationLimits::default(), EXACT,
-            ).unwrap_err()), "rebase checkpoint {stop}");
+            assert!(
+                rebase_cancelled(
+                    prepare_rebase_with_profile(
+                        &s,
+                        format,
+                        r,
+                        &committer(),
+                        PreparationLimits::default(),
+                        EXACT,
+                    )
+                    .unwrap_err()
+                ),
+                "rebase checkpoint {stop}"
+            );
         }
         s.stop.set(usize::MAX);
     }

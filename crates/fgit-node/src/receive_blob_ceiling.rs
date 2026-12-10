@@ -113,7 +113,9 @@ mod tests {
             );
         }
         for accepted in [1, 16 * MIB, 64 * MIB, MAX_RECEIVE_BLOB_BYTES] {
-            let selected = config().with_git_daemon_receive_blob_limit(accepted).unwrap();
+            let selected = config()
+                .with_git_daemon_receive_blob_limit(accepted)
+                .unwrap();
             assert_eq!(selected.git_daemon_receive_blob_limit(), Some(accepted));
             // The fabric must be able to store what receive now admits; the
             // buffered ceiling and every other receive bound are unchanged.

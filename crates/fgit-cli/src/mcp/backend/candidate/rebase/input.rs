@@ -195,7 +195,10 @@ pub(super) fn closed_schema(properties: Object, required: &[&str]) -> Value {
 pub(super) fn schema(operation: &str) -> Value {
     let resolving = operation == RESOLVE;
     let mut properties = properties(operation);
-    properties.insert("merge_profile".into(), super::super::replay::input::merge_profile_schema());
+    properties.insert(
+        "merge_profile".into(),
+        super::super::replay::input::merge_profile_schema(),
+    );
     properties.insert("upstream".into(), oid_schema());
     properties.insert("committer".into(), text_schema(1024));
     properties.insert("timestamp".into(), super::super::super::decimal_schema());

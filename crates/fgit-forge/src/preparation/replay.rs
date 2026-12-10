@@ -46,9 +46,8 @@ impl ReplayProfile {
         if self == Self::ExactRenamesV1
             && let Some(base) = base
         {
-            let merged = renames::merge_retaining_with_comparison(
-                planner, base, target, applied, retained,
-            )?;
+            let merged =
+                renames::merge_retaining_with_comparison(planner, base, target, applied, retained)?;
             let [base, target, applied] = merged.comparison.unwrap_or([base, target, applied]);
             return Ok(ReplayTreeMerge {
                 tree: merged.tree,
@@ -86,13 +85,8 @@ impl ReplayTreeMerge {
         choices: &[ConflictResolution],
         retained: &BTreeSet<GitOid>,
     ) -> Result<(GitOid, Vec<ResolvedPath>), ResolutionError> {
-        let result = resolve_discovered_conflicts(
-            planner,
-            self.base,
-            self.target,
-            self.applied,
-            choices,
-        )?;
+        let result =
+            resolve_discovered_conflicts(planner, self.base, self.target, self.applied, choices)?;
         if self.aligned {
             renames::retain_candidate_objects(planner, result.0, retained)?;
         }
@@ -365,7 +359,10 @@ fn prepare_replay_inner<S: MergeObjectSource>(
                 resolutions: Vec::new(),
             });
         }
-        (merged.tree.ok_or(PreparationError::InvalidTree)?, Vec::new())
+        (
+            merged.tree.ok_or(PreparationError::InvalidTree)?,
+            Vec::new(),
+        )
     };
     source.checkpoint()?;
     if tree == target_tree {

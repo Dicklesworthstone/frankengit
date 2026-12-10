@@ -165,7 +165,13 @@ pub fn prepare_rebase_with_profile<S: RebaseObjectSource>(
     profile: ReplayProfile,
 ) -> Result<RebasePreparation, RebaseError> {
     resolutions::prepare_resolved_rebase_with_profile(
-        source, format, request, committer, limits, &[], profile,
+        source,
+        format,
+        request,
+        committer,
+        limits,
+        &[],
+        profile,
     )
     .map(|resolved| resolved.preparation)
 }
@@ -247,13 +253,8 @@ fn prepare_rebase_inner<S: RebaseObjectSource>(
                 retained.insert(*id);
             }
         }
-        let result = profile.merge_trees(
-            &mut planner,
-            Some(parent_tree),
-            tree,
-            input.tree,
-            &retained,
-        )?;
+        let result =
+            profile.merge_trees(&mut planner, Some(parent_tree), tree, input.tree, &retained)?;
         source.checkpoint()?;
         let merged = if planner.conflicts.is_empty() {
             if choices.remove(&original).is_some() {

@@ -473,7 +473,6 @@ fn exact_encoded_result_and_cancellation_budgets_never_return_complete_prefixes(
     );
 }
 
-
 #[test]
 fn optional_merge_profile_is_closed_and_does_not_become_an_inspection_selector() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -483,18 +482,34 @@ fn optional_merge_profile_is_closed_and_does_not_become_an_inspection_selector()
             ("path-merge-v1", ReplayProfile::PathMergeV1),
             ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
         ] {
-            for mut request in [original.clone(), resolve(format, vec![recipe(id(format, 2), vec![side(b"a", "theirs")])])] {
+            for mut request in [
+                original.clone(),
+                resolve(
+                    format,
+                    vec![recipe(id(format, 2), vec![side(b"a", "theirs")])],
+                ),
+            ] {
                 request.insert("merge_profile".into(), text(name));
-                assert_eq!(input::parse(&request, format).unwrap().merge_profile, Some(profile));
+                assert_eq!(
+                    input::parse(&request, format).unwrap().merge_profile,
+                    Some(profile)
+                );
             }
         }
         for value in [
-            Value::Null, Value::Bool(true), text(""), text("linear-v1"),
-            text("builtin-attributes-v1"), text("recursive-path-merge-v1"),
+            Value::Null,
+            Value::Bool(true),
+            text(""),
+            text("linear-v1"),
+            text("builtin-attributes-v1"),
+            text("recursive-path-merge-v1"),
         ] {
             let mut bad = original.clone();
             bad.insert("merge_profile".into(), value);
-            assert_eq!(input::parse(&bad, format).unwrap_err().code, "unsupported_replay_merge_profile");
+            assert_eq!(
+                input::parse(&bad, format).unwrap_err().code,
+                "unsupported_replay_merge_profile"
+            );
         }
     }
     for operation in [PREPARE, RESOLVE, INSPECT] {
@@ -504,10 +519,14 @@ fn optional_merge_profile_is_closed_and_does_not_become_an_inspection_selector()
         if operation == INSPECT {
             assert!(!properties.contains_key("merge_profile"));
         } else {
-            assert_eq!(properties["merge_profile"].object().unwrap()["enum"],
-                Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")]));
+            assert_eq!(
+                properties["merge_profile"].object().unwrap()["enum"],
+                Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")])
+            );
         }
-        let Value::Array(required) = &root["required"] else { unreachable!() };
+        let Value::Array(required) = &root["required"] else {
+            unreachable!()
+        };
         assert!(!required.contains(&text("merge_profile")));
     }
 }

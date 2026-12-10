@@ -716,8 +716,10 @@ fn detailed_ack_can_finish_at_an_authorized_common_ancestor() {
         for version in [UploadPackVersion::V0, UploadPackVersion::V1] {
             let mut repo = Repository::new(format);
             let id = |value| oid(format, value);
-            repo.history.insert(id(1), vec![(id(4), ObjectType::Commit)]);
-            repo.history.insert(id(4), vec![(id(2), ObjectType::Commit)]);
+            repo.history
+                .insert(id(1), vec![(id(4), ObjectType::Commit)]);
+            repo.history
+                .insert(id(4), vec![(id(2), ObjectType::Commit)]);
             let mut upload = machine(&repo, version, WireLimits::default());
             start(&mut upload, &repo, "multi_ack_detailed no-done");
             upload.push_packet(&repo.have(3), &repo).unwrap();

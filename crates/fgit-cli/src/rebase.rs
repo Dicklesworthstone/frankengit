@@ -1,16 +1,18 @@
 //! Native branch rebase preparation, with a separate publication boundary.
 pub(crate) mod resolutions;
-use crate::commit_replay::{decimal, hex, parse_head, parse_merge_profile, token, unhex, write_receipt};
+use crate::commit_replay::{
+    decimal, hex, parse_head, parse_merge_profile, token, unhex, write_receipt,
+};
 use crate::merge_apply::preparation::{publish_new_bundle, render_conflict, require_absent};
 use crate::publication_support::{parse_oid, quote};
 use fgit_crypto::sha256_digest;
 use fgit_forge::preparation::PreparationLimits;
-use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::rebase::resolutions::{RebaseCommitResolution, RebaseResolvedStep};
 use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest, RebaseStep,
     RebaseStepKind, RebaseStop,
 };
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{HeadGeneration, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId};
 use std::collections::BTreeMap;
@@ -485,7 +487,12 @@ mod tests {
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
                 let mut input = args(width);
-                input.extend(["--merge-profile".into(), name.into(), "--max-tree-entries".into(), "16".into()]);
+                input.extend([
+                    "--merge-profile".into(),
+                    name.into(),
+                    "--max-tree-entries".into(),
+                    "16".into(),
+                ]);
                 let explicit = parse(&input).unwrap();
                 assert_eq!(explicit.merge_profile, Some(profile));
                 assert_eq!(explicit.limits.max_tree_entries, 16);
@@ -503,7 +510,15 @@ mod tests {
             assert!(run(&input).is_err());
         }
         let mut duplicate = args(40);
-        duplicate.extend(["--merge-profile", "path-merge-v1", "--merge-profile", "exact-renames-v1"].map(str::to_owned));
+        duplicate.extend(
+            [
+                "--merge-profile",
+                "path-merge-v1",
+                "--merge-profile",
+                "exact-renames-v1",
+            ]
+            .map(str::to_owned),
+        );
         assert!(parse(&duplicate).is_err());
         let mut zero = args(40);
         zero.extend(["--max-tree-entries".into(), "0".into()]);

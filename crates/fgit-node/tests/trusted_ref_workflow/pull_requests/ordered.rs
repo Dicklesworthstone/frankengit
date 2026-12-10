@@ -66,20 +66,33 @@ fn ordered_pr_replays_original_trees_across_metadata_refresh_and_lost_settlement
         assert!(dispatch.succeeded());
         assert_eq!(dispatch.runs()[0].executed_commit(), first);
         assert_eq!(f.count(), "x1", "the first original tree must run first");
-        assert!(historical.to_json().contains("ordered-canonical-pull-request-head-v1"));
+        assert!(
+            historical
+                .to_json()
+                .contains("ordered-canonical-pull-request-head-v1")
+        );
         assert!(historical.to_json().contains("\"version\":\"2\""));
-        assert!(historical
-            .to_json()
-            .contains(&format!("\"observed_ref_tip\":\"{second}\"")));
+        assert!(
+            historical
+                .to_json()
+                .contains(&format!("\"observed_ref_tip\":\"{second}\""))
+        );
         let event = dispatch.run_directory.parent().unwrap().to_path_buf();
         let settled = fs::read(event.join("settled")).unwrap();
         fs::remove_file(event.join("settled")).unwrap();
         f.reopen();
 
         let current = ordered_pr_poll!(f).unwrap();
-        assert_eq!(current.dispatch().unwrap().runs()[0].executed_commit(), second);
+        assert_eq!(
+            current.dispatch().unwrap().runs()[0].executed_commit(),
+            second
+        );
         assert_eq!(fs::read(event.join("settled")).unwrap(), settled);
-        assert_eq!(f.count(), "x12", "handoff recovery must not repeat the first script");
+        assert_eq!(
+            f.count(),
+            "x12",
+            "handoff recovery must not repeat the first script"
+        );
         f.reopen();
         assert_eq!(ordered_pr_poll!(f).unwrap().state(), "previously_settled");
         assert_eq!(f.count(), "x12");
@@ -89,7 +102,10 @@ fn ordered_pr_replays_original_trees_across_metadata_refresh_and_lost_settlement
         data.body = "updated current review metadata".into();
         transition(&f, 7, 2, PullRequestAction::Update, &data);
         let refreshed = ordered_pr_poll!(f).unwrap();
-        assert_eq!(refreshed.dispatch().unwrap().runs()[0].executed_commit(), second);
+        assert_eq!(
+            refreshed.dispatch().unwrap().runs()[0].executed_commit(),
+            second
+        );
         assert_eq!(f.count(), "x122");
         assert_eq!(ordered_pr_poll!(f).unwrap().state(), "previously_settled");
     }
@@ -107,13 +123,18 @@ fn ordered_pr_upgrade_preserves_original_events_and_rejects_latest_only_restart(
         let first = advance_with_effect(&mut f, "1");
         let second = advance_with_effect(&mut f, "2");
         let resumed = ordered_pr_poll!(f).unwrap();
-        assert_eq!(resumed.dispatch().unwrap().runs()[0].executed_commit(), first);
+        assert_eq!(
+            resumed.dispatch().unwrap().runs()[0].executed_commit(),
+            first
+        );
         assert_eq!(fs::read(&original_path).unwrap(), original_bytes);
         f.reopen();
-        assert!(pr_poll!(f, 7)
-            .unwrap_err()
-            .to_string()
-            .contains("requires ordered branch updates"));
+        assert!(
+            pr_poll!(f, 7)
+                .unwrap_err()
+                .to_string()
+                .contains("requires ordered branch updates")
+        );
         assert_eq!(f.count(), "x1");
 
         let node = f.node();
@@ -136,7 +157,10 @@ fn ordered_pr_upgrade_preserves_original_events_and_rejects_latest_only_restart(
         assert!(stopped.dispatch().is_none());
         assert_eq!(f.count(), "x1");
         let resumed = ordered_pr_poll!(f).unwrap();
-        assert_eq!(resumed.dispatch().unwrap().runs()[0].executed_commit(), second);
+        assert_eq!(
+            resumed.dispatch().unwrap().runs()[0].executed_commit(),
+            second
+        );
         assert_eq!(f.count(), "x12");
     }
 }
@@ -160,10 +184,12 @@ fn changed_original_pr_metadata_cannot_forge_the_ordered_source_cursor() {
         assert_ne!(changed, bytes);
         fs::write(&path, changed).unwrap();
         f.reopen();
-        assert!(ordered_pr_poll!(f)
-            .unwrap_err()
-            .to_string()
-            .contains("settlement event identity differs"));
+        assert!(
+            ordered_pr_poll!(f)
+                .unwrap_err()
+                .to_string()
+                .contains("settlement event identity differs")
+        );
         assert_eq!(f.count(), "x");
         fs::write(&path, bytes).unwrap();
         assert!(ordered_pr_poll!(f).unwrap().dispatch().unwrap().succeeded());
@@ -192,9 +218,12 @@ fn rewrite_source(f: &Fixture, old: GitOid, new: GitOid, key: &[u8]) {
             Default::default(),
         ))
         .unwrap();
-    assert!(result.commands.iter().all(|command| {
-        matches!(command.terminal.outcome, DecisionOutcome::Committed { .. })
-    }), "{result:?}");
+    assert!(
+        result.commands.iter().all(|command| {
+            matches!(command.terminal.outcome, DecisionOutcome::Committed { .. })
+        }),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -209,11 +238,18 @@ fn ordered_pr_refuses_unreachable_pending_source_then_resumes_original_batch_ord
         rewrite_source(&f, second, base, b"ordered-pr-force-back");
         f.reopen();
         assert!(ordered_pr_poll!(f).is_err());
-        assert_eq!(f.count(), "x", "unreachable history must not acquire execution");
+        assert_eq!(
+            f.count(),
+            "x",
+            "unreachable history must not acquire execution"
+        );
         rewrite_source(&f, base, second, b"ordered-pr-restore-reachability");
         for expected in [first, second, base, second] {
             let poll = ordered_pr_poll!(f).unwrap();
-            assert_eq!(poll.dispatch().unwrap().runs()[0].executed_commit(), expected);
+            assert_eq!(
+                poll.dispatch().unwrap().runs()[0].executed_commit(),
+                expected
+            );
         }
         assert_eq!(f.count(), "x12x2");
         assert_eq!(ordered_pr_poll!(f).unwrap().state(), "previously_settled");

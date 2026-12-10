@@ -48,10 +48,8 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     let request = backend.command_context();
     checkpoint(&mut || request.is_live())?;
     let prepared = if let Some(choices) = input.resolutions.as_deref() {
-        backend
-            .node
-            .runtime()
-            .block_on(backend.node.prepare_resolved_rebase_bundle_with_profile_in(
+        backend.node.runtime().block_on(
+            backend.node.prepare_resolved_rebase_bundle_with_profile_in(
                 &request,
                 &input.selection.reference,
                 &input.selection.onto_reference,
@@ -62,7 +60,8 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 input.limits,
                 choices,
                 input.merge_profile.unwrap_or(ReplayProfile::PathMergeV1),
-            ))
+            ),
+        )
     } else {
         backend
             .node

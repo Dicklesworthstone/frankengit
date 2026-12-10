@@ -109,8 +109,7 @@ pub(super) fn merge_retaining<S: MergeObjectSource>(
     theirs: GitOid,
     retained: &BTreeSet<GitOid>,
 ) -> Result<Option<GitOid>, PreparationError> {
-    merge_retaining_with_comparison(planner, base, ours, theirs, retained)
-        .map(|result| result.tree)
+    merge_retaining_with_comparison(planner, base, ours, theirs, retained).map(|result| result.tree)
 }
 
 /// The exact comparison that discovered a conflict. Resolution must replay

@@ -29,35 +29,61 @@ fn prepare(f: &QueueFixture) -> (Candidate, Vec<GitOid>) {
         target_tip: f.data.target_tip,
         policy_epoch: f.epoch,
     };
-    let prepared = node.runtime().block_on(node.prepare_pull_request_rebase_bundle_in(
-        &node.request_context(), &subject, &RefVisibility::new(), f.native.base,
-        &RebaseCommitter {
-            identity: "Queue rebaser <queue@example.invalid>".into(),
-            timestamp: 17,
-        },
-        Default::default(), EmptyCommitPolicy::Stop,
-    )).unwrap();
+    let prepared = node
+        .runtime()
+        .block_on(node.prepare_pull_request_rebase_bundle_in(
+            &node.request_context(),
+            &subject,
+            &RefVisibility::new(),
+            f.native.base,
+            &RebaseCommitter {
+                identity: "Queue rebaser <queue@example.invalid>".into(),
+                timestamp: 17,
+            },
+            Default::default(),
+            EmptyCommitPolicy::Stop,
+        ))
+        .unwrap();
     let RebasePreparation::Clean(plan) = prepared.preparation.outcome else {
         panic!("disjoint edits must produce a complete two-commit series");
     };
     assert_eq!(plan.steps.len(), 2);
     let candidate = Candidate {
         data: f.data.clone(),
-        binding: CandidateBinding { merge_base: f.native.base, commit: plan.commit },
+        binding: CandidateBinding {
+            merge_base: f.native.base,
+            commit: plan.commit,
+        },
         epoch: f.epoch,
         bundle: prepared.preparation.bundle.unwrap(),
     };
-    let inspected = node.runtime().block_on(node.inspect_pull_request_rebase_bundle_in(
-        &node.request_context(), &subject, f.native.base, plan.commit, &candidate.bundle,
-        &RefVisibility::new(), None, &Default::default(),
-    )).unwrap();
+    let inspected = node
+        .runtime()
+        .block_on(node.inspect_pull_request_rebase_bundle_in(
+            &node.request_context(),
+            &subject,
+            f.native.base,
+            plan.commit,
+            &candidate.bundle,
+            &RefVisibility::new(),
+            None,
+            &Default::default(),
+        ))
+        .unwrap();
     assert_eq!(inspected.commits.len(), 2);
     assert_eq!(inspected.commits[0].parent, f.data.target_tip);
     assert_eq!(inspected.commits[1].parent, inspected.commits[0].id);
     assert_eq!(inspected.commits[1].id, plan.commit);
-    let rewritten = inspected.commits.iter().map(|commit| commit.id).collect::<Vec<_>>();
+    let rewritten = inspected
+        .commits
+        .iter()
+        .map(|commit| commit.id)
+        .collect::<Vec<_>>();
     for commit in &rewritten {
-        assert!(node.read_git_object(*commit).is_err(), "preparation/inspection stays private");
+        assert!(
+            node.read_git_object(*commit).is_err(),
+            "preparation/inspection stays private"
+        );
     }
     assert_eq!(generation(node), before);
     (candidate, rewritten)
@@ -70,36 +96,71 @@ fn command(f: &QueueFixture, candidate: &Candidate) -> String {
             "&pull_request=1&expected_pull_request_version=1&source_ref_hex={}&target_ref_hex={}",
             "&expected_source_tip={}&expected_target_tip={}&merge_base={}&expected_commit={}"
         ),
-        f.node().repository_incarnation_id(), candidate.data.source_tip.algorithm().as_str(),
-        candidate.epoch.get(), hex(candidate.data.source_ref.as_bytes()), hex(candidate.data.target_ref.as_bytes()),
-        candidate.data.source_tip, candidate.data.target_tip, candidate.binding.merge_base, candidate.binding.commit,
+        f.node().repository_incarnation_id(),
+        candidate.data.source_tip.algorithm().as_str(),
+        candidate.epoch.get(),
+        hex(candidate.data.source_ref.as_bytes()),
+        hex(candidate.data.target_ref.as_bytes()),
+        candidate.data.source_tip,
+        candidate.data.target_tip,
+        candidate.binding.merge_base,
+        candidate.binding.commit,
     )
 }
 
 fn refs(node: &OneNode) -> BTreeMap<RefName, GitOid> {
-    node.runtime().block_on(node.materialize_admission()).unwrap().snapshot().refs.clone()
+    node.runtime()
+        .block_on(node.materialize_admission())
+        .unwrap()
+        .snapshot()
+        .refs
+        .clone()
 }
 
 fn refused_with(reply: &Reply, code: &str) {
     refused(reply);
-    assert!(reply.body.contains(&format!("\"refusal_code\":\"{code}\"")), "{}", reply.raw);
+    assert!(
+        reply.body.contains(&format!("\"refusal_code\":\"{code}\"")),
+        "{}",
+        reply.raw
+    );
     assert!(reply.body.contains("\"refs_changed\":false"));
 }
 
 fn unchanged(node: &OneNode, original: &BTreeMap<RefName, GitOid>, candidate: &Candidate) {
     assert_eq!(&refs(node), original);
-    let queue = node.runtime().block_on(node.read_queue_in(
-        &node.request_context(), &RefVisibility::new(), QueueNumber::FIRST, None,
-    )).unwrap().queue.unwrap();
+    let queue = node
+        .runtime()
+        .block_on(node.read_queue_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            QueueNumber::FIRST,
+            None,
+        ))
+        .unwrap()
+        .queue
+        .unwrap();
     assert_eq!(queue.version.get(), 2);
-    assert_eq!(queue.deterministic_order(), vec![PullRequestNumber::FIRST, PullRequestNumber::try_new(2).unwrap()]);
+    assert_eq!(
+        queue.deterministic_order(),
+        vec![
+            PullRequestNumber::FIRST,
+            PullRequestNumber::try_new(2).unwrap()
+        ]
+    );
     assert!(queue.active_batch.is_none());
-    assert!(node.read_git_object(candidate.binding.commit).is_err(), "refused series was not staged");
+    assert!(
+        node.read_git_object(candidate.binding.commit).is_err(),
+        "refused series was not staged"
+    );
 }
 
 fn landed(
-    node: &OneNode, original: &BTreeMap<RefName, GitOid>, candidate: &Candidate,
-    rewritten: &[GitOid], tree: GitOid,
+    node: &OneNode,
+    original: &BTreeMap<RefName, GitOid>,
+    candidate: &Candidate,
+    rewritten: &[GitOid],
+    tree: GitOid,
 ) {
     let mut expected_refs = original.clone();
     expected_refs.insert(candidate.data.target_ref.clone(), candidate.binding.commit);
@@ -108,24 +169,42 @@ fn landed(
     for id in rewritten {
         let object = node.read_git_object(*id).unwrap();
         let body = std::str::from_utf8(object.payload()).unwrap();
-        let parents = body.lines().filter_map(|line| line.strip_prefix("parent ")).collect::<Vec<_>>();
+        let parents = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("parent "))
+            .collect::<Vec<_>>();
         assert_eq!(parents, vec![parent.to_string()]);
         parent = *id;
     }
     assert_eq!(parent, candidate.binding.commit);
     let final_object = node.read_git_object(parent).unwrap();
-    assert!(std::str::from_utf8(final_object.payload()).unwrap().starts_with(&format!("tree {tree}\n")));
+    assert!(
+        std::str::from_utf8(final_object.payload())
+            .unwrap()
+            .starts_with(&format!("tree {tree}\n"))
+    );
     let request = node.request_context();
-    let selected = node.runtime().block_on(node.read_queue_in(
-        &request, &RefVisibility::new(), QueueNumber::FIRST, None,
-    )).unwrap();
+    let selected = node
+        .runtime()
+        .block_on(node.read_queue_in(&request, &RefVisibility::new(), QueueNumber::FIRST, None))
+        .unwrap();
     let queue = selected.queue.unwrap();
     assert_eq!(queue.version.get(), 4);
-    assert_eq!(queue.deterministic_order(), vec![PullRequestNumber::try_new(2).unwrap()]);
+    assert_eq!(
+        queue.deterministic_order(),
+        vec![PullRequestNumber::try_new(2).unwrap()]
+    );
     assert!(queue.active_batch.is_none());
-    let pulls = node.runtime().block_on(node.read_pull_requests_in(
-        &request, &RefVisibility::new(), 0, 100, Some(selected.source_head),
-    )).unwrap();
+    let pulls = node
+        .runtime()
+        .block_on(node.read_pull_requests_in(
+            &request,
+            &RefVisibility::new(),
+            0,
+            100,
+            Some(selected.source_head),
+        ))
+        .unwrap();
     let first = &pulls.pull_requests[0].event;
     assert_eq!(first.version.get(), 2);
     let ForgeEventPayload::MergeCommittedNative(merge) = &first.payload else {
@@ -135,21 +214,32 @@ fn landed(
     assert_eq!(merge.source_tip, candidate.data.source_tip);
     assert_eq!(merge.target_tip_before, candidate.data.target_tip);
     assert_eq!(pulls.pull_requests[1].event.version.get(), 1);
-    let history = node.runtime().block_on(node.snapshot_history_in(&request)).unwrap();
+    let history = node
+        .runtime()
+        .block_on(node.snapshot_history_in(&request))
+        .unwrap();
     let decision = history.last().unwrap();
     assert_eq!(decision.batch.decisions.len(), 1);
     assert_eq!(decision.batch.committed_rcrs.len(), 1);
     assert_eq!(decision.forge_events.len(), 3);
-    let ForgeEventPayload::MergeQueueChangedNative(formed) = &decision.forge_events[0].payload else {
+    let ForgeEventPayload::MergeQueueChangedNative(formed) = &decision.forge_events[0].payload
+    else {
         panic!("queue formation must share the native merge decision");
     };
-    let ForgeEventPayload::MergeQueueChangedNative(completed) = &decision.forge_events[2].payload else {
+    let ForgeEventPayload::MergeQueueChangedNative(completed) = &decision.forge_events[2].payload
+    else {
         panic!("queue completion must share the native merge decision");
     };
-    let QueueAction::BatchFormed { batch_id, entries } = &formed.action else { panic!("missing queue formation"); };
+    let QueueAction::BatchFormed { batch_id, entries } = &formed.action else {
+        panic!("missing queue formation");
+    };
     assert_eq!(entries, &[PullRequestNumber::FIRST]);
-    assert!(matches!(&decision.forge_events[1].payload, ForgeEventPayload::MergeCommittedNative(value) if value == merge));
-    assert!(matches!(&completed.action, QueueAction::BatchLanded { batch_id: end, entries: done, target_tip } if end == batch_id && done == entries && *target_tip == candidate.binding.commit));
+    assert!(
+        matches!(&decision.forge_events[1].payload, ForgeEventPayload::MergeCommittedNative(value) if value == merge)
+    );
+    assert!(
+        matches!(&completed.action, QueueAction::BatchLanded { batch_id: end, entries: done, target_tip } if end == batch_id && done == entries && *target_tip == candidate.binding.commit)
+    );
 }
 
 #[test]
@@ -175,52 +265,132 @@ fn complete_series_landing_requires_review_and_recovers_the_original_lost_respon
         unchanged(f.node(), &original, &candidate);
 
         let server = f.start(1, true);
-        let denied = land(&server.client, ROUTE, "missing-rebase-review", &command, Some(&candidate.bundle), true);
+        let denied = land(
+            &server.client,
+            ROUTE,
+            "missing-rebase-review",
+            &command,
+            Some(&candidate.bundle),
+            true,
+        );
         refused_with(&denied, "EvidenceMissing");
         server.finish();
         f.reopen();
         unchanged(f.node(), &original, &candidate);
 
         let server = f.start(3, true);
-        accepted(&send(&server.client, "reviews/approve", 'b', "review-rebase-series",
-            &(review_form(&candidate, 0) + "&method=rebase"), Some(&candidate.bundle), true));
-        assert_eq!(land(&server.client, ROUTE, "missing-rebase-review", &command, None, true), denied);
+        accepted(&send(
+            &server.client,
+            "reviews/approve",
+            'b',
+            "review-rebase-series",
+            &(review_form(&candidate, 0) + "&method=rebase"),
+            Some(&candidate.bundle),
+            true,
+        ));
+        assert_eq!(
+            land(
+                &server.client,
+                ROUTE,
+                "missing-rebase-review",
+                &command,
+                None,
+                true
+            ),
+            denied
+        );
         let mut lost = connection(&server.client);
-        lost.write_all(&land_wire(&server.client, ROUTE, "lost-rebase", &command, Some(&candidate.bundle), false)).unwrap();
+        lost.write_all(&land_wire(
+            &server.client,
+            ROUTE,
+            "lost-rebase",
+            &command,
+            Some(&candidate.bundle),
+            false,
+        ))
+        .unwrap();
         lost.shutdown(Shutdown::Write).unwrap();
         drop(lost);
         // Finish the original request before retrying without its bundle.
         assert_eq!(server.finish().accepted_sessions(), 3);
         f.reopen();
-        assert_eq!(generation(f.node()), before + 3, "one refusal, one review, one landing");
+        assert_eq!(
+            generation(f.node()),
+            before + 3,
+            "one refusal, one review, one landing"
+        );
         landed(f.node(), &original, &candidate, &rewritten, tree);
 
         let server = f.start(5, true);
         let published = land(&server.client, ROUTE, "lost-rebase", &command, None, false);
         accepted(&published);
-        assert!(published.body.contains("\"name\":\"land-rebase\",\"method\":\"rebase\""));
+        assert!(
+            published
+                .body
+                .contains("\"name\":\"land-rebase\",\"method\":\"rebase\"")
+        );
         assert!(published.body.contains("\"refs_changed\":true"));
         assert!(published.body.contains(&MERGER.to_string()));
-        assert_eq!(land(&server.client, ROUTE, "lost-rebase", &command, Some(&[]), true), published);
+        assert_eq!(
+            land(
+                &server.client,
+                ROUTE,
+                "lost-rebase",
+                &command,
+                Some(&[]),
+                true
+            ),
+            published
+        );
         let outcome = lookup(&server.client, 'c', "lost-rebase");
         status(&outcome, 200);
         let publication = document(published.body.as_bytes());
         assert!(outcome.body.contains(text_field(&publication, "tx_id")));
         assert!(outcome.body.contains("committed"));
-        assert_eq!(land(&server.client, ROUTE, "missing-rebase-review", &command, None, false), denied);
-        let changed = land(&server.client, ROUTE, "lost-rebase",
-            &replace_field(&command, "expected_version", "4"), Some(&candidate.bundle), true);
+        assert_eq!(
+            land(
+                &server.client,
+                ROUTE,
+                "missing-rebase-review",
+                &command,
+                None,
+                false
+            ),
+            denied
+        );
+        let changed = land(
+            &server.client,
+            ROUTE,
+            "lost-rebase",
+            &replace_field(&command, "expected_version", "4"),
+            Some(&candidate.bundle),
+            true,
+        );
         status(&changed, 409);
         assert!(changed.body.contains("idempotency_key_reuse"));
         assert_eq!(server.finish().accepted_sessions(), 5);
         f.reopen();
-        assert_eq!(generation(f.node()), before + 3, "recovery never creates another decision");
+        assert_eq!(
+            generation(f.node()),
+            before + 3,
+            "recovery never creates another decision"
+        );
     }
 }
 
 fn withheld_landing(client: &Endpoint, token: char) -> Reply {
-    exchange(client, &request(client, "POST", ROUTE, token,
-        "Content-Type: multipart/form-data; boundary=queue-http-preparation\r\nContent-Length: 60000\r\nExpect: 100-continue\r\nIdempotency-Key: unaccepted-rebase\r\n", &[]), false)
+    exchange(
+        client,
+        &request(
+            client,
+            "POST",
+            ROUTE,
+            token,
+            "Content-Type: multipart/form-data; boundary=queue-http-preparation\r\nContent-Length: 60000\r\nExpect: 100-continue\r\nIdempotency-Key: unaccepted-rebase\r\n",
+            &[],
+        ),
+        false,
+    )
 }
 
 #[test]
@@ -253,24 +423,68 @@ fn rebase_landing_enforces_independent_grants_and_live_target_ref_ceilings() {
             assert!(!denied.raw.contains("100 Continue"));
         }
         replace(&f.credentials, &original.replace(&target, "none"));
-        let denied = land(&server.client, ROUTE, "scope-reusable-rebase", &command, Some(&candidate.bundle), false);
+        let denied = land(
+            &server.client,
+            ROUTE,
+            "scope-reusable-rebase",
+            &command,
+            Some(&candidate.bundle),
+            false,
+        );
         status(&denied, 403);
         assert!(denied.body.contains("ref_write_scope_denied"));
         let absent = lookup(&server.client, 'c', "scope-reusable-rebase");
         status(&absent, 200);
         assert!(absent.body.contains("key_not_observed"));
-        replace(&f.credentials, &original.replace(&target, &format!("exact:{}", hex(f.data.source_ref.as_bytes()))));
-        status(&land(&server.client, ROUTE, "scope-reusable-rebase", &command, Some(&candidate.bundle), true), 403);
+        replace(
+            &f.credentials,
+            &original.replace(
+                &target,
+                &format!("exact:{}", hex(f.data.source_ref.as_bytes())),
+            ),
+        );
+        status(
+            &land(
+                &server.client,
+                ROUTE,
+                "scope-reusable-rebase",
+                &command,
+                Some(&candidate.bundle),
+                true,
+            ),
+            403,
+        );
         replace(&f.credentials, &original);
-        accepted(&land(&server.client, ROUTE, "scope-reusable-rebase", &command, Some(&candidate.bundle), true));
+        accepted(&land(
+            &server.client,
+            ROUTE,
+            "scope-reusable-rebase",
+            &command,
+            Some(&candidate.bundle),
+            true,
+        ));
         replace(&f.credentials, &original.replace(&target, "none"));
-        status(&land(&server.client, ROUTE, "scope-reusable-rebase", &command, None, false), 403);
+        status(
+            &land(
+                &server.client,
+                ROUTE,
+                "scope-reusable-rebase",
+                &command,
+                None,
+                false,
+            ),
+            403,
+        );
         let outcome = lookup(&server.client, 'c', "scope-reusable-rebase");
         status(&outcome, 200);
         assert!(outcome.body.contains("committed"));
         assert_eq!(server.finish().accepted_sessions(), 8);
         f.reopen();
-        assert_eq!(generation(f.node()), before + 1, "authorization failures consume no key or decision");
+        assert_eq!(
+            generation(f.node()),
+            before + 1,
+            "authorization failures consume no key or decision"
+        );
         landed(f.node(), &original_refs, &candidate, &rewritten, tree);
     }
 }
@@ -286,9 +500,23 @@ fn queue_rebase_keeps_method_and_stale_queue_refusals_immutable_after_restart() 
         let command = command(&f, &candidate);
         let stale_command = replace_field(&command, "expected_version", "1");
         let server = f.start(2, true);
-        let wrong = land(&server.client, "/api/v1/queues/1/land-squash", "wrong-rebase-method", &command, Some(&candidate.bundle), false);
+        let wrong = land(
+            &server.client,
+            "/api/v1/queues/1/land-squash",
+            "wrong-rebase-method",
+            &command,
+            Some(&candidate.bundle),
+            false,
+        );
         refused_with(&wrong, "EvidenceInvalid");
-        let stale = land(&server.client, ROUTE, "stale-rebase-queue", &stale_command, Some(&candidate.bundle), true);
+        let stale = land(
+            &server.client,
+            ROUTE,
+            "stale-rebase-queue",
+            &stale_command,
+            Some(&candidate.bundle),
+            true,
+        );
         refused_with(&stale, "EvidenceStale");
         server.finish();
         f.reopen();
@@ -296,13 +524,57 @@ fn queue_rebase_keeps_method_and_stale_queue_refusals_immutable_after_restart() 
         unchanged(f.node(), &original, &candidate);
 
         let server = f.start(5, true);
-        assert_eq!(land(&server.client, "/api/v1/queues/1/land-squash", "wrong-rebase-method", &command, None, true), wrong);
-        let changed = land(&server.client, ROUTE, "wrong-rebase-method", &command, Some(&candidate.bundle), false);
+        assert_eq!(
+            land(
+                &server.client,
+                "/api/v1/queues/1/land-squash",
+                "wrong-rebase-method",
+                &command,
+                None,
+                true
+            ),
+            wrong
+        );
+        let changed = land(
+            &server.client,
+            ROUTE,
+            "wrong-rebase-method",
+            &command,
+            Some(&candidate.bundle),
+            false,
+        );
         status(&changed, 409);
         assert!(changed.body.contains("idempotency_key_reuse"));
-        accepted(&land(&server.client, ROUTE, "right-rebase-method", &command, Some(&candidate.bundle), true));
-        assert_eq!(land(&server.client, ROUTE, "stale-rebase-queue", &stale_command, None, false), stale);
-        assert_eq!(land(&server.client, "/api/v1/queues/1/land-squash", "wrong-rebase-method", &command, Some(&[]), true), wrong);
+        accepted(&land(
+            &server.client,
+            ROUTE,
+            "right-rebase-method",
+            &command,
+            Some(&candidate.bundle),
+            true,
+        ));
+        assert_eq!(
+            land(
+                &server.client,
+                ROUTE,
+                "stale-rebase-queue",
+                &stale_command,
+                None,
+                false
+            ),
+            stale
+        );
+        assert_eq!(
+            land(
+                &server.client,
+                "/api/v1/queues/1/land-squash",
+                "wrong-rebase-method",
+                &command,
+                Some(&[]),
+                true
+            ),
+            wrong
+        );
         server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before + 3);

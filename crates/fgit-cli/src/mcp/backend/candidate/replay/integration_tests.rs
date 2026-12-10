@@ -443,7 +443,6 @@ fn direct_replay_handlers_require_source_read_and_keep_sponsored_agents_excluded
     assert_eq!(f.head(), before);
 }
 
-
 #[test]
 fn protocol_rename_replay_is_explicit_and_native_inspection_publication_remain_separate() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -468,36 +467,70 @@ fn protocol_rename_replay_is_explicit_and_native_inspection_publication_remain_s
         assert_eq!(prepared["state"].text(), Some("prepared"));
         assert_eq!(prepared["merge_profile"].text(), Some("exact-renames-v1"));
         assert_eq!(prepared["profile"].text(), Some("path-v1"));
-        let candidate = GitOid::from_hex(format, prepared["candidate_commit"].text().unwrap()).unwrap();
+        let candidate =
+            GitOid::from_hex(format, prepared["candidate_commit"].text().unwrap()).unwrap();
         assert!(fixture.backend().node.read_git_object(candidate).is_err());
         let inspection = prepared["inspection_arguments"].object().unwrap().clone();
         assert!(!inspection.contains_key("merge_profile"));
         let mut bad = inspection.clone();
         bad.insert("merge_profile".into(), text("exact-renames-v1"));
-        assert_eq!(fixture.call(NAME, &bad).unwrap_err().code, "unknown_argument");
+        assert_eq!(
+            fixture.call(NAME, &bad).unwrap_err().code,
+            "unknown_argument"
+        );
         let inspected = fixture.call(NAME, &inspection).unwrap();
         let review = inspected.object().unwrap()["review"].object().unwrap();
-        let Value::Array(entries) = &review["entries"] else { unreachable!() };
+        let Value::Array(entries) = &review["entries"] else {
+            unreachable!()
+        };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].object().unwrap()["path_hex"].text(), Some(hex(b"moved").as_str()));
+        assert_eq!(
+            entries[0].object().unwrap()["path_hex"].text(),
+            Some(hex(b"moved").as_str())
+        );
         let mut bounded = args.clone();
         bounded.insert("max_commits".into(), json::number(1));
-        assert_eq!(fixture.call(NAME, &bounded).unwrap_err().code, "resource_limit");
+        assert_eq!(
+            fixture.call(NAME, &bounded).unwrap_err().code,
+            "resource_limit"
+        );
         assert_eq!(fixture.head(), before);
 
         let mut publication = prepared["publication_arguments"].object().unwrap().clone();
         assert!(!publication.contains_key("merge_profile"));
         publication.insert("idempotency_key".into(), text("exact-rename-replay"));
-        assert_eq!(fixture.call("frankengit_source_publish", &publication).unwrap_err().code, "tool_not_granted");
+        assert_eq!(
+            fixture
+                .call("frankengit_source_publish", &publication)
+                .unwrap_err()
+                .code,
+            "tool_not_granted"
+        );
         fixture.allow_publication();
-        let applied = fixture.call("frankengit_source_publish", &publication).unwrap();
-        assert_eq!(applied.object().unwrap()["outcome"].text(), Some("committed"));
-        assert_eq!(fixture.blob(b"moved").unwrap().object().unwrap()["bytes_hex"].text(), Some(hex(b"selected\n").as_str()));
+        let applied = fixture
+            .call("frankengit_source_publish", &publication)
+            .unwrap();
+        assert_eq!(
+            applied.object().unwrap()["outcome"].text(),
+            Some("committed")
+        );
+        assert_eq!(
+            fixture.blob(b"moved").unwrap().object().unwrap()["bytes_hex"].text(),
+            Some(hex(b"selected\n").as_str())
+        );
         assert!(fixture.blob(b"README").is_err());
         assert!(fixture.blob(b"later-file").is_err());
         let options = fixture.options();
         fixture.reopen(options);
-        assert_eq!(applied, fixture.call("frankengit_source_publish", &publication).unwrap());
-        assert_eq!(fixture.call(NAME, &args).unwrap_err().code, "source_snapshot_moved");
+        assert_eq!(
+            applied,
+            fixture
+                .call("frankengit_source_publish", &publication)
+                .unwrap()
+        );
+        assert_eq!(
+            fixture.call(NAME, &args).unwrap_err().code,
+            "source_snapshot_moved"
+        );
     }
 }

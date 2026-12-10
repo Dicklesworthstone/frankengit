@@ -212,7 +212,13 @@ impl Fixture {
         // Revert the target-only edit while moving the original base bytes.
         // The selected source commit still edits README at its original path.
         let patch = b"diff --git a/README b/README\ndeleted file mode 100644\n--- a/README\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\ndiff --git a/moved b/moved\nnew file mode 100755\n--- /dev/null\n+++ b/moved\n@@ -0,0 +1 @@\n+base\n";
-        fixture.target = apply_patch(&fixture.backend().node, &fixture.reference, fixture.target, patch, b"target-move");
+        fixture.target = apply_patch(
+            &fixture.backend().node,
+            &fixture.reference,
+            fixture.target,
+            patch,
+            b"target-move",
+        );
         fixture
     }
 

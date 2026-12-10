@@ -5,7 +5,9 @@ mod resolution;
 use crate::merge_apply::preparation::{publish_new_bundle, render_conflict, require_absent};
 use crate::publication_support::{parse_oid, quote, read_bundle};
 use fgit_crypto::sha256_digest;
-use fgit_forge::preparation::replay::{ReplayDirection, ReplayPreparation, ReplayProfile, ReplayRequest};
+use fgit_forge::preparation::replay::{
+    ReplayDirection, ReplayPreparation, ReplayProfile, ReplayRequest,
+};
 use fgit_forge::preparation::{MergeMetadata, PreparationLimits};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
@@ -613,7 +615,12 @@ mod tests {
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
             ] {
                 let mut input = args(width);
-                input.extend(["--merge-profile".into(), name.into(), "--max-tree-entries".into(), "16".into()]);
+                input.extend([
+                    "--merge-profile".into(),
+                    name.into(),
+                    "--max-tree-entries".into(),
+                    "16".into(),
+                ]);
                 let explicit = parse(&input, ReplayDirection::CherryPick).unwrap();
                 assert_eq!(explicit.merge_profile, Some(profile));
                 assert_eq!(explicit.limits.max_tree_entries, 16);
@@ -624,14 +631,28 @@ mod tests {
                 assert_eq!(receipt.replace(&field, ""), default);
             }
         }
-        for value in ["", "path-v1", "recursive-v1", "builtin-v1", "EXACT-RENAMES-V1"] {
+        for value in [
+            "",
+            "path-v1",
+            "recursive-v1",
+            "builtin-v1",
+            "EXACT-RENAMES-V1",
+        ] {
             let mut input = args(40);
             input.extend(["--merge-profile".into(), value.into()]);
             assert!(parse(&input, ReplayDirection::CherryPick).is_err());
             assert!(run(&input, ReplayDirection::CherryPick).is_err());
         }
         let mut duplicate = args(40);
-        duplicate.extend(["--merge-profile", "path-merge-v1", "--merge-profile", "exact-renames-v1"].map(str::to_owned));
+        duplicate.extend(
+            [
+                "--merge-profile",
+                "path-merge-v1",
+                "--merge-profile",
+                "exact-renames-v1",
+            ]
+            .map(str::to_owned),
+        );
         assert!(parse(&duplicate, ReplayDirection::CherryPick).is_err());
         let mut zero = args(40);
         zero.extend(["--max-tree-entries".into(), "0".into()]);

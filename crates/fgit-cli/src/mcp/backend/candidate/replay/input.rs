@@ -252,7 +252,9 @@ pub(in super::super) fn resolutions(args: &Object) -> Result<Vec<ConflictResolut
     Ok(result)
 }
 
-pub(in super::super) fn parse_merge_profile(args: &Object) -> Result<Option<ReplayProfile>, ToolError> {
+pub(in super::super) fn parse_merge_profile(
+    args: &Object,
+) -> Result<Option<ReplayProfile>, ToolError> {
     let Some(value) = args.get("merge_profile") else {
         return Ok(None);
     };
@@ -266,8 +268,16 @@ pub(in super::super) fn parse_merge_profile(args: &Object) -> Result<Option<Repl
 pub(in super::super) fn merge_profile_schema() -> Value {
     object([
         ("type", text("string")),
-        ("enum", Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")])),
-        ("description", text("Optional explicit replay merge algorithm. Omission preserves path-merge-v1 and the existing receipt. exact-renames-v1 follows unique equal-blob file moves under the same bounded work allowance; repeat the selection when resolving conflicts.")),
+        (
+            "enum",
+            Value::Array(vec![text("path-merge-v1"), text("exact-renames-v1")]),
+        ),
+        (
+            "description",
+            text(
+                "Optional explicit replay merge algorithm. Omission preserves path-merge-v1 and the existing receipt. exact-renames-v1 follows unique equal-blob file moves under the same bounded work allowance; repeat the selection when resolving conflicts.",
+            ),
+        ),
     ])
 }
 
