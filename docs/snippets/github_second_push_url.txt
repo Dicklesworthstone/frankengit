@@ -1,0 +1,25 @@
+Keep GitHub as your primary remote and mirror every push to FrankenGit:
+
+1. Register both push URLs on `origin` (once any push URL is set, Git stops
+   pushing to the fetch URL unless GitHub is also listed):
+
+   git remote set-url --add --push origin <github-url>
+   git remote set-url --add --push origin <frankengit-url>
+   git remote -v
+
+2. Push as usual (`git push origin <branch>`). Git pushes to GitHub first and
+   FrankenGit second.
+
+3. If one remote rejects the push, Git exits non-zero even though the other
+   remote may have accepted it. Inspect both tips:
+
+   git ls-remote <github-url> refs/heads/<branch>
+   git ls-remote <frankengit-url> refs/heads/<branch>
+
+4. Bring FrankenGit back in line with GitHub using an explicit expected old tip
+   (never use a blind `git push --force`):
+
+   git push --force-with-lease=refs/heads/<branch>:<frankengit-oid> <frankengit-url> <github-oid>:refs/heads/<branch>
+
+Limits: dual pushes are sequential and not atomic; GitHub remains the system of
+record; refs created only on FrankenGit are not copied back to GitHub.
