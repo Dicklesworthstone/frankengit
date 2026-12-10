@@ -1526,6 +1526,7 @@ export CARGO_TARGET_DIR=/data/frankengit-targets/verify-my-pane
 ./scripts/verify.sh fast
 ./scripts/verify.sh proof
 ./scripts/verify.sh full
+./scripts/verify.sh release-single-node
 ./scripts/verify.sh release
 ```
 
@@ -1538,6 +1539,17 @@ two-writer publication race with the pinned Lean kernel. It also checks that a
 stale vector or a changed claim artifact is refused. [FG-041 inputs and toolchain](proofs/fg041/README.md)
 
 The documentation/constitution/fast bootstrap lanes exist today. `full` and `release` deliberately return a typed exit-3 refusal until real conformance, fault, native-target, and artifact gates land; a dormant gate never reports success.
+
+### Single-node release profile (`single-node`)
+
+Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv). While any of its 45 kept FG-091 release-gate owners remains open, the lane exits `3` and lists every open blocker; `./scripts/verify.sh release` continues to gate the full FG-091 release surface unchanged.
+
+A `single-node` release carries four explicit, published non-claims — it does **not** cover:
+
+- **Distributed multi-region operation** (`frankengit-fg036b-distributed-faults-3ab`): multi-region replication, network partitions, and region-loss failover are excluded.
+- **Networked ATP-Git transfer** (`frankengit-root-doctrine-x2mv.4.88`): multi-endpoint networked ATP-Git transfer is excluded.
+- **Git LFS** (`frankengit-fg053-lfs-i3h`): Git LFS transfer and LFS payload custody are excluded.
+- **Multiple tenants** (`frankengit-fg071-cross-tenant-oracle-nrpg`): multi-tenant isolation and cross-tenant existence-oracle defenses are excluded.
 
 No invocation is evidence for a later revision. A green local crate test, a
 dirty-worktree lane, a `batch_pending` bead, or an older replay artifact will not
@@ -1595,6 +1607,7 @@ See the full map in [`COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENGIT.md`](COMPR
 | [`docs/GIT_COMPATIBILITY_MATRIX.md`](docs/GIT_COMPATIBILITY_MATRIX.md) | Decomposed Git/forge compatibility targets |
 | [`docs/AGENT_PROTOCOL.md`](docs/AGENT_PROTOCOL.md) | Intent Runs, Context Packets, effects, evidence, cancellation |
 | [`docs/LOCAL_VERIFICATION_AND_RELEASE_PIPELINE.md`](docs/LOCAL_VERIFICATION_AND_RELEASE_PIPELINE.md) | DSR/local lanes and root-last release manifest |
+| [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md) | Pre-1.0 `single-node` release profile manifest, 45 kept FG-091 owners, and 4 published non-claims |
 | [`docs/INITIAL_ISSUE_BACKLOG.md`](docs/INITIAL_ISSUE_BACKLOG.md) | Dependency-ordered first executable slices |
 | [`docs/RESEARCH_PROVENANCE.md`](docs/RESEARCH_PROVENANCE.md) | Exact source lineage and adaptations |
 | [`AGENTS.md`](AGENTS.md) | Human and coding-agent contribution contract |

@@ -814,10 +814,20 @@ docs
 constitution
 fast
 full
+release-single-node
 release
 ```
 
 `full` and `release` remain explicitly dormant/spec-only until their real implementation surfaces exist; they must not report fake green coverage.
+
+Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (`frankengit-epic-zy8q.56`), `release-single-node` gates a bounded **pre-1.0 `single-node`, single-tenant release profile** governed by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv). It verifies exact owner-set equality against FG-091 minus four owner-ruled exclusions and refuses (exit `3`) while any of its 45 kept owners remains open. Its four published non-claims are:
+
+- `frankengit-fg036b-distributed-faults-3ab` — distributed multi-region operation, network partitions, and region-loss failover;
+- `frankengit-root-doctrine-x2mv.4.88` — networked ATP-Git multi-endpoint transfer;
+- `frankengit-fg053-lfs-i3h` — Git LFS transfer and LFS payload custody;
+- `frankengit-fg071-cross-tenant-oracle-nrpg` — multi-tenant isolation and cross-tenant existence-oracle defenses.
+
+All four remain hard release blockers on the full `release` profile (`frankengit-fg091-release-gate-vem2`). Passing `release-single-node` never claims coverage of distributed operation, networked ATP-Git, Git LFS, or multiple tenants.
 
 ### 24.2 Exact test-suite manifest
 
@@ -892,3 +902,5 @@ Deleting or weakening a test because it is inconvenient requires an ADR/evidence
 ## 27. Verification completion criterion
 
 Verification is complete only for a named source/dependency/toolchain/format/policy/deployment profile and claim set. There is no final global “verified” bit. A new dependency, toolchain, format epoch, backend, target, optimization, policy, or threat can invalidate evidence and demote claims automatically.
+
+For the pre-1.0 `single-node` deployment profile (`./scripts/verify.sh release-single-node`, [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), [`registries/release_profiles.tsv`](registries/release_profiles.tsv)), verification completion covers only the 45 kept FG-091 owners and explicitly excludes distributed multi-region operation (`frankengit-fg036b-distributed-faults-3ab`), networked ATP-Git transfer (`frankengit-root-doctrine-x2mv.4.88`), Git LFS (`frankengit-fg053-lfs-i3h`), and multi-tenant isolation (`frankengit-fg071-cross-tenant-oracle-nrpg`).
