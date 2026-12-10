@@ -122,10 +122,174 @@ fn run() -> Result<(), BenchmarkRefusal> {
             }
             Ok(())
         }
+        Some("delta-prototype") => run_delta_prototype(arguments),
         _ => Err(BenchmarkRefusal::MissingRequiredField(
-            "command: self-test | transport-baseline | authority-baseline, each --out <directory>",
+            "command: self-test | transport-baseline | authority-baseline | delta-prototype",
         )),
     }
+}
+
+fn run_delta_prototype(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<(), BenchmarkRefusal> {
+    use fgit_benchmark::delta_prototype::{
+        PrototypeRunConfig, recursive_tree_digest_hex, result_to_ndjson_line, run_all_candidates,
+        source::ObjectCorpus,
+    };
+
+    let mut git_mirror: Option<PathBuf> = None;
+    let mut fg_root: Option<PathBuf> = None;
+    let mut packed_bytes_override: Option<u64> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut sha = "unknown".to_owned();
+    let mut repo = "unknown".to_owned();
+    let mut corpus_class = "unknown".to_owned();
+    let mut commit = "unknown".to_owned();
+    let mut threads: usize = 8;
+    let mut aa_passes: usize = 2;
+    let mut check_readonly_digest = false;
+
+    while let Some(flag) = arguments.next() {
+        let mut next_val = |name: &'static str| -> Result<String, BenchmarkRefusal> {
+            arguments
+                .next()
+                .ok_or(BenchmarkRefusal::MissingRequiredField(name))
+        };
+        match flag.as_str() {
+            "--git-mirror" => git_mirror = Some(PathBuf::from(next_val("--git-mirror")?)),
+            "--fg-root" => fg_root = Some(PathBuf::from(next_val("--fg-root")?)),
+            "--packed-bytes" => {
+                let raw = next_val("--packed-bytes")?;
+                packed_bytes_override =
+                    Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                                field: "--packed-bytes",
+                                detail: "must be an unsigned integer".to_owned(),
+                            })?,
+                    );
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val("--out")?)),
+            "--sha" => sha = next_val("--sha")?,
+            "--repo" => repo = next_val("--repo")?,
+            "--corpus-class" => corpus_class = next_val("--corpus-class")?,
+            "--commit" => commit = next_val("--commit")?,
+            "--threads" => {
+                let raw = next_val("--threads")?;
+                threads = raw
+                    .parse::<usize>()
+                    .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                        field: "--threads",
+                        detail: "must be a positive integer".to_owned(),
+                    })?;
+            }
+            "--aa-passes" => {
+                let raw = next_val("--aa-passes")?;
+                aa_passes = raw
+                    .parse::<usize>()
+                    .map_err(|_| BenchmarkRefusal::InvalidMetric {
+                        field: "--aa-passes",
+                        detail: "must be a positive integer".to_owned(),
+                    })?;
+            }
+            "--verify-readonly-digest" => check_readonly_digest = true,
+            other => {
+                return Err(BenchmarkRefusal::InvalidMetric {
+                    field: "delta-prototype flag",
+                    detail: format!("unknown flag `{other}`"),
+                });
+            }
+        }
+    }
+
+    let source_path = match (&git_mirror, &fg_root) {
+        (Some(p), None) | (None, Some(p)) => p.clone(),
+        _ => {
+            return Err(BenchmarkRefusal::MissingRequiredField(
+                "specify exactly one of --git-mirror <dir> or --fg-root <dir>",
+            ));
+        }
+    };
+    let digest_before = if check_readonly_digest {
+        Some(
+            recursive_tree_digest_hex(&source_path).map_err(|detail| BenchmarkRefusal::Io {
+                operation: "digest source tree before run",
+                detail,
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let corpus = match (&git_mirror, &fg_root) {
+        (Some(path), None) => ObjectCorpus::open_git_mirror(path),
+        (None, Some(path)) => ObjectCorpus::open_fg_root(path, packed_bytes_override),
+        _ => unreachable!(),
+    }
+    .map_err(|detail| BenchmarkRefusal::Io {
+        operation: "open object corpus",
+        detail,
+    })?;
+
+    let config = PrototypeRunConfig {
+        sha,
+        repo,
+        corpus_class,
+        commit,
+        threads: threads.max(1),
+        aa_passes: aa_passes.max(1),
+    };
+    let results = run_all_candidates(&corpus, &config).map_err(|detail| {
+        BenchmarkRefusal::WorkloadFailed {
+            variant: fgit_benchmark::Variant::Candidate,
+            detail,
+        }
+    })?;
+
+    if let Some(before) = digest_before {
+        let after =
+            recursive_tree_digest_hex(&source_path).map_err(|detail| BenchmarkRefusal::Io {
+                operation: "digest source tree after run",
+                detail,
+            })?;
+        if before != after {
+            return Err(BenchmarkRefusal::OracleFailed {
+                variant: fgit_benchmark::Variant::Candidate,
+                sample: 0,
+                detail: format!(
+                    "read-only invariance violated on {}: before={before} after={after}",
+                    source_path.display()
+                ),
+            });
+        }
+        eprintln!(
+            "{{\"type\":\"delta_prototype_readonly_verified\",\"path\":\"{}\",\"sha256\":\"{after}\"}}",
+            source_path.display()
+        );
+    }
+
+    let mut ndjson = String::new();
+    for res in &results {
+        ndjson.push_str(&result_to_ndjson_line(&config, res));
+        ndjson.push('\n');
+    }
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| BenchmarkRefusal::Io {
+                operation: "create output parent",
+                detail: e.to_string(),
+            })?;
+        }
+        std::fs::write(&path, ndjson.as_bytes()).map_err(|e| BenchmarkRefusal::Io {
+            operation: "write delta-prototype ndjson",
+            detail: e.to_string(),
+        })?;
+    } else {
+        print!("{ndjson}");
+    }
+    Ok(())
 }
 
 /// Reads the transport experiment's inputs from the environment.

@@ -2782,6 +2782,48 @@ fn make_prefix_suffix_delta_program(base: &[u8], target: &[u8]) -> Result<Vec<u8
     PrefixSuffixDelta::new(base, target)?.encode()
 }
 
+/// Bounded hashed index over one candidate delta base, reusable across
+/// multiple targets for offline storage encoding experiments and pack planning
+/// (`frankengit-epic-zy8q.50`).
+#[derive(Clone, Debug)]
+pub struct IndexedDeltaBase {
+    inner: BaseDeltaIndex,
+}
+
+impl IndexedDeltaBase {
+    /// Builds a bounded hashed block index over `base`, returning `None` when
+    /// `base` is shorter than one indexed block or exceeds `u32::MAX`.
+    pub fn build(
+        base: &[u8],
+        limits: &PackLimits,
+        deadline: &mut impl Deadline,
+    ) -> Result<Option<Self>, PackWriteError> {
+        BaseDeltaIndex::build(base, limits, deadline).map(|opt| opt.map(|inner| Self { inner }))
+    }
+}
+
+/// Encodes a standard Git pack delta program from `base` to `target` using the
+/// crate's bounded prefix/suffix or interior-block delta encoder, returning
+/// `Ok(None)` when the shortest delta is not strictly smaller than `bound`.
+pub fn encode_delta_program(
+    base: &[u8],
+    target: &[u8],
+    search: DeltaSearch,
+    base_index: Option<&IndexedDeltaBase>,
+    bound: usize,
+    deadline: &mut impl Deadline,
+) -> Result<Option<Vec<u8>>, PackWriteError> {
+    make_delta_program_with(
+        base,
+        target,
+        search,
+        base_index.map(|indexed| &indexed.inner),
+        None,
+        bound,
+        deadline,
+    )
+}
+
 /// Bounded hashed index over one candidate delta base.
 ///
 /// Encoder-local planning state, never storage.  Blocks are indexed at a

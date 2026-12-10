@@ -84,11 +84,11 @@ pub use verify::{
 };
 pub use writer::{
     CanonicalBlobReader, CanonicalBlobStream, CanonicalObjectSource, CanonicalPackObject,
-    DeltaWorkBudget, DeterministicPackEncoder, MAX_THIN_BASES_PER_TARGET, MaterializedPack,
-    MemoizedPackEncoder, PackArtifactSink, PackCacheStats, PackComputationCache, PackEntryEncoder,
-    PackOrderKey, PackOrderingSource, PackPlan, PackPlanEntry, PackPlanner, PackWriteError,
-    PackWriteProfile, PackWriteReceipt, PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase,
-    basename_path_hash,
+    DeltaSearch, DeltaWorkBudget, DeterministicPackEncoder, IndexedDeltaBase,
+    MAX_THIN_BASES_PER_TARGET, MaterializedPack, MemoizedPackEncoder, PackArtifactSink,
+    PackCacheStats, PackComputationCache, PackEntryEncoder, PackOrderKey, PackOrderingSource,
+    PackPlan, PackPlanEntry, PackPlanner, PackWriteError, PackWriteProfile, PackWriteReceipt,
+    PackWriter, PlannedDelta, PlannedDeltaBase, ThinBase, basename_path_hash, encode_delta_program,
 };
 
 use std::error::Error;
