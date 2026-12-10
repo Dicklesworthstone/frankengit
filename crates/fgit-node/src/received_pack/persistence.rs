@@ -629,7 +629,17 @@ fn create_private(directory: &File, name: &str) -> Result<File, Miss> {
 }
 
 #[cfg(unix)]
-fn writer_lock(directory: &File) -> Result<File, Miss> {
+struct WriterLock(File);
+
+#[cfg(unix)]
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
+fn writer_lock(directory: &File) -> Result<WriterLock, Miss> {
     let file = match create_private(directory, LOCK) {
         Ok(file) => file,
         Err(_) => File::from(rustix::fs::openat(
@@ -644,8 +654,9 @@ fn writer_lock(directory: &File) -> Result<File, Miss> {
         return Err(Miss::Unavailable);
     }
     file.try_lock().map_err(|_| Miss::Unavailable)?;
+    let lock = WriterLock(file);
     verify_named(directory, LOCK, &metadata)?;
-    Ok(file)
+    Ok(lock)
 }
 
 #[cfg(unix)]

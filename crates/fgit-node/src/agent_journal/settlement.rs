@@ -25,12 +25,12 @@ use fgit_agent::{
     workspace_effect::{PreparedWorkspaceAcknowledgement, WorkspaceAcknowledgementSink},
 };
 
-use super::file::{AgentJournalHostRefusal, checked_directory, journal_path};
+use super::file::{AgentJournalHostRefusal, LockedFile, checked_directory, journal_path};
 
 type Checkpoint = Box<dyn Fn() -> Result<(), EffectJournalPersistenceRefusal>>;
 
 pub struct FileRefTransactionSettlement {
-    file: File,
+    file: LockedFile,
     path: PathBuf,
     #[cfg(unix)]
     identity: Metadata,
@@ -63,8 +63,8 @@ impl FileRefTransactionSettlement {
         }
         // No create/truncate permission: recovery cannot replace an uncertain
         // journal or reset the original issuing broker's resource ledger.
-        let mut file = open_existing(&path)?;
-        file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+        let file = open_existing(&path)?;
+        let mut file = LockedFile::try_lock_exclusive(file)?;
         let metadata = file.metadata().map_err(|_| AgentJournalHostRefusal::Read)?;
         if !metadata.is_file() {
             return Err(AgentJournalHostRefusal::Path);

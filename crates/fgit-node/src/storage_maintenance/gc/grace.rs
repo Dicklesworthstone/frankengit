@@ -434,11 +434,23 @@ fn placement_version(path: &Path) -> Result<Option<PlacementVersion>, StorageMai
     }
 }
 
+#[cfg(unix)]
+struct ExclusiveFlock(File);
+
+#[cfg(unix)]
+impl Drop for ExclusiveFlock {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the open-file-description lock immediately
+        // even if a concurrent thread forked a child process before `execve`.
+        let _ = self.0.unlock();
+    }
+}
+
 struct LocalStore {
     #[cfg(unix)]
     directory: File,
     #[cfg(unix)]
-    _lock: File,
+    _lock: ExclusiveFlock,
 }
 
 impl LocalStore {
@@ -476,6 +488,7 @@ impl LocalStore {
         }
         lock.try_lock()
             .map_err(|error| io_error("lock_gc_grace", format!("{error:?}")))?;
+        let lock = ExclusiveFlock(lock);
         verify_named(&directory, LOCK_FILE, &metadata)?;
         checkpoint(live)?;
         Ok(Some(Self {

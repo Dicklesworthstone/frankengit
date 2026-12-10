@@ -298,7 +298,9 @@ impl Drop for IndexGenerationPin {
                 }
             }
         }
-        // `_lock_file` is dropped next, releasing the OS shared flock automatically.
+        // Explicit `LOCK_UN` releases the shared flock immediately even across
+        // concurrent `fork()`..`execve()` windows before `_lock_file` closes.
+        let _ = self._lock_file.unlock();
     }
 }
 
@@ -345,6 +347,7 @@ impl ActiveIndexPins {
                 locked_file = Some(file);
                 break;
             }
+            let _ = file.unlock();
             drop(file);
         }
         let file = locked_file.ok_or(StorageMaintenanceRefusal::InvalidQuery(
@@ -399,6 +402,7 @@ impl ActiveIndexPins {
             match file.try_lock() {
                 Ok(()) => {
                     // Exclusive lock succeeded: no active reader holds a shared lock.
+                    let _ = file.unlock();
                 }
                 Err(TryLockError::WouldBlock) => {
                     pinned.insert(gen_id);
@@ -437,10 +441,13 @@ impl ActiveIndexPins {
             let path = entry.path();
             if let Ok(file) = open_regular_lock_file(&path)
                 && file.try_lock().is_ok()
-                && let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), fs::symlink_metadata(&path))
-                && same_file_identity(&fd_meta, &path_meta)
             {
-                let _ = fs::remove_file(&path);
+                if let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), fs::symlink_metadata(&path))
+                    && same_file_identity(&fd_meta, &path_meta)
+                {
+                    let _ = fs::remove_file(&path);
+                }
+                let _ = file.unlock();
             }
         }
     }
@@ -451,6 +458,12 @@ impl ActiveIndexPins {
 #[derive(Debug)]
 pub(crate) struct IndexBuildFence {
     _lock_file: File,
+}
+
+impl Drop for IndexBuildFence {
+    fn drop(&mut self) {
+        let _ = self._lock_file.unlock();
+    }
 }
 
 impl IndexBuildFence {

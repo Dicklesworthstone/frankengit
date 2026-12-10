@@ -11,7 +11,7 @@ use fgit_agent::{
     run_checkpoint::{MAX_RUN_CHECKPOINT_BYTES, RunCheckpoint},
 };
 
-use super::file::{AgentJournalHostRefusal, checked_directory};
+use super::file::{AgentJournalHostRefusal, LockedFile, checked_directory};
 
 pub(super) fn create(
     directory: &Path,
@@ -36,14 +36,14 @@ pub(super) fn create(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|error| {
+    let file = options.open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             AgentJournalHostRefusal::Exists
         } else {
             AgentJournalHostRefusal::OutcomeUnknown
         }
     })?;
-    file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+    let mut file = LockedFile::try_lock_exclusive(file)?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
         .and_then(|()| directory_handle.sync_all())
@@ -65,7 +65,7 @@ pub(super) fn read(
         return Err(AgentJournalHostRefusal::Path);
     }
     let file = File::open(path).map_err(|_| AgentJournalHostRefusal::Read)?;
-    file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+    let file = LockedFile::try_lock_exclusive(file)?;
     let length = file
         .metadata()
         .map_err(|_| AgentJournalHostRefusal::Read)?
@@ -74,7 +74,7 @@ pub(super) fn read(
         return Err(AgentJournalHostRefusal::Limit);
     }
     let mut bytes = Vec::with_capacity(length as usize);
-    let mut bounded = (&file).take(MAX_RUN_CHECKPOINT_BYTES as u64 + 1);
+    let mut bounded = (&*file).take(MAX_RUN_CHECKPOINT_BYTES as u64 + 1);
     let mut buffer = [0; 8192];
     loop {
         check()?;

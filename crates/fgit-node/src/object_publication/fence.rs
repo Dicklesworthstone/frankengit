@@ -20,11 +20,19 @@ pub(crate) enum ObjectPublicationFenceRefusal {
     Io(io::Error),
 }
 
-/// Shared publication ownership or exclusive deletion ownership. Closing the
-/// descriptor releases it, including on cancellation, panic and process exit.
+/// Shared publication ownership or exclusive deletion ownership. Explicitly
+/// unlocking on drop releases the kernel open-file-description lock immediately
+/// even if a concurrent thread forked a subprocess before `execve`; closing the
+/// descriptor also releases it on panic or process exit.
 #[derive(Debug)]
 pub(crate) struct ObjectPublicationLease {
     _file: File,
+}
+
+impl Drop for ObjectPublicationLease {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 impl ObjectPublicationLease {

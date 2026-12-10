@@ -142,7 +142,18 @@ fn encode_records<T: PartialEq>(
 const WRITER_LOCK_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 const WRITER_LOCK_STEP: std::time::Duration = std::time::Duration::from_millis(2);
 
-fn lock_writer(path: &Path) -> Result<File, String> {
+#[derive(Debug)]
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the open-file-description lock immediately
+        // even if a concurrent thread forked a subprocess before `execve`.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_writer(path: &Path) -> Result<WriterLock, String> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let lock_path = PathBuf::from(name);
@@ -181,7 +192,7 @@ fn lock_writer(path: &Path) -> Result<File, String> {
         }
     }
     // Never unlink this inode: another process may already be waiting on it.
-    Ok(file)
+    Ok(WriterLock(file))
 }
 
 #[cfg(unix)]

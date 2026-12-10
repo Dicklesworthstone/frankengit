@@ -50,8 +50,39 @@ impl core::error::Error for AgentJournalHostRefusal {}
 
 type Checkpoint = Box<dyn Fn() -> Result<(), EffectJournalPersistenceRefusal>>;
 
+pub(super) struct LockedFile(File);
+
+impl LockedFile {
+    pub(super) fn try_lock_exclusive(file: File) -> Result<Self, AgentJournalHostRefusal> {
+        file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the open-file-description lock immediately
+        // even if a concurrent thread forked a subprocess before `execve`.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct FileEffectJournal {
-    file: File,
+    file: LockedFile,
     encoder: EffectJournalEncoder,
     acknowledged: EffectJournalPosition,
     failed: bool,
@@ -112,14 +143,14 @@ impl FileEffectJournal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path).map_err(|error| {
+        let file = options.open(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 AgentJournalHostRefusal::Exists
             } else {
                 AgentJournalHostRefusal::OutcomeUnknown
             }
         })?;
-        file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+        let mut file = LockedFile::try_lock_exclusive(file)?;
         file.write_all(&header)
             .and_then(|()| file.sync_all())
             .and_then(|()| directory_handle.sync_all())
@@ -197,7 +228,7 @@ pub(super) fn recover(
         return Err(AgentJournalHostRefusal::Path);
     }
     let file = File::open(path).map_err(|_| AgentJournalHostRefusal::Read)?;
-    file.try_lock().map_err(|_| AgentJournalHostRefusal::Busy)?;
+    let file = LockedFile::try_lock_exclusive(file)?;
     let length = file
         .metadata()
         .map_err(|_| AgentJournalHostRefusal::Read)?
@@ -206,7 +237,7 @@ pub(super) fn recover(
         return Err(AgentJournalHostRefusal::Limit);
     }
     let mut bytes = Vec::with_capacity(length as usize);
-    let mut bounded = (&file).take(MAX_EFFECT_JOURNAL_BYTES as u64 + 1);
+    let mut bounded = (&*file).take(MAX_EFFECT_JOURNAL_BYTES as u64 + 1);
     let mut buffer = [0; 16 * 1024];
     loop {
         checkpoint()?;

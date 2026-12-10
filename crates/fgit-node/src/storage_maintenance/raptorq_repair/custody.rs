@@ -14,6 +14,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
+use fgit_crypto::sha256_digest;
+#[cfg(unix)]
 use fgit_raptorq::MicrosegmentRaptorProfile;
 use fgit_types::SegmentManifestId;
 
@@ -87,6 +89,8 @@ pub(super) struct ProtectedInventory {
     #[cfg(unix)]
     baseline: Metadata,
     #[cfg(unix)]
+    directory_entries_fingerprint: [u8; 32],
+    #[cfg(unix)]
     storage_root: PathBuf,
     #[cfg(unix)]
     path: PathBuf,
@@ -131,6 +135,7 @@ impl ProtectedInventory {
         let directory_entries = rustix::fs::Dir::read_from(&directory)
             .map_err(|error| io_refusal("inventory_raptorq_bundles", error.into()))?;
         let mut scanned = 0_usize;
+        let mut directory_entries_fingerprint = [0_u8; 32];
         for entry in directory_entries {
             check_live(live)?;
             let entry =
@@ -151,6 +156,7 @@ impl ProtectedInventory {
                 ));
             }
             scanned += 1;
+            mix_directory_entry(&mut directory_entries_fingerprint, entry.ino(), name);
             if name.ends_with(b".rq") {
                 let name = std::str::from_utf8(name).map_err(|_| {
                     io_refusal(
@@ -189,6 +195,7 @@ impl ProtectedInventory {
         let inventory = Self {
             directory,
             baseline,
+            directory_entries_fingerprint,
             storage_root: storage_root.to_owned(),
             path: path.to_owned(),
             metadata_bytes: inventory_metadata_bytes(entries.capacity(), name_bytes)?,
@@ -414,7 +421,7 @@ impl ProtectedInventory {
                 invalid("repair custody disappeared"),
             ));
         };
-        let named = named
+        let named_meta = named
             .metadata()
             .map_err(|error| io_refusal("inspect_raptorq_custody", error))?;
         let after = self
@@ -422,8 +429,42 @@ impl ProtectedInventory {
             .metadata()
             .map_err(|error| io_refusal("inspect_raptorq_custody", error))?;
         if !same_metadata(&self.baseline, &after)
-            || (after.dev(), after.ino()) != (named.dev(), named.ino())
+            || (after.dev(), after.ino()) != (named_meta.dev(), named_meta.ino())
         {
+            return Err(io_refusal(
+                "inspect_raptorq_custody",
+                invalid("repair custody changed during inventory or read; retry the complete walk"),
+            ));
+        }
+        // Filesystem coarse-tick timestamps (e.g. Linux jiffy / ZFS) can remain
+        // identical across a rename+recreate within the same millisecond tick
+        // while preserving entry count and `st_size`. Re-verify the exact
+        // order-independent `(ino, name)` directory fingerprint against the
+        // freshly opened descriptor.
+        let directory_entries = rustix::fs::Dir::read_from(&named)
+            .map_err(|error| io_refusal("inspect_raptorq_custody", error.into()))?;
+        let mut scanned = 0_usize;
+        let mut fingerprint = [0_u8; 32];
+        for entry in directory_entries {
+            check_live(live)?;
+            let entry =
+                entry.map_err(|error| io_refusal("inspect_raptorq_custody", error.into()))?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            scanned += 1;
+            if scanned > self.scanned_entries {
+                return Err(io_refusal(
+                    "inspect_raptorq_custody",
+                    invalid(
+                        "repair custody changed during inventory or read; retry the complete walk",
+                    ),
+                ));
+            }
+            mix_directory_entry(&mut fingerprint, entry.ino(), name);
+        }
+        if scanned != self.scanned_entries || fingerprint != self.directory_entries_fingerprint {
             return Err(io_refusal(
                 "inspect_raptorq_custody",
                 invalid("repair custody changed during inventory or read; retry the complete walk"),
@@ -509,6 +550,36 @@ fn metadata_limit() -> StorageMaintenanceRefusal {
         "inventory_raptorq_bundles",
         invalid("repair custody exceeds its metadata byte budget; no repair was attempted"),
     )
+}
+
+#[cfg(unix)]
+fn mix_directory_entry(fingerprint: &mut [u8; 32], ino: u64, name: &[u8]) {
+    const PREFIX: &[u8] = b"fg-raptorq-custody-entry-v1\0";
+    let ino_bytes = ino.to_le_bytes();
+    let len_bytes = (name.len() as u64).to_le_bytes();
+    let total = PREFIX.len() + ino_bytes.len() + len_bytes.len() + name.len();
+    let digest = if total <= 192 {
+        let mut stack = [0_u8; 192];
+        let mut cursor = 0;
+        stack[cursor..cursor + PREFIX.len()].copy_from_slice(PREFIX);
+        cursor += PREFIX.len();
+        stack[cursor..cursor + ino_bytes.len()].copy_from_slice(&ino_bytes);
+        cursor += ino_bytes.len();
+        stack[cursor..cursor + len_bytes.len()].copy_from_slice(&len_bytes);
+        cursor += len_bytes.len();
+        stack[cursor..cursor + name.len()].copy_from_slice(name);
+        sha256_digest(&stack[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(PREFIX);
+        buf.extend_from_slice(&ino_bytes);
+        buf.extend_from_slice(&len_bytes);
+        buf.extend_from_slice(name);
+        sha256_digest(&buf)
+    };
+    for (slot, byte) in fingerprint.iter_mut().zip(digest.iter()) {
+        *slot ^= *byte;
+    }
 }
 
 #[cfg(unix)]

@@ -87,7 +87,7 @@ pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Re
         .ok_or_else(|| invalid("maintenance log has no filename"))?;
     let directory = open_directory(root, parent, true, &mut || true)?
         .ok_or_else(|| invalid("maintenance log parent is absent"))?;
-    let mut file = File::from(rustix::fs::openat(
+    let file = File::from(rustix::fs::openat(
         &directory,
         name,
         OFlags::WRONLY
@@ -103,6 +103,13 @@ pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Re
         return Err(invalid("maintenance log must be a private regular file"));
     }
     file.try_lock().map_err(io::Error::from)?;
+    struct UnlockOnDrop<'a>(&'a File);
+    impl Drop for UnlockOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+    let _unlock = UnlockOnDrop(&file);
     let named = rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if !same_file_identity(&named, &metadata)
         || named.st_nlink != 1
@@ -113,7 +120,7 @@ pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Re
     let mut record = Vec::with_capacity(line.len() + 1);
     record.extend_from_slice(line.as_bytes());
     record.push(b'\n');
-    file.write_all(&record)?;
+    (&file).write_all(&record)?;
     file.sync_all()?;
     directory.sync_all()
 }
