@@ -192,6 +192,10 @@ Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.3` (satisfying the re
 
 The profile file names the serving mode explicitly, and `fg` refuses to start in any mode this ruling does not ratify (`frankengit-epic-zy8q.58` implements the serving-mode enforcement). Forwarded identity headers never authenticate in any serving profile (`crates/fgit-cli/src/smart_http_server.rs:389-391`): in every profile the client's bearer token (or signature-verified edge assertion) passes through to `fg`, which authenticates it directly.
 
+### 8.2 External product-plane boundary
+
+Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.1`, codified normatively in [`ADR-0018`](ADR-0018-PRODUCT-PLANE-PROFILE.md) (`frankengit-epic-zy8q.76`), a bounded external product plane outside `fg` (running on Cloudflare Workers `DEP-266` and Bun `DEP-267`, recorded as `scope = plane_only` in [`registries/dependency_policy.tsv`](../registries/dependency_policy.tsv) and enforced by `fgit-registry-check` under `frankengit-epic-zy8q.77`) may perform only the closed eight-component set of outbound-TLS and browser-facing tasks that `fg` cannot perform while `TlsTransportNotAdmitted` holds (`crates/fgit-object-store/src/lib.rs:184`). Every plane component hands `fg` only typed intents, short-lived signed assertions, or files staged on local disk over the authenticated channel of `frankengit-epic-zy8q.25`; no plane component writes repository state or holds repository authority, `fg` remains free of TLS and stock `git`, and adding any component or widening authority requires a new owner ruling.
+
 ## 9. Memory-safety release gate
 
 A release is blocked unless:
