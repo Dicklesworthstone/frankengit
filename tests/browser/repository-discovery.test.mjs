@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  CATALOG_PATH, MAX_RESPONSE_BYTES, RepositoryDiscovery, mountDiscovery, validateCatalog, validatePageLocation,
+  CATALOG_PATH, ENTITLEMENT_PATH, MAX_RESPONSE_BYTES, RepositoryDiscovery, mountDiscovery,
+  validateCatalog, validateEntitlement, validatePageLocation,
 } from '../../crates/fgit-node/src/smart_http/server/discovery/repositories.mjs';
 
 const TOKEN = 'a'.repeat(64);
@@ -318,4 +319,88 @@ test('public shell starts idle, clears the password field and renders only check
   assert.equal(ids.get('repositories').children.length, 0);
   assert.equal(client.state.status, 'disconnected');
   assert.equal(calls, 1);
+});
+
+const entitlementPayload = (overrides = {}) => ({
+  type: 'installation_entitlement',
+  schema_version: 1,
+  format: 'frankengit-entitlement-v1',
+  display_only: true,
+  status: 'valid',
+  file_digest: 'a'.repeat(64),
+  key_id: 'support-signer-1',
+  root_key_id: 'support-root-1',
+  delegation_not_before: 1800000000,
+  delegation_not_after: 1807776000,
+  holder_id: 'holder-01',
+  installation_id: 'inst-01',
+  support_level: 'Verbatim Label <no-html>',
+  valid_from: 1800010000,
+  valid_until: 1831546000,
+  issued_at: 1800020000,
+  detail: null,
+  elapsed_ms: 2,
+  ...overrides,
+});
+
+test('validates all nine display-only entitlement statuses and rejects tampered schemas', () => {
+  for (const status of [
+    'valid', 'expired', 'not_yet_valid', 'wrong_key', 'delegation_expired',
+    'tampered', 'malformed', 'root_not_configured', 'absent',
+  ]) {
+    const validated = validateEntitlement(entitlementPayload({status}));
+    assert.equal(validated.status, status);
+    assert.ok(Object.isFrozen(validated));
+  }
+  for (const bad of [
+    entitlementPayload({display_only: false}),
+    entitlementPayload({status: 'unknown_status'}),
+    entitlementPayload({format: 'other-format'}),
+    {...entitlementPayload(), extra_field: true},
+    entitlementPayload({elapsed_ms: -1}),
+  ]) {
+    assert.throws(() => validateEntitlement(bad), /invalid entitlement report/);
+  }
+});
+
+test('mountDiscovery renders installation entitlement after Connect, clears on disconnect, and keeps catalog working if entitlement fails', async () => {
+  const ids = new Map([
+    'connection-form', 'credential', 'disconnect', 'connection-status', 'repositories',
+    'entitlement-status', 'entitlement-details',
+  ].map(id => [id, new Element(id)]));
+  const page = new Element('window');
+  page.location = {href: 'https://forge.example/ui/'};
+  const document = {getElementById: id => ids.get(id), createElement: tag => new Element(tag), defaultView: page};
+  const seenUrls = [];
+  const client = mountDiscovery(document, {fetch: async (url) => {
+    seenUrls.push(url);
+    if (url === CATALOG_PATH) return response(catalog([entry('/one/repo')]));
+    if (url === ENTITLEMENT_PATH) return response(entitlementPayload());
+    throw new Error(`unexpected ${url}`);
+  }});
+  assert.equal(seenUrls.length, 0);
+  ids.get('credential').value = TOKEN;
+  ids.get('connection-form').listeners.get('submit')({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seenUrls, [CATALOG_PATH, ENTITLEMENT_PATH]);
+  assert.equal(ids.get('repositories').children.length, 1);
+  assert.equal(ids.get('entitlement-status').dataset.status, 'valid');
+  assert.ok(ids.get('entitlement-details').children.some(el => el.textContent === 'Verbatim Label <no-html>'));
+  client.disconnect();
+  assert.equal(ids.get('entitlement-details').children.length, 0);
+  assert.equal(ids.get('repositories').children.length, 0);
+
+  // Entitlement endpoint refusal never blocks repository discovery.
+  const degraded = new RepositoryDiscovery({
+    includeEntitlement: true,
+    fetch: async (url) => (url === CATALOG_PATH
+      ? response(catalog([entry('/one/repo')]))
+      : response({code: 'unavailable'}, {status: 503})),
+  });
+  assert.equal(await degraded.connect(TOKEN), true);
+  assert.equal(degraded.state.status, 'connected');
+  assert.equal(degraded.state.repositories.length, 1);
+  assert.equal(degraded.state.entitlement, null);
+  degraded.disconnect();
 });

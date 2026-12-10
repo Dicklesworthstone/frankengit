@@ -6,7 +6,12 @@
 //! broken credential source cannot silently turn into an incomplete listing.
 
 use std::io::{self, Write};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fgit_identity::entitlement::{
+    MAX_ENTITLEMENT_FILE_BYTES, SupportEntitlementReport, SupportEntitlementVerifier,
+};
+use fgit_types::PrincipalId;
 use fgit_wire::smart_http::{BodyFraming, HttpVersion, head::Envelope};
 
 use super::credentials::{CredentialFailure, CredentialSource};
@@ -18,9 +23,14 @@ use crate::GitDaemonSessionDeadline;
 mod tests;
 
 const API: &str = "/api/v1/repositories";
+const ENTITLEMENT_API: &str = "/api/v1/installation/entitlement";
 const HOME: &str = "/ui/";
 const SCRIPT_PATH: &str = "/ui/repositories.mjs";
 const STYLE_PATH: &str = "/ui/repositories.css";
+const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
+    Some(value) => value,
+    None => concat!("fgit-node/", env!("CARGO_PKG_VERSION")),
+};
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_PATH_BYTES: usize = 512;
 const HTML: &str = include_str!("discovery/index.html");
@@ -40,7 +50,7 @@ const SECURITY: &str = concat!(
 pub(super) fn is_route(target: &str) -> bool {
     matches!(
         target.split('?').next(),
-        Some(API | HOME | SCRIPT_PATH | STYLE_PATH)
+        Some(API | ENTITLEMENT_API | HOME | SCRIPT_PATH | STYLE_PATH)
     )
 }
 
@@ -66,6 +76,19 @@ pub(super) fn serve(
     )
 }
 
+/// Request head and trailing-byte buffer passed to discovery serving.
+pub(super) struct RequestInput<'a> {
+    pub(super) envelope: &'a Envelope<'a>,
+    pub(super) raw_head: &'a [u8],
+    pub(super) trailing: &'a [u8],
+}
+
+/// Verification clock and verifier bound to one entitlement observation.
+pub(super) struct EntitlementCheck<'a> {
+    pub(super) verifier: &'a SupportEntitlementVerifier,
+    pub(super) now_unix_secs: u64,
+}
+
 pub(super) fn serve_head(
     ingress: &Profile,
     routes: Option<&Profiles>,
@@ -75,11 +98,33 @@ pub(super) fn serve_head(
     writer: &mut impl Write,
     deadline: &GitDaemonSessionDeadline,
 ) -> Result<(), Status> {
+    let verifier = SupportEntitlementVerifier::pinned();
+    let check = EntitlementCheck {
+        verifier: &verifier,
+        now_unix_secs: current_unix_seconds(),
+    };
+    let input = RequestInput {
+        envelope: request,
+        raw_head,
+        trailing,
+    };
+    serve_head_with_entitlement_check(ingress, routes, &input, writer, deadline, &check)
+}
+
+pub(super) fn serve_head_with_entitlement_check(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    input: &RequestInput<'_>,
+    writer: &mut impl Write,
+    deadline: &GitDaemonSessionDeadline,
+    check: &EntitlementCheck<'_>,
+) -> Result<(), Status> {
+    let request = input.envelope;
     let maximum = usize::try_from(ingress.maximum_response_bytes)
         .unwrap_or(usize::MAX)
         .min(MAX_RESPONSE_BYTES);
     let result = (|| {
-        validate_request(request, trailing)?;
+        validate_request(request, input.trailing)?;
         if deadline.expired() {
             return Err(Status::Timeout);
         }
@@ -88,8 +133,23 @@ pub(super) fn serve_head(
                 ingress,
                 routes,
                 request.authorization(),
-                raw_head,
+                input.raw_head,
                 maximum,
+                &mut || !deadline.expired(),
+            )?;
+            return Ok((
+                "application/json; charset=utf-8",
+                std::borrow::Cow::Owned(body),
+            ));
+        }
+        if request.target == ENTITLEMENT_API {
+            let body = collect_entitlement_head(
+                ingress,
+                routes,
+                request.authorization(),
+                input.raw_head,
+                maximum,
+                check,
                 &mut || !deadline.expired(),
             )?;
             return Ok((
@@ -173,14 +233,13 @@ fn collect(
     )
 }
 
-fn collect_head(
-    ingress: &Profile,
-    routes: Option<&Profiles>,
+fn authenticate_routes<'a>(
+    ingress: &'a Profile,
+    routes: Option<&'a Profiles>,
     authorization: Option<&str>,
     raw_head: &[u8],
-    maximum: usize,
     live: &mut impl FnMut() -> bool,
-) -> Result<String, Status> {
+) -> Result<Vec<(&'a str, &'a Profile, PrincipalId)>, Status> {
     // Root discovery cannot select a repository in which to validate a sponsored
     // credential. Never downgrade one to a static token or probe other issuers.
     let authorization = bearer_only(authorization).ok_or(Status::Unauthorized)?;
@@ -256,6 +315,18 @@ fn collect_head(
         });
     }
     visible.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    Ok(visible)
+}
+
+fn collect_head(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    authorization: Option<&str>,
+    raw_head: &[u8],
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, Status> {
+    let visible = authenticate_routes(ingress, routes, authorization, raw_head, live)?;
     let mut body = String::new();
     append(
         &mut body,
@@ -292,6 +363,65 @@ fn collect_head(
         return Err(Status::Timeout);
     }
     Ok(body)
+}
+
+fn collect_entitlement_head(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    authorization: Option<&str>,
+    raw_head: &[u8],
+    maximum: usize,
+    check: &EntitlementCheck<'_>,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, Status> {
+    let visible = authenticate_routes(ingress, routes, authorization, raw_head, live)?;
+    for (_, profile, principal) in &visible {
+        if !live() {
+            return Err(Status::Timeout);
+        }
+        profile
+            .source_quota
+            .evaluate(principal)
+            .map_err(|_| Status::RateLimited)?;
+    }
+    let started = Instant::now();
+    let report: SupportEntitlementReport = match ingress.config.support_entitlement_file() {
+        None => check.verifier.report_absent(elapsed_ms(started)),
+        Some(path) => match crate::bounded_file::read_private_regular_bytes_if_present(
+            path,
+            MAX_ENTITLEMENT_FILE_BYTES,
+            "entitlement file",
+        ) {
+            Ok(None) => check.verifier.report_absent(elapsed_ms(started)),
+            Ok(Some(bytes)) => {
+                check
+                    .verifier
+                    .verify_bytes(Some(&bytes), check.now_unix_secs, elapsed_ms(started))
+            }
+            Err(error) => check
+                .verifier
+                .report_malformed(error, None, elapsed_ms(started)),
+        },
+    };
+    if !live() {
+        return Err(Status::Timeout);
+    }
+    eprintln!("{}", report.to_log_json(BUILD_SHA, "http_api", "displayed"));
+    let body = report.to_json();
+    if body.len() > maximum.min(MAX_RESPONSE_BYTES) {
+        return Err(Status::TooLarge);
+    }
+    Ok(body)
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 // Catalog routes already satisfy this. Single-repository listeners may have a

@@ -8361,6 +8361,9 @@ pub struct NodeConfig {
     receive_lfs_root: Option<PathBuf>,
     /// Opt-in workflow artifact custody reads; transport grants remain separate.
     workflow_artifact_root: Option<PathBuf>,
+    /// Optional offline display-only support entitlement file path
+    /// (`frankengit-epic-zy8q.65`). Never gates features, serving, or upgrades.
+    support_entitlement_file: Option<PathBuf>,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -8452,6 +8455,7 @@ impl NodeConfig {
             http_lfs_root: None,
             receive_lfs_root: None,
             workflow_artifact_root: None,
+            support_entitlement_file: None,
         }
     }
 
@@ -8680,6 +8684,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn http_trusted_origin(&self) -> Option<&HttpTrustedOrigin> {
         self.http_trusted_origin.as_ref()
+    }
+
+    /// Configures the optional offline display-only support entitlement file path
+    /// (`frankengit-epic-zy8q.65`). Never gates features, readiness, or upgrades.
+    #[must_use]
+    pub fn with_support_entitlement_file(mut self, path: PathBuf) -> Self {
+        self.support_entitlement_file = Some(path);
+        self
+    }
+
+    /// Optional offline display-only support entitlement file path, if configured.
+    #[must_use]
+    pub fn support_entitlement_file(&self) -> Option<&Path> {
+        self.support_entitlement_file.as_deref()
     }
 
     /// Enables the independently scoped HTTP review-protection API.

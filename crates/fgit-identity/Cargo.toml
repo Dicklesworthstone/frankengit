@@ -6,6 +6,11 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Exposes test-only entitlement root constructors and signing helpers to
+# downstream integration tests. Never enable in a production feature graph.
+test-root = []
+
 [lints]
 workspace = true
 

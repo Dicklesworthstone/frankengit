@@ -60,6 +60,7 @@
 
 pub mod agent;
 pub mod deploy_key;
+pub mod entitlement;
 pub mod oauth;
 pub mod passkey;
 pub mod rate_limit;

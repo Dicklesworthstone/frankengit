@@ -43,7 +43,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
-  [--trusted-origin <origin>]
+  [--trusted-origin <origin>] [--entitlement-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
    [--index-symbol-state-dir <private-directory>]
@@ -278,6 +278,10 @@ HEAD whose Origin or Sec-Fetch-Site names another site is refused with 403.
 --trusted-origin names one more origin to accept, exactly as a browser sends it
 (for example https://git.example.com): the public origin of the external TLS
 terminator in front of this listener.
+--entitlement-file <path> configures an optional offline display-only signed
+support entitlement file exposed at GET /api/v1/installation/entitlement to
+authenticated readers; an absent, malformed, or expired file never prevents
+startup or modifies serving behaviour (see docs/ENTITLEMENT_FILE.md).
 Stock Git pushes obtain a discovery-scoped retry URL. Native metadata mutations
 need a client-selected Idempotency-Key; reuse it only for the identical command.
 Rotation to a new token for the same principal preserves its retry identity.
@@ -539,6 +543,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--received-pack-cache-mib"
                     | "--authority-retry-policy"
                     | "--trusted-origin"
+                    | "--entitlement-file"
                     | "--index-state-dir"
                     | "--index-symbol-state-dir"
                     | "--index-state"
@@ -908,6 +913,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             HttpTrustedOrigin::try_new(origin).map_err(|refusal| refusal.to_string())?,
         );
     }
+    if let Some(path) = flags.get("--entitlement-file") {
+        config = config.with_support_entitlement_file(validate_entitlement_file_path(path)?);
+    }
     if let Some(incarnation) = flags.get("--expected-incarnation") {
         config = config.with_expected_repository_incarnation(
             RepositoryIncarnationId::from_hex(incarnation)
@@ -936,6 +944,15 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         #[cfg(target_os = "linux")]
         workflow_service,
     })
+}
+
+pub(super) fn validate_entitlement_file_path(value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() || value.len() > 4096 || value.as_bytes().contains(&0) {
+        return Err(
+            "--entitlement-file must be a non-empty, non-NUL path of at most 4096 bytes".into(),
+        );
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn parse_authority_retry_policy(value: &str) -> Result<AuthorityRetryPolicy, String> {
@@ -2091,6 +2108,40 @@ mod tests {
             assert!(parse(&args).is_err(), "{refused}");
         }
         args.extend(["--trusted-origin".into(), "https://other.example".into()]);
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn entitlement_file_option_is_optional_validated_and_display_only() {
+        assert_eq!(
+            parse(&arguments())
+                .unwrap()
+                .config
+                .support_entitlement_file(),
+            None
+        );
+        let mut args = arguments();
+        args.extend([
+            "--entitlement-file".into(),
+            "/nonexistent/path/entitlement.json".into(),
+        ]);
+        let options = parse(&args).unwrap();
+        assert_eq!(
+            options.config.support_entitlement_file(),
+            Some(Path::new("/nonexistent/path/entitlement.json"))
+        );
+        // Oversized or NUL-containing path is refused at parse time.
+        let mut bad_nul = arguments();
+        bad_nul.extend(["--entitlement-file".into(), "/tmp/bad\0path".into()]);
+        assert!(parse(&bad_nul).is_err());
+        let mut bad_len = arguments();
+        bad_len.extend([
+            "--entitlement-file".into(),
+            format!("/{}", "a".repeat(4097)),
+        ]);
+        assert!(parse(&bad_len).is_err());
+        // Duplicate flag is refused.
+        args.extend(["--entitlement-file".into(), "/tmp/second.json".into()]);
         assert!(parse(&args).is_err());
     }
     #[test]

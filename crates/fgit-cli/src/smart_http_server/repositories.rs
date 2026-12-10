@@ -32,7 +32,7 @@ pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-address>
   [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>]
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--enable-ref-in-want] [--enable-object-info]
-  [--trusted-origin <origin>]
+  [--trusted-origin <origin>] [--entitlement-file <path>]
 
 The private table begins with frankengit-http-repositories-v1 and has eight fields:
   </tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>
@@ -271,6 +271,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--pack-cache-mib"
                     | "--received-pack-cache-mib"
                     | "--trusted-origin"
+                    | "--entitlement-file"
                     | "--stop-file"
             )
         {
@@ -498,6 +499,9 @@ fn configuration(
         config = config.with_http_trusted_origin(
             HttpTrustedOrigin::try_new(origin).map_err(|error| error.to_string())?,
         );
+    }
+    if let Some(path) = flags.get("--entitlement-file") {
+        config = config.with_support_entitlement_file(super::validate_entitlement_file_path(path)?);
     }
     Ok(config)
 }

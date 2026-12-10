@@ -594,4 +594,267 @@ fn literal_safe_paths_never_normalize_or_admit_external_links() {
     assert!(!safe_path(&format!("/{}", "a".repeat(512))));
     assert!(!is_route("/tenant/repo/api/v1/repositories"));
     assert!(!is_route("/api/v1/repositories/hidden"));
+    assert!(is_route(ENTITLEMENT_API));
+    assert!(!is_route("/api/v1/installation/entitlement/extra"));
+}
+
+#[test]
+fn entitlement_endpoint_enforces_auth_framing_pinned_root_and_display_only_isolation() {
+    use fgit_crypto::DsseEd25519SigningKey;
+    use fgit_identity::entitlement::{
+        TestSupportEntitlementSpec, issue_test_capacity_entitlement, issue_test_support_entitlement,
+    };
+
+    const NOW: u64 = 1_800_050_000;
+    const DELEG_START: u64 = 1_800_000_000;
+    const DELEG_END: u64 = 1_807_776_000;
+    const VALID_START: u64 = 1_800_010_000;
+    const VALID_END: u64 = 1_831_546_000;
+    const ISSUED_AT: u64 = 1_800_020_000;
+
+    let scratch = Scratch::new();
+    let reader = "a".repeat(64);
+    let writer = "b".repeat(64);
+    let id = binding(1, 3);
+    let creds = scratch.credentials(
+        "entitlement-creds",
+        id,
+        &[(&reader, "read"), (&writer, "receive")],
+    );
+
+    let root = DsseEd25519SigningKey::from_seed([0x61; 32]);
+    let signing = DsseEd25519SigningKey::from_seed([0x62; 32]);
+    let other_root = DsseEd25519SigningKey::from_seed([0x63; 32]);
+    let verifier =
+        SupportEntitlementVerifier::with_test_root("support-root-http", root.verifying_key());
+    let spec = TestSupportEntitlementSpec {
+        root_key_id: "support-root-http",
+        delegation_sig_key_id: "support-root-http",
+        signing_key_id: "support-signer-http",
+        body_sig_key_id: "support-signer-http",
+        body_field_signing_key_id: "support-signer-http",
+        delegation_not_before: DELEG_START,
+        delegation_not_after: DELEG_END,
+        holder_id: "holder-http-01",
+        installation_id: "inst-http-01",
+        support_level: "Opaque HTTP Label (verbatim)",
+        valid_from: VALID_START,
+        valid_until: VALID_END,
+        issued_at: ISSUED_AT,
+    };
+    let valid_bytes = issue_test_support_entitlement(&root, &signing, &spec);
+
+    // 1. No entitlement file configured -> absent, and auth/framing refusals never leak state.
+    let routes_none = Profiles::Single(profile("/tenant/repo.git", creds.clone(), id, true));
+    let auth_reader = format!("Authorization: Bearer {reader}\r\n");
+    let auth_writer = format!("Authorization: Bearer {writer}\r\n");
+
+    for (method, target, extra, status) in [
+        ("GET", ENTITLEMENT_API, String::new(), 401),
+        (
+            "GET",
+            ENTITLEMENT_API,
+            format!("Authorization: Bearer {}\r\n", "c".repeat(64)),
+            401,
+        ),
+        (
+            "GET",
+            ENTITLEMENT_API,
+            "Authorization: Bearer short\r\n".to_owned(),
+            401,
+        ),
+        ("GET", ENTITLEMENT_API, auth_writer.clone(), 403),
+        ("POST", ENTITLEMENT_API, auth_reader.clone(), 405),
+        (
+            "GET",
+            "/api/v1/installation/entitlement?k=v",
+            auth_reader.clone(),
+            400,
+        ),
+        (
+            "GET",
+            ENTITLEMENT_API,
+            format!("{auth_reader}Git-Protocol: version=2\r\n"),
+            400,
+        ),
+        (
+            "GET",
+            ENTITLEMENT_API,
+            format!("{auth_reader}Transfer-Encoding: chunked\r\n"),
+            400,
+        ),
+    ] {
+        let (served, response) = exchange(&routes_none, &request(method, target, &extra));
+        assert!(!served, "{method} {target} -> {response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{method} {target}: {response}"
+        );
+        assert!(!response.contains("installation_entitlement"));
+        assert!(!response.contains("Opaque HTTP Label"));
+    }
+
+    let (served, response) = exchange(&routes_none, &request("GET", ENTITLEMENT_API, &auth_reader));
+    assert!(served, "{response}");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("Cache-Control: no-store\r\n"));
+    assert!(response.contains("Vary: Authorization\r\n"));
+    assert!(response.contains("\"type\":\"installation_entitlement\""));
+    assert!(response.contains("\"display_only\":true"));
+    assert!(response.contains("\"status\":\"absent\""));
+    routes_none.close().unwrap();
+
+    // 2. Production serve_head over TCP with a test-signed file uses pinned() -> root_not_configured.
+    let ent_path = scratch.0.join("entitlement.json");
+    private_write(&ent_path, std::str::from_utf8(&valid_bytes).unwrap());
+    let mut prof_with_file = profile("/tenant/repo.git", creds.clone(), id, true);
+    prof_with_file.config = prof_with_file
+        .config
+        .with_support_entitlement_file(ent_path.clone());
+    let routes_file = Profiles::Single(prof_with_file);
+    let (served, pinned_resp) =
+        exchange(&routes_file, &request("GET", ENTITLEMENT_API, &auth_reader));
+    assert!(served, "{pinned_resp}");
+    assert!(pinned_resp.starts_with("HTTP/1.1 200 "), "{pinned_resp}");
+    assert!(
+        pinned_resp.contains("\"status\":\"root_not_configured\""),
+        "{pinned_resp}"
+    );
+
+    // Helper invoking serve_head_with_entitlement_check directly with our test verifier & clock.
+    let serve_with = |routes: &Profiles, verifier_ref: &SupportEntitlementVerifier, now: u64| {
+        let raw = request("GET", ENTITLEMENT_API, &auth_reader);
+        let parsed = head::parse(&raw, HttpLimits::default()).unwrap().unwrap();
+        let mut out = Vec::new();
+        let input = RequestInput {
+            envelope: &parsed,
+            raw_head: &raw,
+            trailing: &[],
+        };
+        let check = EntitlementCheck {
+            verifier: verifier_ref,
+            now_unix_secs: now,
+        };
+        serve_head_with_entitlement_check(
+            routes.first(),
+            Some(routes),
+            &input,
+            &mut out,
+            &deadline(),
+            &check,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+
+    // 3. All 9 statuses over the HTTP handler using test-root verifier.
+    let valid_resp = serve_with(&routes_file, &verifier, NOW);
+    assert!(valid_resp.contains("\"status\":\"valid\""), "{valid_resp}");
+    assert!(valid_resp.contains("\"support_level\":\"Opaque HTTP Label (verbatim)\""));
+
+    let expired_resp = serve_with(&routes_file, &verifier, VALID_END + 1);
+    assert!(
+        expired_resp.contains("\"status\":\"expired\""),
+        "{expired_resp}"
+    );
+
+    let not_yet_resp = serve_with(&routes_file, &verifier, VALID_START - 1);
+    assert!(
+        not_yet_resp.contains("\"status\":\"not_yet_valid\""),
+        "{not_yet_resp}"
+    );
+
+    let mut deleg_spec = spec.clone();
+    deleg_spec.issued_at = DELEG_END + 1;
+    let deleg_exp_bytes = issue_test_support_entitlement(&root, &signing, &deleg_spec);
+    scratch.replace(&ent_path, std::str::from_utf8(&deleg_exp_bytes).unwrap());
+    let deleg_exp_resp = serve_with(&routes_file, &verifier, NOW);
+    assert!(
+        deleg_exp_resp.contains("\"status\":\"delegation_expired\""),
+        "{deleg_exp_resp}"
+    );
+
+    let wrong_key_bytes = issue_test_support_entitlement(&other_root, &signing, &spec);
+    scratch.replace(&ent_path, std::str::from_utf8(&wrong_key_bytes).unwrap());
+    let wrong_key_resp = serve_with(&routes_file, &verifier, NOW);
+    assert!(
+        wrong_key_resp.contains("\"status\":\"wrong_key\""),
+        "{wrong_key_resp}"
+    );
+
+    let mut tampered_text = String::from_utf8(valid_bytes.clone()).unwrap();
+    let ent_pos = tampered_text.find("\"entitlement\":").unwrap();
+    let payload_marker = "\"payload\":\"";
+    let p_start =
+        ent_pos + tampered_text[ent_pos..].find(payload_marker).unwrap() + payload_marker.len();
+    let flipped = if tampered_text.as_bytes()[p_start] == b'A' {
+        "B"
+    } else {
+        "A"
+    };
+    tampered_text.replace_range(p_start..=p_start, flipped);
+    scratch.replace(&ent_path, &tampered_text);
+    let tampered_resp = serve_with(&routes_file, &verifier, NOW);
+    assert!(
+        tampered_resp.contains("\"status\":\"tampered\""),
+        "{tampered_resp}"
+    );
+
+    // Capacity / malformed payload is rejected cleanly as malformed without breaking catalog.
+    let cap_bytes = issue_test_capacity_entitlement(
+        &root,
+        &signing,
+        spec.root_key_id,
+        spec.signing_key_id,
+        DELEG_START,
+        DELEG_END,
+        "{\"max_bytes\":1024}",
+    );
+    scratch.replace(&ent_path, std::str::from_utf8(&cap_bytes).unwrap());
+    let cap_resp = serve_with(&routes_file, &verifier, NOW);
+    assert!(cap_resp.contains("\"status\":\"malformed\""), "{cap_resp}");
+
+    // 4. Bad permissions (0644 on Unix) and symlink report malformed while /api/v1/repositories stays 200 OK.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        scratch.replace(&ent_path, std::str::from_utf8(&valid_bytes).unwrap());
+        fs::set_permissions(&ent_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_resp = serve_with(&routes_file, &verifier, NOW);
+        assert!(
+            perm_resp.contains("\"status\":\"malformed\""),
+            "{perm_resp}"
+        );
+
+        let (cat_served, cat_resp) = exchange(&routes_file, &request("GET", API, &auth_reader));
+        assert!(cat_served, "{cat_resp}");
+        assert!(cat_resp.starts_with("HTTP/1.1 200 "), "{cat_resp}");
+        assert!(cat_resp.contains("/tenant/repo.git"), "{cat_resp}");
+
+        let link_path = scratch.0.join("entitlement-link.json");
+        std::os::unix::fs::symlink(&ent_path, &link_path).unwrap();
+        let mut prof_link = profile("/tenant/repo.git", creds.clone(), id, true);
+        prof_link.config = prof_link.config.with_support_entitlement_file(link_path);
+        let routes_link = Profiles::Single(prof_link);
+        let link_resp = serve_with(&routes_link, &verifier, NOW);
+        assert!(
+            link_resp.contains("\"status\":\"malformed\""),
+            "{link_resp}"
+        );
+        routes_link.close().unwrap();
+    }
+
+    // 5. Missing configured path reports absent.
+    let mut prof_missing = profile("/tenant/repo.git", creds, id, true);
+    prof_missing.config = prof_missing
+        .config
+        .with_support_entitlement_file(scratch.0.join("does-not-exist.json"));
+    let routes_missing = Profiles::Single(prof_missing);
+    let missing_resp = serve_with(&routes_missing, &verifier, NOW);
+    assert!(
+        missing_resp.contains("\"status\":\"absent\""),
+        "{missing_resp}"
+    );
+    routes_missing.close().unwrap();
+    routes_file.close().unwrap();
 }

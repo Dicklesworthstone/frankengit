@@ -67,6 +67,33 @@ fn main() -> ExitCode {
 }
 
 fn run_subcommand(arguments: &[String]) -> ExitCode {
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "entitlement")
+    {
+        return match fgit_cli::entitlement::run_entitlement(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "doctor")
+        && arguments[1..]
+            .iter()
+            .any(|argument| argument == "--installation")
+    {
+        return match fgit_cli::entitlement::run_installation_doctor(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if arguments.first().is_some_and(|argument| argument == "lfs") {
         #[cfg(unix)]
         {

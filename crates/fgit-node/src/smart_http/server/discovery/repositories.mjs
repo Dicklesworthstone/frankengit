@@ -1,9 +1,20 @@
 // A public shell. Only an explicit connection reads the credential-filtered API.
 export const CATALOG_PATH = '/api/v1/repositories';
+export const ENTITLEMENT_PATH = '/api/v1/installation/entitlement';
 export const MAX_RESPONSE_BYTES = 128 * 1024;
 const MAX_REPOSITORIES = 64;
 const MAX_PATH_BYTES = 512;
 const EMPTY = Object.freeze([]);
+const ENTITLEMENT_STATUSES = new Set([
+  'valid', 'expired', 'not_yet_valid', 'wrong_key', 'delegation_expired',
+  'tampered', 'malformed', 'root_not_configured', 'absent',
+]);
+const ENTITLEMENT_KEYS = [
+  'type', 'schema_version', 'format', 'display_only', 'status',
+  'file_digest', 'key_id', 'root_key_id', 'delegation_not_before', 'delegation_not_after',
+  'holder_id', 'installation_id', 'support_level', 'valid_from', 'valid_until',
+  'issued_at', 'detail', 'elapsed_ms',
+];
 
 class DiscoveryFailure extends Error {}
 
@@ -38,13 +49,44 @@ export function validateCatalog(value) {
   return Object.freeze(repositories);
 }
 
+/** Validate the complete display-only entitlement response before rendering. */
+export function validateEntitlement(value) {
+  const invalid = () => { throw new DiscoveryFailure('The server returned an invalid entitlement report.'); };
+  if (!exactKeys(value, ENTITLEMENT_KEYS)
+      || value.type !== 'installation_entitlement'
+      || value.schema_version !== 1
+      || value.format !== 'frankengit-entitlement-v1'
+      || value.display_only !== true
+      || typeof value.status !== 'string'
+      || !ENTITLEMENT_STATUSES.has(value.status)
+      || !Number.isSafeInteger(value.elapsed_ms)
+      || value.elapsed_ms < 0) invalid();
+  const optString = (field, maxLen = 512) => (
+    field === null || (typeof field === 'string' && field.length > 0 && field.length <= maxLen)
+  );
+  const optUint = field => field === null || (Number.isSafeInteger(field) && field >= 0);
+  if (!optString(value.file_digest, 64)
+      || !optString(value.key_id, 128)
+      || !optString(value.root_key_id, 128)
+      || !optUint(value.delegation_not_before)
+      || !optUint(value.delegation_not_after)
+      || !optString(value.holder_id, 256)
+      || !optString(value.installation_id, 256)
+      || !optString(value.support_level, 256)
+      || !optUint(value.valid_from)
+      || !optUint(value.valid_until)
+      || !optUint(value.issued_at)
+      || !optString(value.detail, 512)) invalid();
+  return Object.freeze({...value});
+}
+
 // Stream cancellation closes local reads immediately, but a producer's cleanup
 // promise may never settle. Observe it without extending the request lifetime.
 function cancelBody(body) {
   try { if (body) void body.cancel().catch(() => {}); } catch { /* Already retired. */ }
 }
 
-function fetchWithAbort(fetcher, options) {
+function fetchWithAbort(fetcher, path, options) {
   return new Promise((resolve, reject) => {
     const signal = options.signal;
     let settled = false;
@@ -58,7 +100,7 @@ function fetchWithAbort(fetcher, options) {
     signal.addEventListener('abort', aborted, {once: true});
     if (signal.aborted) { aborted(); return; }
     try {
-      Promise.resolve(fetcher(CATALOG_PATH, options)).then(response => {
+      Promise.resolve(fetcher(path, options)).then(response => {
         if (settled || signal.aborted) { cancelBody(response?.body); aborted(); return; }
         settled = true;
         signal.removeEventListener('abort', aborted);
@@ -68,11 +110,11 @@ function fetchWithAbort(fetcher, options) {
   });
 }
 
-async function readCatalog(response, signal, current) {
+async function readBoundedJson(response, signal, current, validate, label) {
   const media = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   if (media !== 'application/json' || !response.body) {
     cancelBody(response.body);
-    throw new DiscoveryFailure('The server did not return a repository catalog.');
+    throw new DiscoveryFailure(`The server did not return a ${label}.`);
   }
   const length = response.headers.get('content-length');
   // Fetch exposes decoded bytes while retaining the encoded representation's
@@ -83,7 +125,7 @@ async function readCatalog(response, signal, current) {
   if (length !== null && (!/^(0|[1-9][0-9]*)$/.test(length)
       || (!encoded && BigInt(length) > BigInt(MAX_RESPONSE_BYTES)))) {
     cancelBody(response.body);
-    throw new DiscoveryFailure('The repository catalog exceeds the supported size.');
+    throw new DiscoveryFailure(`The ${label} exceeds the supported size.`);
   }
   const reader = response.body.getReader();
   const cancel = () => cancelBody(reader);
@@ -98,7 +140,7 @@ async function readCatalog(response, signal, current) {
       if (done) break;
       size += value.byteLength;
       if (size > MAX_RESPONSE_BYTES) {
-        throw new DiscoveryFailure('The repository catalog exceeds the supported size.');
+        throw new DiscoveryFailure(`The ${label} exceeds the supported size.`);
       }
       parts.push(value);
     }
@@ -108,7 +150,7 @@ async function readCatalog(response, signal, current) {
     reader.releaseLock();
   }
   if (!encoded && length !== null && BigInt(length) !== BigInt(size)) {
-    throw new DiscoveryFailure('The server returned an incomplete repository catalog.');
+    throw new DiscoveryFailure(`The server returned an incomplete ${label}.`);
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -116,7 +158,7 @@ async function readCatalog(response, signal, current) {
     bytes.set(part, offset);
     offset += part.byteLength;
   }
-  return validateCatalog(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes)));
+  return validate(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes)));
 }
 
 function statusMessage(status) {
@@ -135,26 +177,39 @@ function statusMessage(status) {
 export class RepositoryDiscovery {
   #fetch;
   #onChange;
+  #includeEntitlement;
   #generation = 0;
   #controller = null;
   #timer = null;
   #timeout;
-  #state = Object.freeze({status: 'disconnected', repositories: EMPTY, message: 'Enter a credential, then connect.'});
+  #state = Object.freeze({
+    status: 'disconnected',
+    repositories: EMPTY,
+    entitlement: null,
+    message: 'Enter a credential, then connect.',
+  });
 
-  constructor({fetch: fetcher = globalThis.fetch.bind(globalThis), onChange = () => {}, timeoutMs = 30_000} = {}) {
+  constructor({
+    fetch: fetcher = globalThis.fetch.bind(globalThis),
+    onChange = () => {},
+    timeoutMs = 30_000,
+    includeEntitlement = false,
+  } = {}) {
     if (typeof fetcher !== 'function' || typeof onChange !== 'function'
-        || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) {
+        || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000
+        || typeof includeEntitlement !== 'boolean') {
       throw new TypeError('Invalid discovery client configuration.');
     }
     this.#fetch = fetcher;
     this.#onChange = onChange;
     this.#timeout = timeoutMs;
+    this.#includeEntitlement = includeEntitlement;
   }
 
   get state() { return this.#state; }
 
-  #publish(status, repositories, message) {
-    this.#state = Object.freeze({status, repositories, message});
+  #publish(status, repositories, message, entitlement = null) {
+    this.#state = Object.freeze({status, repositories, entitlement, message});
     this.#onChange(this.#state);
   }
 
@@ -168,27 +223,27 @@ export class RepositoryDiscovery {
 
   disconnect() {
     this.#cancel();
-    this.#publish('disconnected', EMPTY, 'Disconnected. The repository list has been cleared.');
+    this.#publish('disconnected', EMPTY, 'Disconnected. The repository list has been cleared.', null);
   }
 
   async connect(token) {
     this.#cancel();
     if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
-      this.#publish('error', EMPTY, 'Enter a 64-character lowercase hexadecimal operator credential.');
+      this.#publish('error', EMPTY, 'Enter a 64-character lowercase hexadecimal operator credential.', null);
       return false;
     }
     const generation = this.#generation;
     const current = () => generation === this.#generation;
     const controller = new AbortController();
     this.#controller = controller;
-    this.#publish('connecting', EMPTY, 'Checking your repository read grants…');
+    this.#publish('connecting', EMPTY, 'Checking your repository read grants…', null);
     this.#timer = setTimeout(() => {
       if (!current()) return;
       this.#cancel();
-      this.#publish('error', EMPTY, 'The discovery request timed out. Connect again to retry.');
+      this.#publish('error', EMPTY, 'The discovery request timed out. Connect again to retry.', null);
     }, this.#timeout);
     try {
-      const response = await fetchWithAbort(this.#fetch, {
+      const requestOptions = {
         method: 'GET',
         headers: {Authorization: `Bearer ${token}`, Accept: 'application/json'},
         credentials: 'omit',
@@ -197,8 +252,8 @@ export class RepositoryDiscovery {
         redirect: 'error',
         referrerPolicy: 'no-referrer',
         signal: controller.signal,
-      });
-      token = null;
+      };
+      const response = await fetchWithAbort(this.#fetch, CATALOG_PATH, requestOptions);
       if (!current()) {
         cancelBody(response.body);
         return false;
@@ -207,16 +262,37 @@ export class RepositoryDiscovery {
         cancelBody(response.body);
         throw new DiscoveryFailure(statusMessage(response.status));
       }
-      const repositories = await readCatalog(response, controller.signal, current);
+      const repositories = await readBoundedJson(
+        response, controller.signal, current, validateCatalog, 'repository catalog',
+      );
+      if (!current()) return false;
+      let entitlement = null;
+      if (this.#includeEntitlement) {
+        try {
+          const entResponse = await fetchWithAbort(this.#fetch, ENTITLEMENT_PATH, requestOptions);
+          if (current() && entResponse.status === 200 && !entResponse.redirected) {
+            entitlement = await readBoundedJson(
+              entResponse, controller.signal, current, validateEntitlement, 'entitlement report',
+            );
+          } else {
+            cancelBody(entResponse.body);
+          }
+        } catch {
+          // Display-only: entitlement failure never blocks repository discovery.
+          entitlement = null;
+        }
+      }
+      token = null;
       if (!current()) return false;
       this.#publish('connected', repositories,
-        `${repositories.length} readable ${repositories.length === 1 ? 'repository' : 'repositories'} on this server.`);
+        `${repositories.length} readable ${repositories.length === 1 ? 'repository' : 'repositories'} on this server.`,
+        entitlement);
       return true;
     } catch (error) {
       controller.abort();
       if (!current()) return false;
       this.#publish('error', EMPTY, error instanceof DiscoveryFailure
-        ? error.message : 'The repository catalog could not be verified. Check the connection and try again.');
+        ? error.message : 'The repository catalog could not be verified. Check the connection and try again.', null);
       return false;
     } finally {
       token = null;
@@ -248,6 +324,8 @@ export function mountDiscovery(document, options = {}) {
   const disconnect = document.getElementById('disconnect');
   const status = document.getElementById('connection-status');
   const list = document.getElementById('repositories');
+  const entitlementStatus = document.getElementById('entitlement-status');
+  const entitlementDetails = document.getElementById('entitlement-details');
   if (!form || !token || !disconnect || !status || !list) throw new Error('The discovery page is incomplete.');
   try { validatePageLocation(options.href ?? document.defaultView?.location?.href); } catch (error) {
     token.value = '';
@@ -256,11 +334,21 @@ export function mountDiscovery(document, options = {}) {
     const connect = document.getElementById('connect');
     if (connect) connect.disabled = true;
     list.replaceChildren();
+    entitlementDetails?.replaceChildren();
     status.textContent = error.message;
     status.dataset.status = 'error';
     form.addEventListener('submit', event => event.preventDefault());
     return null;
   }
+  const appendDetail = (label, value) => {
+    if (!entitlementDetails || value === null || value === undefined) return;
+    const term = document.createElement('dt');
+    term.textContent = label;
+    const desc = document.createElement('dd');
+    desc.textContent = String(value);
+    entitlementDetails.append(term);
+    entitlementDetails.append(desc);
+  };
   const render = state => {
     status.textContent = state.message;
     status.dataset.status = state.status;
@@ -283,8 +371,32 @@ export function mountDiscovery(document, options = {}) {
       }
       list.append(row);
     }
+    if (entitlementStatus && entitlementDetails) {
+      entitlementDetails.replaceChildren();
+      if (state.status !== 'connected') {
+        entitlementStatus.textContent = 'Display-only metadata. Nothing is requested until you connect. Disconnect clears this status.';
+        entitlementStatus.dataset.status = state.status;
+      } else if (!state.entitlement) {
+        entitlementStatus.textContent = 'Installation entitlement status is unavailable (display-only; server behaviour is unaffected).';
+        entitlementStatus.dataset.status = 'unavailable';
+      } else {
+        const ent = state.entitlement;
+        entitlementStatus.textContent = `Entitlement status: ${ent.status} (display-only).`;
+        entitlementStatus.dataset.status = ent.status;
+        appendDetail('Status', ent.status);
+        appendDetail('Support level', ent.support_level);
+        appendDetail('Holder ID', ent.holder_id);
+        appendDetail('Installation ID', ent.installation_id);
+        appendDetail('Valid from', ent.valid_from);
+        appendDetail('Valid until', ent.valid_until);
+        appendDetail('Key ID', ent.key_id);
+        appendDetail('Root key ID', ent.root_key_id);
+        appendDetail('Detail', ent.detail);
+      }
+    }
   };
-  const client = new RepositoryDiscovery({...options, onChange: render});
+  const includeEntitlement = options.includeEntitlement ?? Boolean(entitlementStatus && entitlementDetails);
+  const client = new RepositoryDiscovery({...options, includeEntitlement, onChange: render});
   render(client.state);
   form.addEventListener('submit', event => {
     event.preventDefault();

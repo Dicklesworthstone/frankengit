@@ -102,6 +102,28 @@ pub fn read_private_regular_bytes(
     read_bounded_with_before(path, &before, max_bytes, label, true)
 }
 
+/// Reads a bounded private regular file (`0600` or stricter on Unix) if present,
+/// returning `Ok(None)` only when `symlink_metadata` reports `NotFound`.
+/// Symlinks (including dangling symlinks), non-private permissions, FIFOs,
+/// directories, identity swaps, and oversized files fail closed.
+///
+/// # Errors
+///
+/// Returns an actionable error naming `label` if the path exists and violates
+/// private-file or byte-ceiling rules.
+pub fn read_private_regular_bytes_if_present(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect {label}: {error}")),
+    };
+    read_bounded_with_before(path, &before, max_bytes, label, true).map(Some)
+}
+
 fn read_bounded_with_before(
     path: &Path,
     before: &Metadata,
@@ -249,6 +271,19 @@ mod tests {
         assert_eq!(
             read_private_regular_bytes(&regular, 64, "secret").unwrap(),
             b"secret-bytes"
+        );
+        assert_eq!(
+            read_private_regular_bytes_if_present(&regular, 64, "secret").unwrap(),
+            Some(b"secret-bytes".to_vec())
+        );
+        assert_eq!(
+            read_private_regular_bytes_if_present(
+                &scratch.0.join("missing-private.key"),
+                64,
+                "secret"
+            )
+            .unwrap(),
+            None
         );
 
         // Live and dangling symlinks both fail closed.
