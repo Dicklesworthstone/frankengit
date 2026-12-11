@@ -28,7 +28,7 @@ source "$ROOT/scripts/verify_native_tools.sh"
 echo_step() { printf '\033[1;36m==> %s\033[0m\n' "$*" >&2; }
 artifact_warning() { printf 'verify: replay artifact unavailable: %s\n' "$1" >&2 || true; }
 print_usage() {
-  printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|full|release}\n' "$0" >&2
+  printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|upgrade|full|release}\n' "$0" >&2
   printf 'feature lanes: exact-patch|index-maintenance|source-symbols|symbol-index|symbol-index-native|symbol-index-maintenance|review-protection|admission-tests|authority-companions|authenticated-publication|native-rebase-check|native-rebase-test|pull-request-checks|continuous-serve|tier-a|lab-admission|release-single-node\n' >&2
 }
 refuse_dormant() {
@@ -227,6 +227,7 @@ run_lane() {
     e2e) run_e2e ;;
     operator) run_operator ;;
     proof) bash "$ROOT/scripts/e2e/suites/proof/proof_lane.sh" ;;
+    upgrade) "${PYTHON_BIN:-python3}" "$ROOT/scripts/verify_upgrade.py" --repo-root "$ROOT" ;;
     full) run_full ;;
     release) run_release ;;
     # Feature lanes: thin dispatch to repository-owned verification scripts so

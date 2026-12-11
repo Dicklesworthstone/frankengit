@@ -1,0 +1,16 @@
+{
+  "schema": "frankengit.upgrade_schema_policy.v1",
+  "default_old_sha": "8f85a91ae8c408ac3ad5ab8a5fdbcc807f5d7e36",
+  "default_old_sha_selection": "Pinned pre-commercial single-node baseline (Dec 8, 2026 deployed forge build 8f85a91ae); override with FG_OLD_SHA / FG_OLD_BIN once a tagged single-node release candidate exists or when verifying against a live deployed binary.",
+  "valid_upgrade_classes": [
+    "compatible",
+    "migrate-forward",
+    "refuse-older"
+  ],
+  "rollback_rules": {
+    "compatible": "Old binary opens the upgraded repository in place, reads all pre-upgrade and post-upgrade canonical state, passes fg fsck and fg doctor, and serves stock git clone without misreading.",
+    "migrate-forward": "Upgraded storage contains forward-migrated canonical bodies; old binary must refuse newer bodies with a typed error (exit 2) without misreading, and downgrade requires an explicit backup restore.",
+    "refuse-older": "Upgraded storage contains a breaking schema major change; old binary must refuse newer bodies with a typed error (exit 2) naming the unsupported format/version and never misread."
+  },
+  "major_transitions": []
+}

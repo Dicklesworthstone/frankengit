@@ -596,7 +596,23 @@ OPERATOR_DISPATCH
         _, rows = self.invoke(changes={"RCH_CARGO_WRAPPER_BYPASS": "operator-selected"})
         self.assertTrue(all(r["bypass"] == "operator-selected" for r in rows if r["kind"] == "cargo"))
 
+    def test_upgrade_lane_dispatches_verify_upgrade_script_and_preserves_exit(self):
+        probe = self.root / "scripts/verify_upgrade.py"
+        probe.write_text(
+            "import json, os, sys\n"
+            "with open(os.environ['TEST_LOG'], 'a') as f:\n"
+            "    f.write(json.dumps({'kind': 'upgrade', 'args': sys.argv[1:], 'cwd': os.getcwd()}) + '\\n')\n"
+            "sys.exit(int(os.environ.get('TEST_UPGRADE_EXIT', '0')))\n"
+        )
+        _, rows = self.invoke("upgrade", expected=0)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "upgrade")
+        self.assertEqual(rows[0]["args"], ["--repo-root", str(self.root)])
+        self.log.write_text("")
+        self.invoke("upgrade", expected=2, changes={"TEST_UPGRADE_EXIT": "2"})
+
 unittest.main()
 PY
 "${PYTHON_BIN:-python3}" "${ROOT}/scripts/tests/test_host_integration_test.py"
 "${PYTHON_BIN:-python3}" "${ROOT}/scripts/tests/test_prepare_operator_native.py"
+"${PYTHON_BIN:-python3}" "${ROOT}/scripts/tests/verify_upgrade_test.py"
