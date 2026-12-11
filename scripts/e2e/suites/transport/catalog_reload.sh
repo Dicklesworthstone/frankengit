@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # End-to-end verification of live `fg serve-http --repositories-file` catalog reload
-# without restart (frankengit-epic-zy8q.67).
+# without restart (frankengit-epic-zy8q.67, frankengit-mdbx).
 #
 # Exercises real `fg` (via FG_BIN) and stock `git`:
 #   - continuous stock `git clone` and `git push` loop on route A throughout reloads
 #   - invalid reload refused (`catalog_reload_refused`) while A keeps serving
-#   - valid add of route B via `--reload-file` -> B serves stock git clone + push
-#   - removal of route B via Unix `SIGHUP` while a push on B is in flight ->
-#     in-flight push commits or settles with recoverable canonical outcome, and
-#     subsequent requests to B answer identically to an unconfigured path
+#   - valid add of route B via `--reload-file` while a large push on route A is
+#     provably in flight (`in_flight >= 1`) -> route A's push commits cleanly and
+#     route B serves stock git clone + push
+#   - removal of route B via Unix `SIGHUP` while a large push on B is provably
+#     in flight (`in_flight >= 1`) -> in-flight push commits or settles with
+#     recoverable canonical outcome, B's open file descriptors release after
+#     drain while A's remain open, and subsequent requests to B answer
+#     identically to an unconfigured path
 #   - re-add of exact route B path with a fresh incarnation -> new incarnation serves,
 #     old incarnation token is refused
 #   - zero route paths, filesystem paths, or identities in any reload JSON event
@@ -21,7 +25,7 @@ source "$REPO_ROOT/scripts/e2e/lib.sh"
 
 fge_init transport-catalog-reload
 fge_kind e2e-binary
-fge_context bead "frankengit-epic-zy8q.67"
+fge_context bead "frankengit-epic-zy8q.67,frankengit-mdbx"
 fge_context evidence_class "e2e_binary_stock_client"
 fge_context non_claim "Exercises real fg serve-http --repositories-file on loopback with stock git clones and pushes across --reload-file and Unix SIGHUP catalog reloads (invalid refusal, add, remove under in-flight push, incarnation replacement); non-Unix platforms and >64-route table boundary are additionally covered by Rust unit/integration tests."
 
@@ -42,6 +46,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 - "$REPO_ROOT" "$FG_BIN" "$WORK_DIR" "$SUMMARY
 import hashlib
 import json
 import os
+import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -52,6 +58,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+IN_FLIGHT_BLOB_BYTES = int(os.environ.get("FG_RELOAD_INFLIGHT_MIB", "128")) * 1024 * 1024
 
 repo_root = Path(sys.argv[1])
 fg_bin = Path(sys.argv[2])
@@ -254,7 +262,15 @@ fg_proc = subprocess.Popen(
         "--max-in-flight",
         "8",
         "--session-timeout-secs",
-        "60",
+        "300",
+        "--processing-timeout-secs",
+        "300",
+        "--receive-max-input-mib",
+        "256",
+        "--receive-max-expanded-mib",
+        "512",
+        "--receive-max-blob-mib",
+        "256",
         "--continuous",
         "--stop-file",
         str(stop_file),
@@ -304,7 +320,122 @@ def wait_reload_event(expected_type: str, start_idx: int) -> tuple[dict, int]:
     raise RuntimeError(f"timed out waiting for {expected_type}; events={stderr_events}")
 
 
+def count_fds_under(pid: int, root: Path) -> int:
+    """Count open file descriptors in /proc/<pid>/fd resolving inside `root`."""
+    prefix = os.path.realpath(str(root))
+    if not prefix.endswith(os.sep):
+        prefix += os.sep
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if not fd_dir.is_dir():
+        return -1
+    count = 0
+    for entry in fd_dir.iterdir():
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith(prefix) or target.rstrip(" (deleted)").startswith(prefix):
+            count += 1
+    return count
+
+
+def wait_for_fds_released(pid: int, root: Path, timeout_s: float = 10.0) -> int:
+    deadline = time.monotonic() + timeout_s
+    last = count_fds_under(pid, root)
+    while last > 0 and time.monotonic() < deadline:
+        time.sleep(0.05)
+        last = count_fds_under(pid, root)
+    return last
+
+
+def start_in_flight_push_and_wait_for_wire(
+    repo_dir: Path,
+    refspec: str,
+    env: dict,
+    timeout_s: float = 120.0,
+) -> tuple[subprocess.Popen, list[bytes]]:
+    """Start `git push --progress` and block until `Writing objects: 100%` is
+    observed on unbuffered stderr (meaning the full multi-hundred-MiB pack is
+    on the wire to fg and fg is actively receiving/admitting it).
+    """
+    proc = subprocess.Popen(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "-c",
+            "pack.compression=0",
+            "-c",
+            "core.compression=0",
+            "push",
+            "--progress",
+            "origin",
+            refspec,
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stderr is not None
+    fd = proc.stderr.fileno()
+    chunks: list[bytes] = []
+    seen = b""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if ready:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+            seen += data
+            if b"Writing objects: 100%" in seen:
+                return proc, chunks
+        elif proc.poll() is not None:
+            break
+    # Drain any remaining stderr for diagnostics before failing.
+    try:
+        rest = proc.stderr.read()
+        if rest:
+            chunks.append(rest)
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"git push did not emit 'Writing objects: 100%' before exit/timeout "
+        f"(rc={proc.poll()}): {b''.join(chunks).decode('utf-8', errors='replace')[-800:]}"
+    )
+
+
+def finish_push(proc: subprocess.Popen, prior_chunks: list[bytes], timeout_s: float = 180.0) -> tuple[int, str]:
+    assert proc.stderr is not None
+    rest = proc.stderr.read()
+    proc.wait(timeout=timeout_s)
+    text = (b"".join(prior_chunks) + (rest or b"")).decode("utf-8", errors="replace")
+    return proc.returncode, text
+
+
+def prepare_large_push_commit(clone_dir: Path, filename: str, env: dict, message: str) -> str:
+    payload_path = clone_dir / filename
+    remaining = IN_FLIGHT_BLOB_BYTES
+    with payload_path.open("wb") as fh:
+        while remaining > 0:
+            chunk = min(remaining, 8 * 1024 * 1024)
+            fh.write(os.urandom(chunk))
+            remaining -= chunk
+    subprocess.run(["git", "-C", str(clone_dir), "add", filename], check=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(clone_dir), "commit", "-q", "-m", message],
+        check=True,
+        env=env,
+    )
+    return subprocess.check_output(
+        ["git", "-C", str(clone_dir), "rev-parse", "HEAD"], text=True, env=env
+    ).strip()
+
+
 a_stop = threading.Event()
+a_pause_push = threading.Event()
+a_push_lock = threading.Lock()
 a_ops_ok = 0
 a_ops_err = []
 a_ops_lock = threading.Lock()
@@ -330,33 +461,47 @@ try:
             step_dir = work / f"a-cycle-{seq}"
             try:
                 subprocess.run(
-                    ["git", "clone", "--quiet", a_url, str(step_dir)],
+                    [
+                        "git",
+                        "clone",
+                        "--quiet",
+                        "--single-branch",
+                        "--branch",
+                        "main",
+                        a_url,
+                        str(step_dir),
+                    ],
                     check=True,
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
                 )
-                (step_dir / f"tick-{seq}.txt").write_text(f"tick-{seq}\n", encoding="utf-8")
-                subprocess.run(["git", "-C", str(step_dir), "add", f"tick-{seq}.txt"], check=True, env=env)
-                subprocess.run(
-                    ["git", "-C", str(step_dir), "commit", "-q", "-m", f"tick {seq}"],
-                    check=True,
-                    env=env,
-                )
-                subprocess.run(
-                    ["git", "-C", str(step_dir), "push", "-q", "origin", "main"],
-                    check=True,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                if not a_pause_push.is_set():
+                    with a_push_lock:
+                        if not a_pause_push.is_set():
+                            (step_dir / f"tick-{seq}.txt").write_text(f"tick-{seq}\n", encoding="utf-8")
+                            subprocess.run(["git", "-C", str(step_dir), "add", f"tick-{seq}.txt"], check=True, env=env)
+                            subprocess.run(
+                                ["git", "-C", str(step_dir), "commit", "-q", "-m", f"tick {seq}"],
+                                check=True,
+                                env=env,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(step_dir), "push", "-q", "origin", "main"],
+                                check=True,
+                                env=env,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                            )
                 with a_ops_lock:
                     a_ops_ok += 1
             except Exception as exc:
                 with a_ops_lock:
                     a_ops_err.append(f"cycle {seq}: {exc}")
+            finally:
+                shutil.rmtree(step_dir, ignore_errors=True)
 
     worker_a = threading.Thread(target=route_a_worker)
     worker_a.start()
@@ -399,18 +544,75 @@ try:
     )
     assert raw_info_refs(port, repo_b1["route"], repo_b1["token"]) == unconfigured_resp
 
-    # Stage 2: Valid add of route B1 via --reload-file.
-    replace_private(
-        table,
-        "add-b1",
-        f"frankengit-http-repositories-v1\n{repo_a['row']}\n{repo_b1['row']}\n",
-    )
-    t0 = time.monotonic()
-    reload_file.write_text("reload-2-add-b1-payload\n", encoding="utf-8")
-    add_ev, ev_idx = wait_reload_event("catalog_reloaded", ev_idx)
+    # Stage 2: Valid add of route B1 via --reload-file while a large push on
+    # route A is provably in flight (exercises acceptance 1: in-flight requests
+    # on other routes complete cleanly across the swap). Pause worker_a's own
+    # pushes briefly and wait for any active worker_a push to finish (its clones
+    # keep running) so route A's single 128 MiB push does not contend on
+    # authority-head CAS with worker_a.
+    a_pause_push.set()
+    with a_push_lock:
+        pass
+    try:
+        a_inflight_clone = work / "clone-a-inflight"
+        env_a = git_env(repo_a["token"])
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--quiet",
+                "--single-branch",
+                "--branch",
+                "main",
+                a_url,
+                str(a_inflight_clone),
+            ],
+            check=True,
+            env=env_a,
+        )
+        subprocess.run(
+            ["git", "-C", str(a_inflight_clone), "checkout", "-q", "-b", "in-flight-add"],
+            check=True,
+            env=env_a,
+        )
+        a_in_flight_tip = prepare_large_push_commit(
+            a_inflight_clone, "in-flight-add.bin", env_a, "in-flight route A push during add swap"
+        )
+        replace_private(
+            table,
+            "add-b1",
+            f"frankengit-http-repositories-v1\n{repo_a['row']}\n{repo_b1['row']}\n",
+        )
+        t0 = time.monotonic()
+        a_push_proc, a_push_chunks = start_in_flight_push_and_wait_for_wire(
+            a_inflight_clone, "HEAD:refs/heads/in-flight-add", env_a
+        )
+        reload_file.write_text("reload-2-add-b1-payload\n", encoding="utf-8")
+        add_ev, ev_idx = wait_reload_event("catalog_reloaded", ev_idx)
+        a_push_rc, a_push_stderr = finish_push(a_push_proc, a_push_chunks)
+    finally:
+        a_pause_push.clear()
     assert add_ev["reload_generation"] == 1, add_ev
     assert add_ev["routes_before"] == 1 and add_ev["routes_after"] == 2, add_ev
     assert add_ev["added"] == 1 and add_ev["removed"] == 0, add_ev
+    assert add_ev["in_flight"] >= 1, (
+        f"add swap must observe route A push in flight (expected in_flight >= 1): {add_ev}"
+    )
+    assert a_push_rc == 0, (
+        f"in-flight push on kept route A must complete across add swap (rc={a_push_rc}): {a_push_stderr[-600:]}; stderr={stderr_events[-8:]}"
+    )
+    canonical_a_head = subprocess.check_output(
+        [
+            str(fg_bin),
+            "refs",
+            str(repo_a["root"]),
+            repo_a["tenant"],
+            repo_a["repo"],
+            "--trusted-local",
+        ],
+        text=True,
+    )
+    assert a_in_flight_tip in canonical_a_head, canonical_a_head
     emit(
         reload_generation=add_ev["reload_generation"],
         routes_before=add_ev["routes_before"],
@@ -438,31 +640,34 @@ try:
     ).strip()
     assert b1_cloned_tip == b1_tip
 
-    # Stage 3: Start a second push on B1 and remove B1 concurrently via SIGHUP.
-    (b1_clone / "in-flight.txt").write_bytes(os.urandom(2 * 1024 * 1024))
+    b1_fds_before = count_fds_under(fg_proc.pid, repo_b1["root"])
+    a_fds_before = count_fds_under(fg_proc.pid, repo_a["root"])
+    if b1_fds_before >= 0:
+        assert b1_fds_before >= 1, f"expected open FDs under active route B1 root before removal: {b1_fds_before}"
+        assert a_fds_before >= 1, f"expected open FDs under kept route A root before removal: {a_fds_before}"
+
+    # Stage 3: Start a large push on B1, wait until `Writing objects: 100%`
+    # confirms the pack is on the wire to fg, then remove B1 via SIGHUP.
     env_b1 = git_env(repo_b1["token"])
-    subprocess.run(["git", "-C", str(b1_clone), "add", "in-flight.txt"], check=True, env=env_b1)
-    subprocess.run(["git", "-C", str(b1_clone), "commit", "-q", "-m", "in-flight push"], check=True, env=env_b1)
-    in_flight_tip = subprocess.check_output(
-        ["git", "-C", str(b1_clone), "rev-parse", "HEAD"], text=True, env=env_b1
-    ).strip()
+    in_flight_tip = prepare_large_push_commit(
+        b1_clone, "in-flight.bin", env_b1, "in-flight push during route B1 removal"
+    )
 
     replace_private(table, "remove-b1", f"frankengit-http-repositories-v1\n{repo_a['row']}\n")
     t0 = time.monotonic()
-    push_proc = subprocess.Popen(
-        ["git", "-C", str(b1_clone), "push", "origin", "main"],
-        env=env_b1,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    push_proc, push_chunks = start_in_flight_push_and_wait_for_wire(
+        b1_clone, "main", env_b1
     )
-    # Trigger SIGHUP right as the push runs.
+    # Trigger SIGHUP while fg is actively receiving/admitting B1's pack.
     os.kill(fg_proc.pid, signal.SIGHUP)
     rem_ev, ev_idx = wait_reload_event("catalog_reloaded", ev_idx)
-    push_stdout, push_stderr = push_proc.communicate(timeout=30)
+    push_rc, push_stderr = finish_push(push_proc, push_chunks)
     assert rem_ev["reload_generation"] == 2, rem_ev
     assert rem_ev["routes_before"] == 2 and rem_ev["routes_after"] == 1, rem_ev
     assert rem_ev["added"] == 0 and rem_ev["removed"] == 1, rem_ev
+    assert rem_ev["in_flight"] >= 1, (
+        f"removal swap must observe B1 push in flight (expected in_flight >= 1, got 0): {rem_ev}"
+    )
 
     # Verify canonical state of B1 is exact (either previous tip or committed in-flight tip).
     canonical_b1_head = subprocess.check_output(
@@ -476,12 +681,24 @@ try:
         ],
         text=True,
     )
-    if push_proc.returncode == 0:
+    if push_rc == 0:
         assert in_flight_tip in canonical_b1_head, canonical_b1_head
         in_flight_outcome = "committed"
     else:
         assert (b1_tip in canonical_b1_head) or (in_flight_tip in canonical_b1_head), canonical_b1_head
         in_flight_outcome = "refused_recoverable"
+
+    # Verify fg releases the removed route's open file descriptors once the
+    # in-flight request drains, while kept route A retains its pooled FDs.
+    b1_fds_after = wait_for_fds_released(fg_proc.pid, repo_b1["root"])
+    a_fds_after = count_fds_under(fg_proc.pid, repo_a["root"])
+    if b1_fds_before >= 0:
+        assert b1_fds_after == 0, (
+            f"removed route B1 retained {b1_fds_after} open FDs after drain (before={b1_fds_before})"
+        )
+        assert a_fds_after >= 1, (
+            f"positive control failed: kept route A has {a_fds_after} open FDs after removal"
+        )
 
     # After removal, B must answer identically to an unconfigured path.
     b_unconfigured_after = raw_info_refs(port, repo_b1["route"], repo_b1["token"])
@@ -570,7 +787,16 @@ try:
             {
                 "route_a_cycles_ok": a_ops_ok,
                 "route_a_errors": a_ops_err,
+                "add_in_flight": add_ev["in_flight"],
+                "remove_in_flight": rem_ev["in_flight"],
+                "in_flight_a_tip": a_in_flight_tip,
                 "in_flight_b1_outcome": in_flight_outcome,
+                "in_flight_b1_old_tip": b1_tip,
+                "in_flight_b1_new_tip": in_flight_tip,
+                "b1_fds_before": b1_fds_before,
+                "b1_fds_after": b1_fds_after,
+                "a_fds_before": a_fds_before,
+                "a_fds_after": a_fds_after,
                 "b2_sha256_tip_len": len(b2_tip),
                 "old_b1_token_status_on_b2": old_tok_status,
                 "leaked_reload_events": leaked,
