@@ -1,5 +1,5 @@
 use super::*;
-use fgit_authority::{AuthorityVersionToken, HeadKey};
+use fgit_authority::{AuthorityVersionToken, HeadGeneration, HeadKey};
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};

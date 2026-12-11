@@ -1,5 +1,5 @@
 use super::*;
-use fgit_authority::{AuthorityVersionToken, HeadKey};
+use fgit_authority::{AuthorityVersionToken, HeadGeneration, HeadKey};
 use fgit_authority_fsqlite::{ExportedHead, ExportedIssuance, SCHEMA_VERSION};
 
 fn args(extra: &[&str]) -> Vec<String> {

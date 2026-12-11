@@ -2058,7 +2058,18 @@ fn serve_connection_with_routes_and_metrics(
         // The catalog's header parser admits the largest configured body
         // envelope only for routing. The selected repository's own tighter
         // limits apply before any authentication, redirect, or body read.
-        head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
+        let pre_envelope = head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
+        // Authenticate canonical `fg_pat_` personal access tokens BEFORE
+        // `stock_receive::adapt` so stock `git push` receive-pack discovery and
+        // attempt-scoped RPCs authenticate live against `RepositoryAuthorityHead`
+        // (and revoked/malformed `fg_pat_` tokens refuse immediately with 401
+        // before minting any receive nonce).
+        let canonical_profile = if !plane_channel::is_route(pre_envelope.target, &profile.route) {
+            canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
+        } else {
+            None
+        };
+        let profile = canonical_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
             return Ok(());
         };
@@ -2074,27 +2085,23 @@ fn serve_connection_with_routes_and_metrics(
                 local,
             );
         }
-        let agent_profile = agent::authenticate(
-            profile,
-            &envelope,
-            &bytes[..envelope.consumed],
-            &admission_deadline,
-        )?;
-        let agent_profile = agent_profile.map(|(profile, request)| {
-            reader.cap_deadline(request.deadline());
-            writer.inner.cap_deadline(request.deadline());
-            writer.agent = Some(request);
-            profile
-        });
-        let canonical_profile = if agent_profile.is_none() {
-            canonical_tokens::authenticate(profile, &envelope, &admission_deadline)?
+        let agent_profile = if canonical_profile.is_none() {
+            agent::authenticate(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &admission_deadline,
+            )?
+            .map(|(profile, request)| {
+                reader.cap_deadline(request.deadline());
+                writer.inner.cap_deadline(request.deadline());
+                writer.agent = Some(request);
+                profile
+            })
         } else {
             None
         };
-        let profile = agent_profile
-            .as_ref()
-            .or(canonical_profile.as_ref())
-            .unwrap_or(profile);
+        let profile = agent_profile.as_ref().unwrap_or(profile);
         if releases_attachments::is_route(envelope.target, &profile.route) {
             writer.preserve_request_deadline = true;
             return releases_attachments::serve(

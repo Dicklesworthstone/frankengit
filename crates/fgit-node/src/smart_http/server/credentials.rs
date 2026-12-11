@@ -177,6 +177,8 @@ enum Scope {
     ReleasesWrite,
     AttachmentsRead,
     AttachmentsWrite,
+    MilestonesRead,
+    MilestonesWrite,
 }
 
 impl Scope {
@@ -223,6 +225,8 @@ impl Scope {
             "pulls-feedback-read" => Ok(Self::PullsFeedbackRead),
             "source-branch-create" => Ok(Self::SourceBranchCreate),
             "pulls-check-evidence-read" => Ok(Self::PullsCheckEvidenceRead),
+            "milestones-read" => Ok(Self::MilestonesRead),
+            "milestones-write" => Ok(Self::MilestonesWrite),
             other => Self::parse(other),
         }
     }
@@ -2447,5 +2451,15 @@ mod tests {
         }
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_known_canonical_token_scope_parses_in_http_credentials() {
+        for &scope in fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES {
+            assert!(
+                Scope::parse_canonical(scope).is_ok(),
+                "KNOWN_TOKEN_SCOPES entry {scope:?} must parse in Scope::parse_canonical"
+            );
+        }
     }
 }
