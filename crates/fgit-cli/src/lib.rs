@@ -119,6 +119,17 @@ pub fn command_timeout_duration() -> Duration {
     command_timeout_override_duration().unwrap_or(GitDaemonSessionTimeout::DEFAULT.duration())
 }
 
+/// Exact decimal seconds in the grammar `--timeout-secs` accepts (`300`,
+/// `0.5`, `0.001`), so a refusal never reports `--timeout-secs 0.5` as `0 s`.
+fn decimal_seconds(duration: Duration) -> String {
+    let (seconds, nanos) = (duration.as_secs(), duration.subsec_nanos());
+    if nanos == 0 {
+        return seconds.to_string();
+    }
+    let fraction = format!("{nanos:09}");
+    format!("{seconds}.{}", fraction.trim_end_matches('0'))
+}
+
 /// The global override only when the operator explicitly selected one.
 #[must_use]
 pub fn command_timeout_override_duration() -> Option<Duration> {
@@ -359,7 +370,7 @@ impl Display for CliRefusal {
                         formatter,
                         "; the command clock ({} s) ran out: rerun with a longer one, \
                          fg --timeout-secs <seconds> export ...",
-                        command_timeout_duration().as_secs()
+                        decimal_seconds(command_timeout_duration())
                     )?;
                 }
                 Ok(())
@@ -3485,7 +3496,7 @@ mod command_time_policy_tests {
     /// longer clock cannot fix it (frankengit-oyq1).
     #[test]
     fn export_deadline_refusal_names_the_command_clock_and_a_size_refusal_does_not() {
-        use super::{CliRefusal, command_timeout_duration};
+        use super::{CliRefusal, command_timeout_duration, decimal_seconds};
         use fgit_node::NodePackMaterializationRefusal;
         use fgit_pack::{PackError, PackWriteError};
 
@@ -3503,7 +3514,7 @@ mod command_time_policy_tests {
         assert!(
             clock.contains(&format!(
                 "the command clock ({} s) ran out",
-                command_timeout_duration().as_secs()
+                decimal_seconds(command_timeout_duration())
             )),
             "{clock}"
         );
@@ -3522,6 +3533,34 @@ mod command_time_policy_tests {
         );
         assert!(!size.contains("--timeout-secs"), "{size}");
         assert!(!size.contains("command clock"), "{size}");
+    }
+
+    /// The clock in that refusal is the operator's own `--timeout-secs`
+    /// value, not truncated to whole seconds: `0.5` used to print as `0 s`
+    /// and `1.9` as `1 s`. Each rendering parses back to the same clock.
+    #[test]
+    fn the_export_clock_is_reported_in_exact_decimal_seconds() {
+        use super::{decimal_seconds, parse_command_timeout};
+        use std::time::Duration;
+
+        for (selected, shown) in [
+            ("300", "300"),
+            ("0.5", "0.5"),
+            ("1.9", "1.9"),
+            ("0.001", "0.001"),
+            ("2.500", "2.5"),
+            ("7.000000001", "7.000000001"),
+            (".25", "0.25"),
+        ] {
+            let clock = parse_command_timeout(selected).expect(selected).duration();
+            assert_eq!(decimal_seconds(clock), shown, "--timeout-secs {selected}");
+            assert_eq!(
+                parse_command_timeout(shown).expect(shown).duration(),
+                clock,
+                "{shown} parses back to the selected clock"
+            );
+        }
+        assert_eq!(decimal_seconds(Duration::from_secs(300)), "300");
     }
 
     /// An export over its pack envelope or its per-object limit names
