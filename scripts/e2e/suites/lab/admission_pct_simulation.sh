@@ -39,7 +39,7 @@ fge_capture lab-pct-admission env \
   FGIT_LAB_PCT_SEEDS="$SEEDS" \
   cargo test --locked -p fgit-node --test admission_pct_lab -- --nocapture || sim_exit=$?
 fge_assert_exit LAB-PCT-002 0 "$sim_exit" \
-  'PCT admission simulation passes HEAD seed budget, byte-identical replay, persisted OneNode rounds, and catches all 4 planted .4.27 bugs'
+  'PCT admission simulation passes HEAD seed budget, basis-bound receive revalidation + refusal twins, byte-identical replay, persisted OneNode rounds, and oracle self-tests'
 
 fge_phase assert
 STDOUT_FILE="${FGE_LAST_STDOUT_FILE:-}"
@@ -69,5 +69,13 @@ fge_assert_contains LAB-PCT-006 "$RECEIPT_LINE" '"per_seed_bound_denominator":' 
 fge_assert_contains LAB-PCT-007 "$RECEIPT_LINE" '"trace_fingerprint_seed_0":' \
   'receipt records deterministic seed-0 trace fingerprint'
 fge_context pct_receipt "$RECEIPT_LINE"
+
+BASIS_BOUND_RECEIPT_LINE=""
+if [ -n "$RECEIPT_FILE" ] && [ -f "$RECEIPT_FILE" ]; then
+  BASIS_BOUND_RECEIPT_LINE="$(grep '"schema":"frankengit.lab.pct_basis_bound.v1"' "$RECEIPT_FILE" | tail -n 1 || true)"
+fi
+fge_assert_contains LAB-PCT-008 "$BASIS_BOUND_RECEIPT_LINE" '"stale_revalidation_seeds":' \
+  'basis-bound receive PCT receipt emitted with stale-basis revalidation count and seed-0 fingerprint'
+fge_context basis_bound_receipt "$BASIS_BOUND_RECEIPT_LINE"
 
 fge_phase teardown
