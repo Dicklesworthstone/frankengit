@@ -98,6 +98,15 @@ pub enum StoreRefusal {
         requested: GitOid,
         reconstructed: GitOid,
     },
+    /// Active compacted generation pointer, descriptor, or segment failed
+    /// integrity verification; reads fail closed without rolling back.
+    CompactionStateCorrupt,
+    /// Compaction pointer attempted to activate or observe a lower sequence or
+    /// authority generation than the persisted anti-rollback high-water mark.
+    CompactionRollbackDetected {
+        observed_sequence: u64,
+        high_water_sequence: u64,
+    },
     InvalidStreamingBudget,
     StreamingBudgetExceeded {
         offered: u64,
@@ -207,6 +216,16 @@ impl fmt::Display for StoreRefusal {
                     "stored object reconstructed as {reconstructed:?}, not requested {requested:?}"
                 )
             }
+            Self::CompactionStateCorrupt => formatter.write_str(
+                "active compaction generation pointer or descriptor is corrupt; refusing rollback",
+            ),
+            Self::CompactionRollbackDetected {
+                observed_sequence,
+                high_water_sequence,
+            } => write!(
+                formatter,
+                "compaction anti-rollback refused generation sequence {observed_sequence} below high-water {high_water_sequence}"
+            ),
             Self::InvalidStreamingBudget => formatter
                 .write_str("verified stream budget must have positive byte and chunk bounds"),
             Self::StreamingBudgetExceeded { .. } => {

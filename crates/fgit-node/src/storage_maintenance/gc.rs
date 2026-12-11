@@ -112,9 +112,23 @@ pub struct NodeGcReport {
     pub deleted_custody_entries: usize,
     pub reclaimable_custody_bytes: u64,
     pub freed_custody_bytes: u64,
+    pub reclaimable_compacted_loose_objects: usize,
+    pub reclaimed_compacted_loose_objects: usize,
+    pub reclaimable_compacted_loose_bytes: u64,
+    pub freed_compacted_loose_bytes: u64,
     pub total_reclaimable_bytes: u64,
     pub total_freed_bytes: u64,
     pub gc_pages: Vec<GcReport>,
+}
+
+/// Summary of superseded loose object reclamation backed by an active durable
+/// compaction generation (`frankengit-root-doctrine-x2mv.4.87`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactedLooseReclaimSummary {
+    pub reclaimable_objects: usize,
+    pub reclaimed_objects: usize,
+    pub reclaimable_bytes: u64,
+    pub freed_bytes: u64,
 }
 
 struct DryRunPhysicalStore;
@@ -663,16 +677,34 @@ impl OneNode {
             .sweep_unretained_forge_custody_in(request, options.apply, &mut || live())
             .await?;
 
+        // Safe reclamation of loose object files superseded by an active,
+        // verified, durable compaction generation (`x2mv.4.87`). Runs ONLY
+        // under the exclusive GC lease + async authority revalidation + fresh
+        // cryptographic readback directly from each compacted `.seg` file.
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let compacted_loose_gc = self
+            .reclaim_compacted_loose_objects_in(
+                request,
+                &options.held_objects,
+                options.apply,
+                &mut || live(),
+            )
+            .await?;
+
         let total_reclaimable_bytes = reclaimable_object_bytes
             .saturating_add(reclaimable_staging_bytes)
             .saturating_add(reclaimable_cache_bytes)
             .saturating_add(index_gc.reclaimable_index_bytes)
-            .saturating_add(custody_gc.reclaimable_bytes);
+            .saturating_add(custody_gc.reclaimable_bytes)
+            .saturating_add(compacted_loose_gc.reclaimable_bytes);
         let total_freed_bytes = freed_object_bytes
             .saturating_add(freed_staging_bytes)
             .saturating_add(freed_cache_bytes)
             .saturating_add(index_gc.freed_index_bytes)
-            .saturating_add(custody_gc.freed_bytes);
+            .saturating_add(custody_gc.freed_bytes)
+            .saturating_add(compacted_loose_gc.freed_bytes);
 
         Ok(NodeGcReport {
             authority_head,
@@ -700,10 +732,124 @@ impl OneNode {
             deleted_custody_entries: custody_gc.deleted_entries,
             reclaimable_custody_bytes: custody_gc.reclaimable_bytes,
             freed_custody_bytes: custody_gc.freed_bytes,
+            reclaimable_compacted_loose_objects: compacted_loose_gc.reclaimable_objects,
+            reclaimed_compacted_loose_objects: compacted_loose_gc.reclaimed_objects,
+            reclaimable_compacted_loose_bytes: compacted_loose_gc.reclaimable_bytes,
+            freed_compacted_loose_bytes: compacted_loose_gc.freed_bytes,
             total_reclaimable_bytes,
             total_freed_bytes,
             gc_pages,
         })
+    }
+
+    /// Reclaims loose object files whose identical verified object is already
+    /// durably stored in the active root-last published compaction generation.
+    ///
+    /// Never unlinks a loose file until:
+    /// 1. `active_compaction_info()` verifies the active pointer, high-water
+    ///    mark, generation descriptor, manifests, and segments fail-closed;
+    /// 2. The exclusive GC publication fence is held (when `apply`);
+    /// 3. Live `RepositoryAuthorityHead` is freshly revalidated asynchronously;
+    /// 4. Fresh cryptographic readback (`verify_compacted_object_readback`) of
+    ///    each candidate directly from the compacted `.seg` succeeds.
+    pub(crate) async fn reclaim_compacted_loose_objects_in(
+        &self,
+        request: &NodeRequestContext,
+        held_objects: &BTreeSet<GitOid>,
+        apply: bool,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<CompactedLooseReclaimSummary, StorageMaintenanceRefusal> {
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let Some(_active) = self.fabric.active_compaction_info()? else {
+            return Ok(CompactedLooseReclaimSummary::default());
+        };
+        let compacted_oids = self.fabric.active_compacted_object_ids()?;
+        if compacted_oids.is_empty() {
+            return Ok(CompactedLooseReclaimSummary::default());
+        }
+
+        let loose_candidates = self
+            .fabric
+            .list_untrusted_physical_object_candidates(self.object_format, MAX_GC_PHYSICAL_SCAN)?;
+        let eligible: Vec<(GitOid, u64)> = loose_candidates
+            .into_iter()
+            .filter(|(oid, _)| compacted_oids.contains(oid) && !held_objects.contains(oid))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(CompactedLooseReclaimSummary::default());
+        }
+
+        if !apply {
+            let mut summary = CompactedLooseReclaimSummary::default();
+            for (oid, loose_len) in eligible {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                if self.fabric.verify_compacted_object_readback(oid).is_ok() {
+                    summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
+                    summary.reclaimable_bytes =
+                        summary.reclaimable_bytes.saturating_add(loose_len);
+                }
+            }
+            return Ok(summary);
+        }
+
+        let _gc_lease = match self.try_object_gc_lease() {
+            Ok(lease) => lease,
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
+                return Ok(CompactedLooseReclaimSummary {
+                    reclaimable_objects: eligible.len(),
+                    reclaimed_objects: 0,
+                    reclaimable_bytes: eligible
+                        .iter()
+                        .fold(0_u64, |acc, (_, len)| acc.saturating_add(*len)),
+                    freed_bytes: 0,
+                });
+            }
+            Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "acquire_gc_lease_for_compacted_loose_reclaim",
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        // Revalidate live authority head under the exclusive fence.
+        let _fresh = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let Some(_rechecked_active) = self.fabric.active_compaction_info()? else {
+            return Ok(CompactedLooseReclaimSummary::default());
+        };
+        let rechecked_oids = self.fabric.active_compacted_object_ids()?;
+
+        let mut summary = CompactedLooseReclaimSummary::default();
+        for (oid, loose_len) in eligible {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            if !rechecked_oids.contains(&oid) || held_objects.contains(&oid) {
+                continue;
+            }
+            // Fresh cryptographic readback directly from compacted segment
+            // happens inside `reclaim_superseded_loose_object` before unlink.
+            let (receipt, freed) = self.fabric.reclaim_superseded_loose_object(oid)?;
+            summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
+            summary.reclaimable_bytes = summary.reclaimable_bytes.saturating_add(loose_len);
+            if matches!(receipt, DeletionReceipt::Deleted) {
+                summary.reclaimed_objects = summary.reclaimed_objects.saturating_add(1);
+                summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
+            }
+        }
+        Ok(summary)
     }
 
     /// Ownership-aware reclamation of RaptorQ (`.rq`) and compaction
@@ -727,25 +873,48 @@ impl OneNode {
             return Err(StorageMaintenanceRefusal::Cancelled);
         }
         let maintenance_root = self.maintenance_root();
-        match fs::symlink_metadata(&maintenance_root) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => return Ok(MicrosegmentArtifactGcSummary::default()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MicrosegmentArtifactGcSummary::default());
-            }
+        let maintenance_is_real_dir = match fs::symlink_metadata(&maintenance_root) {
+            Ok(meta) => meta.file_type().is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => {
                 return Err(StorageMaintenanceRefusal::Io {
                     operation: "stat_maintenance_root",
                     detail: err.to_string(),
                 });
             }
+        };
+        let compacted_parent = self.fabric.root().join("compacted");
+        let compacted_root = self.fabric.compacted_dir();
+        let compacted_is_real_dir = match fs::symlink_metadata(&compacted_parent) {
+            Ok(meta) if meta.file_type().is_dir() => match fs::symlink_metadata(&compacted_root) {
+                Ok(child) => child.file_type().is_dir(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "stat_compacted_namespace_root",
+                        detail: err.to_string(),
+                    });
+                }
+            },
+            Ok(_) => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(StorageMaintenanceRefusal::Io {
+                    operation: "stat_compacted_root",
+                    detail: err.to_string(),
+                });
+            }
+        };
+        let mut dirs: Vec<(PathBuf, &str, bool)> = Vec::new();
+        if maintenance_is_real_dir {
+            dirs.push((maintenance_root.join("raptorq"), ".rq", false));
+            dirs.push((maintenance_root.join("compaction"), ".microseg", false));
         }
-        let dirs = [
-            (maintenance_root.join("raptorq"), ".rq"),
-            (maintenance_root.join("compaction"), ".microseg"),
-        ];
+        if compacted_is_real_dir {
+            dirs.push((compacted_root.join("segments"), ".seg", true));
+        }
         let mut any_dir = false;
-        for (dir, _) in &dirs {
+        for (dir, _, _) in &dirs {
             if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
                 any_dir = true;
                 break;
@@ -754,6 +923,10 @@ impl OneNode {
         if !any_dir {
             return Ok(MicrosegmentArtifactGcSummary::default());
         }
+        let active_segments: BTreeSet<String> = self
+            .fabric
+            .active_compaction_info()?
+            .map_or_else(BTreeSet::new, |info| info.active_segment_filenames);
 
         let initial_materialized = self
             .materialize_admission_in(request)
@@ -768,9 +941,9 @@ impl OneNode {
             initial_retained.insert(held);
         }
 
-        let mut candidates: Vec<(PathBuf, fgit_types::SegmentManifestId, u64)> = Vec::new();
+        let mut candidates: Vec<(PathBuf, fgit_types::SegmentManifestId, u64, bool)> = Vec::new();
         let mut scanned = 0_usize;
-        for (dir, suffix) in &dirs {
+        for (dir, suffix, is_compacted_seg) in &dirs {
             if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
                 continue;
             }
@@ -812,6 +985,12 @@ impl OneNode {
                 let Ok(manifest_id) = parse_manifest_id_hex(stem) else {
                     continue;
                 };
+                if *is_compacted_seg {
+                    if !active_segments.contains(&name) {
+                        candidates.push((path, manifest_id, meta.len(), true));
+                    }
+                    continue;
+                }
                 let Ok(manifest) = read_manifest_bounded_for_gc(self, manifest_id) else {
                     // Fail closed: without an authenticated manifest we cannot
                     // prove supersession.
@@ -825,7 +1004,7 @@ impl OneNode {
                     .iter()
                     .all(|entry| !initial_retained.contains(&entry.object_identity()))
                 {
-                    candidates.push((path, manifest_id, meta.len()));
+                    candidates.push((path, manifest_id, meta.len(), false));
                 }
             }
         }
@@ -838,7 +1017,7 @@ impl OneNode {
             superseded_entries: candidates.len(),
             reclaimable_bytes: candidates
                 .iter()
-                .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len)),
+                .fold(0_u64, |acc, (_, _, len, _)| acc.saturating_add(*len)),
             freed_bytes: 0,
         };
         if !apply {
@@ -876,25 +1055,36 @@ impl OneNode {
             fresh_retained.insert(held);
         }
 
-        if !fs::symlink_metadata(&maintenance_root).is_ok_and(|meta| meta.file_type().is_dir()) {
-            return Ok(MicrosegmentArtifactGcSummary::default());
-        }
+        let fresh_active_segments: BTreeSet<String> = self
+            .fabric
+            .active_compaction_info()?
+            .map_or_else(BTreeSet::new, |info| info.active_segment_filenames);
         let mut deleted = 0_usize;
         let mut reclaimable = 0_u64;
-        for (path, manifest_id, len) in candidates {
+        for (path, manifest_id, len, is_compacted_seg) in candidates {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            let Ok(manifest) = read_manifest_bounded_for_gc(self, manifest_id) else {
-                continue;
-            };
-            if manifest.entries().is_empty()
-                || manifest
-                    .entries()
-                    .iter()
-                    .any(|entry| fresh_retained.contains(&entry.object_identity()))
-            {
-                continue;
+            if is_compacted_seg {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| fresh_active_segments.contains(name))
+                {
+                    continue;
+                }
+            } else {
+                let Ok(manifest) = read_manifest_bounded_for_gc(self, manifest_id) else {
+                    continue;
+                };
+                if manifest.entries().is_empty()
+                    || manifest
+                        .entries()
+                        .iter()
+                        .any(|entry| fresh_retained.contains(&entry.object_identity()))
+                {
+                    continue;
+                }
             }
             if !path.parent().is_some_and(|parent| {
                 fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())

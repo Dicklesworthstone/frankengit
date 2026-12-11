@@ -53,11 +53,15 @@ Exit 0: selected suffix complete and clean/repaired; 4: more targets remain;
 
 const COMPACT_USAGE: &str =
     "usage: fg compact <storage-root> <tenant-id> <repository-id> --trusted-local
-  [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
+  [--object-format sha1|sha256] [--apply] [--reclaim-loose] [--expected-head <snapshot-token>]
 
-Dry-run by default: packs eligible objects into microsegments, independently verifies
-source/output LogicalEquivalenceProof and SourceOutputTotalityMap via fgit-compaction,
-and emits the deterministic GenerationId. Pass --apply to persist compacted segments.
+Dry-run by default: packs eligible objects into multi-tier immutable segments
+(Tier 1 <=64 KiB microsegments, Tier 2 <=4 MiB medium segments), independently
+verifies source/output LogicalEquivalenceProof and SourceOutputTotalityMap via
+fgit-compaction, and emits the deterministic GenerationId. Pass --apply to stage
+segments, verify disk readback, publish root-last through RepositoryAuthorityHead
+CAS with anti-rollback activation, and optionally pass --reclaim-loose (or run
+`fg gc --apply`) to reclaim superseded loose object files after fresh readback.
 Exit 0: ok; 2: error or refusal.";
 
 fn open_service_node(
@@ -167,7 +171,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"superseded_index_bodies\":{},\"deleted_index_bodies\":{},\"reclaimable_index_bytes\":{},\"freed_index_bytes\":{},\"reclaimable_custody_entries\":{},\"deleted_custody_entries\":{},\"reclaimable_custody_bytes\":{},\"freed_custody_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"superseded_index_bodies\":{},\"deleted_index_bodies\":{},\"reclaimable_index_bytes\":{},\"freed_index_bytes\":{},\"reclaimable_custody_entries\":{},\"deleted_custody_entries\":{},\"reclaimable_custody_bytes\":{},\"freed_custody_bytes\":{},\"reclaimable_compacted_loose_objects\":{},\"reclaimed_compacted_loose_objects\":{},\"reclaimable_compacted_loose_bytes\":{},\"freed_compacted_loose_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
@@ -192,6 +196,10 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
         report.deleted_custody_entries,
         report.reclaimable_custody_bytes,
         report.freed_custody_bytes,
+        report.reclaimable_compacted_loose_objects,
+        report.reclaimed_compacted_loose_objects,
+        report.reclaimable_compacted_loose_bytes,
+        report.freed_compacted_loose_bytes,
         report.total_reclaimable_bytes,
         report.total_freed_bytes,
         close.is_none(),
@@ -414,6 +422,7 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
     let mut format = None;
     let mut trusted = false;
     let mut apply = false;
+    let mut reclaim_loose = false;
     let mut expected_head = None;
     let mut idx = 3;
     while idx < args.len() {
@@ -431,6 +440,12 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
                     return Err("duplicate --apply".into());
                 }
                 apply = true;
+            }
+            "--reclaim-loose" => {
+                if reclaim_loose {
+                    return Err("duplicate --reclaim-loose".into());
+                }
+                reclaim_loose = true;
             }
             _ => {
                 let value = args
@@ -456,6 +471,9 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
     if !trusted {
         return Err("--trusted-local is required for fg compact".into());
     }
+    if reclaim_loose && !apply {
+        return Err("--reclaim-loose requires --apply".into());
+    }
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
     let node = open_service_node(storage, tenant, repository, format)?;
     let request = fgit_cli::command_request_context(&node);
@@ -463,25 +481,40 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
         &request,
         NodeCompactionOptions {
             apply,
+            reclaim_loose,
             expected_head,
+            ..NodeCompactionOptions::default()
         },
     ));
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
+    let successor_json = report
+        .successor_head
+        .map_or_else(|| "null".to_owned(), |h| quote(&h.to_string()));
+    let sequence_json = report
+        .compaction_sequence
+        .map_or_else(|| "null".to_owned(), |s| s.to_string());
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.compact.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation_id\":{},\"apply\":{},\"objects_in_closure\":{},\"objects_packed\":{},\"objects_documented_oversized\":{},\"output_segments\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{},\"logical_equivalence_verified\":{},\"totality_entries\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.compact.v1\",\"authority_head\":{},\"successor_head\":{successor_json},\"snapshot_token\":{},\"generation_id\":{},\"compaction_sequence\":{sequence_json},\"apply\":{},\"published\":{},\"durable\":{},\"objects_in_closure\":{},\"objects_packed\":{},\"objects_documented_oversized\":{},\"output_segments\":{},\"tier1_segments\":{},\"tier2_segments\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{},\"reclaimed_loose_objects\":{},\"reclaimed_loose_bytes\":{},\"logical_equivalence_verified\":{},\"totality_entries\":{},\"toolchain_identity\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
-        quote(&head_token(report.authority_head)),
+        quote(&head_token(report.successor_head.unwrap_or(report.authority_head))),
         quote(&report.generation_id.to_string()),
         report.apply,
+        report.published,
+        report.durable,
         report.objects_in_closure,
         report.objects_packed,
         report.objects_documented_oversized,
         report.output_segments,
+        report.tier1_segments,
+        report.tier2_segments,
         report.raw_object_bytes,
         report.compacted_segment_bytes,
+        report.reclaimed_loose_objects,
+        report.reclaimed_loose_bytes,
         report.logical_equivalence_verified,
         report.totality_entries,
+        quote(&report.toolchain_identity),
         close.is_none(),
     );
     writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;

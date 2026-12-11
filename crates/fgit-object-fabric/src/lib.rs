@@ -745,10 +745,25 @@ struct BuildIndexEntry {
     leaf: Commitment,
 }
 
+/// Verified byte offsets for one record inside a canonical microsegment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordLocation {
+    pub identity: GitOid,
+    pub object_kind: ObjectKind,
+    pub record_offset: usize,
+    pub record_len: usize,
+    pub envelope_offset: usize,
+    pub envelope_len: usize,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+}
+
 #[derive(Debug, Clone)]
 struct RecordMeta {
     offset: usize,
     total_len: usize,
+    envelope_offset: usize,
+    envelope_len: usize,
     payload_offset: usize,
     payload_len: usize,
     envelope: ObjectEnvelope,
@@ -829,6 +844,9 @@ impl<'a, H: DigestAlgorithm> MicrosegmentReader<'a, H> {
             if envelope_len > limits.max_envelope_bytes {
                 return Err(FabricError::EnvelopeTooLarge);
             }
+            let envelope_offset = records_start
+                .checked_add(record_cursor.position())
+                .ok_or(FabricError::LengthOverflow)?;
             let envelope_bytes = record_cursor.take(envelope_len)?;
             let envelope = ObjectEnvelope::decode(envelope_bytes, limits)?;
             if envelope.namespace() != namespace.as_slice() {
@@ -882,6 +900,8 @@ impl<'a, H: DigestAlgorithm> MicrosegmentReader<'a, H> {
             records.push(RecordMeta {
                 offset: absolute_start,
                 total_len,
+                envelope_offset,
+                envelope_len,
                 payload_offset,
                 payload_len,
                 envelope,
@@ -955,6 +975,22 @@ impl<'a, H: DigestAlgorithm> MicrosegmentReader<'a, H> {
                 offset: record.offset,
                 total_len: record.total_len,
             })
+        })
+    }
+
+    /// Returns verified envelope and payload byte offsets for record `index`.
+    #[must_use]
+    pub fn record_location(&self, index: usize) -> Option<RecordLocation> {
+        let record = self.records.get(index)?;
+        Some(RecordLocation {
+            identity: record.envelope.object_identity(),
+            object_kind: record.envelope.object_kind(),
+            record_offset: record.offset,
+            record_len: record.total_len,
+            envelope_offset: record.envelope_offset,
+            envelope_len: record.envelope_len,
+            payload_offset: record.payload_offset,
+            payload_len: record.payload_len,
         })
     }
 

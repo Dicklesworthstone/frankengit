@@ -9,9 +9,12 @@
 use std::fmt;
 
 use fgit_authority::{
-    AuthorityStore, AuthorityVersionToken, HeadKey, OutcomeFailure, authority_head_identity,
+    AsyncAuthorityStore, AuthorityStore, AuthorityVersionToken, HeadKey, OutcomeFailure,
+    authority_head_identity,
 };
-use fgit_chronicle::{LostCandidate, PublicationVerdict, VerifiedPublication, publish};
+use fgit_chronicle::{
+    LostCandidate, PublicationVerdict, VerifiedPublication, publish, publish_async,
+};
 use fgit_codec::{CodecRefusal, CryptoBodyIdentity};
 use fgit_object_fabric::fabric::{
     AuthenticatedRetentionRegistry, PublicationState, RetentionRootProposal, StoreRefusal,
@@ -168,6 +171,58 @@ impl StagedCompaction {
             }
         };
         match publish(store, head_key, expected, publication, tenant) {
+            Ok(PublicationVerdict::Published(receipt)) => {
+                CompactionExecution::Visible(VisibleCompaction {
+                    staged: self,
+                    successor_head,
+                    receipt,
+                })
+            }
+            Ok(PublicationVerdict::Lost(candidate)) => {
+                CompactionExecution::Unpublished(UnpublishedCompaction {
+                    staged: self,
+                    reason: CompactionPublicationRefusal::AuthorityRaceLost(candidate),
+                })
+            }
+            Ok(PublicationVerdict::AlreadyDecided { .. }) => {
+                CompactionExecution::Unpublished(UnpublishedCompaction {
+                    staged: self,
+                    reason: CompactionPublicationRefusal::AlreadyDecided,
+                })
+            }
+            Err(failure) => CompactionExecution::Indeterminate(IndeterminateCompaction {
+                staged: self,
+                failure,
+            }),
+        }
+    }
+
+    /// Async counterpart of [`Self::publish`] for production stores implementing
+    /// [`AsyncAuthorityStore`] (such as `FsqliteAuthorityStore`), preserving
+    /// identical validation, CAS, race, and indeterminate semantics with zero
+    /// nested `block_on`.
+    pub async fn publish_async<S>(
+        self,
+        store: &S,
+        cx: &S::Context,
+        head_key: &HeadKey,
+        expected: AuthorityVersionToken,
+        publication: &VerifiedPublication,
+        tenant: TenantId,
+    ) -> CompactionExecution
+    where
+        S: AsyncAuthorityStore + ?Sized,
+    {
+        let successor_head = match self.validate_publication(publication) {
+            Ok(head) => head,
+            Err(reason) => {
+                return CompactionExecution::Unpublished(UnpublishedCompaction {
+                    staged: self,
+                    reason,
+                });
+            }
+        };
+        match publish_async(store, cx, head_key, expected, publication, tenant).await {
             Ok(PublicationVerdict::Published(receipt)) => {
                 CompactionExecution::Visible(VisibleCompaction {
                     staged: self,

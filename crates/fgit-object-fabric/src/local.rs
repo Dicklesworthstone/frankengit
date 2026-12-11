@@ -30,6 +30,14 @@ pub use synced_blob::SyncedBlob;
 mod staging;
 pub use staging::{StagingSweepFailure, StagingSweepRefusal, StagingSweepReport};
 
+#[path = "local_compacted.rs"]
+mod compacted;
+pub use compacted::{
+    ActiveCompactionInfo, COMPACTED_MAX_OBJECT_PAYLOAD_BYTES, COMPACTED_MAX_RECORD_BYTES,
+    COMPACTED_MAX_RECORDS, COMPACTED_MAX_SEGMENT_BYTES, CompactionActivationRequest,
+    compacted_segment_limits,
+};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -230,6 +238,7 @@ pub struct LocalFilesystemFabric {
     envelope_limits: SegmentLimits,
     crash_point: Option<LocalCrashPoint>,
     staging_leases: Arc<staging::StageLeases>,
+    compacted_cache: Arc<std::sync::RwLock<compacted::CompactedIndexCache>>,
 }
 
 impl LocalFilesystemFabric {
@@ -256,6 +265,7 @@ impl LocalFilesystemFabric {
             envelope_limits: config.envelope_limits,
             crash_point: config.crash_point,
             staging_leases: Arc::default(),
+            compacted_cache: Arc::new(Self::new_compacted_cache()),
         };
         for directory in [
             fabric.root.clone(),
@@ -267,6 +277,9 @@ impl LocalFilesystemFabric {
         ] {
             fabric.create_directory(&directory)?;
         }
+        // Fail closed on open if a published compaction generation pointer or
+        // high-water mark exists and is corrupt or rolled back (INV-012).
+        fabric.ensure_compacted_index_fresh()?;
         Ok(fabric)
     }
 
@@ -516,7 +529,14 @@ impl LocalFilesystemFabric {
         identity: GitOid,
         maximum_payload: Option<u64>,
     ) -> Result<VerifiedObject, StoreRefusal> {
-        self.load_object_path_within(&self.object_path(identity), identity, maximum_payload)
+        self.ensure_compacted_index_fresh()?;
+        match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
+            Ok(object) => Ok(object),
+            Err(StoreRefusal::ObjectAbsent) => {
+                self.load_compacted_object_within(identity, maximum_payload)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // Only immutable names or a StageFile owned by this module may reach this
@@ -612,11 +632,18 @@ impl LocalFilesystemFabric {
         identity: GitOid,
         maximum_payload_bytes: u64,
     ) -> Result<StoredObjectHeader, StoreRefusal> {
-        let (bytes, stored) = bounded_read::read_envelope(
+        self.ensure_compacted_index_fresh()?;
+        let (bytes, stored) = match bounded_read::read_envelope(
             &self.object_path(identity),
             self.max_stored_object_bytes,
             self.envelope_limits.max_envelope_bytes,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(StoreRefusal::ObjectAbsent) => {
+                return self.read_compacted_header_bounded(identity, maximum_payload_bytes);
+            }
+            Err(error) => return Err(error),
+        };
         let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
         if envelope.namespace() != self.namespace {
             return Err(StoreRefusal::NamespaceMismatch);
@@ -958,9 +985,14 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
                     return Err(StoreRefusal::StoredObjectIdentityCollision);
                 }
                 // Establish our own fence: another writer may have linked a
-                // verified file but not yet synced its immutable directory.
+                // verified loose file (or activated a compacted segment) whose
+                // parent directory still needs a durability fence.
                 let path = self.object_path(object.identity());
-                sync_directory(path.parent().ok_or(StoreRefusal::MalformedStoredObject)?)?;
+                if fs::symlink_metadata(&path).is_ok() {
+                    sync_directory(path.parent().ok_or(StoreRefusal::MalformedStoredObject)?)?;
+                } else {
+                    sync_directory(&self.compacted_segments_dir())?;
+                }
                 self.crash_if(LocalCrashPoint::AfterPublishDirectorySync)?;
                 return Ok(PutIfAbsent::AlreadyPresent {
                     placement,

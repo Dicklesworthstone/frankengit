@@ -32,7 +32,10 @@ use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 
 use crate::{AdmissionMaterializationRefusal, NodeRefusal, OneNode};
 
-pub use compaction::{NodeCompactionOptions, NodeCompactionReport};
+pub use compaction::{
+    COMPACTION_TIER1_MAX_PAYLOAD_BYTES, COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint,
+    NodeCompactionOptions, NodeCompactionReport, compaction_toolchain_identity,
+};
 pub use derived_index_store::{
     ActiveIndexPins, DerivedIndexStore, IndexGenerationPin, is_derived_index_payload_key,
 };
@@ -190,6 +193,13 @@ impl OneNode {
     #[must_use]
     pub fn maintenance_root(&self) -> PathBuf {
         self.storage_root.join("maintenance")
+    }
+
+    /// Returns this node's namespace-scoped root-last compaction state root
+    /// (`<storage_root>/compacted/<namespace_hex>`).
+    #[must_use]
+    pub fn compacted_state_dir(&self) -> PathBuf {
+        self.fabric.compacted_dir()
     }
 }
 

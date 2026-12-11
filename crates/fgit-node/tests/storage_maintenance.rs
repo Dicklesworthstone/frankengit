@@ -14,10 +14,11 @@ use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{
-    NodeCompactionOptions, NodeGcOptions, NodeRepairOptions, RaptorProtectOptions,
-    StorageMaintenanceRefusal,
+    COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint, NodeCompactionOptions,
+    NodeGcOptions, NodeRepairOptions, RaptorProtectOptions, StorageMaintenanceRefusal,
 };
-use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, StoredObject};
+use fgit_node::{LoopbackReceiveSession, NodeConfig, NodeRefusal, OneNode, StoredObject};
+use fgit_object_fabric::fabric::StoreRefusal;
 use fgit_repair::gc::GcRefusal;
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
@@ -97,10 +98,17 @@ fn write_loose_object(
         encoded.extend((!length).to_le_bytes());
         encoded.extend(chunk);
     }
-    let (a, b) = raw.iter().fold((1_u32, 0_u32), |(a, b), byte| {
-        let next = (a + u32::from(*byte)) % 65_521;
-        (next, (b + next) % 65_521)
-    });
+    // RFC 1950 chunked Adler-32 (modulo once per 5552 bytes; bit-identical to
+    // per-byte reduction while avoiding debug-mode CPU spikes on multi-MiB blobs).
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for chunk in raw.chunks(5_552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
     encoded.extend(((b << 16) | a).to_be_bytes());
     let hex = id.to_string();
     fs::create_dir_all(git_dir.join("objects").join(&hex[..2])).expect("obj dir");
@@ -1002,33 +1010,9 @@ fn compaction_cancellation_and_post_gc_restore_preserve_byte_identical_clone() {
         StorageMaintenanceRefusal::Cancelled
     ));
 
-    // 2. Dry-run and --apply compaction verify LogicalEquivalenceProof & SourceOutputTotalityMap!
-    let dry_compact = node
-        .runtime()
-        .block_on(
-            node.compact_segments_in(&node.request_context(), NodeCompactionOptions::default()),
-        )
-        .expect("dry compaction");
-    assert!(!dry_compact.apply);
-    assert!(dry_compact.logical_equivalence_verified);
-    assert_eq!(dry_compact.objects_packed, 3);
-    assert_eq!(dry_compact.objects_documented_oversized, 1);
-    assert_eq!(dry_compact.totality_entries, 4);
-
-    let applied_compact = node
-        .runtime()
-        .block_on(node.compact_segments_in(
-            &node.request_context(),
-            NodeCompactionOptions {
-                apply: true,
-                ..NodeCompactionOptions::default()
-            },
-        ))
-        .expect("apply compaction");
-    assert_eq!(applied_compact.generation_id, dry_compact.generation_id);
-
-    // 3. Protect, plant corruption, GC orphans, run maintenance cycle, reopen, and verify
-    //    exported full bundle is BYTE-FOR-BYTE IDENTICAL to pre-maintenance bundle!
+    // 2. Protect, plant corruption, GC orphans, run maintenance cycle so both
+    //    orphan GC and RaptorQ erasure repair are verified before loose objects
+    //    are compacted into durable segments.
     let _ = node
         .runtime()
         .block_on(node.protect_raptorq_microsegments_in(
@@ -1060,6 +1044,51 @@ fn compaction_cancellation_and_post_gc_restore_preserve_byte_identical_clone() {
         .expect("maintenance cycle converges");
     assert_eq!(cycle.gc.physically_deleted_objects, 1);
     assert_eq!(cycle.repair.objects_repaired, 1);
+
+    // 3. Dry-run and --apply root-last compaction verify LogicalEquivalenceProof,
+    //    SourceOutputTotalityMap, multi-tier packing (12 KiB blob now fits Tier 1),
+    //    authority publication, and GC loose reclamation!
+    let dry_compact = node
+        .runtime()
+        .block_on(
+            node.compact_segments_in(&node.request_context(), NodeCompactionOptions::default()),
+        )
+        .expect("dry compaction");
+    assert!(!dry_compact.apply);
+    assert!(!dry_compact.published);
+    assert!(dry_compact.logical_equivalence_verified);
+    assert_eq!(dry_compact.objects_packed, 4);
+    assert_eq!(dry_compact.objects_documented_oversized, 0);
+    assert_eq!(dry_compact.totality_entries, 4);
+
+    let applied_compact = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect("apply compaction");
+    assert_eq!(applied_compact.generation_id, dry_compact.generation_id);
+    assert!(applied_compact.published);
+    assert!(applied_compact.durable);
+    assert!(applied_compact.successor_head.is_some());
+
+    let post_compact_gc = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("post-compaction loose reclaim gc");
+    assert_eq!(post_compact_gc.reclaimed_compacted_loose_objects, 4);
+    assert!(!node.local_object_file_path(b_small).exists());
+    assert!(!node.local_object_file_path(b_oversized).exists());
 
     node.shutdown().expect("shutdown");
     let reopened = reopen_node(&config);
@@ -1427,16 +1456,10 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
             .expect("build h1 ancestry");
         assert!(h1_status.index_path.is_file());
 
-        // Advance canonical head H1 -> H2 and build H2 ancestry.
+        // Advance canonical head H1 -> H2, protect with RaptorQ, publish
+        // root-last compaction (H2 -> H3), and build live ancestry at H3 so H1
+        // is superseded while live H3 ancestry and active compacted segments stay intact.
         advance_gc_head(&node, &scratch.0, format, 1);
-        let h2_status = node
-            .runtime()
-            .block_on(node.build_graph_ancestry_index_in(&node.request_context()))
-            .expect("build h2 ancestry");
-        assert!(h2_status.index_path.is_file());
-        assert_ne!(h1_status.index_path, h2_status.index_path);
-
-        // Protect live closure with RaptorQ + compaction; also plant unknown foreign files.
         let protected = node
             .runtime()
             .block_on(node.protect_raptorq_microsegments_in(
@@ -1456,6 +1479,14 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
             ))
             .expect("compact live closure");
         assert!(compacted.output_segments >= 1);
+        assert!(compacted.published && compacted.durable);
+
+        let h2_status = node
+            .runtime()
+            .block_on(node.build_graph_ancestry_index_in(&node.request_context()))
+            .expect("build post-compaction ancestry");
+        assert!(h2_status.index_path.is_file());
+        assert_ne!(h1_status.index_path, h2_status.index_path);
 
         let derived_dir = h1_status
             .index_path
@@ -1469,17 +1500,19 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
             .join("unknown-foreign.rq");
         fs::write(&unknown_rq, b"unknown rq file").expect("unknown rq");
 
-        // Dry-run sees the superseded H1 .fggraph1 without deleting it.
+        // Dry-run sees the superseded H1 + H2 .fggraph1 generations (H2 was
+        // auto-persisted by persistent_graph_ancestry before root-last compaction
+        // published H3) without deleting either of them.
         let dry = node
             .runtime()
             .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
             .expect("dry gc");
-        assert_eq!(dry.superseded_cache_entries, 1);
+        assert_eq!(dry.superseded_cache_entries, 2);
         assert!(dry.reclaimable_cache_bytes > 0);
         assert_eq!(dry.freed_cache_bytes, 0);
         assert!(h1_status.index_path.is_file());
 
-        // Apply sweeps only superseded H1 .fggraph1 and retains H2, live .rq/.microseg, and unknowns.
+        // Apply sweeps only superseded H1+H2 .fggraph1 and retains H3, live .rq/.seg, and unknowns.
         let applied = node
             .runtime()
             .block_on(node.run_gc_in(
@@ -1490,7 +1523,7 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
                 },
             ))
             .expect("apply gc");
-        assert_eq!(applied.superseded_cache_entries, 1);
+        assert_eq!(applied.superseded_cache_entries, 2);
         assert!(applied.freed_cache_bytes > 0);
         assert!(!h1_status.index_path.exists());
         assert!(h2_status.index_path.is_file());
@@ -1511,4 +1544,609 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
         );
         node.shutdown().expect("shutdown");
     }
+}
+
+fn count_loose_object_files(storage_root: &Path) -> (usize, u64) {
+    let objects_root = storage_root.join("objects");
+    if !objects_root.is_dir() {
+        return (0, 0);
+    }
+    let mut count = 0_usize;
+    let mut bytes = 0_u64;
+    let mut stack = vec![objects_root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                count = count.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, bytes)
+}
+
+#[test]
+fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_and_sha256() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("compact-root-last-mixed");
+        let (node, config) = open_node(&scratch.0, "node", format);
+
+        let git_dir = scratch.0.join("src.git");
+        init_bare_git_dir(&git_dir, format);
+
+        // Mixed-size corpus covering Tier 1 (<=64 KiB), Tier 2 (>64 KiB..=4 MiB),
+        // and one explicitly documented oversized blob (>4 MiB) that stays loose.
+        let b_100 = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            &vec![b'a'; 100],
+        );
+        let b_4k = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            &vec![b'b'; 4 * 1024],
+        );
+        let b_60k = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            &vec![b'c'; 60 * 1024],
+        );
+        let b_128k = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            &vec![b'd'; 128 * 1024],
+        );
+        let pattern_block: Vec<u8> = (0..4096_u32)
+            .map(|i| u8::try_from((i * 31 + 7) % 251).expect("byte"))
+            .collect();
+        let b_1m_bytes = pattern_block.repeat(64); // 256 KiB Tier-2 medium blob
+        let b_1m = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &b_1m_bytes);
+        let b_3m_bytes = pattern_block.repeat(128); // 512 KiB Tier-2 medium blob
+        let b_3m = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &b_3m_bytes);
+        let oversized_len =
+            usize::try_from(COMPACTION_TIER2_MAX_PAYLOAD_BYTES + 4 * 1024).expect("oversized len");
+        let b_over_4m = write_loose_object(
+            &git_dir,
+            format,
+            GitObjectKind::Blob,
+            "blob",
+            &vec![b'x'; oversized_len],
+        );
+
+        let tree = write_tree(
+            &git_dir,
+            format,
+            vec![
+                ("100644", "a-100b.bin".to_owned(), b_100),
+                ("100644", "b-4k.bin".to_owned(), b_4k),
+                ("100644", "c-60k.bin".to_owned(), b_60k),
+                ("100644", "d-128k.bin".to_owned(), b_128k),
+                ("100644", "e-1m.bin".to_owned(), b_1m),
+                ("100644", "f-3m.bin".to_owned(), b_3m),
+                ("100644", "g-over4m.bin".to_owned(), b_over_4m),
+            ],
+        );
+        let commit = write_commit(&git_dir, format, tree, &[], "mixed size compaction corpus", 55);
+        fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+        seed_node(&node, &git_dir, b"mixed-size-seed");
+
+        let all_oids = [b_100, b_4k, b_60k, b_128k, b_1m, b_3m, b_over_4m, tree, commit];
+        let packed_candidates = [b_100, b_4k, b_60k, b_128k, b_1m, b_3m, tree, commit];
+
+        let head_before = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&node.request_context()))
+            .expect("materialize before")
+            .basis()
+            .id();
+        let (_, bundle_before) = node
+            .runtime()
+            .block_on(node.export_full_git_bundle_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                None,
+            ))
+            .expect("baseline bundle");
+        let (loose_count_before, loose_bytes_before) = count_loose_object_files(node.storage_root());
+        assert_eq!(loose_count_before, all_oids.len());
+
+        // 1. Dry-run compaction validates Tier 1 + Tier 2 + DocumentedDrop without publishing.
+        let dry = node
+            .runtime()
+            .block_on(
+                node.compact_segments_in(&node.request_context(), NodeCompactionOptions::default()),
+            )
+            .expect("dry compaction");
+        assert!(!dry.apply);
+        assert!(!dry.published);
+        assert!(!dry.durable);
+        assert!(dry.successor_head.is_none());
+        assert!(dry.logical_equivalence_verified);
+        assert_eq!(dry.objects_in_closure, all_oids.len());
+        assert_eq!(dry.objects_packed, packed_candidates.len());
+        assert_eq!(dry.objects_documented_oversized, 1);
+        assert_eq!(dry.totality_entries, all_oids.len());
+        assert!(dry.tier1_segments >= 1, "expected >=1 Tier-1 microsegment");
+        assert!(dry.tier2_segments >= 1, "expected >=1 Tier-2 medium segment");
+        assert!(!dry.toolchain_identity.is_empty());
+        assert!(
+            !dry.toolchain_identity.contains("rust-2024-local"),
+            "toolchain fingerprint must not be hardcoded placeholder: {}",
+            dry.toolchain_identity
+        );
+        assert!(!node.compacted_state_dir().join("active.ptr").exists());
+
+        // 2. Stale expected-head refusal twin leaves authority head and disk unchanged.
+        let stale_head = fgit_types::RepositoryAuthorityHeadId::from_digest(
+            fgit_types::DigestAlgorithmId::try_new(2).expect("alg"),
+            fgit_types::CANONICAL_CODEC_VERSION,
+            fgit_types::DigestBytes::try_new(&[0xEE; 32]).expect("bytes"),
+        );
+        let stale_err = node
+            .runtime()
+            .block_on(node.compact_segments_in(
+                &node.request_context(),
+                NodeCompactionOptions {
+                    apply: true,
+                    expected_head: Some(stale_head),
+                    ..NodeCompactionOptions::default()
+                },
+            ))
+            .expect_err("stale head compaction must fail closed");
+        assert!(matches!(
+            stale_err,
+            StorageMaintenanceRefusal::StaleAuthorityBasis { .. }
+        ));
+        assert!(!node.compacted_state_dir().join("active.ptr").exists());
+
+        // 3. Apply root-last compaction: publishes successor RepositoryAuthorityHead,
+        //    confirms durability, and atomically activates active.ptr + hwm.seq.
+        let applied = node
+            .runtime()
+            .block_on(node.compact_segments_in(
+                &node.request_context(),
+                NodeCompactionOptions {
+                    apply: true,
+                    expected_head: Some(head_before),
+                    ..NodeCompactionOptions::default()
+                },
+            ))
+            .expect("apply compaction");
+        assert!(applied.apply);
+        assert!(applied.published);
+        assert!(applied.durable);
+        assert_eq!(applied.generation_id, dry.generation_id);
+        assert_eq!(applied.compaction_sequence, Some(1));
+        assert_eq!(applied.objects_packed, packed_candidates.len());
+        assert_eq!(applied.objects_documented_oversized, 1);
+        let successor_head = applied.successor_head.expect("published successor head");
+        assert_ne!(successor_head, head_before);
+
+        let mat_after = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&node.request_context()))
+            .expect("materialize after compaction");
+        assert_eq!(mat_after.basis().id(), successor_head);
+        let head_body_after = mat_after.authenticated().body().expect("head body");
+        assert_eq!(head_body_after.predecessor_head_id, Some(head_before));
+        assert!(head_body_after.latest_committed_rcr_id.is_some());
+        assert!(node.compacted_state_dir().join("active.ptr").is_file());
+        assert!(node.compacted_state_dir().join("hwm.seq").is_file());
+
+        // 4. Dry-run GC sees all packed loose files as reclaimable without unlinking them.
+        let gc_dry = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
+            .expect("gc dry-run after compaction");
+        assert_eq!(gc_dry.reclaimable_compacted_loose_objects, packed_candidates.len());
+        assert_eq!(gc_dry.reclaimed_compacted_loose_objects, 0);
+        assert!(gc_dry.reclaimable_compacted_loose_bytes > 0);
+        assert_eq!(gc_dry.freed_compacted_loose_bytes, 0);
+        for oid in all_oids {
+            assert!(node.local_object_file_path(oid).is_file());
+        }
+
+        // 5. Apply GC reclaims every compacted loose file ONLY after verified segment readback,
+        //    while preserving the >4 MiB DocumentedDrop loose file untouched!
+        let gc_apply = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("gc apply after compaction");
+        assert_eq!(gc_apply.reclaimed_compacted_loose_objects, packed_candidates.len());
+        assert!(gc_apply.freed_compacted_loose_bytes > 0);
+        for oid in packed_candidates {
+            assert!(
+                !node.local_object_file_path(oid).exists(),
+                "packed object {oid} loose file must be reclaimed by GC"
+            );
+        }
+        assert!(
+            node.local_object_file_path(b_over_4m).is_file(),
+            ">4 MiB DocumentedDrop object must keep its loose file"
+        );
+        let (loose_count_after, loose_bytes_after) = count_loose_object_files(node.storage_root());
+        assert_eq!(loose_count_after, 1);
+        assert!(loose_bytes_after < loose_bytes_before);
+
+        // 6. Cold reopen: verify whole reads, streaming reads (scrub & bundle export),
+        //    and byte-for-byte identical bundle parity from compacted segments + oversized loose.
+        node.shutdown().expect("shutdown");
+        let reopened = reopen_node(&config);
+        for oid in all_oids {
+            let obj = reopened
+                .read_git_object(oid)
+                .expect("read object after cold reopen");
+            assert_eq!(obj.identity(), oid);
+        }
+        let scrub = reopened
+            .runtime()
+            .block_on(reopened.scrub_selected_objects_local_in(
+                &reopened.request_context(),
+                ScrubQuery::default(),
+            ))
+            .expect("cold-reopen scrub");
+        assert!(
+            scrub.findings().is_empty(),
+            "cold-reopen scrub must have 0 findings, got {:?}",
+            scrub.findings()
+        );
+        assert_eq!(scrub.selected_objects(), all_oids.len());
+        assert_eq!(scrub.verified_objects(), all_oids.len());
+
+        let (_, bundle_after) = reopened
+            .runtime()
+            .block_on(reopened.export_full_git_bundle_in(
+                &reopened.request_context(),
+                &RefVisibility::new(),
+                None,
+            ))
+            .expect("cold-reopen bundle export");
+        assert_eq!(
+            bundle_after.bytes(),
+            bundle_before.bytes(),
+            "cold-reopen bundle after compaction + loose reclamation must be byte-identical"
+        );
+        reopened.shutdown().expect("shutdown reopened");
+    }
+}
+
+#[test]
+fn compaction_crash_points_preserve_loose_files_and_reads() {
+    let format = GitHashAlgorithm::Sha256;
+    let scratch = Scratch::new("compact-crash-points");
+    let (node, config) = open_node(&scratch.0, "node", format);
+
+    let git_dir = scratch.0.join("src.git");
+    init_bare_git_dir(&git_dir, format);
+    let b1 = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &vec![b'K'; 2048]);
+    let b2 = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        &vec![b'M'; 96 * 1024],
+    );
+    let tree = write_tree(
+        &git_dir,
+        format,
+        vec![
+            ("100644", "k.bin".to_owned(), b1),
+            ("100644", "m.bin".to_owned(), b2),
+        ],
+    );
+    let commit = write_commit(&git_dir, format, tree, &[], "crash point seed", 60);
+    fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+    seed_node(&node, &git_dir, b"crash-point-seed");
+
+    let head0 = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&node.request_context()))
+        .expect("head0")
+        .basis()
+        .id();
+    let (_, baseline_bundle) = node
+        .runtime()
+        .block_on(node.export_full_git_bundle_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("baseline bundle");
+
+    // 1. Crash after staging .seg files before root-last publish.
+    let err1 = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                reclaim_loose: true,
+                crash_point: CompactionCrashPoint::AfterSegmentWriteBeforePublish,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect_err("injected crash before publish must error");
+    assert!(matches!(
+        err1,
+        StorageMaintenanceRefusal::Io {
+            operation: "compaction_crash_after_segment_write_before_publish",
+            ..
+        }
+    ));
+    let head1 = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&node.request_context()))
+        .expect("head after crash 1")
+        .basis()
+        .id();
+    assert_eq!(head1, head0, "head must not advance");
+    assert!(!node.compacted_state_dir().join("active.ptr").exists());
+    assert!(node.local_object_file_path(b1).is_file());
+    assert!(node.local_object_file_path(b2).is_file());
+
+    // GC safely sweeps the orphaned staged .seg files without disturbing loose objects!
+    let gc_cleanup = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("gc cleans orphaned segments");
+    assert!(
+        gc_cleanup.superseded_cache_entries >= 2,
+        "expected >=2 orphaned .seg files swept, got {}",
+        gc_cleanup.superseded_cache_entries
+    );
+    assert!(node.local_object_file_path(b1).is_file());
+    assert!(node.local_object_file_path(b2).is_file());
+
+    // 2. Crash after publishing RepositoryAuthorityHead before updating active.ptr.
+    let err2 = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                reclaim_loose: true,
+                crash_point: CompactionCrashPoint::AfterAuthorityPublishBeforePointer,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect_err("injected crash before pointer must error");
+    assert!(matches!(
+        err2,
+        StorageMaintenanceRefusal::Io {
+            operation: "compaction_crash_after_authority_publish_before_pointer",
+            ..
+        }
+    ));
+    let head2 = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&node.request_context()))
+        .expect("head after crash 2")
+        .basis()
+        .id();
+    assert_ne!(head2, head0, "head advanced atomically");
+    assert!(!node.compacted_state_dir().join("active.ptr").exists());
+    assert!(node.local_object_file_path(b1).is_file());
+    assert!(node.local_object_file_path(b2).is_file());
+
+    // Cold reopen after crash 2 still serves every object cleanly from loose files,
+    // and a clean retry of compaction with --reclaim-loose succeeds end-to-end!
+    node.shutdown().expect("shutdown");
+    let reopened = reopen_node(&config);
+    let (_, after_crash_bundle) = reopened
+        .runtime()
+        .block_on(reopened.export_full_git_bundle_in(
+            &reopened.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("bundle after crash 2");
+    assert_eq!(after_crash_bundle.bytes(), baseline_bundle.bytes());
+
+    let recovered = reopened
+        .runtime()
+        .block_on(reopened.compact_segments_in(
+            &reopened.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                reclaim_loose: true,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect("recovery compaction succeeds");
+    assert!(recovered.published && recovered.durable);
+    assert_eq!(recovered.compaction_sequence, Some(1));
+    assert_eq!(recovered.reclaimed_loose_objects, 4);
+    assert!(!reopened.local_object_file_path(b1).exists());
+    assert!(!reopened.local_object_file_path(b2).exists());
+    reopened.shutdown().expect("shutdown reopened");
+
+    let final_node = reopen_node(&config);
+    let (_, final_bundle) = final_node
+        .runtime()
+        .block_on(final_node.export_full_git_bundle_in(
+            &final_node.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("final bundle after recovery");
+    assert_eq!(final_bundle.bytes(), baseline_bundle.bytes());
+    final_node.shutdown().expect("shutdown final");
+}
+
+#[test]
+fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
+    let format = GitHashAlgorithm::Sha1;
+    let scratch = Scratch::new("compact-anti-rollback");
+    let (node, config) = open_node(&scratch.0, "node", format);
+
+    let git_dir = scratch.0.join("src.git");
+    init_bare_git_dir(&git_dir, format);
+    let b1 = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"gen1-blob\n");
+    let t1 = write_tree(&git_dir, format, vec![("100644", "a.txt".to_owned(), b1)]);
+    let c1 = write_commit(&git_dir, format, t1, &[], "gen1 commit", 70);
+    fs::write(git_dir.join("refs/heads/main"), format!("{c1}\n")).expect("main");
+    seed_node(&node, &git_dir, b"anti-rollback-gen1");
+
+    // Activate compaction generation 1 and snapshot active.ptr bytes.
+    let gen1 = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect("gen1 compaction");
+    assert_eq!(gen1.compaction_sequence, Some(1));
+    let compacted_dir = node.compacted_state_dir();
+    let ptr_path = compacted_dir.join("active.ptr");
+    let ptr_gen1_bytes = fs::read(&ptr_path).expect("read gen1 active.ptr");
+
+    // Advance authority head and activate compaction generation 2 + reclaim loose files.
+    let b2 = advance_gc_head(&node, &scratch.0, format, 1);
+    let gen2 = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                reclaim_loose: true,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect("gen2 compaction");
+    assert_eq!(gen2.compaction_sequence, Some(2));
+    let ptr_gen2_bytes = fs::read(&ptr_path).expect("read gen2 active.ptr");
+    let (_, expected_bundle) = node
+        .runtime()
+        .block_on(node.export_full_git_bundle_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("gen2 bundle");
+
+    // 1. Simulated rollback: overwrite active.ptr with gen1 pointer while hwm.seq is at 2.
+    fs::write(&ptr_path, &ptr_gen1_bytes).expect("plant rollback pointer");
+    let live_rollback_err = node
+        .read_git_object(b2)
+        .expect_err("live read must fail closed on rolled-back active.ptr");
+    assert!(matches!(
+        live_rollback_err,
+        NodeRefusal::Fabric(ref refusal)
+            if matches!(
+                **refusal,
+                StoreRefusal::CompactionRollbackDetected {
+                    observed_sequence: 1,
+                    high_water_sequence: 2,
+                }
+            )
+    ));
+    node.shutdown().expect("shutdown");
+
+    let reopen_rollback_err = OneNode::open_existing(config.clone())
+        .err()
+        .expect("cold reopen must fail closed on rollback");
+    assert!(matches!(
+        reopen_rollback_err,
+        NodeRefusal::Fabric(ref refusal)
+            if matches!(
+                **refusal,
+                StoreRefusal::CompactionRollbackDetected {
+                    observed_sequence: 1,
+                    high_water_sequence: 2,
+                }
+            )
+    ));
+
+    // 2. Missing active.ptr while hwm.seq exists must fail closed (never silently downgrade).
+    fs::remove_file(&ptr_path).expect("remove active.ptr");
+    let reopen_missing_ptr_err = OneNode::open_existing(config.clone())
+        .err()
+        .expect("missing active.ptr with hwm must fail closed");
+    assert!(matches!(
+        reopen_missing_ptr_err,
+        NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
+    ));
+
+    // 3. 1-byte corruption in active.ptr must fail closed with CompactionStateCorrupt.
+    let mut corrupt_ptr = ptr_gen2_bytes.clone();
+    corrupt_ptr[0] ^= 0x01;
+    fs::write(&ptr_path, &corrupt_ptr).expect("plant corrupt active.ptr");
+    let reopen_corrupt_ptr_err = OneNode::open_existing(config.clone())
+        .err()
+        .expect("corrupt active.ptr must fail closed");
+    assert!(matches!(
+        reopen_corrupt_ptr_err,
+        NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
+    ));
+
+    // 4. 1-byte corruption in the referenced .gen descriptor must fail closed.
+    fs::write(&ptr_path, &ptr_gen2_bytes).expect("restore gen2 active.ptr");
+    let gens_dir = compacted_dir.join("generations");
+    let gen2_desc = fs::read_dir(&gens_dir)
+        .expect("read generations dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("00000000000000000002-"))
+        })
+        .expect("gen2 descriptor file");
+    let gen2_desc_bytes = fs::read(&gen2_desc).expect("read gen2 descriptor");
+    let mut corrupt_desc = gen2_desc_bytes.clone();
+    corrupt_desc[0] ^= 0x01;
+    fs::write(&gen2_desc, &corrupt_desc).expect("plant corrupt descriptor");
+    let reopen_corrupt_desc_err = OneNode::open_existing(config.clone())
+        .err()
+        .expect("corrupt descriptor must fail closed");
+    assert!(matches!(
+        reopen_corrupt_desc_err,
+        NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
+    ));
+
+    // 5. Restoring valid descriptor and gen2 pointer recovers cleanly with exact bundle parity!
+    fs::write(&gen2_desc, &gen2_desc_bytes).expect("restore gen2 descriptor");
+    let healthy = reopen_node(&config);
+    let (_, recovered_bundle) = healthy
+        .runtime()
+        .block_on(healthy.export_full_git_bundle_in(
+            &healthy.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("healthy bundle");
+    assert_eq!(recovered_bundle.bytes(), expected_bundle.bytes());
+    healthy.shutdown().expect("shutdown healthy");
 }

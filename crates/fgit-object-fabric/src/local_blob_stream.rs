@@ -63,6 +63,7 @@ pub struct LocalBlobStream {
     native: Option<NativeHash>,
     strong: Option<Sha256Hasher>,
     verified: bool,
+    is_segment_slice: bool,
     refusal: Option<StoreRefusal>,
 }
 
@@ -196,34 +197,48 @@ impl LocalFilesystemFabric {
         maximum_payload_bytes: u64,
         expected_kind: Option<ObjectKind>,
     ) -> Result<LocalBlobStream, StoreRefusal> {
-        let (file, bytes, stored) = bounded_read::open_envelope(
+        self.ensure_compacted_index_fresh()?;
+        let (file, envelope, stored, is_segment_slice) = match bounded_read::open_envelope(
             &self.object_path(identity),
             self.max_stored_object_bytes,
             self.envelope_limits.max_envelope_bytes,
-        )?;
-        let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
-        if envelope.namespace() != self.namespace {
-            return Err(StoreRefusal::NamespaceMismatch);
-        }
-        if envelope.object_identity() != identity {
-            return Err(StoreRefusal::StoredObjectReconstructionMismatch {
-                requested: identity,
-                reconstructed: envelope.object_identity(),
-            });
-        }
-        if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
-            return Err(StoreRefusal::NativeObjectIdentityMismatch);
-        }
+        ) {
+            Ok((file, bytes, stored)) => {
+                let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
+                if envelope.namespace() != self.namespace {
+                    return Err(StoreRefusal::NamespaceMismatch);
+                }
+                if envelope.object_identity() != identity {
+                    return Err(StoreRefusal::StoredObjectReconstructionMismatch {
+                        requested: identity,
+                        reconstructed: envelope.object_identity(),
+                    });
+                }
+                if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
+                    return Err(StoreRefusal::NativeObjectIdentityMismatch);
+                }
+                if envelope.declared_length() != stored {
+                    return Err(StoreRefusal::MalformedStoredObject);
+                }
+                if stored > maximum_payload_bytes {
+                    return Err(StoreRefusal::StreamingBudgetExceeded {
+                        offered: stored,
+                        maximum: maximum_payload_bytes,
+                    });
+                }
+                (file, envelope, stored, false)
+            }
+            Err(StoreRefusal::ObjectAbsent) => {
+                let (file, envelope, stored) = self.open_compacted_payload_slice(
+                    identity,
+                    maximum_payload_bytes,
+                    expected_kind,
+                )?;
+                (file, envelope, stored, true)
+            }
+            Err(error) => return Err(error),
+        };
         let kind = native_kind(envelope.object_kind())?;
-        if envelope.declared_length() != stored {
-            return Err(StoreRefusal::MalformedStoredObject);
-        }
-        if stored > maximum_payload_bytes {
-            return Err(StoreRefusal::StreamingBudgetExceeded {
-                offered: stored,
-                maximum: maximum_payload_bytes,
-            });
-        }
         let strong = strong_hasher_for_kind(kind, stored)?;
         Ok(LocalBlobStream {
             file,
@@ -232,6 +247,7 @@ impl LocalFilesystemFabric {
             native: Some(NativeHash::for_kind(identity, kind, stored)),
             strong: Some(strong),
             verified: false,
+            is_segment_slice,
             refusal: None,
         })
     }
@@ -296,9 +312,11 @@ impl LocalBlobStream {
         }
         let remaining = self.envelope.declared_length() - self.consumed;
         if remaining == 0 {
-            let mut probe = [0];
-            if self.file.read(&mut probe).map_err(io_refusal)? != 0 {
-                return Err(StoreRefusal::MalformedStoredObject);
+            if !self.is_segment_slice {
+                let mut probe = [0];
+                if self.file.read(&mut probe).map_err(io_refusal)? != 0 {
+                    return Err(StoreRefusal::MalformedStoredObject);
+                }
             }
             let strong = self
                 .strong
