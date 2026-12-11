@@ -108,7 +108,7 @@ fn check_evidence_requests_keep_exact_identity_read_class_and_original_limits() 
             );
         }
         evidence.namespace = namespace;
-        for operation in [0, PULLS_CHECK_EVIDENCE_READ | PULLS_FEEDBACK_READ, 1 << 18] {
+        for operation in [0, PULLS_CHECK_EVIDENCE_READ | PULLS_FEEDBACK_READ, 1 << 22] {
             assert!(matches!(
                 node.runtime().block_on(node.authenticate_agent_request_in(
                     &node.request_context(),

@@ -278,7 +278,8 @@ where
     P: NativeMergeProjection<S> + ?Sized,
 {
     use fgit_forge::event::agent_credential::{
-        DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE, PULLS_WRITE,
+        ATTACHMENTS_WRITE, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE, PULLS_WRITE,
+        RELEASES_WRITE,
     };
     let denied = || ProjectionFailure::Refuse(RefusalCode::CapabilityScopeViolation);
     let authentication = projection.admission_authentication();
@@ -300,6 +301,8 @@ where
     let operation = match &event.payload {
         ForgeEventPayload::IssueChangedNative(_) => ISSUES_WRITE,
         ForgeEventPayload::MilestoneChangedNative(_) => MILESTONES_WRITE,
+        ForgeEventPayload::ReleaseChangedNative(_) => RELEASES_WRITE,
+        ForgeEventPayload::AttachmentChangedNative(_) => ATTACHMENTS_WRITE,
         ForgeEventPayload::PullRequestChangedNative(_)
         | ForgeEventPayload::PullRequestLabelsChangedNative(_)
         | ForgeEventPayload::PullRequestLabelsAddedNative(_)

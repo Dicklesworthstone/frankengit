@@ -25,6 +25,7 @@ use crate::{
 use storage::root;
 
 pub mod agent_credentials;
+pub mod attachments;
 mod blocking;
 pub use blocking::{
     SyncNativeMergeProjection, admit_native_merge, admit_sealed_native_merge,
@@ -52,6 +53,7 @@ pub mod progress;
 pub mod protection;
 pub mod pull_request;
 pub mod queue;
+pub mod releases;
 pub mod settlement;
 pub(crate) mod storage;
 pub mod workflow_checks;

@@ -31,6 +31,7 @@ mod protection;
 mod pulls;
 mod queues;
 mod ref_field;
+mod releases_attachments;
 mod source;
 #[cfg(target_os = "linux")]
 mod workflow;
@@ -644,9 +645,10 @@ impl OneNode {
             maximum_git_body.max(fgit_object_fabric::artifact::storage::lfs::MAX_OBJECT_BYTES)
         } else {
             maximum_git_body
-        };
+        }
+        .max(self.service_config.forge_custody_max_bytes());
         #[cfg(not(unix))]
-        let maximum_body = maximum_git_body;
+        let maximum_body = maximum_git_body.max(self.service_config.forge_custody_max_bytes());
         let maximum_wire = maximum_body
             .checked_add(FRAMING_ALLOWANCE)
             .ok_or_else(|| invalid_configuration("HTTP wire envelope overflow"))?;
@@ -655,7 +657,12 @@ impl OneNode {
                 .ok()
                 .and_then(|n| n.checked_mul(2))
                 .and_then(|n| n.checked_add(FRAMING_ALLOWANCE))
-                .ok_or_else(|| invalid_configuration("HTTP response envelope overflow"))?;
+                .ok_or_else(|| invalid_configuration("HTTP response envelope overflow"))?
+                .max(
+                    self.service_config
+                        .forge_custody_max_bytes()
+                        .saturating_add(FRAMING_ALLOWANCE),
+                );
         let http = HttpLimits {
             max_body_bytes: maximum_body,
             max_body_wire_bytes: maximum_wire,
@@ -2001,6 +2008,8 @@ fn serve_connection_with_routes_and_metrics(
                 service_class = metrics::ServiceClass::Lfs;
             } else if path.contains("/api/v1/artifacts") {
                 service_class = metrics::ServiceClass::Artifacts;
+            } else if path.contains("/api/v1/releases") || path.contains("/api/v1/attachments") {
+                service_class = metrics::ServiceClass::NativeApi;
             } else if path.ends_with("/ui") || path.contains("/ui/") {
                 service_class = metrics::ServiceClass::Browser;
             } else if path.ends_with("/git-receive-pack")
@@ -2049,6 +2058,20 @@ fn serve_connection_with_routes_and_metrics(
             profile
         });
         let profile = agent_profile.as_ref().unwrap_or(profile);
+        if releases_attachments::is_route(envelope.target, &profile.route) {
+            writer.preserve_request_deadline = true;
+            return releases_attachments::serve(
+                releases_attachments::ServeContext {
+                    profile,
+                    envelope: &envelope,
+                    raw_head: &bytes[..envelope.consumed],
+                    read_ahead: &bytes[envelope.consumed..],
+                    deadline: &admission_deadline,
+                },
+                &mut reader,
+                &mut writer,
+            );
+        }
         #[cfg(unix)]
         if lfs::is_route(envelope.target, &profile.route) {
             // LFS may verify and spool a large payload before writing headers.

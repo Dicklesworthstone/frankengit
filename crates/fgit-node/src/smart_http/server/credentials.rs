@@ -165,6 +165,10 @@ enum Scope {
     PullsFeedbackRead,
     SourceBranchCreate,
     PullsCheckEvidenceRead,
+    ReleasesRead,
+    ReleasesWrite,
+    AttachmentsRead,
+    AttachmentsWrite,
 }
 
 impl Scope {
@@ -192,17 +196,21 @@ impl Scope {
             "discussions-read" => Ok(Self::DiscussionsRead),
             "discussions-write" => Ok(Self::DiscussionsWrite),
             "default-branch-write" => Ok(Self::DefaultBranchWrite),
+            "releases-read" => Ok(Self::ReleasesRead),
+            "releases-write" => Ok(Self::ReleasesWrite),
+            "attachments-read" => Ok(Self::AttachmentsRead),
+            "attachments-write" => Ok(Self::AttachmentsWrite),
             _ => Err(CredentialFailure::InvalidFile),
         }
     }
 
-    const fn mask(self) -> u32 {
-        1 << self as u8
+    const fn mask(self) -> u64 {
+        1_u64 << (self as u8)
     }
 }
 
 #[derive(Clone, Copy, Default)]
-struct Scopes(u32);
+struct Scopes(u64);
 
 impl Scopes {
     const fn git_transport() -> Self {
@@ -229,9 +237,10 @@ pub(super) struct Grant {
 impl Grant {
     pub(super) fn agent(request: &crate::agent_credentials::AgentRequest) -> Self {
         use fgit_identity::agent::{
-            DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_READ, ISSUES_WRITE, MILESTONES_READ,
-            MILESTONES_WRITE, OUTCOMES_READ, PULLS_CHECK_EVIDENCE_READ, PULLS_DIFF_READ,
-            PULLS_FEEDBACK_READ, PULLS_READ, PULLS_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES,
+            ATTACHMENTS_READ, ATTACHMENTS_WRITE, DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_READ,
+            ISSUES_WRITE, MILESTONES_READ, MILESTONES_WRITE, OUTCOMES_READ,
+            PULLS_CHECK_EVIDENCE_READ, PULLS_DIFF_READ, PULLS_FEEDBACK_READ, PULLS_READ,
+            PULLS_WRITE, RELEASES_READ, RELEASES_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES,
             SOURCE_HISTORY_READ, SOURCE_PUBLISH, SOURCE_READ, SOURCE_VERIFIED_READ,
         };
         let mut scopes = Scopes::default();
@@ -256,6 +265,10 @@ impl Grant {
             PULLS_DIFF_READ => Scope::PullsDiffRead,
             PULLS_FEEDBACK_READ => Scope::PullsFeedbackRead,
             PULLS_CHECK_EVIDENCE_READ => Scope::PullsCheckEvidenceRead,
+            RELEASES_READ => Scope::ReleasesRead,
+            RELEASES_WRITE => Scope::ReleasesWrite,
+            ATTACHMENTS_READ => Scope::AttachmentsRead,
+            ATTACHMENTS_WRITE => Scope::AttachmentsWrite,
             _ => unreachable!("node authenticated a closed operation"),
         };
         scopes.insert(scope);
@@ -427,6 +440,24 @@ impl Grant {
             self.scopes.contains(Scope::LfsWrite)
         } else {
             self.scopes.contains(Scope::LfsRead)
+        }
+    }
+    /// Native release reads and writes are independent grants; neither implies
+    /// the other, and neither follows from Git, issue, artifact, or attachment grants.
+    pub const fn permits_releases(&self, mutation: bool) -> bool {
+        if mutation {
+            self.scopes.contains(Scope::ReleasesWrite)
+        } else {
+            self.scopes.contains(Scope::ReleasesRead)
+        }
+    }
+    /// Native attachment reads and writes are independent grants; neither implies
+    /// the other, and neither follows from Git, issue, artifact, or release grants.
+    pub const fn permits_attachments(&self, mutation: bool) -> bool {
+        if mutation {
+            self.scopes.contains(Scope::AttachmentsWrite)
+        } else {
+            self.scopes.contains(Scope::AttachmentsRead)
         }
     }
 

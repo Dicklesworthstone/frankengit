@@ -16,6 +16,7 @@ use crate::aggregate::{
 
 pub mod admission;
 pub mod agent_credential;
+pub mod attachment;
 pub mod discussion;
 pub mod evolution;
 pub mod issue;
@@ -27,6 +28,7 @@ pub mod pull_request;
 pub mod pull_request_comment;
 pub mod pull_request_labels;
 pub mod queue;
+pub mod release;
 pub mod review;
 pub mod workflow_check;
 use issue::{IssueAction, NativeIssueEvent};
@@ -66,6 +68,8 @@ const KIND_NATIVE_PULL_REQUEST_LABELS_ADDED: u32 = 29;
 const KIND_MERGE_POLICY_PROTECTION_CHANGED: u32 = 30;
 const KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED: u32 = 31;
 const KIND_PLANE_CHANNEL_SEQUENCE_ADVANCED: u32 = 32;
+const KIND_NATIVE_RELEASE_CHANGED: u32 = 33;
+const KIND_NATIVE_ATTACHMENT_CHANGED: u32 = 34;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -184,6 +188,10 @@ pub enum ForgeEventPayload {
     /// Required issue event, retaining explicit changes rather than mutable latest state.
     IssueChangedNative(NativeIssueEvent),
     MilestoneChangedNative(milestone::NativeMilestoneEvent),
+    /// Native release record bound to an existing tag, required wire kind 33.
+    ReleaseChangedNative(release::NativeReleaseEvent),
+    /// Native attachment record referencing an issue, PR, or comment, required wire kind 34.
+    AttachmentChangedNative(attachment::NativeAttachmentEvent),
     /// Independent discussion lifecycle and conversation, required wire kind 24.
     DiscussionChangedNative(discussion::NativeDiscussionEvent),
     NotificationPreferenceChangedNative(notification::NativeNotificationEvent),
@@ -221,6 +229,8 @@ impl ForgeEventPayload {
             Self::PullRequestReviewedNative(_) => KIND_NATIVE_PULL_REQUEST_REVIEWED,
             Self::IssueChangedNative(_) => KIND_NATIVE_ISSUE_CHANGED,
             Self::MilestoneChangedNative(_) => KIND_NATIVE_MILESTONE_CHANGED,
+            Self::ReleaseChangedNative(_) => KIND_NATIVE_RELEASE_CHANGED,
+            Self::AttachmentChangedNative(_) => KIND_NATIVE_ATTACHMENT_CHANGED,
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -324,6 +334,16 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
         AggregateId::Milestone(number) => {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_MILESTONE);
+            out.write_scalar(number.get());
+        }
+        AggregateId::Release(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_RELEASE);
+            out.write_scalar(number.get());
+        }
+        AggregateId::Attachment(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_ATTACHMENT);
             out.write_scalar(number.get());
         }
         AggregateId::PullRequestConversation(number) => {
@@ -442,6 +462,14 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
         crate::aggregate::AGGREGATE_KIND_MILESTONE => Ok(AggregateId::Milestone(counter(
             "aggregate.milestone",
             input.read_scalar::<u64>("aggregate.milestone")?,
+        )?)),
+        crate::aggregate::AGGREGATE_KIND_RELEASE => Ok(AggregateId::Release(counter(
+            "aggregate.release",
+            input.read_scalar::<u64>("aggregate.release")?,
+        )?)),
+        crate::aggregate::AGGREGATE_KIND_ATTACHMENT => Ok(AggregateId::Attachment(counter(
+            "aggregate.attachment",
+            input.read_scalar::<u64>("aggregate.attachment")?,
         )?)),
         crate::aggregate::AGGREGATE_KIND_PULL_REQUEST_CONVERSATION => {
             Ok(AggregateId::PullRequestConversation(counter(
@@ -562,6 +590,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
     plane_channel::validate_event(event)?;
     discussion::validate_event(event)?;
     milestone::validate_event(event)?;
+    release::validate_event(event)?;
+    attachment::validate_event(event)?;
     notification::validate_event(event)?;
     validate_issue(event)?;
     validate_queue(event)?;
@@ -620,6 +650,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         }
         ForgeEventPayload::IssueChangedNative(change) => change.write(out)?,
         ForgeEventPayload::MilestoneChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::ReleaseChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::AttachmentChangedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -698,6 +730,12 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_NATIVE_MILESTONE_CHANGED => {
             ForgeEventPayload::MilestoneChangedNative(milestone::NativeMilestoneEvent::read(input)?)
         }
+        KIND_NATIVE_RELEASE_CHANGED => {
+            ForgeEventPayload::ReleaseChangedNative(release::NativeReleaseEvent::read(input)?)
+        }
+        KIND_NATIVE_ATTACHMENT_CHANGED => ForgeEventPayload::AttachmentChangedNative(
+            attachment::NativeAttachmentEvent::read(input)?,
+        ),
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(
                 notification::NativeNotificationEvent::read(input)?,
@@ -778,6 +816,8 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
     validate_issue(&event)?;
     discussion::validate_event(&event)?;
     milestone::validate_event(&event)?;
+    release::validate_event(&event)?;
+    attachment::validate_event(&event)?;
     notification::validate_event(&event)?;
     validate_queue(&event)?;
     workflow_check::validate_event(&event)?;
@@ -816,6 +856,16 @@ impl Counter for crate::DiscussionNumber {
     }
 }
 impl Counter for crate::MilestoneNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::ReleaseNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::AttachmentNumber {
     fn build(value: u64) -> Option<Self> {
         Self::try_new(value)
     }

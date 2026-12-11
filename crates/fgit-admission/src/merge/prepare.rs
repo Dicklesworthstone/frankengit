@@ -118,6 +118,12 @@ pub fn prepare_event(
         ForgeEventPayload::MilestoneChangedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::Milestone(_))
         }
+        ForgeEventPayload::ReleaseChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::Release(_))
+        }
+        ForgeEventPayload::AttachmentChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::Attachment(_))
+        }
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => {
             fgit_forge::event::notification::NotificationTarget::from_preference_aggregate(
                 event.aggregate,
@@ -448,6 +454,42 @@ pub fn prepare_event(
             super::native::milestones::verify_event_seal(context, event, attempt)?;
             (
                 ForgeEventKind::MilestoneChanged { milestone: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::ReleaseChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::releases::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::ReleaseChanged { release: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::AttachmentChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::attachments::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::AttachmentChanged { attachment: entity },
                 Vec::new(),
                 None,
             )

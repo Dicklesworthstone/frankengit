@@ -113,6 +113,8 @@ pub const fn classify_event(
                 IssueAction::CommentAnchored { .. } => ForgeOperation::IssueExactComment,
             },
             ForgeEventPayload::MilestoneChangedNative(_) => ForgeOperation::MilestoneChange,
+            ForgeEventPayload::ReleaseChangedNative(_) => ForgeOperation::ReleaseChange,
+            ForgeEventPayload::AttachmentChangedNative(_) => ForgeOperation::AttachmentChange,
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange

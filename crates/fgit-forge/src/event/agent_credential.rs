@@ -69,9 +69,21 @@ pub const SOURCE_BRANCH_CREATE: u32 = 1 << 16;
 /// disclosure, never generic artifact access, check execution, source writes,
 /// review decisions or merges. Evidence-only grants need no source ceiling.
 pub const PULLS_CHECK_EVIDENCE_READ: u32 = 1 << 17;
+/// Read native release records and download release asset payloads. Independent
+/// of release writes, attachment grants, general repository reads, and workflow artifacts.
+pub const RELEASES_READ: u32 = 1 << 18;
+/// Create releases, attach verified release assets, and delete release records.
+/// Does not grant release reads, tag/ref mutation, or attachment mutations.
+pub const RELEASES_WRITE: u32 = 1 << 19;
+/// Read native attachment records and download attachment payload bytes.
+/// Independent of attachment writes, release grants, and issue/PR reads.
+pub const ATTACHMENTS_READ: u32 = 1 << 20;
+/// Create and delete native attachment records and upload verified attachment bytes.
+/// Does not grant attachment reads, release writes, or issue/PR mutations.
+pub const ATTACHMENTS_WRITE: u32 = 1 << 21;
 /// Closed known operation vocabulary. No existing bit or retained credential
 /// is reinterpreted when an independently granted operation is added.
-pub const ALL_OPERATIONS: u32 = (1 << 18) - 1;
+pub const ALL_OPERATIONS: u32 = (1 << 22) - 1;
 const LEGACY_OPERATION_MASK: u32 = 0xffff;
 /// A grant cannot survive indefinitely without a new sponsor decision.
 pub const MAX_LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;

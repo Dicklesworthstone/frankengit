@@ -1054,7 +1054,7 @@ fn feedback_requests_preserve_explicit_read_authority_across_reopen_and_revocati
                 .is_err()
         );
         feedback.namespace = namespace;
-        for operation in [0, PULLS_FEEDBACK_READ | ISSUES_READ, 1 << 18] {
+        for operation in [0, PULLS_FEEDBACK_READ | ISSUES_READ, 1 << 22] {
             assert!(matches!(
                 node.runtime().block_on(node.authenticate_agent_request_in(
                     &node.request_context(),

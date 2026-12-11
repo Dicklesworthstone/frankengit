@@ -108,6 +108,10 @@ pub struct NodeGcReport {
     pub deleted_index_bodies: usize,
     pub reclaimable_index_bytes: u64,
     pub freed_index_bytes: u64,
+    pub reclaimable_custody_entries: usize,
+    pub deleted_custody_entries: usize,
+    pub reclaimable_custody_bytes: u64,
+    pub freed_custody_bytes: u64,
     pub total_reclaimable_bytes: u64,
     pub total_freed_bytes: u64,
     pub gc_pages: Vec<GcReport>,
@@ -649,14 +653,26 @@ impl OneNode {
             )
             .await?;
 
+        // Native release asset and attachment custody (`frankengit-epic-zy8q.32`):
+        // roots come strictly from the freshly authenticated set of live canonical
+        // release and attachment records at `RepositoryAuthorityHead` (AGENTS.md §5.5).
+        if !live() {
+            return Err(StorageMaintenanceRefusal::Cancelled);
+        }
+        let custody_gc = self
+            .sweep_unretained_forge_custody_in(request, options.apply, &mut || live())
+            .await?;
+
         let total_reclaimable_bytes = reclaimable_object_bytes
             .saturating_add(reclaimable_staging_bytes)
             .saturating_add(reclaimable_cache_bytes)
-            .saturating_add(index_gc.reclaimable_index_bytes);
+            .saturating_add(index_gc.reclaimable_index_bytes)
+            .saturating_add(custody_gc.reclaimable_bytes);
         let total_freed_bytes = freed_object_bytes
             .saturating_add(freed_staging_bytes)
             .saturating_add(freed_cache_bytes)
-            .saturating_add(index_gc.freed_index_bytes);
+            .saturating_add(index_gc.freed_index_bytes)
+            .saturating_add(custody_gc.freed_bytes);
 
         Ok(NodeGcReport {
             authority_head,
@@ -680,6 +696,10 @@ impl OneNode {
             deleted_index_bodies: index_gc.deleted_index_bodies,
             reclaimable_index_bytes: index_gc.reclaimable_index_bytes,
             freed_index_bytes: index_gc.freed_index_bytes,
+            reclaimable_custody_entries: custody_gc.reclaimable_entries,
+            deleted_custody_entries: custody_gc.deleted_entries,
+            reclaimable_custody_bytes: custody_gc.reclaimable_bytes,
+            freed_custody_bytes: custody_gc.freed_bytes,
             total_reclaimable_bytes,
             total_freed_bytes,
             gc_pages,
@@ -906,6 +926,208 @@ impl OneNode {
         summary.reclaimable_bytes = reclaimable;
         Ok(summary)
     }
+
+    /// Authenticated GC reclamation for release-asset and attachment custody
+    /// (`frankengit-epic-zy8q.32`, `AGENTS.md` §5.5).
+    ///
+    /// Roots are computed strictly from freshly authenticated live canonical
+    /// release and attachment records at `RepositoryAuthorityHead`. Under
+    /// `apply == true`, the exclusive publication fence (`try_object_gc_lease`)
+    /// is acquired before final async root revalidation and unlinks so concurrent
+    /// uploads cannot race with collection.
+    async fn sweep_unretained_forge_custody_in(
+        &self,
+        request: &NodeRequestContext,
+        apply: bool,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<ForgeCustodyGcSummary, StorageMaintenanceRefusal> {
+        #[cfg(not(unix))]
+        {
+            let _ = (request, apply, live);
+            Ok(ForgeCustodyGcSummary::default())
+        }
+        #[cfg(unix)]
+        {
+            use std::time::Duration;
+
+            use crate::releases_attachments::custody::{
+                CustodyDomain, ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES,
+                custody_root_if_present,
+            };
+
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let Some(_root) =
+                custody_root_if_present(self.storage_root()).map_err(|err| {
+                    StorageMaintenanceRefusal::Io {
+                        operation: "inspect_forge_custody_root",
+                        detail: err.to_string(),
+                    }
+                })?
+            else {
+                return Ok(ForgeCustodyGcSummary::default());
+            };
+
+            let (initial_release_ids, initial_attachment_ids) = self
+                .live_custody_artifact_ids_in(request)
+                .await
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "read_initial_forge_custody_roots",
+                    detail: err.to_string(),
+                })?;
+
+            let timeout = Duration::from_secs(300);
+            let live_ref = || request.is_live();
+
+            let mut candidates: Vec<(CustodyDomain, fgit_types::Digest, u64)> = Vec::new();
+            for (domain, live_ids) in [
+                (CustodyDomain::ReleaseAsset, &initial_release_ids),
+                (CustodyDomain::Attachment, &initial_attachment_ids),
+            ] {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let Some(store) = ForgeCustodyStore::open_if_present(
+                    self.storage_root(),
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    domain,
+                    HARD_MAX_CUSTODY_BYTES,
+                )
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "open_forge_custody_for_gc",
+                    detail: err.to_string(),
+                })?
+                else {
+                    continue;
+                };
+                let entries = store
+                    .list_entries(MAX_GC_PHYSICAL_SCAN, timeout, &live_ref)
+                    .map_err(|err| StorageMaintenanceRefusal::Io {
+                        operation: "list_forge_custody_entries",
+                        detail: err.to_string(),
+                    })?;
+                for (artifact_id, file_len) in entries {
+                    if !live_ids.contains(&artifact_id) {
+                        candidates.push((domain, artifact_id, file_len));
+                    }
+                }
+            }
+
+            if candidates.is_empty() {
+                return Ok(ForgeCustodyGcSummary::default());
+            }
+            let mut summary = ForgeCustodyGcSummary {
+                reclaimable_entries: candidates.len(),
+                deleted_entries: 0,
+                reclaimable_bytes: candidates
+                    .iter()
+                    .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len)),
+                freed_bytes: 0,
+            };
+            if !apply {
+                return Ok(summary);
+            }
+
+            // Acquire exclusive publication fence BEFORE final async authority
+            // revalidation so no in-flight upload can commit between root check and unlink.
+            let _gc_lease = match self.try_object_gc_lease() {
+                Ok(lease) => lease,
+                Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
+                    return Ok(summary);
+                }
+                Err(crate::object_publication::ObjectPublicationFenceRefusal::Io(err)) => {
+                    return Err(StorageMaintenanceRefusal::Io {
+                        operation: "acquire_gc_lease_for_forge_custody",
+                        detail: err.to_string(),
+                    });
+                }
+            };
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let (fresh_release_ids, fresh_attachment_ids) = self
+                .live_custody_artifact_ids_in(request)
+                .await
+                .map_err(|err| StorageMaintenanceRefusal::Io {
+                    operation: "revalidate_forge_custody_roots",
+                    detail: err.to_string(),
+                })?;
+
+            let release_store = ForgeCustodyStore::open_if_present(
+                self.storage_root(),
+                self.tenant_id,
+                self.repository_id,
+                self.repository_incarnation_id,
+                CustodyDomain::ReleaseAsset,
+                HARD_MAX_CUSTODY_BYTES,
+            )
+            .map_err(|err| StorageMaintenanceRefusal::Io {
+                operation: "open_forge_custody_for_delete",
+                detail: err.to_string(),
+            })?;
+            let attachment_store = ForgeCustodyStore::open_if_present(
+                self.storage_root(),
+                self.tenant_id,
+                self.repository_id,
+                self.repository_incarnation_id,
+                CustodyDomain::Attachment,
+                HARD_MAX_CUSTODY_BYTES,
+            )
+            .map_err(|err| StorageMaintenanceRefusal::Io {
+                operation: "open_forge_custody_for_delete",
+                detail: err.to_string(),
+            })?;
+
+            let mut deleted_entries = 0_usize;
+            let mut reclaimable_bytes = 0_u64;
+            let mut freed_bytes = 0_u64;
+            for (domain, artifact_id, _) in candidates {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let retained = match domain {
+                    CustodyDomain::ReleaseAsset => fresh_release_ids.contains(&artifact_id),
+                    CustodyDomain::Attachment => fresh_attachment_ids.contains(&artifact_id),
+                };
+                if retained {
+                    continue;
+                }
+                let Some(store) = (match domain {
+                    CustodyDomain::ReleaseAsset => release_store.as_ref(),
+                    CustodyDomain::Attachment => attachment_store.as_ref(),
+                }) else {
+                    continue;
+                };
+                if let Some(freed) = store
+                    .delete_unretained(&artifact_id, timeout, &live_ref)
+                    .map_err(|err| StorageMaintenanceRefusal::Io {
+                        operation: "delete_unretained_forge_custody",
+                        detail: err.to_string(),
+                    })?
+                {
+                    deleted_entries = deleted_entries.saturating_add(1);
+                    reclaimable_bytes = reclaimable_bytes.saturating_add(freed);
+                    freed_bytes = freed_bytes.saturating_add(freed);
+                }
+            }
+            summary.reclaimable_entries = deleted_entries;
+            summary.deleted_entries = deleted_entries;
+            summary.reclaimable_bytes = reclaimable_bytes;
+            summary.freed_bytes = freed_bytes;
+            Ok(summary)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ForgeCustodyGcSummary {
+    reclaimable_entries: usize,
+    deleted_entries: usize,
+    reclaimable_bytes: u64,
+    freed_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

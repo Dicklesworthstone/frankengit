@@ -547,6 +547,8 @@ const fn named_ref(intent: &Intent) -> Option<&RefName> {
             | ForgeEventKind::AgentCredentialChanged { .. }
             | ForgeEventKind::PullRequestLabelsChanged { .. }
             | ForgeEventKind::PlaneChannelSequenceAdvanced { .. }
+            | ForgeEventKind::ReleaseChanged { .. }
+            | ForgeEventKind::AttachmentChanged { .. }
             | ForgeEventKind::PullRequestCommented { .. }
             | ForgeEventKind::ReviewProtectionChanged { .. } => None,
         },

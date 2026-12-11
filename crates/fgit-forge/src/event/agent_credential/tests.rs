@@ -260,13 +260,13 @@ fn grants_have_finite_lifetimes_explicit_scopes_and_nonzero_distinct_identities(
 
 #[test]
 fn extended_operation_masks_reject_every_unassigned_flag() {
-    assert_eq!(ALL_OPERATIONS, 0x3ffff);
+    assert_eq!(ALL_OPERATIONS, 0x3f_ffff);
     let known = AgentCredentialGrant {
         operations: ALL_OPERATIONS,
         ..grant()
     };
     assert!(known.validate().is_ok());
-    for unknown in (18..32).map(|bit| 1u32 << bit) {
+    for unknown in (22..32).map(|bit| 1u32 << bit) {
         let malformed = AgentCredentialGrant {
             operations: known.operations | unknown,
             ..known
@@ -742,7 +742,7 @@ fn task_branch_creation_is_an_independent_scoped_grant_without_legacy_widening()
                 0,
                 SOURCE_PUBLISH,
                 0xffff,
-                SOURCE_BRANCH_CREATE | (1 << 18),
+                SOURCE_BRANCH_CREATE | (1 << 22),
                 u32::MAX,
             ] {
                 let mut malformed = payload.as_bytes().to_vec();
@@ -870,7 +870,7 @@ fn check_evidence_grants_round_trip_with_canonical_unscoped_extended_actions() {
                 0xefff,
                 SOURCE_BRANCH_CREATE,
                 PULLS_CHECK_EVIDENCE_READ | SOURCE_PUBLISH,
-                PULLS_CHECK_EVIDENCE_READ | (1 << 18),
+                PULLS_CHECK_EVIDENCE_READ | (1 << 22),
                 u32::MAX,
             ] {
                 let mut malformed = payload.as_bytes().to_vec();
@@ -1199,5 +1199,54 @@ fn complete_masks_preserve_their_wire_bits_and_source_publication_ceiling() {
         let retained = apply_event(None, &decoded).unwrap();
         assert_eq!(retained.grant, grant);
         assert_eq!(retained.source_scope, Some(scope));
+    }
+}
+
+#[test]
+fn release_and_attachment_operations_are_mutually_independent_and_round_trip() {
+    let new_ops = [
+        RELEASES_READ,
+        RELEASES_WRITE,
+        ATTACHMENTS_READ,
+        ATTACHMENTS_WRITE,
+    ];
+    let prior_all = (1_u32 << 18) - 1;
+    let prior_grant = AgentCredentialGrant {
+        operations: prior_all,
+        ..grant()
+    };
+    assert!(prior_grant.validate().is_ok());
+    for &op in &new_ops {
+        assert!(!prior_grant.permits(op), "prior bits must never imply {op:#x}");
+        let single = AgentCredentialGrant {
+            operations: op,
+            ..grant()
+        };
+        assert!(single.validate().is_ok());
+        assert!(single.permits(op));
+        assert!(!single.requires_source_scope());
+        // None of the four new grants implies any other new grant or any prior grant.
+        for &other in &new_ops {
+            if other != op {
+                assert!(!single.permits(other));
+            }
+        }
+        for bit in 0..18 {
+            assert!(!single.permits(1_u32 << bit));
+        }
+        // Canonical extended-action round-trip.
+        let issued = AgentCredentialCommand {
+            id: AgentCredentialId::try_new([0x71; 32]).unwrap(),
+            expected_version: ExpectedVersion::NewStream,
+            action: AgentCredentialAction::Issue(single),
+        }
+        .proposed_event(single.sponsor)
+        .unwrap();
+        let bytes = encode_body(&issued).unwrap();
+        let decoded = decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, issued);
+        assert_eq!(encode_body(&decoded).unwrap(), bytes);
+        let state = apply_event(None, &decoded).unwrap();
+        assert_eq!(state.grant, single);
     }
 }

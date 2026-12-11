@@ -45,6 +45,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
   [--trusted-origin <origin>] [--entitlement-file <path>]
+  [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
@@ -240,7 +241,7 @@ header signed by that key over the bound tenant/repository/incarnation/principal
 token-hash/window payload (see `fg mfa-proof --help`). Without the header they
 remain single-factor; malformed, forged, or expired proofs are refused with 401.
 Choose scopes once in this order:
-  read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,reviews-read,reviews-write,merges-write,protection-read,protection-write,lfs-read,lfs-write,artifact-read,queues-read,queues-write,queues-land,notifications-read,notifications-write,discussions-read,discussions-write,default-branch-write
+  read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,reviews-read,reviews-write,merges-write,protection-read,protection-write,lfs-read,lfs-write,artifact-read,queues-read,queues-write,queues-land,notifications-read,notifications-write,discussions-read,discussions-write,default-branch-write,releases-read,releases-write,attachments-read,attachments-write
 No scope implies another. The header must match the exact repository incarnation.
 At most 256 entries and 64 KiB are accepted; a header alone revokes all tokens.
 Duplicate hashes or malformed rows refuse the entire table. Files must be private
@@ -551,6 +552,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--trusted-proxy-profile"
                     | "--plane-keys-file"
                     | "--plane-staging-root"
+                    | "--max-asset-bytes"
                     | "--entitlement-file"
                     | "--metrics-address"
                     | "--import-receipts-dir"
@@ -950,6 +952,18 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             return Err("--plane-staging-root requires --plane-keys-file".into());
         }
         (None, None) => {}
+    }
+    if let Some(raw_max) = flags.get("--max-asset-bytes") {
+        let parsed = raw_max
+            .parse::<u64>()
+            .map_err(|_| "--max-asset-bytes must be a positive integer")?;
+        if parsed == 0 || parsed > fgit_node::HARD_MAX_CUSTODY_BYTES {
+            return Err(format!(
+                "--max-asset-bytes must be in 1..={} (512 MiB hard ceiling)",
+                fgit_node::HARD_MAX_CUSTODY_BYTES
+            ));
+        }
+        config = config.with_forge_custody_max_bytes(parsed);
     }
     if let Some(path) = flags.get("--entitlement-file") {
         config = config.with_support_entitlement_file(

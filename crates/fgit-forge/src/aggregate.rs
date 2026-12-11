@@ -82,6 +82,14 @@ forge_counter!(
     "Repository-scoped milestone identity, distinct from an issue number."
 );
 forge_counter!(
+    ReleaseNumber,
+    "Repository-scoped release identity bound to an existing canonical Git tag."
+);
+forge_counter!(
+    AttachmentNumber,
+    "Repository-scoped attachment identity referencing an issue, pull request, or comment."
+);
+forge_counter!(
     OrganisationNumber,
     "Tenant-scoped number identifying one organisation aggregate."
 );
@@ -179,6 +187,10 @@ pub enum AggregateId {
     PullRequestLabels(PullRequestNumber),
     /// A repository milestone; issue membership is owned by each issue stream.
     Milestone(MilestoneNumber),
+    /// A repository release record bound to an existing canonical Git tag.
+    Release(ReleaseNumber),
+    /// A repository attachment record referencing an issue, pull request, or comment.
+    Attachment(AttachmentNumber),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -229,6 +241,20 @@ pub(crate) const AGGREGATE_KIND_PULL_REQUEST_NOTIFICATION_PREFERENCE: u32 = 14;
 pub(crate) const AGGREGATE_KIND_PULL_REQUEST_LABELS: u32 = 15;
 /// Per-key high-water sequence stream for the signed web-plane channel.
 pub(crate) const AGGREGATE_KIND_PLANE_CHANNEL_KEY: u32 = 16;
+/// Native repository release record aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_RELEASE: u32 = 17;
+/// Native repository attachment record aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_ATTACHMENT: u32 = 18;
+impl From<ReleaseNumber> for AggregateId {
+    fn from(number: ReleaseNumber) -> Self {
+        Self::Release(number)
+    }
+}
+impl From<AttachmentNumber> for AggregateId {
+    fn from(number: AttachmentNumber) -> Self {
+        Self::Attachment(number)
+    }
+}
 impl From<DiscussionNumber> for AggregateId {
     fn from(number: DiscussionNumber) -> Self {
         Self::Discussion(number)
@@ -288,6 +314,8 @@ impl fmt::Display for AggregateId {
             Self::PullRequestConversation(number) => write!(formatter, "conversation/{number}"),
             Self::PullRequestLabels(number) => write!(formatter, "pull-request-labels/{number}"),
             Self::Milestone(number) => write!(formatter, "milestone/{number}"),
+            Self::Release(number) => write!(formatter, "release/{number}"),
+            Self::Attachment(number) => write!(formatter, "attachment/{number}"),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

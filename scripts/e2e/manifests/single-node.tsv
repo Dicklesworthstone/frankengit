@@ -61,6 +61,7 @@ suites-forge-forge_merge_races	frankengit-fg029b-forge-evidence-bkk	g3	scripts/e
 suites-forge-issues_notifications	frankengit-fg045-issues-notifications-n70	single-node	scripts/e2e/suites/forge/issues_notifications.sh	linux	optional	mechanism	pass
 suites-forge-milestones	frankengit-fg045-issues-notifications-n70	single-node	scripts/e2e/suites/forge/milestones.sh	linux	optional	mechanism	pass
 suites-forge-pr_workflow_gaps	frankengit-root-doctrine-x2mv.4.20	single-node	scripts/e2e/suites/forge/pr_workflow_gaps.sh	linux	optional	mechanism	pass
+suites-forge-release_attachment_records	frankengit-epic-zy8q.32	single-node	scripts/e2e/suites/forge/release_attachment_records.sh	linux	optional	mechanism	pass
 suites-forge-scoped_event_feed	frankengit-root-doctrine-x2mv.4.35	single-node	scripts/e2e/suites/forge/scoped_event_feed.sh	linux	optional	mechanism	pass
 suites-forge-webhook_delivery	frankengit-root-doctrine-x2mv.4.57	single-node	scripts/e2e/suites/forge/webhook_delivery.sh	linux	optional	mechanism	pass
 suites-git-object-notes_differential	frankengit-fg084-git-notes-9tos	g2	scripts/e2e/suites/git-object/notes_differential.sh	linux	required	differential	pass

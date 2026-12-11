@@ -272,4 +272,32 @@ impl LocalArtifactStore {
     ) -> Result<ArtifactIdentity, ArtifactStorageError> {
         self.export_inner(id, destination, op)
     }
+
+    /// Bounded, symlink-safe inventory of stored artifact container files under
+    /// this store's `(tenant, repository, incarnation, trust)` scope directory.
+    /// Returns `(artifact_id, container_file_bytes)` pairs sorted by digest.
+    ///
+    /// Never supplies deletion authority by itself (`AGENTS.md` §5.5); callers
+    /// must compute live retention roots from authenticated canonical state.
+    pub fn list_entries(
+        &self,
+        max_entries: usize,
+        op: &ArtifactOperation<'_>,
+    ) -> Result<Vec<(Digest, u64)>, ArtifactStorageError> {
+        self.list_entries_inner(max_entries, op)
+    }
+
+    /// Physically remove one stored artifact container from this scope after the
+    /// caller has authenticated live retention roots and verified `id` is unretained.
+    ///
+    /// Refuses symlinks, non-regular files, and non-`0600` permissions; syncs
+    /// the scope directory after unlink. Returns `Ok(Some(freed_container_bytes))`
+    /// when deleted, or `Ok(None)` if already absent.
+    pub fn delete_unretained(
+        &self,
+        id: &Digest,
+        op: &ArtifactOperation<'_>,
+    ) -> Result<Option<u64>, ArtifactStorageError> {
+        self.delete_unretained_inner(id, op)
+    }
 }

@@ -45,6 +45,8 @@ pub(super) fn require_subscription(
             ForgeEventPayload::IssueChangedNative(_) => "issue",
             ForgeEventPayload::DiscussionChangedNative(_) => "discussion",
             ForgeEventPayload::MilestoneChangedNative(_) => "milestone",
+            ForgeEventPayload::ReleaseChangedNative(_) => "release",
+            ForgeEventPayload::AttachmentChangedNative(_) => "attachment",
             ForgeEventPayload::ReviewProtectionChanged(_) => "review_protection",
             ForgeEventPayload::MergeQueueChangedNative(_) => "merge_queue",
             ForgeEventPayload::WorkflowCheckObservedNative(_) => "workflow_check",

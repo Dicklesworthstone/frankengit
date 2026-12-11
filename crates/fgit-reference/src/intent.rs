@@ -234,6 +234,15 @@ pub enum ForgeEventKind {
     PlaneChannelSequenceAdvanced {
         channel: ForgeEntityId,
     },
+    /// Native release record bound to an existing canonical Git tag; metadata
+    /// and asset commitments only, never mutating Git refs or access policy.
+    ReleaseChanged {
+        release: ForgeEntityId,
+    },
+    /// Native attachment record referencing an issue, pull request, or comment.
+    AttachmentChanged {
+        attachment: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -253,6 +262,8 @@ impl ForgeEventKind {
             | Self::AgentCredentialChanged { .. }
             | Self::PullRequestLabelsChanged { .. }
             | Self::PlaneChannelSequenceAdvanced { .. }
+            | Self::ReleaseChanged { .. }
+            | Self::AttachmentChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -280,6 +291,8 @@ impl ForgeEventKind {
             Self::AgentCredentialChanged { credential } => *credential,
             Self::PullRequestLabelsChanged { labels } => *labels,
             Self::PlaneChannelSequenceAdvanced { channel } => *channel,
+            Self::ReleaseChanged { release } => *release,
+            Self::AttachmentChanged { attachment } => *attachment,
         }
     }
 }

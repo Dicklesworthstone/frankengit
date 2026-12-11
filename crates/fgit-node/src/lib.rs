@@ -29,6 +29,14 @@ pub use plane_channel::{
     PlaneIntentKind, PlaneKeyRing, PlaneMessage, RevokeAgentCredentialIntent, StagedFileRef,
     VerifiedPlaneIntent, VerifiedPlaneMessage, derive_plane_idempotency_key, verify_signed_frame,
 };
+pub mod releases_attachments;
+pub use releases_attachments::{
+    ATTACHMENT_TRUST_DOMAIN, AttachReleaseAssetInput, CreateAttachmentInput, CreateReleaseInput,
+    CustodyByteTotals, CustodyDomain, DEFAULT_MAX_CUSTODY_BYTES, FORGE_CUSTODY_SUBDIR,
+    HARD_MAX_CUSTODY_BYTES, MAX_BUFFERED_CUSTODY_BYTES, RECORDS_SIDECAR_SCHEMA,
+    RELEASE_ASSET_TRUST_DOMAIN, ReleaseAttachmentRefusal, SidecarExportReceipt,
+    SidecarImportReceipt, compute_custody_totals,
+};
 
 /// Guarded, checkpointed lexical and symbol maintenance on an explicitly owned
 /// service lane. Standalone, HTTP and MCP services share this controller.
@@ -8752,6 +8760,9 @@ pub struct NodeConfig {
     /// Optional operator-owned signed plane channel configuration for inbound
     /// loopback-only typed intents and staged files (`frankengit-epic-zy8q.25`).
     plane_channel: Option<PlaneChannelConfig>,
+    /// Active per-asset and per-attachment payload byte ceiling in forge custody
+    /// (`frankengit-epic-zy8q.32`). Defaults to 64 MiB; hard maximum 512 MiB.
+    forge_custody_max_bytes: u64,
     /// Explicit runtime-only ceiling for the scoped HTTP review-protection API.
     /// Disabled by default; token scopes and current administrators still apply.
     http_protection_admin: bool,
@@ -8866,6 +8877,7 @@ impl NodeConfig {
             http_trusted_origin: None,
             http_trusted_proxy: None,
             plane_channel: None,
+            forge_custody_max_bytes: releases_attachments::DEFAULT_MAX_CUSTODY_BYTES,
             http_protection_admin: false,
             http_default_branch_admin: false,
             http_queue_management: false,
@@ -9138,6 +9150,21 @@ impl NodeConfig {
     #[must_use]
     pub const fn plane_channel(&self) -> Option<&PlaneChannelConfig> {
         self.plane_channel.as_ref()
+    }
+
+    /// Configures the per-asset and per-attachment byte ceiling for native release
+    /// and attachment custody (`frankengit-epic-zy8q.32`). Defaults to 64 MiB and
+    /// is enforced up to the 512 MiB `LocalArtifactStore` hard maximum.
+    #[must_use]
+    pub const fn with_forge_custody_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.forge_custody_max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the active per-asset / per-attachment custody byte ceiling.
+    #[must_use]
+    pub const fn forge_custody_max_bytes(&self) -> u64 {
+        self.forge_custody_max_bytes
     }
 
     /// Configures the optional offline display-only support entitlement file path

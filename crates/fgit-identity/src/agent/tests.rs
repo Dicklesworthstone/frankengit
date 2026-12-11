@@ -472,7 +472,7 @@ fn wrong_secret_unbounded_input_and_malformed_grant_are_refused_without_secret_d
             ..grant
         },
         AgentCredentialGrant {
-            operations: ALL_OPERATIONS | (1 << 18),
+            operations: ALL_OPERATIONS | (1 << 22),
             ..grant
         },
         AgentCredentialGrant {

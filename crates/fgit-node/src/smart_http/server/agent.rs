@@ -1,19 +1,26 @@
 //! A canonical agent grant is authenticated anew for each request. Existing
 //! route parsers and service switches then attenuate the one-request grant.
 
-use super::{Profile, Status, credentials, discussions, issues, pulls, retry_key, source};
+use super::{
+    Profile, Status, credentials, discussions, issues, pulls, releases_attachments, retry_key,
+    source,
+};
 use crate::agent_credentials::{AgentRequest, MAX_REQUEST_BYTES, TOKEN_PREFIX};
 use crate::smart_http::drive_request_while;
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionTimeout, GitDaemonSessionWorkScaling};
 use fgit_authority::IdempotencyKey;
 use fgit_identity::agent::{
-    DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE, OUTCOMES_READ,
-    PULLS_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES, SOURCE_PUBLISH,
+    ATTACHMENTS_WRITE, DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE,
+    OUTCOMES_READ, PULLS_WRITE, RELEASES_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES,
+    SOURCE_PUBLISH,
 };
 use fgit_wire::smart_http::head::Envelope;
 use std::time::Duration;
 
 fn operation(envelope: &Envelope<'_>) -> Result<u32, Status> {
+    if let Some((op, _, _)) = releases_attachments::classify_agent_operation(envelope)? {
+        return Ok(op);
+    }
     if let Some(request) = pulls::Request::parse(envelope).map_err(|error| error.status)? {
         return request.agent_operation().ok_or(Status::Forbidden);
     }
@@ -67,7 +74,9 @@ pub(super) fn authenticate(
             | DISCUSSIONS_WRITE
             | MILESTONES_WRITE
             | SOURCE_PUBLISH
-            | SOURCE_BRANCH_CREATE)
+            | SOURCE_BRANCH_CREATE
+            | RELEASES_WRITE
+            | ATTACHMENTS_WRITE)
         != 0;
     let retry = retry_key(raw_head).map_err(|_| Status::BadRequest)?;
     let key = if mutation || operation == OUTCOMES_READ {
@@ -78,7 +87,11 @@ pub(super) fn authenticate(
     let key = IdempotencyKey::new(key.to_vec()).map_err(|_| Status::BadRequest)?;
     let mut selected = profile.clone();
     // These are the actual parser/response envelopes reserved by IntentRun.
-    let maximum_body = if operation == SOURCE_CANDIDATES || operation == SOURCE_PUBLISH {
+    let maximum_body = if let Some((_, _, cap)) =
+        releases_attachments::classify_agent_operation(envelope)?
+    {
+        cap
+    } else if operation == SOURCE_CANDIDATES || operation == SOURCE_PUBLISH {
         let request = source::Request::parse(envelope).map_err(|error| error.status)?;
         if operation == SOURCE_PUBLISH {
             request.publication_upload_maximum()
@@ -332,6 +345,40 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(operation(&envelope).ok(), expected, "{action}");
+        }
+    }
+
+    #[test]
+    fn sponsored_release_and_attachment_routes_are_closed_and_unspoofable() {
+        use fgit_identity::agent::{
+            ATTACHMENTS_READ, ATTACHMENTS_WRITE, RELEASES_READ, RELEASES_WRITE,
+        };
+        for (method, path, expected) in [
+            ("GET", "/repo/api/v1/releases", Some(RELEASES_READ)),
+            ("GET", "/repo/api/v1/releases/1", Some(RELEASES_READ)),
+            ("GET", "/repo/api/v1/releases/1/assets/fg.bin", Some(RELEASES_READ)),
+            ("GET", "/repo/api/v1/releases/export", Some(RELEASES_READ)),
+            ("GET", "/repo/api/v1/releases/totals", Some(RELEASES_READ)),
+            ("POST", "/repo/api/v1/releases", Some(RELEASES_WRITE)),
+            ("POST", "/repo/api/v1/releases/1/assets", Some(RELEASES_WRITE)),
+            ("DELETE", "/repo/api/v1/releases/1", Some(RELEASES_WRITE)),
+            ("GET", "/repo/api/v1/attachments", Some(ATTACHMENTS_READ)),
+            ("GET", "/repo/api/v1/attachments/1/content", Some(ATTACHMENTS_READ)),
+            ("POST", "/repo/api/v1/attachments", Some(ATTACHMENTS_WRITE)),
+            ("DELETE", "/repo/api/v1/attachments/1", Some(ATTACHMENTS_WRITE)),
+            ("GET", "/repo/api/v1/releases/1/unknown-subpath", None),
+            ("GET", "/repo/api/v1/attachments/1/unknown-subpath", None),
+            ("PUT", "/repo/api/v1/releases", None),
+            ("POST", "/repo/api/v1/source/tree/api/v1/releases/1", None),
+        ] {
+            let length = if method == "POST" { 1 } else { 0 };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let envelope = head::parse(raw.as_bytes(), HttpLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(operation(&envelope).ok(), expected, "{method} {path}");
         }
     }
 }

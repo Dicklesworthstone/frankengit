@@ -34,7 +34,8 @@ Scopes: issues-read, issues-write, pulls-read, pulls-write,
         discussions-read, discussions-write, outcomes-read, source-read,
         source-history-read, source-candidates, milestones-read, milestones-write,
         source-publish, source-verified-read, pulls-diff-read, pulls-feedback-read,
-        source-branch-create, pulls-check-evidence-read.
+        source-branch-create, pulls-check-evidence-read,
+        releases-read, releases-write, attachments-read, attachments-write.
 source-read permits current source browsing, ref/tag discovery, search and context.
 source-history-read permits bounded history, blame, historical files and reference diffs.
 source-candidates permits bounded HTTP exact-patch preparation and bundle inspection.

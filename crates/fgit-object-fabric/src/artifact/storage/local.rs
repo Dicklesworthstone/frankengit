@@ -311,6 +311,101 @@ impl LocalArtifactStore {
         })?;
         Ok(identity)
     }
+
+    pub(super) fn list_entries_inner(
+        &self,
+        max_entries: usize,
+        op: &ArtifactOperation<'_>,
+    ) -> Result<Vec<(Digest, u64)>, ArtifactStorageError> {
+        op.checkpoint()?;
+        private_directory(&self.root)?;
+        let directory = self.directory();
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io("inspect artifact namespace", error)),
+            Ok(_) => {}
+        }
+        private_directory(&directory)?;
+        let mut out = Vec::new();
+        let mut scanned = 0usize;
+        for entry in fs::read_dir(&directory).map_err(|e| io("list artifact namespace", e))? {
+            op.checkpoint()?;
+            let entry = entry.map_err(|e| io("read artifact namespace entry", e))?;
+            scanned += 1;
+            if scanned > max_entries {
+                return Err(ArtifactStorageError::InvalidInput(
+                    "artifact namespace entry scan limit exceeded",
+                ));
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.starts_with(".fg-artifact-") {
+                continue;
+            }
+            let Some(digest) = parse_sha256_hex_digest(name) else {
+                continue;
+            };
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| io("inspect artifact namespace entry", e))?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.mode() & 0o777 != 0o600 {
+                return Err(ArtifactStorageError::UnsafePath);
+            }
+            out.push((digest, meta.len()));
+        }
+        out.sort_by(|a, b| a.0.bytes().as_bytes().cmp(b.0.bytes().as_bytes()));
+        Ok(out)
+    }
+
+    pub(super) fn delete_unretained_inner(
+        &self,
+        id: &Digest,
+        op: &ArtifactOperation<'_>,
+    ) -> Result<Option<u64>, ArtifactStorageError> {
+        op.checkpoint()?;
+        valid_digest(id)?;
+        private_directory(&self.root)?;
+        let directory = self.directory();
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io("inspect artifact namespace", error)),
+            Ok(_) => {}
+        }
+        private_directory(&directory)?;
+        let target = directory.join(hex(id));
+        let meta = match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io("inspect unretained artifact", error)),
+            Ok(meta) => meta,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.mode() & 0o777 != 0o600 {
+            return Err(ArtifactStorageError::UnsafePath);
+        }
+        let freed = meta.len();
+        fs::remove_file(&target).map_err(|e| io("remove unretained artifact", e))?;
+        sync(&directory).map_err(|e| io("sync artifact namespace after delete", e))?;
+        Ok(Some(freed))
+    }
+}
+
+fn parse_sha256_hex_digest(name: &str) -> Option<Digest> {
+    if name.len() != 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut bytes = [0_u8; 32];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&name[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(Digest::new(
+        fgit_types::DigestAlgorithmId::try_new(2).expect("registered SHA-256"),
+        fgit_types::DigestBytes::try_new(&bytes).expect("SHA-256 width"),
+    ))
 }
 fn sync(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()

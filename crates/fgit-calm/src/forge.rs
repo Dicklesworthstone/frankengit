@@ -39,6 +39,8 @@ pub enum ForgeOperation {
     DiscussionAppendComment,
     AgentCredentialChange,
     PlaneChannelAdvance,
+    ReleaseChange,
+    AttachmentChange,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -106,6 +108,8 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::DiscussionChange
         | ForgeOperation::AgentCredentialChange
         | ForgeOperation::PlaneChannelAdvance
+        | ForgeOperation::ReleaseChange
+        | ForgeOperation::AttachmentChange
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -150,6 +154,8 @@ mod tests {
             ForgeOperation::DiscussionChange,
             ForgeOperation::AgentCredentialChange,
             ForgeOperation::PlaneChannelAdvance,
+            ForgeOperation::ReleaseChange,
+            ForgeOperation::AttachmentChange,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,

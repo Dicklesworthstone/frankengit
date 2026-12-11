@@ -201,9 +201,9 @@ impl OneNode {
         output_limit: u64,
     ) -> Result<AgentRequest, NodeReceiveTransportRefusal> {
         use fgit_identity::agent::{
-            ALL_OPERATIONS, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE, PULLS_WRITE,
-            SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES, SOURCE_PUBLISH, SOURCE_READ,
-            agent_credential_id, authenticate_agent_credential,
+            ALL_OPERATIONS, ATTACHMENTS_WRITE, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE,
+            PULLS_WRITE, RELEASES_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES, SOURCE_PUBLISH,
+            SOURCE_READ, agent_credential_id, authenticate_agent_credential,
         };
         // One request selects exactly one known independently granted operation.
         if !valid_agent_credential_token(bearer)
@@ -259,9 +259,15 @@ impl OneNode {
         let expiry = now
             .saturating_add(MAX_REQUEST_SECONDS)
             .min(state.grant.expires_at);
-        let class =
-            if operation & (ISSUES_WRITE | PULLS_WRITE | DISCUSSIONS_WRITE | MILESTONES_WRITE) != 0
-            {
+        let class = if operation
+            & (ISSUES_WRITE
+                | PULLS_WRITE
+                | DISCUSSIONS_WRITE
+                | MILESTONES_WRITE
+                | RELEASES_WRITE
+                | ATTACHMENTS_WRITE)
+            != 0
+        {
                 OperationClass::MutateForgeEntity
             } else {
                 OperationClass::ReadCanonicalObject

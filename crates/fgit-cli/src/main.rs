@@ -27,6 +27,7 @@ mod pull_request;
 mod queue;
 mod rebase;
 mod rebase_apply;
+mod releases_attachments_command;
 mod review_commands;
 mod scrub;
 mod service_stop;
@@ -248,6 +249,36 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .is_some_and(|argument| argument == "artifact")
     {
         return ExitCode::from(artifact_command::run(&arguments[1..]));
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "release")
+    {
+        return match releases_attachments_command::run_release(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"release_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "attachment")
+    {
+        return match releases_attachments_command::run_attachment(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"attachment_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
     }
     if arguments
         .first()

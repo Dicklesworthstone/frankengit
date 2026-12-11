@@ -2,9 +2,10 @@ use crate::publication_support::quote;
 use fgit_admission::merge::native::agent_credentials::AgentCredentialState;
 use fgit_authority::TerminalOutcome;
 use fgit_identity::agent::{
-    AgentCredentialCommand, AgentCredentialGrant, AgentCredentialId, DISCUSSIONS_READ,
-    DISCUSSIONS_WRITE, ISSUES_READ, ISSUES_WRITE, MILESTONES_READ, MILESTONES_WRITE, OUTCOMES_READ,
-    PULLS_CHECK_EVIDENCE_READ, PULLS_DIFF_READ, PULLS_FEEDBACK_READ, PULLS_READ, PULLS_WRITE,
+    ATTACHMENTS_READ, ATTACHMENTS_WRITE, AgentCredentialCommand, AgentCredentialGrant,
+    AgentCredentialId, DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_READ, ISSUES_WRITE,
+    MILESTONES_READ, MILESTONES_WRITE, OUTCOMES_READ, PULLS_CHECK_EVIDENCE_READ, PULLS_DIFF_READ,
+    PULLS_FEEDBACK_READ, PULLS_READ, PULLS_WRITE, RELEASES_READ, RELEASES_WRITE,
     SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES, SOURCE_HISTORY_READ, SOURCE_PUBLISH, SOURCE_READ,
     SOURCE_VERIFIED_READ, SourcePublicationScope,
 };
@@ -30,6 +31,10 @@ fn grant(value: &AgentCredentialGrant) -> String {
         (PULLS_FEEDBACK_READ, "pulls-feedback-read"),
         (SOURCE_BRANCH_CREATE, "source-branch-create"),
         (PULLS_CHECK_EVIDENCE_READ, "pulls-check-evidence-read"),
+        (RELEASES_READ, "releases-read"),
+        (RELEASES_WRITE, "releases-write"),
+        (ATTACHMENTS_READ, "attachments-read"),
+        (ATTACHMENTS_WRITE, "attachments-write"),
     ]
     .into_iter()
     .filter(|(bit, _)| value.permits(*bit))
