@@ -315,6 +315,7 @@ where
                 || state.grant != *grant
                 || state.source_scope.as_ref() != command.action.source_scope()
                 || state.version != AggregateVersion::FIRST
+                || command.expected_version != fgit_forge::ExpectedVersion::Exactly(state.version)
         }) {
             return Err(PlaneAdmissionRefusal::IntentRefused(
                 RefusalCode::EvidenceStale,
@@ -360,6 +361,12 @@ where
         .await
         .map_err(AdmissionError::from)?
         {
+            Some(OutcomeLookup::Decided(TerminalOutcome {
+                outcome: fgit_types::DecisionOutcome::Refused { code, .. },
+                ..
+            })) => {
+                return Err(PlaneAdmissionRefusal::IntentRefused(code));
+            }
             Some(OutcomeLookup::Decided(_)) => {
                 // Already committed at an earlier head; loop back so the high-water
                 // check refuses cleanly if somehow raced.

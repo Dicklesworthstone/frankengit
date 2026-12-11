@@ -5,7 +5,7 @@
 //! atomically `rename()`d into place so live listeners and dispatchers never see
 //! partial or world-readable state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -20,6 +20,8 @@ use crate::publication_support::quote;
 const CATALOG_HEADER: &str = "frankengit-http-repositories-v1";
 const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const MAX_CATALOG_LINE_BYTES: usize = 16 * 1024;
+const MAX_CREDENTIAL_GRANTS: usize = 256;
+const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Ensure an operator state directory exists with private Unix mode `0700` and is not a symlink.
@@ -133,20 +135,49 @@ pub fn render_catalog(plan: &ListenerPlan) -> Result<String, PlacementRefusal> {
     out.push_str(CATALOG_HEADER);
     out.push('\n');
     for route in &plan.routes {
-        let lfs = route
-            .required_lfs_root
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
+        let storage_str =
+            route
+                .storage_root
+                .to_str()
+                .ok_or_else(|| PlacementRefusal::InvalidSpec {
+                    detail: format!("storage_root for {} is not valid UTF-8", route.route),
+                })?;
+        let creds_str =
+            route
+                .credentials_file
+                .to_str()
+                .ok_or_else(|| PlacementRefusal::InvalidSpec {
+                    detail: format!("credentials_file for {} is not valid UTF-8", route.route),
+                })?;
+        let lfs_str = match &route.required_lfs_root {
+            None => "-",
+            Some(p) => p.to_str().ok_or_else(|| PlacementRefusal::InvalidSpec {
+                detail: format!("required_lfs_root for {} is not valid UTF-8", route.route),
+            })?,
+        };
+        if storage_str
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_whitespace())
+            || creds_str.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+            || lfs_str.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+        {
+            return Err(PlacementRefusal::InvalidSpec {
+                detail: format!(
+                    "catalog paths for {} must not contain whitespace or NUL bytes",
+                    route.route
+                ),
+            });
+        }
         let line = format!(
             "{} {} {} {} {} {} {} {}\n",
             route.route,
-            route.storage_root.display(),
+            storage_str,
             route.tenant_id,
             route.repository_id,
             route.incarnation_id,
-            route.credentials_file.display(),
+            creds_str,
             format_services(route.services),
-            lfs,
+            lfs_str,
         );
         if line.len() > MAX_CATALOG_LINE_BYTES {
             return Err(PlacementRefusal::CapacityExceeded {
@@ -180,15 +211,25 @@ pub struct CredentialGrantRow {
     pub scopes: String,
 }
 
-/// Render a private `frankengit-http-credentials-v1` file bound to exact canonical IDs.
+/// Render a private `frankengit-http-credentials-v1` file bound to exact canonical IDs,
+/// enforcing `fg serve-http`'s table limits (`<= 256` unique token hashes, `<= 64 KiB`).
 pub fn render_credentials_v1(
     tenant_id: TenantId,
     repository_id: RepositoryId,
     incarnation_id: RepositoryIncarnationId,
     grants: &[CredentialGrantRow],
 ) -> Result<String, PlacementRefusal> {
+    if grants.len() > MAX_CREDENTIAL_GRANTS {
+        return Err(PlacementRefusal::CapacityExceeded {
+            detail: format!(
+                "credentials table has {} grants (max {MAX_CREDENTIAL_GRANTS})",
+                grants.len()
+            ),
+        });
+    }
     let mut out =
         format!("frankengit-http-credentials-v1 {tenant_id} {repository_id} {incarnation_id}\n");
+    let mut seen_hashes = BTreeSet::new();
     for grant in grants {
         if grant.token_sha256_hex.len() != 64
             || !grant
@@ -200,6 +241,11 @@ pub fn render_credentials_v1(
                 detail: "credential token hash must be 64 lowercase hex characters".to_owned(),
             });
         }
+        if !seen_hashes.insert(grant.token_sha256_hex.as_str()) {
+            return Err(PlacementRefusal::InvalidSpec {
+                detail: "duplicate token_sha256_hex in credentials table".to_owned(),
+            });
+        }
         if grant.scopes.is_empty() || grant.scopes.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(PlacementRefusal::InvalidSpec {
                 detail: "credential scopes must be non-empty without whitespace".to_owned(),
@@ -209,6 +255,14 @@ pub fn render_credentials_v1(
             "{} {} {}\n",
             grant.token_sha256_hex, grant.principal_id, grant.scopes
         ));
+    }
+    if out.len() > MAX_CREDENTIALS_BYTES {
+        return Err(PlacementRefusal::CapacityExceeded {
+            detail: format!(
+                "rendered credentials table ({} bytes) exceeds {MAX_CREDENTIALS_BYTES} bytes",
+                out.len()
+            ),
+        });
     }
     Ok(out)
 }

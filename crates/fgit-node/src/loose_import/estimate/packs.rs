@@ -422,7 +422,23 @@ impl EstimateObjectReader {
         oid: GitOid,
         control: &ImportControl<'_>,
     ) -> Result<(ObjectType, Vec<u8>), EstimateRefusal> {
+        self.load_structural_object_with_depth(oid, 0, control)
+    }
+
+    fn load_structural_object_with_depth(
+        &mut self,
+        oid: GitOid,
+        depth: usize,
+        control: &ImportControl<'_>,
+    ) -> Result<(ObjectType, Vec<u8>), EstimateRefusal> {
         control.checkpoint()?;
+        if depth >= MAX_DELTA_CHAIN_DEPTH {
+            return Err(LooseGitImportRefusal::ObjectGraph {
+                identity: oid,
+                code: fgit_types::RefusalCode::ResourceBudgetExceeded,
+            }
+            .into());
+        }
         for dir_idx in 0..self.object_directories.len() {
             let dir = self.object_directories[dir_idx].clone();
             if let Some((kind, body)) = read_loose_full_structural(&dir, oid, control)? {
@@ -443,7 +459,7 @@ impl EstimateObjectReader {
                 if let Some(offset) = self.packs[pack_idx].lookup_offset(&oid) {
                     self.packs[pack_idx].visited_offsets.insert(offset);
                     let (kind, body) =
-                        self.resolve_pack_structural(pack_idx, offset, 0, control)?;
+                        self.resolve_pack_structural(pack_idx, offset, depth, control)?;
                     let actual = fgit_crypto::git_object_id(self.object_format, kind, &body);
                     if actual != oid {
                         return Err(LooseGitImportRefusal::ObjectIdentityMismatch {
@@ -781,15 +797,19 @@ impl EstimateObjectReader {
         let base_len = delta_base.as_ref().map_or(0, parsed_delta_base_consumed);
         let zlib_offset = offset.saturating_add((header_len + base_len) as u64);
         let compressed_len = offset.saturating_add(span).saturating_sub(zlib_offset);
-        let compressed_usize = usize::try_from(compressed_len).map_err(|_| {
-            pack_refusal(
-                pack_path.clone(),
-                PackError::InputLimit {
-                    actual: usize::MAX,
-                    limit: MAX_STRUCTURAL_OBJECT_BYTES,
-                },
-            )
-        })?;
+        let max_compressed_bytes = MAX_STRUCTURAL_OBJECT_BYTES.saturating_add(1024 * 1024);
+        let compressed_usize = usize::try_from(compressed_len)
+            .ok()
+            .filter(|&n| n <= max_compressed_bytes)
+            .ok_or_else(|| {
+                pack_refusal(
+                    pack_path.clone(),
+                    PackError::InputLimit {
+                        actual: usize::try_from(compressed_len).unwrap_or(usize::MAX),
+                        limit: max_compressed_bytes,
+                    },
+                )
+            })?;
         let mut compressed = vec![0_u8; compressed_usize];
         read_exact_at(
             &mut self.packs[pack_idx].pack_file,
@@ -843,7 +863,7 @@ impl EstimateObjectReader {
                         self.resolve_pack_structural(pack_idx, base_offset, depth + 1, control)?
                     }
                     ParsedDeltaBase::Ref { base: base_oid, .. } => {
-                        self.load_structural_object(base_oid, control)?
+                        self.load_structural_object_with_depth(base_oid, depth + 1, control)?
                     }
                 };
                 let delta_limits = PackLimits {

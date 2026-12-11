@@ -97,47 +97,55 @@ impl PlaneKeyRing {
     }
 
     /// Load and strictly validate an operator-owned private key file.
+    ///
+    /// Hardened against symlink substitution, FIFO blocking, hardlink aliasing,
+    /// and in-place concurrent edits via `O_NOFOLLOW | O_NONBLOCK` + `fstat` checks.
     pub fn load_file(
         path: &Path,
         expected_tenant: TenantId,
         expected_repository: RepositoryId,
     ) -> Result<Self, String> {
-        let meta = fs::symlink_metadata(path)
+        let before = fs::symlink_metadata(path)
             .map_err(|e| format!("cannot inspect plane key file {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "plane key file {} must not be a symbolic link",
+        validate_key_file_metadata(&before, path)?;
+
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("cannot open plane key file {}: {e}", path.display()))?;
+            File::from(fd)
+        };
+        #[cfg(not(unix))]
+        let mut file = File::open(path)
+            .map_err(|e| format!("cannot open plane key file {}: {e}", path.display()))?;
+
+        let opened = file.metadata().map_err(|e| {
+            format!(
+                "cannot inspect opened plane key file {}: {e}",
                 path.display()
-            ));
-        }
-        if !meta.is_file() {
-            return Err(format!(
-                "plane key file {} must be a regular file",
-                path.display()
-            ));
-        }
+            )
+        })?;
+        validate_key_file_metadata(&opened, path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+            use std::os::unix::fs::MetadataExt;
+            if before.dev() != opened.dev() || before.ino() != opened.ino() {
                 return Err(format!(
-                    "plane key file {} has mode {mode:04o}; group and world permissions must be absent (0600 or 0400)",
+                    "plane key file {} changed between inspection and open",
                     path.display()
                 ));
             }
         }
-        if meta.len() as usize > MAX_KEY_FILE_BYTES {
-            return Err(format!(
-                "plane key file {} exceeds {} bytes",
-                path.display(),
-                MAX_KEY_FILE_BYTES
-            ));
-        }
-        let file = File::open(path)
-            .map_err(|e| format!("cannot open plane key file {}: {e}", path.display()))?;
-        let mut raw = Vec::with_capacity(meta.len() as usize);
-        file.take((MAX_KEY_FILE_BYTES + 1) as u64)
+
+        let initial_cap = usize::try_from(opened.len()).unwrap_or(MAX_KEY_FILE_BYTES);
+        let mut raw = Vec::with_capacity(initial_cap.min(MAX_KEY_FILE_BYTES));
+        (&mut file)
+            .take((MAX_KEY_FILE_BYTES + 1) as u64)
             .read_to_end(&mut raw)
             .map_err(|e| format!("cannot read plane key file {}: {e}", path.display()))?;
         if raw.len() > MAX_KEY_FILE_BYTES {
@@ -147,6 +155,21 @@ impl PlaneKeyRing {
                 MAX_KEY_FILE_BYTES
             ));
         }
+
+        let after = file
+            .metadata()
+            .map_err(|e| format!("cannot re-inspect plane key file {}: {e}", path.display()))?;
+        validate_key_file_metadata(&after, path)?;
+        if opened.len() != after.len()
+            || after.len() != raw.len() as u64
+            || opened.modified().ok() != after.modified().ok()
+        {
+            return Err(format!(
+                "plane key file {} was modified during read; replace atomically via rename",
+                path.display()
+            ));
+        }
+
         let text = std::str::from_utf8(&raw)
             .map_err(|_| format!("plane key file {} is not valid UTF-8", path.display()))?;
         Self::parse(text, expected_tenant, expected_repository)
@@ -242,6 +265,47 @@ impl PlaneKeyRing {
     pub fn entries_for(&self, key_id: &str) -> impl Iterator<Item = &PinnedPlaneKey> {
         self.keys.iter().filter(move |k| k.key_id == key_id)
     }
+}
+
+fn validate_key_file_metadata(meta: &fs::Metadata, path: &Path) -> Result<(), String> {
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "plane key file {} must not be a symbolic link",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "plane key file {} must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "plane key file {} must not have hard links (nlink={})",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "plane key file {} has mode {mode:04o}; group and world permissions must be absent (0600 or 0400)",
+                path.display()
+            ));
+        }
+    }
+    if meta.len() > MAX_KEY_FILE_BYTES as u64 {
+        return Err(format!(
+            "plane key file {} exceeds {} bytes",
+            path.display(),
+            MAX_KEY_FILE_BYTES
+        ));
+    }
+    Ok(())
 }
 
 fn parse_strict_u64(raw: &str) -> Option<u64> {

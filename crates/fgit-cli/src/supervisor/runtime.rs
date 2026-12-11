@@ -146,6 +146,11 @@ impl ManagedListener {
         }
     }
 
+    fn drain_pipes(&mut self) {
+        while self.stdout_rx.try_recv().is_ok() {}
+        while self.stderr_rx.try_recv().is_ok() {}
+    }
+
     fn join_io_threads(&mut self) {
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
@@ -154,6 +159,35 @@ impl ManagedListener {
             let _ = handle.join();
         }
     }
+}
+
+/// Validate a trigger file path (`--stop-file` or `--reconcile-file`) BEFORE spawning
+/// any child listener so a misconfigured or pre-existing trigger never spawns and leaks work.
+fn prevalidate_trigger_path(path: &std::path::Path, label: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{label} {} has no parent directory", path.display()))?;
+    if !parent.as_os_str().is_empty() {
+        let meta = fs::symlink_metadata(parent).map_err(|e| {
+            format!(
+                "{label} parent directory {} is unreadable: {e}",
+                parent.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "{label} parent {} must be a real non-symlink directory",
+                parent.display()
+            ));
+        }
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "{label} {} already exists before supervisor startup",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Live hosted-placement supervisor owning every spawned `fg serve-http` process.
@@ -178,6 +212,10 @@ impl SupervisorRuntime {
     /// spawn all planned `fg serve-http` listeners, apply OS limits, wait for
     /// readiness, and atomically publish the dispatch table.
     pub fn start(config: SupervisorConfig) -> Result<Self, String> {
+        prevalidate_trigger_path(&config.stop_file, "--stop-file")?;
+        if let Some(reconcile_file) = &config.reconcile_file {
+            prevalidate_trigger_path(reconcile_file, "--reconcile-file")?;
+        }
         ensure_private_dir(&config.state_dir)
             .map_err(|e| format!("cannot prepare supervisor state dir: {e}"))?;
         if let Some(parent) = config.dispatch_file.parent()
@@ -291,7 +329,10 @@ impl SupervisorRuntime {
                         );
                     }
                 }
-                thread::sleep(self.config.poll_interval);
+                let now = asupersync_rt
+                    .request_cx_with_budget(asupersync::Budget::new().with_poll_quota(1))
+                    .now();
+                asupersync::time::sleep(now, self.config.poll_interval).await;
             }
             Ok(())
         });
@@ -325,9 +366,11 @@ impl SupervisorRuntime {
     }
 
     /// Detect any child that exited unexpectedly (`SIGKILL` / crash) and respawn it immediately.
+    /// Also drains steady-state pipe lines so long-lived listeners never leak channel memory.
     pub fn check_and_recover_crashed_listeners(&mut self) -> Result<usize, String> {
         let mut crashed = Vec::new();
         for (id, managed) in &mut self.listeners {
+            managed.drain_pipes();
             match managed.child.try_wait() {
                 Ok(Some(status)) => {
                     crashed.push((
@@ -438,56 +481,100 @@ impl SupervisorRuntime {
         let mut report = ReconcileReport::default();
         self.generation = self.generation.saturating_add(1);
         let next_gen = self.generation;
+        let mut mutated = false;
 
-        // 1. Drain and remove listeners no longer in `next_plan`.
-        let to_remove: Vec<String> = self
-            .listeners
-            .keys()
-            .filter(|id| !next_plan.listeners.contains_key(*id))
-            .cloned()
-            .collect();
-        for id in to_remove {
-            if let Some(managed) = self.listeners.remove(&id) {
-                let _ = self.drain_and_reap(managed);
-                report.stopped += 1;
-            }
-        }
-
-        // 2. Update modified listeners or spawn newly added ones.
-        for (id, desired) in &next_plan.listeners {
-            if let Some(existing) = self.listeners.get(id) {
-                if existing.plan == *desired {
-                    report.unchanged += 1;
-                    continue;
+        let apply_result: Result<(), String> = (|| {
+            // 1. Drain and remove listeners no longer in `next_plan`.
+            let to_remove: Vec<String> = self
+                .listeners
+                .keys()
+                .filter(|id| !next_plan.listeners.contains_key(*id))
+                .cloned()
+                .collect();
+            for id in to_remove {
+                if let Some(managed) = self.listeners.remove(&id) {
+                    let _ = self.drain_and_reap(managed);
+                    report.stopped += 1;
+                    mutated = true;
                 }
-                let can_live_reload = self.config.update_mode == UpdateMode::Reload
-                    && existing.plan.max_in_flight == desired.max_in_flight
-                    && existing.plan.requested_port == desired.requested_port
-                    && existing.plan.limits == desired.limits
-                    && existing.plan.listener_services == desired.listener_services;
-                if can_live_reload {
-                    let managed = self.listeners.get_mut(id).expect("checked present");
-                    Self::live_reload_listener(
-                        managed,
-                        desired,
-                        next_gen,
-                        self.config.reload_timeout,
-                    )?;
-                    self.total_reloads = self.total_reloads.saturating_add(1);
-                    report.reloaded += 1;
+            }
+
+            // 2. Update modified listeners or spawn newly added ones.
+            for (id, desired) in &next_plan.listeners {
+                if let Some(existing) = self.listeners.get(id) {
+                    if existing.plan == *desired {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    let can_live_reload = self.config.update_mode == UpdateMode::Reload
+                        && existing.plan.max_in_flight == desired.max_in_flight
+                        && existing.plan.requested_port == desired.requested_port
+                        && existing.plan.limits == desired.limits
+                        && existing.plan.listener_services == desired.listener_services;
+                    if can_live_reload {
+                        let managed = self.listeners.get_mut(id).expect("checked present");
+                        Self::live_reload_listener(
+                            managed,
+                            desired,
+                            next_gen,
+                            self.config.reload_timeout,
+                        )?;
+                        self.total_reloads = self.total_reloads.saturating_add(1);
+                        report.reloaded += 1;
+                        mutated = true;
+                    } else if desired.requested_port == 0 {
+                        // Zero-downtime blue-green cutover for ephemeral ports:
+                        // spawn replacement FIRST (old listener remains serving on error),
+                        // cut over dispatch, THEN drain & reap the old listener.
+                        let replacement = self.spawn_listener(desired, next_gen)?;
+                        let old = self
+                            .listeners
+                            .insert(id.clone(), replacement)
+                            .expect("checked present");
+                        mutated = true;
+                        self.publish_dispatch()?;
+                        let _ = self.drain_and_reap(old);
+                        self.total_restarts = self.total_restarts.saturating_add(1);
+                        report.restarted += 1;
+                    } else {
+                        // Pinned port must be released before rebinding; attempt rollback
+                        // respawn of the previous plan if replacement startup fails.
+                        let old = self.listeners.remove(id).expect("checked present");
+                        let old_plan = old.plan.clone();
+                        let _ = self.drain_and_reap(old);
+                        mutated = true;
+                        match self.spawn_listener(desired, next_gen) {
+                            Ok(replacement) => {
+                                self.listeners.insert(id.clone(), replacement);
+                                self.total_restarts = self.total_restarts.saturating_add(1);
+                                report.restarted += 1;
+                            }
+                            Err(err) => {
+                                if let Ok(restored) =
+                                    self.spawn_listener(&old_plan, next_gen.saturating_add(1))
+                                {
+                                    self.listeners.insert(id.clone(), restored);
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                 } else {
-                    let old = self.listeners.remove(id).expect("checked present");
-                    let _ = self.drain_and_reap(old);
-                    let replacement = self.spawn_listener(desired, next_gen)?;
-                    self.listeners.insert(id.clone(), replacement);
-                    self.total_restarts = self.total_restarts.saturating_add(1);
-                    report.restarted += 1;
+                    let managed = self.spawn_listener(desired, next_gen)?;
+                    self.listeners.insert(id.clone(), managed);
+                    report.started += 1;
+                    mutated = true;
                 }
-            } else {
-                let managed = self.spawn_listener(desired, next_gen)?;
-                self.listeners.insert(id.clone(), managed);
-                report.started += 1;
             }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_result {
+            if mutated {
+                // Keep dispatch.json synchronized with whichever listeners are actually live.
+                let _ = self.publish_dispatch();
+            }
+            return Err(err);
         }
 
         self.current_spec = next_spec;
@@ -512,7 +599,9 @@ impl SupervisorRuntime {
         let drained = std::mem::take(&mut self.listeners);
         let total = drained.len();
 
-        // Trigger all stop files first so every listener drains in parallel!
+        // Trigger all stop files first so every listener drains in parallel under
+        // one shared shutdown deadline and accurate per-listener `drain_ms`.
+        let stop_started = Instant::now();
         let mut children: Vec<ManagedListener> = drained.into_values().collect();
         for child in &children {
             let _ = write_private_file_atomic(&child.stop_path, b"stop\n");
@@ -520,7 +609,7 @@ impl SupervisorRuntime {
         let mut pids = Vec::with_capacity(children.len());
         for managed in children.drain(..) {
             pids.push(managed.pid);
-            let _ = self.wait_drain_and_reap(managed, Instant::now());
+            let _ = self.wait_drain_and_reap(managed, stop_started);
         }
         let still_alive = pids
             .into_iter()
@@ -544,8 +633,9 @@ impl SupervisorRuntime {
         let dir = self.config.state_dir.join("listeners").join(listener_id);
         ensure_private_dir(&dir)
             .map_err(|e| format!("cannot prepare listener dir {}: {e}", dir.display()))?;
-        let catalog_path = dir.join("repositories.catalog");
-        // Unique per generation so a restarted listener never collides with a prior stop/reload file.
+        // Unique per generation so a blue-green replacement never overwrites the
+        // live listener's catalog, stop trigger, or reload trigger.
+        let catalog_path = dir.join(format!("gen-{generation}.catalog"));
         let stop_path = dir.join(format!("gen-{generation}.stop"));
         let reload_path = dir.join(format!("gen-{generation}.reload"));
         Ok((catalog_path, stop_path, reload_path))
@@ -646,15 +736,17 @@ impl SupervisorRuntime {
                     break;
                 }
             } else if let Ok(Some(status)) = child.try_wait() {
-                let mut err_lines = Vec::new();
-                while let Ok(line) = stderr_rx.try_recv() {
-                    err_lines.push(line);
-                }
+                // Join reader threads FIRST (child exited -> pipe write ends closed) so
+                // every final stderr diagnostic line is guaranteed flushed into stderr_rx.
                 if let Some(h) = stdout_thread {
                     let _ = h.join();
                 }
                 if let Some(h) = stderr_thread {
                     let _ = h.join();
+                }
+                let mut err_lines = Vec::new();
+                while let Ok(line) = stderr_rx.try_recv() {
+                    err_lines.push(line);
                 }
                 return Err(format!(
                     "listener {} exited early ({status}) before readiness: {}",
@@ -712,6 +804,7 @@ impl SupervisorRuntime {
         generation: u64,
         timeout: Duration,
     ) -> Result<(), String> {
+        let previous_catalog = render_catalog(&managed.plan).map_err(|e| e.to_string())?;
         let catalog_text = render_catalog(desired).map_err(|e| e.to_string())?;
         write_private_file_atomic(&managed.catalog_path, catalog_text.as_bytes()).map_err(|e| {
             format!(
@@ -725,12 +818,13 @@ impl SupervisorRuntime {
 
         managed.reload_seq = managed.reload_seq.saturating_add(1);
         let trigger_body = format!("reload-{generation}-{}\n", managed.reload_seq);
-        write_private_file_atomic(&managed.reload_path, trigger_body.as_bytes()).map_err(|e| {
-            format!(
+        if let Err(e) = write_private_file_atomic(&managed.reload_path, trigger_body.as_bytes()) {
+            let _ = write_private_file_atomic(&managed.catalog_path, previous_catalog.as_bytes());
+            return Err(format!(
                 "cannot write reload trigger {}: {e}",
                 managed.reload_path.display()
-            )
-        })?;
+            ));
+        }
         let _ = send_sighup(managed.pid);
 
         let started = Instant::now();
@@ -753,6 +847,11 @@ impl SupervisorRuntime {
                     return Ok(());
                 }
                 if line.contains("\"type\":\"catalog_reload_refused\"") {
+                    // Restore previous valid catalog on disk so on-disk state matches live listener.
+                    let _ = write_private_file_atomic(
+                        &managed.catalog_path,
+                        previous_catalog.as_bytes(),
+                    );
                     return Err(format!(
                         "listener {} refused live catalog reload: {line}",
                         managed.plan.listener_id
@@ -760,6 +859,7 @@ impl SupervisorRuntime {
                 }
             }
         }
+        let _ = write_private_file_atomic(&managed.catalog_path, previous_catalog.as_bytes());
         Err(format!(
             "listener {} timed out waiting for catalog_reloaded",
             managed.plan.listener_id
@@ -805,7 +905,9 @@ impl SupervisorRuntime {
             let _ = send_sigkill(managed.pid);
             let _ = managed.child.wait();
         }
-        // Drain any remaining stdout lines before joining.
+        // Join reader threads FIRST (child has exited, closing its pipe write ends)
+        // so final `smart_http_drained` stdout lines are never missed in a drain race.
+        managed.join_io_threads();
         while let Ok(line) = managed.stdout_rx.try_recv() {
             if let Some((accepted, completed, refused)) = parse_drained_line(&line) {
                 summary.accepted = accepted;
@@ -813,7 +915,7 @@ impl SupervisorRuntime {
                 summary.refused = refused;
             }
         }
-        managed.join_io_threads();
+        while managed.stderr_rx.try_recv().is_ok() {}
         summary.drain_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let mut rec = SupervisorLogRecord::info(

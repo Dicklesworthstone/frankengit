@@ -853,3 +853,100 @@ fn integration_two_concurrent_senders_distinct_keys_and_shared_key_reordering() 
         .shutdown()
         .unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn hardened_keyring_and_staging_refuse_hardlinks_symlinks_and_fifos_without_blocking() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("hardened-io");
+    let key_a = key_from_byte(0xE1);
+    let pub_hex = hex_32(key_a.verifying_key().as_bytes());
+    let key_body = format!(
+        "frankengit-plane-keys-v1 {} {}\nworker-a {pub_hex} {} {} revoke_agent_credential\n",
+        tenant(),
+        repo(),
+        NOW - 100,
+        NOW + 100,
+    );
+
+    // 1. Valid 0600 regular file accepted.
+    let good_key = scratch.path().join("good.keys");
+    fs::write(&good_key, &key_body).unwrap();
+    fs::set_permissions(&good_key, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(PlaneKeyRing::load_file(&good_key, tenant(), repo()).is_ok());
+
+    // 2. Hardlinked key file (nlink == 2) refused.
+    let hardlink_alias = scratch.path().join("alias.keys");
+    fs::hard_link(&good_key, &hardlink_alias).unwrap();
+    assert!(PlaneKeyRing::load_file(&good_key, tenant(), repo()).is_err());
+    fs::remove_file(&hardlink_alias).unwrap();
+    assert!(PlaneKeyRing::load_file(&good_key, tenant(), repo()).is_ok());
+
+    // 3. FIFO key file refused immediately without blocking.
+    let fifo_key = scratch.path().join("fifo.keys");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &fifo_key,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    assert!(PlaneKeyRing::load_file(&fifo_key, tenant(), repo()).is_err());
+
+    // 4. Staged directory containment via openat(O_NOFOLLOW | O_NONBLOCK):
+    //    nested real file accepted; symlinked parent, symlinked leaf, and FIFO refused!
+    let stage = scratch.path().join("stage");
+    let sub = stage.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let payload = b"nested-staged-bytes";
+    let real_file = sub.join("ok.bin");
+    fs::write(&real_file, payload).unwrap();
+    let ok_ref = StagedFileRef {
+        relative_path: "sub/ok.bin".to_owned(),
+        byte_length: payload.len() as u64,
+        sha256: sha256_digest(payload),
+    };
+    assert!(verify_staged_file(Some(&stage), &ok_ref).is_ok());
+
+    let outside = scratch.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("escape.bin"), payload).unwrap();
+    std::os::unix::fs::symlink(&outside, stage.join("linkdir")).unwrap();
+    let sym_dir_ref = StagedFileRef {
+        relative_path: "linkdir/escape.bin".to_owned(),
+        byte_length: payload.len() as u64,
+        sha256: sha256_digest(payload),
+    };
+    assert!(matches!(
+        verify_staged_file(Some(&stage), &sym_dir_ref),
+        Err(PlaneChannelRefusal::StagedFileMissing { .. })
+    ));
+
+    std::os::unix::fs::symlink(outside.join("escape.bin"), stage.join("linkfile.bin")).unwrap();
+    let sym_leaf_ref = StagedFileRef {
+        relative_path: "linkfile.bin".to_owned(),
+        byte_length: payload.len() as u64,
+        sha256: sha256_digest(payload),
+    };
+    assert!(matches!(
+        verify_staged_file(Some(&stage), &sym_leaf_ref),
+        Err(PlaneChannelRefusal::StagedFileMissing { .. })
+    ));
+
+    let fifo_stage = stage.join("pipe.bin");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &fifo_stage,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    let fifo_ref = StagedFileRef {
+        relative_path: "pipe.bin".to_owned(),
+        byte_length: 0,
+        sha256: sha256_digest(b""),
+    };
+    assert!(matches!(
+        verify_staged_file(Some(&stage), &fifo_ref),
+        Err(PlaneChannelRefusal::StagedFileMissing { .. })
+    ));
+}

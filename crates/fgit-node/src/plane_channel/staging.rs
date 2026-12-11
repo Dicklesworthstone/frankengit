@@ -95,42 +95,109 @@ pub fn verify_staged_file(
     }
 
     let rel = validate_relative_staged_path(&reference.relative_path)?;
-    let mut cursor = root.to_path_buf();
     let parts: Vec<_> = rel.components().collect();
-    for (idx, part) in parts.iter().enumerate() {
+    let mut cursor = root.to_path_buf();
+    for part in &parts {
         cursor.push(part);
-        let meta =
-            fs::symlink_metadata(&cursor).map_err(|_| PlaneChannelRefusal::StagedFileMissing {
-                detail: "referenced staged file does not exist under staging root".to_owned(),
-            })?;
-        if meta.file_type().is_symlink() {
-            return Err(PlaneChannelRefusal::StagedFileMissing {
-                detail: "symbolic links are refused inside plane staging root".to_owned(),
-            });
-        }
-        let is_last = idx + 1 == parts.len();
-        if is_last {
-            if !meta.is_file() {
-                return Err(PlaneChannelRefusal::StagedFileMissing {
-                    detail: "referenced staged path is not a regular file".to_owned(),
-                });
-            }
-            if meta.len() != reference.byte_length {
-                return Err(PlaneChannelRefusal::StagedLengthMismatch {
-                    declared: reference.byte_length,
-                    observed: meta.len(),
-                });
-            }
-        } else if !meta.is_dir() {
-            return Err(PlaneChannelRefusal::StagedFileMissing {
-                detail: "staged path parent is not a directory".to_owned(),
-            });
-        }
     }
 
-    let mut file = File::open(&cursor).map_err(|_| PlaneChannelRefusal::StagedFileMissing {
-        detail: "cannot open referenced staged file".to_owned(),
-    })?;
+    // Open descriptor-relative (`openat` + `O_NOFOLLOW | O_NONBLOCK`) on Unix so no
+    // concurrent symlink swap, directory replacement, or FIFO substitution can bypass
+    // containment between inspection and streaming reads.
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let mut dir_fd = rustix::fs::open(
+            root,
+            OFlags::RDONLY
+                | OFlags::CLOEXEC
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| PlaneChannelRefusal::StagedFileMissing {
+            detail: "configured staging root must be a regular non-symlink directory".to_owned(),
+        })?;
+
+        let last_idx = parts.len() - 1;
+        for part in &parts[..last_idx] {
+            let Component::Normal(seg) = part else {
+                return Err(PlaneChannelRefusal::StagedFileMissing {
+                    detail: "staged path contains non-normal component".to_owned(),
+                });
+            };
+            dir_fd = rustix::fs::openat(
+                &dir_fd,
+                *seg,
+                OFlags::RDONLY
+                    | OFlags::CLOEXEC
+                    | OFlags::DIRECTORY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|_| PlaneChannelRefusal::StagedFileMissing {
+                detail: "staged path parent missing, not a directory, or symbolic link".to_owned(),
+            })?;
+        }
+        let Component::Normal(file_seg) = parts[last_idx] else {
+            return Err(PlaneChannelRefusal::StagedFileMissing {
+                detail: "staged path leaf is not a normal component".to_owned(),
+            });
+        };
+        let leaf_fd = rustix::fs::openat(
+            &dir_fd,
+            file_seg,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| PlaneChannelRefusal::StagedFileMissing {
+            detail: "referenced staged file missing, unreadable, or symbolic link".to_owned(),
+        })?;
+        File::from(leaf_fd)
+    };
+
+    #[cfg(not(unix))]
+    let mut file = {
+        let mut walk = root.to_path_buf();
+        for (idx, part) in parts.iter().enumerate() {
+            walk.push(part);
+            let meta = fs::symlink_metadata(&walk).map_err(|_| {
+                PlaneChannelRefusal::StagedFileMissing {
+                    detail: "referenced staged file does not exist under staging root".to_owned(),
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PlaneChannelRefusal::StagedFileMissing {
+                    detail: "symbolic links are refused inside plane staging root".to_owned(),
+                });
+            }
+            let is_last = idx + 1 == parts.len();
+            if is_last {
+                if !meta.is_file() {
+                    return Err(PlaneChannelRefusal::StagedFileMissing {
+                        detail: "referenced staged path is not a regular file".to_owned(),
+                    });
+                }
+                if meta.len() != reference.byte_length {
+                    return Err(PlaneChannelRefusal::StagedLengthMismatch {
+                        declared: reference.byte_length,
+                        observed: meta.len(),
+                    });
+                }
+            } else if !meta.is_dir() {
+                return Err(PlaneChannelRefusal::StagedFileMissing {
+                    detail: "staged path parent is not a directory".to_owned(),
+                });
+            }
+        }
+        File::open(&walk).map_err(|_| PlaneChannelRefusal::StagedFileMissing {
+            detail: "cannot open referenced staged file".to_owned(),
+        })?
+    };
+
     let fd_meta = file
         .metadata()
         .map_err(|_| PlaneChannelRefusal::StagedFileMissing {

@@ -413,3 +413,164 @@ fn ndjson_log_and_serve_http_parsers_preserve_every_required_field() {
     let drain_line = "{\"type\":\"smart_http_drained\",\"schema_version\":1,\"accepted\":12,\"completed_transports\":11,\"refused_transports\":1}";
     assert_eq!(parse_drained_line(drain_line), Some((12, 11, 1)));
 }
+
+#[test]
+fn fresh_eyes_regressions_shard_collision_pool_merge_whitespace_creds_and_symlinks() {
+    // 1. Dedicated shard IDs never collide with an account literally named "<foo>-s1".
+    let mut accounts = BTreeMap::new();
+    let mut foo_repos = Vec::new();
+    for i in 0..65_u64 {
+        foo_repos.push(sample_repo("foo", &format!("r{i:02}"), 1_000 + i));
+    }
+    accounts.insert(
+        "foo".to_owned(),
+        AccountSpec {
+            account_id: "foo".to_owned(),
+            isolation: IsolationClass::Dedicated,
+            max_in_flight: 4,
+            preferred_port: 0,
+            limits: OsResourceLimits::default(),
+            repositories: foo_repos,
+        },
+    );
+    accounts.insert(
+        "foo-s1".to_owned(),
+        AccountSpec {
+            account_id: "foo-s1".to_owned(),
+            isolation: IsolationClass::Dedicated,
+            max_in_flight: 4,
+            preferred_port: 0,
+            limits: OsResourceLimits::default(),
+            repositories: vec![sample_repo("foo-s1", "only", 2_000)],
+        },
+    );
+    let shard_spec = SupervisorSpec {
+        max_routes_per_shared_listener: MAX_ROUTES_PER_LISTENER,
+        accounts,
+    };
+    let shard_plan = shard_spec.plan(OsResourceLimits::default()).unwrap();
+    assert_eq!(shard_plan.listeners.len(), 3);
+    assert!(shard_plan.listeners.contains_key("acct-foo"));
+    assert!(shard_plan.listeners.contains_key("shard-1-foo"));
+    assert!(shard_plan.listeners.contains_key("acct-foo-s1"));
+    assert_eq!(shard_plan.route_listener.len(), 66);
+
+    // 2. Shared pools honor max_in_flight < 4 AND merge OsResourceLimits across accounts.
+    let mut pool_accounts = BTreeMap::new();
+    pool_accounts.insert(
+        "pool-a".to_owned(),
+        AccountSpec {
+            account_id: "pool-a".to_owned(),
+            isolation: IsolationClass::SharedPool,
+            max_in_flight: 2,
+            preferred_port: 0,
+            limits: OsResourceLimits {
+                memory_bytes: Some(256 * 1024 * 1024),
+                max_open_files: Some(512),
+                max_processes: None,
+            },
+            repositories: vec![sample_repo("pool-a", "one", 3_001)],
+        },
+    );
+    pool_accounts.insert(
+        "pool-b".to_owned(),
+        AccountSpec {
+            account_id: "pool-b".to_owned(),
+            isolation: IsolationClass::SharedPool,
+            max_in_flight: 1,
+            preferred_port: 0,
+            limits: OsResourceLimits {
+                memory_bytes: Some(512 * 1024 * 1024),
+                max_open_files: Some(256),
+                max_processes: Some(64),
+            },
+            repositories: vec![sample_repo("pool-b", "two", 3_002)],
+        },
+    );
+    let pool_spec = SupervisorSpec {
+        max_routes_per_shared_listener: MAX_ROUTES_PER_LISTENER,
+        accounts: pool_accounts,
+    };
+    let pool_plan = pool_spec.plan(OsResourceLimits::default()).unwrap();
+    let pool0 = &pool_plan.listeners["pool-0"];
+    assert_eq!(pool0.max_in_flight, 2);
+    assert_eq!(pool0.limits.memory_bytes, Some(512 * 1024 * 1024));
+    assert_eq!(pool0.limits.max_open_files, Some(512));
+    assert_eq!(pool0.limits.max_processes, Some(64));
+
+    // 3. Paths containing whitespace are rejected by validate() and render_catalog().
+    let mut bad_ws_repo = sample_repo("acme", "app", 4_001);
+    bad_ws_repo.storage_root = PathBuf::from("/srv/fgit/has space/storage");
+    let bad_ws_spec = SupervisorSpec {
+        max_routes_per_shared_listener: MAX_ROUTES_PER_LISTENER,
+        accounts: BTreeMap::from([(
+            "acme".to_owned(),
+            AccountSpec {
+                account_id: "acme".to_owned(),
+                isolation: IsolationClass::Dedicated,
+                max_in_flight: 2,
+                preferred_port: 0,
+                limits: OsResourceLimits::default(),
+                repositories: vec![bad_ws_repo],
+            },
+        )]),
+    };
+    assert!(matches!(
+        bad_ws_spec.validate(),
+        Err(PlacementRefusal::InvalidSpec { .. })
+    ));
+
+    // 4. render_credentials_v1 rejects duplicate token hashes and > 256 grants.
+    let tenant = TenantId::from_bytes(id_bytes(11));
+    let repo = RepositoryId::from_bytes(id_bytes(12));
+    let inc = RepositoryIncarnationId::from_bytes(id_bytes(13));
+    let h1: String = sha256_digest(b"tok-1")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dup_row = CredentialGrantRow {
+        token_sha256_hex: h1,
+        principal_id: PrincipalId::from_bytes(id_bytes(14)),
+        scopes: "read".to_owned(),
+    };
+    assert!(matches!(
+        render_credentials_v1(tenant, repo, inc, &[dup_row.clone(), dup_row]),
+        Err(PlacementRefusal::InvalidSpec { .. })
+    ));
+    let too_many: Vec<CredentialGrantRow> = (0..257_u32)
+        .map(|n| CredentialGrantRow {
+            token_sha256_hex: sha256_digest(&n.to_be_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            principal_id: PrincipalId::from_bytes(id_bytes(15)),
+            scopes: "read".to_owned(),
+        })
+        .collect();
+    assert!(matches!(
+        render_credentials_v1(tenant, repo, inc, &too_many),
+        Err(PlacementRefusal::CapacityExceeded { .. })
+    ));
+
+    // 5. rebuild_spec_from_roots refuses symlinked storage roots.
+    #[cfg(unix)]
+    {
+        let scratch = ScratchDir::new("rebuild-symlink");
+        let real_storage = scratch.path().join("outside");
+        ensure_private_dir(&real_storage).unwrap();
+        let repo_dir = scratch.path().join("acme").join("linked");
+        ensure_private_dir(&repo_dir).unwrap();
+        std::os::unix::fs::symlink(&real_storage, repo_dir.join("storage")).unwrap();
+        let creds = render_credentials_v1(tenant, repo, inc, &[]).unwrap();
+        write_private_file_atomic(&repo_dir.join("credentials"), creds.as_bytes()).unwrap();
+        assert!(matches!(
+            rebuild_spec_from_roots(
+                scratch.path(),
+                IsolationClass::Dedicated,
+                HttpRepositoryServices::default(),
+                2,
+            ),
+            Err(PlacementRefusal::CanonicalDiscoveryFailed { .. })
+        ));
+    }
+}

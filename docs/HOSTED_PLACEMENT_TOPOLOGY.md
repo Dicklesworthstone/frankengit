@@ -31,13 +31,13 @@ listener restarts.
 
 - **Dedicated accounts (`isolation = dedicated`):** Each dedicated account owns
   isolated `fg serve-http` listener process(es) (`acct-<account>`, automatically
-  sharded at `MAX_HTTP_REPOSITORY_ROUTES = 64` routes per listener). Noisy
-  traffic on one dedicated account saturates only its own `--max-in-flight`
-  slots and OS resource ceilings.
+  sharded as `shard-<n>-<account>` at `MAX_HTTP_REPOSITORY_ROUTES = 64` routes per
+  listener). Noisy traffic on one dedicated account saturates only its own
+  `--max-in-flight` slots and OS resource ceilings.
 - **Shared-pool accounts (`isolation = shared`):** Small accounts are
   deterministically bin-packed into `pool-<n>` listeners up to
   `shared_max_routes` (`1..=64`).
-- **Atomic private operator files:** Catalogs (`repositories.catalog`),
+- **Atomic private operator files:** Per-generation catalogs (`gen-<generation>.catalog`),
   credentials (`fg supervise write-credentials`), and `dispatch.json` are
   written to unique sibling temp files with mode `0600` (`O_EXCL`), `fsync`ed,
   and atomically `rename()`d into place; symlinks and non-private parents are

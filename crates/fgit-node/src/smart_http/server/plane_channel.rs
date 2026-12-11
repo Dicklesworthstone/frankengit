@@ -15,12 +15,13 @@ use fgit_wire::smart_http::{
     BodyDecoder, BodyFraming, HttpError, HttpLimits, HttpVersion, head::Envelope,
 };
 
+use super::super::drive_request_while;
 use super::{Profile, Status};
-use crate::OneNode;
 use crate::plane_channel::{
     MAX_SIGNED_FRAME_BYTES, PLANE_CHANNEL_RESPONSE_SCHEMA, PlaneAuditEnvelope, PlaneChannelRefusal,
-    PlaneKeyRing, emit_plane_audit_log, hex_32, json_quote, now_epoch_seconds,
+    PlaneKeyRing, emit_plane_audit_log, hex_32, json_quote, now_epoch_seconds, verify_signed_frame,
 };
+use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, OneNode};
 
 const ROUTE_SUFFIX: &[u8] = b"/api/v1/plane/intent";
 
@@ -151,6 +152,17 @@ pub(super) fn serve(
         }
     };
 
+    // Authenticate Ed25519 signature, validity window, intent capability, staged file,
+    // and body framing BEFORE booting `OneNode` so unauthenticated or invalid requests
+    // never pay node startup or runtime allocation cost.
+    let verified =
+        match verify_signed_frame(&raw_frame, &keyring, plane_cfg.staging_root.as_deref(), now) {
+            Ok(verified) => verified,
+            Err(refusal) => {
+                return finish_refusal(writer, envelope.version, &audit, &refusal, started);
+            }
+        };
+
     let mut node = match OneNode::open_existing(profile.config.clone()) {
         Ok(node) => node,
         Err(err) => {
@@ -168,15 +180,17 @@ pub(super) fn serve(
         return finish_refusal(writer, envelope.version, &audit, &refusal, started);
     }
 
+    let deadline = GitDaemonSessionDeadline::new(
+        node.git_daemon_session_timeout,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
     let request_ctx = node.request_context();
-    let result = node.runtime().block_on(node.admit_plane_frame_in(
+    let result = drive_request_while(
+        &node,
         &request_ctx,
-        &raw_frame,
-        &keyring,
-        plane_cfg.staging_root.as_deref(),
-        now,
-        AdmissionLimits::default(),
-    ));
+        node.admit_verified_plane_message_in(&request_ctx, verified, AdmissionLimits::default()),
+        &mut || !deadline.expired(),
+    );
     let cleanup = node.shutdown();
 
     match result {
@@ -233,11 +247,20 @@ fn finish_refusal(
 ) -> Result<(), Status> {
     let cause = refusal.cause_code();
     emit_plane_audit_log(BUILD_SHA, audit, "refused", Some(cause), started);
+    // Never disclose internal host filesystem paths or authority internals in HTTP JSON
+    // responses for `Unavailable`; log details only to operator stderr.
+    let public_error = match refusal {
+        PlaneChannelRefusal::Unavailable { detail } => {
+            eprintln!("plane channel unavailable: {detail}");
+            "plane channel unavailable".to_owned()
+        }
+        other => other.to_string(),
+    };
     let body = format!(
         "{{\"schema\":{},\"outcome\":\"refused\",\"refusal_cause\":{},\"error\":{}}}",
         json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
         json_quote(cause),
-        json_quote(&refusal.to_string()),
+        json_quote(&public_error),
     );
     let (code, line) = status_line_for(refusal.http_status_code());
     write_json_response(writer, version, code, line, &body).map_err(|_| Status::Unavailable)?;

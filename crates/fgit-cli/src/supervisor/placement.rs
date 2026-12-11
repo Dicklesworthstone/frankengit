@@ -124,6 +124,31 @@ impl OsResourceLimits {
             },
         }
     }
+
+    /// Merge effective limits across multiple accounts sharing one pooled listener:
+    /// when both accounts specify a bound, take the larger ceiling so neither account
+    /// starves the other; when only one specifies a bound, preserve that bound.
+    #[must_use]
+    pub const fn merge_for_shared_pool(self, other: Self) -> Self {
+        const fn merge_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(x), Some(y)) => {
+                    if x >= y {
+                        Some(x)
+                    } else {
+                        Some(y)
+                    }
+                }
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+        Self {
+            memory_bytes: merge_opt(self.memory_bytes, other.memory_bytes),
+            max_open_files: merge_opt(self.max_open_files, other.max_open_files),
+            max_processes: merge_opt(self.max_processes, other.max_processes),
+        }
+    }
 }
 
 /// One repository route belonging to an account.
@@ -435,13 +460,23 @@ fn validate_absolute_path(raw: &str, label: &str) -> Result<PathBuf, PlacementRe
     if raw.is_empty()
         || raw.len() > 4096
         || !Path::new(raw).is_absolute()
-        || raw.as_bytes().contains(&0)
+        || raw.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
     {
         return Err(PlacementRefusal::InvalidSpec {
-            detail: format!("{label} must be an absolute non-NUL path <= 4096 bytes"),
+            detail: format!(
+                "{label} must be an absolute path <= 4096 bytes with no NUL or whitespace"
+            ),
         });
     }
     Ok(PathBuf::from(raw))
+}
+
+fn validate_path_buf(path: &Path, label: &str) -> Result<(), PlacementRefusal> {
+    let text = path.to_str().ok_or_else(|| PlacementRefusal::InvalidSpec {
+        detail: format!("{label} must be valid UTF-8"),
+    })?;
+    let _ = validate_absolute_path(text, label)?;
+    Ok(())
 }
 
 fn parse_optional_u64(raw: &str, field: &str) -> Result<Option<u64>, PlacementRefusal> {
@@ -760,6 +795,11 @@ impl SupervisorSpec {
             }
             for repo in &account.repositories {
                 validate_route_for_account(&account.account_id, &repo.route)?;
+                validate_path_buf(&repo.storage_root, "storage_root")?;
+                validate_path_buf(&repo.credentials_file, "credentials_file")?;
+                if let Some(lfs_root) = &repo.required_lfs_root {
+                    validate_path_buf(lfs_root, "required_lfs_root")?;
+                }
                 if !seen_routes.insert(repo.route.clone()) {
                     return Err(PlacementRefusal::DuplicateRoute {
                         route: repo.route.clone(),
@@ -856,10 +896,12 @@ impl SupervisorSpec {
             repos.sort_by(|a, b| a.route.cmp(&b.route));
             let effective_limits = account.limits.overlay_onto(default_limits);
             for (shard_idx, chunk) in repos.chunks(MAX_ROUTES_PER_LISTENER).enumerate() {
+                // Disjoint prefix `shard-<n>-<account>` guarantees sharded dedicated
+                // listeners can never collide with an account literally named `<foo>-s1`.
                 let listener_id = if shard_idx == 0 {
                     format!("acct-{}", account.account_id)
                 } else {
-                    format!("acct-{}-s{shard_idx}", account.account_id)
+                    format!("shard-{shard_idx}-{}", account.account_id)
                 };
                 let requested_port = if shard_idx == 0 {
                     account.preferred_port
@@ -875,10 +917,10 @@ impl SupervisorSpec {
                     .entry(account.account_id.clone())
                     .or_default()
                     .push(listener_id.clone());
-                listeners.insert(
+                let prev = listeners.insert(
                     listener_id.clone(),
                     ListenerPlan {
-                        listener_id,
+                        listener_id: listener_id.clone(),
                         isolation: IsolationClass::Dedicated,
                         accounts: vec![account.account_id.clone()],
                         requested_port,
@@ -888,6 +930,11 @@ impl SupervisorSpec {
                         listener_services,
                     },
                 );
+                if prev.is_some() {
+                    return Err(PlacementRefusal::InvalidSpec {
+                        detail: format!("duplicate listener identifier {listener_id:?}"),
+                    });
+                }
             }
         }
 
@@ -896,7 +943,7 @@ impl SupervisorSpec {
             accounts: BTreeSet<String>,
             routes: Vec<RepositoryRouteSpec>,
             max_in_flight: u16,
-            limits: OsResourceLimits,
+            limits: Option<OsResourceLimits>,
             services: HttpRepositoryServices,
             requested_port: u16,
         }
@@ -920,8 +967,8 @@ impl SupervisorSpec {
                     pools.push(PoolAcc {
                         accounts: BTreeSet::new(),
                         routes: Vec::new(),
-                        max_in_flight: DEFAULT_LISTENER_IN_FLIGHT,
-                        limits: effective_limits,
+                        max_in_flight: 0,
+                        limits: None,
                         services: HttpRepositoryServices::default(),
                         requested_port: 0,
                     });
@@ -929,6 +976,10 @@ impl SupervisorSpec {
                 };
                 pool.accounts.insert(account.account_id.clone());
                 pool.max_in_flight = pool.max_in_flight.max(account.max_in_flight);
+                pool.limits = Some(match pool.limits {
+                    None => effective_limits,
+                    Some(existing) => existing.merge_for_shared_pool(effective_limits),
+                });
                 if pool.requested_port == 0 && account.preferred_port != 0 {
                     pool.requested_port = account.preferred_port;
                 }
@@ -951,19 +1002,24 @@ impl SupervisorSpec {
                     .or_default()
                     .push(listener_id.clone());
             }
-            listeners.insert(
+            let prev = listeners.insert(
                 listener_id.clone(),
                 ListenerPlan {
-                    listener_id,
+                    listener_id: listener_id.clone(),
                     isolation: IsolationClass::SharedPool,
                     accounts: pool.accounts.into_iter().collect(),
                     requested_port: pool.requested_port,
-                    max_in_flight: pool.max_in_flight,
-                    limits: pool.limits,
+                    max_in_flight: pool.max_in_flight.max(1),
+                    limits: pool.limits.unwrap_or(default_limits),
                     routes: pool.routes,
                     listener_services: pool.services,
                 },
             );
+            if prev.is_some() {
+                return Err(PlacementRefusal::InvalidSpec {
+                    detail: format!("duplicate listener identifier {listener_id:?}"),
+                });
+            }
         }
 
         Ok(PlacementPlan {
@@ -981,36 +1037,65 @@ fn normalized_root(path: &Path) -> PathBuf {
 /// Whole-host recovery helper: rebuild a placement specification purely from
 /// canonical FrankenGit repositories on disk without trusting any stale placement file.
 ///
-/// Expected directory layout under `accounts_root`:
+/// Expected directory layout under `accounts_root` (no symlinks permitted):
 ///   `<accounts_root>/<account_id>/<repo_slug>/` containing:
-///   - `canonical.meta` (`tenant_hex repo_hex`) OR sibling `credentials` file whose header
-///     is `frankengit-http-credentials-v1 <tenant_hex> <repo_hex> <incarnation_hex>`
 ///   - `storage/` (the canonical FrankenGit storage root authenticated via `OneNode::open_existing`)
-///   - `credentials` (mode `0600` credentials file)
+///   - `credentials` (mode `0600` regular file `<= 64 KiB` whose header identifies `tenant_id` and `repository_id`)
 ///
-/// The incarnation is ALWAYS read from canonical authority (`OneNode::doctor(None)`),
-/// never trusted from a text hint.
+/// The incarnation is ALWAYS read from canonical authority (`OneNode::open_existing`),
+/// never trusted from the credentials file header.
 pub fn rebuild_spec_from_roots(
     accounts_root: &Path,
     default_isolation: IsolationClass,
     default_services: HttpRepositoryServices,
     max_in_flight: u16,
 ) -> Result<SupervisorSpec, PlacementRefusal> {
+    let root_meta = fs::symlink_metadata(accounts_root).map_err(|e| {
+        PlacementRefusal::CanonicalDiscoveryFailed {
+            path: accounts_root.to_path_buf(),
+            detail: format!("cannot inspect accounts root: {e}"),
+        }
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+            path: accounts_root.to_path_buf(),
+            detail: "accounts root must be a real non-symlink directory".to_owned(),
+        });
+    }
     let canonical_base = fs::canonicalize(accounts_root).map_err(|e| {
         PlacementRefusal::CanonicalDiscoveryFailed {
             path: accounts_root.to_path_buf(),
             detail: format!("cannot open accounts root: {e}"),
         }
     })?;
-    let mut account_entries: Vec<PathBuf> = fs::read_dir(&canonical_base)
-        .map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+    let mut account_entries = Vec::new();
+    for entry in
+        fs::read_dir(&canonical_base).map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
             path: canonical_base.clone(),
             detail: format!("cannot read accounts root: {e}"),
         })?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    {
+        let entry = entry.map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+            path: canonical_base.clone(),
+            detail: format!("cannot inspect accounts root entry: {e}"),
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            PlacementRefusal::CanonicalDiscoveryFailed {
+                path: path.clone(),
+                detail: format!("cannot inspect account path: {e}"),
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+                path,
+                detail: "symbolic links are refused inside accounts root".to_owned(),
+            });
+        }
+        if meta.is_dir() {
+            account_entries.push(path);
+        }
+    }
     account_entries.sort();
 
     let mut accounts = BTreeMap::new();
@@ -1021,15 +1106,34 @@ pub fn rebuild_spec_from_roots(
         if !is_valid_slug(acct_name) {
             continue;
         }
-        let mut repo_entries: Vec<PathBuf> = fs::read_dir(&acct_dir)
-            .map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+        let mut repo_entries = Vec::new();
+        for entry in
+            fs::read_dir(&acct_dir).map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
                 path: acct_dir.clone(),
                 detail: format!("cannot read account dir: {e}"),
             })?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
+        {
+            let entry = entry.map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+                path: acct_dir.clone(),
+                detail: format!("cannot inspect account dir entry: {e}"),
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                PlacementRefusal::CanonicalDiscoveryFailed {
+                    path: path.clone(),
+                    detail: format!("cannot inspect repo path: {e}"),
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+                    path,
+                    detail: "symbolic links are refused inside account directory".to_owned(),
+                });
+            }
+            if meta.is_dir() {
+                repo_entries.push(path);
+            }
+        }
         repo_entries.sort();
 
         let mut repos = Vec::new();
@@ -1042,7 +1146,25 @@ pub fn rebuild_spec_from_roots(
             }
             let storage_root = repo_dir.join("storage");
             let credentials_file = repo_dir.join("credentials");
-            if !storage_root.is_dir() || !credentials_file.is_file() {
+            let Ok(storage_meta) = fs::symlink_metadata(&storage_root) else {
+                continue;
+            };
+            let Ok(creds_meta) = fs::symlink_metadata(&credentials_file) else {
+                continue;
+            };
+            if storage_meta.file_type().is_symlink() {
+                return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+                    path: storage_root,
+                    detail: "storage root must not be a symbolic link".to_owned(),
+                });
+            }
+            if creds_meta.file_type().is_symlink() {
+                return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+                    path: credentials_file,
+                    detail: "credentials file must not be a symbolic link".to_owned(),
+                });
+            }
+            if !storage_meta.is_dir() || !creds_meta.is_file() {
                 continue;
             }
             let (tenant_id, repository_id) =
@@ -1099,13 +1221,57 @@ pub fn rebuild_spec_from_roots(
     Ok(spec)
 }
 
+const MAX_DISCOVERY_CREDENTIALS_BYTES: usize = 64 * 1024;
+
 fn read_repo_ids_from_credentials_header(
     creds_path: &Path,
 ) -> Result<(TenantId, RepositoryId), PlacementRefusal> {
-    let raw =
-        fs::read_to_string(creds_path).map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+    use std::io::Read as _;
+
+    let meta = fs::symlink_metadata(creds_path).map_err(|e| {
+        PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: format!("cannot inspect credentials file: {e}"),
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: "credentials file must be a regular non-symlink file".to_owned(),
+        });
+    }
+    if meta.len() > MAX_DISCOVERY_CREDENTIALS_BYTES as u64 {
+        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: format!(
+                "credentials file exceeds {MAX_DISCOVERY_CREDENTIALS_BYTES} byte limit"
+            ),
+        });
+    }
+    let file =
+        fs::File::open(creds_path).map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: format!("cannot open credentials file: {e}"),
+        })?;
+    let mut buf = Vec::new();
+    file.take((MAX_DISCOVERY_CREDENTIALS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| PlacementRefusal::CanonicalDiscoveryFailed {
             path: creds_path.to_path_buf(),
             detail: format!("cannot read credentials header: {e}"),
+        })?;
+    if buf.len() > MAX_DISCOVERY_CREDENTIALS_BYTES {
+        return Err(PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: format!(
+                "credentials file exceeds {MAX_DISCOVERY_CREDENTIALS_BYTES} byte limit"
+            ),
+        });
+    }
+    let raw =
+        std::str::from_utf8(&buf).map_err(|_| PlacementRefusal::CanonicalDiscoveryFailed {
+            path: creds_path.to_path_buf(),
+            detail: "credentials file is not valid UTF-8".to_owned(),
         })?;
     for line in raw.lines() {
         let trimmed = line.trim();

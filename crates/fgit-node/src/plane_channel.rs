@@ -977,6 +977,19 @@ impl OneNode {
         .await
     }
 
+    /// Atomically admit a pre-verified signed plane message into canonical
+    /// authority state (used by HTTP ingress after verifying Ed25519 signature,
+    /// window, capability, and staged file before booting `OneNode`).
+    pub async fn admit_verified_plane_message_in(
+        &self,
+        request: &NodeRequestContext,
+        verified: VerifiedPlaneMessage,
+        limits: AdmissionLimits,
+    ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal> {
+        self.admit_verified_plane_message_with_hook_in(request, verified, limits, &|| Ok(()))
+            .await
+    }
+
     pub(crate) async fn admit_plane_frame_with_hook_in<F>(
         &self,
         request: &NodeRequestContext,
@@ -991,7 +1004,20 @@ impl OneNode {
         F: Fn() -> Result<(), ()> + Sync,
     {
         let verified = verify_signed_frame(raw_frame, keyring, staging_root, now_epoch_secs)?;
+        self.admit_verified_plane_message_with_hook_in(request, verified, limits, before_publish)
+            .await
+    }
 
+    async fn admit_verified_plane_message_with_hook_in<F>(
+        &self,
+        request: &NodeRequestContext,
+        verified: VerifiedPlaneMessage,
+        limits: AdmissionLimits,
+        before_publish: &F,
+    ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal>
+    where
+        F: Fn() -> Result<(), ()> + Sync,
+    {
         // Check current high-water mark first so a replayed/reordered message always
         // reports `replayed` / `reordered` rather than stale-intent refusal.
         if let Some(hw) = self
