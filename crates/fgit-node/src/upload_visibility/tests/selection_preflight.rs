@@ -823,7 +823,7 @@ fn default_pack_limits_allow_over_one_million_edges_within_default_upload_graph_
                 kind: ObjectType::Blob,
                 commit_time: None,
                 size: 8,
-                edges: Vec::new(),
+                edges: Vec::new().into(),
             },
         );
         blob_edges.push((id, ObjectType::Blob));
@@ -841,7 +841,7 @@ fn default_pack_limits_allow_over_one_million_edges_within_default_upload_graph_
                 kind: ObjectType::Tree,
                 commit_time: None,
                 size: 64,
-                edges: blob_edges.clone(),
+                edges: blob_edges.clone().into(),
             },
         );
         let mut commit_edges = vec![(tree_id, ObjectType::Tree)];
@@ -859,7 +859,7 @@ fn default_pack_limits_allow_over_one_million_edges_within_default_upload_graph_
                 kind: ObjectType::Commit,
                 commit_time: Some(i64::from(index)),
                 size: 128,
-                edges: commit_edges,
+                edges: commit_edges.into(),
             },
         );
         previous_commit = Some(commit_id);

@@ -225,7 +225,7 @@ mod tests {
                 FilterObject {
                     kind,
                     size: 10,
-                    edges,
+                    edges: edges.into(),
                     commit_time: time,
                 },
             );

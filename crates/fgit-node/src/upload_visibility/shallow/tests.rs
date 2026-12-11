@@ -25,7 +25,7 @@ impl Graph {
                 commit_time: None,
                 kind,
                 size: 4,
-                edges,
+                edges: edges.into(),
             },
         );
         id

@@ -40,7 +40,7 @@ pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-truste
   [--reload-file <absent-path>]
   [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>]
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
-  [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup]
+  [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
 
@@ -144,6 +144,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                 | "--enable-ref-in-want"
                 | "--enable-object-info"
                 | "--no-upload-visibility-warmup"
+                | "--no-persistent-upload-visibility"
         );
         if !boolean
             && !matches!(

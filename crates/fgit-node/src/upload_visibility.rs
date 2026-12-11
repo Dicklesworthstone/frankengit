@@ -17,26 +17,28 @@ use super::{
 };
 #[cfg(test)]
 use super::{
-    AdmissionContext, AdmissionLimits, AdmissionSnapshot, AtomicBool, Capabilities,
-    Duration, FsqliteCx, GitDaemonSessionOutcome, GitDaemonSessionTimeout,
-    GitDaemonSessionWorkScaling, GitObjectKind, IdempotencyKey, LoopbackReceiveSession, NodeConfig,
-    NodeSmartHttpRefusal, Ordering, PackPlanner, PackWriteProfile, PackWriter, Packet, PathBuf,
-    PrincipalId, ReceiveContext, ReceiveLimits, RefName, RefVisibility, RepositoryId,
-    SegmentLimits, Shutdown, SignedPushProfile, SourceImportOrigin, SourceImportReceipt,
-    SourceRefUpdate, TcpListener, TcpStream, TenantId, UploadPackVersion, V2UploadPack,
-    ValidatedClosure, VerifiedFabricBlobReader, crypto_object_kind, encode_packets, git_object_id,
+    AdmissionContext, AdmissionLimits, AdmissionSnapshot, AtomicBool, Capabilities, Duration,
+    FsqliteCx, GitDaemonSessionOutcome, GitDaemonSessionTimeout, GitDaemonSessionWorkScaling,
+    GitObjectKind, IdempotencyKey, LoopbackReceiveSession, NodeConfig, NodeSmartHttpRefusal,
+    Ordering, PackPlanner, PackWriteProfile, PackWriter, Packet, PathBuf, PrincipalId,
+    ReceiveContext, ReceiveLimits, RefName, RefVisibility, RepositoryId, SegmentLimits, Shutdown,
+    SignedPushProfile, SourceImportOrigin, SourceImportReceipt, SourceRefUpdate, TcpListener,
+    TcpStream, TenantId, UploadPackVersion, V2UploadPack, ValidatedClosure,
+    VerifiedFabricBlobReader, crypto_object_kind, encode_packets, git_object_id,
     permitted_object_closure_root, validate_source_import,
 };
 #[cfg(test)]
 use super::{CanonicalBlobReader, PackPayloadSource, selected_pack_ids_and_held};
 use fgit_pack::basename_path_hash;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 pub(crate) mod object_info;
 mod partial_clone;
 pub use partial_clone::unserved_filter_name;
+mod persistence;
 pub mod shallow;
 pub mod tags;
 pub(crate) mod warmup;
@@ -70,6 +72,26 @@ pub struct VisibleProjectionCacheStats {
     pub single_flight_waits: u64,
 }
 
+/// Persistence and incremental-maintenance counters for
+/// [`VisibleProjectionCache`] (frankengit-ij46).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisibleProjectionPersistenceStats {
+    /// Cold-cache loads satisfied directly from a verified on-disk derived
+    /// projection file at the exact requested basis and limits.
+    pub persisted_hits: u64,
+    /// Cold-cache loads that hydrated an earlier verified on-disk derived
+    /// projection file to seed an incremental or seeded walk after a push.
+    pub persisted_seeds: u64,
+    /// Verified projections written atomically to the derived-index file.
+    pub persisted_writes: u64,
+    /// Head advances completed via the O(|delta|) fast incremental update
+    /// without re-walking unchanged history edges.
+    pub incremental_deltas: u64,
+    /// Projections computed via a full (unseeded or seeded) graph walk.
+    pub full_walks: u64,
+}
+
+#[cfg(test)]
 type WalkHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug)]
@@ -125,6 +147,7 @@ impl InFlightGuard<'_> {
         if is_warmup {
             self.cache.warmed.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
         {
             let mut state = self
                 .slot
@@ -133,8 +156,8 @@ impl InFlightGuard<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
             *state = InFlightState::Published(projection);
         }
+        drop(in_flight);
         self.slot.ready.notify_all();
-        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
         self.finished = true;
     }
 }
@@ -149,6 +172,7 @@ impl Drop for InFlightGuard<'_> {
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
         {
             let mut state = self
                 .slot
@@ -157,8 +181,8 @@ impl Drop for InFlightGuard<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
             *state = InFlightState::Failed;
         }
+        drop(in_flight);
         self.slot.ready.notify_all();
-        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
     }
 }
 
@@ -190,7 +214,13 @@ pub struct VisibleProjectionCache {
     computed: AtomicU64,
     warmed: AtomicU64,
     single_flight_waits: AtomicU64,
+    persisted_hits: AtomicU64,
+    persisted_seeds: AtomicU64,
+    persisted_writes: AtomicU64,
+    incremental_deltas: AtomicU64,
+    full_walks: AtomicU64,
     head_change_epoch: AtomicU64,
+    #[cfg(test)]
     walk_hook: RwLock<Option<WalkHook>>,
 }
 
@@ -199,6 +229,7 @@ impl std::fmt::Debug for VisibleProjectionCache {
         formatter
             .debug_struct("VisibleProjectionCache")
             .field("stats", &self.detailed_stats())
+            .field("persistence_stats", &self.persistence_stats())
             .field("head_change_epoch", &self.head_change_epoch())
             .finish_non_exhaustive()
     }
@@ -222,6 +253,46 @@ impl VisibleProjectionCache {
             warmed: self.warmed.load(AtomicOrdering::Relaxed),
             single_flight_waits: self.single_flight_waits.load(AtomicOrdering::Relaxed),
         }
+    }
+
+    /// Detailed persistence and incremental-update counters (frankengit-ij46).
+    pub fn persistence_stats(&self) -> VisibleProjectionPersistenceStats {
+        VisibleProjectionPersistenceStats {
+            persisted_hits: self.persisted_hits.load(AtomicOrdering::Relaxed),
+            persisted_seeds: self.persisted_seeds.load(AtomicOrdering::Relaxed),
+            persisted_writes: self.persisted_writes.load(AtomicOrdering::Relaxed),
+            incremental_deltas: self.incremental_deltas.load(AtomicOrdering::Relaxed),
+            full_walks: self.full_walks.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    fn record_persisted_hit(&self) {
+        self.persisted_hits.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_persisted_seed(&self) {
+        self.persisted_seeds.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_persisted_write(&self) {
+        self.persisted_writes.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_incremental_delta(&self) {
+        self.incremental_deltas
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn record_full_walk(&self) {
+        self.full_walks.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn is_current_generation(&self, generation: HeadGeneration) -> bool {
+        self.entry
+            .read()
+            .ok()
+            .and_then(|entry| entry.as_ref().and_then(|current| current.generation()))
+            .is_none_or(|current| current <= generation)
     }
 
     /// Notify background warm-up owners sharing this cache that the repository
@@ -256,6 +327,7 @@ impl VisibleProjectionCache {
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
+    #[cfg(test)]
     fn walk_hook(&self) -> Option<WalkHook> {
         self.walk_hook
             .read()
@@ -393,6 +465,7 @@ struct VisibleProjection {
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
     objects: Arc<BTreeMap<GitOid, partial_clone::FilterObject>>,
     facts: Arc<BTreeMap<GitOid, WalkFacts>>,
+    totals: WalkTotals,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -437,6 +510,7 @@ impl VisibleProjection {
             objects,
             path_hashes,
             facts,
+            totals,
         } = graph;
         Self {
             key: key.map(StoredKey::from_projection_key),
@@ -445,6 +519,7 @@ impl VisibleProjection {
             path_hashes: Arc::new(path_hashes),
             objects: Arc::new(objects),
             facts: Arc::new(facts),
+            totals,
         }
     }
 
@@ -476,7 +551,9 @@ impl VisibleProjection {
 /// stored envelope. A blob body is verified when a pack selects it, never
 /// disclosed unverified. The aggregate read budget therefore counts commit,
 /// tree and tag bytes; packs charge blob bytes (frankengit-8xyq).
-/// The derived set is not an RCR root and is deliberately not persisted.
+/// The derived set is not an RCR root; when persisted as a disposable derived
+/// index (frankengit-ij46), it never decides disclosure on its own and is
+/// rebuilt from canonical authority whenever missing, corrupt, or stale.
 pub struct VisibleUploadPack {
     basis: PublicationBasis,
     closure: Arc<PermittedObjectClosure>,
@@ -698,11 +775,13 @@ impl<F: FnMut() -> bool> PermittedClosureTraversalSource for PreparedGraphSelect
     }
 }
 
+#[cfg(test)]
 struct HookedVisibilitySource<'a, S> {
     inner: &'a S,
     hook: Option<&'a WalkHook>,
 }
 
+#[cfg(test)]
 impl<S: VisibilitySource> VisibilitySource for HookedVisibilitySource<'_, S> {
     fn advise_pending(&self, pending: &mut BTreeMap<GitOid, bool>) {
         self.inner.advise_pending(pending);
@@ -864,12 +943,6 @@ impl OneNode {
         NodeGitDaemonServeRefusal,
     > {
         deadline.check(DISCLOSURE_OPERATION)?;
-        if !peer_alive() {
-            return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
-                PackError::DeadlineExceeded,
-            ))
-            .into());
-        }
         let repository = AdmissionUploadPackRepository::from_snapshot(
             materialized.snapshot(),
             self.object_format,
@@ -898,16 +971,26 @@ impl OneNode {
             ceiling: ceiling.as_ref(),
         };
         let cache = &self.service_config.upload_visibility_cache;
+        #[cfg(test)]
         let walk_hook = cache.walk_hook();
+        #[cfg(test)]
         let source = HookedVisibilitySource {
             inner: &ceiled,
             hook: walk_hook.as_ref(),
         };
+        #[cfg(not(test))]
+        let source = ceiled;
         let roots = repository
             .advertised_refs()
             .iter()
             .map(|reference| reference.oid)
             .collect::<Vec<_>>();
+        let persistence_scope = persistence::PersistenceScope {
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            incarnation_id: self.repository_incarnation_id,
+        };
+        let persist_enabled = self.service_config.persistent_upload_visibility();
         // The binding names the exact authenticated basis this session
         // materialized; the scope cannot fail to build from a constant, and
         // without one the session simply does not reuse or publish.
@@ -927,24 +1010,22 @@ impl OneNode {
                 roots: &roots,
             });
 
-        let (projection, guard, computed_now) = if let Some(key) = key.as_ref() {
+        let (projection, guard, computed_now, loaded_exact_from_disk) = if let Some(key) =
+            key.as_ref()
+        {
             loop {
                 deadline.check(DISCLOSURE_OPERATION)?;
-                if !peer_alive() {
-                    return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
-                        PackError::DeadlineExceeded,
-                    ))
-                    .into());
-                }
                 match cache.claim(key, is_warmup) {
-                    ProjectionClaim::Hit(existing) => break (Ok(existing), None, false),
+                    ProjectionClaim::Hit(existing) => break (Ok(existing), None, false, false),
                     ProjectionClaim::Wait(slot) => match cache
                         .wait_for_slot(&slot, is_warmup, &wait_live)
                     {
-                        WaitOutcome::Published(published) => break (Ok(published), None, false),
+                        WaitOutcome::Published(published) => {
+                            break (Ok(published), None, false, false);
+                        }
                         WaitOutcome::Failed => continue,
                         WaitOutcome::Interrupted => {
-                            let _ = ceiled.checkpoint();
+                            let _ = source.checkpoint();
                             deadline.check(DISCLOSURE_OPERATION)?;
                             if let Some(dimension) = exhaustion.get() {
                                 return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
@@ -961,21 +1042,75 @@ impl OneNode {
                         }
                     },
                     ProjectionClaim::Lead(guard) => {
-                        let seed = cache.seed(key);
-                        let walked = walk_visible_graph(
-                            &source,
-                            materialized.selected_closure().closure(),
-                            roots.iter().copied(),
-                            &self.selected_pack_limits,
-                            self.service_config.upload_visible_graph_edges,
-                            seed.as_deref().map(VisibleProjection::memo).as_ref(),
-                        )
-                        .map(|graph| Arc::new(VisibleProjection::new(Some(key), graph)));
-                        break (walked, Some(guard), true);
+                        let admitted = materialized.selected_closure().closure();
+                        let mut seed = cache.seed(key);
+                        if seed.is_none() && persist_enabled {
+                            match persistence::load_persisted_projection(
+                                &self.service_config.storage_root,
+                                persistence_scope,
+                                key,
+                                admitted,
+                                &|| source.checkpoint(),
+                            ) {
+                                Ok(persistence::PersistedLoad::ExactHit(loaded)) => {
+                                    cache.record_persisted_hit();
+                                    break (Ok(loaded), Some(guard), true, true);
+                                }
+                                Ok(persistence::PersistedLoad::Seed(loaded)) => {
+                                    cache.record_persisted_seed();
+                                    seed = Some(loaded);
+                                }
+                                Ok(persistence::PersistedLoad::Miss) => {}
+                                Err(err) => {
+                                    break (Err(err), Some(guard), true, false);
+                                }
+                            }
+                        }
+                        let walked = if let Some(prev) = seed.as_deref() {
+                            match try_incremental_delta_walk(
+                                &source,
+                                admitted,
+                                &roots,
+                                &self.selected_pack_limits,
+                                self.service_config.upload_visible_graph_edges,
+                                prev,
+                            ) {
+                                Ok(Some(graph)) => {
+                                    cache.record_incremental_delta();
+                                    Ok(Arc::new(VisibleProjection::new(Some(key), graph)))
+                                }
+                                Ok(None) => {
+                                    cache.record_full_walk();
+                                    walk_visible_graph(
+                                        &source,
+                                        admitted,
+                                        roots.iter().copied(),
+                                        &self.selected_pack_limits,
+                                        self.service_config.upload_visible_graph_edges,
+                                        Some(&prev.memo()),
+                                    )
+                                    .map(|graph| Arc::new(VisibleProjection::new(Some(key), graph)))
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            cache.record_full_walk();
+                            walk_visible_graph(
+                                &source,
+                                admitted,
+                                roots.iter().copied(),
+                                &self.selected_pack_limits,
+                                self.service_config.upload_visible_graph_edges,
+                                None,
+                            )
+                            .map(|graph| Arc::new(VisibleProjection::new(Some(key), graph)))
+                        };
+                        break (walked, Some(guard), true, false);
                     }
                 }
             }
         } else {
+            cache.record_full_walk();
             let walked = walk_visible_graph(
                 &source,
                 materialized.selected_closure().closure(),
@@ -985,14 +1120,14 @@ impl OneNode {
                 None,
             )
             .map(|graph| Arc::new(VisibleProjection::new(None, graph)));
-            (walked, None, true)
+            (walked, None, true, false)
         };
 
         let derived = projection.and_then(|projection| {
             tags::TagProjection::new(
                 &projection.tag_targets,
                 repository.advertised_refs(),
-                || ceiled.checkpoint(),
+                || source.checkpoint(),
             )
             .map(|tags| (projection, tags))
         });
@@ -1007,15 +1142,23 @@ impl OneNode {
             }
             .into());
         }
-        if !peer_alive() {
-            return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
-                PackError::DeadlineExceeded,
-            ))
-            .into());
-        }
         let (projection, tags) = derived?;
+        let published_by_this_caller = guard.is_some();
         if let Some(guard) = guard {
             guard.finish_ok(Arc::clone(&projection), is_warmup);
+        }
+        if persist_enabled
+            && published_by_this_caller
+            && !loaded_exact_from_disk
+            && cache.is_current_generation(materialized.basis().generation())
+            && persistence::store_persisted_projection(
+                &self.service_config.storage_root,
+                persistence_scope,
+                &projection,
+            )
+            .is_ok()
+        {
+            cache.record_persisted_write();
         }
         Ok((repository, projection, tags, computed_now))
     }
@@ -1167,6 +1310,18 @@ impl<S: PermittedClosureTraversalSource> PermittedClosureTraversalSource
     }
 }
 
+/// Exact budget and root-type summary accumulated during one visible-graph walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WalkTotals {
+    /// Aggregate bytes charged across every full-body verified object (`facts`).
+    total_bytes: usize,
+    /// Aggregate edge-budget units charged across every object in `facts`.
+    total_edges: usize,
+    /// True iff any root was reached as an untyped blob root (loaded whole and
+    /// therefore recorded in `facts`).
+    has_untyped_blob_root: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct VisibleGraph {
     closure: PermittedObjectClosure,
@@ -1176,6 +1331,7 @@ struct VisibleGraph {
     /// How the walk handled each object it read whole, so a later walk can
     /// reproduce that without reading it again (frankengit-8g42).
     facts: BTreeMap<GitOid, WalkFacts>,
+    totals: WalkTotals,
 }
 
 /// What one whole-object read contributed to a walk, beyond its
@@ -1187,16 +1343,381 @@ struct WalkFacts {
     /// Edge-budget units the read charged (a tree's gitlink entries included).
     charged: usize,
     /// For a tree, the basename hint of each local edge, in edge order.
-    hints: Vec<u64>,
+    hints: Arc<[u64]>,
     /// Exact local names in edge order; gitlinks are omitted. Their bytes are
     /// bounded by the original tree-body bytes charged to this walk's budget.
-    names: Vec<Vec<u8>>,
+    names: Arc<[Arc<[u8]>]>,
+}
+
+/// Deduplicates repeated tree entry basenames during a single walk so
+/// history-sized repositories share one immutable byte slice per unique name.
+#[derive(Default)]
+struct NameInterner {
+    interned: HashSet<Arc<[u8]>>,
+}
+
+impl NameInterner {
+    fn intern(&mut self, bytes: &[u8]) -> Result<Arc<[u8]>, NodePackMaterializationRefusal> {
+        if let Some(existing) = self.interned.get(bytes) {
+            return Ok(Arc::clone(existing));
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| disclosure_refusal(RefusalCode::ResourceBudgetExceeded))?;
+        owned.extend_from_slice(bytes);
+        let shared: Arc<[u8]> = Arc::from(owned);
+        self.interned.insert(Arc::clone(&shared));
+        Ok(shared)
+    }
 }
 
 /// Facts from an earlier walk under the same object format and limits.
 struct ProjectionMemo<'a> {
     objects: &'a BTreeMap<GitOid, partial_clone::FilterObject>,
     facts: &'a BTreeMap<GitOid, WalkFacts>,
+}
+
+fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> bool {
+    match err {
+        NodePackMaterializationRefusal::Pack(write_err) => matches!(
+            write_err.as_ref(),
+            PackWriteError::Pack(PackError::DeadlineExceeded)
+        ),
+        NodePackMaterializationRefusal::BudgetClassExhausted { .. } => true,
+        _ => false,
+    }
+}
+
+/// Fast-path O(|delta|) incremental visible-graph update from a verified
+/// previous projection (`prev`) computed under identical format and limit terms
+/// (frankengit-ij46).
+///
+/// Walks ONLY newly introduced objects outside `prev.objects` from `new_roots`,
+/// stopping at boundary edges into `prev.objects` while verifying expected
+/// object kinds and current `admitted` membership. Succeeds and merges with
+/// `prev` ONLY when:
+/// 1. `prev` has no untyped blob root and `prev.closure ⊆ admitted`;
+/// 2. every root of `prev` is still reachable from `new_roots` (either still a
+///    root or reached as a boundary target of the new delta frontier), proving
+///    `Reach(new_roots) == prev.objects ⊔ delta`; and
+/// 3. combined object count, non-blob byte budget, and edge budget stay within
+///    exact limits.
+///
+/// Returns `Ok(None)` for force-pushes, ref deletions, budget boundary cases,
+/// untyped blob roots, or any refusal so the caller runs the canonical seeded
+/// walk and preserves bit-for-bit identical output and refusal precedence.
+/// Propagates deadline/cancellation and root-validation refusals immediately.
+fn try_incremental_delta_walk(
+    source: &impl VisibilitySource,
+    admitted: &PermittedObjectClosure,
+    new_roots: &[GitOid],
+    limits: &PackLimits,
+    max_edges: usize,
+    prev: &VisibleProjection,
+) -> Result<Option<VisibleGraph>, NodePackMaterializationRefusal> {
+    source.checkpoint()?;
+    if prev.totals.has_untyped_blob_root {
+        return Ok(None);
+    }
+    let Some(prev_key) = prev.key.as_ref() else {
+        return Ok(None);
+    };
+    let format = source.format();
+    let maximum = usize::try_from(limits.max_entries).unwrap_or(usize::MAX);
+
+    // Validate ALL roots before any read, matching walk_visible_graph exactly.
+    let mut unique_new_roots = BTreeSet::new();
+    for &root in new_roots {
+        source.checkpoint()?;
+        if root.is_zero() || root.algorithm() != format {
+            return Err(disclosure_refusal(RefusalCode::ObjectHeaderInvalid));
+        }
+        if !admitted.objects().contains(&root) {
+            return Err(disclosure_refusal(RefusalCode::ObjectClosureIncomplete));
+        }
+        if !unique_new_roots.contains(&root) {
+            if unique_new_roots.len() >= maximum {
+                return Err(disclosure_refusal(RefusalCode::ResourceBudgetExceeded));
+            }
+            unique_new_roots.insert(root);
+        }
+    }
+
+    // Dynamically prove every object retained from `prev` is still admitted at
+    // this authenticated authority head (never assume GC did not run).
+    if !persistence::btreeset_subset_of_admitted(prev.closure.objects(), admitted, &|| {
+        source.checkpoint()
+    })? {
+        return Ok(None);
+    }
+
+    let edge_budget = limits.max_total_expanded_bytes.min(max_edges);
+    let Some(mut delta_edges_left) = edge_budget.checked_sub(prev.totals.total_edges) else {
+        return Ok(None);
+    };
+    let Some(mut delta_bytes_left) = limits
+        .max_total_expanded_bytes
+        .checked_sub(prev.totals.total_bytes)
+    else {
+        return Ok(None);
+    };
+    let Some(delta_max_objects) = maximum.checked_sub(prev.objects.len()) else {
+        return Ok(None);
+    };
+
+    let mut boundary_hits = BTreeSet::new();
+    let mut delta_required = BTreeMap::<GitOid, Option<ObjectType>>::new();
+    let mut delta_pending = BTreeMap::<GitOid, bool>::new();
+    let mut delta_known = BTreeMap::<GitOid, ObjectType>::new();
+    let mut delta_tag_targets = BTreeMap::new();
+    let mut delta_objects = BTreeMap::new();
+    let mut delta_path_hashes = BTreeMap::new();
+    let mut delta_facts = BTreeMap::new();
+    let mut interner = NameInterner::default();
+    let empty_edges: partial_clone::SharedSlice<(GitOid, ObjectType)> =
+        partial_clone::SharedSlice::default();
+    let empty_hints: Arc<[u64]> = Arc::from([]);
+    let empty_names: Arc<[Arc<[u8]>]> = Arc::from([]);
+
+    for &root in &unique_new_roots {
+        source.checkpoint()?;
+        if prev.objects.contains_key(&root) {
+            boundary_hits.insert(root);
+        } else {
+            if delta_required.len() >= delta_max_objects {
+                return Ok(None);
+            }
+            delta_required.insert(root, None);
+            delta_pending.insert(root, false);
+        }
+    }
+
+    let mut delta_bytes = 0_usize;
+    let mut delta_edges = 0_usize;
+    let parse_limits = source.parse_limits();
+
+    while let Some((id, _)) = delta_pending.pop_first() {
+        source.checkpoint()?;
+        if delta_objects.len().is_multiple_of(DISCLOSURE_ADVICE_STRIDE) {
+            source.advise_pending(&mut delta_pending);
+        }
+        if delta_required.get(&id) == Some(&Some(ObjectType::Blob)) {
+            let header = match source.load_header(id) {
+                Ok(header) => header,
+                Err(err) if is_deadline_or_budget_class_stop(&err) => return Err(err),
+                Err(_) => return Ok(None),
+            };
+            source.checkpoint()?;
+            let (kind, size) = header;
+            if kind != ObjectType::Blob {
+                return Ok(None);
+            }
+            delta_known.insert(id, kind);
+            delta_objects.insert(
+                id,
+                partial_clone::FilterObject {
+                    commit_time: None,
+                    kind,
+                    size,
+                    edges: empty_edges.clone(),
+                },
+            );
+            continue;
+        }
+
+        let loaded = match source.load(id) {
+            Ok(loaded) => loaded,
+            Err(err) if is_deadline_or_budget_class_stop(&err) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        source.checkpoint()?;
+        let (kind, body) = loaded;
+        // Untyped blob roots alter byte-budget accounting if also reached via
+        // typed edges; defer to the canonical walk for exact parity.
+        if kind == ObjectType::Blob {
+            return Ok(None);
+        }
+        if body.len() > limits.max_object_bytes || body.len() > parse_limits.max_object_bytes {
+            return Ok(None);
+        }
+        if body.len() > delta_bytes_left {
+            return Ok(None);
+        }
+        delta_bytes_left -= body.len();
+        delta_bytes = match delta_bytes.checked_add(body.len()) {
+            Some(next) => next,
+            None => return Ok(None),
+        };
+        if let Some(Some(expected)) = delta_required.get(&id)
+            && kind != *expected
+        {
+            return Ok(None);
+        }
+
+        let parsed = match parse_object_body(
+            kind,
+            &body,
+            AcceptanceProfile::GitCompatibleImport,
+            &parse_limits,
+        ) {
+            Ok(parsed) => parsed,
+            Err(_) => return Ok(None),
+        };
+        source.checkpoint()?;
+
+        let commit_time = shallow::cutoffs::committer_time(&parsed);
+        let charge_before = delta_edges_left;
+        let mut stopped = None;
+        let edges_res = crate::loose_import::graph::references(
+            format,
+            &parsed,
+            &body,
+            &parse_limits,
+            &mut delta_edges_left,
+            &mut || {
+                if stopped.is_some() {
+                    return false;
+                }
+                match source.checkpoint() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        stopped = Some(error);
+                        false
+                    }
+                }
+            },
+        );
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        source.checkpoint()?;
+        let Ok(edges) = edges_res else {
+            return Ok(None);
+        };
+        let charged = charge_before - delta_edges_left;
+        delta_edges = match delta_edges.checked_add(charged) {
+            Some(next) => next,
+            None => return Ok(None),
+        };
+
+        if kind == ObjectType::Tag {
+            let [(target, _)] = edges.as_slice() else {
+                return Ok(None);
+            };
+            delta_tag_targets.insert(id, *target);
+        }
+        delta_known.insert(id, kind);
+
+        for &(child, expected) in &edges {
+            source.checkpoint()?;
+            if child.is_zero() || child.algorithm() != format {
+                return Ok(None);
+            }
+            if !admitted.objects().contains(&child) {
+                return Ok(None);
+            }
+            if let Some(existing) = prev.objects.get(&child) {
+                if existing.kind != expected {
+                    return Ok(None);
+                }
+                boundary_hits.insert(child);
+            } else {
+                if let Some(actual) = delta_known.get(&child)
+                    && *actual != expected
+                {
+                    return Ok(None);
+                }
+                if let Some(previous) = delta_required.get_mut(&child) {
+                    if let Some(first) = *previous
+                        && first != expected
+                    {
+                        return Ok(None);
+                    }
+                    if previous.is_none() {
+                        *previous = Some(expected);
+                    }
+                } else {
+                    if delta_required.len() >= delta_max_objects {
+                        return Ok(None);
+                    }
+                    delta_required.insert(child, Some(expected));
+                    delta_pending.insert(child, false);
+                }
+            }
+        }
+
+        let (hints, names) = if let ParsedObject::Tree(entries) = &parsed {
+            match tree_path_facts_interned(source, entries, &edges, &mut interner) {
+                Ok(pair) => pair,
+                Err(err) if is_deadline_or_budget_class_stop(&err) => return Err(err),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            (Arc::clone(&empty_hints), Arc::clone(&empty_names))
+        };
+        merge_path_hints(&edges, &hints, &mut delta_path_hashes);
+        delta_objects.insert(
+            id,
+            partial_clone::FilterObject {
+                commit_time,
+                kind,
+                size: body.len(),
+                edges: edges.into(),
+            },
+        );
+        delta_facts.insert(
+            id,
+            WalkFacts {
+                charged,
+                hints,
+                names,
+            },
+        );
+    }
+
+    // Prove EVERY previous root is still reachable from `new_roots` (either
+    // still a root or directly reached from `delta`). If any old root was
+    // dropped (force-push, ref deletion, or rewind), fall back to the canonical
+    // seeded walk so dead objects are pruned exactly.
+    if !prev_key
+        .roots
+        .iter()
+        .all(|old_root| boundary_hits.contains(old_root))
+    {
+        return Ok(None);
+    }
+
+    source.checkpoint()?;
+    let mut merged_objects = (*prev.objects).clone();
+    let mut merged_facts = (*prev.facts).clone();
+    let mut merged_tag_targets = prev.tag_targets.clone();
+    let mut merged_path_hashes = (*prev.path_hashes).clone();
+
+    merged_objects.extend(delta_objects);
+    merged_facts.extend(delta_facts);
+    merged_tag_targets.extend(delta_tag_targets);
+    for (child, hint) in delta_path_hashes {
+        merged_path_hashes
+            .entry(child)
+            .and_modify(|previous| *previous = (*previous).min(hint))
+            .or_insert(hint);
+    }
+    let closure = PermittedObjectClosure::new(merged_objects.keys().copied().collect());
+    let totals = WalkTotals {
+        total_bytes: prev.totals.total_bytes + delta_bytes,
+        total_edges: prev.totals.total_edges + delta_edges,
+        has_untyped_blob_root: false,
+    };
+    source.checkpoint()?;
+    Ok(Some(VisibleGraph {
+        closure,
+        tag_targets: merged_tag_targets,
+        objects: merged_objects,
+        path_hashes: merged_path_hashes,
+        facts: merged_facts,
+        totals,
+    }))
 }
 
 #[cfg(test)]
@@ -1294,6 +1815,12 @@ fn walk_within_edge_budget_and_root_blobs(
     }
     let mut bytes = 0_usize;
     let mut edges_left = edge_budget;
+    let mut has_untyped_blob_root = false;
+    let mut interner = NameInterner::default();
+    let empty_edges: partial_clone::SharedSlice<(GitOid, ObjectType)> =
+        partial_clone::SharedSlice::default();
+    let empty_hints: Arc<[u64]> = Arc::from([]);
+    let empty_names: Arc<[Arc<[u8]>]> = Arc::from([]);
     let parse_limits = source.parse_limits();
     while let Some((id, _)) = pending.pop_first() {
         source.checkpoint()?;
@@ -1335,7 +1862,7 @@ fn walk_within_edge_budget_and_root_blobs(
                     commit_time: None,
                     kind,
                     size,
-                    edges: Vec::new(),
+                    edges: empty_edges.clone(),
                 },
             );
             continue;
@@ -1356,6 +1883,9 @@ fn walk_within_edge_budget_and_root_blobs(
             }
             if let Some(Some(expected)) = required.get(&id) {
                 require_kind(object.kind, *expected)?;
+            }
+            if object.kind == ObjectType::Blob {
+                has_untyped_blob_root = true;
             }
             edges_left = edges_left
                 .checked_sub(stored.charged)
@@ -1391,6 +1921,9 @@ fn walk_within_edge_budget_and_root_blobs(
         }
         if let Some(Some(expected)) = required.get(&id) {
             require_kind(kind, *expected)?;
+        }
+        if kind == ObjectType::Blob {
+            has_untyped_blob_root = true;
         }
         // Blobs have no local edges. Avoid a second full-body parsed copy.
         let parsed = if kind == ObjectType::Blob {
@@ -1455,9 +1988,9 @@ fn walk_within_edge_budget_and_root_blobs(
             // cannot grow beyond the bounded set of required objects. The
             // Retained local names fit within the already charged tree body.
             // Sessions share them; sparse traversal never caches full paths.
-            tree_path_facts(source, entries, &edges)?
+            tree_path_facts_interned(source, entries, &edges, &mut interner)?
         } else {
-            (Vec::new(), Vec::new())
+            (Arc::clone(&empty_hints), Arc::clone(&empty_names))
         };
         merge_path_hints(&edges, &hints, &mut path_hashes);
         objects.insert(
@@ -1466,7 +1999,7 @@ fn walk_within_edge_budget_and_root_blobs(
                 commit_time,
                 kind,
                 size: body.len(),
-                edges,
+                edges: edges.into(),
             },
         );
         facts.insert(
@@ -1485,6 +2018,11 @@ fn walk_within_edge_budget_and_root_blobs(
         objects,
         path_hashes,
         facts,
+        totals: WalkTotals {
+            total_bytes: bytes,
+            total_edges: edge_budget - edges_left,
+            has_untyped_blob_root,
+        },
     })
 }
 
@@ -1541,15 +2079,26 @@ fn merge_path_hints(
     }
 }
 
-/// Fold names in the same edge order as the shared native graph classifier.
-/// The mode's type bits, rather than spelling, exclude imported gitlinks.
-/// Multiple names choose the minimum hash independent of root or tree order;
-/// collisions can affect compression only, never object disclosure.
+#[cfg(test)]
 fn tree_path_facts(
     source: &impl VisibilitySource,
     entries: &[fgit_git_object::TreeEntry],
     edges: &[(GitOid, ObjectType)],
-) -> Result<(Vec<u64>, Vec<Vec<u8>>), NodePackMaterializationRefusal> {
+) -> Result<(Arc<[u64]>, Arc<[Arc<[u8]>]>), NodePackMaterializationRefusal> {
+    let mut interner = NameInterner::default();
+    tree_path_facts_interned(source, entries, edges, &mut interner)
+}
+
+/// Fold names in the same edge order as the shared native graph classifier.
+/// The mode's type bits, rather than spelling, exclude imported gitlinks.
+/// Multiple names choose the minimum hash independent of root or tree order;
+/// collisions can affect compression only, never object disclosure.
+fn tree_path_facts_interned(
+    source: &impl VisibilitySource,
+    entries: &[fgit_git_object::TreeEntry],
+    edges: &[(GitOid, ObjectType)],
+    interner: &mut NameInterner,
+) -> Result<(Arc<[u64]>, Arc<[Arc<[u8]>]>), NodePackMaterializationRefusal> {
     let mut hints = Vec::new();
     let mut names = Vec::new();
     hints
@@ -1577,16 +2126,12 @@ fn tree_path_facts(
         let hint = basename_path_hash(&entry.name);
         source.checkpoint()?;
         hints.push(hint);
-        let mut name = Vec::new();
-        name.try_reserve_exact(entry.name.len())
-            .map_err(|_| disclosure_refusal(RefusalCode::ResourceBudgetExceeded))?;
-        name.extend_from_slice(&entry.name);
-        names.push(name);
+        names.push(interner.intern(&entry.name)?);
     }
     if local_edges.next().is_some() {
         return Err(disclosure_refusal(RefusalCode::EvidenceInvalid));
     }
-    Ok((hints, names))
+    Ok((Arc::from(hints), Arc::from(names)))
 }
 
 fn enqueue(
@@ -1601,9 +2146,6 @@ fn enqueue(
     if id.is_zero() || id.algorithm() != format {
         return Err(disclosure_refusal(RefusalCode::ObjectHeaderInvalid));
     }
-    if !admitted.objects().contains(&id) {
-        return Err(disclosure_refusal(RefusalCode::ObjectClosureIncomplete));
-    }
     if let Some(previous) = required.get_mut(&id) {
         if let (Some(first), Some(next)) = (*previous, expected) {
             require_kind(first, next)?;
@@ -1612,6 +2154,9 @@ fn enqueue(
             *previous = expected;
         }
         return Ok(());
+    }
+    if !admitted.objects().contains(&id) {
+        return Err(disclosure_refusal(RefusalCode::ObjectClosureIncomplete));
     }
     // Count on enqueue, not dequeue: a broad frontier is bounded as well as
     // the completed set. Duplicate edges cannot repeatedly grow either set.

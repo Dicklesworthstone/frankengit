@@ -1,8 +1,8 @@
 //! Partial-clone selection over the same native-verified disclosure proof.
 //! Filtering never changes canonical retention and never supplies permission.
 use super::{
-    BTreeMap, BTreeSet, GitOid, NodePackMaterializationRefusal, ObjectType, PackError, PackLimits,
-    PackRequest, PackWriteError, RefusalCode, disclosure_refusal,
+    Arc, BTreeMap, BTreeSet, GitOid, NodePackMaterializationRefusal, ObjectType, PackError,
+    PackLimits, PackRequest, PackWriteError, RefusalCode, disclosure_refusal,
 };
 use fgit_wire::{AdvertisedRef, ObjectFilter};
 mod sparse;
@@ -39,12 +39,67 @@ pub fn unserved_filter_name(filter: &ObjectFilter) -> Option<&'static str> {
     None
 }
 
+/// O(1)-cloneable immutable slice for shared per-object graph edges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SharedSlice<T>(Arc<[T]>);
+
+impl<T> Default for SharedSlice<T> {
+    fn default() -> Self {
+        Self(Arc::from([]))
+    }
+}
+
+impl<T> SharedSlice<T> {
+    pub(super) fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn reverse(&mut self)
+    where
+        T: Clone,
+    {
+        let mut owned = self.0.to_vec();
+        owned.reverse();
+        self.0 = Arc::from(owned);
+    }
+}
+
+impl<T> std::ops::Deref for SharedSlice<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedSlice<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T> From<Vec<T>> for SharedSlice<T> {
+    fn from(value: Vec<T>) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl<T> From<Arc<[T]>> for SharedSlice<T> {
+    fn from(value: Arc<[T]>) -> Self {
+        Self(value)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FilterObject {
     pub(super) kind: ObjectType,
     pub(super) commit_time: Option<i64>,
     pub(super) size: usize,
-    pub(super) edges: Vec<(GitOid, ObjectType)>,
+    pub(super) edges: SharedSlice<(GitOid, ObjectType)>,
 }
 
 struct Work<'a, F> {

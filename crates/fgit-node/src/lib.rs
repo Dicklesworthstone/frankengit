@@ -266,7 +266,8 @@ mod upload_keepalive;
 pub use upload_keepalive::{UploadKeepalive, UploadResponseWriter};
 mod upload_visibility;
 pub use upload_visibility::{
-    DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES, VisibleProjectionCacheStats,
+    DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES,
+    VisibleProjectionCacheStats, VisibleProjectionPersistenceStats,
 };
 mod verified_reads;
 pub mod webhook;
@@ -8791,6 +8792,13 @@ pub struct NodeConfig {
     /// Defaults off in `NodeConfig::new`; `fg serve-http`, `fg serve`, and
     /// `fg serve-ssh` default it on unless `--no-upload-visibility-warmup` is set.
     upload_visibility_warmup: bool,
+    /// Whether the visible upload-pack projection is persisted as a checksummed,
+    /// disposable derived index under `<storage_root>/derived-index-generations/`
+    /// so cold restarts and post-push reads avoid walking unchanged history
+    /// (frankengit-ij46). Defaults off in `NodeConfig::new`; `fg serve-http`,
+    /// `fg serve`, and `fg serve-ssh` default it on unless
+    /// `--no-persistent-upload-visibility` is set.
+    persistent_upload_visibility: bool,
     git_daemon_session_timeout: GitDaemonSessionTimeout,
     git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout,
     /// Work-proportional extension of the git-daemon session envelope: the
@@ -8938,6 +8946,7 @@ impl NodeConfig {
             upload_pack_object_info: false,
             upload_keepalive: UploadKeepalive::DISABLED,
             upload_visibility_warmup: false,
+            persistent_upload_visibility: false,
             git_daemon_session_timeout: GitDaemonSessionTimeout::DEFAULT,
             git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout::DEFAULT,
             git_daemon_session_work_scaling: GitDaemonSessionWorkScaling::DEFAULT,
@@ -9474,7 +9483,31 @@ impl NodeConfig {
         self.upload_visibility_warmup
     }
 
-    pub(crate) fn upload_visibility_cache(&self) -> &Arc<upload_visibility::VisibleProjectionCache> {
+    /// Enables or disables persisting the verified visible upload-pack
+    /// projection as a checksummed disposable derived index under
+    /// `<storage_root>/derived-index-generations/` (frankengit-ij46).
+    ///
+    /// The persisted file never decides disclosure on its own: missing,
+    /// corrupt, truncated, or limit-mismatched files are ignored and rebuilt
+    /// from canonical authority. Defaults to `false` on [`NodeConfig::new`];
+    /// production CLI listeners (`fg serve-http`, `fg serve`, `fg serve-ssh`)
+    /// enable it by default.
+    #[must_use]
+    pub const fn with_persistent_upload_visibility(mut self, enabled: bool) -> Self {
+        self.persistent_upload_visibility = enabled;
+        self
+    }
+
+    /// Whether derived on-disk persistence of the visible upload-pack
+    /// projection is enabled (frankengit-ij46).
+    #[must_use]
+    pub const fn persistent_upload_visibility(&self) -> bool {
+        self.persistent_upload_visibility
+    }
+
+    pub(crate) fn upload_visibility_cache(
+        &self,
+    ) -> &Arc<upload_visibility::VisibleProjectionCache> {
         &self.upload_visibility_cache
     }
 
@@ -10587,6 +10620,15 @@ impl OneNode {
     #[must_use]
     pub fn upload_visibility_cache_detailed_stats(&self) -> VisibleProjectionCacheStats {
         self.service_config.upload_visibility_cache.detailed_stats()
+    }
+
+    /// Observes persistence and incremental-update counters for this service's
+    /// visible upload-pack projection cache (frankengit-ij46).
+    #[must_use]
+    pub fn upload_visibility_persistence_stats(&self) -> VisibleProjectionPersistenceStats {
+        self.service_config
+            .upload_visibility_cache
+            .persistence_stats()
     }
 
     /// Signals any listener-owned visible-projection warmer sharing this cache

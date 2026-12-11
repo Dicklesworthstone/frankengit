@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--require-lfs-payloads <absolute-private-directory>]";
+const USAGE: &str = "usage: fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <1..1000000> --max-in-flight <1..16> | --continuous --stop-file <absent-path> [--max-in-flight <1..16>]] [--receive-principal <principal-id-hex> [--allow-unauthenticated-network-push]] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility] [--require-lfs-payloads <absolute-private-directory>]";
 
 struct Prepared {
     /// The operator explicitly accepted that any network peer can push as the
@@ -283,16 +283,17 @@ pub(crate) fn apply_receive_blob_limit(
 }
 
 /// Optional protocol-v2 extensions (disabled by default like upstream Git)
-/// and visible-projection warm-up opt-out (enabled by default in CLI listeners,
-/// frankengit-bwhf).
-pub(crate) const UPLOAD_PACK_FEATURE_FLAGS: [&str; 3] = [
+/// and visible-projection warm-up/persistence opt-outs (enabled by default in
+/// CLI listeners, frankengit-bwhf / frankengit-ij46).
+pub(crate) const UPLOAD_PACK_FEATURE_FLAGS: [&str; 4] = [
     "--enable-ref-in-want",
     "--enable-object-info",
     "--no-upload-visibility-warmup",
+    "--no-persistent-upload-visibility",
 ];
 
-/// Select the same independent upload-pack extensions and warm-up policy for
-/// every transport.
+/// Select the same independent upload-pack extensions and warm-up/persistence
+/// policy for every transport.
 pub(crate) fn apply_upload_pack_features(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
@@ -301,6 +302,7 @@ pub(crate) fn apply_upload_pack_features(
         .with_upload_pack_ref_in_want(flags.contains_key("--enable-ref-in-want"))
         .with_upload_pack_object_info(flags.contains_key("--enable-object-info"))
         .with_upload_visibility_warmup(!flags.contains_key("--no-upload-visibility-warmup"))
+        .with_persistent_upload_visibility(!flags.contains_key("--no-persistent-upload-visibility"))
 }
 
 /// Validates an `--entitlement-file` path for single-repository and catalog HTTP modes.
@@ -962,6 +964,18 @@ mod tests {
                 .unwrap()
                 .configuration
                 .upload_visibility_warmup()
+        );
+        assert!(
+            parse(&arguments(&[]))
+                .unwrap()
+                .configuration
+                .persistent_upload_visibility()
+        );
+        assert!(
+            !parse(&arguments(&["--no-persistent-upload-visibility"]))
+                .unwrap()
+                .configuration
+                .persistent_upload_visibility()
         );
     }
 

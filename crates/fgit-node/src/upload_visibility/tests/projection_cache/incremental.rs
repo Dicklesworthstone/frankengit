@@ -1,0 +1,696 @@
+//! Differential, persistence, and adversarial tests for persistent and
+//! incremental upload-pack visible projections (frankengit-ij46).
+use super::*;
+
+fn persistent_config(root: &Path, format: GitHashAlgorithm) -> NodeConfig {
+    independent_config(root, format).with_persistent_upload_visibility(true)
+}
+
+fn zero_oid(format: GitHashAlgorithm) -> GitOid {
+    GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap()
+}
+
+fn pack_object_header(kind: u8, size: usize) -> Vec<u8> {
+    let mut remaining = size >> 4;
+    let mut first = (kind << 4) | (size & 15) as u8;
+    if remaining != 0 {
+        first |= 128;
+    }
+    let mut header = vec![first];
+    while remaining != 0 {
+        let mut byte = (remaining & 127) as u8;
+        remaining >>= 7;
+        if remaining != 0 {
+            byte |= 128;
+        }
+        header.push(byte);
+    }
+    header
+}
+
+fn stored_zlib(body: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(body.len()).unwrap();
+    let mut out = vec![0x78, 0x01, 0x01];
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&(!length).to_le_bytes());
+    out.extend_from_slice(body);
+    let (a, b) = body.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+        let a = (a + u32::from(*byte)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+fn build_stored_pack(format: GitHashAlgorithm, objects: &[(ObjectType, Vec<u8>)]) -> Vec<u8> {
+    let mut sorted: Vec<(GitOid, ObjectType, Vec<u8>)> = objects
+        .iter()
+        .map(|(kind, body)| {
+            let id = git_object_id(format, crypto_object_kind(*kind), body);
+            (id, *kind, body.clone())
+        })
+        .collect();
+    sorted.sort_by_key(|(id, _, _)| *id);
+    sorted.dedup_by_key(|(id, _, _)| *id);
+    let count = u32::try_from(sorted.len()).unwrap();
+    let mut pack = b"PACK\0\0\0\x02".to_vec();
+    pack.extend_from_slice(&count.to_be_bytes());
+    for (_, kind, body) in &sorted {
+        let kind_num = match kind {
+            ObjectType::Commit => 1_u8,
+            ObjectType::Tree => 2,
+            ObjectType::Blob => 3,
+            ObjectType::Tag => 4,
+        };
+        pack.extend_from_slice(&pack_object_header(kind_num, body.len()));
+        pack.extend_from_slice(&stored_zlib(body));
+    }
+    let checksum = match format {
+        GitHashAlgorithm::Sha1 => fgit_crypto::sha1_digest(&pack).to_vec(),
+        GitHashAlgorithm::Sha256 => fgit_crypto::sha256_digest(&pack).to_vec(),
+    };
+    pack.extend_from_slice(&checksum);
+    pack
+}
+
+fn push_ref_with_objects(
+    node: &OneNode,
+    old: GitOid,
+    new: GitOid,
+    ref_name: &[u8],
+    objects: &[(ObjectType, Vec<u8>)],
+    retry_key: &[u8],
+) {
+    let format = node.object_format;
+    let request = node.request_context();
+    let materialized = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&request))
+        .unwrap();
+    let caps = format!(
+        "report-status delete-refs object-format={}",
+        format.as_str()
+    );
+    let receive_limits = ReceiveLimits::default();
+    let context = ReceiveContext::new(
+        format,
+        Capabilities::parse_v1(caps.as_bytes(), &receive_limits.wire).unwrap(),
+        receive_limits.clone(),
+        SignedPushProfile::Refuse,
+    )
+    .unwrap();
+    let mut input = encode_packets(
+        &[
+            Packet::Data(
+                format!(
+                    "{old} {new} {}\0{caps}\n",
+                    String::from_utf8_lossy(ref_name)
+                )
+                .into_bytes(),
+            ),
+            Packet::Flush,
+        ],
+        &receive_limits.wire,
+    )
+    .unwrap();
+    if !new.is_zero() {
+        input.extend_from_slice(&build_stored_pack(format, objects));
+    }
+    let session = LoopbackReceiveSession::authenticated(
+        PrincipalId::from_bytes([0x64; 16]),
+        IdempotencyKey::new(retry_key.to_vec()).unwrap(),
+    );
+    let outcome = node
+        .runtime()
+        .block_on(node.receive_loopback_pack_durable_in(
+            &request,
+            &session,
+            &materialized,
+            context,
+            &input,
+            ParseLimits {
+                tree_reference_bytes: format.digest_len(),
+                ..ParseLimits::default()
+            },
+            AdmissionLimits::default(),
+            &mut || true,
+        ))
+        .unwrap();
+    assert!(
+        outcome.commands.iter().all(|command| matches!(
+            command.terminal.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        )),
+        "expected all push commands committed: {outcome:?}"
+    );
+}
+
+fn assert_bit_identical_to_fresh_oracle(
+    root: &Path,
+    format: GitHashAlgorithm,
+    actual: &VisibleUploadPack,
+    step: &str,
+) {
+    let oracle_node = OneNode::open_existing(independent_config(root, format)).unwrap();
+    let oracle = prepare(&oracle_node).unwrap();
+    assert_eq!(
+        oracle_node.upload_visibility_persistence_stats(),
+        VisibleProjectionPersistenceStats {
+            persisted_hits: 0,
+            persisted_seeds: 0,
+            persisted_writes: 0,
+            incremental_deltas: 0,
+            full_walks: 1,
+        },
+        "oracle must run a clean unpersisted full walk at step {step}"
+    );
+    assert_eq!(
+        actual.closure.objects(),
+        oracle.closure.objects(),
+        "closure mismatch at step {step}"
+    );
+    assert_eq!(
+        *actual.objects, *oracle.objects,
+        "objects mismatch at step {step}"
+    );
+    assert_eq!(
+        *actual.path_hashes, *oracle.path_hashes,
+        "path_hashes mismatch at step {step}"
+    );
+    assert_eq!(
+        *actual.facts, *oracle.facts,
+        "facts mismatch at step {step}"
+    );
+    assert_eq!(
+        actual.tags.peels, oracle.tags.peels,
+        "tag peels mismatch at step {step}"
+    );
+    assert_eq!(
+        actual.repository().advertised_refs(),
+        oracle.repository().advertised_refs(),
+        "advertised refs mismatch at step {step}"
+    );
+    oracle_node.shutdown().unwrap();
+}
+
+#[test]
+fn differential_push_sequence_including_force_push_and_ref_deletions() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            private,
+            ancestor,
+            ..
+        } = super::super::fixture_with_configuration(
+            format,
+            b"initial public body\n".to_vec(),
+            |config| config.with_persistent_upload_visibility(true),
+        );
+        let derived_path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id,
+        );
+        assert!(
+            !derived_path.exists(),
+            "no persisted projection exists before the first walk"
+        );
+
+        // Step 1: Cold initial projection walks from authority and persists .fguv1.
+        let step1 = prepare(&node).unwrap();
+        assert!(derived_path.is_file());
+        assert_eq!(
+            node.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 0,
+                persisted_seeds: 0,
+                persisted_writes: 1,
+                incremental_deltas: 0,
+                full_walks: 1,
+            }
+        );
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step1, "1-initial");
+
+        // Step 2: Fast-forward push on refs/heads/public -> O(|delta|) incremental
+        // update without touching `ancestor` on disk.
+        let blob2 = b"second version payload\n".to_vec();
+        let blob2_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &blob2);
+        let tree2 = tree_bytes(&[(b"100644", b"z_file.txt", blob2_id)]);
+        let tree2_id = git_object_id(format, crypto_object_kind(ObjectType::Tree), &tree2);
+        let commit2 = commit_bytes(tree2_id, &[public]);
+        let commit2_id = git_object_id(format, crypto_object_kind(ObjectType::Commit), &commit2);
+        push_ref_with_objects(
+            &node,
+            public,
+            commit2_id,
+            b"refs/heads/public",
+            &[
+                (ObjectType::Blob, blob2.clone()),
+                (ObjectType::Tree, tree2.clone()),
+                (ObjectType::Commit, commit2.clone()),
+            ],
+            b"ij46-step2-ff",
+        );
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let step2 = prepare(&node).unwrap();
+        assert_eq!(
+            node.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 0,
+                persisted_seeds: 0,
+                persisted_writes: 2,
+                incremental_deltas: 1,
+                full_walks: 1,
+            }
+        );
+        assert_distinct_projection(&step1, &step2);
+        drop(hidden);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step2, "2-fast-forward");
+
+        // Step 3: Create feature branch referencing an existing blob under a
+        // lexicographically smaller basename (`a.txt` vs `z_file.txt`) ->
+        // verifies path-hash min merge on already-present blob + incremental delta.
+        let feat_blob = b"feature only payload\n".to_vec();
+        let feat_blob_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &feat_blob);
+        let tree3 = tree_bytes(&[
+            (b"100644", b"a.txt", blob2_id),
+            (b"100644", b"feat.txt", feat_blob_id),
+        ]);
+        let tree3_id = git_object_id(format, crypto_object_kind(ObjectType::Tree), &tree3);
+        let commit3 = commit_bytes(tree3_id, &[commit2_id]);
+        let commit3_id = git_object_id(format, crypto_object_kind(ObjectType::Commit), &commit3);
+        push_ref_with_objects(
+            &node,
+            zero_oid(format),
+            commit3_id,
+            b"refs/heads/feature",
+            &[
+                (ObjectType::Blob, feat_blob),
+                (ObjectType::Tree, tree3),
+                (ObjectType::Commit, commit3),
+            ],
+            b"ij46-step3-branch",
+        );
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let step3 = prepare(&node).unwrap();
+        assert_eq!(
+            node.upload_visibility_persistence_stats()
+                .incremental_deltas,
+            2
+        );
+        assert_eq!(node.upload_visibility_persistence_stats().full_walks, 1);
+        drop(hidden);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step3, "3-feature-branch");
+
+        // Step 4: Annotated tag pointing to feature commit -> incremental delta.
+        let tag_body = tag_bytes(commit3_id, "commit");
+        let tag_id = git_object_id(format, crypto_object_kind(ObjectType::Tag), &tag_body);
+        push_ref_with_objects(
+            &node,
+            zero_oid(format),
+            tag_id,
+            b"refs/tags/v1.0",
+            &[(ObjectType::Tag, tag_body)],
+            b"ij46-step4-tag",
+        );
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let step4 = prepare(&node).unwrap();
+        assert_eq!(
+            node.upload_visibility_persistence_stats()
+                .incremental_deltas,
+            3
+        );
+        assert_eq!(step4.tags.peels.get(&tag_id), Some(&commit3_id));
+        drop(hidden);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step4, "4-annotated-tag");
+
+        // Step 5: Cold restart at the EXACT same head -> loads directly from
+        // persisted .fguv1 without touching `ancestor` on disk and with zero walks.
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let restarted = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let step5 = prepare(&restarted).unwrap();
+        assert_eq!(
+            restarted.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 1,
+                persisted_seeds: 0,
+                persisted_writes: 0,
+                incremental_deltas: 0,
+                full_walks: 0,
+            }
+        );
+        assert_same_projection(&step4, &step5);
+        assert_eq!(*step4.facts, *step5.facts);
+        assert_eq!(step4.tags.peels, step5.tags.peels);
+        restarted.shutdown().unwrap();
+        drop(hidden);
+
+        // Step 6: Delete tag v1.0, then force-push refs/heads/feature to a
+        // divergent commit off `public` (dropping `commit3_id` and `feat_blob_id`).
+        delete_named_ref(&node, tag_id, b"refs/tags/v1.0", b"ij46-step6a-deltag");
+        let step6a = prepare(&node).unwrap();
+        assert!(!step6a.closure.objects().contains(&tag_id));
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step6a, "6a-delete-tag");
+
+        let rewrite_blob = b"force pushed replacement\n".to_vec();
+        let rewrite_blob_id =
+            git_object_id(format, crypto_object_kind(ObjectType::Blob), &rewrite_blob);
+        let rewrite_tree = tree_bytes(&[(b"100644", b"rewritten.txt", rewrite_blob_id)]);
+        let rewrite_tree_id =
+            git_object_id(format, crypto_object_kind(ObjectType::Tree), &rewrite_tree);
+        let rewrite_commit = commit_bytes(rewrite_tree_id, &[public]);
+        let rewrite_commit_id = git_object_id(
+            format,
+            crypto_object_kind(ObjectType::Commit),
+            &rewrite_commit,
+        );
+        push_ref_with_objects(
+            &node,
+            commit3_id,
+            rewrite_commit_id,
+            b"refs/heads/feature",
+            &[
+                (ObjectType::Blob, rewrite_blob),
+                (ObjectType::Tree, rewrite_tree),
+                (ObjectType::Commit, rewrite_commit),
+            ],
+            b"ij46-step6b-force-push",
+        );
+        // Even on force-push, `ancestor` is seeded from memory and never re-read!
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let step6b = prepare(&node).unwrap();
+        assert!(!step6b.closure.objects().contains(&commit3_id));
+        assert!(!step6b.closure.objects().contains(&feat_blob_id));
+        assert!(step6b.closure.objects().contains(&rewrite_commit_id));
+        assert!(step6b.closure.objects().contains(&rewrite_blob_id));
+        drop(hidden);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step6b, "6b-force-push");
+
+        // Step 7: Delete refs/heads/feature and refs/heads/private -> prunes all
+        // now-unreachable objects cleanly.
+        delete_named_ref(
+            &node,
+            rewrite_commit_id,
+            b"refs/heads/feature",
+            b"ij46-step7a-del-feat",
+        );
+        delete_named_ref(
+            &node,
+            private,
+            b"refs/heads/private",
+            b"ij46-step7b-del-priv",
+        );
+        let step7 = prepare(&node).unwrap();
+        assert!(!step7.closure.objects().contains(&rewrite_commit_id));
+        assert!(!step7.closure.objects().contains(&private));
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step7, "7-ref-deletions");
+
+        // Step 8: Push a new commit WITHOUT running `prepare(&node)` so the on-disk
+        // .fguv1 stays at step 7's head, then open a brand-new cold process/node!
+        // The cold node must hydrate step 7's .fguv1 as a seed, run O(|delta|)
+        // incremental update without reading `ancestor`, and persist step 8.
+        let blob8 = b"post-restart external push\n".to_vec();
+        let blob8_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &blob8);
+        let tree8 = tree_bytes(&[(b"100644", b"step8.txt", blob8_id)]);
+        let tree8_id = git_object_id(format, crypto_object_kind(ObjectType::Tree), &tree8);
+        let commit8 = commit_bytes(tree8_id, &[commit2_id]);
+        let commit8_id = git_object_id(format, crypto_object_kind(ObjectType::Commit), &commit8);
+        push_ref_with_objects(
+            &node,
+            commit2_id,
+            commit8_id,
+            b"refs/heads/public",
+            &[
+                (ObjectType::Blob, blob8),
+                (ObjectType::Tree, tree8),
+                (ObjectType::Commit, commit8),
+            ],
+            b"ij46-step8-external-push",
+        );
+        node.shutdown().unwrap();
+
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let cold_after_push =
+            OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let step8 = prepare(&cold_after_push).unwrap();
+        assert_eq!(
+            cold_after_push.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 0,
+                persisted_seeds: 1,
+                persisted_writes: 1,
+                incremental_deltas: 1,
+                full_walks: 0,
+            },
+            "cold restart after push must hydrate persisted seed and take O(|delta|) fast path"
+        );
+        assert!(step8.closure.objects().contains(&commit8_id));
+        cold_after_push.shutdown().unwrap();
+        drop(hidden);
+        assert_bit_identical_to_fresh_oracle(
+            &scratch.0,
+            format,
+            &step8,
+            "8-cold-restart-after-push",
+        );
+
+        drop(scratch);
+    }
+}
+
+#[test]
+fn persisted_projection_corrupt_truncated_symlink_and_stricter_limits_fail_closed() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture { scratch, node, .. } = super::super::fixture_with_configuration(
+            format,
+            b"integrity test body\n".to_vec(),
+            |config| config.with_persistent_upload_visibility(true),
+        );
+        let derived_path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id,
+        );
+        let baseline = prepare(&node).unwrap();
+        assert!(derived_path.is_file());
+        let valid_bytes = std::fs::read(&derived_path).unwrap();
+        node.shutdown().unwrap();
+
+        // 1. Truncated derived file -> ignored, rebuilt cleanly from authority.
+        std::fs::write(&derived_path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+        let after_trunc = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let rebuilt = prepare(&after_trunc).unwrap();
+        assert_same_projection(&baseline, &rebuilt);
+        assert_eq!(
+            after_trunc.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 0,
+                persisted_seeds: 0,
+                persisted_writes: 1,
+                incremental_deltas: 0,
+                full_walks: 1,
+            }
+        );
+        after_trunc.shutdown().unwrap();
+
+        // 2. Single-bit flip in payload -> SHA-256 mismatch -> ignored & rebuilt.
+        let mut flipped = valid_bytes.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x01;
+        std::fs::write(&derived_path, &flipped).unwrap();
+        let after_flip = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let rebuilt = prepare(&after_flip).unwrap();
+        assert_same_projection(&baseline, &rebuilt);
+        assert_eq!(
+            after_flip
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            0
+        );
+        assert_eq!(
+            after_flip.upload_visibility_persistence_stats().full_walks,
+            1
+        );
+        after_flip.shutdown().unwrap();
+
+        // 3. Trailing garbage byte -> ignored & rebuilt.
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0x42);
+        std::fs::write(&derived_path, &trailing).unwrap();
+        let after_trailing = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let rebuilt = prepare(&after_trailing).unwrap();
+        assert_same_projection(&baseline, &rebuilt);
+        assert_eq!(
+            after_trailing
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            0
+        );
+        after_trailing.shutdown().unwrap();
+
+        // 4. Symlink replacement -> O_NOFOLLOW refuses load and rebuilds cleanly.
+        #[cfg(unix)]
+        {
+            let decoy = scratch.0.join("decoy.fguv1");
+            std::fs::write(&decoy, &valid_bytes).unwrap();
+            std::fs::remove_file(&derived_path).unwrap();
+            std::os::unix::fs::symlink(&decoy, &derived_path).unwrap();
+            let after_symlink =
+                OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+            let rebuilt = prepare(&after_symlink).unwrap();
+            assert_same_projection(&baseline, &rebuilt);
+            assert_eq!(
+                after_symlink
+                    .upload_visibility_persistence_stats()
+                    .persisted_hits,
+                0
+            );
+            assert_eq!(
+                after_symlink
+                    .upload_visibility_persistence_stats()
+                    .full_walks,
+                1
+            );
+            after_symlink.shutdown().unwrap();
+        }
+
+        // 5. Stricter limits MUST NEVER reuse the looser persisted file.
+        std::fs::write(&derived_path, &valid_bytes).unwrap();
+        let strict_edges = OneNode::open_existing(
+            persistent_config(&scratch.0, format)
+                .with_upload_visible_graph_edges(1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(prepare(&strict_edges).is_err());
+        assert_eq!(
+            strict_edges
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            0
+        );
+        assert_eq!(
+            strict_edges
+                .upload_visibility_persistence_stats()
+                .persisted_writes,
+            0
+        );
+        strict_edges.shutdown().unwrap();
+
+        let strict_bytes = OneNode::open_existing(
+            persistent_config(&scratch.0, format).with_selected_pack_byte_envelope(1),
+        )
+        .unwrap();
+        assert!(prepare(&strict_bytes).is_err());
+        assert_eq!(
+            strict_bytes
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            0
+        );
+        strict_bytes.shutdown().unwrap();
+
+        // 6. Paired permitted twin with original limits still hits persisted file.
+        let permitted = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let reused = prepare(&permitted).unwrap();
+        assert_same_projection(&baseline, &reused);
+        assert_eq!(
+            permitted
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            1
+        );
+        permitted.shutdown().unwrap();
+
+        // 7. Refused or deadline-expired walk on a clean storage root writes NO file.
+        std::fs::remove_file(&derived_path).unwrap();
+        let expired_node = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let request = expired_node.request_context();
+        let materialized = expired_node
+            .runtime()
+            .block_on(expired_node.materialize_admission_in(&request))
+            .unwrap();
+        let mut expired = session_deadline();
+        expired.started -= Duration::from_secs(3600);
+        assert!(
+            expired_node
+                .prepare_visible_upload_pack(
+                    &request,
+                    &materialized,
+                    &WireLimits::default(),
+                    &expired,
+                )
+                .is_err()
+        );
+        assert!(
+            !derived_path.exists(),
+            "deadline-refused walk must never write a persisted projection"
+        );
+        expired_node.shutdown().unwrap();
+
+        drop(scratch);
+    }
+}
+
+#[test]
+fn incremental_delta_falls_back_cleanly_when_force_push_shrinks_within_tight_edge_budget() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            private,
+            ..
+        } = super::super::fixture_with_configuration(
+            format,
+            b"tight budget payload\n".to_vec(),
+            |config| config.with_persistent_upload_visibility(true),
+        );
+        let initial = prepare(&node).unwrap();
+        let initial_edges: usize = initial.facts.values().map(|f| f.charged).sum();
+        node.shutdown().unwrap();
+
+        // Open a service whose edge ceiling is EXACTLY `initial_edges`: adding
+        // a new commit without deleting `private` would exceed the ceiling,
+        // whereas deleting `private` and pushing a 1-file commit stays within it!
+        let mut tight = OneNode::open_existing(
+            persistent_config(&scratch.0, format)
+                .with_upload_visible_graph_edges(initial_edges)
+                .unwrap(),
+        )
+        .unwrap();
+        tight.bring_into_service_at_current_head().unwrap();
+        let before = prepare(&tight).unwrap();
+        assert_same_projection(&initial, &before);
+
+        delete_named_ref(&tight, private, b"refs/heads/private", b"ij46-tight-del");
+        let new_blob = b"small replacement\n".to_vec();
+        let new_blob_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &new_blob);
+        let new_tree = tree_bytes(&[(b"100644", b"tiny.txt", new_blob_id)]);
+        let new_tree_id = git_object_id(format, crypto_object_kind(ObjectType::Tree), &new_tree);
+        let new_commit = commit_bytes(new_tree_id, &[public]);
+        let new_commit_id =
+            git_object_id(format, crypto_object_kind(ObjectType::Commit), &new_commit);
+        push_ref_with_objects(
+            &tight,
+            public,
+            new_commit_id,
+            b"refs/heads/public",
+            &[
+                (ObjectType::Blob, new_blob),
+                (ObjectType::Tree, new_tree),
+                (ObjectType::Commit, new_commit),
+            ],
+            b"ij46-tight-push",
+        );
+
+        let after = prepare(&tight).unwrap();
+        assert!(after.closure.objects().contains(&new_commit_id));
+        assert!(!after.closure.objects().contains(&private));
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &after, "tight-budget-shrink");
+        tight.shutdown().unwrap();
+        drop(scratch);
+    }
+}

@@ -4,6 +4,7 @@
 //! without sharing another connection's deadline or replacement proof.
 use super::*;
 use std::path::Path;
+mod incremental;
 mod shared;
 mod warmup;
 

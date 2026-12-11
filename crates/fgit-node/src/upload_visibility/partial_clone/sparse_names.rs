@@ -127,9 +127,9 @@ pub(super) fn resolve(
             return Err(invalid());
         }
         let mut found = None;
-        for (entry_name, &(child, kind)) in names.iter().zip(&item.edges) {
+        for (entry_name, &(child, kind)) in names.iter().zip(item.edges.iter()) {
             work.tick()?;
-            if entry_name == component {
+            if entry_name.as_ref() == component {
                 if found.replace(child).is_some()
                     || objects.get(&child).is_none_or(|object| object.kind != kind)
                 {
