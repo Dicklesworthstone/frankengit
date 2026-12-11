@@ -22,8 +22,8 @@ use super::{
     BTreeMap, Digest, Entry, GitHashAlgorithm, GitOid, IndexedDocument, LexicalError, LexicalHit,
     LexicalNamespace, LexicalQuery, LexicalQueryLimits, LexicalReport, LexicalSegment,
     LexicalTokenProfile, MAX_DOCUMENTS, MAX_FILE_BYTES, MAX_POSTINGS, MAX_RESULT_BYTES,
-    MAX_SEGMENT_BUILD_ATTEMPTS, MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES,
-    MAX_TERMS, Postings, QueryBudget, SourceDocument, Term, bounded_add, check, path_valid,
+    MAX_SEGMENT_BUILD_WORK, MAX_SEGMENT_BYTES, MAX_SOURCE_BYTES, MAX_TERMS, Postings, QueryBudget,
+    SourceDocument, Term, bounded_add, check, path_valid,
 };
 use crate::{
     BuilderProfileId, GenerationActivation, GenerationAuthority, GenerationAuthorityError,

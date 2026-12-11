@@ -314,7 +314,7 @@ impl LexicalReuse {
     ///
     /// The source owner must supply a complete independently verified inventory.
     /// Namespace/ref must match this base; source position may advance. Work,
-    /// corpus size, segments and deterministic left-first splitting are bounded.
+    /// corpus size, segments and deterministic first-fit packing are bounded.
     pub fn prepare(
         &self,
         source: LexicalSource,

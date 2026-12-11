@@ -256,12 +256,22 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence)
   let total = 0; previous = ''; const paths = new Set(value.hits.map(h => h.path_hex));
   for (const omission of value.omissions) {
     check(); keys(omission, ['path_hex', 'blob', 'source_bytes', 'reason', 'limit']); path(omission.path_hex); oid(omission.blob, q.scope.object_format);
-    count(omission.limit, LIMITS.file, 1); count(omission.source_bytes, LIMITS.source, omission.limit + 1);
-    if (omission.reason !== 'file_bytes' || omission.path_hex <= previous || paths.has(omission.path_hex)) fail('invalid_context_omission');
+    count(omission.limit, LIMITS.file, 1); count(omission.source_bytes, LIMITS.source, 1);
+    if (!lexicalOmissionDiagnostic(omission) || omission.path_hex <= previous || paths.has(omission.path_hex)) fail('invalid_context_omission');
     previous = omission.path_hex; total += omission.source_bytes;
   }
   if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.source) fail('invalid_context_omission_accounting');
   return false;
+}
+// A file over the selected per-file bound, or one admitted file that alone
+// exceeds a fixed index-segment bound: 32,768 distinct terms or 1 MiB encoded
+// (docs/NATIVE_SOURCE_INDEX.md, frankengit-1v5k). Each segment reason binds
+// exactly one limit, and such a file can be smaller than its limit: about
+// 300 KB of distinct 8-byte words already encodes past 1 MiB.
+const LEXICAL_SEGMENT_LIMITS = new Map([['segment_terms', 32_768], ['segment_bytes', 1024 * 1024]]);
+function lexicalOmissionDiagnostic(omission) {
+  if (omission.reason === 'file_bytes') return omission.source_bytes > omission.limit;
+  return LEXICAL_SEGMENT_LIMITS.get(omission.reason) === omission.limit && omission.source_bytes <= LIMITS.file;
 }
 // Symbol declarations are a distinct native profile, never folded lexical
 // terms. A missing optional index is not an empty successful symbol corpus.

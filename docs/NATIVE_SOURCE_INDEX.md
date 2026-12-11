@@ -55,17 +55,18 @@ segment, and packing resumes at k. No other refusal cuts a window, so no
 malformed document can be skipped by splitting. A document is processed at most
 three times. The earlier left-first bisection re-read a large file once per
 halving level, and on beads_rust (21 files of 1-8 MiB) it exceeded the 1 GiB
-reprocessing budget. At most 1,024 build attempts and 1 GiB of input
-reprocessing are admitted, alongside the 256-segment and 128 MiB encoded-index
-ceilings. Source
-buffers are dropped before the asynchronous staging phase. This is bounded
+work budget. At most 1,024 build attempts and 1 GiB of input processing, summed
+over every attempt including the first pass, are admitted, alongside the
+256-segment and 128 MiB encoded-index ceilings. Source buffers are dropped
+before the asynchronous staging phase. This is bounded
 whole-tree rebuilding, not incremental/tombstone indexing or a claim of bounded
 peak RSS/throughput.
 
-One file can exceed a segment by itself, refused with nothing before it, and
-then no packing can place it: its own
-distinct terms pass the 32,768-term segment dictionary, or its own encoding
-passes the 1 MiB segment bound. Such a file is recorded as an authenticated
+A file can exceed a segment by itself: it is refused even as the first
+document of a window, so no packing can place it. Its own distinct terms pass
+the 32,768-term segment dictionary, or its own encoding passes the 1 MiB
+segment bound. Such a file can be smaller than 1 MiB of source: about 300 KB
+of distinct 8-byte words already encodes past 1 MiB. Such a file is recorded as an authenticated
 `segment_terms` or `segment_bytes` omission with its exact path, blob, byte
 count and that fixed bound as `limit` (32768 or 1048576). Its document ID stays
 unused and its neighbours keep theirs, so the rest of the tree is indexed and

@@ -360,7 +360,9 @@ fn envelope_refusals_name_the_command_that_hit_them() {
     use fgit_pack::{PackError, PackWriteError};
 
     let pack = |error| NodePackMaterializationRefusal::Pack(Box::new(error));
-    for (refusal, served) in [
+    // Each limit refusal, as a served clone and as a local export report it.
+    // The served text is what the Git ERR packet has always carried.
+    for (refusal, served, exported) in [
         (
             pack(PackWriteError::Pack(PackError::TotalExpandedLimit {
                 actual: 2 << 20,
@@ -368,6 +370,8 @@ fn envelope_refusals_name_the_command_that_hit_them() {
             })),
             "pack needs 2 MiB of objects, over this server's upload envelope (1 MiB of objects); \
              the operator can raise it with fg serve --pack-max-expanded-mib",
+            "pack needs 2 MiB of objects, over this export's pack envelope (1 MiB of objects); \
+             the operator can raise it with fg export ... --pack-max-expanded-mib <MiB>",
         ),
         (
             pack(PackWriteError::OutputLimit {
@@ -376,6 +380,26 @@ fn envelope_refusals_name_the_command_that_hit_them() {
             }),
             "pack needs 3 MiB of pack output, over this server's upload envelope (2 MiB of pack \
              output); the operator can raise it with fg serve --pack-max-expanded-mib",
+            "pack needs 3 MiB of pack output, over this export's pack envelope (2 MiB of pack \
+             output); the operator can raise it with fg export ... --pack-max-expanded-mib <MiB>",
+        ),
+        (
+            pack(PackWriteError::Pack(PackError::ObjectSizeLimit {
+                actual: 4096,
+                limit: 4095,
+            })),
+            "an object of 4096 bytes is over this server's per-object limit (4095 bytes); the \
+             operator can raise the blob limit with fg serve --pack-max-blob-mib",
+            "an object of 4096 bytes is over this export's per-object limit (4095 bytes); the \
+             operator can raise the blob limit with fg export ... --pack-max-blob-mib <MiB>",
+        ),
+        (
+            pack(PackWriteError::WindowCacheLimit {
+                resident: 5 << 20,
+                limit: 4 << 20,
+            }),
+            "pack delta window needs 5 MiB of objects, over this server's 4 MiB window",
+            "pack delta window needs 5 MiB of objects, over this export's 4 MiB window",
         ),
     ] {
         assert_eq!(refusal.to_string(), served);
@@ -383,17 +407,9 @@ fn envelope_refusals_name_the_command_that_hit_them() {
             refusal.display_for(PackEnvelopeCommand::Serve).to_string(),
             served
         );
-        let export = refusal.display_for(PackEnvelopeCommand::Export).to_string();
-        assert!(!export.contains("fg serve"), "{export}");
-        assert!(
-            export.contains("over this export's pack envelope ("),
-            "{export}"
-        );
-        assert!(
-            export.ends_with(
-                "the operator can raise it with fg export ... --pack-max-expanded-mib <MiB>"
-            ),
-            "{export}"
+        assert_eq!(
+            refusal.display_for(PackEnvelopeCommand::Export).to_string(),
+            exported
         );
     }
     for other in [

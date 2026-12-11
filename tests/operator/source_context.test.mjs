@@ -207,6 +207,32 @@ test('omission inventory is retained and prevents a complete-coverage claim', ()
   const bad = structuredClone(raw); bad.retrieval.path.omissions[0].blob = 'f'.repeat(40); assert.throws(() => validate(bad, q));
 });
 
+test('segment-capacity omissions bind their one fixed limit and forged twins refuse', () => {
+  // frankengit-1v5k: an admitted file that alone exceeds one index segment is
+  // omitted with segment_terms (32,768 terms) or segment_bytes (1 MiB encoded).
+  const outcome = fields => {
+    const q = input(), raw = report(q);
+    const omissions = [{ path_hex: hex('large'), blob: 'e'.repeat(40), ...fields }];
+    for (const c of [raw.retrieval.content, raw.retrieval.path]) Object.assign(c, { schema_version: 2, index_profile: 'ascii-word-postings-omissions-v1',
+      coverage_complete: false, omitted_files: 1, omitted_source_bytes: fields.source_bytes, omissions: structuredClone(omissions) });
+    raw.retrieval.retained_result_bytes += 2 * (5 + 96); raw.retrieval.complete = raw.complete = false;
+    try { return validate(raw, q).complete; } catch (error) { return error.code ?? error.message; }
+  };
+  // A segment_bytes file can be smaller than its limit; a segment_terms file
+  // can be as large as the per-file bound.
+  for (const fields of [{ source_bytes: 300_000, reason: 'segment_bytes', limit: 1024 * 1024 },
+    { source_bytes: 5_447_323, reason: 'segment_terms', limit: 32_768 },
+    { source_bytes: LIMITS.file, reason: 'segment_terms', limit: 32_768 },
+    { source_bytes: 1024 * 1024 + 1, reason: 'file_bytes', limit: 1024 * 1024 }]) assert.equal(outcome(fields), false, JSON.stringify(fields));
+  // Near-identical forgeries: another limit, a swapped or unknown reason, a
+  // source over the per-file bound, or a file_bytes receipt within its limit.
+  for (const fields of [{ source_bytes: 300_000, reason: 'segment_bytes', limit: 1024 * 1024 + 1 },
+    { source_bytes: 300_000, reason: 'segment_terms', limit: 1024 * 1024 },
+    { source_bytes: 300_000, reason: 'segment_lines', limit: 32_768 },
+    { source_bytes: LIMITS.file + 1, reason: 'segment_terms', limit: 32_768 },
+    { source_bytes: 1024 * 1024, reason: 'file_bytes', limit: 1024 * 1024 }]) assert.equal(outcome(fields), 'invalid_context_omission', JSON.stringify(fields));
+});
+
 test('maintenance may advance observed checkpoints without rewriting the queried generation', () => {
   const q = input(), raw = report(q);
   raw.retrieval.path.selected_index_number = 9; raw.retrieval.path.selected_index_token = `alg:2:${'e'.repeat(64)}`;

@@ -1354,10 +1354,22 @@ pub enum NodePackMaterializationRefusal {
 /// refusal names the remedy for the command that hit it (frankengit-oyq1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackEnvelopeCommand {
-    /// A served clone or fetch: `fg serve --pack-max-expanded-mib`.
+    /// A served clone or fetch: `fg serve --pack-max-expanded-mib` and
+    /// `--pack-max-blob-mib`.
     Serve,
-    /// A local `fg export`, which takes its own `--pack-max-expanded-mib`.
+    /// A local `fg export`, which takes its own `--pack-max-expanded-mib` and
+    /// `--pack-max-blob-mib`.
     Export,
+}
+
+impl PackEnvelopeCommand {
+    /// Whose limit a refusal names.
+    const fn owner(self) -> &'static str {
+        match self {
+            Self::Serve => "this server's",
+            Self::Export => "this export's",
+        }
+    }
 }
 
 impl Display for NodePackMaterializationRefusal {
@@ -1380,8 +1392,9 @@ impl Display for RefusalFor<'_> {
 
 impl NodePackMaterializationRefusal {
     /// The refusal text for `command`. It differs from [`Display`] only for a
-    /// pack over its envelope, which names that command's own flag: a local
-    /// export must not be told to restart a server.
+    /// pack over its envelope, an object over the per-object limit, or a delta
+    /// window over its bound: those name the command's own limit and flag, so
+    /// a local export is never told to restart a server.
     #[must_use]
     pub fn display_for(&self, command: PackEnvelopeCommand) -> impl Display + '_ {
         RefusalFor {
@@ -1431,8 +1444,9 @@ impl NodePackMaterializationRefusal {
                 }
                 PackWriteError::WindowCacheLimit { resident, limit } => write!(
                     formatter,
-                    "pack delta window needs {} of objects, over this server's {} window",
+                    "pack delta window needs {} of objects, over {} {} window",
                     envelope_size(*resident),
+                    command.owner(),
                     envelope_size(*limit)
                 ),
                 // A selected blob over the planner's ceiling, or a stored
@@ -1440,10 +1454,15 @@ impl NodePackMaterializationRefusal {
                 // which counts the object's framing and envelope too.
                 PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit }) => write!(
                     formatter,
-                    "an object of {} is over this server's per-object limit ({}); the \
-                     operator can raise the blob limit with fg serve --pack-max-blob-mib",
+                    "an object of {} is over {} per-object limit ({}); the operator can \
+                     raise the blob limit with {}",
                     envelope_size(*actual),
-                    envelope_size(*limit)
+                    command.owner(),
+                    envelope_size(*limit),
+                    match command {
+                        PackEnvelopeCommand::Serve => "fg serve --pack-max-blob-mib",
+                        PackEnvelopeCommand::Export => "fg export ... --pack-max-blob-mib <MiB>",
+                    }
                 ),
                 _ => Display::fmt(error, formatter),
             },

@@ -15,10 +15,10 @@ pub enum LexicalOmissionReason {
     /// The blob exceeds the selected per-file byte bound.
     FileBytes,
     /// The file alone holds more distinct terms than one segment's dictionary
-    /// admits (`MAX_TERMS`), so no bisection can place it (frankengit-1v5k).
+    /// admits (`MAX_TERMS`), so no segment can hold it (frankengit-1v5k).
     SegmentTerms,
     /// The file alone encodes past one segment's byte bound
-    /// (`MAX_SEGMENT_BYTES`), so no bisection can place it (frankengit-1v5k).
+    /// (`MAX_SEGMENT_BYTES`), so no segment can hold it (frankengit-1v5k).
     SegmentBytes,
 }
 impl LexicalOmissionReason {

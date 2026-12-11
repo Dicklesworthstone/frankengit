@@ -3493,47 +3493,59 @@ mod command_time_policy_tests {
         assert!(!size.contains("command clock"), "{size}");
     }
 
-    /// An export over its pack envelope names `fg export`'s own flag. It used
-    /// to tell the operator to raise `fg serve --pack-max-expanded-mib`, a
-    /// server the export never ran (asupersync full-history export, 2026-12-10).
-    /// The same refusal served to a clone keeps the serving remedy.
+    /// An export over its pack envelope or its per-object limit names
+    /// `fg export`'s own flag. It used to tell the operator to raise
+    /// `fg serve --pack-max-expanded-mib` (or `--pack-max-blob-mib`), a server
+    /// the export never ran (asupersync full-history export, 2026-12-10). The
+    /// same refusal served to a clone keeps the serving remedy.
     #[test]
     fn export_envelope_refusal_names_the_export_flag_not_the_server() {
         use super::CliRefusal;
         use fgit_node::NodePackMaterializationRefusal;
         use fgit_pack::{PackError, PackWriteError};
 
-        for error in [
-            PackWriteError::Pack(PackError::TotalExpandedLimit {
-                actual: 17_191_866_583,
-                limit: 16384 << 20,
-            }),
-            PackWriteError::OutputLimit {
-                attempted: 3 << 20,
-                limit: 2 << 20,
-            },
+        let export = |text: &str| format!("cannot materialize authority-selected export: {text}");
+        for (error, served, exported) in [
+            (
+                PackWriteError::Pack(PackError::TotalExpandedLimit {
+                    actual: 17_191_866_583,
+                    limit: 16384 << 20,
+                }),
+                "pack needs 17191866583 bytes of objects, over this server's upload envelope \
+                 (16384 MiB of objects); the operator can raise it with fg serve \
+                 --pack-max-expanded-mib",
+                "pack needs 17191866583 bytes of objects, over this export's pack envelope \
+                 (16384 MiB of objects); the operator can raise it with fg export ... \
+                 --pack-max-expanded-mib <MiB>",
+            ),
+            (
+                PackWriteError::OutputLimit {
+                    attempted: 3 << 20,
+                    limit: 2 << 20,
+                },
+                "pack needs 3 MiB of pack output, over this server's upload envelope (2 MiB of \
+                 pack output); the operator can raise it with fg serve --pack-max-expanded-mib",
+                "pack needs 3 MiB of pack output, over this export's pack envelope (2 MiB of \
+                 pack output); the operator can raise it with fg export ... \
+                 --pack-max-expanded-mib <MiB>",
+            ),
+            (
+                PackWriteError::Pack(PackError::ObjectSizeLimit {
+                    actual: 40 << 20,
+                    limit: 32 << 20,
+                }),
+                "an object of 40 MiB is over this server's per-object limit (32 MiB); the \
+                 operator can raise the blob limit with fg serve --pack-max-blob-mib",
+                "an object of 40 MiB is over this export's per-object limit (32 MiB); the \
+                 operator can raise the blob limit with fg export ... --pack-max-blob-mib <MiB>",
+            ),
         ] {
             let node = NodePackMaterializationRefusal::Pack(Box::new(error));
-            let served = node.to_string();
-            assert!(
-                served.ends_with("the operator can raise it with fg serve --pack-max-expanded-mib"),
-                "{served}"
+            assert_eq!(node.to_string(), served);
+            assert_eq!(
+                CliRefusal::ExportMaterialization(Box::new(node)).to_string(),
+                export(exported)
             );
-            let export = CliRefusal::ExportMaterialization(Box::new(node)).to_string();
-            assert!(
-                export.ends_with(
-                    "pack needs 17191866583 bytes of objects, over this export's pack envelope \
-                     (16384 MiB of objects); the operator can raise it with fg export ... \
-                     --pack-max-expanded-mib <MiB>"
-                ) || export.ends_with(
-                    "pack needs 3 MiB of pack output, over this export's pack envelope (2 MiB of \
-                     pack output); the operator can raise it with fg export ... \
-                     --pack-max-expanded-mib <MiB>"
-                ),
-                "{export}"
-            );
-            assert!(!export.contains("fg serve"), "{export}");
-            assert!(!export.contains("command clock"), "{export}");
         }
     }
 }
