@@ -5,7 +5,21 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { observations, type PullComment, type PullHistory } from "./forge";
+import {
+  commitDiff,
+  commitRange,
+  detectObjectFormat,
+  type Forge,
+  forgeLastChanges,
+  type NativeReviewEntry,
+  observations,
+  parseCommitBody,
+  type PullComment,
+  type PullHistory,
+  reviewEntriesToFileDiffs,
+  strToHex,
+  wholeTree,
+} from "./forge";
 import { type Commit, splitOn } from "./git";
 import { commitPage, diffSection, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
 import type { FileDiff } from "./render";
@@ -266,5 +280,253 @@ describe("diffSection", () => {
     expect(html).not.toContain("addition");
     expect(html).toContain("&lt;b&gt;.txt");
     expect(html).toContain("<details class=\"filetoc box\" open>");
+  });
+});
+
+describe("native Forge Source API viewer client", () => {
+  test("parseCommitBody decodes headers, multiline gpgsig, parents, subject and body", () => {
+    const raw = new TextEncoder().encode(
+      [
+        `tree ${"a".repeat(40)}`,
+        `parent ${A}`,
+        `parent ${B}`,
+        "author Ada Lovelace <ada@example.com> 1700000001 +0000",
+        "committer Charles Babbage <cb@example.com> 1700000002 -0500",
+        "gpgsig -----BEGIN PGP SIGNATURE-----",
+        " ",
+        " iQIzBAABCAAdFiEEexample",
+        " -----END PGP SIGNATURE-----",
+        "",
+        "Merge branch 'feature'",
+        "",
+        "Details line 1",
+        "Details line 2",
+        "",
+      ].join("\n"),
+    );
+    const parsed = parseCommitBody(C, raw);
+    expect(parsed.oid).toBe(C);
+    expect(parsed.tree).toBe("a".repeat(40));
+    expect(parsed.parents).toEqual([A, B]);
+    expect(parsed.author).toEqual({ name: "Ada Lovelace", email: "ada@example.com", time: 1700000001, tz: "+0000" });
+    expect(parsed.committer).toEqual({ name: "Charles Babbage", email: "cb@example.com", time: 1700000002, tz: "-0500" });
+    expect(parsed.subject).toBe("Merge branch 'feature'");
+    expect(parsed.body).toBe("Details line 1\nDetails line 2");
+  });
+
+  test("reviewEntriesToFileDiffs reconstructs hunks, skips directory entries, and handles binary and object_only", () => {
+    const entries: NativeReviewEntry[] = [
+      {
+        path_hex: strToHex("src"),
+        kind: "added",
+        before: null,
+        after: { object_id: "1".repeat(40), mode: "040000" },
+        content: { kind: "object_only" },
+      },
+      {
+        path_hex: strToHex("src/lib.rs"),
+        kind: "modified",
+        before: { object_id: "2".repeat(40), mode: "100644" },
+        after: { object_id: "3".repeat(40), mode: "100644" },
+        content: {
+          kind: "text",
+          additions: 1,
+          deletions: 1,
+          before_bytes: 18,
+          after_bytes: 18,
+          hunks: [
+            {
+              old: { byte_start: 0, byte_end: 18, line_start: 0, line_count: 3 },
+              new: { byte_start: 0, byte_end: 18, line_start: 0, line_count: 3 },
+              before_hex: strToHex("one\ntwo\nthree\n"),
+              after_hex: strToHex("one\nTWO\nthree\n"),
+            },
+          ],
+        },
+      },
+      {
+        path_hex: strToHex("logo.png"),
+        kind: "added",
+        before: null,
+        after: { object_id: "4".repeat(40), mode: "100644" },
+        content: { kind: "binary", before_bytes: 0, after_bytes: 512 },
+      },
+      {
+        path_hex: strToHex("huge.txt"),
+        kind: "modified",
+        before: { object_id: "5".repeat(40), mode: "100644" },
+        after: { object_id: "6".repeat(40), mode: "100644" },
+        content: { kind: "object_only" },
+      },
+    ];
+    const files = reviewEntriesToFileDiffs(entries, "too large");
+    expect(files.map((f) => f.newPath)).toEqual(["src/lib.rs", "logo.png", "huge.txt"]);
+    expect(files[0]!.hunks[0]!.header).toBe("@@ -1,3 +1,3 @@");
+    expect(files[0]!.hunks[0]!.lines).toEqual([
+      { t: " ", text: "one" },
+      { t: "-", text: "two" },
+      { t: "+", text: "TWO" },
+      { t: " ", text: "three" },
+    ]);
+    expect(files[1]!.binary).toBe(true);
+    expect(files[2]!.notDrawn).toBe("too large");
+  });
+
+  test("wholeTree, forgeLastChanges, commitRange, and commitDiff 413 fallback paginate cleanly over HTTP", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const seenCalls: { path: string; body: URLSearchParams }[] = [];
+    const commitRaw = (msg: string, parent?: string) =>
+      strToHex(
+        `tree ${"a".repeat(40)}\n${parent ? `parent ${parent}\n` : ""}author Ada <a@b> 1700000000 +0000\ncommitter Ada <a@b> 1700000000 +0000\n\n${msg}\n`,
+      );
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const path = url.slice(forge.url.length);
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      seenCalls.push({ path, body });
+      if (path === "/api/v1/source/whole-tree") {
+        if (!body.get("after_path_hex")) {
+          return new Response(
+            JSON.stringify({
+              snapshot_token: "alg:1:" + "0".repeat(64),
+              source_ref_tip: C,
+              entries: [{ path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: A, size: 12 }],
+              next_after_path_hex: strToHex("README.md"),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
+            entries: [{ path_hex: strToHex("src"), mode: "040000", kind: "directory", object_id: B, size: null }],
+            next_after_path_hex: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (path === "/api/v1/source/last-changes") {
+        if (!body.get("cursor")) {
+          return new Response(
+            JSON.stringify({
+              entries: [{ path_hex: strToHex("src"), commit_id: C }],
+              next_after_path_hex: null,
+              next_commit: B,
+              next_cursor: "v1:cur1",
+              root_reached: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { path_hex: strToHex("src"), commit_id: A },
+              { path_hex: strToHex("README.md"), commit_id: A },
+            ],
+            next_after_path_hex: null,
+            next_commit: null,
+            next_cursor: null,
+            root_reached: true,
+          }),
+          { status: 200 },
+        );
+      }
+      if (path === "/api/v1/source/commit-range") {
+        if (!body.get("cursor")) {
+          return new Response(
+            JSON.stringify({
+              snapshot_token: "alg:1:" + "0".repeat(64),
+              source_ref_tip: C,
+              commits: [{ object_id: C, body_hex: commitRaw("second", B) }],
+              next_cursor: "v1:cur2",
+              root_reached: false,
+              stop_reached: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
+            commits: [{ object_id: B, body_hex: commitRaw("first") }],
+            next_cursor: null,
+            root_reached: true,
+            stop_reached: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (path === "/api/v1/source/commit-diff") {
+        if (body.get("paths_only") !== "true") {
+          return new Response(JSON.stringify({ error: "diff_total_lines_limit_exceeded" }), { status: 413 });
+        }
+        return new Response(
+          JSON.stringify({
+            entries: [
+              {
+                path_hex: strToHex("big.rs"),
+                kind: "modified",
+                before: { object_id: A, mode: "100644" },
+                after: { object_id: B, mode: "100644" },
+                content: { kind: "object_only" },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    try {
+      const wt = await wholeTree(forge, { ref: "refs/heads/main", format: "sha1" });
+      expect(wt.entries.map((e) => [e.path, e.type, e.size])).toEqual([
+        ["README.md", "blob", 12],
+        ["src", "tree", -1],
+      ]);
+      const lc = await forgeLastChanges(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: wt.snapshotToken,
+        expectedRefTip: C,
+      });
+      // Newest window wins for `src`, older window supplies `README.md`.
+      expect(lc.get("src")).toBe(C);
+      expect(lc.get("README.md")).toBe(A);
+      const range = await commitRange(forge, { ref: "refs/heads/main", format: "sha1", expectedHead: wt.snapshotToken });
+      expect(range.commits.map((c) => [c.oid, c.subject])).toEqual([
+        [C, "second"],
+        [B, "first"],
+      ]);
+      const diff = await commitDiff(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: wt.snapshotToken,
+        expectedRefTip: C,
+        atCommit: C,
+      });
+      expect(diff.listedOnly).toBe(true);
+      expect(diff.files.length).toBe(1);
+      expect(diff.files[0]!.newPath).toBe("big.rs");
+      expect(diff.files[0]!.notDrawn).toContain("bounded line or byte limit");
+      expect(detectObjectFormat(new Map([["refs/heads/main", "a".repeat(64)]]))).toBe("sha256");
+      expect(seenCalls.length).toBe(8);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("generate.ts uses the native Forge Source API and never imports ./git or invokes stock git", () => {
+    const genSource = readFileSync(resolve(import.meta.dir, "./generate.ts"), "utf8");
+    expect(genSource).not.toContain('from "./git"');
+    expect(genSource).not.toContain("new Git(");
+    expect(genSource).not.toContain("Bun.spawn");
+    expect(genSource).toContain("wholeTree(");
+    expect(genSource).toContain("forgeLastChanges(");
+    expect(genSource).toContain("commitRange(");
+    expect(genSource).toContain("commitDiff(");
   });
 });

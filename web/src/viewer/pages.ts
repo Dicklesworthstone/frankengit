@@ -295,7 +295,7 @@ ${r.upstream ? `<li>${ICON.link}<a href="${escape(r.upstream)}" rel="nofollow no
 <li>${ICON.issue}<a href="${r.base}/issues/"><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
 <li>${ICON.pull}<a href="${r.base}/pulls/"><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
 </ul></section>`;
-  const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated from the refs that FrankenGit's <code>fg serve-http</code> advertised at ${date(Date.parse(x.generatedAt) / 1000, false)}, read from a Git mirror holding the same object ids. ${escape(r.branch)} is <a href="${r.base}/commit/${x.forgeTip}"><code>${short(x.forgeTip)}</code></a>. Issues and pull requests come from the forge's own API.</p></section>`;
+  const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated directly from FrankenGit's <code>fg serve-http</code> native source and forge APIs at ${date(Date.parse(x.generatedAt) / 1000, false)}, with no Git mirror. ${escape(r.branch)} is <a href="${r.base}/commit/${x.forgeTip}"><code>${short(x.forgeTip)}</code></a>. Issues and pull requests come from the forge's own API.</p></section>`;
   return {
     title: r.description ? `${r.owner}/${r.name}: ${r.description}` : `${r.owner}/${r.name}`,
     tab: "code",

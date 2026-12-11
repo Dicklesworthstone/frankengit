@@ -1,9 +1,13 @@
 // Reads what one `fg serve-http` forge publishes, for the page generator: its advertised refs
-// (the Git ref advertisement a clone starts with) and its issues and pull requests (the GET
-// routes, which carry no request quota). Every read uses a read-only credential, and every
-// page of a listing is pinned to the snapshot token of its first page, so one generation never
-// mixes two forge heads.
+// (the Git ref advertisement a clone starts with), its native Forge Source API (whole-tree,
+// last-changes, commit-range, commit-diff, blob, tag inspection, pull diff), and its issues and
+// pull requests. Every read uses a read-only credential, and every page of a listing is pinned to
+// the snapshot token of its first page, so one generation never mixes two forge heads.
 import { createHash } from "node:crypto";
+import type { Commit, Person, Ref, TreeEntry } from "./git";
+import type { DiffLine, FileDiff, Hunk } from "./render";
+
+export type { Commit, Person, Ref, TreeEntry };
 
 export interface Forge {
   /** http://127.0.0.1:8092/<repository id>.git */
@@ -316,4 +320,627 @@ export function observations(comments: readonly { actor: string; body: string }[
     i += first.parts - 1;
   }
   return out;
+}
+
+/* ---------------------------------------------------------------- native Forge Source API */
+
+export type ObjectFormat = "sha1" | "sha256";
+
+const utf8Text = new TextDecoder("utf-8", { fatal: false });
+const utf8Enc = new TextEncoder();
+
+export function detectObjectFormat(refs: Map<string, string>): ObjectFormat {
+  for (const oid of refs.values()) {
+    if (oid.length === 64) return "sha256";
+    if (oid.length === 40) return "sha1";
+  }
+  return "sha1";
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export function strToHex(text: string): string {
+  return bytesToHex(utf8Enc.encode(text));
+}
+
+export function hexToStr(hex: string): string {
+  return utf8Text.decode(hexToBytes(hex));
+}
+
+async function postForm(forge: Forge, path: string, fields: Record<string, string | undefined>): Promise<Response> {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined) params.set(k, v);
+  }
+  const body = params.toString();
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(forge.url + path, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${forge.token}`,
+        accept: "application/json",
+        "content-type": "application/x-www-form-urlencoded",
+        "user-agent": UA,
+      },
+      body,
+      signal: AbortSignal.timeout(180_000),
+    });
+    if ((r.status === 429 || r.status === 503) && attempt < 6) {
+      const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
+      await r.arrayBuffer();
+      await Bun.sleep(wait * 1000);
+      continue;
+    }
+    return r;
+  }
+}
+
+async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>): Promise<T> {
+  const r = await postForm(forge, path, fields);
+  const body = await r.text();
+  if (!r.ok) throw new Error(`forge ${path}: ${r.status} ${body.slice(0, 300)}`);
+  return JSON.parse(body) as T;
+}
+
+function parsePerson(raw: string): Person {
+  const m = raw.match(/^(.*?) <([^>]*)> (-?\d+) ([+-]\d{4})$/);
+  if (!m) return { name: raw, email: "", time: 0, tz: "+0000" };
+  return { name: m[1]!, email: m[2]!, time: Number(m[3]), tz: m[4]! };
+}
+
+/** Parses raw Git commit body bytes into the viewer's `Commit` structure. */
+export function parseCommitBody(oid: string, raw: Uint8Array): Commit {
+  const text = utf8Text.decode(raw);
+  const split = text.indexOf("\n\n");
+  const headerPart = split < 0 ? text : text.slice(0, split);
+  const msgPart = (split < 0 ? "" : text.slice(split + 2)).replace(/\n+$/, "");
+  let tree = "";
+  const parents: string[] = [];
+  let author: Person = { name: "", email: "", time: 0, tz: "+0000" };
+  let committer: Person = { name: "", email: "", time: 0, tz: "+0000" };
+  for (const line of headerPart.split("\n")) {
+    if (line.startsWith(" ")) continue; // multiline header continuation (e.g. gpgsig)
+    const sp = line.indexOf(" ");
+    if (sp < 0) continue;
+    const key = line.slice(0, sp);
+    const val = line.slice(sp + 1);
+    if (key === "tree") tree = val;
+    else if (key === "parent") parents.push(val);
+    else if (key === "author") author = parsePerson(val);
+    else if (key === "committer") committer = parsePerson(val);
+  }
+  const nl = msgPart.indexOf("\n");
+  return {
+    oid,
+    tree,
+    parents,
+    author,
+    committer,
+    subject: nl < 0 ? msgPart : msgPart.slice(0, nl),
+    body: nl < 0 ? "" : msgPart.slice(nl + 1).replace(/^\n+/, ""),
+  };
+}
+
+/** Resolves advertised refs through the forge's own API (peeling annotated tags without stock git). */
+export async function resolveForgeRefs(
+  forge: Forge,
+  ad: Advertisement,
+  format: ObjectFormat,
+  expectedHead?: string,
+): Promise<Ref[]> {
+  const out: Ref[] = [];
+  const names = [...ad.refs.keys()].sort();
+  for (const name of names) {
+    const oid = ad.refs.get(name)!;
+    if (name.startsWith("refs/tags/")) {
+      const inspected = await postFormJson<{
+        object_id: string;
+        peeled_object: string;
+        peeled_kind: string;
+        annotation_count: number;
+      }>(forge, "/api/v1/source/tags/inspect", {
+        object_format: format,
+        ref_hex: strToHex(name),
+        expected_head: expectedHead,
+      });
+      if (inspected.peeled_kind !== "commit") continue;
+      out.push({
+        name,
+        oid: inspected.object_id,
+        commit: inspected.peeled_object,
+        annotated: inspected.annotation_count > 0,
+      });
+    } else {
+      out.push({ name, oid, commit: oid, annotated: false });
+    }
+  }
+  return out;
+}
+
+/** Paginates `POST /api/v1/source/whole-tree` into the full `TreeEntry[]` list for a ref/commit. */
+export async function wholeTree(
+  forge: Forge,
+  params: {
+    ref: string;
+    format: ObjectFormat;
+    expectedHead?: string;
+    expectedRefTip?: string;
+    atCommit?: string;
+    limit?: number;
+  },
+): Promise<{ snapshotToken: string; sourceRefTip: string; entries: TreeEntry[] }> {
+  const entries: TreeEntry[] = [];
+  let snapshotToken = params.expectedHead;
+  let sourceRefTip = params.expectedRefTip;
+  let afterPathHex: string | undefined;
+  const limit = String(params.limit ?? 1000);
+  for (;;) {
+    const page = await postFormJson<{
+      snapshot_token: string;
+      source_ref_tip: string;
+      entries: { path_hex: string; mode: string; kind: string; object_id: string; size: number | null }[];
+      next_after_path_hex: string | null;
+    }>(forge, "/api/v1/source/whole-tree", {
+      object_format: params.format,
+      ref_hex: strToHex(params.ref),
+      expected_head: snapshotToken,
+      expected_ref_tip: sourceRefTip,
+      at_commit: params.atCommit,
+      after_path_hex: afterPathHex,
+      limit,
+      include_blob_sizes: "true",
+    });
+    snapshotToken ??= page.snapshot_token;
+    sourceRefTip ??= page.source_ref_tip;
+    for (const e of page.entries) {
+      const type: TreeEntry["type"] = e.kind === "directory" ? "tree" : e.kind === "gitlink" ? "commit" : "blob";
+      entries.push({
+        mode: e.mode,
+        type,
+        oid: e.object_id,
+        size: e.size === null ? -1 : e.size,
+        path: hexToStr(e.path_hex),
+      });
+    }
+    if (!page.next_after_path_hex) break;
+    afterPathHex = page.next_after_path_hex;
+  }
+  return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, entries };
+}
+
+/** Paginates `POST /api/v1/source/last-changes` across commit windows and pages. */
+export async function forgeLastChanges(
+  forge: Forge,
+  params: {
+    ref: string;
+    format: ObjectFormat;
+    expectedHead: string;
+    expectedRefTip: string;
+    maxCommits?: number;
+    limit?: number;
+  },
+): Promise<Map<string, string>> {
+  const last = new Map<string, string>();
+  let cursor: string | undefined;
+  let startCommit: string | undefined;
+  const maxCommits = String(params.maxCommits ?? 2048);
+  const limit = String(params.limit ?? 2000);
+  for (;;) {
+    let afterPathHex: string | undefined;
+    let nextCursor: string | null = null;
+    let nextCommit: string | null = null;
+    let rootReached = false;
+    for (;;) {
+      const page = await postFormJson<{
+        entries: { path_hex: string; commit_id: string }[];
+        next_after_path_hex: string | null;
+        next_commit: string | null;
+        next_cursor: string | null;
+        root_reached: boolean;
+      }>(forge, "/api/v1/source/last-changes", {
+        object_format: params.format,
+        ref_hex: strToHex(params.ref),
+        expected_head: params.expectedHead,
+        expected_ref_tip: params.expectedRefTip,
+        cursor,
+        start_commit: cursor ? undefined : startCommit,
+        after_path_hex: afterPathHex,
+        max_commits: maxCommits,
+        limit,
+      });
+      for (const e of page.entries) {
+        const path = hexToStr(e.path_hex);
+        if (!last.has(path)) last.set(path, e.commit_id);
+      }
+      if (page.next_after_path_hex) {
+        afterPathHex = page.next_after_path_hex;
+      } else {
+        nextCursor = page.next_cursor;
+        nextCommit = page.next_commit;
+        rootReached = page.root_reached;
+        break;
+      }
+    }
+    if (rootReached || (!nextCursor && !nextCommit)) break;
+    cursor = nextCursor ?? undefined;
+    startCommit = nextCommit ?? undefined;
+  }
+  return last;
+}
+
+/** Paginates `POST /api/v1/source/commit-range` along first-parent history. */
+export async function commitRange(
+  forge: Forge,
+  params: {
+    ref: string;
+    format: ObjectFormat;
+    expectedHead?: string;
+    expectedRefTip?: string;
+    stopCommit?: string;
+    stopWhenKnown?: ReadonlyMap<string, unknown> | ReadonlySet<string>;
+    limit?: number;
+    maxTotal?: number;
+  },
+): Promise<{ snapshotToken: string; sourceRefTip: string; commits: Commit[] }> {
+  const commits: Commit[] = [];
+  let snapshotToken = params.expectedHead;
+  let sourceRefTip = params.expectedRefTip;
+  let cursor: string | undefined;
+  const pageLimit = params.limit ?? 250;
+  for (;;) {
+    const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
+    if (remaining <= 0) break;
+    const page = await postFormJson<{
+      snapshot_token: string;
+      source_ref_tip: string;
+      commits: { object_id: string; body_hex: string }[];
+      next_cursor: string | null;
+      root_reached: boolean;
+      stop_reached: boolean;
+    }>(forge, "/api/v1/source/commit-range", {
+      object_format: params.format,
+      ref_hex: strToHex(params.ref),
+      expected_head: snapshotToken,
+      expected_ref_tip: sourceRefTip,
+      cursor,
+      stop_commit: params.stopCommit,
+      limit: String(remaining),
+    });
+    snapshotToken ??= page.snapshot_token;
+    sourceRefTip ??= page.source_ref_tip;
+    let hitKnown = false;
+    for (const row of page.commits) {
+      if (params.stopWhenKnown?.has(row.object_id)) {
+        hitKnown = true;
+        break;
+      }
+      commits.push(parseCommitBody(row.object_id, hexToBytes(row.body_hex)));
+    }
+    if (hitKnown || page.root_reached || page.stop_reached || !page.next_cursor) break;
+    cursor = page.next_cursor;
+  }
+  return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, commits };
+}
+
+/** Reads complete blob bytes for a path at the current ref tip via `POST /api/v1/source/blob`. */
+export async function readBlob(
+  forge: Forge,
+  params: {
+    ref: string;
+    path: string;
+    format: ObjectFormat;
+    expectedHead: string;
+    expectedCommit: string;
+  },
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let totalLen = 0;
+  let offset = 0;
+  for (;;) {
+    const page = await postFormJson<{
+      content_hex: string;
+      next_offset: number | null;
+    }>(forge, "/api/v1/source/blob", {
+      object_format: params.format,
+      ref_hex: strToHex(params.ref),
+      expected_head: params.expectedHead,
+      expected_commit: params.expectedCommit,
+      path_hex: strToHex(params.path),
+      offset: String(offset),
+      limit: String(1024 * 1024),
+    });
+    const part = hexToBytes(page.content_hex);
+    chunks.push(part);
+    totalLen += part.length;
+    if (page.next_offset === null) break;
+    offset = page.next_offset;
+  }
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+export interface NativeReviewHunk {
+  old: { byte_start: number; byte_end: number; line_start: number; line_count: number };
+  new: { byte_start: number; byte_end: number; line_start: number; line_count: number };
+  before_hex: string;
+  after_hex: string;
+}
+
+export interface NativeReviewEntry {
+  path_hex: string;
+  kind: "added" | "deleted" | "modified" | "mode_changed" | "type_changed";
+  before: { object_id: string; mode: string } | null;
+  after: { object_id: string; mode: string } | null;
+  content:
+    | { kind: "identical" }
+    | { kind: "object_only" }
+    | { kind: "binary"; before_bytes: number; after_bytes: number }
+    | {
+        kind: "text";
+        additions: number;
+        deletions: number;
+        before_bytes: number;
+        after_bytes: number;
+        hunks: NativeReviewHunk[];
+      };
+}
+
+function splitChunkLines(text: string): { lines: string[]; missingFinalNl: boolean } {
+  if (text.length === 0) return { lines: [], missingFinalNl: false };
+  const missingFinalNl = !text.endsWith("\n");
+  const stripped = missingFinalNl ? text : text.slice(0, -1);
+  return { lines: stripped.split("\n"), missingFinalNl };
+}
+
+function buildHunkLines(beforeText: string, afterText: string): DiffLine[] {
+  const oldSplit = splitChunkLines(beforeText);
+  const newSplit = splitChunkLines(afterText);
+  const a = oldSplit.lines;
+  const b = newSplit.lines;
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > start && bEnd > start && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd--;
+    bEnd--;
+  }
+  const out: DiffLine[] = [];
+  for (let i = 0; i < start; i++) out.push({ t: " ", text: a[i]! });
+  const aMid = a.slice(start, aEnd);
+  const bMid = b.slice(start, bEnd);
+  if (aMid.length * bMid.length <= 250_000 && aMid.length > 0 && bMid.length > 0) {
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp = new Uint32Array((m + 1) * (n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i * (n + 1) + j] =
+          aMid[i] === bMid[j]
+            ? dp[(i + 1) * (n + 1) + (j + 1)]! + 1
+            : Math.max(dp[(i + 1) * (n + 1) + j]!, dp[i * (n + 1) + (j + 1)]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        out.push({ t: " ", text: aMid[i]! });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * (n + 1) + j]! >= dp[i * (n + 1) + (j + 1)]!) {
+        out.push({ t: "-", text: aMid[i]! });
+        i++;
+      } else {
+        out.push({ t: "+", text: bMid[j]! });
+        j++;
+      }
+    }
+    while (i < m) out.push({ t: "-", text: aMid[i++]! });
+    while (j < n) out.push({ t: "+", text: bMid[j++]! });
+  } else {
+    for (const line of aMid) out.push({ t: "-", text: line });
+    for (const line of bMid) out.push({ t: "+", text: line });
+  }
+  if (aEnd === a.length && oldSplit.missingFinalNl && !newSplit.missingFinalNl) {
+    // Insert after the last deleted line when only the old file lacked a final newline.
+    let insertAt = out.length;
+    while (insertAt > 0 && out[insertAt - 1]!.t === "+") insertAt--;
+    out.splice(insertAt, 0, { t: "\\", text: "No newline at end of file" });
+  }
+  for (let i = aEnd; i < a.length; i++) out.push({ t: " ", text: a[i]! });
+  if (newSplit.missingFinalNl) {
+    out.push({ t: "\\", text: "No newline at end of file" });
+  } else if (aEnd < a.length && oldSplit.missingFinalNl) {
+    out.push({ t: "\\", text: "No newline at end of file" });
+  }
+  return out;
+}
+
+/** Converts native Forge `source_commit_diff` / `source_diff` entries into viewer `FileDiff[]`. */
+export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnReason?: string): FileDiff[] {
+  const files: FileDiff[] = [];
+  for (const e of entries) {
+    // Skip pure directory entries; files, symlinks, and gitlinks stay.
+    const isDirOnly =
+      (e.before === null || e.before.mode === "040000") &&
+      (e.after === null || e.after.mode === "040000");
+    if (isDirOnly) continue;
+    const path = hexToStr(e.path_hex);
+    const status: FileDiff["status"] =
+      e.kind === "added"
+        ? "added"
+        : e.kind === "deleted"
+          ? "deleted"
+          : e.kind === "mode_changed"
+            ? "mode"
+            : "modified";
+    if (e.content.kind === "text") {
+      const hunks: Hunk[] = e.content.hunks.map((h) => {
+        const headerOldStart = h.old.line_count === 0 ? h.old.line_start : h.old.line_start + 1;
+        const headerNewStart = h.new.line_count === 0 ? h.new.line_start : h.new.line_start + 1;
+        return {
+          header: `@@ -${headerOldStart},${h.old.line_count} +${headerNewStart},${h.new.line_count} @@`,
+          oldStart: h.old.line_start + 1,
+          newStart: h.new.line_start + 1,
+          lines: buildHunkLines(hexToStr(h.before_hex), hexToStr(h.after_hex)),
+        };
+      });
+      files.push({
+        oldPath: path,
+        newPath: path,
+        status,
+        binary: false,
+        additions: e.content.additions,
+        deletions: e.content.deletions,
+        hunks,
+        omitted: 0,
+        oldMode: e.before?.mode,
+        newMode: e.after?.mode,
+      });
+    } else if (e.content.kind === "binary") {
+      files.push({
+        oldPath: path,
+        newPath: path,
+        status,
+        binary: true,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+        omitted: 0,
+        oldMode: e.before?.mode,
+        newMode: e.after?.mode,
+      });
+    } else {
+      files.push({
+        oldPath: path,
+        newPath: path,
+        status,
+        binary: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+        omitted: 0,
+        notDrawn: notDrawnReason,
+        oldMode: e.before?.mode,
+        newMode: e.after?.mode,
+      });
+    }
+  }
+  return files;
+}
+
+/**
+ * Fetches one commit's bounded first-parent diff from `POST /api/v1/source/commit-diff`.
+ * If the diff exceeds the per-file or total line/byte ceiling (HTTP 413), falls back to
+ * `paths_only=true` so changed paths are still listed cleanly without invoking stock git.
+ */
+export async function commitDiff(
+  forge: Forge,
+  params: {
+    ref: string;
+    format: ObjectFormat;
+    expectedHead: string;
+    expectedRefTip: string;
+    atCommit: string;
+    maxFileLines?: number;
+    maxTotalLines?: number;
+  },
+): Promise<{ files: FileDiff[]; listedOnly: boolean }> {
+  const fields = {
+    object_format: params.format,
+    ref_hex: strToHex(params.ref),
+    expected_head: params.expectedHead,
+    expected_ref_tip: params.expectedRefTip,
+    at_commit: params.atCommit,
+    max_file_lines: String(params.maxFileLines ?? 2000),
+    max_total_lines: String(params.maxTotalLines ?? 12000),
+  };
+  const r = await postForm(forge, "/api/v1/source/commit-diff", fields);
+  const text = await r.text();
+  if (r.ok) {
+    const parsed = JSON.parse(text) as { entries: NativeReviewEntry[] };
+    return { files: reviewEntriesToFileDiffs(parsed.entries), listedOnly: false };
+  }
+  if (r.status === 413) {
+    const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
+    const listedRes = await postForm(forge, "/api/v1/source/commit-diff", {
+      ...fields,
+      paths_only: "true",
+      max_changes: "20000",
+    });
+    const listedText = await listedRes.text();
+    if (listedRes.ok) {
+      const listed = JSON.parse(listedText) as { entries: NativeReviewEntry[] };
+      return { files: reviewEntriesToFileDiffs(listed.entries, why), listedOnly: true };
+    }
+    if (listedRes.status === 413) {
+      return {
+        files: [
+          {
+            oldPath: "(too many changed paths to list)",
+            newPath: "(too many changed paths to list)",
+            status: "modified",
+            binary: false,
+            additions: 0,
+            deletions: 0,
+            hunks: [],
+            omitted: 0,
+            notDrawn: why,
+          },
+        ],
+        listedOnly: true,
+      };
+    }
+    throw new Error(`forge /api/v1/source/commit-diff (paths_only): ${listedRes.status} ${listedText.slice(0, 300)}`);
+  }
+  throw new Error(`forge /api/v1/source/commit-diff: ${r.status} ${text.slice(0, 300)}`);
+}
+
+/** Fetches a pull request's bounded merge-base diff from `POST /api/v1/pulls/{n}/diff`. */
+export async function pullDiff(
+  forge: Forge,
+  params: { number: number; format: ObjectFormat; expectedHead?: string },
+): Promise<FileDiff[] | undefined> {
+  const r = await postForm(forge, `/api/v1/pulls/${params.number}/diff`, {
+    object_format: params.format,
+    mode: "merge-base",
+    expected_head: params.expectedHead,
+  });
+  const text = await r.text();
+  if (r.status === 404 || r.status === 409) return undefined;
+  if (r.status === 413) {
+    return [
+      {
+        oldPath: `pull #${params.number}`,
+        newPath: `pull #${params.number}`,
+        status: "modified",
+        binary: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+        omitted: 0,
+        notDrawn: "This pull request diff exceeded the bounded review limit, so its lines are not drawn.",
+      },
+    ];
+  }
+  if (!r.ok) throw new Error(`forge /api/v1/pulls/${params.number}/diff: ${r.status} ${text.slice(0, 300)}`);
+  const parsed = JSON.parse(text) as { entries: NativeReviewEntry[] };
+  return reviewEntriesToFileDiffs(parsed.entries);
 }

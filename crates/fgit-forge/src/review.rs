@@ -2,8 +2,17 @@
 //! approval, patch application, or authorization mechanism. The object owner
 //! supplies the same identity-verified source used by native merge preparation.
 
+mod commit_diff;
 mod paths;
 mod series;
+pub use commit_diff::{
+    CommitDiffComparison, CommitDiffLimits, CommitDiffOptions, CommitDiffReport,
+    DEFAULT_COMMIT_DIFF_MAX_CHANGES, DEFAULT_COMMIT_DIFF_MAX_TEXT_FILES,
+    DEFAULT_COMMIT_DIFF_MAX_TREE_ENTRIES, DEFAULT_MAX_FILE_LINES, DEFAULT_MAX_TOTAL_LINES,
+    MAX_COMMIT_DIFF_CHANGES_CEILING, MAX_COMMIT_DIFF_TEXT_FILES_CEILING,
+    MAX_COMMIT_DIFF_TREE_ENTRIES_CEILING, MAX_FILE_LINES_CEILING, MAX_TOTAL_LINES_CEILING,
+    compare_commit_first_parent,
+};
 pub use paths::{SourcePathChanges, compare_source_paths};
 pub use series::{MAX_SERIES_COMPARISONS, compare_source_series};
 
@@ -284,6 +293,9 @@ pub fn compare_source<S: MergeObjectSource>(
         identities_only: false,
         output_bytes: 0,
         hunks: 0,
+        max_file_lines: None,
+        max_total_lines: None,
+        total_diff_lines: 0,
     };
     walker.directory(Some(before_tree), Some(after_tree), &[], 0)?;
     walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -316,6 +328,9 @@ struct Walker<'a, S> {
     identities_only: bool,
     output_bytes: usize,
     hunks: usize,
+    max_file_lines: Option<usize>,
+    max_total_lines: Option<usize>,
+    total_diff_lines: usize,
 }
 const fn is_tree(mode: u32) -> bool {
     mode == 0o040000
@@ -561,15 +576,22 @@ impl<S: MergeObjectSource> Walker<'_, S> {
         let old_lines = line_offsets(old);
         let new_lines = line_offsets(new);
         let (mut additions, mut deletions) = (0, 0);
-        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut ranges: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
         for edit in &result.edits {
             let a = edit.old_span();
             let b = edit.new_span();
-            match edit {
+            let inserted = match edit {
                 Edit::Equal { .. } => continue,
-                Edit::Delete { .. } => deletions += a.unit_end - a.unit_start,
-                Edit::Insert { .. } => additions += b.unit_end - b.unit_start,
-            }
+                Edit::Delete { .. } => {
+                    deletions += a.unit_end - a.unit_start;
+                    0
+                }
+                Edit::Insert { .. } => {
+                    let count = b.unit_end - b.unit_start;
+                    additions += count;
+                    count
+                }
+            };
             let context = self.options.context_lines;
             let range = (
                 a.unit_start.saturating_sub(context),
@@ -583,15 +605,42 @@ impl<S: MergeObjectSource> Walker<'_, S> {
             {
                 last.1 = last.1.max(range.1);
                 last.3 = last.3.max(range.3);
+                last.4 += inserted;
                 continue;
             }
             if ranges.len() >= self.options.limits.max_hunks.saturating_sub(self.hunks) {
                 return Err(ReviewError::Budget("hunks"));
             }
-            ranges.push(range);
+            ranges.push((range.0, range.1, range.2, range.3, inserted));
+        }
+        let mut file_diff_lines = 0_usize;
+        for &(a, b, _, _, inserted) in &ranges {
+            let hunk_lines = b
+                .saturating_sub(a)
+                .checked_add(inserted)
+                .ok_or(ReviewError::Budget("file lines"))?;
+            file_diff_lines = file_diff_lines
+                .checked_add(hunk_lines)
+                .ok_or(ReviewError::Budget("file lines"))?;
+            if self
+                .max_file_lines
+                .is_some_and(|limit| file_diff_lines > limit)
+            {
+                return Err(ReviewError::Budget("file lines"));
+            }
+        }
+        let next_total_lines = self
+            .total_diff_lines
+            .checked_add(file_diff_lines)
+            .ok_or(ReviewError::Budget("total lines"))?;
+        if self
+            .max_total_lines
+            .is_some_and(|limit| next_total_lines > limit)
+        {
+            return Err(ReviewError::Budget("total lines"));
         }
         let mut hunks = Vec::with_capacity(ranges.len());
-        for (a, b, c, d) in ranges {
+        for (a, b, c, d, _) in ranges {
             self.source.checkpoint()?;
             let old_span = span(&old_lines, a, b)?;
             let new_span = span(&new_lines, c, d)?;
@@ -610,6 +659,7 @@ impl<S: MergeObjectSource> Walker<'_, S> {
             });
         }
         self.hunks += hunks.len();
+        self.total_diff_lines = next_total_lines;
         Ok(ReviewContent::Text {
             algorithm: result.algorithm,
             additions,

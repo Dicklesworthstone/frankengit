@@ -1,8 +1,15 @@
 //! Immutable source-browsing requests and receipts. No storage or authority effects.
+pub mod whole_tree;
 use fgit_treefs::{BaseError, TreePath};
 use fgit_types::{
     GitHashAlgorithm as Format, GitOid as Oid, RepositoryAuthorityHeadId, RepositoryCommitId,
     RepositoryId,
+};
+pub use whole_tree::{
+    DEFAULT_WHOLE_TREE_LIMIT, DEFAULT_WHOLE_TREE_MAX_DEPTH, DEFAULT_WHOLE_TREE_MAX_ENTRIES,
+    MAX_WHOLE_TREE_LIMIT, MAX_WHOLE_TREE_MAX_DEPTH, MAX_WHOLE_TREE_MAX_ENTRIES, WholeTreeEntry,
+    WholeTreeError, WholeTreeOptions, WholeTreePage, WholeTreeReport, WholeTreeSource,
+    cmp_path_components, whole_tree_page,
 };
 pub const MAX_SOURCE_PAGE_BYTES: u32 = 1024 * 1024;
 /// Complete current-commit bodies have a separate finite metadata envelope.

@@ -1,26 +1,40 @@
 #!/usr/bin/env bun
 /**
- * Generates the static pages of one repository on a FrankenGit forge and uploads them to Workers
- * KV, where worker.js serves them under /forge/<slug>/.
+ * Generates the static pages of one repository directly from a FrankenGit forge (`fg serve-http`)
+ * and uploads them to Workers KV, where worker.js serves them under /forge/<slug>/.
  *
  *   bun src/viewer/generate.ts --config <repo.json> [--local <dir>]
  *
  * The config (kept outside the repository; it names a credential file) is:
  *   { "slug", "owner", "name", "description", "upstream"?, "forge": "http://127.0.0.1:8092/<id>.git",
- *     "tokenFile": "<read-only token file>", "mirror": "<bare mirror>", "state": "<state dir>",
+ *     "tokenFile": "<read-only token file>", "state": "<state dir>",
  *     "namespaceId": "<KV namespace>", "cloneUrl"?, "liveUi"? }
  *
- * What is rendered: the refs the forge advertises, read from the mirror, which must hold every
- * advertised tip (object ids name exact bytes, so its copy is the forge's); the tree and files at
- * the default branch; the default branch's commit list; every commit reachable from an advertised
- * ref, with its diff; and the forge's issues and pull requests from its API. Commit pages and raw
- * blobs are immutable and rendered once; other pages are re-rendered and re-uploaded only when
- * their bytes change. Nothing is deleted: a page whose source disappeared is reported, not removed.
+ * No bare Git mirror or stock `git` subprocess is needed or invoked. Every ref, tree entry, blob,
+ * first-parent commit range, last-change-per-path table, bounded commit diff, issue, and pull
+ * request is read directly from `fg serve-http` pinned to one authority snapshot token. Commit
+ * pages and raw blobs are immutable and rendered once; other pages are re-rendered and re-uploaded
+ * only when their bytes change. Nothing is deleted: a page whose source disappeared is reported,
+ * not removed.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { advertisedRefs, type Forge, issues as forgeIssues, pulls as forgePulls } from "./forge";
-import { boundedText, changedPaths, type Commit, Git, lastChanges, log, Objects, resolveRefs, type TreeEntry, tree as readTree } from "./git";
+import {
+  advertisedRefs,
+  type Commit,
+  commitDiff,
+  commitRange,
+  detectObjectFormat,
+  type Forge,
+  forgeLastChanges,
+  issues as forgeIssues,
+  pullDiff,
+  pulls as forgePulls,
+  readBlob,
+  resolveForgeRefs,
+  type TreeEntry,
+  wholeTree,
+} from "./forge";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey } from "./keys";
 import {
   blob,
@@ -42,16 +56,14 @@ import {
   type Repo,
   tree as treePage,
 } from "./pages";
-import { type FileDiff, parsePatch } from "./render";
+import type { FileDiff } from "./render";
 import type { Chrome } from "./shell";
 import { Store } from "./store";
 
 /** Bump when a renderer change should re-render pages whose inputs did not change. */
-const RENDER_VERSION = 4;
+const RENDER_VERSION = 5;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
-/** A commit or pull request patch read beyond this is listed by path only (strings are capped near 2 GiB). */
-const MAX_PATCH_BYTES = 64 * 1024 * 1024;
 
 interface Config {
   slug: string;
@@ -61,7 +73,8 @@ interface Config {
   upstream?: string;
   forge: string;
   tokenFile: string;
-  mirror: string;
+  /** Legacy optional field ignored by the native Forge Source API generator. */
+  mirror?: string;
   state: string;
   namespaceId: string;
   cloneUrl?: string;
@@ -90,8 +103,6 @@ const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
 const forge: Forge = { url: cfg.forge, token: readFileSync(cfg.tokenFile, "utf8").trim() };
-// Files over 1 MiB are diffed as binary: their changes are listed, not drawn.
-const git = new Git(cfg.mirror, ["core.bigFileThreshold=1m", "diff.renameLimit=1000"]);
 const store = new Store(
   cfg.state,
   local ? { kind: "dir", dir: resolve(local) } : { kind: "kv", namespaceId: cfg.namespaceId, cwd: resolve(import.meta.dir, "../..") },
@@ -110,13 +121,18 @@ async function putPage(page: string, f: Fragment, source?: string) {
 
 step(`reading the ref advertisement from ${cfg.forge.replace(/\/[0-9a-f]{32}\.git$/, "/<repository>.git")}`);
 const ad = await advertisedRefs(forge);
+const format = detectObjectFormat(ad.refs);
 const branch = (ad.head ?? "refs/heads/main").replace(/^refs\/heads\//, "");
-const refs = await resolveRefs(git, ad.refs);
-const tipRef = refs.find((r) => r.name === `refs/heads/${branch}`);
-if (!tipRef) throw new Error(`the forge advertises no refs/heads/${branch}`);
-step(`${refs.length} refs; ${branch} at ${tipRef.commit}`);
+const tipRefName = `refs/heads/${branch}`;
+const advertisedTip = ad.refs.get(tipRefName);
+if (!advertisedTip) throw new Error(`the forge advertises no ${tipRefName}`);
 
-const entries = await readTree(git, tipRef.commit);
+const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
+const snapshotHead = treeData.snapshotToken;
+const entries = treeData.entries;
+const refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
+const tipRef = refs.find((r) => r.name === tipRefName)!;
+step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
 const byPath = new Map(entries.map((e) => [e.path, e]));
 const children = new Map<string, TreeEntry[]>([["", []]]);
 for (const e of entries) if (e.type === "tree") children.set(e.path, []);
@@ -126,14 +142,47 @@ for (const e of entries) {
 }
 const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
 for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-step(`${entries.length} tree entries at the tip`);
+step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
 
 const commits = new Map<string, Commit>();
-for await (const { commit } of log(git, [...new Set(refs.map((r) => r.commit))])) commits.set(commit.oid, commit);
-const order = (await git.text(["rev-list", tipRef.commit])).trim().split("\n");
-step(`${commits.size} commits reachable from the advertised refs; ${order.length} on ${branch}`);
+const commitAnchor = new Map<string, { ref: string; tip: string }>();
+const defaultRange = await commitRange(forge, {
+  ref: tipRef.name,
+  format,
+  expectedHead: snapshotHead,
+  expectedRefTip: tipRef.commit,
+});
+const order: string[] = [];
+for (const c of defaultRange.commits) {
+  commits.set(c.oid, c);
+  commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
+  order.push(c.oid);
+}
+for (const r of refs) {
+  if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
+  const branchRange = await commitRange(forge, {
+    ref: r.name,
+    format,
+    expectedHead: snapshotHead,
+    expectedRefTip: r.commit,
+    stopWhenKnown: commits,
+  });
+  for (const c of branchRange.commits) {
+    if (!commits.has(c.oid)) {
+      commits.set(c.oid, c);
+      commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
+    }
+  }
+}
+step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
 
-const last = await lastChanges(git, tipRef.commit);
+const last = await forgeLastChanges(forge, {
+  ref: tipRef.name,
+  format,
+  expectedHead: snapshotHead,
+  expectedRefTip: tipRef.commit,
+});
+if (!last.has("")) last.set("", tipRef.commit);
 step(`last change found for ${last.size} paths`);
 
 const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
@@ -191,18 +240,22 @@ const chrome: Chrome = {
     files: entries.filter((e) => e.type === "blob").length,
   },
   generatedAt,
-  snapshot: issueData.snapshot,
+  snapshot: issueData.snapshot ?? snapshotHead,
   cloneUrl: cfg.cloneUrl,
   liveUi: cfg.liveUi,
 };
 
 /* ---------------------------------------------------------------- files */
 
-const objects = new Objects(git);
-const readText = async (e: TreeEntry) => {
-  const o = await objects.read(e.oid);
-  return o ? new TextDecoder("utf-8", { fatal: false }).decode(o.data) : "";
-};
+const readBytes = (e: TreeEntry) =>
+  readBlob(forge, {
+    ref: tipRef.name,
+    path: e.path,
+    format,
+    expectedHead: snapshotHead,
+    expectedCommit: tipRef.commit,
+  });
+const readText = async (e: TreeEntry) => new TextDecoder("utf-8", { fatal: false }).decode(await readBytes(e));
 
 const readmeFor = (dir: string) => {
   const kids = (children.get(dir) ?? []).filter((e) => e.type === "blob" && /^readme(\.(md|markdown|mdown|txt|rst))?$/i.test(e.path.slice(dir ? dir.length + 1 : 0)));
@@ -232,14 +285,13 @@ const readmeFor = (dir: string) => {
     const needPage = !store.current(key, source);
     const needRaw = raw.has(e.oid) && !store.current(rawKey(cfg.slug, e.oid), "raw");
     if (!needPage && !needRaw) continue;
-    const o = await objects.read(e.oid);
-    if (!o) throw new Error(`the mirror lacks blob ${e.oid} (${e.path})`);
+    const data = await readBytes(e);
     if (needRaw) {
-      await store.put({ key: rawKey(cfg.slug, e.oid), value: o.data, metadata: { b: isBinary(o.data) ? 1 : 0 }, source: "raw" });
+      await store.put({ key: rawKey(cfg.slug, e.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
       raws++;
     }
     if (needPage) {
-      await putPage(`blob/${e.path}`, blob(repo, e, o.data), source);
+      await putPage(`blob/${e.path}`, blob(repo, e, data), source);
       pages++;
     }
     if ((pages + raws) % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
@@ -277,22 +329,6 @@ await store.put({
   step(`${pages} commit list pages`);
 }
 
-/** The changed paths of a patch too large to read (`to` against `from`), each marked not drawn. */
-async function listedOnly(to: string, from: string | undefined): Promise<FileDiff[]> {
-  const why = `This patch is over ${MAX_PATCH_BYTES / 1048576} MiB, so its lines are not drawn.`;
-  return (await changedPaths(git, to, from)).map(({ status, path }) => ({
-    oldPath: path,
-    newPath: path,
-    status: status === "A" ? "added" : status === "D" ? "deleted" : status === "T" ? "mode" : "modified",
-    binary: false,
-    additions: 0,
-    deletions: 0,
-    hunks: [],
-    omitted: 0,
-    notDrawn: why,
-  }));
-}
-
 {
   const todo: string[] = [];
   for (const oid of commits.keys()) {
@@ -302,14 +338,21 @@ async function listedOnly(to: string, from: string | undefined): Promise<FileDif
   step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
   let n = 0;
   let oversized = 0;
-  // --diff-merges=first-parent: a merge's page shows what it brought into its first parent.
-  for await (const { commit, patch, truncated } of log(git, todo, ["--no-walk=unsorted", "-p", "--diff-merges=first-parent", "--root"], MAX_PATCH_BYTES)) {
-    const files = truncated ? await listedOnly(commit.oid, commit.parents[0]) : parsePatch(patch);
-    if (truncated) oversized++;
+  for (const oid of todo) {
+    const commit = commits.get(oid)!;
+    const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
+    const { files, listedOnly } = await commitDiff(forge, {
+      ref: anchor.ref,
+      format,
+      expectedHead: snapshotHead,
+      expectedRefTip: anchor.tip,
+      atCommit: commit.oid,
+    });
+    if (listedOnly) oversized++;
     await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
     if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
   }
-  step(`${n} commit pages rendered${oversized ? `, ${oversized} with a patch over ${MAX_PATCH_BYTES / 1048576} MiB listed by path only` : ""}`);
+  step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
 }
 
 {
@@ -360,26 +403,46 @@ await lists(
   })),
   pullCounts,
 );
+const defaultBranchCommits = new Set(order);
 for (const h of pullData.pulls) {
   const d = h.pull.data;
   let prCommits: Commit[] = [];
-  let files;
-  if (d && (await objects.read(d.source_tip)) && (await objects.read(d.target_tip))) {
-    const range = (await git.text(["rev-list", "--reverse", "-n", "250", `${d.target_tip}..${d.source_tip}`])).trim();
-    const oids = range ? range.split("\n") : [];
-    for await (const { commit } of log(git, oids, ["--no-walk=unsorted"])) prCommits.push(commit);
-    const mergeBase = (await git.text(["merge-base", d.target_tip, d.source_tip]).catch(() => "")).trim();
-    if (mergeBase) {
-      const { text, truncated } = await boundedText(git, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", mergeBase, d.source_tip, "--"], MAX_PATCH_BYTES);
-      // A cut patch would end mid-file: such a pull request lists its changed paths instead.
-      files = truncated ? await listedOnly(d.source_tip, mergeBase) : parsePatch(text);
+  let files: FileDiff[] | undefined;
+  if (d) {
+    const stopSet = new Set<string>([d.target_tip]);
+    if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
+    if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
+      const range = await commitRange(forge, {
+        ref: d.source_ref,
+        format,
+        expectedHead: snapshotHead,
+        expectedRefTip: d.source_tip,
+        stopWhenKnown: stopSet,
+        maxTotal: 250,
+      }).catch(() => undefined);
+      if (range) {
+        prCommits = [...range.commits].reverse();
+        for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
+      }
+    } else {
+      const chain: Commit[] = [];
+      const seen = new Set<string>();
+      let cur: string | undefined = d.source_tip;
+      while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
+        seen.add(cur);
+        const c = commits.get(cur);
+        if (!c) break;
+        chain.push(c);
+        cur = c.parents[0];
+      }
+      prCommits = chain.reverse();
     }
+    files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead });
   }
   await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
 }
 step(`${pullData.pulls.length} pull request pages`);
 
-objects.close();
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 

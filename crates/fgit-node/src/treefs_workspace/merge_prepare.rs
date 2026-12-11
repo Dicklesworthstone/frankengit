@@ -13,6 +13,9 @@ mod queue_prefix;
 mod rebase;
 pub use queue_prefix::{PreparedQueuePrefixBundle, QueuePrefixEntry};
 pub use rebase::{PreparedRebaseBundle, RebasePreparationRefusal};
+#[path = "source_browse_api.rs"]
+mod source_browse_api;
+pub use source_browse_api::{NodeBrowseApiRefusal, SourceBrowseAnchor};
 #[path = "source_history.rs"]
 mod source_history;
 #[path = "source_review.rs"]

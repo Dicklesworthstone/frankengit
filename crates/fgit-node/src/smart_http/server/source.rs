@@ -5,6 +5,7 @@
 
 mod archive;
 mod artifact;
+mod browse_api;
 mod bundles;
 mod changes;
 mod historical;
@@ -61,6 +62,7 @@ enum RequestKind<'a> {
     Initial(initial::Request<'a>),
     History(history::Request<'a>),
     Historical(historical::Request<'a>),
+    BrowseApi(browse_api::Request<'a>),
     Review(review::Request<'a>),
     Replay(replay::Request<'a>),
     Rebase(rebase::Request<'a>),
@@ -97,6 +99,9 @@ impl<'a> Request<'a> {
         }
         if let Some(request) = historical::Request::parse(envelope)? {
             return Ok(Self(RequestKind::Historical(request)));
+        }
+        if let Some(request) = browse_api::Request::parse(envelope)? {
+            return Ok(Self(RequestKind::BrowseApi(request)));
         }
         if let Some(request) = rebase::Request::parse(envelope)? {
             return Ok(Self(RequestKind::Rebase(request)));
@@ -140,6 +145,7 @@ impl<'a> Request<'a> {
             RequestKind::Read(_)
             | RequestKind::History(_)
             | RequestKind::Historical(_)
+            | RequestKind::BrowseApi(_)
             | RequestKind::Review(_)
             | RequestKind::Replay(_)
             | RequestKind::Regex(_)
@@ -176,9 +182,10 @@ impl<'a> Request<'a> {
             RequestKind::Refs(request) if request.is_create() => Some(SOURCE_BRANCH_CREATE),
             RequestKind::Refs(request) => (!request.is_mutation()).then_some(SOURCE_READ),
             RequestKind::Tags(request) => (!request.is_mutation()).then_some(SOURCE_READ),
-            RequestKind::History(_) | RequestKind::Historical(_) | RequestKind::Review(_) => {
-                Some(SOURCE_HISTORY_READ)
-            }
+            RequestKind::History(_)
+            | RequestKind::Historical(_)
+            | RequestKind::BrowseApi(_)
+            | RequestKind::Review(_) => Some(SOURCE_HISTORY_READ),
             RequestKind::Change(request) => Some(if request.is_mutation() {
                 SOURCE_PUBLISH
             } else {
@@ -207,7 +214,10 @@ impl<'a> Request<'a> {
     fn requires_history_read(&self) -> bool {
         matches!(
             &self.0,
-            RequestKind::History(_) | RequestKind::Historical(_) | RequestKind::Review(_)
+            RequestKind::History(_)
+                | RequestKind::Historical(_)
+                | RequestKind::BrowseApi(_)
+                | RequestKind::Review(_)
         )
     }
     /// Only exact-patch preparation and supplied-bundle inspection belong to
@@ -243,6 +253,7 @@ impl<'a> Request<'a> {
             RequestKind::Initial(request) => request.repository_route,
             RequestKind::History(request) => request.repository_route,
             RequestKind::Historical(request) => request.repository_route,
+            RequestKind::BrowseApi(request) => request.repository_route,
             RequestKind::Review(request) => request.repository_route,
             RequestKind::Replay(request) => request.repository_route,
             RequestKind::Bundle(request) => request.repository_route,
@@ -536,6 +547,18 @@ pub(super) fn execute(
         }
         RequestKind::Historical(request) => {
             return historical::execute(
+                node,
+                request,
+                session,
+                framing,
+                reader,
+                http,
+                maximum_response,
+            )
+            .map(Reply::json);
+        }
+        RequestKind::BrowseApi(request) => {
+            return browse_api::execute(
                 node,
                 request,
                 session,

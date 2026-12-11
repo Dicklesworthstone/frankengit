@@ -5,8 +5,12 @@
 //! It does not guess renames, copies, whitespace equivalence or human authorship.
 
 mod blame_frontier;
+/// O(page) first-parent commit-range pagination with optional exclusive stop commit.
+pub mod commit_range;
 /// Recent first-parent pages without traversing the complete ancestor DAG.
 pub mod first_parent;
+/// Bounded window-paginated last-change-per-path calculation.
+pub mod last_changes;
 /// Byte-exact commit-message search over the complete bounded commit DAG.
 pub mod message;
 /// Exact file and directory change history, without history simplification.

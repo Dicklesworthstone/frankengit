@@ -12,7 +12,9 @@ pub use full_bundle::{
 };
 mod initial_commit;
 mod merge_prepare;
-pub use merge_prepare::{PreparedQueuePrefixBundle, QueuePrefixEntry};
+pub use merge_prepare::{
+    NodeBrowseApiRefusal, PreparedQueuePrefixBundle, QueuePrefixEntry, SourceBrowseAnchor,
+};
 pub(crate) mod native_merge;
 mod outbox_delivery;
 pub use outbox_delivery::RetiredForgeDeliveryReceipt;

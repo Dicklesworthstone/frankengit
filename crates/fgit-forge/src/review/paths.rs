@@ -71,6 +71,9 @@ pub fn compare_source_paths<S: MergeObjectSource>(
         identities_only: true,
         output_bytes: 0,
         hunks: 0,
+        max_file_lines: None,
+        max_total_lines: None,
+        total_diff_lines: 0,
     };
     walker.directory(before_tree, Some(after_tree), &[], 0)?;
     let mut paths: Vec<_> = walker

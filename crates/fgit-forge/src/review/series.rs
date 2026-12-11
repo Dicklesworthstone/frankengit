@@ -67,6 +67,9 @@ pub fn compare_source_series<S: MergeObjectSource>(
             identities_only: false,
             output_bytes,
             hunks,
+            max_file_lines: None,
+            max_total_lines: None,
+            total_diff_lines: 0,
         };
         walker.directory(Some(before_tree), Some(after_tree), &[], 0)?;
         walker.entries.sort_by(|a, b| a.path.cmp(&b.path));
