@@ -580,8 +580,13 @@ impl OneNode {
         let mut pending = Vec::with_capacity(max_in_flight);
         let mut accepted = 0usize;
         let mut terminal_refusal = None;
+        let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(
+            services.warmup_targets(),
+        );
+        warmup.activate(&self.runtime);
 
         loop {
+            warmup.poll(&self.runtime);
             reap(&mut pending);
             match acceptance.keep_accepting(accepted) {
                 Ok(true) => {}
@@ -651,6 +656,7 @@ impl OneNode {
             });
         }
 
+        warmup.request_stop();
         if let Err(error) = listener.borrow().set_nonblocking(false) {
             if terminal_refusal.is_none() {
                 terminal_refusal = Some(NodeSshRefusal::Accept(error));
@@ -664,6 +670,7 @@ impl OneNode {
         for task in pending {
             (task.join)();
         }
+        warmup.finish();
         if let Err(error) = services.close() {
             if terminal_refusal.is_none() {
                 terminal_refusal = Some(NodeSshRefusal::Shutdown(error));

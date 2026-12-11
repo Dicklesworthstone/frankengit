@@ -338,6 +338,7 @@ impl OneNode {
                 fgit_types::DecisionOutcome::Committed { .. }
             )
         }) {
+            self.notify_upload_visibility_head_changed();
             self.refresh_graph_ancestry_index_best_effort_in(request)
                 .await;
         }

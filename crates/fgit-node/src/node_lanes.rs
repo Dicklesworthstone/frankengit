@@ -46,6 +46,10 @@ impl NodeLanes {
         }
     }
 
+    pub(crate) fn config(&self) -> &NodeConfig {
+        &self.config
+    }
+
     /// A node in service for one connection.
     ///
     /// An idle node is reused only after its authority head authenticates

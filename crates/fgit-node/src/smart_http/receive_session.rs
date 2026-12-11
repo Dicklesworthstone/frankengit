@@ -120,7 +120,7 @@ impl OneNode {
                 })
             }
         };
-        Box::pin(receive_session::admit_with_checkpoint(
+        let result = Box::pin(receive_session::admit_with_checkpoint(
             &self.authority,
             request.authority(),
             &context,
@@ -130,7 +130,16 @@ impl OneNode {
             &checkpoint,
         ))
         .await
-        .map_err(|error| NodeSmartHttpRefusal::ReceiveInterrupted(Box::new(error)))
+        .map_err(|error| NodeSmartHttpRefusal::ReceiveInterrupted(Box::new(error)))?;
+        if result.commands.iter().any(|command| {
+            matches!(
+                command.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        }) {
+            self.notify_upload_visibility_head_changed();
+        }
+        Ok(result)
     }
 
     /// Receive one complete native receive-pack request without an HTTP envelope.

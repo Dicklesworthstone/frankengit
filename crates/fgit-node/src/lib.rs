@@ -265,7 +265,9 @@ mod ssh;
 mod upload_keepalive;
 pub use upload_keepalive::{UploadKeepalive, UploadResponseWriter};
 mod upload_visibility;
-pub use upload_visibility::{DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES};
+pub use upload_visibility::{
+    DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES, VisibleProjectionCacheStats,
+};
 mod verified_reads;
 pub mod webhook;
 
@@ -8748,6 +8750,11 @@ pub struct NodeConfig {
     upload_pack_object_info: bool,
     /// Keepalives while an upload's selected pack is prepared (frankengit-bqhn).
     upload_keepalive: UploadKeepalive,
+    /// Whether serving listeners warm the shared visible upload-pack projection
+    /// at startup and after published head changes (frankengit-bwhf).
+    /// Defaults off in `NodeConfig::new`; `fg serve-http`, `fg serve`, and
+    /// `fg serve-ssh` default it on unless `--no-upload-visibility-warmup` is set.
+    upload_visibility_warmup: bool,
     git_daemon_session_timeout: GitDaemonSessionTimeout,
     git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout,
     /// Work-proportional extension of the git-daemon session envelope: the
@@ -8894,6 +8901,7 @@ impl NodeConfig {
             upload_pack_ref_in_want: false,
             upload_pack_object_info: false,
             upload_keepalive: UploadKeepalive::DISABLED,
+            upload_visibility_warmup: false,
             git_daemon_session_timeout: GitDaemonSessionTimeout::DEFAULT,
             git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout::DEFAULT,
             git_daemon_session_work_scaling: GitDaemonSessionWorkScaling::DEFAULT,
@@ -9406,6 +9414,32 @@ impl NodeConfig {
     pub const fn with_upload_keepalive(mut self, keepalive: UploadKeepalive) -> Self {
         self.upload_keepalive = keepalive;
         self
+    }
+
+    /// Selects whether serving listeners warm the shared visible upload-pack
+    /// projection in the background after reporting readiness and after
+    /// published head changes (frankengit-bwhf).
+    ///
+    /// Warm-up runs under the same budgets, ceilings, and refusal rules as a
+    /// client session walk, never blocks or fails readiness, and publishes
+    /// nothing on refusal or cancellation. Defaults to `false` on
+    /// [`NodeConfig::new`]; production CLI listeners (`fg serve-http`,
+    /// `fg serve`, `fg serve-ssh`) enable it by default.
+    #[must_use]
+    pub const fn with_upload_visibility_warmup(mut self, enabled: bool) -> Self {
+        self.upload_visibility_warmup = enabled;
+        self
+    }
+
+    /// Whether background visible-projection warm-up is enabled for listeners
+    /// opened from this configuration (frankengit-bwhf).
+    #[must_use]
+    pub const fn upload_visibility_warmup(&self) -> bool {
+        self.upload_visibility_warmup
+    }
+
+    pub(crate) fn upload_visibility_cache(&self) -> &Arc<upload_visibility::VisibleProjectionCache> {
+        &self.upload_visibility_cache
     }
 
     /// Selects the server-work budget that begins after a complete push has
@@ -10509,6 +10543,22 @@ impl OneNode {
     #[must_use]
     pub fn upload_visibility_cache_stats(&self) -> (u64, u64) {
         self.service_config.upload_visibility_cache.stats()
+    }
+
+    /// Observes detailed counters for this service's shared visible upload-pack
+    /// projection cache, separating background warm-ups and single-flight waits
+    /// from direct client session walks (frankengit-bwhf).
+    #[must_use]
+    pub fn upload_visibility_cache_detailed_stats(&self) -> VisibleProjectionCacheStats {
+        self.service_config.upload_visibility_cache.detailed_stats()
+    }
+
+    /// Signals any listener-owned visible-projection warmer sharing this cache
+    /// that the repository authority head advanced.
+    pub(crate) fn notify_upload_visibility_head_changed(&self) {
+        self.service_config
+            .upload_visibility_cache
+            .notify_head_changed();
     }
 
     /// Observes this service's disposable pack computation cache, including
@@ -11936,6 +11986,7 @@ impl OneNode {
                 fgit_types::DecisionOutcome::Committed { .. }
             )
         }) {
+            self.notify_upload_visibility_head_changed();
             self.refresh_graph_ancestry_index_best_effort_in(request)
                 .await;
         }
@@ -13355,8 +13406,17 @@ impl OneNode {
         let mut child_tasks = Vec::with_capacity(server_limits.max_sessions);
         let mut accepted = 0_usize;
         let mut terminal_refusal = None;
+        let mut warmup = upload_visibility::warmup::ProjectionWarmupController::new(vec![
+            upload_visibility::warmup::WarmupTarget {
+                config: self.service_config.clone(),
+                lanes: None,
+                wire_limits: wire_limits.clone(),
+            },
+        ]);
+        warmup.activate(&self.runtime);
 
         while accepted < server_limits.max_sessions {
+            warmup.poll(&self.runtime);
             if active.load(Ordering::Acquire) >= server_limits.max_in_flight {
                 self.runtime.wait_for(Duration::from_millis(1));
                 continue;
@@ -13415,9 +13475,11 @@ impl OneNode {
             child_tasks.push(task);
         }
 
+        warmup.request_stop();
         for task in &child_tasks {
             task.wait();
         }
+        warmup.finish();
         if let Some(refusal) = terminal_refusal {
             return Err(refusal);
         }

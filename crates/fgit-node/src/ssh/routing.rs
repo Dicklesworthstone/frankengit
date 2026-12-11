@@ -117,7 +117,7 @@ impl SshRepositoryRoute {
 }
 
 pub(super) struct Service {
-    pub(super) nodes: NodeLanes,
+    pub(super) nodes: Arc<NodeLanes>,
     pub(super) writers: WriterGate,
     pub(super) quota: PushQuota,
     pub(super) allow_receive: bool,
@@ -134,7 +134,7 @@ impl Service {
     ) -> Self {
         let repository = configuration.repository_id;
         Self {
-            nodes: NodeLanes::new(configuration, capacity, "SSH"),
+            nodes: Arc::new(NodeLanes::new(configuration, capacity, "SSH")),
             writers: WriterGate::new(crate::MAX_CONCURRENT_WRITERS),
             quota: PushQuota::default(),
             allow_receive,
@@ -227,6 +227,24 @@ impl Services {
         match self {
             Self::Single(service) => Some(service),
             Self::Routed(routes) => routes.get(command.repository_path()),
+        }
+    }
+
+    pub(super) fn warmup_targets(&self) -> Vec<crate::upload_visibility::warmup::WarmupTarget> {
+        match self {
+            Self::Single(service) => vec![crate::upload_visibility::warmup::WarmupTarget {
+                config: service.nodes.config().clone(),
+                lanes: Some(Arc::clone(&service.nodes)),
+                wire_limits: fgit_wire::WireLimits::default(),
+            }],
+            Self::Routed(routes) => routes
+                .values()
+                .map(|service| crate::upload_visibility::warmup::WarmupTarget {
+                    config: service.nodes.config().clone(),
+                    lanes: Some(Arc::clone(&service.nodes)),
+                    wire_limits: fgit_wire::WireLimits::default(),
+                })
+                .collect(),
         }
     }
 

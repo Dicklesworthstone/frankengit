@@ -898,6 +898,9 @@ impl OneNode {
         {
             failure = worker.activate().err();
         }
+        let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(
+            profiles.warmup_targets(),
+        );
         #[cfg(target_os = "linux")]
         if failure.is_none()
             && !startup_stopped
@@ -905,7 +908,11 @@ impl OneNode {
         {
             failure = worker.activate().err();
         }
+        if failure.is_none() && !startup_stopped {
+            warmup.activate(&self.runtime);
+        }
         while failure.is_none() && !startup_stopped {
+            warmup.poll(&self.runtime);
             let mut index = 0;
             while index < pending.len() {
                 if pending[index].finished.load(Ordering::Acquire) {
@@ -1013,6 +1020,7 @@ impl OneNode {
                                 retired_profiles.push(old_arc);
                                 sweep_retired_profiles(&mut retired_profiles);
                                 reload_generation = reload_generation.saturating_add(1);
+                                warmup.update_targets(profiles.warmup_targets(), &self.runtime);
                                 emit_catalog_reloaded(
                                     reload_generation,
                                     diff,
@@ -1125,6 +1133,7 @@ impl OneNode {
                 }
             }
         }
+        warmup.request_stop();
         if let Some(worker) = &mut maintenance {
             worker.request_stop();
         }
@@ -1135,6 +1144,7 @@ impl OneNode {
         for child in pending {
             (child.join)();
         }
+        warmup.finish();
         if let Some(listener) = &mut metrics_listener {
             listener.stop_and_join();
         }

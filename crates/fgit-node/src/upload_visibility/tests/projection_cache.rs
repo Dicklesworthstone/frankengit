@@ -5,6 +5,7 @@
 use super::*;
 use std::path::Path;
 mod shared;
+mod warmup;
 
 fn session_deadline() -> GitDaemonSessionDeadline {
     GitDaemonSessionDeadline::new(

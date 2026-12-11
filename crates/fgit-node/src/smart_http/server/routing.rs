@@ -393,6 +393,24 @@ impl Profiles {
         }
     }
 
+    pub(super) fn warmup_targets(&self) -> Vec<crate::upload_visibility::warmup::WarmupTarget> {
+        match self {
+            Self::Single(profile) => vec![crate::upload_visibility::warmup::WarmupTarget {
+                config: profile.config.clone(),
+                lanes: Some(Arc::clone(&profile.nodes)),
+                wire_limits: fgit_wire::WireLimits::default(),
+            }],
+            Self::Routed { routes, .. } => routes
+                .values()
+                .map(|profile| crate::upload_visibility::warmup::WarmupTarget {
+                    config: profile.config.clone(),
+                    lanes: Some(Arc::clone(&profile.nodes)),
+                    wire_limits: fgit_wire::WireLimits::default(),
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn diff_against(&self, next: &Self) -> CatalogReloadDiff {
         let extract = |profiles: &Self| -> BTreeMap<
             String,

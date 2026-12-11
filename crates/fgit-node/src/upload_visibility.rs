@@ -17,7 +17,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{
-    AdmissionContext, AdmissionLimits, AdmissionSnapshot, AtomicBool, AtomicU64, Capabilities,
+    AdmissionContext, AdmissionLimits, AdmissionSnapshot, AtomicBool, Capabilities,
     Duration, FsqliteCx, GitDaemonSessionOutcome, GitDaemonSessionTimeout,
     GitDaemonSessionWorkScaling, GitObjectKind, IdempotencyKey, LoopbackReceiveSession, NodeConfig,
     NodeSmartHttpRefusal, Ordering, PackPlanner, PackWriteProfile, PackWriter, Packet, PathBuf,
@@ -31,11 +31,15 @@ use super::{
 use super::{CanonicalBlobReader, PackPayloadSource, selected_pack_ids_and_held};
 use fgit_pack::basename_path_hash;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration as StdDuration;
 pub(crate) mod object_info;
 mod partial_clone;
 pub use partial_clone::unserved_filter_name;
 pub mod shallow;
 pub mod tags;
+pub(crate) mod warmup;
 
 /// The default ceiling on typed edges (tree entries, commit tree and parent
 /// headers, tag targets) one visible-graph proof may charge. The proof walks the
@@ -50,8 +54,116 @@ const MAX_DISCLOSURE_EDGES: usize = DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES;
 const DISCLOSURE_OPERATION: &str = "verify visible upload-pack graph";
 const VISIBLE_PROJECTION_CACHE_SCOPE: &[u8] = b"node/upload-visibility-cache/v1";
 
+/// Detailed reuse, session-computation, background warm-up, and single-flight
+/// wait counters for [`VisibleProjectionCache`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisibleProjectionCacheStats {
+    /// Upload-pack sessions that reused a published projection (either already
+    /// cached or completed by an in-flight single-flight walk).
+    pub reused: u64,
+    /// Upload-pack sessions that started a projection walk of their own.
+    pub computed: u64,
+    /// Background warm-up walks that computed and published a projection.
+    pub warmed: u64,
+    /// Upload-pack sessions that arrived during an in-flight walk for the same
+    /// exact basis, waited for that single walk, and reused its published result.
+    pub single_flight_waits: u64,
+}
+
+type WalkHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug)]
+enum InFlightState {
+    Running,
+    Published(Arc<VisibleProjection>),
+    Failed,
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    key: StoredKey,
+    state: Mutex<InFlightState>,
+    ready: Condvar,
+}
+
+impl InFlightSlot {
+    fn new(key: StoredKey) -> Self {
+        Self {
+            key,
+            state: Mutex::new(InFlightState::Running),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+enum ProjectionClaim<'a> {
+    Hit(Arc<VisibleProjection>),
+    Wait(Arc<InFlightSlot>),
+    Lead(InFlightGuard<'a>),
+}
+
+enum WaitOutcome {
+    Published(Arc<VisibleProjection>),
+    Failed,
+    Interrupted,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a VisibleProjectionCache,
+    slot: Arc<InFlightSlot>,
+    finished: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn finish_ok(mut self, projection: Arc<VisibleProjection>, is_warmup: bool) {
+        let mut in_flight = self
+            .cache
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.cache.publish(Arc::clone(&projection));
+        if is_warmup {
+            self.cache.warmed.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        {
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *state = InFlightState::Published(projection);
+        }
+        self.slot.ready.notify_all();
+        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
+        self.finished = true;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut in_flight = self
+            .cache
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *state = InFlightState::Failed;
+        }
+        self.slot.ready.notify_all();
+        in_flight.retain(|existing| !Arc::ptr_eq(existing, &self.slot));
+    }
+}
+
 /// One reusable visible projection, shared by the service children opened
-/// from one configuration (frankengit-8g42).
+/// from one configuration (frankengit-8g42, frankengit-bwhf).
 ///
 /// `project_visible_graph` reads every visible commit, tree and tag and every
 /// blob header, so before this cache every ls-remote, fetch and clone of a long
@@ -66,37 +178,165 @@ const VISIBLE_PROJECTION_CACHE_SCOPE: &[u8] = b"node/upload-visibility-cache/v1"
 /// Every history-sized membership, object-fact and packing-hint allocation is
 /// shared immutably with matching sessions. Adapters retain their own deadline
 /// proofs; selecting a graph no longer copies its complete membership twice.
-#[derive(Debug, Default)]
+///
+/// Concurrent callers for the exact same basis share one in-flight walk
+/// (single-flight per basis), each bounded by its own deadline and liveness;
+/// callers for a different basis or stricter limits proceed independently.
+#[derive(Default)]
 pub struct VisibleProjectionCache {
     entry: RwLock<Option<Arc<VisibleProjection>>>,
-    reused: std::sync::atomic::AtomicU64,
-    computed: std::sync::atomic::AtomicU64,
+    in_flight: Mutex<Vec<Arc<InFlightSlot>>>,
+    reused: AtomicU64,
+    computed: AtomicU64,
+    warmed: AtomicU64,
+    single_flight_waits: AtomicU64,
+    head_change_epoch: AtomicU64,
+    walk_hook: RwLock<Option<WalkHook>>,
+}
+
+impl std::fmt::Debug for VisibleProjectionCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VisibleProjectionCache")
+            .field("stats", &self.detailed_stats())
+            .field("head_change_epoch", &self.head_change_epoch())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VisibleProjectionCache {
     /// Sessions that reused the entry, and sessions that computed one.
     pub fn stats(&self) -> (u64, u64) {
         (
-            self.reused.load(std::sync::atomic::Ordering::Relaxed),
-            self.computed.load(std::sync::atomic::Ordering::Relaxed),
+            self.reused.load(AtomicOrdering::Relaxed),
+            self.computed.load(AtomicOrdering::Relaxed),
         )
     }
 
-    fn lookup(&self, key: &ProjectionKey<'_>) -> Option<Arc<VisibleProjection>> {
+    /// Detailed counters separating background warm-ups and single-flight waits
+    /// from direct client session computations.
+    pub fn detailed_stats(&self) -> VisibleProjectionCacheStats {
+        VisibleProjectionCacheStats {
+            reused: self.reused.load(AtomicOrdering::Relaxed),
+            computed: self.computed.load(AtomicOrdering::Relaxed),
+            warmed: self.warmed.load(AtomicOrdering::Relaxed),
+            single_flight_waits: self.single_flight_waits.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// Notify background warm-up owners sharing this cache that the repository
+    /// authority head advanced.
+    pub(crate) fn notify_head_changed(&self) {
+        self.head_change_epoch.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
+    pub(crate) fn head_change_epoch(&self) -> u64 {
+        self.head_change_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    /// Wake any single-flight waiters promptly (used when a listener begins
+    /// draining so a warm-up waiting on a client walk exits without waiting for
+    /// the poll timeout).
+    pub(crate) fn wake_waiters(&self) {
+        let slots: Vec<Arc<InFlightSlot>> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for slot in slots {
+            slot.ready.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_walk_hook(&self, hook: Option<WalkHook>) {
+        *self
+            .walk_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn walk_hook(&self) -> Option<WalkHook> {
+        self.walk_hook
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
+    fn lookup_cached(&self, key: &ProjectionKey<'_>) -> Option<Arc<VisibleProjection>> {
         // A poisoned lock only loses the reuse; the session recomputes.
-        let found = self.entry.read().ok().and_then(|entry| {
+        self.entry.read().ok().and_then(|entry| {
             entry
                 .as_ref()
                 .filter(|projection| projection.matches(key))
                 .map(Arc::clone)
-        });
-        let counter = if found.is_some() {
-            &self.reused
-        } else {
-            &self.computed
-        };
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        found
+        })
+    }
+
+    /// Atomically look up a matching cached projection, join an identical
+    /// in-flight walk, or claim leadership for a new walk.
+    ///
+    /// Lock hierarchy is always `in_flight` -> `entry` -> `slot.state`.
+    fn claim(&self, key: &ProjectionKey<'_>, is_warmup: bool) -> ProjectionClaim<'_> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = self.lookup_cached(key) {
+            if !is_warmup {
+                self.reused.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            return ProjectionClaim::Hit(found);
+        }
+        if let Some(existing) = in_flight.iter().find(|slot| slot.key.matches(key)) {
+            return ProjectionClaim::Wait(Arc::clone(existing));
+        }
+        let slot = Arc::new(InFlightSlot::new(StoredKey::from_projection_key(key)));
+        in_flight.push(Arc::clone(&slot));
+        if !is_warmup {
+            self.computed.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        ProjectionClaim::Lead(InFlightGuard {
+            cache: self,
+            slot,
+            finished: false,
+        })
+    }
+
+    fn wait_for_slot(
+        &self,
+        slot: &InFlightSlot,
+        is_warmup: bool,
+        live: &dyn Fn() -> bool,
+    ) -> WaitOutcome {
+        const WAIT_SLICE: StdDuration = StdDuration::from_millis(5);
+        let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &*state {
+                InFlightState::Published(projection) => {
+                    if !live() {
+                        return WaitOutcome::Interrupted;
+                    }
+                    if !is_warmup {
+                        self.reused.fetch_add(1, AtomicOrdering::Relaxed);
+                        self.single_flight_waits
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    return WaitOutcome::Published(Arc::clone(projection));
+                }
+                InFlightState::Failed => return WaitOutcome::Failed,
+                InFlightState::Running => {
+                    if !live() {
+                        return WaitOutcome::Interrupted;
+                    }
+                    let (next, _) = slot
+                        .ready
+                        .wait_timeout(state, WAIT_SLICE)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = next;
+                }
+            }
+        }
     }
 
     /// The current entry, at any basis and roots, when it was computed under
@@ -155,7 +395,7 @@ struct VisibleProjection {
     facts: Arc<BTreeMap<GitOid, WalkFacts>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct StoredKey {
     binding: CacheBinding,
     format: GitHashAlgorithm,
@@ -163,6 +403,30 @@ struct StoredKey {
     maximum_object_bytes: usize,
     max_edges: usize,
     roots: Vec<GitOid>,
+}
+
+impl StoredKey {
+    fn from_projection_key(key: &ProjectionKey<'_>) -> Self {
+        Self {
+            binding: key.binding,
+            format: key.format,
+            limits: key.limits.clone(),
+            maximum_object_bytes: key.maximum_object_bytes,
+            max_edges: key.max_edges,
+            roots: key.roots.to_vec(),
+        }
+    }
+
+    fn matches(&self, key: &ProjectionKey<'_>) -> bool {
+        self.same_terms(key) && self.binding == key.binding && self.roots == key.roots
+    }
+
+    fn same_terms(&self, key: &ProjectionKey<'_>) -> bool {
+        self.format == key.format
+            && self.limits == *key.limits
+            && self.maximum_object_bytes == key.maximum_object_bytes
+            && self.max_edges == key.max_edges
+    }
 }
 
 impl VisibleProjection {
@@ -175,14 +439,7 @@ impl VisibleProjection {
             facts,
         } = graph;
         Self {
-            key: key.map(|key| StoredKey {
-                binding: key.binding,
-                format: key.format,
-                limits: key.limits.clone(),
-                maximum_object_bytes: key.maximum_object_bytes,
-                max_edges: key.max_edges,
-                roots: key.roots.to_vec(),
-            }),
+            key: key.map(StoredKey::from_projection_key),
             closure: Arc::new(closure),
             tag_targets,
             path_hashes: Arc::new(path_hashes),
@@ -192,20 +449,13 @@ impl VisibleProjection {
     }
 
     fn matches(&self, key: &ProjectionKey<'_>) -> bool {
-        self.same_terms(key)
-            && self
-                .key
-                .as_ref()
-                .is_some_and(|stored| stored.binding == key.binding && stored.roots == key.roots)
+        self.key.as_ref().is_some_and(|stored| stored.matches(key))
     }
 
     fn same_terms(&self, key: &ProjectionKey<'_>) -> bool {
-        self.key.as_ref().is_some_and(|stored| {
-            stored.format == key.format
-                && stored.limits == *key.limits
-                && stored.maximum_object_bytes == key.maximum_object_bytes
-                && stored.max_edges == key.max_edges
-        })
+        self.key
+            .as_ref()
+            .is_some_and(|stored| stored.same_terms(key))
     }
 
     fn memo(&self) -> ProjectionMemo<'_> {
@@ -448,6 +698,57 @@ impl<F: FnMut() -> bool> PermittedClosureTraversalSource for PreparedGraphSelect
     }
 }
 
+struct HookedVisibilitySource<'a, S> {
+    inner: &'a S,
+    hook: Option<&'a WalkHook>,
+}
+
+impl<S: VisibilitySource> VisibilitySource for HookedVisibilitySource<'_, S> {
+    fn advise_pending(&self, pending: &mut BTreeMap<GitOid, bool>) {
+        self.inner.advise_pending(pending);
+    }
+
+    fn format(&self) -> GitHashAlgorithm {
+        self.inner.format()
+    }
+
+    fn parse_limits(&self) -> ParseLimits {
+        self.inner.parse_limits()
+    }
+
+    fn checkpoint(&self) -> Result<(), NodePackMaterializationRefusal> {
+        self.inner.checkpoint()?;
+        if let Some(hook) = self.hook {
+            hook();
+            self.inner.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
+        self.inner.load(id)
+    }
+
+    fn load_header(
+        &self,
+        id: GitOid,
+    ) -> Result<(ObjectType, usize), NodePackMaterializationRefusal> {
+        self.inner.load_header(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WarmupOutcome {
+    Warmed {
+        objects: usize,
+        generation: HeadGeneration,
+    },
+    Reused {
+        objects: usize,
+        generation: HeadGeneration,
+    },
+}
+
 impl OneNode {
     pub(super) fn prepare_visible_upload_pack(
         &self,
@@ -467,102 +768,20 @@ impl OneNode {
         deadline: &GitDaemonSessionDeadline,
         peer_alive: &dyn Fn() -> bool,
     ) -> Result<VisibleUploadPack, NodeGitDaemonServeRefusal> {
-        deadline.check(DISCLOSURE_OPERATION)?;
-        let repository = AdmissionUploadPackRepository::from_snapshot(
-            materialized.snapshot(),
-            self.object_format,
+        let (mut repository, projection, tags, _) = self.resolve_visible_projection_while(
+            request,
+            materialized,
             limits,
-        )
-        .map_err(NodeAdmissionViewRefusal::from)?;
-        let exhaustion = Cell::new(None);
-        let live = || !deadline.expired() && peer_alive();
-        let maximum_object_bytes = self
-            .selected_pack_limits
-            .max_object_bytes
-            .min(usize::try_from(self.max_object_bytes).unwrap_or(usize::MAX));
-        let source = VerifiedFabricPackSource {
-            fabric: &self.fabric,
-            object_format: self.object_format,
-            maximum_object_bytes,
-            database_context: request.authority(),
-            database_exhaustion: &exhaustion,
-            session_is_live: Some(&live),
-        };
-        let ceiling = FabricReadCeiling::for_upload(self, request.authority(), deadline);
-        let source = CeiledFabricSource {
-            inner: &source,
-            ceiling: ceiling.as_ref(),
-        };
-        let roots = repository
-            .advertised_refs()
-            .iter()
-            .map(|reference| reference.oid)
-            .collect::<Vec<_>>();
-        // The binding names the exact authenticated basis this session
-        // materialized; the scope cannot fail to build from a constant, and
-        // without one the session simply does not reuse or publish.
-        let key = OpaqueHandle::new(VISIBLE_PROJECTION_CACHE_SCOPE)
-            .ok()
-            .map(|scope| ProjectionKey {
-                binding: CacheBinding::new(
-                    self.repository_id,
-                    materialized.basis().id(),
-                    materialized.basis().generation(),
-                    CacheScope::new(scope),
-                ),
-                format: self.object_format,
-                limits: &self.selected_pack_limits,
-                maximum_object_bytes,
-                max_edges: self.service_config.upload_visible_graph_edges,
-                roots: &roots,
-            });
-        let cache = &self.service_config.upload_visibility_cache;
-        let reused = key.as_ref().and_then(|key| cache.lookup(key));
-        let computed = reused.is_none();
-        let projection = reused.map_or_else(
-            || {
-                let seed = key.as_ref().and_then(|key| cache.seed(key));
-                walk_visible_graph(
-                    &source,
-                    materialized.selected_closure().closure(),
-                    roots.iter().copied(),
-                    &self.selected_pack_limits,
-                    self.service_config.upload_visible_graph_edges,
-                    seed.as_deref().map(VisibleProjection::memo).as_ref(),
-                )
-                .map(|graph| Arc::new(VisibleProjection::new(key.as_ref(), graph)))
-            },
-            Ok,
-        );
-        let derived = projection.and_then(|projection| {
-            tags::TagProjection::new(
-                &projection.tag_targets,
-                repository.advertised_refs(),
-                || source.checkpoint(),
-            )
-            .map(|tags| (projection, tags))
-        });
-        // Preserve the established outer-session > Database > object-refusal
-        // precedence, including a deadline crossed inside an immutable read.
-        deadline.check(DISCLOSURE_OPERATION)?;
-        if let Some(dimension) = exhaustion.get() {
-            return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
-                class: BudgetClass::Database,
-                dimension,
-                operation: DISCLOSURE_OPERATION,
-            }
-            .into());
-        }
-        let (projection, tags) = derived?;
-        if computed {
-            cache.publish(Arc::clone(&projection));
-        }
+            deadline,
+            peer_alive,
+            false,
+        )?;
         // All history-sized indexes are frozen by the completed walk. Each
         // session pins those same allocations after its own basis/roots/limits
         // match, rather than copying the full membership twice and the path
         // hints once even for a metadata-only or up-to-date fetch.
         let closure = Arc::clone(&projection.closure);
-        let mut repository = repository.with_shared_closure_objects(Arc::clone(&closure));
+        repository = repository.with_shared_closure_objects(Arc::clone(&closure));
         repository.tag_peels = tags.peels.clone();
         let objects = Arc::clone(&projection.objects);
         repository.object_info_proof = Some(object_info::ObjectInfoProof::new(
@@ -590,6 +809,215 @@ impl OneNode {
             path_hashes: Arc::clone(&projection.path_hashes),
             max_edges: self.service_config.upload_visible_graph_edges,
         })
+    }
+
+    /// Background warm-up entry point: proves and publishes the exact-head
+    /// visible projection under the same budgets, ceilings, tag verification,
+    /// and single-flight coordination as a client upload-pack session
+    /// (frankengit-bwhf). A refused or cancelled warm-up publishes nothing.
+    pub(crate) fn warm_visible_upload_pack_while(
+        &self,
+        request: &NodeRequestContext,
+        materialized: &MaterializedAdmission,
+        limits: &WireLimits,
+        deadline: &GitDaemonSessionDeadline,
+        peer_alive: &dyn Fn() -> bool,
+    ) -> Result<WarmupOutcome, NodeGitDaemonServeRefusal> {
+        let (_, projection, _, computed_now) = self.resolve_visible_projection_while(
+            request,
+            materialized,
+            limits,
+            deadline,
+            peer_alive,
+            true,
+        )?;
+        let objects = projection.objects.len();
+        let generation = materialized.basis().generation();
+        Ok(if computed_now {
+            WarmupOutcome::Warmed {
+                objects,
+                generation,
+            }
+        } else {
+            WarmupOutcome::Reused {
+                objects,
+                generation,
+            }
+        })
+    }
+
+    fn resolve_visible_projection_while(
+        &self,
+        request: &NodeRequestContext,
+        materialized: &MaterializedAdmission,
+        limits: &WireLimits,
+        deadline: &GitDaemonSessionDeadline,
+        peer_alive: &dyn Fn() -> bool,
+        is_warmup: bool,
+    ) -> Result<
+        (
+            AdmissionUploadPackRepository,
+            Arc<VisibleProjection>,
+            tags::TagProjection,
+            bool,
+        ),
+        NodeGitDaemonServeRefusal,
+    > {
+        deadline.check(DISCLOSURE_OPERATION)?;
+        if !peer_alive() {
+            return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
+                PackError::DeadlineExceeded,
+            ))
+            .into());
+        }
+        let repository = AdmissionUploadPackRepository::from_snapshot(
+            materialized.snapshot(),
+            self.object_format,
+            limits,
+        )
+        .map_err(NodeAdmissionViewRefusal::from)?;
+        let exhaustion = Cell::new(None);
+        let live = || !deadline.expired() && peer_alive();
+        let wait_live =
+            || !deadline.expired() && peer_alive() && !request.authority().is_cancel_requested();
+        let maximum_object_bytes = self
+            .selected_pack_limits
+            .max_object_bytes
+            .min(usize::try_from(self.max_object_bytes).unwrap_or(usize::MAX));
+        let source = VerifiedFabricPackSource {
+            fabric: &self.fabric,
+            object_format: self.object_format,
+            maximum_object_bytes,
+            database_context: request.authority(),
+            database_exhaustion: &exhaustion,
+            session_is_live: Some(&live),
+        };
+        let ceiling = FabricReadCeiling::for_upload(self, request.authority(), deadline);
+        let ceiled = CeiledFabricSource {
+            inner: &source,
+            ceiling: ceiling.as_ref(),
+        };
+        let cache = &self.service_config.upload_visibility_cache;
+        let walk_hook = cache.walk_hook();
+        let source = HookedVisibilitySource {
+            inner: &ceiled,
+            hook: walk_hook.as_ref(),
+        };
+        let roots = repository
+            .advertised_refs()
+            .iter()
+            .map(|reference| reference.oid)
+            .collect::<Vec<_>>();
+        // The binding names the exact authenticated basis this session
+        // materialized; the scope cannot fail to build from a constant, and
+        // without one the session simply does not reuse or publish.
+        let key = OpaqueHandle::new(VISIBLE_PROJECTION_CACHE_SCOPE)
+            .ok()
+            .map(|scope| ProjectionKey {
+                binding: CacheBinding::new(
+                    self.repository_id,
+                    materialized.basis().id(),
+                    materialized.basis().generation(),
+                    CacheScope::new(scope),
+                ),
+                format: self.object_format,
+                limits: &self.selected_pack_limits,
+                maximum_object_bytes,
+                max_edges: self.service_config.upload_visible_graph_edges,
+                roots: &roots,
+            });
+
+        let (projection, guard, computed_now) = if let Some(key) = key.as_ref() {
+            loop {
+                deadline.check(DISCLOSURE_OPERATION)?;
+                if !peer_alive() {
+                    return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
+                        PackError::DeadlineExceeded,
+                    ))
+                    .into());
+                }
+                match cache.claim(key, is_warmup) {
+                    ProjectionClaim::Hit(existing) => break (Ok(existing), None, false),
+                    ProjectionClaim::Wait(slot) => match cache
+                        .wait_for_slot(&slot, is_warmup, &wait_live)
+                    {
+                        WaitOutcome::Published(published) => break (Ok(published), None, false),
+                        WaitOutcome::Failed => continue,
+                        WaitOutcome::Interrupted => {
+                            let _ = ceiled.checkpoint();
+                            deadline.check(DISCLOSURE_OPERATION)?;
+                            if let Some(dimension) = exhaustion.get() {
+                                return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
+                                    class: BudgetClass::Database,
+                                    dimension,
+                                    operation: DISCLOSURE_OPERATION,
+                                }
+                                .into());
+                            }
+                            return Err(NodePackMaterializationRefusal::from(
+                                PackWriteError::from(PackError::DeadlineExceeded),
+                            )
+                            .into());
+                        }
+                    },
+                    ProjectionClaim::Lead(guard) => {
+                        let seed = cache.seed(key);
+                        let walked = walk_visible_graph(
+                            &source,
+                            materialized.selected_closure().closure(),
+                            roots.iter().copied(),
+                            &self.selected_pack_limits,
+                            self.service_config.upload_visible_graph_edges,
+                            seed.as_deref().map(VisibleProjection::memo).as_ref(),
+                        )
+                        .map(|graph| Arc::new(VisibleProjection::new(Some(key), graph)));
+                        break (walked, Some(guard), true);
+                    }
+                }
+            }
+        } else {
+            let walked = walk_visible_graph(
+                &source,
+                materialized.selected_closure().closure(),
+                roots.iter().copied(),
+                &self.selected_pack_limits,
+                self.service_config.upload_visible_graph_edges,
+                None,
+            )
+            .map(|graph| Arc::new(VisibleProjection::new(None, graph)));
+            (walked, None, true)
+        };
+
+        let derived = projection.and_then(|projection| {
+            tags::TagProjection::new(
+                &projection.tag_targets,
+                repository.advertised_refs(),
+                || ceiled.checkpoint(),
+            )
+            .map(|tags| (projection, tags))
+        });
+        // Preserve the established outer-session > Database > object-refusal
+        // precedence, including a deadline crossed inside an immutable read.
+        deadline.check(DISCLOSURE_OPERATION)?;
+        if let Some(dimension) = exhaustion.get() {
+            return Err(NodePackMaterializationRefusal::BudgetClassExhausted {
+                class: BudgetClass::Database,
+                dimension,
+                operation: DISCLOSURE_OPERATION,
+            }
+            .into());
+        }
+        if !peer_alive() {
+            return Err(NodePackMaterializationRefusal::from(PackWriteError::from(
+                PackError::DeadlineExceeded,
+            ))
+            .into());
+        }
+        let (projection, tags) = derived?;
+        if let Some(guard) = guard {
+            guard.finish_ok(Arc::clone(&projection), is_warmup);
+        }
+        Ok((repository, projection, tags, computed_now))
     }
 }
 

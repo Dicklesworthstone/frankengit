@@ -43,7 +43,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--continuous --stop-file <path>]
   [--processing-timeout-secs <1..3600>] [--receive-max-input-mib <1..1024>]
-  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info]
+  [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
   [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
@@ -520,6 +520,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 | "--workflow-artifact-logs"
                 | "--enable-ref-in-want"
                 | "--enable-object-info"
+                | "--no-upload-visibility-warmup"
         );
         if !boolean
             && !matches!(
@@ -1559,6 +1560,10 @@ mod tests {
                 assert!(parse(&args).is_err());
             }
         }
+        assert!(parse(&arguments()).unwrap().config.upload_visibility_warmup());
+        let mut disabled = arguments();
+        disabled.push("--no-upload-visibility-warmup".into());
+        assert!(!parse(&disabled).unwrap().config.upload_visibility_warmup());
     }
 
     #[test]

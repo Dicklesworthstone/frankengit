@@ -146,7 +146,16 @@ impl OneNode {
             .borrow()
             .set_nonblocking(true)
             .map_err(|e| io_error("configure guarded daemon listener", e))?;
+        let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(vec![
+            crate::upload_visibility::warmup::WarmupTarget {
+                config: nodes.config().clone(),
+                lanes: Some(Arc::clone(&nodes)),
+                wire_limits: fgit_wire::WireLimits::default(),
+            },
+        ]);
+        warmup.activate(&self.runtime);
         loop {
+            warmup.poll(&self.runtime);
             let mut index = 0;
             while index < pending.len() {
                 if pending[index].finished.load(Ordering::Acquire) {
@@ -248,6 +257,7 @@ impl OneNode {
                 }
             }
         }
+        warmup.request_stop();
         // The owned continuous listener closes before any potentially blocking
         // join. For a borrowed bounded listener this restores its prior contract
         // and releases only the borrow; the caller retains its socket.
@@ -259,6 +269,7 @@ impl OneNode {
         for child in pending {
             (child.join)();
         }
+        warmup.finish();
         if let Err(error) = nodes.close() {
             eprintln!("guarded daemon could not close its pooled nodes: {error}");
             failure.get_or_insert_with(|| {

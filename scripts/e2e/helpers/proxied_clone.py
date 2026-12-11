@@ -10,7 +10,8 @@ pack fetch's time to first byte and longest silence, the server's logged upload
 outcome lines, and (on success) refs/object-set equality and `git fsck --strict`.
 
 usage: proxied_clone.py --fg FG --rung-dir DIR --repository NAME --work DIR --idle-timeout S
-                        [--serve-flag FLAG ...] [--git GIT [--git-exec-path DIR]] [--timeout S]
+                        [--serve-flag FLAG ...] [--wait-for-warmup S] [--no-warmup]
+                        [--git GIT [--git-exec-path DIR]] [--timeout S]
 """
 
 from __future__ import annotations
@@ -42,6 +43,34 @@ def merged_flags(base: tuple[str, ...], extra: list[str]) -> tuple[str, ...]:
     return tuple(item for pair in pairs.items() for item in pair)
 
 
+def read_warmup_records(stderr_path: Path) -> list[dict]:
+    records = []
+    if not stderr_path.exists():
+        return records
+    for line in stderr_path.read_text(errors="replace").splitlines():
+        if "\"visible_projection_warmup\"" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "visible_projection_warmup":
+            records.append(event)
+    return records
+
+
+def wait_for_startup_warmup(stderr_path: Path, timeout_s: float, proc: subprocess.Popen) -> dict | None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for record in read_warmup_records(stderr_path):
+            if record.get("trigger") == "startup":
+                return record
+        if proc.poll() is not None:
+            return None
+        time.sleep(0.05)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--fg", required=True)
@@ -51,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work", required=True)
     parser.add_argument("--idle-timeout", required=True)
     parser.add_argument("--serve-flag", action="append", default=[])
+    parser.add_argument("--wait-for-warmup", type=float, default=None,
+                        help="wait up to S seconds for the startup visible_projection_warmup record before cloning")
+    parser.add_argument("--no-warmup", action="store_true",
+                        help="pass --no-upload-visibility-warmup to fg serve-http")
     parser.add_argument("--git", default="git")
     parser.add_argument("--git-exec-path", help="GIT_EXEC_PATH for a relocated --git (its HTTP helper)")
     parser.add_argument("--timeout", type=float, default=1800)
@@ -64,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     git = ladder.GitClient(args.git, args.git_exec_path, work)
     expected_refs = ladder.read_expected_refs(rung_dir)
     flags = merged_flags(ladder.serve_flags(args.repository), args.serve_flag)
+    if args.no_warmup:
+        flags = flags + ("--no-upload-visibility-warmup",)
     server = ladder.start_server(args.fg, rung_dir / "storage", work, "127.0.0.1:0", flags, ids)
     authority, _, path = server.url.split("://", 1)[1].partition("/")
     upstream_port = authority.rsplit(":", 1)[1]
@@ -74,6 +109,13 @@ def main(argv: list[str] | None = None) -> int:
                              stdout=subprocess.PIPE, text=True)
     result: dict = {"serve_flags": list(flags), "idle_timeout_s": float(args.idle_timeout)}
     try:
+        if args.wait_for_warmup is not None:
+            wait_started = time.monotonic()
+            startup_record = wait_for_startup_warmup(
+                server.stderr_path, args.wait_for_warmup, server.process
+            )
+            result["warmup_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
+            result["startup_warmup"] = startup_record
         proxy_port = json.loads(proxy.stdout.readline())["port"]
         remote = f"http://git:{server.token}@127.0.0.1:{proxy_port}/{path}"
         mirror = work / "mirror.git"
@@ -106,11 +148,14 @@ def main(argv: list[str] | None = None) -> int:
             proxy.kill()
     records = [json.loads(line) for line in proxy_log.read_text().splitlines()] if proxy_log.exists() else []
     result["proxy"] = records
-    # The pack fetch is the connection that carried the most request bytes.
+    # The pack fetch is the connection that carried the most request bytes;
+    # discovery/ls-refs connections are the earlier connections on the clone.
     fetch = max(records, key=lambda r: r["bytes_up"], default=None)
     result["fetch"] = fetch
+    result["discovery"] = [r for r in records if r is not fetch]
     server_log = server.stderr_path.read_text(errors="replace")
     result["server_upload_lines"] = [m.group(0) for m in ladder.UPLOAD_CAUSE.finditer(server_log)]
+    result["warmup_records"] = read_warmup_records(server.stderr_path)
     print(json.dumps(result, sort_keys=True))
     return 0
 
