@@ -126,6 +126,23 @@ test('every supported omission diagnostic is retained and prevents complete cove
   }
 });
 
+test('symbol omissions count toward the 256 MiB corpus ceiling, not the 64 MiB excerpt allowance', () => {
+  // frankengit-xohj: omitted + indexed Rust source is bounded by the index's
+  // own 256 MiB ceiling (2808b727c).
+  const MIB = 1024 * 1024;
+  const outcome = (indexed, omitted) => {
+    const q = symbolInput(), r = nativeSymbols(q), s = r.retrieval.symbols.result;
+    const o = { path_hex: hex('omitted.rs'), blob: 'f'.repeat(40), source_bytes: omitted, reason: 'file_bytes', byte_offset: null, limit: 10 };
+    Object.assign(s, { schema_version: 2, index_profile: 'rust-declaration-omissions-v1', coverage_complete: false,
+      coverage_scope: 'recorded-rust-files', omitted_files: 1, omitted_source_bytes: omitted, omissions: [o], indexed_source_bytes: indexed });
+    assemble(r, q, FILES);
+    try { validate(r, q); return 'ok'; } catch (error) { return error.code ?? error.message; }
+  };
+  assert.equal(outcome(48 * MIB, 17 * MIB), 'ok'); // 65 MiB: over the old 64 MiB cap
+  assert.equal(outcome(256 * MIB - 17 * MIB, 17 * MIB), 'ok');
+  assert.equal(outcome(256 * MIB - 17 * MIB + 1, 17 * MIB), 'context_symbol_omission_accounting');
+});
+
 test('symbol uint64 generations survive numeric JSON parsing with their own retained floor', () => {
   const q = symbolInput('sha256'), r = nativeSymbols(q), number = '18446744073709551615';
   r.retrieval.symbols.result.index_number = r.retrieval.generation_vector.symbols.index_number = number;

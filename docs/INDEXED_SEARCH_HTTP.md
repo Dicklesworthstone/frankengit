@@ -133,9 +133,9 @@ An omission-bearing generation returns `schema_version: 2` and the additional
 `segment_terms` (`limit` 32768) and `segment_bytes` (`limit` 1048576) mean the
 file alone exceeded one index segment's term dictionary or encoded size, so it
 could not be indexed by itself; see [Native source indexing](NATIVE_SOURCE_INDEX.md).
-Unlike `file_bytes`, their `source_bytes` may be smaller than `limit` (it is at
-most the 8 MiB per-file bound), so a client validates each reason against its
-own fixed limit rather than requiring `source_bytes > limit`.
+Unlike `file_bytes`, their `source_bytes` may be smaller than `limit`; it is
+at most the 8 MiB per-file bound. A client therefore validates each reason
+against its own fixed limit rather than requiring `source_bytes > limit`.
 Counts describe the complete indexed scope, independently of the query's path
 filter. A v1 response remains byte-compatible and represents
 complete regular-file coverage under the original profile.

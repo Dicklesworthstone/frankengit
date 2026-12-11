@@ -65,16 +65,17 @@ peak RSS/throughput.
 A file can exceed a segment by itself: it is refused even as the first
 document of a window, so no packing can place it. Its own distinct terms pass
 the 32,768-term segment dictionary, or its own encoding passes the 1 MiB
-segment bound. Such a file can be smaller than 1 MiB of source: about 300 KB
-of distinct 8-byte words already encodes past 1 MiB. Such a file is recorded as an authenticated
-`segment_terms` or `segment_bytes` omission with its exact path, blob, byte
-count and that fixed bound as `limit` (32768 or 1048576). Its document ID stays
-unused and its neighbours keep theirs, so the rest of the tree is indexed and
-the generation reports `coverage_complete: false`. Only these two single-file
-bounds become omissions. The builder verifies a blob's native identity before
-tokenizing it, so a file that is not the blob it names still fails the build,
-as do the shared attempt, work, segment-count and index-byte budgets. A refresh
-never reuses such an omission: the next generation reads and tokenizes the file
+segment bound; the second can happen below 1 MiB of source, since about
+300 KB of distinct 8-byte words already encodes past 1 MiB. The file is
+recorded as an authenticated `segment_terms` or `segment_bytes` omission with
+its exact path, blob, byte count and that fixed bound as `limit` (32768 or
+1048576). Its document ID stays unused and its neighbours keep theirs, so the
+rest of the tree is indexed and the generation reports
+`coverage_complete: false`. Only these two single-file bounds become
+omissions. The builder verifies a blob's native identity before tokenizing it,
+so a file that is not the blob it names still fails the build, as do the
+shared attempt, work, segment-count and index-byte budgets. A refresh never
+reuses such an omission: the next generation reads and tokenizes the file
 again. Before frankengit-1v5k one such file failed the whole build; in the
 2026-12-10 storage ladder that refused the beads_rust (`segment bytes`) and
 rust-artwork (`dictionary terms`) indexes.
