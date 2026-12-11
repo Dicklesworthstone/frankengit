@@ -127,6 +127,7 @@ fn public_native_policy_attachment_cannot_grant_queue_privilege_from_batch_shape
                     require_merge_queue: true,
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
                 ref_policy: Some(
                     fgit_forge::event::protection::compile_ref_policy(

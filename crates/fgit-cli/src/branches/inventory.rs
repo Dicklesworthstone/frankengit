@@ -1,7 +1,7 @@
 //! Read-only inventory needed to form exact expectations for the next fetch.
 use super::options::{Operation, Options, head_token, hex, parse_inventory};
 use super::{
-    GitOid, HeadGeneration, NodeConfig, OneNode, RefName, RepositoryAuthorityHeadId, quote,
+    GitOid, NodeConfig, OneNode, RefName, RepositoryAuthorityHeadId, quote,
 };
 use fgit_types::RepositoryIncarnationId;
 use std::io::Write;
@@ -41,7 +41,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         let visibility = Default::default();

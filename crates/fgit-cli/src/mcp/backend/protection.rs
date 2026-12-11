@@ -339,6 +339,12 @@ fn policy_value(policy: &ReviewProtection) -> Result<Value, ToolError> {
                                 text(branch.approval_survival.token()),
                             );
                         }
+                        if branch.require_authenticated_reviewers {
+                            entry.insert(
+                                "require_authenticated_reviewers".into(),
+                                Value::Bool(true),
+                            );
+                        }
                         Value::Object(entry)
                     })
                     .collect(),

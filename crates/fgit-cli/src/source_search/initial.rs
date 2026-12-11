@@ -3,7 +3,7 @@
 //! trusted local operator. Persisted indexes are read, never built.
 use super::{set_once, write_report};
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{GitHashAlgorithm, HeadGeneration, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 
 const MAX_FIELDS: usize = 198;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -83,7 +83,7 @@ pub(super) fn run(arguments: &[String], mode: Mode) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| error.to_string())
         .and_then(|()| {
             let read =

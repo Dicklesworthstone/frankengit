@@ -491,6 +491,7 @@ fn incremental_atomic_update_cannot_bypass_repository_required_review_protection
                     reviewers: vec![PrincipalId::from_bytes([9; 16])],
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };

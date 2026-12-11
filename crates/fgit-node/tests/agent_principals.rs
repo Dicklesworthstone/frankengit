@@ -561,6 +561,7 @@ fn ac2_agent_authored_pr_requires_human_approval_and_enforces_principal_kind_ref
                             path_reviews: Vec::new(),
                             allowed_merge_methods: AllowedMergeMethods::ALL,
                             approval_survival: ApprovalSurvivalRule::ExactCandidate,
+                            require_authenticated_reviewers: false,
                         }],
                         ref_policy: None,
                     },

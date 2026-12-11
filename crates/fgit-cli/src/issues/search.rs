@@ -6,7 +6,7 @@ use fgit_forge::event::issue::{
 };
 use fgit_forge::issue_search::{self, MAX_SCAN, SearchRequest, SourcePage};
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{HeadGeneration, PrincipalId};
+use fgit_types::{PrincipalId};
 use std::collections::BTreeMap;
 
 const USAGE: &str =
@@ -185,7 +185,7 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open issue search node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let context = fgit_cli::command_request_context(&node);
         let page = issue_search::search(

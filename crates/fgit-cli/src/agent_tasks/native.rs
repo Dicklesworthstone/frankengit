@@ -22,7 +22,6 @@ use fgit_node::{
     GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode, TerminationSignals,
 };
 use fgit_schema::json::{Value, object, text};
-use fgit_types::HeadGeneration;
 use options::{Action, Options, OriginalRequest};
 use output::Report;
 use std::io::Write;
@@ -180,7 +179,7 @@ pub(super) fn run_with(arguments: &[String], writer: &mut impl Write) -> Result<
     // Only the explicitly submitting operation enables native receive intake.
     // Passive recovery opens the existing node without bringing it into service.
     let publication_activation_error = if matches!(&options.action, Action::PublishPatch { .. }) {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .err()
             .map(|error| error.to_string())
     } else {

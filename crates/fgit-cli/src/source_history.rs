@@ -25,8 +25,7 @@ use fgit_forge::history::{
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid,
-    HeadGeneration, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -114,7 +113,7 @@ pub fn run(arguments: &[String], is_blame: bool) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let operation = (|| -> Result<_, String> {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.query {

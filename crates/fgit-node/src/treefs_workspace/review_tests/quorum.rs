@@ -28,6 +28,7 @@ fn install(fixture: &mut Fixture, reviewers: &[u8], required_approvals: u16, key
                 required_checks: Vec::new(),
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

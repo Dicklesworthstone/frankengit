@@ -1075,6 +1075,7 @@ fn protect(node: &OneNode, queue_only: bool) -> PolicyEpoch {
                 },
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };
@@ -1320,6 +1321,7 @@ fn transient_intermediate_path_requires_review_even_when_absent_from_final_tree(
                     }],
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };

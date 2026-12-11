@@ -284,7 +284,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     }
     let mut node = OneNode::open_existing(config).map_err(|error| error.to_string())?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = node.command_request_context(Some(timeout));
         match options.scope {

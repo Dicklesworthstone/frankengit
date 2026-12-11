@@ -17,6 +17,7 @@ pub(super) fn policy() -> ReviewProtection {
             required_approvals: 2,
             allowed_merge_methods: Default::default(),
             approval_survival: Default::default(),
+            require_authenticated_reviewers: false,
         }],
     }
 }
@@ -173,6 +174,7 @@ fn policy_order_duplicates_namespace_and_capacity_are_checked_before_use() {
             required_approvals: 1,
             allowed_merge_methods: Default::default(),
             approval_survival: Default::default(),
+            require_authenticated_reviewers: false,
         })
         .collect();
     p.validate().unwrap();
@@ -186,6 +188,7 @@ fn policy_order_duplicates_namespace_and_capacity_are_checked_before_use() {
         required_approvals: 1,
         allowed_merge_methods: Default::default(),
         approval_survival: Default::default(),
+        require_authenticated_reviewers: false,
     });
     assert!(p.validate().is_err());
     p = policy();

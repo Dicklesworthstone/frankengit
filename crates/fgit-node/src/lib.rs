@@ -22,6 +22,11 @@ pub mod agent_journal;
 pub mod agent_publication;
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod identity_records;
+pub use identity_records::{
+    AuthenticatedCanonicalToken, HeadDecisionEvidenceEntry, generate_principal_token,
+    valid_principal_token,
+};
 pub mod plane_channel;
 pub use plane_channel::{
     PLANE_CHANNEL_LOG_SCHEMA, PLANE_CHANNEL_RESPONSE_SCHEMA, PLANE_MESSAGE_PAYLOAD_TYPE,
@@ -265,8 +270,9 @@ mod verified_reads;
 pub mod webhook;
 
 pub use ssh::{
-    FileDeployKeyAuthorizer, FileDeployKeyRefusal, MAX_SSH_REPOSITORY_ROUTES, NodeSshRefusal,
-    SshRepositoryRoute, SshServerLimits, SshServerReceipt,
+    CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, FileDeployKeyRefusal,
+    MAX_SSH_REPOSITORY_ROUTES, NodeSshRefusal, SshRepositoryRoute, SshServerLimits,
+    SshServerReceipt,
 };
 pub use webhook::{DeadLetterQueue, WebhookDeliveryDestination};
 
@@ -5321,6 +5327,26 @@ fn admission_immutable_key(
     bytes.extend_from_slice(root.bytes().as_bytes());
     ImmutableKey::new(bytes)
 }
+
+/// Typed refusal from [`OneNode::bring_into_service_at_current_head`].
+#[derive(Debug)]
+pub enum BringIntoServiceRefusal {
+    /// Authenticating the persisted authority head failed before service entry.
+    Node(NodeRefusal),
+    /// Advancing the cell readiness state machine at the observed generation failed.
+    Cell(CellRefusal),
+}
+
+impl Display for BringIntoServiceRefusal {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node(error) => Display::fmt(error, formatter),
+            Self::Cell(error) => Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl Error for BringIntoServiceRefusal {}
 
 /// Typed refusal from the node assembly boundary.
 #[derive(Debug)]
@@ -10604,6 +10630,23 @@ impl OneNode {
         Ok(())
     }
 
+    /// Authenticates the persisted repository authority head and brings this
+    /// node into service at that exact persisted generation (never hardcoding
+    /// `HeadGeneration::FIRST` on reopen).
+    pub fn bring_into_service_at_current_head(
+        &mut self,
+    ) -> Result<HeadGeneration, BringIntoServiceRefusal> {
+        let request = self.request_context();
+        let authenticated = self
+            .runtime()
+            .block_on(self.authenticate_authority_head_in(&request))
+            .map_err(BringIntoServiceRefusal::Node)?;
+        let generation = authenticated.receipt().generation();
+        self.bring_into_service(generation)
+            .map_err(BringIntoServiceRefusal::Cell)?;
+        Ok(generation)
+    }
+
     /// Returns the local filesystem root for this node's storage.
     #[must_use]
     pub fn storage_root(&self) -> &std::path::Path {
@@ -13347,7 +13390,7 @@ impl OneNode {
             let task = match self.runtime.submit_blocking(move || {
                 let completed_cleanly = match Self::open_existing(child_config) {
                     Ok(mut child) => {
-                        let brought_in = child.bring_into_service(HeadGeneration::FIRST);
+                        let brought_in = child.bring_into_service_at_current_head();
                         let served =
                             child.serve_git_daemon_stream_with_limits(stream, child_wire_limits);
                         let cleanup = child.shutdown();

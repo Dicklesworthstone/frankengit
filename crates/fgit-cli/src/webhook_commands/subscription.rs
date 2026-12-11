@@ -20,6 +20,15 @@ pub(super) fn require_subscription(
                         .into(),
                 );
             }
+            ForgeEventPayload::PrincipalTokenChangedNative(_)
+            | ForgeEventPayload::DeployKeyChangedNative(_) => {
+                return Err(
+                    "private principal credentials and deploy keys cannot be delivered by repository webhooks"
+                        .into(),
+                );
+            }
+            ForgeEventPayload::OrganisationChangedNative(_) => "organisation",
+            ForgeEventPayload::TeamChangedNative(_) => "team",
             ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
                 return Err(
                     "private plane-channel sequence records cannot be delivered by repository webhooks"

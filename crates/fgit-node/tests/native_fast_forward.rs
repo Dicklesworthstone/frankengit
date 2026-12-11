@@ -483,6 +483,7 @@ fn fast_forward_does_not_bypass_mandatory_reviews() {
                 reviewers: vec![actor(3)],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

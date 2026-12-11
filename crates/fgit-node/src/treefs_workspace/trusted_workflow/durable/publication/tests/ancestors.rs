@@ -513,6 +513,7 @@ fn historical_success_cannot_satisfy_required_checks_for_a_newer_commit() {
                     }],
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };

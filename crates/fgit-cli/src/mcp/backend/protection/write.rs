@@ -138,6 +138,17 @@ pub(super) fn tool() -> Tool {
             ),
         ]),
     );
+    branch.insert(
+        "require_authenticated_reviewers".into(),
+        object([
+            ("type", text("boolean")),
+            ("default", Value::Bool(false)),
+            (
+                "description",
+                text("Require non-operator authenticated review approvals (HTTP token, MFA, or SSH deploy key); refuses operator-asserted (--trusted-local) and agent-credential approvals. Omitted means false."),
+            ),
+        ]),
+    );
     branch.insert("path_reviews".into(), object([
         ("type", text("array")),
         ("maxItems", json::number(MAX_BRANCH_PATH_REVIEWS as u64)),
@@ -346,6 +357,7 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
                 "path_reviews",
                 "allowed_merge_methods",
                 "approval_survival",
+                "require_authenticated_reviewers",
             ],
         )?;
         let raw = unhex(mutations::required(fields, "reference_hex")?, MAX_REF_BYTES)?;
@@ -428,6 +440,15 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
                 Some("unchanged_diff") => ApprovalSurvivalRule::UnchangedDiff,
                 _ => return Err(ToolError::invalid("invalid_approval_survival")),
             },
+        };
+        let require_authenticated_reviewers = match fields.get("require_authenticated_reviewers") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(ToolError::invalid(
+                    "invalid_authenticated_reviewers_requirement",
+                ));
+            }
         };
         let raw_candidate_checks = match fields.get("required_candidate_checks") {
             None => &[][..],
@@ -538,6 +559,7 @@ pub(super) fn parse(args: &Object) -> Result<ProtectionCommand, ToolError> {
             required_candidate_checks,
             allowed_merge_methods,
             approval_survival,
+            require_authenticated_reviewers,
             name,
             reviewers,
         });

@@ -13,7 +13,7 @@ use fgit_authority::{
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, NodeWorkspaceRefusal, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitOid, HeadGeneration, RefName, RepositoryAuthorityHeadId, TxId,
+    DecisionOutcome, GitOid, RefName, RepositoryAuthorityHeadId, TxId,
 };
 use options::{KeyInput, Operation, Options, head_token, hex};
 use std::io::{Read, Write};
@@ -95,7 +95,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open branch node: {error}"))?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

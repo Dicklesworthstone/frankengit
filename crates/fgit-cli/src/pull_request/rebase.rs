@@ -17,7 +17,7 @@ use fgit_forge::review::{ComparisonMode, ReviewOptions, SourceComparison};
 use fgit_forge::{AggregateVersion, PullRequestNumber, QueueNumber};
 use fgit_node::{NodeConfig, OneNode, PreparedPullRequestRebaseBundle, RebaseBundleInspection};
 use fgit_types::{
-    GitOid, HeadGeneration, PolicyEpoch, RefName, RepositoryAuthorityHeadId, RepositoryId,
+    GitOid, PolicyEpoch, RefName, RepositoryAuthorityHeadId, RepositoryId,
     RepositoryIncarnationId, TenantId,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +126,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
             require_absent(&options.path)?;
             let mut node = open(&options)?;
             let result = (|| {
-                node.bring_into_service(HeadGeneration::FIRST)
+                node.bring_into_service_at_current_head().map(|_| ())
                     .map_err(|error| error.to_string())?;
                 let request = fgit_cli::command_request_context(&node);
                 if let Some((head, recipes)) = resolutions {
@@ -207,7 +207,7 @@ pub fn run(args: &[String], output: &mut impl Write) -> Result<u8, String> {
             let bytes = read_bundle(&options.path, MAX_BUNDLE_BYTES)?;
             let mut node = open(&options)?;
             let result = (|| {
-                node.bring_into_service(HeadGeneration::FIRST)
+                node.bring_into_service_at_current_head().map(|_| ())
                     .map_err(|error| error.to_string())?;
                 let request = fgit_cli::command_request_context(&node);
                 node.runtime()

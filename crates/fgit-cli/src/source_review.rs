@@ -13,7 +13,7 @@ use fgit_forge::review::{
 use fgit_forge::{AggregateVersion, PullRequestNumber};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, HeadGeneration,
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitHashAlgorithm,
     RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 use std::collections::BTreeSet;
@@ -60,7 +60,7 @@ pub fn run(arguments: &[String], pr: bool) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

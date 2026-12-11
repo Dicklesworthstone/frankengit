@@ -602,6 +602,51 @@ pub(super) async fn read_in(
                 pr_changes_count: changed_prs(&snapshot, &native, &newer, &newer_native),
             }
         }
+        Some("orgs") => {
+            live(request)?;
+            let organisations = node
+                .read_organisations_at_head_in(request, Some(snapshot.effective_head_id))
+                .await
+                .map_err(|error| {
+                    inconsistent(format!(
+                        "cannot read canonical organisations at snapshot head: {error}"
+                    ))
+                })?;
+            AtReport::Organisations {
+                position: target.to_string(),
+                organisations,
+            }
+        }
+        Some("teams") => {
+            live(request)?;
+            let teams = node
+                .read_teams_at_head_in(request, Some(snapshot.effective_head_id))
+                .await
+                .map_err(|error| {
+                    inconsistent(format!(
+                        "cannot read canonical teams at snapshot head: {error}"
+                    ))
+                })?;
+            AtReport::Teams {
+                position: target.to_string(),
+                teams,
+            }
+        }
+        Some("evidence") => {
+            live(request)?;
+            let entries = node
+                .read_decision_evidence_at_head_in(request, Some(snapshot.effective_head_id))
+                .await
+                .map_err(|error| {
+                    inconsistent(format!(
+                        "cannot read canonical RCR decision evidence at snapshot head: {error}"
+                    ))
+                })?;
+            AtReport::Evidence {
+                position: target.to_string(),
+                entries,
+            }
+        }
         _ => return Err(CliRefusal::Usage),
     };
     // No observable answer exists until every page and this exact-head fence

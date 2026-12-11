@@ -422,7 +422,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let mut node = OneNode::open_existing(node_config(&options)?)
         .map_err(|error| format!("cannot open fsck node: {error}"))?;
     let result = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| Refusal::Source(error.to_string()))
         .and_then(|()| inspect(&node, &options));
     let cleanup = node.shutdown().err().map(|error| error.to_string());

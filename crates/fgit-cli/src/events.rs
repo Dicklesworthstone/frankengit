@@ -4,7 +4,7 @@ use crate::publication_support::quote;
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, GitHashAlgorithm, HeadGeneration, RepositoryAuthorityHeadId,
+    CANONICAL_CODEC_VERSION, GitHashAlgorithm, RepositoryAuthorityHeadId,
     RepositoryId, TenantId,
 };
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
@@ -51,7 +51,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|e| e.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

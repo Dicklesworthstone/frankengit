@@ -8,7 +8,7 @@ use fgit_forge::source_search::{
     SearchCase, SearchCompletion, SearchLimits, SourceQuery, SourceSearchReport,
 };
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{GitHashAlgorithm, HeadGeneration, RefName, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -70,7 +70,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

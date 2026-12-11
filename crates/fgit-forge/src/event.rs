@@ -17,12 +17,15 @@ use crate::aggregate::{
 pub mod admission;
 pub mod agent_credential;
 pub mod attachment;
+pub mod deploy_key;
 pub mod discussion;
 pub mod evolution;
 pub mod issue;
 pub mod milestone;
 pub mod notification;
+pub mod organisation;
 pub mod plane_channel;
+pub mod principal_token;
 pub mod protection;
 pub mod pull_request;
 pub mod pull_request_comment;
@@ -30,6 +33,7 @@ pub mod pull_request_labels;
 pub mod queue;
 pub mod release;
 pub mod review;
+pub mod team;
 pub mod workflow_check;
 use issue::{IssueAction, NativeIssueEvent};
 use pull_request::{NativePullRequestEvent, PullRequestAction};
@@ -70,6 +74,12 @@ const KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED: u32 = 31;
 const KIND_PLANE_CHANNEL_SEQUENCE_ADVANCED: u32 = 32;
 const KIND_NATIVE_RELEASE_CHANGED: u32 = 33;
 const KIND_NATIVE_ATTACHMENT_CHANGED: u32 = 34;
+const KIND_AUTHENTICATED_REVIEWER_PROTECTION_CHANGED: u32 = 35;
+const KIND_REPOSITORY_TEAM_REF_POLICY_CHANGED: u32 = 36;
+const KIND_NATIVE_PRINCIPAL_TOKEN_CHANGED: u32 = 37;
+const KIND_NATIVE_DEPLOY_KEY_CHANGED: u32 = 38;
+const KIND_NATIVE_ORGANISATION_CHANGED: u32 = 39;
+const KIND_NATIVE_TEAM_CHANGED: u32 = 40;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -192,6 +202,14 @@ pub enum ForgeEventPayload {
     ReleaseChangedNative(release::NativeReleaseEvent),
     /// Native attachment record referencing an issue, PR, or comment, required wire kind 34.
     AttachmentChangedNative(attachment::NativeAttachmentEvent),
+    /// Canonical principal bearer token lifecycle, required wire kind 37.
+    PrincipalTokenChangedNative(principal_token::NativePrincipalTokenEvent),
+    /// Canonical SSH deploy-key lifecycle, required wire kind 38.
+    DeployKeyChangedNative(deploy_key::NativeDeployKeyEvent),
+    /// Canonical organisation lifecycle and membership/role updates, required wire kind 39.
+    OrganisationChangedNative(organisation::NativeOrganisationEvent),
+    /// Canonical team lifecycle and membership updates, required wire kind 40.
+    TeamChangedNative(team::NativeTeamEvent),
     /// Independent discussion lifecycle and conversation, required wire kind 24.
     DiscussionChangedNative(discussion::NativeDiscussionEvent),
     NotificationPreferenceChangedNative(notification::NativeNotificationEvent),
@@ -231,6 +249,10 @@ impl ForgeEventPayload {
             Self::MilestoneChangedNative(_) => KIND_NATIVE_MILESTONE_CHANGED,
             Self::ReleaseChangedNative(_) => KIND_NATIVE_RELEASE_CHANGED,
             Self::AttachmentChangedNative(_) => KIND_NATIVE_ATTACHMENT_CHANGED,
+            Self::PrincipalTokenChangedNative(_) => KIND_NATIVE_PRINCIPAL_TOKEN_CHANGED,
+            Self::DeployKeyChangedNative(_) => KIND_NATIVE_DEPLOY_KEY_CHANGED,
+            Self::OrganisationChangedNative(_) => KIND_NATIVE_ORGANISATION_CHANGED,
+            Self::TeamChangedNative(_) => KIND_NATIVE_TEAM_CHANGED,
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -239,6 +261,9 @@ impl ForgeEventPayload {
                 if let Some(snapshot) = &change.protection.ref_policy {
                     use fgit_policy::reference_profile::ReferencePolicyProfile;
                     match fgit_policy::reference_profile::classify(snapshot).ok() {
+                        Some(ReferencePolicyProfile::ReferenceTeamMembershipV1) => {
+                            KIND_REPOSITORY_TEAM_REF_POLICY_CHANGED
+                        }
                         Some(ReferencePolicyProfile::ReferenceTimeWindowV1) => {
                             KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED
                         }
@@ -253,6 +278,8 @@ impl ForgeEventPayload {
                         }
                         _ => KIND_REPOSITORY_REF_POLICY_CHANGED,
                     }
+                } else if change.protection.has_authenticated_reviewer_requirement() {
+                    KIND_AUTHENTICATED_REVIEWER_PROTECTION_CHANGED
                 } else if change.protection.has_merge_policy() {
                     KIND_MERGE_POLICY_PROTECTION_CHANGED
                 } else if change.protection.has_path_reviews() {
@@ -344,6 +371,16 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
         AggregateId::Attachment(number) => {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_ATTACHMENT);
+            out.write_scalar(number.get());
+        }
+        AggregateId::PrincipalToken(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_PRINCIPAL_TOKEN);
+            out.write_scalar(number.get());
+        }
+        AggregateId::DeployKey(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_DEPLOY_KEY);
             out.write_scalar(number.get());
         }
         AggregateId::PullRequestConversation(number) => {
@@ -471,6 +508,16 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
             "aggregate.attachment",
             input.read_scalar::<u64>("aggregate.attachment")?,
         )?)),
+        crate::aggregate::AGGREGATE_KIND_PRINCIPAL_TOKEN => {
+            Ok(AggregateId::PrincipalToken(counter(
+                "aggregate.principal_token",
+                input.read_scalar::<u64>("aggregate.principal_token")?,
+            )?))
+        }
+        crate::aggregate::AGGREGATE_KIND_DEPLOY_KEY => Ok(AggregateId::DeployKey(counter(
+            "aggregate.deploy_key",
+            input.read_scalar::<u64>("aggregate.deploy_key")?,
+        )?)),
         crate::aggregate::AGGREGATE_KIND_PULL_REQUEST_CONVERSATION => {
             Ok(AggregateId::PullRequestConversation(counter(
                 "aggregate.conversation",
@@ -592,6 +639,10 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
     milestone::validate_event(event)?;
     release::validate_event(event)?;
     attachment::validate_event(event)?;
+    principal_token::validate_event(event)?;
+    deploy_key::validate_event(event)?;
+    organisation::validate_event(event)?;
+    team::validate_event(event)?;
     notification::validate_event(event)?;
     validate_issue(event)?;
     validate_queue(event)?;
@@ -652,6 +703,10 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         ForgeEventPayload::MilestoneChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ReleaseChangedNative(change) => change.write(out)?,
         ForgeEventPayload::AttachmentChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::PrincipalTokenChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::DeployKeyChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::OrganisationChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::TeamChangedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -736,6 +791,18 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_NATIVE_ATTACHMENT_CHANGED => ForgeEventPayload::AttachmentChangedNative(
             attachment::NativeAttachmentEvent::read(input)?,
         ),
+        KIND_NATIVE_PRINCIPAL_TOKEN_CHANGED => ForgeEventPayload::PrincipalTokenChangedNative(
+            principal_token::NativePrincipalTokenEvent::read(input)?,
+        ),
+        KIND_NATIVE_DEPLOY_KEY_CHANGED => ForgeEventPayload::DeployKeyChangedNative(
+            deploy_key::NativeDeployKeyEvent::read(input)?,
+        ),
+        KIND_NATIVE_ORGANISATION_CHANGED => ForgeEventPayload::OrganisationChangedNative(
+            organisation::NativeOrganisationEvent::read(input)?,
+        ),
+        KIND_NATIVE_TEAM_CHANGED => {
+            ForgeEventPayload::TeamChangedNative(team::NativeTeamEvent::read(input)?)
+        }
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(
                 notification::NativeNotificationEvent::read(input)?,
@@ -762,6 +829,11 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_MERGE_POLICY_PROTECTION_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
             protection::NativeProtectionEvent::read_with_merge_policy(input)?,
         ),
+        KIND_AUTHENTICATED_REVIEWER_PROTECTION_CHANGED => {
+            ForgeEventPayload::ReviewProtectionChanged(
+                protection::NativeProtectionEvent::read_with_authenticated_reviewers(input)?,
+            )
+        }
         KIND_REPOSITORY_REF_POLICY_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
             protection::NativeProtectionEvent::read_with_policy(input)?,
         ),
@@ -780,6 +852,9 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         }
         KIND_REPOSITORY_TIMED_REF_POLICY_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
             protection::NativeProtectionEvent::read_with_time_window_policy(input)?,
+        ),
+        KIND_REPOSITORY_TEAM_REF_POLICY_CHANGED => ForgeEventPayload::ReviewProtectionChanged(
+            protection::NativeProtectionEvent::read_with_team_membership_policy(input)?,
         ),
         KIND_WORKFLOW_CHECK_OBSERVED => ForgeEventPayload::WorkflowCheckObservedNative(
             workflow_check::NativeWorkflowCheck::read(input)?,
@@ -818,6 +893,10 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
     milestone::validate_event(&event)?;
     release::validate_event(&event)?;
     attachment::validate_event(&event)?;
+    principal_token::validate_event(&event)?;
+    deploy_key::validate_event(&event)?;
+    organisation::validate_event(&event)?;
+    team::validate_event(&event)?;
     notification::validate_event(&event)?;
     validate_queue(&event)?;
     workflow_check::validate_event(&event)?;
@@ -896,6 +975,16 @@ impl Counter for TeamNumber {
     }
 }
 impl Counter for QueueNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::aggregate::PrincipalTokenNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::aggregate::DeployKeyNumber {
     fn build(value: u64) -> Option<Self> {
         Self::try_new(value)
     }

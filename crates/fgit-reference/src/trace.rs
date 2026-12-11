@@ -376,6 +376,22 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(18);
             write_slug(out, "ForgeEntityId", attachment.label())?;
         }
+        ForgeEventKind::PrincipalTokenChanged { token } => {
+            out.write_raw_byte(19);
+            write_slug(out, "ForgeEntityId", token.label())?;
+        }
+        ForgeEventKind::DeployKeyChanged { deploy_key } => {
+            out.write_raw_byte(20);
+            write_slug(out, "ForgeEntityId", deploy_key.label())?;
+        }
+        ForgeEventKind::OrganisationChanged { organisation } => {
+            out.write_raw_byte(21);
+            write_slug(out, "ForgeEntityId", organisation.label())?;
+        }
+        ForgeEventKind::TeamChanged { team } => {
+            out.write_raw_byte(22);
+            write_slug(out, "ForgeEntityId", team.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -463,6 +479,18 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         18 => Ok(ForgeEventKind::AttachmentChanged {
             attachment: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        19 => Ok(ForgeEventKind::PrincipalTokenChanged {
+            token: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        20 => Ok(ForgeEventKind::DeployKeyChanged {
+            deploy_key: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        21 => Ok(ForgeEventKind::OrganisationChanged {
+            organisation: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        22 => Ok(ForgeEventKind::TeamChanged {
+            team: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

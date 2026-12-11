@@ -41,6 +41,10 @@ pub enum ForgeOperation {
     PlaneChannelAdvance,
     ReleaseChange,
     AttachmentChange,
+    PrincipalTokenChange,
+    DeployKeyChange,
+    OrganisationChange,
+    TeamChange,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -110,6 +114,10 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::PlaneChannelAdvance
         | ForgeOperation::ReleaseChange
         | ForgeOperation::AttachmentChange
+        | ForgeOperation::PrincipalTokenChange
+        | ForgeOperation::DeployKeyChange
+        | ForgeOperation::OrganisationChange
+        | ForgeOperation::TeamChange
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -156,6 +164,10 @@ mod tests {
             ForgeOperation::PlaneChannelAdvance,
             ForgeOperation::ReleaseChange,
             ForgeOperation::AttachmentChange,
+            ForgeOperation::PrincipalTokenChange,
+            ForgeOperation::DeployKeyChange,
+            ForgeOperation::OrganisationChange,
+            ForgeOperation::TeamChange,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,

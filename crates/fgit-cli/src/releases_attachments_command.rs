@@ -19,7 +19,7 @@ use fgit_node::{
     AttachReleaseAssetInput, CreateAttachmentInput, CreateReleaseInput, DEFAULT_MAX_CUSTODY_BYTES,
     HARD_MAX_CUSTODY_BYTES, LoopbackReceiveSession, NodeConfig, OneNode,
 };
-use fgit_types::{GitHashAlgorithm, HeadGeneration, PrincipalId, RefName, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, PrincipalId, RefName, RepositoryId, TenantId};
 
 const RELEASE_USAGE: &str = "\
 usage:
@@ -185,7 +185,7 @@ fn open_node(common: &CommonArgs) -> Result<OneNode, String> {
         .with_object_format(common.format)
         .with_forge_custody_max_bytes(common.max_asset_bytes);
     let mut node = OneNode::open_existing(config).map_err(|e| e.to_string())?;
-    if let Err(e) = node.bring_into_service(HeadGeneration::FIRST) {
+    if let Err(e) = node.bring_into_service_at_current_head().map(|_| ()) {
         let _ = node.shutdown();
         return Err(e.to_string());
     }

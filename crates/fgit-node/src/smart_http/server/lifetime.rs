@@ -140,6 +140,35 @@ impl OneNode {
             Controllers::default(),
         )
     }
+
+    /// Continuously serve independently enabled repository endpoints using
+    /// live canonical `fg_pat_` tokens (and canonical agent credentials) from
+    /// the authenticated repository authority head, with no credential file.
+    pub fn serve_repository_http_with_canonical_credentials_until_stopped(
+        &self,
+        listener: &TcpListener,
+        max_in_flight: usize,
+        allow_receive: bool,
+        allow_issues: bool,
+        allow_outcomes: bool,
+        allow_pulls: bool,
+        allow_source: bool,
+        should_stop: &dyn Fn() -> io::Result<bool>,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_with_source_lifetime(
+            listener,
+            max_in_flight,
+            CredentialSource::CanonicalOnly,
+            RepositoryHttpServices::NONE
+                .with(RepositoryHttpService::Receive, allow_receive)
+                .with(RepositoryHttpService::Issues, allow_issues)
+                .with(RepositoryHttpService::Outcomes, allow_outcomes)
+                .with(RepositoryHttpService::Pulls, allow_pulls)
+                .with(RepositoryHttpService::Source, allow_source),
+            Acceptance::UntilStopped(should_stop),
+            Controllers::default(),
+        )
+    }
 }
 
 #[cfg(test)]

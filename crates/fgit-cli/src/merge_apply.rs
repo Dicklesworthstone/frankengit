@@ -8,7 +8,7 @@ use fgit_forge::aggregate::{AggregateVersion, ExpectedVersion, PullRequestNumber
 use fgit_forge::event::NativeMerge;
 use fgit_node::{NativeMergeMethod, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, HeadGeneration, PrincipalId, RefName, RepositoryId, TenantId, TxId,
+    DecisionOutcome, PrincipalId, RefName, RepositoryId, TenantId, TxId,
 };
 use std::path::PathBuf;
 
@@ -62,7 +62,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

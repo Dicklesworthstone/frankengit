@@ -8,7 +8,7 @@ use fgit_node::{
     BundleRefMapping, GitDaemonSessionTimeout, LocalGitFetchUpdatePolicy, NodeConfig, OneNode,
     RepositoryResolutionInput,
 };
-use fgit_types::{HeadGeneration, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -210,7 +210,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     // No object-format default here: an existing repository's authenticated
     // incarnation selects SHA-1 or SHA-256 exactly as the legacy import did.
     let mut node = OneNode::open_existing(config).map_err(|e| e.to_string())?;
-    if let Err(error) = node.bring_into_service(HeadGeneration::FIRST) {
+    if let Err(error) = node.bring_into_service_at_current_head().map(|_| ()) {
         let cleanup = node.shutdown().err().map(|e| e.to_string());
         return Err(format!(
             "cannot admit source import: {error}; shutdown error: {cleanup:?}"

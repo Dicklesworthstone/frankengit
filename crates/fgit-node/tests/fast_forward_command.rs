@@ -325,6 +325,7 @@ fn receipt_api_keeps_mandatory_review_protection_on_the_real_publication_path() 
                 reviewers: vec![actor(3)],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

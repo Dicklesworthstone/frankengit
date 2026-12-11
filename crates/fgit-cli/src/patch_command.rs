@@ -7,7 +7,7 @@ use crate::merge_apply::preparation::{publish_new_bundle, require_absent};
 use crate::publication_support::{describe, quote, read_bundle, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{NodeConfig, OneNode, WorkspacePatchCandidate};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
 use options::{Operation, Options, Profile, hex};
 use std::io::{Read, Write};
 
@@ -119,7 +119,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

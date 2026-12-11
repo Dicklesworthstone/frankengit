@@ -12,11 +12,11 @@ use fgit_forge::event::protection::{
 use fgit_forge::{AggregateVersion, ExpectedVersion};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, HeadGeneration, PolicyEpoch, PrincipalId, RefName,
-    RepositoryId, TenantId, TxId,
+    DecisionOutcome, GitHashAlgorithm, PolicyEpoch, PrincipalId, RefName, RepositoryId, TenantId,
+    TxId,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -27,6 +27,7 @@ usage: fg protection set <storage-root> <tenant-id> <repository-id> --trusted-lo
   --admin <id> [--admin <id> ...]\n\
   [--require-reviewer <refs/heads/branch>:<id> ...]\n\
   [--require-approvals <refs/heads/branch>:<count> ...]\n\
+  [--require-authenticated-reviewers <refs/heads/branch> ...]\n\
   [--require-path-review <target-ref>:<exact|subtree>:<path-hex>:<count>:<id>[,<id>...] ...]\n\
   [--require-merge-queue <refs/heads/branch> ...]\n\
   [--allow-merge-method <refs/heads/branch>:<merge|squash|rebase|fast-forward>[,...] ...]\n\
@@ -37,9 +38,10 @@ usage: fg protection set <storage-root> <tenant-id> <repository-id> --trusted-lo
   [--clear]\n\
   [--object-format sha1|sha256]\n\
 Set replaces the COMPLETE policy, including its optional DSL component. Omission removes that component.\n\
---policy-source compiles bounded ref-fact, actor.id, actor.authentication, and aggregate unix-seconds rules; --policy-frame installs the same canonical bytes.\n\
-The DSL may constrain reference names, creation/deletion, actor.id, authentication strength, and attempt-pinned unix-seconds time windows; other actor attributes, ancestry, and external evidence facts refuse.\n\
+--policy-source compiles bounded ref-fact, actor.id, actor.authentication, actor.teams, and aggregate unix-seconds rules; --policy-frame installs the same canonical bytes.\n\
+The DSL may constrain reference names, creation/deletion, actor.id, authentication strength, canonical team membership, and attempt-pinned unix-seconds time windows; other actor attributes, ancestry, and external evidence facts refuse.\n\
 Listed reviewers are eligible approvers; the default requires all.\n\
+--require-authenticated-reviewers refuses operator-asserted (--trusted-local) and agent-credential approvals on that branch, requiring non-operator authenticated reviews (HTTP token, MFA, or SSH deploy key).\n\
 --require-approvals selects N approvals from that branch's eligible reviewers (1 through their count).\n\
 --require-path-review adds an independent reviewer quorum for actual candidate changes at an exact path or subtree.\n\
 Paths use lowercase hex of native Git bytes; subtree includes its root and slash-separated descendants. Every matching rule applies.\n\
@@ -111,6 +113,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         ),
     >::new();
     let mut quorums = BTreeMap::<RefName, u16>::new();
+    let mut auth_reviewers = BTreeSet::<RefName>::new();
     let mut merge_methods = BTreeMap::<RefName, AllowedMergeMethods>::new();
     let mut approval_survivals = BTreeMap::<RefName, ApprovalSurvivalRule>::new();
     let mut i = 4;
@@ -142,6 +145,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         | "--admin"
                         | "--require-reviewer"
                         | "--require-approvals"
+                        | "--require-authenticated-reviewers"
                         | "--require-path-review"
                         | "--require-merge-queue"
                         | "--allow-merge-method"
@@ -204,6 +208,19 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 if quorums.len() > MAX_PROTECTED_BRANCHES {
                     return Err("too many branch approval counts".into());
+                }
+            }
+            "--require-authenticated-reviewers" => {
+                let name = RefName::try_new(value.as_bytes())
+                    .map_err(|_| "invalid authenticated-reviewers branch reference")?;
+                if !name.as_bytes().starts_with(b"refs/heads/") {
+                    return Err("only full branch names may be protected".into());
+                }
+                if !auth_reviewers.insert(name) {
+                    return Err("duplicate branch authenticated-reviewers requirement".into());
+                }
+                if auth_reviewers.len() > MAX_PROTECTED_BRANCHES {
+                    return Err("too many branch authenticated-reviewers requirements".into());
                 }
             }
             "--require-path-review" => {
@@ -399,6 +416,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
         {
             return Err("approval survival requires a protection rule for the same branch".into());
         }
+        if auth_reviewers
+            .iter()
+            .any(|name| !branches.contains_key(name))
+        {
+            return Err(
+                "--require-authenticated-reviewers requires a protection rule for the same branch"
+                    .into(),
+            );
+        }
         admins.sort();
         let branches = branches
             .into_iter()
@@ -434,6 +460,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                             .get(&name)
                             .copied()
                             .unwrap_or(ApprovalSurvivalRule::ExactCandidate),
+                        require_authenticated_reviewers: auth_reviewers.contains(&name),
                         name,
                         reviewers,
                     }
@@ -610,8 +637,13 @@ fn policy_json(policy: &ReviewProtection) -> Result<String, String> {
                             quote(branch.approval_survival.token())
                         )
                     };
+                let extra_auth_reviewers = if branch.require_authenticated_reviewers {
+                    ",\"require_authenticated_reviewers\":true"
+                } else {
+                    ""
+                };
                 format!(
-                    "{{\"ref\":{},\"ref_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}}}",
+                    "{{\"ref\":{},\"ref_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}{extra_auth_reviewers}}}",
                     name,
                     quote(&hex),
                     ids(&branch.reviewers),
@@ -721,7 +753,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|e| e.to_string())?;
     let service = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string());
     let request = fgit_cli::command_request_context(&node);
     enum ResultValue {

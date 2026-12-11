@@ -547,6 +547,7 @@ fn queue_landing_requires_current_exact_candidate_approval_and_honors_withdrawal
                 required_checks: Vec::new(),
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
             "protect-reviews",
         );
@@ -618,6 +619,7 @@ fn queue_landing_cannot_bypass_a_required_workflow_check_with_a_live_source_ref(
             }],
             allowed_merge_methods: Default::default(),
             approval_survival: Default::default(),
+            require_authenticated_reviewers: false,
         }],
         "protect-checks",
     );

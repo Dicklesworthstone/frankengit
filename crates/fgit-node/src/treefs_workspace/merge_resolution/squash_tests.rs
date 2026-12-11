@@ -220,6 +220,7 @@ fn reviewed_resolved_squash_publishes_one_atomic_transition_and_retries_after_re
                             reviewers: vec![actor(3)],
                             allowed_merge_methods: Default::default(),
                             approval_survival: Default::default(),
+                            require_authenticated_reviewers: false,
                         }],
                     },
                 },

@@ -115,6 +115,12 @@ pub const fn classify_event(
             ForgeEventPayload::MilestoneChangedNative(_) => ForgeOperation::MilestoneChange,
             ForgeEventPayload::ReleaseChangedNative(_) => ForgeOperation::ReleaseChange,
             ForgeEventPayload::AttachmentChangedNative(_) => ForgeOperation::AttachmentChange,
+            ForgeEventPayload::PrincipalTokenChangedNative(_) => {
+                ForgeOperation::PrincipalTokenChange
+            }
+            ForgeEventPayload::DeployKeyChangedNative(_) => ForgeOperation::DeployKeyChange,
+            ForgeEventPayload::OrganisationChangedNative(_) => ForgeOperation::OrganisationChange,
+            ForgeEventPayload::TeamChangedNative(_) => ForgeOperation::TeamChange,
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange
@@ -597,6 +603,7 @@ mod tests {
                     decision: ReviewDecision::Approve,
                     candidate: Some(candidate),
                     reason: "lgtm".to_owned(),
+                    authentication: None,
                 }),
             },
             MilestoneCommand {

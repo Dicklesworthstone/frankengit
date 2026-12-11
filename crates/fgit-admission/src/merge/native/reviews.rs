@@ -19,8 +19,8 @@ use fgit_authority::{
 use fgit_chronicle::{PublicationBasis, PublicationPlan};
 use fgit_codec::{CanonicalForgePositionState, CryptoBodyIdentity};
 use fgit_forge::event::review::{
-    CandidateBinding, CandidateReviewCommand, NativeReviewEvent, ReviewCommand, ReviewDecision,
-    ReviewFreshness, review_freshness, validate_review_transition,
+    CandidateBinding, CandidateReviewCommand, NativeReviewEvent, ReviewAuthentication,
+    ReviewCommand, ReviewDecision, ReviewFreshness, review_freshness, validate_review_transition,
 };
 use fgit_forge::{
     AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
@@ -53,6 +53,29 @@ where
     ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a;
 }
 
+/// Maps host-verified admission authentication to the canonical review
+/// authentication strength persisted on the review event itself.
+#[must_use]
+pub const fn review_auth_from_admission(
+    authentication: crate::evidence::AdmissionAuthentication,
+) -> ReviewAuthentication {
+    match authentication {
+        crate::evidence::AdmissionAuthentication::OperatorAssertion => {
+            ReviewAuthentication::OperatorAssertion
+        }
+        crate::evidence::AdmissionAuthentication::HttpToken => ReviewAuthentication::HttpToken,
+        crate::evidence::AdmissionAuthentication::SshDeployKey => {
+            ReviewAuthentication::SshDeployKey
+        }
+        crate::evidence::AdmissionAuthentication::HttpMultiFactor => {
+            ReviewAuthentication::HttpMultiFactor
+        }
+        crate::evidence::AdmissionAuthentication::AgentCredential(_) => {
+            ReviewAuthentication::AgentCredential
+        }
+    }
+}
+
 pub fn proposal(
     context: &AdmissionContext,
     command: &ReviewCommand,
@@ -65,6 +88,23 @@ pub fn proposal(
     )
 }
 
+pub fn proposal_with_authentication(
+    context: &AdmissionContext,
+    command: &ReviewCommand,
+    authentication: ReviewAuthentication,
+) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
+    seal_event(
+        context,
+        command
+            .proposed_event_with_authentication(
+                context.principal_id,
+                context.object_format,
+                Some(authentication),
+            )
+            .map_err(unavailable)?,
+    )
+}
+
 pub fn candidate_proposal(
     context: &AdmissionContext,
     command: &CandidateReviewCommand,
@@ -73,6 +113,23 @@ pub fn candidate_proposal(
         context,
         command
             .proposed_event(context.principal_id, context.object_format)
+            .map_err(unavailable)?,
+    )
+}
+
+pub fn candidate_proposal_with_authentication(
+    context: &AdmissionContext,
+    command: &CandidateReviewCommand,
+    authentication: ReviewAuthentication,
+) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
+    seal_event(
+        context,
+        command
+            .proposed_event_with_authentication(
+                context.principal_id,
+                context.object_format,
+                Some(authentication),
+            )
             .map_err(unavailable)?,
     )
 }
@@ -125,6 +182,31 @@ where
     .await
 }
 
+/// Admits a PR review while requiring host-verified authentication on the
+/// projection (which `admit_event` records on both the review event and the
+/// RCR principal snapshot without altering the transport-independent request seal).
+pub async fn admit_review_with_authentication_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &ReviewCommand,
+    limits: AdmissionLimits,
+    projection: &P,
+) -> Result<TerminalOutcome, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: ReviewProjection<S> + ?Sized,
+{
+    if projection.admission_authentication().is_none() {
+        return Err(unavailable(RefusalCode::EvidenceMissing));
+    }
+    let (event, attempt) = proposal(context, command)?;
+    admit_event(
+        store, cx, context, command, event, attempt, limits, projection,
+    )
+    .await
+}
+
 pub async fn admit_candidate_review_async<S, P>(
     store: &S,
     cx: &S::Context,
@@ -137,6 +219,38 @@ where
     S: AsyncAuthorityStore + ?Sized,
     P: ReviewProjection<S> + ?Sized,
 {
+    let (event, attempt) = candidate_proposal(context, command)?;
+    admit_event(
+        store,
+        cx,
+        context,
+        &command.review,
+        event,
+        attempt,
+        limits,
+        projection,
+    )
+    .await
+}
+
+/// Admits a candidate-bound PR review while requiring host-verified
+/// authentication on the projection (recorded on both the review event and the
+/// RCR principal snapshot without altering the transport-independent seal).
+pub async fn admit_candidate_review_with_authentication_async<S, P>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    command: &CandidateReviewCommand,
+    limits: AdmissionLimits,
+    projection: &P,
+) -> Result<TerminalOutcome, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: ReviewProjection<S> + ?Sized,
+{
+    if projection.admission_authentication().is_none() {
+        return Err(unavailable(RefusalCode::EvidenceMissing));
+    }
     let (event, attempt) = candidate_proposal(context, command)?;
     admit_event(
         store,
@@ -221,6 +335,26 @@ where
             None => continue,
         }
         let preparation: Result<_, PreparationFailure> = async {
+            let mut committed_event = event.clone();
+            if let ForgeEventPayload::PullRequestReviewedNative(review_payload) =
+                &mut committed_event.payload
+            {
+                let host_auth = projection
+                    .admission_authentication()
+                    .map(review_auth_from_admission);
+                match (review_payload.authentication, host_auth) {
+                    (Some(claimed), actual) if actual != Some(claimed) => {
+                        return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
+                    }
+                    (None, Some(actual)) => {
+                        // Record the host-verified authentication method directly on
+                        // the committed review event while keeping the sealed
+                        // request identity transport-independent (AGENTS.md §5.2).
+                        review_payload.authentication = Some(actual);
+                    }
+                    _ => {}
+                }
+            }
             super::super::protection::require_non_agent_publication_at(
                 store,
                 cx,
@@ -253,8 +387,9 @@ where
             projection
                 .merge_checkpoint(cx)
                 .map_err(ProjectionFailure::Unavailable)?;
-            let previous = review_frontier(store, cx, &resolved.forge, event.aggregate).await?;
-            validate_review_transition(previous.as_ref(), &event)
+            let previous =
+                review_frontier(store, cx, &resolved.forge, committed_event.aggregate).await?;
+            validate_review_transition(previous.as_ref(), &committed_event)
                 .map_err(ProjectionFailure::Refuse)?;
             let pr =
                 super::frontier_event(store, cx, &resolved.forge, subject.pull_request).await?;
@@ -286,7 +421,13 @@ where
                 .validate_review_async(store, cx, &basis, &authenticated, command, review.candidate)
                 .await?;
             let mut prepared = prepare_event(
-                context, &event, &closure, tx_id, &attempt, &basis, &resolved,
+                context,
+                &committed_event,
+                &closure,
+                tx_id,
+                &attempt,
+                &basis,
+                &resolved,
             )
             .map_err(ProjectionFailure::Refuse)?;
             let pr_label =

@@ -27,7 +27,7 @@ use fgit_authority_fsqlite::{ExportBundle, PortableStoreLimits, export_bundle};
 use fgit_crypto::GitObjectKind;
 use fgit_object_fabric::ObjectKind as FabricKind;
 use fgit_treefs::integrity::{GraphLimits, GraphReport, ObjectGraphAudit};
-use fgit_types::{GitHashAlgorithm, GitOid, HeadGeneration, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, TenantId};
 
 use super::{emit, hex, publish_streamed, quote, regular, require_absent, with_store};
 use archive::stream::{Seal, StreamDecoder, StreamEncoder, StreamHeader, TransferLimits};
@@ -275,7 +275,8 @@ fn with_node<T>(
 ) -> Result<T, String> {
     let mut node = OneNode::open_existing(config).map_err(|error| error.to_string())?;
     let result = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string())
         .and_then(|()| action(&node));
     let cleanup = node.shutdown().map_err(|error| error.to_string());

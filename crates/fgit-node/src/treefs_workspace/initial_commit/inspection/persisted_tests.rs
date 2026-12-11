@@ -259,6 +259,7 @@ fn successful_inspection_grants_no_branch_protection_exception_and_pins_remain_s
                             reviewers: vec![actor(3)],
                             allowed_merge_methods: Default::default(),
                             approval_survival: Default::default(),
+                            require_authenticated_reviewers: false,
                         }],
                     },
                 },

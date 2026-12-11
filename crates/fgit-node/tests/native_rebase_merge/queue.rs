@@ -448,6 +448,7 @@ fn queue_rebase_protects_intermediate_paths_and_requires_the_complete_series_rev
                     }],
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };
@@ -573,6 +574,7 @@ fn queue_rebase_requires_exact_candidate_checks_and_preserves_missing_check_refu
                 }],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

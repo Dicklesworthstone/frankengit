@@ -11,10 +11,10 @@ in committed and refused admission evidence.
 | Entry boundary | Recorded method | Policy strength |
 | --- | --- | --- |
 | Accepted HTTP token + valid short-lived Ed25519 `X-FrankenGit-Mfa-Proof` (`frankengit-http-credentials-v3`) | `HttpMultiFactor` | `multi_factor` |
-| Accepted HTTP token, including Basic token-as-password (or v3 `mfa:` row without proof) | `HttpToken` | `single_factor` |
-| Authorized SSH deploy-key command | `SshDeployKey` | `single_factor` |
+| Accepted HTTP token — canonical `fg_pat_<64hex>` or reloadable/static file token, including Basic token-as-password (or v3 `mfa:` row without proof) | `HttpToken` | `single_factor` |
+| Authorized SSH deploy-key command (canonical deploy-key stream or reloadable/static key table) | `SshDeployKey` | `single_factor` |
 | Canonical sponsored agent credential, bounded metadata profile | `AgentCredential` with full witness | `single_factor` |
-| Configured raw Git principal, local CLI/MCP principal, or public session constructor | `OperatorAssertion` | `none` |
+| Configured raw Git principal (`git-daemon`), local CLI `--trusted-local`, MCP launch principal, or public session constructor | `OperatorAssertion` | `none` |
 | Historical principal snapshot 1.0 or compatibility projection without provenance | Unknown | Authentication policies refuse missing evidence. |
 
 Only the node's credential boundary can attach HTTP/SSH provenance to a receive
@@ -58,6 +58,54 @@ Policies that also reference attempt-pinned `aggregate unix-seconds` select
 schema `1.7`), pinning one host-clock Unix instant per admission attempt and
 replaying historical decisions against that recorded `evaluated_at` instant.
 Ambient clock selectors (`now.*`, `clock.*`) remain refused at compile time.
+
+Policies that reference canonical team membership (`actor.teams contains <org>/<team>`)
+select `reference_team_membership_v1` (required forge event kind `32`,
+policy-decision schema `1.8`). Team membership is resolved directly from the
+canonical `AggregateId::Organisation` and `AggregateId::Team` streams at the
+exact admission basis, taking immediate effect on the next decision without any
+cache reload. Historical membership snapshots and per-head RCR principal /
+authentication evidence are inspectable via `fg at <root> <tenant> <repo> <pos> orgs|teams|evidence`.
+
+## Canonical tokens, deploy keys, and authenticated reviews
+
+Canonical principal credentials live in the same authority-head CAS stream as
+all other repository truth (`frankengit-root-doctrine-x2mv.4.13`):
+
+- **Personal access tokens (`fg token create|list|rotate|revoke`)**: secrets use
+  the format `fg_pat_<64 lowercase hex>` generated from host OS entropy; only
+  their SHA-256 digests commit to canonical `AggregateId::PrincipalToken`
+  state. `fg serve-http --canonical-credentials` (or `--credentials-file`,
+  which also verifies `fg_pat_` tokens live) checks the current authenticated
+  head on every request with no cache, so rotation or revocation takes effect
+  immediately on the next request.
+- **SSH deploy keys (`fg deploy-key create|list|rotate|revoke`)**: Ed25519
+  public keys commit to `AggregateId::DeployKey` state (rejecting malformed or
+  small-order points). `fg serve-ssh --canonical-deploy-keys` evaluates every
+  command against the current authenticated head via `CanonicalDeployKeyAuthorizer`
+  and `fgit_identity::deploy_key::DeployKeyBinding`; a revoked canonical key
+  never falls back to file-backed or static key tables.
+- **Organisations and teams (`fg org ...`, `fg team ...`)**: commit to
+  `AggregateId::Organisation` and `AggregateId::Team` streams and produce
+  canonical `<org-slug>/<team-slug>` labels for `actor.teams` policies.
+- **Review authentication strength and `require_authenticated_reviewers`**:
+  native review admissions stamp the actual verified `ReviewAuthentication`
+  (`OperatorAssertion`, `HttpToken`, `SshDeployKey`, `AgentCredential`,
+  `HttpMultiFactor`) onto the committed `NativeReviewEvent` while keeping
+  transaction identity (`SealAttempt` / `TxId`) transport-independent for
+  cross-transport idempotent retry recovery. Branches configured with
+  `--require-authenticated-reviewers` (CLI), `require_authenticated_reviewers=true`
+  (HTTP), or `"require_authenticated_reviewers": true` (MCP) refuse
+  `OperatorAssertion`, `AgentCredential`, and legacy unrecorded reviews during
+  merge quorum and path-review checks, admitting only non-operator
+  authenticated votes (`HttpToken`, `SshDeployKey`, `HttpMultiFactor`).
+  `fg pr review` accepts either `--trusted-local --principal <id>` (recorded as
+  `OperatorAssertion`) or `--token <fg_pat_...>` (verified live with
+  `reviews-write` scope and recorded as `HttpToken`).
+- **Persisted-head readiness-audit generation**: every production `OneNode::open_existing`
+  consumer across `fgit-node` and `fgit-cli` transitions the cell into service
+  using `bring_into_service_at_current_head()` (the persisted authority head
+  generation rather than hardcoded `HeadGeneration::FIRST`).
 
 Protection activation remains administrator-authorized, exact-version and
 exact-epoch, with the existing authority-head CAS as its publication point.
@@ -107,8 +155,12 @@ kind, membership, capability root, MFA, or hardware binding.
 principal snapshots and schema 1.5 policy evidence for the bounded metadata
 profile. They retain the agent and sponsor witness without changing the older
 formats or permitting agent code, review, merge or administration effects.
-These profiles do not complete the full identity model in
-`frankengit-root-doctrine-x2mv.4.13`.
+Canonical principal tokens, SSH deploy keys, organisation/team policy
+membership (`reference_team_membership_v1`, schema 1.8), review authentication
+strength enforcement, and persisted-head readiness-audit generation are
+implemented under `frankengit-root-doctrine-x2mv.4.13`. Multi-tenant external
+IdP/OIDC/SAML federation and account-level billing/quota enforcement remain
+separate downstream work (`frankengit-epic-zy8q.26`, `.62`, `.63`).
 
 Focused tests cover restricted policy evaluation, canonical event/evidence
 versions, provenance and trace substitution, refusal evidence, historical

@@ -93,6 +93,7 @@ fn install_with_queue_requirement(
                     required_candidate_checks: Vec::new(),
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 })
                 .collect(),
         },

@@ -769,6 +769,7 @@ fn protect_with_queue_requirement(node: &OneNode, require_merge_queue: bool) -> 
                 },
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

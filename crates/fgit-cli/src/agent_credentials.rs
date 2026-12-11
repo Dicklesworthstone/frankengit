@@ -9,7 +9,7 @@ use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_authority::TerminalOutcome;
 use fgit_identity::{AgentCredentialAction, AgentCredentialCommand, agent_credential_id};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
 use options::{Operation, Options};
 use std::io::Write;
 
@@ -118,7 +118,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let service = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| error.to_string());
     let request = fgit_cli::command_request_context(&node);
     let result: Result<Completed, String> = (|| {

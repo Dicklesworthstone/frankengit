@@ -1,4 +1,6 @@
 //! Exact schema 1.2: the authority-selected repository DSL and its decision.
+use std::collections::BTreeSet;
+
 use super::{
     AdmissionAuthentication, EvaluatedPolicyDecisionEvidence, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES,
     MAX_TRACE_BYTES, PolicyDecisionEvidence, Profile, RefPolicyEvaluation, bound, invalid,
@@ -8,7 +10,7 @@ use fgit_chronicle::PublicationBasis;
 use fgit_codec::{
     CanonicalBody, CodecRefusal, DecodeLimits, Decoder, Encoder, decode_body, encode_body,
 };
-use fgit_policy::{Decision, PolicyInstant, PolicySnapshot, PolicySnapshotId};
+use fgit_policy::{Decision, LabelName, PolicyInstant, PolicySnapshot, PolicySnapshotId};
 use fgit_txn::TransactionFoldReport;
 use fgit_types::{DomainTag, RefName, RefusalCode, RootLayoutVersion, SchemaFamily};
 
@@ -27,6 +29,7 @@ pub struct ActivatedPolicyDecisionEvidence {
     evaluation: RefPolicyEvaluation,
     pub(super) authentication: Option<AdmissionAuthentication>,
     pub(super) evaluated_at: Option<PolicyInstant>,
+    pub(super) actor_teams: Option<BTreeSet<LabelName>>,
 }
 impl ActivatedPolicyDecisionEvidence {
     #[must_use]
@@ -116,6 +119,38 @@ impl ActivatedPolicyDecisionEvidence {
         authentication: Option<AdmissionAuthentication>,
         evaluated_at: Option<PolicyInstant>,
     ) -> Result<Self, RefusalCode> {
+        Self::evaluate_for_at_with_teams(
+            profile,
+            base,
+            context,
+            basis,
+            current,
+            layout,
+            fold,
+            review_branches,
+            snapshot,
+            publication,
+            authentication,
+            evaluated_at,
+            None,
+        )
+    }
+
+    pub(super) fn evaluate_for_at_with_teams(
+        profile: Profile,
+        base: PolicyDecisionEvidence,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &CanonicalRefState,
+        layout: RootLayoutVersion,
+        fold: &TransactionFoldReport,
+        review_branches: Vec<RefName>,
+        snapshot: PolicySnapshot,
+        publication: RefPolicyPublication,
+        authentication: Option<AdmissionAuthentication>,
+        evaluated_at: Option<PolicyInstant>,
+        actor_teams: Option<BTreeSet<LabelName>>,
+    ) -> Result<Self, RefusalCode> {
         let references = EvaluatedPolicyDecisionEvidence::evaluate(
             base,
             context,
@@ -128,7 +163,7 @@ impl ActivatedPolicyDecisionEvidence {
                 RefPolicyPublication::NativeMerge => Vec::new(),
             },
         )?;
-        let evaluation = RefPolicyEvaluation::evaluate_with_authentication_at(
+        let evaluation = RefPolicyEvaluation::evaluate_with_authentication_at_and_teams(
             profile,
             snapshot,
             references.principal,
@@ -136,6 +171,7 @@ impl ActivatedPolicyDecisionEvidence {
             references.subjects(profile)?,
             authentication,
             evaluated_at,
+            actor_teams.as_ref(),
         )?;
         let value = Self {
             references,
@@ -143,6 +179,7 @@ impl ActivatedPolicyDecisionEvidence {
             evaluation,
             authentication,
             evaluated_at,
+            actor_teams,
         };
         value.verify_decision(context, basis, fold)?;
         Ok(value)
@@ -154,25 +191,29 @@ impl ActivatedPolicyDecisionEvidence {
             (
                 self.evaluation.profile,
                 self.authentication,
-                self.evaluated_at
+                self.evaluated_at,
+                self.actor_teams.is_some()
             ),
             (
                 Profile::RepositoryRefV1 | Profile::RepositoryActorIdV1,
                 None,
-                None
-            ) | (Profile::RepositoryAuthenticationV1, Some(_), None)
+                None,
+                false
+            ) | (Profile::RepositoryAuthenticationV1, Some(_), None, false)
                 | (
                     Profile::RepositoryPrincipalKindV1,
                     Some(AdmissionAuthentication::AgentCredential(_)),
-                    None
+                    None,
+                    false
                 )
-                | (Profile::RepositoryTimeWindowV1, Some(_), Some(_))
+                | (Profile::RepositoryTimeWindowV1, Some(_), Some(_), false)
+                | (Profile::RepositoryTeamMembershipV1, Some(_), None, true)
         ) || (self.publication == RefPolicyPublication::NativeMerge
             && !self.references.review_branches.is_empty())
         {
             return Err(RefusalCode::EvidenceInvalid);
         }
-        let actual = RefPolicyEvaluation::evaluate_with_authentication_at(
+        let actual = RefPolicyEvaluation::evaluate_with_authentication_at_and_teams(
             self.evaluation.profile,
             self.evaluation.snapshot.clone(),
             self.references.principal,
@@ -180,6 +221,7 @@ impl ActivatedPolicyDecisionEvidence {
             self.references.subjects(self.evaluation.profile)?,
             self.authentication,
             self.evaluated_at,
+            self.actor_teams.as_ref(),
         )?;
         if actual != self.evaluation {
             return Err(RefusalCode::EvidenceInvalid);
@@ -381,8 +423,10 @@ impl ActivatedPolicyDecisionEvidence {
                 Profile::RepositoryAuthenticationV1
                     | Profile::RepositoryPrincipalKindV1
                     | Profile::RepositoryTimeWindowV1
+                    | Profile::RepositoryTeamMembershipV1
             ) != self.authentication.is_some()
             || (profile == Profile::RepositoryTimeWindowV1) != self.evaluated_at.is_some()
+            || (profile == Profile::RepositoryTeamMembershipV1) != self.actor_teams.is_some()
         {
             return Err(invalid("policy_decision.activated_profile"));
         }
@@ -475,6 +519,7 @@ impl ActivatedPolicyDecisionEvidence {
             },
             authentication: None,
             evaluated_at: None,
+            actor_teams: None,
         })
     }
 }

@@ -8,7 +8,7 @@ use super::{
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{BundleRefMapping, LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, GitOid, HeadGeneration, PrincipalId, RefName, RepositoryId,
+    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId,
     TenantId, TxId,
 };
 use std::{collections::BTreeSet, io::Write, path::PathBuf};
@@ -209,7 +209,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|e| format!("cannot open fetch node: {e}"))?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         let result = node

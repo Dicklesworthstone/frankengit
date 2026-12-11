@@ -69,6 +69,7 @@ fn review(format: GitHashAlgorithm, who: u8, v: u64, lifecycle_version: u64) -> 
             decision: ReviewDecision::Approve,
             candidate: None,
             reason: String::new(),
+            authentication: None,
         }),
     }
 }

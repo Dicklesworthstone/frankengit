@@ -5,7 +5,7 @@ use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome}
 use fgit_forge::tags::{MAX_TAG_MESSAGE_BYTES, TagCommand, TagRead, TagSignatureState};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitOid, HeadGeneration, RefName, RepositoryAuthorityHeadId, TxId,
+    DecisionOutcome, GitOid, RefName, RepositoryAuthorityHeadId, TxId,
 };
 use options::{Key, Operation, Options, head_token, hex};
 use std::{
@@ -111,7 +111,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|e| format!("cannot open tag node: {e}"))?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

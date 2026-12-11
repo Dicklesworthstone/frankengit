@@ -484,6 +484,7 @@ fn named_deadline_expired_operations_surface_cancellation_not_integrity_refusals
                     reviewers: vec![PrincipalId::from_bytes([0x43; 16])],
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };

@@ -7,6 +7,8 @@
 //! strength, ancestry, clock, required-check receipt or merge approval is
 //! invented by this profile.
 
+use std::collections::BTreeSet;
+
 use fgit_chronicle::PublicationBasis;
 use fgit_codec::{
     CanonicalBody, CodecRefusal, DecodeLimits, Decoder, Encoder, decode_body, encode_body,
@@ -16,8 +18,8 @@ use fgit_policy::program::{
     CompiledPolicy, CompiledRule, DenyReason, PolicyName, Predicate, RuleId, RuleOutcome,
 };
 use fgit_policy::{
-    Decision, PolicyInstant, PolicySnapshot, PolicySnapshotBody, PolicySnapshotId, RefUpdateFact,
-    RefUpdateKind,
+    Decision, LabelName, PolicyInstant, PolicySnapshot, PolicySnapshotBody, PolicySnapshotId,
+    RefUpdateFact, RefUpdateKind,
 };
 use fgit_reference::effect::RefEffect;
 use fgit_txn::TransactionFoldReport;
@@ -51,6 +53,9 @@ pub use principal_kind::PrincipalKindPolicyDecisionEvidence;
 #[path = "policy_evidence/timed.rs"]
 mod timed;
 pub use timed::TimedAuthenticationPolicyDecisionEvidence;
+#[path = "policy_evidence/team.rs"]
+mod team;
+pub use team::TeamAuthenticationPolicyDecisionEvidence;
 
 /// Read the current attempt instant from the host wall clock as whole Unix
 /// seconds. Fails closed if the host clock precedes the Unix epoch or yields 0.
@@ -77,6 +82,7 @@ pub enum PolicyDecisionRecord {
     AgentAuthenticationActivated(Box<AgentAuthenticationPolicyDecisionEvidence>),
     PrincipalKindActivated(Box<PrincipalKindPolicyDecisionEvidence>),
     TimedAuthenticationActivated(Box<TimedAuthenticationPolicyDecisionEvidence>),
+    TeamAuthenticationActivated(Box<TeamAuthenticationPolicyDecisionEvidence>),
 }
 
 impl PolicyDecisionRecord {
@@ -91,6 +97,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => &body.0.references.base,
             Self::PrincipalKindActivated(body) => &body.0.references.base,
             Self::TimedAuthenticationActivated(body) => &body.0.references.base,
+            Self::TeamAuthenticationActivated(body) => &body.0.references.base,
         }
     }
 
@@ -104,6 +111,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => evidence_root(body.as_ref()),
             Self::PrincipalKindActivated(body) => evidence_root(body.as_ref()),
             Self::TimedAuthenticationActivated(body) => evidence_root(body.as_ref()),
+            Self::TeamAuthenticationActivated(body) => evidence_root(body.as_ref()),
         }
     }
 
@@ -141,6 +149,11 @@ impl PolicyDecisionRecord {
                 Ok(bytes)
             }
             Self::TimedAuthenticationActivated(body) => {
+                let bytes = encode_body(body.as_ref())?;
+                bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
+                Ok(bytes)
+            }
+            Self::TeamAuthenticationActivated(body) => {
                 let bytes = encode_body(body.as_ref())?;
                 bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
                 Ok(bytes)
@@ -203,11 +216,17 @@ impl PolicyDecisionRecord {
                     TimedAuthenticationPolicyDecisionEvidence,
                 >(bytes, limits)?))
             }
+            8 => {
+                bound("policy_decision.frame", bytes.len(), MAX_FRAME_BYTES)?;
+                Self::TeamAuthenticationActivated(Box::new(decode_body::<
+                    TeamAuthenticationPolicyDecisionEvidence,
+                >(bytes, limits)?))
+            }
             minor => {
                 return Err(CodecRefusal::schema_minor_unsupported(
                     PolicyDecisionEvidence::DOMAIN,
                     minor,
-                    7,
+                    8,
                 ));
             }
         };
@@ -229,10 +248,11 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => Some(&body.0.references),
             Self::PrincipalKindActivated(body) => Some(&body.0.references),
             Self::TimedAuthenticationActivated(body) => Some(&body.0.references),
+            Self::TeamAuthenticationActivated(body) => Some(&body.0.references),
         }
     }
 
-    /// Activated repository policy evaluation retained by schemas 1.2..1.7.
+    /// Activated repository policy evaluation retained by schemas 1.2..1.8.
     #[must_use]
     pub fn activated_evaluation(&self) -> Option<&RefPolicyEvaluation> {
         match self {
@@ -243,6 +263,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => Some(body.evaluation()),
             Self::PrincipalKindActivated(body) => Some(body.evaluation()),
             Self::TimedAuthenticationActivated(body) => Some(body.evaluation()),
+            Self::TeamAuthenticationActivated(body) => Some(body.evaluation()),
         }
     }
 
@@ -262,6 +283,15 @@ impl PolicyDecisionRecord {
         }
     }
 
+    /// Canonical actor team labels retained by schema 1.8 team-membership evaluations.
+    #[must_use]
+    pub fn actor_teams(&self) -> Option<&BTreeSet<LabelName>> {
+        match self {
+            Self::TeamAuthenticationActivated(body) => Some(body.actor_teams()),
+            _ => None,
+        }
+    }
+
     /// Stable profile label for operator and recovery receipts.
     #[must_use]
     pub const fn profile_name(&self) -> &'static str {
@@ -274,6 +304,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(_) => "reference_agent_authentication_v1",
             Self::PrincipalKindActivated(_) => "reference_principal_kind_v1",
             Self::TimedAuthenticationActivated(_) => "reference_time_window_v1",
+            Self::TeamAuthenticationActivated(_) => "reference_team_membership_v1",
         }
     }
 
@@ -322,6 +353,12 @@ impl PolicyDecisionRecord {
                 }
                 body.replay()
             }
+            Self::TeamAuthenticationActivated(body) => {
+                if body.evaluation().snapshot() != expected {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                body.replay()
+            }
         }
     }
 
@@ -334,6 +371,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => Some(body.authentication()),
             Self::PrincipalKindActivated(body) => Some(body.authentication()),
             Self::TimedAuthenticationActivated(body) => Some(body.authentication()),
+            Self::TeamAuthenticationActivated(body) => Some(body.authentication()),
             _ => None,
         }
     }
@@ -353,6 +391,7 @@ impl PolicyDecisionRecord {
             Self::AgentAuthenticationActivated(body) => body.verify_decision(context, basis, fold),
             Self::PrincipalKindActivated(body) => body.verify_decision(context, basis, fold),
             Self::TimedAuthenticationActivated(body) => body.verify_decision(context, basis, fold),
+            Self::TeamAuthenticationActivated(body) => body.verify_decision(context, basis, fold),
         }
     }
 }
@@ -427,7 +466,7 @@ impl RefPolicyEvaluation {
         principal_snapshot: fgit_types::PrincipalSnapshotId,
         inputs: Vec<RefUpdateFact>,
     ) -> Result<Self, RefusalCode> {
-        Self::evaluate_with_authentication_at(
+        Self::evaluate_with_authentication_at_and_teams(
             profile,
             snapshot,
             principal,
@@ -435,10 +474,11 @@ impl RefPolicyEvaluation {
             inputs,
             None,
             None,
+            None,
         )
     }
 
-    fn evaluate_with_authentication_at(
+    fn evaluate_with_authentication_at_and_teams(
         profile: Profile,
         snapshot: PolicySnapshot,
         principal: PrincipalId,
@@ -446,6 +486,7 @@ impl RefPolicyEvaluation {
         inputs: Vec<RefUpdateFact>,
         authentication: Option<AdmissionAuthentication>,
         evaluated_at: Option<PolicyInstant>,
+        actor_teams: Option<&BTreeSet<LabelName>>,
     ) -> Result<Self, RefusalCode> {
         // Bound work and possible trace growth BEFORE allocating the evaluator's
         // subject/visit graph. Frozen profiles have one rule; installed policies
@@ -476,10 +517,11 @@ impl RefPolicyEvaluation {
         if !profile.accepts(&snapshot) {
             return Err(RefusalCode::EvidenceInvalid);
         }
-        let evaluation = match (profile, authentication, evaluated_at) {
+        let evaluation = match (profile, authentication, evaluated_at, actor_teams) {
             (
                 Profile::RepositoryPrincipalKindV1,
                 Some(AdmissionAuthentication::AgentCredential(agent)),
+                None,
                 None,
             ) => {
                 agent.validate()?;
@@ -492,7 +534,7 @@ impl RefPolicyEvaluation {
                 fgit_policy::reference_profile::evaluate_agent(&snapshot, &input)
                     .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
             }
-            (Profile::RepositoryAuthenticationV1, Some(authentication), None) => {
+            (Profile::RepositoryAuthenticationV1, Some(authentication), None, None) => {
                 let input = fgit_policy::reference_profile::AuthenticatedReferenceInput::try_new(
                     principal,
                     authentication.authentication_strength(),
@@ -502,7 +544,7 @@ impl RefPolicyEvaluation {
                 fgit_policy::reference_profile::evaluate_authenticated(&snapshot, &input)
                     .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
             }
-            (Profile::RepositoryTimeWindowV1, Some(authentication), Some(instant)) => {
+            (Profile::RepositoryTimeWindowV1, Some(authentication), Some(instant), None) => {
                 if authentication.agent_provenance().is_some() {
                     return Err(RefusalCode::EvidenceInvalid);
                 }
@@ -517,21 +559,39 @@ impl RefPolicyEvaluation {
                 fgit_policy::reference_profile::evaluate_timed_authenticated(&snapshot, &input)
                     .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
             }
+            (Profile::RepositoryTeamMembershipV1, Some(authentication), None, Some(teams)) => {
+                if authentication.agent_provenance().is_some() {
+                    return Err(RefusalCode::EvidenceInvalid);
+                }
+                let input =
+                    fgit_policy::reference_profile::TeamAuthenticatedReferenceInput::try_new(
+                        principal,
+                        authentication.authentication_strength(),
+                        teams.clone(),
+                        inputs,
+                    )
+                    .map_err(|_| RefusalCode::EvidenceInvalid)?;
+                fgit_policy::reference_profile::evaluate_team_authenticated(&snapshot, &input)
+                    .map_err(|_| RefusalCode::ProtectedRefTransitionDenied)?
+            }
             (
                 Profile::RepositoryAuthenticationV1
                 | Profile::RepositoryPrincipalKindV1
-                | Profile::RepositoryTimeWindowV1,
+                | Profile::RepositoryTimeWindowV1
+                | Profile::RepositoryTeamMembershipV1,
+                _,
                 _,
                 _,
             )
-            | (_, Some(_), _)
-            | (_, _, Some(_)) => {
+            | (_, Some(_), _, _)
+            | (_, _, Some(_), _)
+            | (_, _, _, Some(_)) => {
                 return Err(RefusalCode::EvidenceInvalid);
             }
-            (_, None, None) => {
+            (_, None, None, None) => {
                 // Frozen historical profiles retain their exact evaluation.
                 // Their complete program validation excludes every unavailable
-                // compatibility field, including authentication and time.
+                // compatibility field, including authentication, teams and time.
                 let input = crate::policy_bridge::build_input_root(
                     principal,
                     principal_snapshot,
@@ -579,6 +639,10 @@ impl EvaluatedPolicyDecisionEvidence {
     #[must_use]
     pub const fn basis(&self) -> RepositoryAuthorityHeadId {
         self.basis
+    }
+    #[must_use]
+    pub const fn principal(&self) -> PrincipalId {
+        self.principal
     }
     #[must_use]
     pub const fn ref_basis_root(&self) -> Digest {
@@ -750,7 +814,8 @@ impl EvaluatedPolicyDecisionEvidence {
                 | Profile::RepositoryActorIdV1
                 | Profile::RepositoryAuthenticationV1
                 | Profile::RepositoryPrincipalKindV1
-                | Profile::RepositoryTimeWindowV1 => true,
+                | Profile::RepositoryTimeWindowV1
+                | Profile::RepositoryTeamMembershipV1 => true,
             })
             .map(RefPolicyInput::evaluator_fact)
             .collect()
@@ -804,6 +869,7 @@ enum Profile {
     RepositoryAuthenticationV1,
     RepositoryPrincipalKindV1,
     RepositoryTimeWindowV1,
+    RepositoryTeamMembershipV1,
 }
 
 impl Profile {
@@ -821,6 +887,9 @@ impl Profile {
                 Some(ReferencePolicyProfile::ReferencePrincipalKindV1)
             }
             Self::RepositoryTimeWindowV1 => Some(ReferencePolicyProfile::ReferenceTimeWindowV1),
+            Self::RepositoryTeamMembershipV1 => {
+                Some(ReferencePolicyProfile::ReferenceTeamMembershipV1)
+            }
             Self::HeadDeletionV1 | Self::DirectReviewV1 => None,
         }
     }
@@ -833,6 +902,7 @@ impl Profile {
             Self::RepositoryAuthenticationV1 => 5,
             Self::RepositoryPrincipalKindV1 => 6,
             Self::RepositoryTimeWindowV1 => 7,
+            Self::RepositoryTeamMembershipV1 => 8,
         }
     }
     const fn name(self) -> &'static str {
@@ -844,6 +914,7 @@ impl Profile {
             Self::RepositoryAuthenticationV1 => "repository_ref_authentication_v1",
             Self::RepositoryPrincipalKindV1 => "repository_ref_principal_kind_v1",
             Self::RepositoryTimeWindowV1 => "repository_ref_time_window_v1",
+            Self::RepositoryTeamMembershipV1 => "repository_ref_team_membership_v1",
         }
     }
     const fn reason(self) -> &'static str {
@@ -854,7 +925,8 @@ impl Profile {
             | Self::RepositoryActorIdV1
             | Self::RepositoryAuthenticationV1
             | Self::RepositoryPrincipalKindV1
-            | Self::RepositoryTimeWindowV1 => "repository policy",
+            | Self::RepositoryTimeWindowV1
+            | Self::RepositoryTeamMembershipV1 => "repository policy",
         }
     }
     const fn predicate(self) -> Predicate {
@@ -865,7 +937,8 @@ impl Profile {
             | Self::RepositoryActorIdV1
             | Self::RepositoryAuthenticationV1
             | Self::RepositoryPrincipalKindV1
-            | Self::RepositoryTimeWindowV1 => Predicate::Never,
+            | Self::RepositoryTimeWindowV1
+            | Self::RepositoryTeamMembershipV1 => Predicate::Never,
         }
     }
 

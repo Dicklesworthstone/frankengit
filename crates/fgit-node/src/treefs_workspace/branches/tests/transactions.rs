@@ -340,6 +340,7 @@ fn mandatory_review_or_queue_protection_rejects_whole_transaction_not_just_prote
                         required_checks: vec![],
                         allowed_merge_methods: Default::default(),
                         approval_survival: Default::default(),
+                        require_authenticated_reviewers: false,
                     }],
                 },
             };

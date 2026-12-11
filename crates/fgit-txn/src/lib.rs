@@ -633,6 +633,22 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(18);
             out.write_text("ForgeEntityId", attachment.label().as_str())?;
         }
+        ForgeEventKind::PrincipalTokenChanged { token } => {
+            out.write_raw_byte(19);
+            out.write_text("ForgeEntityId", token.label().as_str())?;
+        }
+        ForgeEventKind::DeployKeyChanged { deploy_key } => {
+            out.write_raw_byte(20);
+            out.write_text("ForgeEntityId", deploy_key.label().as_str())?;
+        }
+        ForgeEventKind::OrganisationChanged { organisation } => {
+            out.write_raw_byte(21);
+            out.write_text("ForgeEntityId", organisation.label().as_str())?;
+        }
+        ForgeEventKind::TeamChanged { team } => {
+            out.write_raw_byte(22);
+            out.write_text("ForgeEntityId", team.label().as_str())?;
+        }
         ForgeEventKind::WorkflowCheckObserved { check, source } => {
             out.write_raw_byte(8);
             out.write_text("ForgeEntityId", check.label().as_str())?;

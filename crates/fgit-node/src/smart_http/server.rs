@@ -13,6 +13,7 @@ mod agent;
 #[cfg(unix)]
 mod artifacts;
 mod browser;
+mod canonical_tokens;
 mod credentials;
 pub use credentials::{HTTP_MFA_PROOF_HEADER, http_mfa_proof_payload, sign_http_mfa_proof};
 mod default_branch;
@@ -513,6 +514,34 @@ impl OneNode {
                 .with(RepositoryHttpService::Outcomes, allow_outcomes)
                 .with(RepositoryHttpService::Pulls, allow_pulls)
                 .with(RepositoryHttpService::Source, true),
+            idle_timeout,
+        )
+    }
+
+    /// Serve Smart HTTP and repository APIs authenticating purely against
+    /// live canonical `fg_pat_` tokens (and canonical agent credentials) in
+    /// the repository's authenticated authority state, with no credential file.
+    pub fn serve_repository_http_with_canonical_credentials_bounded(
+        &self,
+        listener: &TcpListener,
+        server_limits: GitDaemonServerLimits,
+        allow_receive: bool,
+        allow_issues: bool,
+        allow_outcomes: bool,
+        allow_pulls: bool,
+        allow_source: bool,
+        idle_timeout: Duration,
+    ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+        self.serve_smart_http_with_source_bounded(
+            listener,
+            server_limits,
+            CredentialSource::CanonicalOnly,
+            RepositoryHttpServices::NONE
+                .with(RepositoryHttpService::Receive, allow_receive)
+                .with(RepositoryHttpService::Issues, allow_issues)
+                .with(RepositoryHttpService::Outcomes, allow_outcomes)
+                .with(RepositoryHttpService::Pulls, allow_pulls)
+                .with(RepositoryHttpService::Source, allow_source),
             idle_timeout,
         )
     }
@@ -2057,7 +2086,15 @@ fn serve_connection_with_routes_and_metrics(
             writer.agent = Some(request);
             profile
         });
-        let profile = agent_profile.as_ref().unwrap_or(profile);
+        let canonical_profile = if agent_profile.is_none() {
+            canonical_tokens::authenticate(profile, &envelope, &admission_deadline)?
+        } else {
+            None
+        };
+        let profile = agent_profile
+            .as_ref()
+            .or(canonical_profile.as_ref())
+            .unwrap_or(profile);
         if releases_attachments::is_route(envelope.target, &profile.route) {
             writer.preserve_request_deadline = true;
             return releases_attachments::serve(

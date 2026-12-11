@@ -274,6 +274,30 @@ where
     .map(|_| ())
 }
 
+async fn resolve_actor_teams_if_needed<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    snapshot: &fgit_policy::PolicySnapshot,
+    principal: Option<PrincipalId>,
+    cancelled: &C,
+) -> Result<Option<BTreeSet<fgit_policy::LabelName>>, ProjectionFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if fgit_policy::reference_profile::classify(snapshot)
+        != Ok(fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTeamMembershipV1)
+    {
+        return Ok(None);
+    }
+    let principal = principal.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
+    let teams = super::teams::policy_labels_for_principal_at(store, cx, basis, principal, cancelled)
+        .await
+        .map_err(infrastructure)?;
+    Ok(Some(teams))
+}
+
 async fn enforce_direct_selected_at<S, C>(
     store: &S,
     cx: &S::Context,
@@ -285,7 +309,7 @@ async fn enforce_direct_selected_at<S, C>(
     evaluated_at: Option<fgit_policy::PolicyInstant>,
     source_authorized: bool,
     cancelled: &C,
-) -> Result<Option<ProtectionState>, ProjectionFailure>
+) -> Result<Option<(ProtectionState, Option<BTreeSet<fgit_policy::LabelName>>)>, ProjectionFailure>
 where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
@@ -303,14 +327,21 @@ where
     let selected = read_at(store, cx, basis, cancelled)
         .await
         .map_err(infrastructure)?;
+    let mut actor_teams = None;
     if let Some(policy) = selected.protection() {
-        enforce_installed_snapshot_with_authentication_at(
+        if let Some(snapshot) = &policy.ref_policy {
+            actor_teams =
+                resolve_actor_teams_if_needed(store, cx, basis, snapshot, principal, cancelled)
+                    .await?;
+        }
+        enforce_installed_snapshot_with_authentication_at_and_teams(
             policy,
             refs,
             &effects.refs,
             principal,
             authentication,
             evaluated_at,
+            actor_teams.as_ref(),
         )?;
         queue_gate::enforce(policy, basis, refs, &effects.refs, principal, None)?;
         let has_protected = effects.refs.keys().any(|name| {
@@ -389,7 +420,7 @@ where
         }
     }
     live(cancelled).map_err(infrastructure)?;
-    Ok(Some(selected))
+    Ok(Some((selected, actor_teams)))
 }
 
 /// The production ref materializer's final gate. It retains the snapshots that
@@ -504,10 +535,10 @@ where
         None => crate::evidence::DecisionEvidenceBodies::derive(context, basis, request, fold),
     }
     .map_err(ProjectionFailure::Unavailable)?;
-    if let Some(selected) = selected {
+    if let Some((selected, actor_teams)) = selected {
         let branches = review_branches(&selected);
         match selected.protection().and_then(|p| p.ref_policy.as_ref()) {
-            Some(snapshot) => evidence.record_activated_policy_at(
+            Some(snapshot) => evidence.record_activated_policy_at_with_teams(
                 context,
                 basis,
                 current,
@@ -517,6 +548,7 @@ where
                 snapshot.clone(),
                 crate::evidence::RefPolicyPublication::Direct,
                 Some(attempt_instant),
+                actor_teams,
             ),
             None => evidence.record_ref_policies(context, basis, current, layout, fold, branches),
         }
@@ -691,6 +723,34 @@ where
                 )
                 .map_err(ProjectionFailure::Unavailable)?;
         }
+        crate::evidence::PolicyDecisionRecord::TeamAuthenticationActivated(record) => {
+            let selected = read_at(store, cx, basis, cancelled)
+                .await
+                .map_err(infrastructure)?;
+            let snapshot = selected
+                .protection()
+                .and_then(|p| p.ref_policy.as_ref())
+                .ok_or(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?;
+            let expected_teams = super::teams::policy_labels_for_principal_at(
+                store,
+                cx,
+                basis,
+                record.references().principal(),
+                cancelled,
+            )
+            .await
+            .map_err(infrastructure)?;
+            record
+                .verify_provenance(
+                    basis,
+                    current,
+                    layout,
+                    &review_branches(&selected),
+                    snapshot,
+                    &expected_teams,
+                )
+                .map_err(ProjectionFailure::Unavailable)?;
+        }
     }
     live(cancelled).map_err(infrastructure)
 }
@@ -818,7 +878,8 @@ where
     }
     let attempt_instant =
         crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?;
-    let selected = if publication == crate::evidence::RefPolicyPublication::Direct {
+    let (selected, mut actor_teams) = if publication == crate::evidence::RefPolicyPublication::Direct
+    {
         enforce_direct_selected_at(
             store,
             cx,
@@ -844,9 +905,10 @@ where
             super::queue::validate_publication_shape(&prepared.event)
                 .map_err(ProjectionFailure::Unavailable)?;
         }
-        read_at(store, cx, basis, cancelled)
+        let selected = read_at(store, cx, basis, cancelled)
             .await
-            .map_err(infrastructure)?
+            .map_err(infrastructure)?;
+        (selected, None)
     };
     if let Some(policy) = selected.protection() {
         let effects = prepared
@@ -883,9 +945,20 @@ where
             .map_err(ProjectionFailure::Unavailable)?;
     }
     if let Some(snapshot) = selected.protection().and_then(|p| p.ref_policy.as_ref()) {
+        if actor_teams.is_none() {
+            actor_teams = resolve_actor_teams_if_needed(
+                store,
+                cx,
+                basis,
+                snapshot,
+                Some(context.principal_id),
+                cancelled,
+            )
+            .await?;
+        }
         prepared
             .evidence
-            .record_activated_policy_at(
+            .record_activated_policy_at_with_teams(
                 context,
                 basis,
                 &resolved.refs,
@@ -895,6 +968,7 @@ where
                 snapshot.clone(),
                 publication,
                 Some(attempt_instant),
+                actor_teams,
             )
             .map_err(ProjectionFailure::Refuse)?;
         prepared.materialization.record.policy_decision_root = prepared
@@ -916,6 +990,7 @@ fn enforce_installed_snapshot(
     enforce_installed_snapshot_with_authentication(policy, refs, effects, principal, None)
 }
 
+#[cfg(test)]
 fn enforce_installed_snapshot_with_authentication(
     policy: &ReviewProtection,
     refs: &BTreeMap<RefName, GitOid>,
@@ -923,23 +998,25 @@ fn enforce_installed_snapshot_with_authentication(
     principal: Option<PrincipalId>,
     authentication: Option<AdmissionAuthentication>,
 ) -> Result<(), ProjectionFailure> {
-    enforce_installed_snapshot_with_authentication_at(
+    enforce_installed_snapshot_with_authentication_at_and_teams(
         policy,
         refs,
         effects,
         principal,
         authentication,
         None,
+        None,
     )
 }
 
-fn enforce_installed_snapshot_with_authentication_at(
+fn enforce_installed_snapshot_with_authentication_at_and_teams(
     policy: &ReviewProtection,
     refs: &BTreeMap<RefName, GitOid>,
     effects: &BTreeMap<RefName, fgit_reference::effect::RefEffect>,
     principal: Option<PrincipalId>,
     authentication: Option<AdmissionAuthentication>,
     evaluated_at: Option<fgit_policy::PolicyInstant>,
+    actor_teams: Option<&BTreeSet<fgit_policy::LabelName>>,
 ) -> Result<(), ProjectionFailure> {
     let Some(snapshot) = &policy.ref_policy else {
         return Ok(());
@@ -954,7 +1031,8 @@ fn enforce_installed_snapshot_with_authentication_at(
         fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceActorIdV1
         | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceAuthenticationV1
         | fgit_policy::reference_profile::ReferencePolicyProfile::ReferencePrincipalKindV1
-        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1 => {
+        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1
+        | fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTeamMembershipV1 => {
             principal.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?
         }
     };
@@ -962,6 +1040,31 @@ fn enforce_installed_snapshot_with_authentication_at(
         .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ResourceBudgetExceeded))?;
     let updates = crate::policy_bridge::ref_updates_from_effects(refs, effects)
         .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
+    if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTeamMembershipV1
+    {
+        let authentication =
+            authentication.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
+        if authentication.agent_provenance().is_some() {
+            return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid));
+        }
+        let teams = actor_teams.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
+        let input = fgit_policy::reference_profile::TeamAuthenticatedReferenceInput::try_new(
+            principal,
+            authentication.authentication_strength(),
+            teams.clone(),
+            updates,
+        )
+        .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
+        let verdict = fgit_policy::reference_profile::evaluate_team_authenticated(snapshot, &input)
+            .map_err(|_| ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied))?;
+        return if verdict.decision() == fgit_policy::Decision::Allow {
+            Ok(())
+        } else {
+            Err(ProjectionFailure::Refuse(
+                RefusalCode::ProtectedRefTransitionDenied,
+            ))
+        };
+    }
     if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1 {
         let authentication =
             authentication.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
@@ -1309,7 +1412,21 @@ where
         .map_err(infrastructure)?;
     let merge = intent.merge().map_err(infrastructure)?;
     if let Some(policy) = selected.protection() {
-        enforce_installed_snapshot_with_authentication(
+        let actor_teams = match &policy.ref_policy {
+            Some(snapshot) => {
+                resolve_actor_teams_if_needed(
+                    store,
+                    cx,
+                    basis,
+                    snapshot,
+                    Some(submitter),
+                    cancelled,
+                )
+                .await?
+            }
+            None => None,
+        };
+        enforce_installed_snapshot_with_authentication_at_and_teams(
             policy,
             refs,
             &BTreeMap::from([(
@@ -1318,6 +1435,8 @@ where
             )]),
             Some(submitter),
             authentication,
+            None,
+            actor_teams.as_ref(),
         )?;
         queue_gate::enforce(
             policy,
@@ -1340,6 +1459,10 @@ where
                 RefusalCode::ProtectedRefTransitionDenied,
             ));
         }
+        let review_options = super::pull_request::reviews::gate::ReviewGateOptions {
+            approval_survival: rule.approval_survival,
+            require_authenticated_reviewers: rule.require_authenticated_reviewers,
+        };
         path_reviews::verify_at(
             store,
             cx,
@@ -1349,13 +1472,13 @@ where
             selected.policy_epoch,
             &rule.path_reviews,
             paths,
-            rule.approval_survival,
+            review_options,
             surviving_approvals,
             cancelled,
         )
         .await?;
         if !rule.reviewers.is_empty() {
-            super::pull_request::reviews::gate::verify_quorum_with_survival_at(
+            super::pull_request::reviews::gate::verify_quorum_with_policy_at(
                 store,
                 cx,
                 basis,
@@ -1364,7 +1487,7 @@ where
                 selected.policy_epoch,
                 &rule.reviewers,
                 rule.required_approvals,
-                rule.approval_survival,
+                review_options,
                 surviving_approvals,
                 cancelled,
             )

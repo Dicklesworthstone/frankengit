@@ -243,6 +243,22 @@ pub enum ForgeEventKind {
     AttachmentChanged {
         attachment: ForgeEntityId,
     },
+    /// Canonical principal token lifecycle (create, rotate, revoke).
+    PrincipalTokenChanged {
+        token: ForgeEntityId,
+    },
+    /// Canonical SSH deploy-key lifecycle (create, rotate, revoke).
+    DeployKeyChanged {
+        deploy_key: ForgeEntityId,
+    },
+    /// Canonical organisation lifecycle and membership/role updates.
+    OrganisationChanged {
+        organisation: ForgeEntityId,
+    },
+    /// Canonical team lifecycle and membership updates.
+    TeamChanged {
+        team: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -264,6 +280,10 @@ impl ForgeEventKind {
             | Self::PlaneChannelSequenceAdvanced { .. }
             | Self::ReleaseChanged { .. }
             | Self::AttachmentChanged { .. }
+            | Self::PrincipalTokenChanged { .. }
+            | Self::DeployKeyChanged { .. }
+            | Self::OrganisationChanged { .. }
+            | Self::TeamChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -293,6 +313,10 @@ impl ForgeEventKind {
             Self::PlaneChannelSequenceAdvanced { channel } => *channel,
             Self::ReleaseChanged { release } => *release,
             Self::AttachmentChanged { attachment } => *attachment,
+            Self::PrincipalTokenChanged { token } => *token,
+            Self::DeployKeyChanged { deploy_key } => *deploy_key,
+            Self::OrganisationChanged { organisation } => *organisation,
+            Self::TeamChanged { team } => *team,
         }
     }
 }

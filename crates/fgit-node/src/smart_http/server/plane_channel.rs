@@ -10,7 +10,6 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use fgit_admission::AdmissionLimits;
-use fgit_types::HeadGeneration;
 use fgit_wire::smart_http::{
     BodyDecoder, BodyFraming, HttpError, HttpLimits, HttpVersion, head::Envelope,
 };
@@ -172,7 +171,7 @@ pub(super) fn serve(
             return finish_refusal(writer, envelope.version, &audit, &refusal, started);
         }
     };
-    if let Err(err) = node.bring_into_service(HeadGeneration::FIRST) {
+    if let Err(err) = node.bring_into_service_at_current_head() {
         let _ = node.shutdown();
         let refusal = PlaneChannelRefusal::Unavailable {
             detail: err.to_string(),

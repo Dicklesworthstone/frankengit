@@ -13,6 +13,7 @@ mod events;
 mod fsck;
 mod graph;
 mod guarded_git_server;
+mod identity_commands;
 mod import_command;
 mod issues;
 mod maintenance;
@@ -128,6 +129,30 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"agent_credential_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if let Some(identity_cmd) = arguments
+        .first()
+        .map(String::as_str)
+        .filter(|name| matches!(*name, "token" | "deploy-key" | "org" | "team"))
+    {
+        let result = match identity_cmd {
+            "token" => identity_commands::run_token(&arguments[1..]),
+            "deploy-key" => identity_commands::run_deploy_key(&arguments[1..]),
+            "org" => identity_commands::run_org(&arguments[1..]),
+            "team" => identity_commands::run_team(&arguments[1..]),
+            _ => unreachable!(),
+        };
+        return match result {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"identity_command_error\",\"schema_version\":1,\"command\":{},\"error\":{}}}",
+                    publication_support::quote(identity_cmd),
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)
@@ -1106,6 +1131,105 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     println!(
                         "diff between {older} and {newer}: {ref_changes_count} ref changes, {pr_changes_count} pull request changes"
                     );
+                }
+                fgit_cli::AtReport::Organisations {
+                    position,
+                    organisations,
+                } => {
+                    println!(
+                        "organisations at {position} ({} total):",
+                        organisations.len()
+                    );
+                    for org in organisations {
+                        let members = org
+                            .members
+                            .iter()
+                            .map(|(principal, role)| format!("{principal}:{}", role.label()))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        println!(
+                            "  #{} slug={} name={} version={} members=[{}]",
+                            org.number.get(),
+                            org.slug,
+                            org.display_name,
+                            org.version.get(),
+                            members
+                        );
+                    }
+                }
+                fgit_cli::AtReport::Teams { position, teams } => {
+                    println!("teams at {position} ({} total):", teams.len());
+                    for team in teams {
+                        let members = team
+                            .members
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        println!(
+                            "  #{} org={} slug={} name={} version={} members=[{}]",
+                            team.number.get(),
+                            team.organisation.get(),
+                            team.slug,
+                            team.display_name,
+                            team.version.get(),
+                            members
+                        );
+                    }
+                }
+                fgit_cli::AtReport::Evidence { position, entries } => {
+                    println!("evidence at {position} ({} decisions):", entries.len());
+                    for entry in entries {
+                        let auth = match entry.authentication {
+                            None => "historical_unrecorded",
+                            Some(
+                                fgit_admission::evidence::AdmissionAuthentication::OperatorAssertion,
+                            ) => "operator_assertion",
+                            Some(fgit_admission::evidence::AdmissionAuthentication::HttpToken) => {
+                                "http_token"
+                            }
+                            Some(
+                                fgit_admission::evidence::AdmissionAuthentication::SshDeployKey,
+                            ) => "ssh_deploy_key",
+                            Some(
+                                fgit_admission::evidence::AdmissionAuthentication::AgentCredential(
+                                    _,
+                                ),
+                            ) => "agent_credential",
+                            Some(
+                                fgit_admission::evidence::AdmissionAuthentication::HttpMultiFactor,
+                            ) => "http_multi_factor",
+                        };
+                        let teams = entry
+                            .actor_teams
+                            .as_ref()
+                            .map(|items| items.join(","))
+                            .unwrap_or_default();
+                        let refusal = entry
+                            .refusal_code
+                            .map(|code| format!(" refusal={code:?}"))
+                            .unwrap_or_default();
+                        let profile = entry
+                            .policy_profile
+                            .map(|name| format!(" policy_profile={name}"))
+                            .unwrap_or_default();
+                        let teams_field = if entry.actor_teams.is_some() {
+                            format!(" actor_teams=[{teams}]")
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "  seq={} tx={} outcome={} principal={} auth={}{}{}{}",
+                            entry.decision_sequence,
+                            entry.tx_id,
+                            entry.outcome,
+                            entry.principal_id,
+                            auth,
+                            profile,
+                            teams_field,
+                            refusal
+                        );
+                    }
                 }
             }
             ExitCode::SUCCESS

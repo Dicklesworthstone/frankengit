@@ -25,7 +25,8 @@ pub use policy_decision::{
     AgentAuthenticationPolicyDecisionEvidence, AuthenticationPolicyDecisionEvidence,
     EvaluatedPolicyDecisionEvidence, PolicyDecisionRecord, PrincipalKindPolicyDecisionEvidence,
     RefPolicyEvaluation, RefPolicyInput, RefPolicyPublication,
-    TimedAuthenticationPolicyDecisionEvidence, current_policy_instant,
+    TeamAuthenticationPolicyDecisionEvidence, TimedAuthenticationPolicyDecisionEvidence,
+    current_policy_instant,
 };
 #[path = "principal_snapshot.rs"]
 mod principal_snapshot;
@@ -582,6 +583,7 @@ impl DecisionEvidenceBodies {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn record_activated_policy_at(
         &mut self,
         context: &AdmissionContext,
@@ -594,8 +596,60 @@ impl DecisionEvidenceBodies {
         publication: RefPolicyPublication,
         evaluated_at: Option<fgit_policy::PolicyInstant>,
     ) -> Result<(), RefusalCode> {
+        self.record_activated_policy_at_with_teams(
+            context,
+            basis,
+            current,
+            layout,
+            fold,
+            review_branches,
+            snapshot,
+            publication,
+            evaluated_at,
+            None,
+        )
+    }
+
+    pub(crate) fn record_activated_policy_at_with_teams(
+        &mut self,
+        context: &AdmissionContext,
+        basis: &PublicationBasis,
+        current: &crate::CanonicalRefState,
+        layout: fgit_types::RootLayoutVersion,
+        fold: &TransactionFoldReport,
+        review_branches: Vec<fgit_types::RefName>,
+        snapshot: fgit_policy::PolicySnapshot,
+        publication: RefPolicyPublication,
+        evaluated_at: Option<fgit_policy::PolicyInstant>,
+        actor_teams: Option<std::collections::BTreeSet<fgit_policy::LabelName>>,
+    ) -> Result<(), RefusalCode> {
         let profile = fgit_policy::reference_profile::classify(&snapshot)
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
+        if profile
+            == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTeamMembershipV1
+        {
+            let authentication = self
+                .principal_snapshot
+                .authentication()
+                .ok_or(RefusalCode::EvidenceMissing)?;
+            let teams = actor_teams.ok_or(RefusalCode::EvidenceMissing)?;
+            let record = TeamAuthenticationPolicyDecisionEvidence::evaluate(
+                self.policy_decision.base().clone(),
+                context,
+                basis,
+                current,
+                layout,
+                fold,
+                review_branches,
+                snapshot,
+                publication,
+                authentication,
+                teams,
+            )?;
+            self.policy_decision =
+                PolicyDecisionRecord::TeamAuthenticationActivated(Box::new(record));
+            return Ok(());
+        }
         if profile == fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1
         {
             let authentication = self

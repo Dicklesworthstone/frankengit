@@ -8,7 +8,7 @@ mod tests;
 use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_authority::TerminalOutcome;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, PreparedQueueHeadBundle};
-use fgit_types::{DecisionOutcome, HeadGeneration, RepositoryIncarnationId, TxId};
+use fgit_types::{DecisionOutcome, RepositoryIncarnationId, TxId};
 use options::{Operation, Options};
 use std::io::Write;
 
@@ -173,7 +173,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         .map_err(|error| format!("cannot open queue node: {error}"))?;
     let incarnation = node.repository_incarnation_id();
     let service = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| error.to_string());
     let request = fgit_cli::command_request_context(&node);
     let result: Result<Completed, String> = match &options.operation {

@@ -34,6 +34,7 @@ fn protection_policy(names: &[&[u8]], administrators: &[u8], reviewers: &[u8]) -
                 reviewers: reviewers.iter().copied().map(actor).collect(),
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             })
             .collect(),
     };

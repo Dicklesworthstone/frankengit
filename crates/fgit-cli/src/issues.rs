@@ -12,7 +12,7 @@ use fgit_forge::event::issue::{
     MAX_BODY_BYTES,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
 use options::{Mutation, Operation, Options};
 use std::io::Write;
 use std::path::Path;
@@ -152,7 +152,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     .map_err(|error| format!("cannot open issue node: {error}"))?;
     let result = (|| {
         let service = node
-            .bring_into_service(HeadGeneration::FIRST)
+            .bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string());
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

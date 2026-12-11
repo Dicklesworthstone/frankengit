@@ -3,7 +3,7 @@
 //! canonical parent history. It never produces an approval or calls admission.
 
 use super::{
-    ComparisonMode, HeadGeneration, NodeConfig, OneNode, Options, RefName, ReviewSelection, emit,
+    ComparisonMode, NodeConfig, OneNode, Options, RefName, ReviewSelection, emit,
     hex, quote, render, text, unhex,
 };
 use crate::publication_support::{parse_oid, read_bundle};
@@ -52,7 +52,7 @@ pub fn run(arguments: &[String], merging: bool) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &input.merge {

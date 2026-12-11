@@ -20,7 +20,7 @@ use fgit_node::atp_transfer::{
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_statistics::{FallbackTrigger, PolicyGate};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, GitOid, HeadGeneration, PrincipalId, RefName, RepositoryId,
+    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId,
     TenantId, TxId,
 };
 use fgit_wire::visibility::RefVisibility;
@@ -380,7 +380,7 @@ fn open_node(options: &AtpOptions) -> Result<OneNode, String> {
             .with_object_format(options.format),
     )
     .map_err(|e| e.to_string())?;
-    node.bring_into_service(HeadGeneration::FIRST)
+    node.bring_into_service_at_current_head().map(|_| ())
         .map_err(|e| e.to_string())?;
     Ok(node)
 }

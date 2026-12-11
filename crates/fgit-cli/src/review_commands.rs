@@ -4,15 +4,14 @@ use super::publication_support::{describe, parse_oid, quote, read_bundle, write_
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_forge::event::review::{
     CANDIDATE_REVIEW_PROFILE, CandidateBinding, CandidateReviewCommand, DISMISS_REVIEW_PROFILE,
-    MAX_REVIEW_REASON_BYTES, NativeReviewEvent, REVIEW_PROFILE, ReviewCommand, ReviewDecision,
-    ReviewSubject,
+    MAX_REVIEW_REASON_BYTES, NativeReviewEvent, REVIEW_PROFILE, ReviewAuthentication,
+    ReviewCommand, ReviewDecision, ReviewSubject,
 };
 use fgit_forge::{AggregateVersion, ExpectedVersion, PullRequestNumber};
 use fgit_node::{LoopbackReceiveSession, NativeMergeMethod, NodeConfig, OneNode};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DecisionOutcome, DigestAlgorithmId, DigestBytes, GitHashAlgorithm,
-    HeadGeneration, PolicyEpoch, PrincipalId, RefName, RepositoryAuthorityHeadId, RepositoryId,
-    TenantId, TxId,
+    PolicyEpoch, PrincipalId, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId, TxId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -22,8 +21,8 @@ mod dismissal;
 
 const MAX_JSON: usize = 4 * 1024 * 1024;
 const USAGE: &str = "\
-usage: fg pr review <storage-root> <tenant-id> <repository-id> <pr-number> --trusted-local
-  --principal <reviewer-id> --idempotency-key <key> --expected-version <pr-version>
+usage: fg pr review <storage-root> <tenant-id> <repository-id> <pr-number> (--trusted-local --principal <reviewer-id> | --token <fg_pat_...>)
+  --idempotency-key <key> --expected-version <pr-version>
   --review-version <own-stream-version; 0=new> --decision approve|request-changes|withdraw
   --source-ref <branch> --target-ref <branch> --source-tip <oid> --target-tip <oid>
   --merge-base <oid> --candidate <oid> --policy-epoch <n> [--reason <text>]
@@ -68,9 +67,14 @@ struct Scope {
     number: PullRequestNumber,
 }
 #[derive(Debug)]
+enum ReviewAuth {
+    TrustedLocal(PrincipalId),
+    Token(String),
+}
+#[derive(Debug)]
 struct Mutation {
     scope: Scope,
-    principal: PrincipalId,
+    auth: ReviewAuth,
     key: Vec<u8>,
     command: CandidateReviewCommand,
     bundle: Option<PathBuf>,
@@ -112,15 +116,43 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
         .with_object_format(options.command.review.subject.source_tip.algorithm()),
     )
     .map_err(|e| e.to_string())?;
-    let operation = (|| -> Result<_, String> {
-        node.bring_into_service(HeadGeneration::FIRST)
+    let operation = (|| -> Result<(PrincipalId, TxId, TerminalOutcome), String> {
+        node.bring_into_service_at_current_head()
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         if mode == Mode::Review {
-            let session = LoopbackReceiveSession::authenticated(
-                options.principal,
-                IdempotencyKey::new(options.key.clone()).map_err(|e| e.to_string())?,
-            );
+            let key = IdempotencyKey::new(options.key.clone()).map_err(|e| e.to_string())?;
+            let (principal, session) = match &options.auth {
+                ReviewAuth::TrustedLocal(principal) => {
+                    (*principal, LoopbackReceiveSession::authenticated(*principal, key))
+                }
+                ReviewAuth::Token(raw_token) => {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| "system clock precedes UNIX epoch")?
+                        .as_secs();
+                    let authenticated = node
+                        .runtime()
+                        .block_on(node.authenticate_principal_token_in(
+                            &request,
+                            raw_token.as_bytes(),
+                            now_secs,
+                        ))
+                        .map_err(|e| format!("token authentication refused: {e}"))?;
+                    if !authenticated.scopes.iter().any(|s| s == "reviews-write") {
+                        return Err(
+                            "token does not carry required reviews-write scope".to_owned(),
+                        );
+                    }
+                    let principal = authenticated.principal;
+                    options
+                        .command
+                        .proposed_event(principal, options.command.review.subject.source_tip.algorithm())
+                        .map_err(|_| "invalid review subject or decision")?;
+                    let session = authenticated.receive_session(key);
+                    (principal, session)
+                }
+            };
             let result = if options.method == NativeMergeMethod::Rebase {
                 node.runtime()
                     .block_on(node.admit_rebase_candidate_review_durable_in(
@@ -140,14 +172,19 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
                         Default::default(),
                     ))
             };
-            result.map_err(|e| e.to_string())
+            result
+                .map(|(tx, terminal)| (principal, tx, terminal))
+                .map_err(|e| e.to_string())
         } else {
+            let ReviewAuth::TrustedLocal(principal) = options.auth else {
+                return Err("apply-reviewed requires --trusted-local and --principal".into());
+            };
             let subject = &options.command.review.subject;
             node.runtime()
                 .block_on(
                     node.apply_reviewed_merge_bundle_with_method_durable_in(
                         &request,
-                        options.principal,
+                        principal,
                         &options.key,
                         subject.pull_request,
                         ExpectedVersion::Exactly(subject.pull_request_version),
@@ -160,14 +197,15 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
                         options.method,
                     ),
                 )
+                .map(|(tx, terminal)| (principal, tx, terminal))
                 .map_err(|e| e.to_string())
         }
     })();
     let cleanup = node.shutdown().err().map(|e| e.to_string());
-    let (tx, terminal) = operation.map_err(|error| format!(
+    let (principal, tx, terminal) = operation.map_err(|error| format!(
         "no terminal outcome returned: {error}{}; this is not evidence of non-commit. Reconcile the identical request, principal and key; do not silently change reviewers or candidate",
         cleanup.as_ref().map_or_else(String::new, |e| format!("; node shutdown also failed: {e}"))))?;
-    let receipt = render_terminal(&options, mode, tx, &terminal, cleanup.as_deref());
+    let receipt = render_terminal(&options, principal, mode, tx, &terminal, cleanup.as_deref());
     if let Err(error) =
         write_terminal_receipt(&mut std::io::stdout().lock(), &receipt, tx, &terminal)
     {
@@ -261,7 +299,10 @@ fn flags(
                         | "--bundle"
                         | "--method"
                 ) || (mode == Mode::Review
-                    && matches!(flag, "--review-version" | "--decision" | "--reason"))
+                    && matches!(
+                        flag,
+                        "--review-version" | "--decision" | "--reason" | "--token"
+                    ))
                     || (mode == Mode::Apply && flag == "--require-reviewer")
             };
         if !allowed {
@@ -288,7 +329,11 @@ fn flags(
             return Err(format!("duplicate {flag}"));
         }
     }
-    if !flags.contains_key("--trusted-local") {
+    if mode == Mode::Review && flags.contains_key("--token") {
+        if flags.contains_key("--trusted-local") || flags.contains_key("--principal") {
+            return Err("--token cannot be combined with --trusted-local or --principal".into());
+        }
+    } else if !flags.contains_key("--trusted-local") {
         return Err(
             "--trusted-local is required; these are authorized local-operator commands".into(),
         );
@@ -315,8 +360,19 @@ fn parse_mutation(args: &[String], mode: Mode) -> Result<Mutation, String> {
             "review --method accepts rebase; omit it for a merge or squash candidate".into(),
         );
     }
-    let principal =
-        PrincipalId::from_hex(required(&flags, "--principal")?).map_err(|_| "invalid principal")?;
+    let (auth, validation_principal) = if let Some(raw_token) = flags.get("--token") {
+        if raw_token.is_empty() {
+            return Err("--token must not be empty".into());
+        }
+        (
+            ReviewAuth::Token((*raw_token).to_owned()),
+            PrincipalId::from_bytes([1; 16]),
+        )
+    } else {
+        let principal = PrincipalId::from_hex(required(&flags, "--principal")?)
+            .map_err(|_| "invalid principal")?;
+        (ReviewAuth::TrustedLocal(principal), principal)
+    };
     let key = required(&flags, "--idempotency-key")?.as_bytes().to_vec();
     IdempotencyKey::new(key.clone()).map_err(|_| "invalid bounded idempotency key")?;
     let pr_version = AggregateVersion::try_new(decimal(required(&flags, "--expected-version")?)?)
@@ -368,7 +424,7 @@ fn parse_mutation(args: &[String], mode: Mode) -> Result<Mutation, String> {
                     .into(),
             );
         }
-        if reviewers.contains(&principal) {
+        if reviewers.contains(&validation_principal) {
             return Err("submitter cannot be a required reviewer".into());
         }
         (
@@ -387,7 +443,10 @@ fn parse_mutation(args: &[String], mode: Mode) -> Result<Mutation, String> {
         },
     };
     command
-        .proposed_event(principal, command.review.subject.source_tip.algorithm())
+        .proposed_event(
+            validation_principal,
+            command.review.subject.source_tip.algorithm(),
+        )
         .map_err(|_| "invalid review subject or decision")?;
     let bundle = flags
         .get("--bundle")
@@ -411,7 +470,7 @@ fn parse_mutation(args: &[String], mode: Mode) -> Result<Mutation, String> {
     }
     Ok(Mutation {
         scope,
-        principal,
+        auth,
         key,
         command,
         bundle,
@@ -463,7 +522,7 @@ fn run_read(options: ReadOptions) -> Result<u8, String> {
     )
     .map_err(|e| e.to_string())?;
     let operation = (|| -> Result<_, String> {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head()
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()
@@ -581,9 +640,22 @@ const fn decision_name(decision: ReviewDecision) -> &'static str {
         ReviewDecision::Dismiss { .. } => "dismiss",
     }
 }
+const fn review_auth_name(auth: ReviewAuthentication) -> &'static str {
+    match auth {
+        ReviewAuthentication::OperatorAssertion => "operator_assertion",
+        ReviewAuthentication::HttpToken => "http_token",
+        ReviewAuthentication::SshDeployKey => "ssh_deploy_key",
+        ReviewAuthentication::AgentCredential => "agent_credential",
+        ReviewAuthentication::HttpMultiFactor => "http_multi_factor",
+    }
+}
 fn review_fields(review: &NativeReviewEvent) -> String {
+    let auth_field = review
+        .authentication
+        .map(|auth| format!(",\"authentication\":{}", quote(review_auth_name(auth))))
+        .unwrap_or_default();
     format!(
-        "{},\"reviewer\":{},\"actor\":{},\"dismissal_policy_epoch\":{},\"decision\":{},\"reason\":{},\"profile\":{}",
+        "{},\"reviewer\":{},\"actor\":{},\"dismissal_policy_epoch\":{},\"decision\":{},\"reason\":{},\"profile\":{}{}",
         subject_fields(&review.subject, review.candidate),
         quote(&review.reviewer.to_string()),
         quote(&review.actor().to_string()),
@@ -601,11 +673,13 @@ fn review_fields(review: &NativeReviewEvent) -> String {
             } else {
                 REVIEW_PROFILE
             }
-        )
+        ),
+        auth_field
     )
 }
 fn render_terminal(
     options: &Mutation,
+    principal: PrincipalId,
     mode: Mode,
     tx: TxId,
     terminal: &TerminalOutcome,
@@ -665,7 +739,7 @@ fn render_terminal(
             &options.command.review.subject,
             Some(options.command.candidate)
         ),
-        quote(&options.principal.to_string()),
+        quote(&principal.to_string()),
         if mode == Mode::Review {
             quote(decision_name(options.command.review.decision))
         } else {
@@ -962,7 +1036,17 @@ mod tests {
             },
         };
         let options = parse_mutation(&args(40, Mode::Apply), Mode::Apply).unwrap();
-        let text = render_terminal(&options, Mode::Apply, tx, &terminal, Some("close\nfailed"));
+        let ReviewAuth::TrustedLocal(apply_principal) = options.auth else {
+            panic!("expected trusted-local principal");
+        };
+        let text = render_terminal(
+            &options,
+            apply_principal,
+            Mode::Apply,
+            tx,
+            &terminal,
+            Some("close\nfailed"),
+        );
         assert!(text.contains("\"outcome\":\"committed\""));
         assert!(text.contains("\"git_refs_changed\":true"));
         assert!(text.contains("\"method\":\"merge-commit\""));
@@ -973,7 +1057,10 @@ mod tests {
         let mut selected = args(40, Mode::Review);
         selected.extend(["--method".into(), "rebase".into()]);
         let review = parse_mutation(&selected, Mode::Review).unwrap();
-        let receipt = render_terminal(&review, Mode::Review, tx, &terminal, None);
+        let ReviewAuth::TrustedLocal(review_principal) = review.auth else {
+            panic!("expected trusted-local principal");
+        };
+        let receipt = render_terminal(&review, review_principal, Mode::Review, tx, &terminal, None);
         assert!(receipt.contains("\"method\":\"rebase\""));
         assert!(receipt.contains("\"git_refs_changed\":false"));
         assert!(!receipt.contains("private-key"));

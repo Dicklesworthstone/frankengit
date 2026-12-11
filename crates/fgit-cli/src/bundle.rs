@@ -11,7 +11,7 @@ use super::publication_support::{describe, quote, read_bundle, set_once, write_t
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, HeadGeneration, PrincipalId, RepositoryId, TenantId, TxId,
+    DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -242,7 +242,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         ),
     }
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         if let (Some(bytes), Some(session)) = (&bytes, &session) {

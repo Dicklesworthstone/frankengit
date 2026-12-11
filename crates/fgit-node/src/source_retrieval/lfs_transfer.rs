@@ -26,7 +26,7 @@ use fgit_object_fabric::artifact::storage::lfs::{
 };
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactPut};
 use fgit_types::{
-    GitHashAlgorithm, HeadGeneration, RepositoryId, RepositoryIncarnationId, TenantId,
+    GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId,
 };
 use options::{Action, Deadline, Options};
 
@@ -150,7 +150,8 @@ fn with_node<T>(
 ) -> Result<T, String> {
     let mut node = OneNode::open_existing(options.config()?).map_err(|e| e.to_string())?;
     let result = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string())
         .and_then(|()| operation(&node));
     let cleanup = node.shutdown().map_err(|e| e.to_string());

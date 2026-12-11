@@ -90,6 +90,14 @@ forge_counter!(
     "Repository-scoped attachment identity referencing an issue, pull request, or comment."
 );
 forge_counter!(
+    PrincipalTokenNumber,
+    "Repository-scoped canonical principal bearer token identity."
+);
+forge_counter!(
+    DeployKeyNumber,
+    "Repository-scoped canonical SSH deploy-key identity."
+);
+forge_counter!(
     OrganisationNumber,
     "Tenant-scoped number identifying one organisation aggregate."
 );
@@ -191,6 +199,10 @@ pub enum AggregateId {
     Release(ReleaseNumber),
     /// A repository attachment record referencing an issue, pull request, or comment.
     Attachment(AttachmentNumber),
+    /// A revocable, rotatable canonical principal bearer token.
+    PrincipalToken(PrincipalTokenNumber),
+    /// A revocable, rotatable canonical SSH Ed25519 deploy key.
+    DeployKey(DeployKeyNumber),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -245,6 +257,20 @@ pub(crate) const AGGREGATE_KIND_PLANE_CHANNEL_KEY: u32 = 16;
 pub(crate) const AGGREGATE_KIND_RELEASE: u32 = 17;
 /// Native repository attachment record aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_ATTACHMENT: u32 = 18;
+/// Canonical principal bearer token aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_PRINCIPAL_TOKEN: u32 = 19;
+/// Canonical SSH deploy-key aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_DEPLOY_KEY: u32 = 20;
+impl From<PrincipalTokenNumber> for AggregateId {
+    fn from(number: PrincipalTokenNumber) -> Self {
+        Self::PrincipalToken(number)
+    }
+}
+impl From<DeployKeyNumber> for AggregateId {
+    fn from(number: DeployKeyNumber) -> Self {
+        Self::DeployKey(number)
+    }
+}
 impl From<ReleaseNumber> for AggregateId {
     fn from(number: ReleaseNumber) -> Self {
         Self::Release(number)
@@ -316,6 +342,8 @@ impl fmt::Display for AggregateId {
             Self::Milestone(number) => write!(formatter, "milestone/{number}"),
             Self::Release(number) => write!(formatter, "release/{number}"),
             Self::Attachment(number) => write!(formatter, "attachment/{number}"),
+            Self::PrincipalToken(number) => write!(formatter, "principal-token/{number}"),
+            Self::DeployKey(number) => write!(formatter, "deploy-key/{number}"),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

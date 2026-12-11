@@ -12,7 +12,7 @@ use fgit_node::storage_maintenance::{
 };
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
-    GitHashAlgorithm, GitOid, HeadGeneration, RepositoryAuthorityHeadId, RepositoryId, TenantId,
+    GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 
 use super::fsck::{head_token, parse_head};
@@ -70,7 +70,7 @@ fn open_service_node(
         NodeConfig::new(storage, tenant, repository).with_object_format(format),
     )
     .map_err(|e| e.to_string())?;
-    node.bring_into_service(HeadGeneration::FIRST)
+    node.bring_into_service_at_current_head().map(|_| ())
         .map_err(|e| e.to_string())?;
     Ok(node)
 }

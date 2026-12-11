@@ -130,6 +130,7 @@ fn require_candidate_check(f: &Fixture, observed: &str) {
                         }],
                         allowed_merge_methods: Default::default(),
                         approval_survival: Default::default(),
+                        require_authenticated_reviewers: false,
                     }],
                 },
             },

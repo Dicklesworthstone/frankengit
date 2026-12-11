@@ -5,7 +5,6 @@ use super::{Options, emit, head_token, hex, optional_hex, quote};
 use super::{publish_new_bundle, require_absent};
 pub(super) use fgit_forge::source_archive::SourceArchiveFormat as Format;
 use fgit_forge::source_archive::{self, SourceArchive};
-use fgit_types::HeadGeneration;
 use std::path::Path;
 
 fn complete_query(options: &Options) -> Result<(), String> {
@@ -50,7 +49,7 @@ pub(super) fn export_tree(
     )
     .map_err(|error| format!("cannot open source archive node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         // One request owns the complete traversal, rather than resetting its
         // budget for every directory or file range.

@@ -16,8 +16,8 @@ use fgit_cli::CliOutcome;
 use fgit_crypto::sha256_digest;
 use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyScope};
 use fgit_node::{
-    FileDeployKeyAuthorizer, NodeConfig, OneNode, RepositoryResolutionInput, SshServerLimits,
-    SshServerReceipt,
+    CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, NodeConfig, OneNode,
+    RepositoryResolutionInput, SshServerLimits, SshServerReceipt,
 };
 use fgit_ssh::{SigningKey, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
@@ -27,7 +27,8 @@ mod repositories;
 
 const USAGE: &str = "usage: fg serve-ssh <storage-root> <tenant-id> <repository-id> <listen-address>
   --host-key-file <path>
-  (--deploy-key <pubkey-hex> --principal <principal-id-hex> --scopes <read|write|read,write> | --deploy-keys-file <path>)
+  (--deploy-key <pubkey-hex> --principal <principal-id-hex> --scopes <read|write|read,write> | --deploy-keys-file <path> | --canonical-deploy-keys)
+  [--canonical-deploy-keys]
   [--allow-receive]
   [--require-lfs-payloads <absolute-private-directory>]
   [--expected-incarnation <id>]
@@ -47,12 +48,38 @@ For multiple repositories on one listener, use:
   fg serve-ssh <listen-address> --repositories-file <absolute-private-file> --host-key-file <path>
 See docs/MULTI_REPOSITORY_SSH.md for the bounded, incarnation-pinned route table.";
 
+enum SshAuthorizerConfig {
+    Static(Arc<dyn SshCommandAuthorizer>),
+    Canonical {
+        fallback: Option<Arc<dyn SshCommandAuthorizer>>,
+    },
+}
+
+#[cfg(test)]
+impl SshAuthorizerConfig {
+    fn authorize_command(
+        &self,
+        authenticated_key: &[u8; 32],
+        repository_id: RepositoryId,
+        service: fgit_ssh::command::SshGitService,
+    ) -> Result<PrincipalId, fgit_ssh::AuthRefusal> {
+        match self {
+            Self::Static(auth) | Self::Canonical { fallback: Some(auth) } => {
+                auth.authorize_command(authenticated_key, repository_id, service)
+            }
+            Self::Canonical { fallback: None } => Err(fgit_ssh::AuthRefusal::DeployKey(
+                fgit_identity::deploy_key::DeployKeyRefusal::NoBindingForKey,
+            )),
+        }
+    }
+}
+
 struct Prepared {
     configuration: NodeConfig,
     listen: String,
     limits: SshServerLimits,
     host_signing_key: SigningKey,
-    authorizer: Arc<dyn SshCommandAuthorizer>,
+    authorizer: SshAuthorizerConfig,
     allow_receive: bool,
     stop_file: Option<PathBuf>,
 }
@@ -132,6 +159,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     let mut positional = Vec::new();
     let mut allow_receive = false;
     let mut continuous = false;
+    let mut canonical_deploy_keys = false;
 
     let mut index = 1;
     while index < arguments.len() {
@@ -144,6 +172,12 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             index += 1;
         } else if argument == "--allow-receive" {
             allow_receive = true;
+            index += 1;
+        } else if argument == "--canonical-deploy-keys" {
+            if canonical_deploy_keys {
+                return Err("duplicate --canonical-deploy-keys".into());
+            }
+            canonical_deploy_keys = true;
             index += 1;
         } else if crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS.contains(&argument) {
             if flags.insert(argument, "").is_some() {
@@ -225,7 +259,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     route_repo_bytes.copy_from_slice(&route_digest[..16]);
     let route_repo_id = RepositoryId::from_bytes(route_repo_bytes);
 
-    let authorizer: Arc<dyn SshCommandAuthorizer> =
+    let explicit_authorizer: Option<Arc<dyn SshCommandAuthorizer>> =
         if let Some(path) = flags.get("--deploy-keys-file") {
             if ["--deploy-key", "--principal", "--scopes"]
                 .iter()
@@ -236,10 +270,10 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                     .into(),
             );
             }
-            Arc::new(
+            Some(Arc::new(
                 FileDeployKeyAuthorizer::try_new(PathBuf::from(*path), repository, route_repo_id)
                     .map_err(|error| format!("cannot load deploy keys file: {error}"))?,
-            )
+            ))
         } else if let Some(key_hex) = flags.get("--deploy-key") {
             let principal_hex = flags.get("--principal").ok_or_else(|| {
                 "--principal is required when --deploy-key is specified".to_owned()
@@ -262,10 +296,23 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                     .map_err(|e| format!("cannot register deploy key: {e}"))?;
                 deploy_keys.push(b2);
             }
-            Arc::new(StaticDeployKeyAuthorizer::new(deploy_keys))
+            Some(Arc::new(StaticDeployKeyAuthorizer::new(deploy_keys)))
         } else {
-            return Err("either --deploy-key or --deploy-keys-file must be provided".into());
+            None
         };
+
+    let authorizer = if canonical_deploy_keys {
+        SshAuthorizerConfig::Canonical {
+            fallback: explicit_authorizer,
+        }
+    } else if let Some(auth) = explicit_authorizer {
+        SshAuthorizerConfig::Static(auth)
+    } else {
+        return Err(
+            "either --deploy-key, --deploy-keys-file, or --canonical-deploy-keys must be provided"
+                .into(),
+        );
+    };
 
     let mut configuration = NodeConfig::new(PathBuf::from(*root), tenant, repository);
     if let Some(value) = flags.get("--expected-incarnation") {
@@ -316,6 +363,12 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
             .map_err(|e| e.to_string())?;
         node.bring_into_service(selected.receipt().generation())
             .map_err(|e| e.to_string())?;
+        let authorizer: Arc<dyn SshCommandAuthorizer> = match prepared.authorizer {
+            SshAuthorizerConfig::Static(auth) => auth,
+            SshAuthorizerConfig::Canonical { fallback } => {
+                Arc::new(CanonicalDeployKeyAuthorizer::for_node(&node, fallback))
+            }
+        };
 
         let control = stop.as_ref().map(crate::service_stop::StopControl::new);
         let mut out = io::stdout().lock();
@@ -336,7 +389,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 listener,
                 prepared.limits.max_in_flight,
                 prepared.host_signing_key,
-                prepared.authorizer,
+                authorizer,
                 prepared.allow_receive,
                 &|| control.should_stop(),
             )
@@ -345,7 +398,7 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 &listener,
                 prepared.limits,
                 prepared.host_signing_key,
-                prepared.authorizer,
+                authorizer,
                 prepared.allow_receive,
             )
         }

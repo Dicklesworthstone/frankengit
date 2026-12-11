@@ -74,10 +74,21 @@ impl CandidateReviewCommand {
         reviewer: PrincipalId,
         format: GitHashAlgorithm,
     ) -> Result<ForgeEvent, RefusalCode> {
+        self.proposed_event_with_authentication(reviewer, format, None)
+    }
+
+    pub fn proposed_event_with_authentication(
+        &self,
+        reviewer: PrincipalId,
+        format: GitHashAlgorithm,
+        authentication: Option<super::ReviewAuthentication>,
+    ) -> Result<ForgeEvent, RefusalCode> {
         self.candidate
             .validate(&self.review.subject)
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
-        let mut event = self.review.proposed_event(reviewer, format)?;
+        let mut event =
+            self.review
+                .proposed_event_with_authentication(reviewer, format, authentication)?;
         let ForgeEventPayload::PullRequestReviewedNative(review) = &mut event.payload else {
             return Err(RefusalCode::InternalInvariantBreach);
         };

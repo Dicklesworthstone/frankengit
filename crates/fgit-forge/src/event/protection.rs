@@ -360,6 +360,12 @@ pub struct ProtectedBranch {
     /// Approval survival policy across forward target moves. Historical policy
     /// encodings decode to [`ApprovalSurvivalRule::ExactCandidate`].
     pub approval_survival: ApprovalSurvivalRule,
+    /// When `true`, qualifying approvals for this branch (and its path reviews)
+    /// must carry non-operator credential authentication (`HttpToken`,
+    /// `SshDeployKey`, or `HttpMultiFactor`); operator-asserted (`--trusted-local`)
+    /// and legacy unauthenticated votes are refused. Historical policy encodings
+    /// decode to `false`.
+    pub require_authenticated_reviewers: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewProtection {
@@ -410,6 +416,14 @@ impl ReviewProtection {
                 && branch.path_reviews.is_empty()
             {
                 return Err(invalid_native("review_protection.approval_survival"));
+            }
+            if branch.require_authenticated_reviewers
+                && branch.reviewers.is_empty()
+                && branch.path_reviews.is_empty()
+            {
+                return Err(invalid_native(
+                    "review_protection.require_authenticated_reviewers",
+                ));
             }
             if (branch.reviewers.is_empty()
                 && branch.required_checks.is_empty()
@@ -483,6 +497,14 @@ impl ReviewProtection {
                 || branch.approval_survival != ApprovalSurvivalRule::ExactCandidate
         })
     }
+    /// Requiring non-operator-authenticated reviewers requires kind 35.
+    /// Policies without this restriction retain every historical byte and identity.
+    #[must_use]
+    pub fn has_authenticated_reviewer_requirement(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|branch| branch.require_authenticated_reviewers)
+    }
     /// Path-scoped quorums require the explicit path-review wire kind. An old
     /// reader must refuse that required kind instead of discarding its rules.
     #[must_use]
@@ -516,6 +538,31 @@ impl ReviewProtection {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProtectionFeatures {
+    checks: bool,
+    quorum: bool,
+    queue: bool,
+    candidates: bool,
+    paths: bool,
+    merge_policy: bool,
+    authenticated_reviewers: bool,
+}
+
+impl ProtectionFeatures {
+    const fn base(checks: bool, quorum: bool, queue: bool) -> Self {
+        Self {
+            checks,
+            quorum,
+            queue,
+            candidates: false,
+            paths: false,
+            merge_policy: false,
+            authenticated_reviewers: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeProtectionEvent {
     pub actor: PrincipalId,
@@ -539,14 +586,17 @@ impl NativeProtectionEvent {
     }
     pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         self.validate()?;
-        let with_merge_policy = self.protection.has_merge_policy();
+        let with_auth_reviewers = self.protection.has_authenticated_reviewer_requirement();
+        let with_merge_policy = with_auth_reviewers || self.protection.has_merge_policy();
         let with_paths = with_merge_policy || self.protection.has_path_reviews();
         let with_candidates = with_paths || self.protection.has_required_candidate_checks();
         let with_queue = with_candidates || self.protection.has_required_merge_queue();
-        // Kinds 16 through 18 wrap an explicitly named protection encoding.
-        // No queue restriction means exactly the historical base and bytes.
+        // Policy-bearing kinds wrap an explicitly named protection encoding.
+        // Unused newer rules retain the exact historical base and bytes.
         if self.protection.ref_policy.is_some() {
-            out.write_scalar(if with_merge_policy {
+            out.write_scalar(if with_auth_reviewers {
+                35_u32
+            } else if with_merge_policy {
                 30_u32
             } else if with_paths {
                 26_u32
@@ -624,6 +674,9 @@ impl NativeProtectionEvent {
                 out.write_scalar(branch.allowed_merge_methods.bits());
                 out.write_scalar(branch.approval_survival.code_point());
             }
+            if with_auth_reviewers {
+                out.write_bool(branch.require_authenticated_reviewers);
+            }
         }
         if let Some(snapshot) = &self.protection.ref_policy {
             out.write_bytes("review_protection.ref_policy", &snapshot.encode()?)?;
@@ -668,30 +721,50 @@ impl NativeProtectionEvent {
             fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTimeWindowV1,
         )
     }
+
+    pub(super) fn read_with_team_membership_policy(
+        input: &mut Decoder<'_>,
+    ) -> Result<Self, CodecRefusal> {
+        Self::read_with_profile(
+            input,
+            fgit_policy::reference_profile::ReferencePolicyProfile::ReferenceTeamMembershipV1,
+        )
+    }
+
     fn read_with_profile(
         input: &mut Decoder<'_>,
         profile: fgit_policy::reference_profile::ReferencePolicyProfile,
     ) -> Result<Self, CodecRefusal> {
-        let (checks, quorum, queue, candidates, paths, merge_policy) =
-            match input.read_scalar::<u32>("review_protection.base_kind")? {
-                9 => (false, false, false, false, false, false),
-                13 => (true, false, false, false, false, false),
-                14 => (true, true, false, false, false, false),
-                19 => (true, true, true, false, false, false),
-                21 => (true, true, true, true, false, false),
-                26 => (true, true, true, true, true, false),
-                30 => (true, true, true, true, true, true),
-                _ => return Err(invalid_native("review_protection.base_kind")),
-            };
-        let mut value = Self::read_profile(
-            input,
-            checks,
-            quorum,
-            queue,
-            candidates,
-            paths,
-            merge_policy,
-        )?;
+        let features = match input.read_scalar::<u32>("review_protection.base_kind")? {
+            9 => ProtectionFeatures::base(false, false, false),
+            13 => ProtectionFeatures::base(true, false, false),
+            14 => ProtectionFeatures::base(true, true, false),
+            19 => ProtectionFeatures::base(true, true, true),
+            21 => ProtectionFeatures {
+                candidates: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+            26 => ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+            30 => ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                merge_policy: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+            35 => ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                merge_policy: true,
+                authenticated_reviewers: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+            _ => return Err(invalid_native("review_protection.base_kind")),
+        };
+        let mut value = Self::read_profile(input, features)?;
         let frame = input.read_bytes("review_protection.ref_policy")?;
         let snapshot = decode_ref_policy_with_limits(frame, input.limits())?;
         if fgit_policy::reference_profile::classify(&snapshot).ok() != Some(profile) {
@@ -709,34 +782,68 @@ impl NativeProtectionEvent {
     ) -> Result<Self, CodecRefusal> {
         Self::read_profile(
             input,
-            with_checks,
-            with_quorum,
-            with_queue,
-            false,
-            false,
-            false,
+            ProtectionFeatures::base(with_checks, with_quorum, with_queue),
         )
     }
     pub(super) fn read_with_candidate_checks(
         input: &mut Decoder<'_>,
     ) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, true, true, true, true, false, false)
+        Self::read_profile(
+            input,
+            ProtectionFeatures {
+                candidates: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+        )
     }
     pub(super) fn read_with_path_reviews(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, true, true, true, true, true, false)
+        Self::read_profile(
+            input,
+            ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+        )
     }
     pub(super) fn read_with_merge_policy(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
-        Self::read_profile(input, true, true, true, true, true, true)
+        Self::read_profile(
+            input,
+            ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                merge_policy: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+        )
+    }
+    pub(super) fn read_with_authenticated_reviewers(
+        input: &mut Decoder<'_>,
+    ) -> Result<Self, CodecRefusal> {
+        Self::read_profile(
+            input,
+            ProtectionFeatures {
+                candidates: true,
+                paths: true,
+                merge_policy: true,
+                authenticated_reviewers: true,
+                ..ProtectionFeatures::base(true, true, true)
+            },
+        )
     }
     fn read_profile(
         input: &mut Decoder<'_>,
-        with_checks: bool,
-        with_quorum: bool,
-        with_queue: bool,
-        with_candidates: bool,
-        with_paths: bool,
-        with_merge_policy: bool,
+        features: ProtectionFeatures,
     ) -> Result<Self, CodecRefusal> {
+        let ProtectionFeatures {
+            checks: with_checks,
+            quorum: with_quorum,
+            queue: with_queue,
+            candidates: with_candidates,
+            paths: with_paths,
+            merge_policy: with_merge_policy,
+            authenticated_reviewers: with_auth_reviewers,
+        } = features;
         fn count(
             input: &mut Decoder<'_>,
             field: &'static str,
@@ -884,6 +991,8 @@ impl NativeProtectionEvent {
                     ApprovalSurvivalRule::ExactCandidate,
                 )
             };
+            let require_authenticated_reviewers = with_auth_reviewers
+                && input.read_bool("review_protection.require_authenticated_reviewers")?;
             branches.push(ProtectedBranch {
                 name,
                 reviewers,
@@ -894,6 +1003,7 @@ impl NativeProtectionEvent {
                 path_reviews,
                 allowed_merge_methods,
                 approval_survival,
+                require_authenticated_reviewers,
             });
         }
         let value = Self {
@@ -906,9 +1016,18 @@ impl NativeProtectionEvent {
             },
         };
         value.validate()?;
-        // Kind 30 carries merge-method/approval-survival rules; historical
-        // kinds retain their smallest canonical encoding.
-        let canonical_kind = if with_merge_policy {
+        // Kind 35 carries authenticated-reviewer requirements; kind 30 carries
+        // merge-method/approval-survival rules; historical kinds retain their
+        // smallest canonical encoding.
+        let canonical_kind = if with_auth_reviewers {
+            with_merge_policy
+                && with_paths
+                && with_candidates
+                && with_queue
+                && with_quorum
+                && with_checks
+                && value.protection.has_authenticated_reviewer_requirement()
+        } else if with_merge_policy {
             with_paths
                 && with_candidates
                 && with_queue

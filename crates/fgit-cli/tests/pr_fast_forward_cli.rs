@@ -167,6 +167,7 @@ fn real_cli_does_not_turn_trusted_local_into_a_review_bypass() {
                 reviewers: vec![actor(3)],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

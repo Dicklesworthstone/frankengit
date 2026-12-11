@@ -120,6 +120,14 @@ pub(super) enum CredentialSource {
         digest: [u8; 32],
         grant: Grant,
     },
+    /// Verified against canonical principal token records for one request.
+    CanonicalToken {
+        digest: [u8; 32],
+        grant: Grant,
+    },
+    /// Accepts only live canonical principal tokens (`fg_pat_...`) and agent
+    /// credentials (`fgagent_...`), with no static or file-based table.
+    CanonicalOnly,
     Static {
         digest: [u8; 32],
         principal: PrincipalId,
@@ -204,6 +212,21 @@ impl Scope {
         }
     }
 
+    fn parse_canonical(text: &str) -> Result<Self, CredentialFailure> {
+        match text {
+            "source-read" => Ok(Self::SourceRead),
+            "source-history-read" => Ok(Self::SourceHistoryRead),
+            "source-candidates" => Ok(Self::SourceCandidates),
+            "source-publish" => Ok(Self::SourcePublish),
+            "source-verified-read" => Ok(Self::SourceVerifiedRead),
+            "pulls-diff-read" => Ok(Self::PullsDiffRead),
+            "pulls-feedback-read" => Ok(Self::PullsFeedbackRead),
+            "source-branch-create" => Ok(Self::SourceBranchCreate),
+            "pulls-check-evidence-read" => Ok(Self::PullsCheckEvidenceRead),
+            other => Self::parse(other),
+        }
+    }
+
     const fn mask(self) -> u64 {
         1_u64 << (self as u8)
     }
@@ -280,6 +303,29 @@ impl Grant {
             agent_deadline: Some(request.deadline()),
         }
     }
+    pub(super) fn canonical_token(
+        authenticated: &crate::identity_records::AuthenticatedCanonicalToken,
+    ) -> Result<Self, CredentialFailure> {
+        let mut scopes = Scopes::default();
+        for raw_scope in &authenticated.scopes {
+            let scope = Scope::parse_canonical(raw_scope)?;
+            scopes.insert(scope);
+        }
+        let ref_write_scope = match authenticated.ref_write_scope.as_deref() {
+            Some(spec) => RefWriteScope::parse(spec)
+                .map_err(|_| CredentialFailure::InvalidFile)?
+                .map(Arc::new),
+            None => None,
+        };
+        Ok(Self {
+            principal: authenticated.principal,
+            scopes,
+            ref_write_scope,
+            authentication: AdmissionAuthentication::HttpToken,
+            agent_deadline: None,
+        })
+    }
+
     pub const fn permits(&self, service: Service) -> bool {
         match service {
             Service::UploadPack => self.scopes.contains(Scope::Read),
@@ -505,8 +551,10 @@ impl Error for CredentialFailure {}
 impl CredentialSource {
     pub fn validate(&self) -> Result<(), CredentialFailure> {
         match self {
-            Self::AgentRequest { .. } => Ok(()),
-            Self::Static { .. } => Ok(()),
+            Self::AgentRequest { .. }
+            | Self::CanonicalToken { .. }
+            | Self::CanonicalOnly
+            | Self::Static { .. } => Ok(()),
             Self::File { path, binding } => load(path, *binding).map(|_| ()),
         }
     }
@@ -564,9 +612,27 @@ impl CredentialSource {
                 Err(CredentialFailure::UnknownCredential)
             };
         }
+        if let Self::CanonicalToken { digest, grant } = self {
+            if mfa_proof.is_some() {
+                return Err(CredentialFailure::UnknownCredential);
+            }
+            let raw = extract_canonical_pat(authorization)
+                .filter(|bytes| crate::identity_records::valid_principal_token(bytes))
+                .ok_or(CredentialFailure::UnknownCredential)?;
+            return if verify_mac(digest, &sha256_digest(&raw)) {
+                Ok(grant.clone())
+            } else {
+                Err(CredentialFailure::UnknownCredential)
+            };
+        }
+        if matches!(self, Self::CanonicalOnly) {
+            return Err(CredentialFailure::UnknownCredential);
+        }
         let candidate = credential_digest(authorization)?;
         match self {
-            Self::AgentRequest { .. } => Err(CredentialFailure::UnknownCredential),
+            Self::AgentRequest { .. }
+            | Self::CanonicalToken { .. }
+            | Self::CanonicalOnly => Err(CredentialFailure::UnknownCredential),
             Self::Static { digest, principal } => {
                 if mfa_proof.is_some() || !verify_mac(digest, &candidate) {
                     return Err(CredentialFailure::UnknownCredential);
@@ -704,6 +770,42 @@ fn verify_mfa_proof_header(
 // base64 does not protect a credential on an unencrypted network.
 const MAX_BASIC_USERNAME_BYTES: usize = 256;
 const MAX_BASIC_BYTES: usize = MAX_BASIC_USERNAME_BYTES + 1 + 64;
+const MAX_CANONICAL_BASIC_BYTES: usize =
+    MAX_BASIC_USERNAME_BYTES + 1 + fgit_forge::event::principal_token::PRINCIPAL_TOKEN_LEN;
+
+/// Extracts a raw token string from either `Bearer <token>` or
+/// `Basic <base64(user:token)>` for canonical `fg_pat_` token verification.
+pub(super) fn extract_canonical_pat(authorization: Option<&str>) -> Option<Vec<u8>> {
+    let (scheme, value) = authorization.and_then(|value| value.split_once(' '))?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        if value.len() > fgit_forge::event::principal_token::PRINCIPAL_TOKEN_LEN {
+            if value.starts_with(fgit_forge::event::principal_token::PRINCIPAL_TOKEN_PREFIX) {
+                return Some(
+                    fgit_forge::event::principal_token::PRINCIPAL_TOKEN_PREFIX
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            return None;
+        }
+        return Some(value.as_bytes().to_vec());
+    }
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let mut decoded = [0_u8; MAX_CANONICAL_BASIC_BYTES];
+    let length = decode_basic_into(value.as_bytes(), &mut decoded)?;
+    let user_pass = &decoded[..length];
+    let separator = user_pass.iter().position(|byte| *byte == b':')?;
+    if separator == 0
+        || separator > MAX_BASIC_USERNAME_BYTES
+        || user_pass[..separator].iter().any(u8::is_ascii_control)
+        || std::str::from_utf8(&user_pass[..separator]).is_err()
+    {
+        return None;
+    }
+    Some(user_pass[separator + 1..].to_vec())
+}
 
 fn credential_digest(authorization: Option<&str>) -> Result<[u8; 32], CredentialFailure> {
     let (scheme, value) = authorization
@@ -748,8 +850,12 @@ fn token_digest(token: &[u8]) -> Result<[u8; 32], CredentialFailure> {
 // Reject truncated input, whitespace, URL-safe alphabets, internal/extra
 // padding and nonzero unused bits. No allocation depends on hostile input.
 fn decode_basic(input: &[u8], output: &mut [u8; MAX_BASIC_BYTES]) -> Option<usize> {
+    decode_basic_into(input, output)
+}
+
+fn decode_basic_into(input: &[u8], output: &mut [u8]) -> Option<usize> {
     if input.is_empty()
-        || input.len() > MAX_BASIC_BYTES.div_ceil(3) * 4
+        || input.len() > output.len().div_ceil(3) * 4
         || !input.len().is_multiple_of(4)
     {
         return None;

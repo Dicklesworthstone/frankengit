@@ -240,7 +240,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open LFS scrub node: {error}"))?;
     let result = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| error.to_string())
         .and_then(|()| {
             let request = fgit_cli::command_request_context(&node);

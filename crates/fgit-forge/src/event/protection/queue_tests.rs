@@ -197,6 +197,7 @@ fn mixed_queue_quorum_check_and_raw_ref_rules_keep_every_restriction() {
         require_merge_queue: false,
         allowed_merge_methods: Default::default(),
         approval_survival: Default::default(),
+        require_authenticated_reviewers: false,
     });
     settings.branches.push(ProtectedBranch {
         name: RefName::try_new(b"refs/heads/\xffqueue").unwrap(),
@@ -208,6 +209,7 @@ fn mixed_queue_quorum_check_and_raw_ref_rules_keep_every_restriction() {
         require_merge_queue: true,
         allowed_merge_methods: Default::default(),
         approval_survival: Default::default(),
+        require_authenticated_reviewers: false,
     });
     let expected = event(settings);
     assert_eq!(expected.payload.kind(), 19);

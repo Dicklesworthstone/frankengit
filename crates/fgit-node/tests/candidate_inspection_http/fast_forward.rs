@@ -75,6 +75,7 @@ fn source_candidate(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, Candi
                 reviewers: vec![REVIEWER],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

@@ -7,7 +7,7 @@ mod tests;
 use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
 use options::Operation;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -74,7 +74,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     .map_err(|error| format!("cannot open milestone node: {error}"))?;
     let result = (|| {
         let service = node
-            .bring_into_service(HeadGeneration::FIRST)
+            .bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string());
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

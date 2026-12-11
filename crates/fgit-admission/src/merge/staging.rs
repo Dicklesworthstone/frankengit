@@ -187,6 +187,9 @@ pub async fn stage_prepared<S: AsyncAuthorityStore + ?Sized>(
         crate::evidence::PolicyDecisionRecord::TimedAuthenticationActivated(body) => {
             stage(store, cx, repository, POLICY, body.as_ref()).await?;
         }
+        crate::evidence::PolicyDecisionRecord::TeamAuthenticationActivated(body) => {
+            stage(store, cx, repository, POLICY, body.as_ref()).await?;
+        }
     }
     stage(
         store,

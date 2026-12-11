@@ -333,6 +333,7 @@ fn source_publication_reloads_inflight_revocation_and_preserves_normal_protectio
                     path_reviews: Vec::new(),
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
                 ref_policy: None,
             },

@@ -279,6 +279,7 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
     let mut quorums = BTreeMap::<RefName, u16>::new();
     let mut merge_methods = BTreeMap::<RefName, AllowedMergeMethods>::new();
     let mut approval_survivals = BTreeMap::<RefName, ApprovalSurvivalRule>::new();
+    let mut authenticated_reviewers = BTreeSet::<RefName>::new();
     let mut branches = BTreeMap::<
         RefName,
         (
@@ -454,6 +455,15 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
                     return Err(ApiError::too_large());
                 }
             }
+            "require_authenticated_reviewers" => {
+                let name = reference(&value)?;
+                if !authenticated_reviewers.insert(name) {
+                    return Err(ApiError::bad("duplicate_authenticated_reviewers_requirement"));
+                }
+                if authenticated_reviewers.len() > MAX_PROTECTED_BRANCHES {
+                    return Err(ApiError::too_large());
+                }
+            }
             "ref_policy_source" => {
                 let snapshot =
                     compile_ref_policy(&value).map_err(|_| ApiError::bad("invalid_ref_policy"))?;
@@ -503,6 +513,12 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
     {
         return Err(ApiError::bad("approval_survival_without_branch"));
     }
+    if authenticated_reviewers
+        .iter()
+        .any(|name| !branches.contains_key(name))
+    {
+        return Err(ApiError::bad("authenticated_reviewers_without_branch"));
+    }
     let protection = ReviewProtection {
         ref_policy,
         administrators: administrators.into_iter().collect(),
@@ -537,6 +553,7 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
                             .get(&name)
                             .copied()
                             .unwrap_or(ApprovalSurvivalRule::ExactCandidate),
+                        require_authenticated_reviewers: authenticated_reviewers.contains(&name),
                         name,
                         reviewers: reviewers.into_iter().collect(),
                     }
@@ -724,8 +741,13 @@ fn policy_json(protection: &ReviewProtection) -> Result<String, ApiError> {
                         quote(branch.approval_survival.token())
                     )
                 };
+                let extra_auth_reviewers = if branch.require_authenticated_reviewers {
+                    ",\"require_authenticated_reviewers\":true"
+                } else {
+                    ""
+                };
                 format!(
-                "{{\"reference_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}}}",
+                "{{\"reference_hex\":{},\"required_reviewers\":[{}],\"required_approvals\":{},\"require_merge_queue\":{},\"required_checks\":[{}],\"required_candidate_checks\":[{}],\"path_reviews\":[{}]{extra_methods}{extra_survival}{extra_auth_reviewers}}}",
                 quote(&hex(branch.name.as_bytes())),
                 branch
                     .reviewers

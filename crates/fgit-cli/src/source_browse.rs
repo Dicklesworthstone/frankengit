@@ -7,7 +7,7 @@ use fgit_forge::source_browse::{
     SourceBrowseAction, SourceBrowseContent, SourceBrowseQuery, SourceBrowseReport,
 };
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{HeadGeneration, RepositoryAuthorityHeadId};
+use fgit_types::{RepositoryAuthorityHeadId};
 use options::Options;
 use std::io::Write;
 use std::path::PathBuf;
@@ -84,7 +84,7 @@ pub fn run(args: &[String], file: bool) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open source node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()
@@ -184,7 +184,7 @@ fn export_file(options: &Options, destination: &std::path::Path) -> Result<u8, S
     )
     .map_err(|error| format!("cannot open source node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         collect_file(options, |query| {

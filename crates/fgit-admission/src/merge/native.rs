@@ -32,6 +32,7 @@ pub use blocking::{
     admit_workspace_sealed_native_merge,
 };
 pub mod delivery;
+pub mod deploy_keys;
 pub mod discussions;
 pub mod dispatch;
 mod event_history;
@@ -45,10 +46,12 @@ mod metadata_read_tests;
 pub mod milestones;
 pub mod notifications;
 pub mod objects;
+pub mod organisations;
 pub mod plane_channel;
 mod policy_configuration;
 pub mod policy_preparation;
 pub mod prepare;
+pub mod principal_tokens;
 pub mod progress;
 pub mod protection;
 pub mod pull_request;
@@ -56,6 +59,7 @@ pub mod queue;
 pub mod releases;
 pub mod settlement;
 pub(crate) mod storage;
+pub mod teams;
 pub mod workflow_checks;
 pub use storage::{legacy_genesis_root, load_forge_positions};
 mod workspace;

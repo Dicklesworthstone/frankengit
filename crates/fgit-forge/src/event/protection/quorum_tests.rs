@@ -66,6 +66,7 @@ fn quorum_is_a_required_new_kind_and_mixed_rules_keep_all_counts_and_checks() {
         required_checks: Vec::new(),
         allowed_merge_methods: Default::default(),
         approval_survival: Default::default(),
+        require_authenticated_reviewers: false,
     });
     settings.branches.push(ProtectedBranch {
         required_candidate_checks: Vec::new(),
@@ -77,6 +78,7 @@ fn quorum_is_a_required_new_kind_and_mixed_rules_keep_all_counts_and_checks() {
         required_checks: vec![required_check()],
         allowed_merge_methods: Default::default(),
         approval_survival: Default::default(),
+        require_authenticated_reviewers: false,
     });
     for expected in [event(settings), event(quorum_policy())] {
         assert_eq!(expected.payload.kind(), 14);

@@ -59,9 +59,9 @@ pub use federation::{
 };
 
 pub use aggregate::{
-    AggregateHead, AggregateId, AggregateVersion, AttachmentNumber, DiscussionNumber,
-    ExpectedVersion, IssueNumber, MilestoneNumber, OrganisationNumber, PullRequestNumber,
-    QueueNumber, ReleaseNumber, TeamNumber,
+    AggregateHead, AggregateId, AggregateVersion, AttachmentNumber, DeployKeyNumber,
+    DiscussionNumber, ExpectedVersion, IssueNumber, MilestoneNumber, OrganisationNumber,
+    PrincipalTokenNumber, PullRequestNumber, QueueNumber, ReleaseNumber, TeamNumber,
 };
 pub use merge_queue::{
     BatchLandingPackage, BatchStatus, MergeQueueSnapshot, QueueAction, QueueBatchEntry,

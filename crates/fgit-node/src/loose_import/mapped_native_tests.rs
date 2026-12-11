@@ -330,6 +330,7 @@ fn current_hidden_and_review_protection_apply_to_mapped_destinations_atomically(
                             path_reviews: Vec::new(),
                             allowed_merge_methods: Default::default(),
                             approval_survival: Default::default(),
+                            require_authenticated_reviewers: false,
                         }],
                     },
                 };

@@ -57,6 +57,7 @@ fn protect(f: &mut Fixture) {
                 reviewers: vec![actor(2)],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

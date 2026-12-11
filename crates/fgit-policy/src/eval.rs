@@ -237,6 +237,7 @@ pub fn evaluate(
             principal_kind: Some(input.principal().kind()),
             actor_id: &actor_id,
             actor_snapshot: Some(&actor_snapshot),
+            actor_teams: None,
             evaluated_at: None,
         },
     ))
@@ -258,6 +259,7 @@ pub(crate) fn evaluate_authenticated_reference(
             principal_kind: None,
             actor_id: &actor_id,
             actor_snapshot: None,
+            actor_teams: None,
             evaluated_at: None,
         },
     )
@@ -279,7 +281,30 @@ pub(crate) fn evaluate_timed_authenticated_reference(
             principal_kind: None,
             actor_id: &actor_id,
             actor_snapshot: None,
+            actor_teams: None,
             evaluated_at: Some(input.evaluated_at()),
+        },
+    )
+}
+
+/// Called only after the team-membership profile has verified that every
+/// predicate stays within ref facts, actor ID, authentication, and `actor.teams`.
+pub(crate) fn evaluate_team_authenticated_reference(
+    snapshot: &PolicySnapshot,
+    input: &crate::reference_profile::TeamAuthenticatedReferenceInput,
+) -> PolicyEvaluation {
+    let actor_id = input.principal().to_string();
+    evaluate_facts(
+        snapshot,
+        input.updates(),
+        EvalSubjectFacts {
+            input: None,
+            authentication: input.authentication(),
+            principal_kind: None,
+            actor_id: &actor_id,
+            actor_snapshot: None,
+            actor_teams: Some(input.teams()),
+            evaluated_at: None,
         },
     )
 }
@@ -299,6 +324,7 @@ pub(crate) fn evaluate_agent_reference(
             principal_kind: Some(PrincipalKind::Agent),
             actor_id: &actor_id,
             actor_snapshot: None,
+            actor_teams: None,
             evaluated_at: None,
         },
     )
@@ -310,6 +336,7 @@ struct EvalSubjectFacts<'a> {
     principal_kind: Option<PrincipalKind>,
     actor_id: &'a str,
     actor_snapshot: Option<&'a str>,
+    actor_teams: Option<&'a std::collections::BTreeSet<crate::LabelName>>,
     evaluated_at: Option<PolicyInstant>,
 }
 
@@ -331,6 +358,7 @@ fn evaluate_facts(
             subject: update,
             actor_id: subject_facts.actor_id,
             actor_snapshot: subject_facts.actor_snapshot,
+            actor_teams: subject_facts.actor_teams,
             evaluated_at: subject_facts.evaluated_at,
         };
         let outcome = decide_subject(index, &facts);
@@ -441,6 +469,7 @@ struct Facts<'a> {
     subject: &'a RefUpdateFact,
     actor_id: &'a str,
     actor_snapshot: Option<&'a str>,
+    actor_teams: Option<&'a std::collections::BTreeSet<crate::LabelName>>,
     evaluated_at: Option<PolicyInstant>,
 }
 
@@ -589,8 +618,11 @@ fn holds(predicate: &Predicate, facts: &Facts<'_>) -> bool {
         }
         Predicate::LabelContains { selector, label } => match selector {
             Selector::ActorTeams => facts
-                .input
-                .is_some_and(|input| input.principal().teams().contains(label)),
+                .actor_teams
+                .is_some_and(|teams| teams.contains(label))
+                || facts
+                    .input
+                    .is_some_and(|input| input.principal().teams().contains(label)),
             Selector::ActorCapabilities => facts
                 .input
                 .is_some_and(|input| input.principal().capabilities().contains(label)),

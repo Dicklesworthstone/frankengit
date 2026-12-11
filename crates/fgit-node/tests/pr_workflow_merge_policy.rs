@@ -451,6 +451,7 @@ fn allowed_merge_methods_forbids_disallowed_strategies_and_admits_permitted_twin
                     )
                     .unwrap(),
                     approval_survival: ApprovalSurvivalRule::ExactCandidate,
+                    require_authenticated_reviewers: false,
                 },
                 b"protect-merge-only",
             );
@@ -615,6 +616,7 @@ fn allowed_merge_methods_forbids_disallowed_strategies_and_admits_permitted_twin
                     )
                     .unwrap(),
                     approval_survival: ApprovalSurvivalRule::ExactCandidate,
+                    require_authenticated_reviewers: false,
                 },
                 b"protect-ff-only",
             );
@@ -864,6 +866,7 @@ fn unchanged_diff_approval_survival_admits_disjoint_moves_and_refuses_changed_di
                     path_reviews: Vec::new(),
                     allowed_merge_methods: AllowedMergeMethods::ALL,
                     approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+                    require_authenticated_reviewers: false,
                 },
                 b"protect-survival",
             );
@@ -1143,6 +1146,7 @@ fn unchanged_diff_approval_survival_admits_disjoint_moves_and_refuses_changed_di
                     path_reviews: Vec::new(),
                     allowed_merge_methods: AllowedMergeMethods::ALL,
                     approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+                    require_authenticated_reviewers: false,
                 },
                 b"bump-policy-epoch",
             );
@@ -1251,6 +1255,7 @@ fn unchanged_diff_approval_survival_admits_disjoint_moves_and_refuses_changed_di
                     path_reviews: Vec::new(),
                     allowed_merge_methods: AllowedMergeMethods::ALL,
                     approval_survival: ApprovalSurvivalRule::ExactCandidate,
+                    require_authenticated_reviewers: false,
                 },
                 b"protect-exact",
             );
@@ -1478,6 +1483,7 @@ fn unchanged_diff_blocks_history_smuggling_on_fast_forward_and_merge_commit_whil
                 path_reviews: Vec::new(),
                 allowed_merge_methods: AllowedMergeMethods::ALL,
                 approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+                require_authenticated_reviewers: false,
             },
             b"protect-smuggle",
         );
@@ -1843,6 +1849,7 @@ fn unchanged_diff_stale_reviewer_cannot_block_exact_candidate_quorum() {
                 path_reviews: Vec::new(),
                 allowed_merge_methods: AllowedMergeMethods::ALL,
                 approval_survival: ApprovalSurvivalRule::UnchangedDiff,
+                require_authenticated_reviewers: false,
             },
             b"protect-quorum",
         );

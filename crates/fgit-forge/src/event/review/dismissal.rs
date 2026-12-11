@@ -27,6 +27,15 @@ impl DismissReviewCommand {
         actor: PrincipalId,
         format: GitHashAlgorithm,
     ) -> Result<ForgeEvent, RefusalCode> {
+        self.proposed_event_with_authentication(actor, format, None)
+    }
+
+    pub fn proposed_event_with_authentication(
+        &self,
+        actor: PrincipalId,
+        format: GitHashAlgorithm,
+        authentication: Option<super::ReviewAuthentication>,
+    ) -> Result<ForgeEvent, RefusalCode> {
         self.subject
             .validate()
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
@@ -55,6 +64,7 @@ impl DismissReviewCommand {
             },
             candidate: self.candidate,
             reason: self.reason.clone(),
+            authentication,
         };
         event.validate().map_err(|_| RefusalCode::EvidenceInvalid)?;
         Ok(ForgeEvent {

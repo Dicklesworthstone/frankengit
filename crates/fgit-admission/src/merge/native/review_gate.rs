@@ -16,7 +16,7 @@ use fgit_authority::{
 use fgit_chronicle::PublicationBasis;
 use fgit_forge::event::protection::ApprovalSurvivalRule;
 use fgit_forge::event::review::{
-    CandidateBinding, NativeReviewEvent, ReviewDecision, ReviewSubject,
+    CandidateBinding, NativeReviewEvent, ReviewAuthentication, ReviewDecision, ReviewSubject,
 };
 use fgit_forge::{AggregateId, ExpectedVersion, ForgeEventPayload};
 use fgit_reference::intent::TransactionRequest;
@@ -25,6 +25,23 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 pub const MAX_REQUIRED_REVIEWERS: usize = 32;
+
+/// Branch-policy options governing which approvals satisfy the review gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReviewGateOptions {
+    pub approval_survival: ApprovalSurvivalRule,
+    pub require_authenticated_reviewers: bool,
+}
+
+impl ReviewGateOptions {
+    #[must_use]
+    pub const fn exact_candidate(require_authenticated_reviewers: bool) -> Self {
+        Self {
+            approval_survival: ApprovalSurvivalRule::ExactCandidate,
+            require_authenticated_reviewers,
+        }
+    }
+}
 
 /// Every named reviewer must currently approve the exact candidate. Names are
 /// sorted once; duplicates, empty sets, submitter/opener/declared-agent votes
@@ -333,7 +350,7 @@ where
         submitter,
         required,
         required.reviewers.len() as u16,
-        ApprovalSurvivalRule::ExactCandidate,
+        ReviewGateOptions::exact_candidate(false),
         None,
         cancelled,
     )
@@ -358,7 +375,7 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    verify_quorum_with_survival_at(
+    verify_quorum_with_policy_at(
         store,
         cx,
         basis,
@@ -367,17 +384,18 @@ where
         policy_epoch,
         reviewers,
         required_approvals,
-        ApprovalSurvivalRule::ExactCandidate,
+        ReviewGateOptions::exact_candidate(false),
         None,
         cancelled,
     )
     .await
 }
 
-/// Enforce the threshold and approval-survival rule selected by the current
-/// canonical branch policy. Under `ExactCandidate`, `surviving_approvals` is
-/// ignored and only exact current-candidate approvals satisfy the gate.
-pub(crate) async fn verify_quorum_with_survival_at<S, C>(
+/// Enforce the threshold, approval-survival rule, and reviewer-authentication
+/// requirement selected by the current canonical branch policy. Under
+/// `ExactCandidate`, `surviving_approvals` is ignored and only exact
+/// current-candidate approvals satisfy the gate.
+pub(crate) async fn verify_quorum_with_policy_at<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
@@ -386,7 +404,7 @@ pub(crate) async fn verify_quorum_with_survival_at<S, C>(
     policy_epoch: PolicyEpoch,
     reviewers: &[PrincipalId],
     required_approvals: u16,
-    approval_survival: ApprovalSurvivalRule,
+    options: ReviewGateOptions,
     surviving_approvals: Option<
         &super::super::super::protection::approval_survival::VerifiedApprovalDiffs,
     >,
@@ -409,7 +427,7 @@ where
         submitter,
         &required,
         required_approvals,
-        approval_survival,
+        options,
         surviving_approvals,
         cancelled,
     )
@@ -424,7 +442,7 @@ async fn verify_required_at<S, C>(
     submitter: PrincipalId,
     required: &ReviewRequirements,
     required_approvals: u16,
-    approval_survival: ApprovalSurvivalRule,
+    options: ReviewGateOptions,
     surviving_approvals: Option<
         &super::super::super::protection::approval_survival::VerifiedApprovalDiffs,
     >,
@@ -451,7 +469,7 @@ where
     {
         return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale));
     }
-    let surviving_witness = match approval_survival {
+    let surviving_witness = match options.approval_survival {
         ApprovalSurvivalRule::ExactCandidate => None,
         ApprovalSurvivalRule::UnchangedDiff => surviving_approvals,
     };
@@ -571,14 +589,22 @@ where
             return Err(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid));
         };
         if unanimous {
-            verify_vote_with_survival(&review, *reviewer, &subject, candidate, surviving_witness)
-                .map_err(ProjectionFailure::Refuse)?;
+            verify_vote_with_survival(
+                &review,
+                *reviewer,
+                &subject,
+                candidate,
+                surviving_witness,
+                options.require_authenticated_reviewers,
+            )
+            .map_err(ProjectionFailure::Refuse)?;
         } else if quorum_vote_with_survival(
             &review,
             *reviewer,
             &subject,
             candidate,
             surviving_witness,
+            options.require_authenticated_reviewers,
         )
         .map_err(ProjectionFailure::Unavailable)?
         {
@@ -593,6 +619,16 @@ where
         ));
     }
     Ok(())
+}
+
+fn review_meets_auth_requirement(
+    review: &NativeReviewEvent,
+    require_authenticated_reviewers: bool,
+) -> bool {
+    !require_authenticated_reviewers
+        || review
+            .authentication
+            .is_some_and(ReviewAuthentication::is_non_operator_authenticated)
 }
 
 fn matches_surviving_approval(
@@ -622,12 +658,16 @@ fn quorum_vote_with_survival(
     subject: &ReviewSubject,
     candidate: CandidateBinding,
     surviving: Option<&super::super::super::protection::approval_survival::VerifiedApprovalDiffs>,
+    require_authenticated_reviewers: bool,
 ) -> Result<bool, RefusalCode> {
     review
         .validate()
         .map_err(|_| RefusalCode::EvidenceInvalid)?;
     if review.reviewer != reviewer {
         return Err(RefusalCode::EvidenceInvalid);
+    }
+    if !review_meets_auth_requirement(review, require_authenticated_reviewers) {
+        return Ok(false);
     }
     Ok((&review.subject == subject
         && review.candidate == Some(candidate)
@@ -641,6 +681,7 @@ fn verify_vote_with_survival(
     subject: &ReviewSubject,
     candidate: CandidateBinding,
     surviving: Option<&super::super::super::protection::approval_survival::VerifiedApprovalDiffs>,
+    require_authenticated_reviewers: bool,
 ) -> Result<(), RefusalCode> {
     review
         .validate()
@@ -649,14 +690,21 @@ fn verify_vote_with_survival(
         return Err(RefusalCode::EvidenceStale);
     }
     if &review.subject == subject && review.candidate == Some(candidate) {
-        return if review.decision == ReviewDecision::Approve {
+        if review.decision != ReviewDecision::Approve {
+            return Err(RefusalCode::ProtectedRefTransitionDenied);
+        }
+        return if review_meets_auth_requirement(review, require_authenticated_reviewers) {
             Ok(())
         } else {
             Err(RefusalCode::ProtectedRefTransitionDenied)
         };
     }
     if matches_surviving_approval(review, reviewer, subject, surviving) {
-        return Ok(());
+        return if review_meets_auth_requirement(review, require_authenticated_reviewers) {
+            Ok(())
+        } else {
+            Err(RefusalCode::ProtectedRefTransitionDenied)
+        };
     }
     Err(RefusalCode::EvidenceStale)
 }
@@ -668,7 +716,7 @@ fn verify_vote(
     subject: &ReviewSubject,
     candidate: CandidateBinding,
 ) -> Result<(), RefusalCode> {
-    verify_vote_with_survival(review, reviewer, subject, candidate, None)
+    verify_vote_with_survival(review, reviewer, subject, candidate, None, false)
 }
 
 #[cfg(test)]
@@ -718,6 +766,7 @@ mod tests {
             decision: ReviewDecision::Approve,
             candidate: Some(binding),
             reason: String::new(),
+            authentication: None,
         };
         (
             context,
@@ -794,6 +843,73 @@ mod tests {
             assert!(
                 verify_vote(&wrong, valid.reviewer, &valid.subject, candidate).is_err(),
                 "field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn authenticated_reviewer_requirement_refuses_operator_asserted_and_admits_authenticated_votes()
+    {
+        let (_, _, _, base) = fixture();
+        let candidate = base.candidate.unwrap();
+        for rejected in [
+            None,
+            Some(ReviewAuthentication::OperatorAssertion),
+            Some(ReviewAuthentication::AgentCredential),
+        ] {
+            let mut review = base.clone();
+            review.authentication = rejected;
+            assert_eq!(
+                verify_vote_with_survival(
+                    &review,
+                    review.reviewer,
+                    &review.subject,
+                    candidate,
+                    None,
+                    true,
+                ),
+                Err(RefusalCode::ProtectedRefTransitionDenied),
+                "auth={rejected:?} should be refused in unanimous mode"
+            );
+            assert_eq!(
+                quorum_vote_with_survival(
+                    &review,
+                    review.reviewer,
+                    &review.subject,
+                    candidate,
+                    None,
+                    true,
+                ),
+                Ok(false),
+                "auth={rejected:?} should not count in quorum mode"
+            );
+        }
+        for admitted in [
+            ReviewAuthentication::HttpToken,
+            ReviewAuthentication::SshDeployKey,
+            ReviewAuthentication::HttpMultiFactor,
+        ] {
+            let mut review = base.clone();
+            review.authentication = Some(admitted);
+            verify_vote_with_survival(
+                &review,
+                review.reviewer,
+                &review.subject,
+                candidate,
+                None,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                quorum_vote_with_survival(
+                    &review,
+                    review.reviewer,
+                    &review.subject,
+                    candidate,
+                    None,
+                    true,
+                ),
+                Ok(true),
             );
         }
     }

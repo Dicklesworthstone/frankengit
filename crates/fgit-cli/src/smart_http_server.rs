@@ -32,7 +32,7 @@ mod workflow;
 mod token_file_tests;
 
 const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository-id> <loopback-or-trusted-proxy-address>
-  --trusted-local (--token-file <path> --principal <id> | --credentials-file <path>)
+  --trusted-local (--token-file <path> --principal <id> | --credentials-file <path> | --canonical-credentials)
   [--trusted-proxy-profile <private-file>]
   [--allow-receive] [--allow-issues] [--allow-discussions] [--allow-outcomes] [--allow-pulls] [--allow-source]
   [--allow-protection] [--enable-default-branch-admin] [--allow-queues] [--allow-queue-landings]
@@ -416,6 +416,7 @@ enum CredentialInput {
         principal: PrincipalId,
     },
     Reloadable(PathBuf),
+    CanonicalOnly,
     HeaderOnly,
 }
 struct Options {
@@ -506,6 +507,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 | "--enable-default-branch-admin"
                 | "--allow-queues"
                 | "--allow-queue-landings"
+                | "--canonical-credentials"
                 | "--print-credentials-header"
                 | "--continuous"
                 | "--workflow-trusted-local"
@@ -690,6 +692,17 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             );
         }
         CredentialInput::HeaderOnly
+    } else if flags.contains_key("--canonical-credentials") {
+        if flags.contains_key("--credentials-file")
+            || flags.contains_key("--token-file")
+            || flags.contains_key("--principal")
+        {
+            return Err(
+                "--canonical-credentials cannot be combined with --credentials-file, --token-file or --principal"
+                    .into(),
+            );
+        }
+        CredentialInput::CanonicalOnly
     } else if let Some(path) = flags.get("--credentials-file") {
         if flags.contains_key("--token-file") || flags.contains_key("--principal") {
             return Err(
@@ -701,7 +714,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         let token_file = PathBuf::from(
             *flags
                 .get("--token-file")
-                .ok_or("supply --credentials-file or --token-file with --principal")?,
+                .ok_or("supply --canonical-credentials, --credentials-file, or --token-file with --principal")?,
         );
         let principal = PrincipalId::from_hex(
             flags
@@ -725,16 +738,26 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let allow_queues = flags.contains_key("--allow-queues");
     let allow_queue_landings = flags.contains_key("--allow-queue-landings");
     if flags.contains_key("--lfs-root") {
-        if !matches!(&credentials, CredentialInput::Reloadable(_)) {
-            return Err("Git LFS requires explicit scopes in --credentials-file".into());
+        if !matches!(
+            &credentials,
+            CredentialInput::Reloadable(_) | CredentialInput::CanonicalOnly
+        ) {
+            return Err(
+                "Git LFS requires explicit scopes in --credentials-file or --canonical-credentials"
+                    .into(),
+            );
         }
         #[cfg(not(unix))]
         return Err("the Git LFS artifact-fabric backend requires Unix".into());
     }
     if let Some(root) = flags.get("--artifact-root") {
-        if !matches!(&credentials, CredentialInput::Reloadable(_)) {
+        if !matches!(
+            &credentials,
+            CredentialInput::Reloadable(_) | CredentialInput::CanonicalOnly
+        ) {
             return Err(
-                "workflow artifacts require explicit artifact-read in --credentials-file".into(),
+                "workflow artifacts require explicit artifact-read in --credentials-file or --canonical-credentials"
+                    .into(),
             );
         }
         if root.len() > 4096 || !Path::new(root).is_absolute() {
@@ -752,10 +775,13 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         || default_branch_admin
         || allow_queues
         || allow_queue_landings)
-        && !matches!(&credentials, CredentialInput::Reloadable(_))
+        && !matches!(
+            &credentials,
+            CredentialInput::Reloadable(_) | CredentialInput::CanonicalOnly
+        )
     {
         return Err(
-            "issue/discussion/PR/source/protection/default-branch/queue/outcome endpoints require explicit scopes in --credentials-file"
+            "issue/discussion/PR/source/protection/default-branch/queue/outcome endpoints require explicit scopes in --credentials-file or --canonical-credentials"
                 .into(),
         );
     }
@@ -1163,6 +1189,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
         let url = format!("http://{address}{route}");
         let mode = match &options.credentials {
             CredentialInput::Reloadable(_) => "reloadable",
+            CredentialInput::CanonicalOnly => "canonical",
             _ => "static",
         };
         let control = stop.as_ref().map(stop_file::StopControl::new);
@@ -1282,6 +1309,18 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     options.allow_source,
                     &should_stop,
                 ),
+                CredentialInput::CanonicalOnly => {
+                    node.serve_repository_http_with_canonical_credentials_until_stopped(
+                        &listener,
+                        options.limits.max_in_flight(),
+                        options.allow_receive,
+                        options.allow_issues,
+                        options.allow_outcomes,
+                        options.allow_pulls,
+                        options.allow_source,
+                        &should_stop,
+                    )
+                }
                 CredentialInput::HeaderOnly => {
                     return Err("header-only operation cannot serve".into());
                 }
@@ -1326,6 +1365,17 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     options.allow_receive,
                     options.allow_issues,
                     options.allow_outcomes,
+                    options.idle_timeout,
+                ),
+            CredentialInput::CanonicalOnly => node
+                .serve_repository_http_with_canonical_credentials_bounded(
+                    &listener,
+                    options.limits,
+                    options.allow_receive,
+                    options.allow_issues,
+                    options.allow_outcomes,
+                    options.allow_pulls,
+                    options.allow_source,
                     options.idle_timeout,
                 ),
             CredentialInput::HeaderOnly => return Err("header-only operation cannot serve".into()),

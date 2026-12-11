@@ -2,7 +2,7 @@
 //! output publisher and real node adapter. They never call merge admission.
 
 use super::{
-    HeadGeneration, NodeConfig, OneNode, Options, PreparationLimits, hex, parse,
+    NodeConfig, OneNode, Options, PreparationLimits, hex, parse,
     publish_new_bundle, quote, render_conflict, render_entry, require_absent, set_once,
 };
 use crate::publication_support::parse_oid;
@@ -57,7 +57,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

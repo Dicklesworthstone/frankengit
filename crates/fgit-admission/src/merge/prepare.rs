@@ -103,6 +103,18 @@ pub fn prepare_event(
         ForgeEventPayload::AgentCredentialChangedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::AgentCredential(_))
         }
+        ForgeEventPayload::PrincipalTokenChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::PrincipalToken(_))
+        }
+        ForgeEventPayload::DeployKeyChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::DeployKey(_))
+        }
+        ForgeEventPayload::OrganisationChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::Organisation(_))
+        }
+        ForgeEventPayload::TeamChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::Team(_))
+        }
         ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::PlaneChannelKey(_))
         }
@@ -212,6 +224,80 @@ pub fn prepare_event(
             super::native::agent_credentials::verify_event_seal(context, event, attempt)?;
             (
                 ForgeEventKind::AgentCredentialChanged { credential: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::PrincipalTokenChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::principal_tokens::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::PrincipalTokenChanged { token: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::DeployKeyChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::deploy_keys::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::DeployKeyChanged { deploy_key: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::OrganisationChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::organisations::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::OrganisationChanged {
+                    organisation: entity,
+                },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::TeamChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::teams::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::TeamChanged { team: entity },
                 Vec::new(),
                 None,
             )

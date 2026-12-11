@@ -5,7 +5,7 @@ use fgit_forge::pull_request_search::{
     CompiledPullRequestQuery, MAX_SCAN, PullRequestQuery, PullRequestState, SearchRequest,
 };
 use fgit_node::{NodeConfig, OneNode, PullRequestSearchPage};
-use fgit_types::{HeadGeneration, PrincipalId};
+use fgit_types::{PrincipalId};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -159,7 +159,7 @@ pub(super) fn run(arguments: &[String], writer: &mut impl Write) -> Result<u8, S
     )
     .map_err(|error| format!("cannot open PR search node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let context = fgit_cli::command_request_context(&node);
         let page = node

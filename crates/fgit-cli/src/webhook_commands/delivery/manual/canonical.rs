@@ -8,7 +8,7 @@ use fgit_node::webhook::{
     ProbeVerdict, ReplayIntent,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{HeadGeneration, RefusalCode};
+use fgit_types::{RefusalCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct Transport<'a, S> {
@@ -133,7 +133,7 @@ pub(super) fn execute(
     .map_err(|e| e.to_string())?;
     let mut fence = None;
     let operation: Result<(u8, String), String> = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         fence = Some(dispatcher::acquire_replay_fence(
             &route,

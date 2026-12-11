@@ -8,11 +8,14 @@
 
 use crate::program::{MAX_SET_ELEMENTS, MAX_TEXT_LITERAL_LEN, Predicate, Selector};
 use crate::{
-    AuthenticationStrength, PolicyEvaluation, PolicyInputRefusal, PolicyInstant, PolicySnapshot,
-    RefUpdateFact, RefUpdateKind,
+    AuthenticationStrength, LabelName, PolicyEvaluation, PolicyInputRefusal, PolicyInstant,
+    PolicySnapshot, RefUpdateFact, RefUpdateKind,
 };
 use fgit_types::PrincipalId;
 use std::collections::BTreeSet;
+
+/// Maximum canonical team labels supplied to one `ReferenceTeamMembershipV1` evaluation.
+pub const MAX_TEAM_LABELS: usize = 64;
 
 /// The sole declared aggregate admitted by [`ReferencePolicyProfile::ReferenceTimeWindowV1`]:
 /// whole Unix seconds pinned once from the host clock at the deciding attempt and
@@ -39,6 +42,7 @@ pub enum ReferencePolicyProfile {
     ReferenceAuthenticationV1,
     ReferencePrincipalKindV1,
     ReferenceTimeWindowV1,
+    ReferenceTeamMembershipV1,
 }
 impl ReferencePolicyProfile {
     #[must_use]
@@ -49,6 +53,7 @@ impl ReferencePolicyProfile {
             Self::ReferenceAuthenticationV1 => "reference_authentication_v1",
             Self::ReferencePrincipalKindV1 => "reference_principal_kind_v1",
             Self::ReferenceTimeWindowV1 => "reference_time_window_v1",
+            Self::ReferenceTeamMembershipV1 => "reference_team_membership_v1",
         }
     }
 }
@@ -65,6 +70,7 @@ pub fn classify(
         ReferencePolicyProfile::ReferenceAuthenticationV1,
         ReferencePolicyProfile::ReferencePrincipalKindV1,
         ReferencePolicyProfile::ReferenceTimeWindowV1,
+        ReferencePolicyProfile::ReferenceTeamMembershipV1,
     ] {
         match validate_for(profile, snapshot) {
             Ok(_) => return Ok(profile),
@@ -265,6 +271,74 @@ pub fn evaluate_timed_authenticated(
     ))
 }
 
+/// Facts for the team-membership authentication profile: authenticated principal,
+/// credential strength, canonical team membership labels observed at the deciding
+/// `PublicationBasis`, and structural ref updates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TeamAuthenticatedReferenceInput {
+    authenticated: AuthenticatedReferenceInput,
+    teams: BTreeSet<LabelName>,
+}
+
+impl TeamAuthenticatedReferenceInput {
+    pub fn try_new(
+        principal: PrincipalId,
+        authentication: AuthenticationStrength,
+        teams: BTreeSet<LabelName>,
+        updates: Vec<RefUpdateFact>,
+    ) -> Result<Self, PolicyInputRefusal> {
+        if teams.len() > MAX_TEAM_LABELS {
+            return Err(PolicyInputRefusal::CountExceeded {
+                field: "actor_teams",
+                observed: teams.len(),
+                limit: MAX_TEAM_LABELS,
+            });
+        }
+        let authenticated =
+            AuthenticatedReferenceInput::try_new(principal, authentication, updates)?;
+        Ok(Self {
+            authenticated,
+            teams,
+        })
+    }
+
+    #[must_use]
+    pub const fn principal(&self) -> PrincipalId {
+        self.authenticated.principal()
+    }
+
+    #[must_use]
+    pub const fn authentication(&self) -> AuthenticationStrength {
+        self.authenticated.authentication()
+    }
+
+    #[must_use]
+    pub const fn teams(&self) -> &BTreeSet<LabelName> {
+        &self.teams
+    }
+
+    #[must_use]
+    pub fn updates(&self) -> &[RefUpdateFact] {
+        self.authenticated.updates()
+    }
+}
+
+/// Evaluate the separately versioned team-membership profile against canonical
+/// `actor.teams` labels established by admission at the deciding basis.
+pub fn evaluate_team_authenticated(
+    snapshot: &PolicySnapshot,
+    input: &TeamAuthenticatedReferenceInput,
+) -> Result<PolicyEvaluation, ReferencePolicyRefusal> {
+    validate_evaluation_for(
+        ReferencePolicyProfile::ReferenceTeamMembershipV1,
+        snapshot,
+        input.updates().iter().map(RefUpdateFact::name),
+    )?;
+    Ok(crate::eval::evaluate_team_authenticated_reference(
+        snapshot, input,
+    ))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReferencePolicyRefusal {
     UnsupportedFacts,
@@ -429,9 +503,16 @@ fn inspect(
                 ReferencePolicyProfile::ReferenceAuthenticationV1
                     | ReferencePolicyProfile::ReferencePrincipalKindV1
                     | ReferencePolicyProfile::ReferenceTimeWindowV1
+                    | ReferencePolicyProfile::ReferenceTeamMembershipV1
             ) =>
         {
             Ok(())
+        }
+        Predicate::LabelContains {
+            selector: Selector::ActorTeams,
+            label,
+        } if profile == ReferencePolicyProfile::ReferenceTeamMembershipV1 => {
+            reserve_bytes(bytes, label.as_bytes().len())
         }
         Predicate::AggregateCompare { name, .. }
             if profile == ReferencePolicyProfile::ReferenceTimeWindowV1
@@ -465,6 +546,7 @@ const fn text_selector(profile: ReferencePolicyProfile, selector: Selector) -> b
                 | ReferencePolicyProfile::ReferenceAuthenticationV1
                 | ReferencePolicyProfile::ReferencePrincipalKindV1
                 | ReferencePolicyProfile::ReferenceTimeWindowV1
+                | ReferencePolicyProfile::ReferenceTeamMembershipV1
         ) && matches!(selector, Selector::ActorId))
 }
 

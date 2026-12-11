@@ -33,7 +33,7 @@ use fgit_node::{
     RepositoryResolutionInput,
 };
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
-use fgit_types::numeric::{CodecVersion, DecisionSequence, HeadGeneration, RepositorySequence};
+use fgit_types::numeric::{CodecVersion, DecisionSequence, RepositorySequence};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefusalCode,
     RepositoryAuthorityHeadId, RepositoryCapsuleId, RepositoryCommitId, RepositoryId,
@@ -536,6 +536,28 @@ pub enum AtReport {
         /// Count of changed pull requests.
         pr_changes_count: usize,
     },
+    /// Canonical organisations materialized at the selected snapshot position.
+    Organisations {
+        /// Formatted target position.
+        position: String,
+        /// Materialized canonical organisation records at the pinned head.
+        organisations: Vec<fgit_forge::event::organisation::OrganisationSnapshot>,
+    },
+    /// Canonical teams materialized at the selected snapshot position.
+    Teams {
+        /// Formatted target position.
+        position: String,
+        /// Materialized canonical team records at the pinned head.
+        teams: Vec<fgit_forge::event::team::TeamSnapshot>,
+    },
+    /// Canonical RCR principal and authentication evidence for the decision
+    /// batch that produced the selected snapshot position.
+    Evidence {
+        /// Formatted target position.
+        position: String,
+        /// Verified per-decision principal and authentication records.
+        entries: Vec<fgit_node::HeadDecisionEvidenceEntry>,
+    },
 }
 
 /// The observable result of one supported `fg` invocation.
@@ -986,7 +1008,7 @@ fn run_serve(
             let listener = TcpListener::bind(listen_address).map_err(CliRefusal::Listener)?;
             let listen_address = listener.local_addr().map_err(CliRefusal::Listener)?;
             let mut node = OneNode::open_existing(configuration).map_err(CliRefusal::Node)?;
-            let _ = node.bring_into_service(HeadGeneration::FIRST);
+            let _ = node.bring_into_service_at_current_head();
             let serving =
                 node.serve_git_daemon_bounded(&listener, server_limits, Default::default());
             let cleanup = node.shutdown();
@@ -1398,14 +1420,19 @@ fn run_import(
     // Refusals travel as `CliRefusal::Import`, which already carries a
     // source-import refusal, so a cell that cannot be brought into service
     // reports through the same channel as a source that cannot be imported.
-    if let Err(refusal) = node.bring_into_service(HeadGeneration::FIRST) {
+    if let Err(refusal) = node.bring_into_service_at_current_head() {
         let cleanup = node.shutdown();
-        return Err(match cleanup {
-            Ok(()) => CliRefusal::Import(Box::new(NodeSourceImportRefusal::CellState(refusal))),
-            Err(cleanup) => CliRefusal::ImportCleanup {
-                import: Box::new(NodeSourceImportRefusal::CellState(refusal)),
-                cleanup: Box::new(cleanup),
-            },
+        return Err(match (refusal, cleanup) {
+            (fgit_node::BringIntoServiceRefusal::Cell(cell), Ok(())) => {
+                CliRefusal::Import(Box::new(NodeSourceImportRefusal::CellState(cell)))
+            }
+            (fgit_node::BringIntoServiceRefusal::Cell(cell), Err(cleanup)) => {
+                CliRefusal::ImportCleanup {
+                    import: Box::new(NodeSourceImportRefusal::CellState(cell)),
+                    cleanup: Box::new(cleanup),
+                }
+            }
+            (fgit_node::BringIntoServiceRefusal::Node(node_err), _) => CliRefusal::Node(node_err),
         });
     }
     let node = node;
@@ -1821,7 +1848,7 @@ fn parse_and_run_at(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "refs" | "prs" => {
+            "refs" | "prs" | "orgs" | "teams" | "evidence" => {
                 if verb.is_some() {
                     return Err(CliRefusal::Usage);
                 }

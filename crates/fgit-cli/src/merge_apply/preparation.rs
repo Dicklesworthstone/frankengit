@@ -14,7 +14,7 @@ use fgit_forge::preparation::{
     PreparationLimits, RecursiveMergeBase,
 };
 use fgit_node::{NativeMergeMethod, NodeConfig, OneNode};
-use fgit_types::{GitHashAlgorithm, HeadGeneration, RefName, RepositoryId, TenantId};
+use fgit_types::{GitHashAlgorithm, RefName, RepositoryId, TenantId};
 
 use super::super::publication_support::{quote, set_once};
 
@@ -53,7 +53,7 @@ pub(super) fn run(arguments: &[String]) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

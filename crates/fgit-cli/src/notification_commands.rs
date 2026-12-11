@@ -6,7 +6,9 @@ mod tests;
 use crate::publication_support::{describe, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
+#[cfg(test)]
+use fgit_types::HeadGeneration;
 use options::Operation;
 use std::io::Write;
 
@@ -76,7 +78,7 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             return Err("inbox repository incarnation does not match the explicit binding".into());
         }
         let service = node
-            .bring_into_service(HeadGeneration::FIRST)
+            .bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string());
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

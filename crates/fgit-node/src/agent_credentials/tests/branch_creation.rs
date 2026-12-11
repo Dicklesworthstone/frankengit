@@ -272,6 +272,7 @@ fn task_creation_rechecks_live_revocation_and_ordinary_branch_protection() {
                     path_reviews: Vec::new(),
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
                 ref_policy: None,
             },

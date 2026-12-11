@@ -296,6 +296,7 @@ fn queue_landing_cannot_bypass_required_review_and_original_refusal_stays_final(
                 required_checks: Vec::new(),
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

@@ -17,6 +17,65 @@ use fgit_types::{GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RefName, Re
 pub const MAX_REVIEW_REASON_BYTES: usize = 16 * 1024;
 pub const REVIEW_PROFILE: &str = "full-tree-direct-path-myers-v1";
 
+/// Host-verified authentication method recorded when a review decision was admitted.
+///
+/// Mirrors `AdmissionAuthentication` without adding an upward dependency on
+/// `fgit-admission`. Protection policies with `require_authenticated_reviewers`
+/// accept only [`Self::is_non_operator_authenticated`] votes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewAuthentication {
+    OperatorAssertion,
+    HttpToken,
+    SshDeployKey,
+    HttpMultiFactor,
+    AgentCredential,
+}
+
+impl ReviewAuthentication {
+    #[must_use]
+    pub const fn code_point(self) -> u8 {
+        match self {
+            Self::OperatorAssertion => 1,
+            Self::HttpToken => 2,
+            Self::SshDeployKey => 3,
+            Self::HttpMultiFactor => 4,
+            Self::AgentCredential => 5,
+        }
+    }
+
+    pub const fn from_code_point(v: u8) -> Result<Self, CodecRefusal> {
+        match v {
+            1 => Ok(Self::OperatorAssertion),
+            2 => Ok(Self::HttpToken),
+            3 => Ok(Self::SshDeployKey),
+            4 => Ok(Self::HttpMultiFactor),
+            5 => Ok(Self::AgentCredential),
+            _ => Err(invalid_native("review.authentication")),
+        }
+    }
+
+    /// True iff this review was authenticated by a real non-operator, non-agent
+    /// credential (HTTP bearer/canonical token, SSH deploy key, or HTTP MFA).
+    #[must_use]
+    pub const fn is_non_operator_authenticated(self) -> bool {
+        matches!(
+            self,
+            Self::HttpToken | Self::SshDeployKey | Self::HttpMultiFactor
+        )
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OperatorAssertion => "operator_assertion",
+            Self::HttpToken => "http_token",
+            Self::SshDeployKey => "ssh_deploy_key",
+            Self::HttpMultiFactor => "http_multi_factor",
+            Self::AgentCredential => "agent_credential",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReviewDecision {
     Approve,
@@ -71,6 +130,10 @@ pub struct NativeReviewEvent {
     pub candidate: Option<CandidateBinding>,
     /// Untrusted explanation, never an instruction or authorization rule.
     pub reason: String,
+    /// Host-verified authentication method presented at review admission.
+    /// `None` preserves historical wire profiles 1..=3 byte-for-byte; `Some`
+    /// selects profiles 4..=6 and records the exact method.
+    pub authentication: Option<ReviewAuthentication>,
 }
 impl NativeReviewEvent {
     /// The person responsible for this event, distinct from its stream owner
@@ -105,12 +168,17 @@ impl NativeReviewEvent {
     }
     pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
         self.validate()?;
-        out.write_scalar(if matches!(self.decision, ReviewDecision::Dismiss { .. }) {
+        let base_profile = if matches!(self.decision, ReviewDecision::Dismiss { .. }) {
             3_u32
         } else if self.candidate.is_some() {
             2_u32
         } else {
             1_u32
+        };
+        out.write_scalar(if self.authentication.is_some() {
+            base_profile + 3
+        } else {
+            base_profile
         });
         out.write_bytes("reviewer", self.reviewer.as_bytes())?;
         out.write_scalar(self.subject.pull_request.get());
@@ -139,18 +207,25 @@ impl NativeReviewEvent {
         if let Some(candidate) = self.candidate {
             candidate.write(out);
         }
+        if let Some(auth) = self.authentication {
+            out.write_scalar(auth.code_point());
+        }
         Ok(())
     }
     pub(super) fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         let offset = input.offset();
         let profile = input.read_scalar::<u32>("review.profile")?;
-        if profile != 1 && profile != 2 && profile != 3 {
-            return Err(CodecRefusal::VariantUnknown {
-                field: "review.profile",
-                observed: profile,
-                offset,
-            });
-        }
+        let (base_profile, has_auth) = match profile {
+            1..=3 => (profile, false),
+            4..=6 => (profile - 3, true),
+            _ => {
+                return Err(CodecRefusal::VariantUnknown {
+                    field: "review.profile",
+                    observed: profile,
+                    offset,
+                });
+            }
+        };
         let reviewer = PrincipalId::from_bytes(
             input
                 .read_bytes("reviewer")?
@@ -173,10 +248,10 @@ impl NativeReviewEvent {
             .map_err(CodecRefusal::from)?;
         let offset = input.offset();
         let decision = match input.read_scalar::<u32>("review.decision")? {
-            1 if profile != 3 => Some(ReviewDecision::Approve),
-            2 if profile != 3 => Some(ReviewDecision::RequestChanges),
-            3 if profile != 3 => Some(ReviewDecision::Withdraw),
-            4 if profile == 3 => None,
+            1 if base_profile != 3 => Some(ReviewDecision::Approve),
+            2 if base_profile != 3 => Some(ReviewDecision::RequestChanges),
+            3 if base_profile != 3 => Some(ReviewDecision::Withdraw),
+            4 if base_profile == 3 => None,
             observed => {
                 return Err(CodecRefusal::VariantUnknown {
                     field: "review.decision",
@@ -195,7 +270,7 @@ impl NativeReviewEvent {
         let (decision, candidate) = match decision {
             Some(decision) => (
                 decision,
-                if profile == 2 {
+                if base_profile == 2 {
                     Some(CandidateBinding::read(input)?)
                 } else {
                     None
@@ -232,6 +307,13 @@ impl NativeReviewEvent {
                 )
             }
         };
+        let authentication = if has_auth {
+            Some(ReviewAuthentication::from_code_point(
+                input.read_scalar::<u8>("review.authentication")?,
+            )?)
+        } else {
+            None
+        };
         let event = Self {
             reviewer,
             subject: ReviewSubject {
@@ -246,6 +328,7 @@ impl NativeReviewEvent {
             decision,
             candidate,
             reason,
+            authentication,
         };
         event.validate()?;
         Ok(event)
@@ -266,6 +349,15 @@ impl ReviewCommand {
         reviewer: PrincipalId,
         format: GitHashAlgorithm,
     ) -> Result<ForgeEvent, RefusalCode> {
+        self.proposed_event_with_authentication(reviewer, format, None)
+    }
+
+    pub fn proposed_event_with_authentication(
+        &self,
+        reviewer: PrincipalId,
+        format: GitHashAlgorithm,
+        authentication: Option<ReviewAuthentication>,
+    ) -> Result<ForgeEvent, RefusalCode> {
         self.subject
             .validate()
             .map_err(|_| RefusalCode::EvidenceInvalid)?;
@@ -283,6 +375,7 @@ impl ReviewCommand {
             decision: self.decision,
             candidate: None,
             reason: self.reason.clone(),
+            authentication,
         };
         event.validate().map_err(|_| RefusalCode::EvidenceInvalid)?;
         let version = match self.expected_version {

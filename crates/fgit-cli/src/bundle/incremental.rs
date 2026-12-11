@@ -197,7 +197,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         Export(fgit_types::RepositoryAuthorityHeadId, Vec<u8>, u32, GitOid),
     }
     let operation = (|| -> Result<Completed, String> {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         if let (Some(input), Some(session)) = (&input, &session) {

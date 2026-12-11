@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
-    AsciiSlug, GitHashAlgorithm, HeadGeneration, RepositoryAuthorityHeadId, RepositoryId, TenantId,
+    AsciiSlug, GitHashAlgorithm, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 
 use crate::publication_support::quote;
@@ -68,7 +68,7 @@ fn with_node<T>(
     )
     .map_err(|error| error.to_string())?;
     let result = node
-        .bring_into_service(HeadGeneration::FIRST)
+        .bring_into_service_at_current_head().map(|_| ())
         .map_err(|error| error.to_string())
         .and_then(|_| operation(&node));
     let cleanup = node.shutdown().err().map(|error| error.to_string());

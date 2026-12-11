@@ -7,7 +7,7 @@ use crate::commit_replay::hex;
 use crate::publication_support::{describe, quote, read_bundle, write_terminal_receipt};
 use fgit_authority::{MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{DecisionOutcome, HeadGeneration, TxId};
+use fgit_types::{DecisionOutcome, TxId};
 use options::{KeyInput, Options};
 use std::io::{Read, Write};
 
@@ -45,7 +45,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open rebase node: {error}"))?;
     let result = (|| {
-        node.bring_into_service(HeadGeneration::FIRST)
+        node.bring_into_service_at_current_head().map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         let admitted = node

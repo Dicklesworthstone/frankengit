@@ -754,6 +754,7 @@ fn current_administrator_can_select_a_protected_target_without_changing_protecti
                     require_merge_queue: true,
                     allowed_merge_methods: Default::default(),
                     approval_survival: Default::default(),
+                    require_authenticated_reviewers: false,
                 }],
             },
         };

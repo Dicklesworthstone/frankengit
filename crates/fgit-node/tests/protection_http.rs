@@ -66,6 +66,7 @@ fn install(node: &OneNode) -> u64 {
                 reviewers: vec![FOREIGN],
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
         },
     };

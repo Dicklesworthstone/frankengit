@@ -608,6 +608,7 @@ fn candidate_landing_requires_an_approval_for_the_actual_prepared_merge() {
                 required_checks: Vec::new(),
                 allowed_merge_methods: Default::default(),
                 approval_survival: Default::default(),
+                require_authenticated_reviewers: false,
             }],
             "candidate-review-policy",
         );
