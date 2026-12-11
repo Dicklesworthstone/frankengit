@@ -193,6 +193,84 @@ class VerifyUpgradeUnitTests(unittest.TestCase):
             vu.diff_canonical_families(old_fams, new_fams, bad_policy)
         self.assertEqual(bad_ctx.exception.cause, "invalid_upgrade_policy")
 
+        # Refused twin: undeclared family removal MUST fail closed.
+        reduced_fams = {"authority-head": old_fams["authority-head"]}
+        with self.assertRaises(vu.UpgradeCampaignError) as rm_ctx:
+            vu.diff_canonical_families(old_fams, reduced_fams, empty_policy)
+        self.assertEqual(rm_ctx.exception.cause, "undeclared_schema_family_removal")
+
+        # Permitted twin: explicitly declared family removal passes and lifts upgrade class.
+        declared_rm_policy = {
+            "major_transitions": [],
+            "removed_families": [
+                {
+                    "family": "compaction-record",
+                    "upgrade_class": "refuse-older",
+                    "rationale": "Test declared removal",
+                }
+            ],
+            "rollback_rules": {"refuse-older": "Old binary refuses with exit 2"},
+        }
+        rm_diff = vu.diff_canonical_families(old_fams, reduced_fams, declared_rm_policy)
+        self.assertEqual(len(rm_diff["removed_families"]), 1)
+        self.assertEqual(rm_diff["effective_upgrade_class"], "refuse-older")
+
+    def test_schema_family_extractor_handles_midfile_cfg_test_scoped_consts_and_macros(self) -> None:
+        sources = {
+            "crates/fgit-a/src/a.rs": """
+                const LOCAL_MAJOR: u16 = 3;
+                #[cfg(test)]
+                fn helper_only_for_tests() {
+                    let s = "brace } inside string";
+                    let _ = s;
+                }
+                impl CanonicalBody for AfterTestHelper {
+                    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("after-cfg-test");
+                    const SCHEMA_MAJOR: u16 = LOCAL_MAJOR;
+                    const SCHEMA_MINOR: u16 = 0;
+                }
+            """,
+            "crates/fgit-b/src/b.rs": """
+                const LOCAL_MAJOR: u16 = 1;
+                macro_rules! decoy {
+                    ($t:ident, $d:literal, $f:literal) => {
+                        let _ = ($d, $f);
+                    };
+                }
+                decoy!(NotACanonicalBody, "domain", "decoy-family-must-be-ignored");
+
+                macro_rules! frame {
+                    ($name:ident, $family:literal) => {
+                        frame!($name, $family, 1);
+                    };
+                    ($name:ident, $family:literal, $major:literal) => {
+                        struct $name(Vec<u8>);
+                        impl CanonicalBody for $name {
+                            const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static($family);
+                            const SCHEMA_MAJOR: u16 = $major;
+                            const SCHEMA_MINOR: u16 = 0;
+                        }
+                    };
+                }
+                frame!(V1Frame, "macro-versioned-family");
+                frame!(V4Frame, "macro-versioned-family", 4);
+
+                impl CanonicalBody for ScopedBody {
+                    const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("scoped-const-family");
+                    const SCHEMA_MAJOR: u16 = LOCAL_MAJOR;
+                    const SCHEMA_MINOR: u16 = 2;
+                }
+            """,
+        }
+        fams = vu.extract_canonical_families_from_sources(sources)
+        self.assertIn("after-cfg-test", fams)
+        self.assertEqual(fams["after-cfg-test"]["majors"], [3])
+        self.assertIn("scoped-const-family", fams)
+        self.assertEqual(fams["scoped-const-family"]["majors"], [1])
+        self.assertEqual(fams["scoped-const-family"]["minors"], [2])
+        self.assertNotIn("decoy-family-must-be-ignored", fams)
+        self.assertEqual(fams["macro-versioned-family"]["majors"], [1, 4])
+
     def test_same_sha_invocation_refuses_exit_2(self) -> None:
         repo_root = SCRIPTS_DIR.parent
         rc = vu.main(["--repo-root", str(repo_root), "--old-sha", "HEAD", "--new-sha", "HEAD"])

@@ -23,7 +23,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import struct
@@ -69,10 +68,13 @@ def run_cmd(
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    unset_env: tuple[str, ...] = (),
     check: bool = True,
     timeout: int = 300,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = os.environ.copy()
+    for key in unset_env:
+        merged_env.pop(key, None)
     merged_env["GIT_TERMINAL_PROMPT"] = "0"
     if env:
         merged_env.update(env)
@@ -241,18 +243,205 @@ def plant_future_major_in_authority_db(node_dir: Path, future_major: int = FUTUR
 # ---------------------------------------------------------------------------
 
 
-_COMMENT_OR_STRING_RE = re.compile(
-    r"//[^\n]*|/\*[\s\S]*?\*/|r#*\".*?\"#*|\".*?(?<!\\)\"",
-    re.DOTALL,
-)
+def _advance_rust_non_code(src: str, i: int) -> int | None:
+    """If `src[i]` starts a Rust comment, string/raw-string literal, or char/byte
+    literal, return the index immediately past it; otherwise return `None`."""
+    n = len(src)
+    ch = src[i]
+    # Line comment
+    if ch == "/" and i + 1 < n and src[i + 1] == "/":
+        nl = src.find("\n", i + 2)
+        return n if nl == -1 else nl + 1
+    # Nested block comment
+    if ch == "/" and i + 1 < n and src[i + 1] == "*":
+        depth = 1
+        j = i + 2
+        while j < n and depth > 0:
+            if src[j] == "/" and j + 1 < n and src[j + 1] == "*":
+                depth += 1
+                j += 2
+            elif src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j
+    # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if ch in ("r", "b", "c"):
+        j = i
+        if ch in ("b", "c") and j + 1 < n and src[j + 1] == "r":
+            j += 1
+        if src[j] == "r":
+            k = j + 1
+            while k < n and src[k] == "#":
+                k += 1
+            if k < n and src[k] == '"':
+                hashes = k - (j + 1)
+                close_seq = '"' + ("#" * hashes)
+                end = src.find(close_seq, k + 1)
+                return n if end == -1 else end + len(close_seq)
+    # Normal/byte/c string literal
+    if ch == '"' or (ch in ("b", "c") and i + 1 < n and src[i + 1] == '"'):
+        j = i + (2 if ch in ("b", "c") else 1)
+        while j < n:
+            if src[j] == "\\":
+                j += 2
+            elif src[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+    # Char/byte literal (never consume lifetimes like `'a` or `'static`)
+    if ch == "'" or (ch == "b" and i + 1 < n and src[i + 1] == "'"):
+        q = i + (1 if ch == "b" else 0)
+        if q + 1 < n and src[q + 1] == "\\":
+            j = q + 2
+            while j < n and j < q + 14 and src[j] != "'" and src[j] != "\n":
+                j += 1
+            if j < n and src[j] == "'":
+                return j + 1
+        elif q + 2 < n and src[q + 1] != "'" and src[q + 1] != "\n" and src[q + 2] == "'":
+            return q + 3
+    return None
 
 
-def _strip_cfg_test_tail(src: str) -> str:
-    """Drop trailing `#[cfg(test)] mod ...` blocks from a Rust source file."""
-    idx = src.find("#[cfg(test)]")
-    if idx == -1:
+def _find_matching_delim(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return the index of the matching closing delimiter for `src[open_idx] == open_ch`,
+    skipping Rust comments and string/char literals."""
+    n = len(src)
+    depth = 0
+    i = open_idx
+    while i < n:
+        skip = _advance_rust_non_code(src, i)
+        if skip is not None:
+            i = skip
+            continue
+        if src[i] == open_ch:
+            depth += 1
+        elif src[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+_NON_CODE_START_RE = re.compile(r'//|/\*|[bc]?r#*"|[bc]?"|b?\'')
+_CFG_TEST_OR_NON_CODE_RE = re.compile(r'//|/\*|[bc]?r#*"|[bc]?"|b?\'|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]')
+
+
+def _strip_cfg_test_items(src: str) -> str:
+    """Strip only items annotated with `#[cfg(test)]` (modules, functions, impls,
+    etc.) while preserving any production code that appears after them."""
+    if "cfg" not in src or "test" not in src:
         return src
-    return src[:idx]
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    last_emit = 0
+    while i < n:
+        m = _CFG_TEST_OR_NON_CODE_RE.search(src, i)
+        if m is None:
+            break
+        pos = m.start()
+        if src[pos] == "#":
+            out.append(src[last_emit:pos])
+            j = m.end()
+            # Skip whitespace, comments, and stacked outer attributes `#[...]`.
+            while j < n:
+                if src[j].isspace():
+                    j += 1
+                    continue
+                skip_inner = _advance_rust_non_code(src, j)
+                if skip_inner is not None:
+                    j = skip_inner
+                    continue
+                if src[j] == "#" and j + 1 < n and src[j + 1] == "[":
+                    j = _find_matching_delim(src, j + 1, "[", "]") + 1
+                    continue
+                break
+            # Advance past the single annotated item (either `{ ... }` or `;`).
+            while j < n:
+                skip_item = _advance_rust_non_code(src, j)
+                if skip_item is not None:
+                    j = skip_item
+                    continue
+                if src[j] == "{":
+                    j = _find_matching_delim(src, j, "{", "}") + 1
+                    break
+                if src[j] == ";":
+                    j += 1
+                    break
+                j += 1
+            i = j
+            last_emit = j
+            continue
+        skip = _advance_rust_non_code(src, pos)
+        i = skip if skip is not None else pos + 1
+    out.append(src[last_emit:])
+    return "".join(out)
+
+
+def _strip_rust_comments(src: str) -> str:
+    """Replace Rust comments with spaces while keeping string/char literals intact."""
+    if "//" not in src and "/*" not in src:
+        return src
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    last_emit = 0
+    while i < n:
+        m = _NON_CODE_START_RE.search(src, i)
+        if m is None:
+            break
+        pos = m.start()
+        ch = src[pos]
+        if ch == "/" and pos + 1 < n and src[pos + 1] in ("/", "*"):
+            out.append(src[last_emit:pos])
+            end = _advance_rust_non_code(src, pos)
+            assert end is not None
+            out.append("\n" if src[pos + 1] == "/" and end < n else " ")
+            i = end
+            last_emit = end
+            continue
+        skip = _advance_rust_non_code(src, pos)
+        i = skip if skip is not None else pos + 1
+    out.append(src[last_emit:])
+    return "".join(out)
+
+
+def _split_top_level_args(arg_str: str) -> list[str]:
+    """Split a macro argument list on top-level commas."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    n = len(arg_str)
+    i = 0
+    while i < n:
+        skip = _advance_rust_non_code(arg_str, i)
+        if skip is not None:
+            buf.append(arg_str[i:skip])
+            i = skip
+            continue
+        ch = arg_str[i]
+        if ch in ("(", "[", "{"):
+            depth += 1
+            buf.append(ch)
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _is_test_rust_path(rel_path: str) -> bool:
@@ -263,40 +452,165 @@ def _is_test_rust_path(rel_path: str) -> bool:
     return name == "tests.rs" or name.endswith("_tests.rs") or name.endswith("_test.rs")
 
 
-def _resolve_int_const(expr: str, constants: dict[str, int]) -> int | None:
+def _resolve_int_const(
+    expr: str,
+    local_consts: dict[str, int],
+    pub_consts: dict[str, int],
+) -> int | None:
     cleaned = expr.strip().rstrip(";").strip()
     if cleaned.isdigit():
         return int(cleaned)
-    if cleaned in constants:
-        return constants[cleaned]
+    if cleaned in local_consts:
+        return local_consts[cleaned]
+    if cleaned in pub_consts:
+        return pub_consts[cleaned]
     if "::" in cleaned:
         tail = cleaned.rsplit("::", 1)[-1]
-        if tail in constants:
-            return constants[tail]
+        if tail in local_consts:
+            return local_consts[tail]
+        if tail in pub_consts:
+            return pub_consts[tail]
     return None
 
 
-def _resolve_family_const(expr: str, str_constants: dict[str, str], struct_families: dict[str, str]) -> str | None:
+def _resolve_family_const(
+    expr: str,
+    local_str_consts: dict[str, str],
+    pub_str_consts: dict[str, str],
+    struct_families: dict[str, str],
+) -> str | None:
     cleaned = expr.strip().rstrip(";").strip()
     m = re.search(r'SchemaFamily::from_static\(\s*"([^"]+)"\s*\)', cleaned)
     if m:
         return m.group(1)
-    if cleaned in str_constants:
-        return str_constants[cleaned]
+    if cleaned in local_str_consts:
+        return local_str_consts[cleaned]
+    if cleaned in pub_str_consts:
+        return pub_str_consts[cleaned]
     m_ref = re.match(r"^([A-Za-z0-9_]+)::SCHEMA_FAMILY$", cleaned)
     if m_ref and m_ref.group(1) in struct_families:
         return struct_families[m_ref.group(1)]
     return None
 
 
+def _extract_macro_canonical_bodies(
+    src: str,
+    local_int_consts: dict[str, int],
+    pub_int_consts: dict[str, int],
+) -> list[tuple[str, int, int]]:
+    """Extract `(family, major, minor)` emitted by real `macro_rules!` macros
+    in `src` whose definition contains `impl CanonicalBody for`."""
+    results: list[tuple[str, int, int]] = []
+    macro_re = re.compile(r"\bmacro_rules!\s+([a-z][a-z0-9_]*)\s*\{")
+    arm_re = re.compile(r"\(\s*([^()]*?)\s*\)\s*=>\s*\{")
+
+    for m in macro_re.finditer(src):
+        macro_name = m.group(1)
+        body_close = _find_matching_delim(src, m.end() - 1, "{", "}")
+        macro_body = src[m.end() : body_close]
+        if not re.search(r"\bimpl(?:<[^>]*>)?\s+CanonicalBody\s+for\b", macro_body):
+            continue
+
+        # Parse macro arms: distinguish the arm that emits `impl CanonicalBody`
+        # from forwarding arms like `($name:ident, $family:literal) => { frame!($name, $family, 1); }`.
+        arms: list[tuple[list[str], str]] = []
+        pos = 0
+        while pos < len(macro_body):
+            am = arm_re.search(macro_body, pos)
+            if am is None:
+                break
+            rhs_open = am.end() - 1
+            rhs_close = _find_matching_delim(macro_body, rhs_open, "{", "}")
+            rhs = macro_body[rhs_open + 1 : rhs_close]
+            params = [p.strip().split(":", 1)[0].strip() for p in am.group(1).split(",") if p.strip()]
+            arms.append((params, rhs))
+            pos = rhs_close + 1
+
+        impl_spec: tuple[list[str], str, str, str] | None = None
+        for params, rhs in arms:
+            im = re.search(r"\bimpl(?:<[^>]*>)?\s+CanonicalBody\s+for\s+[A-Za-z0-9_:$]+(?:<[^>]*>)?\s*\{", rhs)
+            if im is None:
+                continue
+            ib_close = _find_matching_delim(rhs, im.end() - 1, "{", "}")
+            ib = rhs[im.end() : ib_close]
+            fam_m = re.search(r"\bconst\s+SCHEMA_FAMILY\s*:\s*SchemaFamily\s*=\s*([^;]+);", ib)
+            maj_m = re.search(r"\bconst\s+SCHEMA_MAJOR\s*:\s*u16\s*=\s*([^;]+);", ib)
+            min_m = re.search(r"\bconst\s+SCHEMA_MINOR\s*:\s*u16\s*=\s*([^;]+);", ib)
+            if fam_m and maj_m and min_m:
+                impl_spec = (params, fam_m.group(1).strip(), maj_m.group(1).strip(), min_m.group(1).strip())
+                break
+        if impl_spec is None:
+            continue
+
+        impl_params, fam_expr, maj_expr, min_expr = impl_spec
+        # Build per-arity evaluators: direct impl arm + any recursive forwarding arms.
+        arm_specs: dict[int, tuple[str, str, str, list[str]]] = {
+            len(impl_params): (fam_expr, maj_expr, min_expr, impl_params)
+        }
+        fwd_re = re.compile(rf"\b{re.escape(macro_name)}!\s*\(")
+        for params, rhs in arms:
+            if len(params) in arm_specs:
+                continue
+            fm = fwd_re.search(rhs)
+            if fm is None:
+                continue
+            f_close = _find_matching_delim(rhs, fm.end() - 1, "(", ")")
+            fwd_args = _split_top_level_args(rhs[fm.end() : f_close])
+            if len(fwd_args) != len(impl_params):
+                continue
+            sub_map = dict(zip(impl_params, fwd_args))
+            sub_fam = fam_expr
+            sub_maj = maj_expr
+            sub_min = min_expr
+            for var, replacement in sorted(sub_map.items(), key=lambda kv: len(kv[0]), reverse=True):
+                pat = re.compile(rf"{re.escape(var)}(?![A-Za-z0-9_])")
+                sub_fam = pat.sub(lambda _m, r=replacement: r, sub_fam)
+                sub_maj = pat.sub(lambda _m, r=replacement: r, sub_maj)
+                sub_min = pat.sub(lambda _m, r=replacement: r, sub_min)
+            arm_specs[len(params)] = (sub_fam, sub_maj, sub_min, params)
+
+        # Scan real invocations of `macro_name!(...)` outside the macro definition itself.
+        call_re = re.compile(rf"\b{re.escape(macro_name)}!\s*\(")
+        for cm in call_re.finditer(src):
+            if m.start() <= cm.start() <= body_close:
+                continue
+            c_close = _find_matching_delim(src, cm.end() - 1, "(", ")")
+            call_args = _split_top_level_args(src[cm.end() : c_close])
+            spec = arm_specs.get(len(call_args))
+            if spec is None:
+                continue
+            s_fam, s_maj, s_min, s_params = spec
+            bind = dict(zip(s_params, call_args))
+            eff_fam = s_fam
+            eff_maj = s_maj
+            eff_min = s_min
+            for var, val in sorted(bind.items(), key=lambda kv: len(kv[0]), reverse=True):
+                pat = re.compile(rf"{re.escape(var)}(?![A-Za-z0-9_])")
+                eff_fam = pat.sub(lambda _m, v=val: v, eff_fam)
+                eff_maj = pat.sub(lambda _m, v=val: v, eff_maj)
+                eff_min = pat.sub(lambda _m, v=val: v, eff_min)
+            fam_lit = re.search(r'"([^"]+)"', eff_fam)
+            if fam_lit is None:
+                continue
+            maj_v = _resolve_int_const(eff_maj, local_int_consts, pub_int_consts)
+            min_v = _resolve_int_const(eff_min, local_int_consts, pub_int_consts)
+            if maj_v is not None and min_v is not None:
+                results.append((fam_lit.group(1), maj_v, min_v))
+
+    return results
+
+
 def extract_canonical_families_from_sources(files: dict[str, str]) -> dict[str, dict[str, Any]]:
     """Extract all production `CanonicalBody` `(family -> {majors, minors, sources})`
     from a map of `{rel_path: rust_source_text}`."""
-    int_consts: dict[str, int] = {}
-    str_consts: dict[str, str] = {}
+    pub_int_consts: dict[str, int] = {}
+    pub_str_consts: dict[str, str] = {}
+    file_int_consts: dict[str, dict[str, int]] = {}
+    file_str_consts: dict[str, dict[str, str]] = {}
     struct_families: dict[str, str] = {}
 
-    # Pass 1: collect file-level integer & SchemaFamily constants across production sources.
+    # Pass 1: strip `#[cfg(test)]` items & comments, then collect file-scoped
+    # and `pub` integer / `SchemaFamily` constants across production sources.
     cleaned_files: dict[str, str] = {}
     for path, raw in sorted(files.items()):
         if not path.endswith(".rs") or _is_test_rust_path(path):
@@ -305,22 +619,44 @@ def extract_canonical_families_from_sources(files: dict[str, str]) -> dict[str, 
             continue
         if path.startswith("crates/fgit-schema/src/workspace_bodies.rs"):
             continue
-        prod = _strip_cfg_test_tail(raw)
+        if (
+            "CanonicalBody" not in raw
+            and "SchemaFamily" not in raw
+            and ": u16" not in raw
+        ):
+            continue
+        prod = _strip_rust_comments(_strip_cfg_test_items(raw))
         cleaned_files[path] = prod
-        for m in re.finditer(r"\bconst\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*(\d+)\s*;", prod):
-            int_consts[m.group(1)] = int(m.group(2))
+        local_ints: dict[str, int] = {}
+        local_strs: dict[str, str] = {}
         for m in re.finditer(
-            r'\bconst\s+([A-Z0-9_]+)\s*:\s*SchemaFamily\s*=\s*SchemaFamily::from_static\(\s*"([^"]+)"\s*\)\s*;',
+            r"(?P<vis>\bpub(?:\s*\([^)]*\))?\s+)?\bconst\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*(\d+)\s*;",
             prod,
         ):
-            str_consts[m.group(1)] = m.group(2)
+            name = m.group(2)
+            val = int(m.group(3))
+            local_ints[name] = val
+            if m.group("vis"):
+                pub_int_consts[name] = val
+        for m in re.finditer(
+            r'(?P<vis>\bpub(?:\s*\([^)]*\))?\s+)?\bconst\s+([A-Z0-9_]+)\s*:\s*SchemaFamily\s*=\s*SchemaFamily::from_static\(\s*"([^"]+)"\s*\)\s*;',
+            prod,
+        ):
+            name = m.group(2)
+            val = m.group(3)
+            local_strs[name] = val
+            if m.group("vis"):
+                pub_str_consts[name] = val
+        file_int_consts[path] = local_ints
+        file_str_consts[path] = local_strs
 
-    # Pass 2: direct `impl CanonicalBody for TypeName { ... }` blocks.
+    # Pass 2: direct `impl CanonicalBody for TypeName { ... }` blocks and real
+    # `macro_rules!` blocks that emit `impl CanonicalBody`.
     families: dict[str, dict[str, Any]] = {}
-    pending_alias_impls: list[tuple[str, str, str, str, str]] = []
+    pending_alias_impls: list[tuple[str, str, int, int, str]] = []
 
     impl_re = re.compile(
-        r"impl(?:<[^>]*>)?\s+CanonicalBody\s+for\s+([A-Za-z0-9_:$]+)(?:<[^>]*>)?\s*\{",
+        r"\bimpl(?:<[^>]*>)?\s+CanonicalBody\s+for\s+([A-Za-z0-9_:$]+)(?:<[^>]*>)?\s*\{",
         re.MULTILINE,
     )
 
@@ -331,61 +667,43 @@ def extract_canonical_families_from_sources(files: dict[str, str]) -> dict[str, 
         entry["sources"].add(rel_path)
 
     for path, src in cleaned_files.items():
-        # Handle macro_rules! definitions wrapping `impl CanonicalBody for $var`
-        macro_family_matches = re.findall(
-            r'([a-z][a-z0-9_]*)\!\s*\(\s*[A-Za-z0-9_]+\s*,\s*"[^"]+"\s*,\s*"([a-z0-9-]+)"',
-            src,
-        )
-        for _macro_name, fam in macro_family_matches:
-            # Find major/minor inside the macro definition in this file (default 1.0)
-            maj_m = re.search(r"const\s+SCHEMA_MAJOR\s*:\s*u16\s*=\s*([^;]+);", src)
-            min_m = re.search(r"const\s+SCHEMA_MINOR\s*:\s*u16\s*=\s*([^;]+);", src)
-            maj = _resolve_int_const(maj_m.group(1), int_consts) if maj_m else 1
-            mnr = _resolve_int_const(min_m.group(1), int_consts) if min_m else 0
-            if maj is not None and mnr is not None:
-                record(fam, maj, mnr, path)
+        local_ints = file_int_consts[path]
+        local_strs = file_str_consts[path]
+
+        for fam, maj, mnr in _extract_macro_canonical_bodies(src, local_ints, pub_int_consts):
+            record(fam, maj, mnr, path)
 
         for m in impl_re.finditer(src):
             type_name = m.group(1)
             if type_name.startswith("$"):
                 continue
-            block = src[m.end() : m.end() + 1200]
-            fam_m = re.search(r"const\s+SCHEMA_FAMILY\s*:\s*SchemaFamily\s*=\s*([^;]+);", block)
-            maj_m = re.search(r"const\s+SCHEMA_MAJOR\s*:\s*u16\s*=\s*([^;]+);", block)
-            min_m = re.search(r"const\s+SCHEMA_MINOR\s*:\s*u16\s*=\s*([^;]+);", block)
+            close_idx = _find_matching_delim(src, m.end() - 1, "{", "}")
+            block = src[m.end() : close_idx]
+            fam_m = re.search(r"\bconst\s+SCHEMA_FAMILY\s*:\s*SchemaFamily\s*=\s*([^;]+);", block)
+            maj_m = re.search(r"\bconst\s+SCHEMA_MAJOR\s*:\s*u16\s*=\s*([^;]+);", block)
+            min_m = re.search(r"\bconst\s+SCHEMA_MINOR\s*:\s*u16\s*=\s*([^;]+);", block)
             if not (fam_m and maj_m and min_m):
                 continue
             fam_expr = fam_m.group(1)
-            maj = _resolve_int_const(maj_m.group(1), int_consts)
-            mnr = _resolve_int_const(min_m.group(1), int_consts)
+            maj = _resolve_int_const(maj_m.group(1), local_ints, pub_int_consts)
+            mnr = _resolve_int_const(min_m.group(1), local_ints, pub_int_consts)
             if maj is None or mnr is None:
                 continue
-            fam = _resolve_family_const(fam_expr, str_consts, struct_families)
+            fam = _resolve_family_const(fam_expr, local_strs, pub_str_consts, struct_families)
             if fam is not None:
                 struct_families[type_name] = fam
                 record(fam, maj, mnr, path)
             else:
-                pending_alias_impls.append((type_name, fam_expr, str(maj), str(mnr), path))
+                pending_alias_impls.append((type_name, fam_expr, maj, mnr, path))
 
     # Pass 3: resolve cross-file `Type::SCHEMA_FAMILY` aliases (e.g. policy_evidence/*)
-    for type_name, fam_expr, maj_s, mnr_s, path in pending_alias_impls:
-        fam = _resolve_family_const(fam_expr, str_consts, struct_families)
+    for type_name, fam_expr, maj, mnr, path in pending_alias_impls:
+        fam = _resolve_family_const(
+            fam_expr, file_str_consts[path], pub_str_consts, struct_families
+        )
         if fam is not None:
             struct_families[type_name] = fam
-            record(fam, int(maj_s), int(mnr_s), path)
-
-    # Also cross-check canonical-bodies.tsv descriptions so any macro-invoked family
-    # whose literal lives in another pattern still surfaces (with major 1 if not found).
-    for path, raw in sorted(files.items()):
-        if not path.endswith("/canonical-bodies.tsv"):
-            continue
-        for line in raw.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            fam = stripped.split("\t", 1)[0].strip()
-            if fam and fam not in families:
-                record(fam, 1, 0, path)
+            record(fam, maj, mnr, path)
 
     return {
         fam: {
@@ -405,8 +723,7 @@ def extract_canonical_families_at_sha(repo_root: Path, sha: str) -> dict[str, di
     wanted = [
         p
         for p in tree_proc.stdout.splitlines()
-        if (p.endswith(".rs") and "/src/" in p and not _is_test_rust_path(p))
-        or p.endswith("/canonical-bodies.tsv")
+        if p.endswith(".rs") and "/src/" in p and not _is_test_rust_path(p)
     ]
     # Batch-read all files in a single `git cat-file --batch` invocation (super fast!).
     cat_input = "".join(f"{sha}:{p}\n" for p in wanted).encode("utf-8")
@@ -457,6 +774,16 @@ def diff_canonical_families(
         key = (str(row["family"]), int(row["from_major"]), int(row["to_major"]))
         policy_map[key] = row
 
+    removed_policy_map: dict[str, dict[str, Any]] = {}
+    for row in policy.get("removed_families", []):
+        uclass = row.get("upgrade_class")
+        if uclass not in VALID_UPGRADE_CLASSES:
+            raise UpgradeCampaignError(
+                "invalid_upgrade_policy",
+                f"invalid upgrade_class {uclass!r} in removed_families for family {row.get('family')!r}",
+            )
+        removed_policy_map[str(row["family"])] = row
+
     all_names = sorted(set(old_families) | set(new_families))
     major_changes: list[dict[str, Any]] = []
     minor_changes: list[dict[str, Any]] = []
@@ -470,7 +797,22 @@ def diff_canonical_families(
             added_families.append({"family": fam, "majors": new_info["majors"], "minors": new_info["minors"]})
             continue
         if old_info is not None and new_info is None:
-            removed_families.append({"family": fam, "majors": old_info["majors"], "minors": old_info["minors"]})
+            declared_rm = removed_policy_map.get(fam)
+            if declared_rm is None:
+                raise UpgradeCampaignError(
+                    "undeclared_schema_family_removal",
+                    f"canonical family {fam!r} (majors {old_info['majors']}) was removed without "
+                    f"an explicit removed_families entry in scripts/upgrade_schema_policy.json",
+                )
+            removed_families.append(
+                {
+                    "family": fam,
+                    "majors": old_info["majors"],
+                    "minors": old_info["minors"],
+                    "upgrade_class": declared_rm["upgrade_class"],
+                    "rationale": declared_rm.get("rationale", ""),
+                }
+            )
             continue
         assert old_info is not None and new_info is not None
         if old_info["majors"] != new_info["majors"]:
@@ -503,10 +845,10 @@ def diff_canonical_families(
                 }
             )
 
-    # Effective rollback class is the strictest declared class among major changes.
+    # Effective rollback class is the strictest declared class among major changes and removals.
     strictness = {"compatible": 0, "migrate-forward": 1, "refuse-older": 2}
     effective_class = "compatible"
-    for chg in major_changes:
+    for chg in (*major_changes, *removed_families):
         if strictness[chg["upgrade_class"]] > strictness[effective_class]:
             effective_class = chg["upgrade_class"]
 
@@ -564,6 +906,7 @@ def build_fg_from_archive(repo_root: Path, sha: str, build_root: Path, label: st
         ["cargo", "build", "--jobs", jobs, "--locked", "-p", "fgit-cli", "--bin", "fg"],
         cwd=src_dir,
         env=env,
+        unset_env=("CARGO_BUILD_TARGET",),
         timeout=1800,
     )
     fg_bin = target_dir / "debug" / "fg"
@@ -579,6 +922,7 @@ def build_fg_current(repo_root: Path, build_root: Path) -> Path:
         ["cargo", "build", "--jobs", jobs, "--locked", "-p", "fgit-cli", "--bin", "fg"],
         cwd=repo_root,
         env={"CARGO_TARGET_DIR": str(target_dir)},
+        unset_env=("CARGO_BUILD_TARGET",),
         timeout=1800,
     )
     fg_bin = target_dir / "debug" / "fg"
@@ -963,9 +1307,40 @@ def run_format_campaign(
             ]),
             "old workflow publish",
         )
+        run_cmd([
+            str(old_bin), "pr", "open", str(node), TENANT, REPOSITORY, "1",
+            "--trusted-local", "--object-format", algorithm,
+            "--principal", OWNER, "--idempotency-key", "upgrade-pr-1",
+            "--source-ref", "refs/heads/feature", "--expected-source", corpus["feature_oid"],
+            "--target-ref", "refs/heads/main", "--expected-target", corpus["main_oid"],
+            "--expected-version", "0", "--title", "Pre-upgrade PR", "--body", "Opened on old fg build",
+        ])
         return {"incarnation": incarnation, "workflow_published": pub}
 
     timed("old_create", "old_workflow_run_and_publish", run_old_workflow)
+
+    def assert_forge_readback(bin_path: Path, target_node: Path, stage_label: str) -> None:
+        node_common = [str(target_node), TENANT, REPOSITORY, "--trusted-local", "--object-format", algorithm]
+        prot = last_json_line(run_cmd([str(bin_path), "protection", "show", *node_common]), f"{stage_label} protection")
+        issues = last_json_line(run_cmd([str(bin_path), "issue", "list", *node_common]), f"{stage_label} issue list")
+        issue_detail = last_json_line(
+            run_cmd([str(bin_path), "issue", "show", str(target_node), TENANT, REPOSITORY, "1", "--trusted-local", "--object-format", algorithm]),
+            f"{stage_label} issue show",
+        )
+        pr_checks = last_json_line(
+            run_cmd([str(bin_path), "pr", "checks", str(target_node), TENANT, REPOSITORY, "1", "--trusted-local", "--object-format", algorithm]),
+            f"{stage_label} pr checks",
+        )
+        if "Pre-upgrade issue" not in json.dumps(issues):
+            raise UpgradeCampaignError(f"{stage_label}_issue_missing", f"pre-upgrade issue missing: {issues}")
+        if "Comment recorded on old fg build" not in json.dumps(issue_detail):
+            raise UpgradeCampaignError(f"{stage_label}_comment_missing", f"pre-upgrade issue comment missing: {issue_detail}")
+        if REVIEWER not in json.dumps(prot):
+            raise UpgradeCampaignError(f"{stage_label}_protection_missing", f"branch protection missing: {prot}")
+        if "verify_job" not in json.dumps(pr_checks):
+            raise UpgradeCampaignError(f"{stage_label}_workflow_check_missing", f"published verify_job check missing: {pr_checks}")
+
+    timed("old_create", "old_readback_metadata_and_checks", lambda: assert_forge_readback(old_bin, node, "old_baseline"))
 
     # Old-binary backup archive + baseline bundle + fsck + doctor
     old_backup = root / "old-backup.fgb"
@@ -997,12 +1372,7 @@ def run_format_campaign(
     def new_open_and_verify() -> dict[str, Any]:
         run_cmd([str(new_bin), "fsck", *common])
         run_cmd([str(new_bin), "doctor", str(node), TENANT, REPOSITORY])
-        prot = last_json_line(run_cmd([str(new_bin), "protection", "show", *common]), "new protection show")
-        issues = last_json_line(run_cmd([str(new_bin), "issue", "list", *common]), "new issue list")
-        if len(issues.get("issues", issues.get("items", []))) < 1 and "Pre-upgrade issue" not in json.dumps(issues):
-            raise UpgradeCampaignError("upgrade_issue_missing", f"pre-upgrade issue missing after upgrade: {issues}")
-        if REVIEWER not in json.dumps(prot):
-            raise UpgradeCampaignError("upgrade_protection_missing", f"branch protection missing after upgrade: {prot}")
+        assert_forge_readback(new_bin, node, "upgrade")
         new_bundle = root / "new-after-upgrade.bundle"
         run_cmd([
             str(new_bin), "bundle", "export", str(node), TENANT, REPOSITORY, str(new_bundle),
@@ -1050,13 +1420,10 @@ def run_format_campaign(
         if effective_upgrade_class == "compatible":
             run_cmd([str(old_bin), "fsck", *common])
             run_cmd([str(old_bin), "doctor", str(node), TENANT, REPOSITORY])
-            prot = last_json_line(run_cmd([str(old_bin), "protection", "show", *common]), "old rollback protection")
+            assert_forge_readback(old_bin, node, "rollback")
             issues = last_json_line(run_cmd([str(old_bin), "issue", "list", *common]), "old rollback issues")
-            issues_json = json.dumps(issues)
-            if "Pre-upgrade issue" not in issues_json or "Post-upgrade issue" not in issues_json:
-                raise UpgradeCampaignError("rollback_issue_missing", f"issues missing after rollback: {issues}")
-            if REVIEWER not in json.dumps(prot):
-                raise UpgradeCampaignError("rollback_protection_missing", f"protection missing after rollback: {prot}")
+            if "Post-upgrade issue" not in json.dumps(issues):
+                raise UpgradeCampaignError("rollback_issue_missing", f"post-upgrade issue missing after rollback: {issues}")
             serve_and_exercise_git(
                 old_bin,
                 node,
@@ -1158,10 +1525,7 @@ def run_format_campaign(
         run_cmd([str(new_bin), "doctor", str(restored_dir), TENANT, REPOSITORY])
         restored_common = [str(restored_dir), TENANT, REPOSITORY, "--trusted-local", "--object-format", algorithm]
         run_cmd([str(new_bin), "fsck", *restored_common])
-        prot = last_json_line(run_cmd([str(new_bin), "protection", "show", *restored_common]), "restored protection")
-        issues = last_json_line(run_cmd([str(new_bin), "issue", "list", *restored_common]), "restored issues")
-        if "Pre-upgrade issue" not in json.dumps(issues) or REVIEWER not in json.dumps(prot):
-            raise UpgradeCampaignError("restore_metadata_mismatch", "restored node lost issue or branch protection")
+        assert_forge_readback(new_bin, restored_dir, "restore")
         restored_bundle = root / "restored.bundle"
         run_cmd([
             str(new_bin), "bundle", "export", str(restored_dir), TENANT, REPOSITORY, str(restored_bundle),
