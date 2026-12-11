@@ -1617,6 +1617,42 @@ pub(crate) fn checkpoint_pack_context(context: &FsqliteCx) -> PackContextCheckpo
     PackContextCheckpoint::Stopped { budget_exhaustion }
 }
 
+/// Whether admission catch-up stopped because its context stopped: the scope
+/// was cancelled, or an authority operation timed out or was cancelled, either
+/// directly or as the interrupted step of an immutable batch or a
+/// decision-history read. Integrity, absence and resource refusals are not
+/// stops, even when they happen after the clock ran out.
+fn admission_stopped_by_context(error: &AdmissionMaterializationRefusal) -> bool {
+    let stopped = |failure: &AuthorityFailure| {
+        matches!(
+            failure,
+            AuthorityFailure::Ambiguous(
+                fgit_authority::AmbiguityReason::Timeout
+                    | fgit_authority::AmbiguityReason::Cancelled
+            )
+        )
+    };
+    match error {
+        AdmissionMaterializationRefusal::Cancelled => true,
+        AdmissionMaterializationRefusal::Authority(failure)
+        | AdmissionMaterializationRefusal::ImmutableBatch(
+            fgit_authority::ImmutableBatchFailure::Interrupted {
+                source: failure, ..
+            },
+        ) => stopped(failure),
+        AdmissionMaterializationRefusal::DecisionHistory(outcome) => {
+            if let fgit_authority::OutcomeFailure::Seal(seal) = outcome.as_ref()
+                && let fgit_authority::SealFailure::Store(failure) = seal.as_ref()
+            {
+                stopped(failure)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The command clock can run out during materializer catch-up, before any
 /// pack work. Catch-up then stops as cancelled, or an authority read as timed
 /// out or cancelled, and none of those names the clock. When the request's own
@@ -1628,15 +1664,7 @@ fn selected_pack_admission_refusal(
     request: &NodeRequestContext,
     error: AdmissionMaterializationRefusal,
 ) -> NodePackMaterializationRefusal {
-    let stopped = matches!(
-        error,
-        AdmissionMaterializationRefusal::Cancelled
-            | AdmissionMaterializationRefusal::Authority(AuthorityFailure::Ambiguous(
-                fgit_authority::AmbiguityReason::Timeout
-                    | fgit_authority::AmbiguityReason::Cancelled
-            ))
-    );
-    if stopped
+    if admission_stopped_by_context(&error)
         && matches!(
             checkpoint_pack_context(request.authority()),
             PackContextCheckpoint::Stopped {
@@ -15508,6 +15536,55 @@ mod tests {
             "{expired:?}"
         );
         assert!(expired.ended_at_deadline(), "{expired}");
+
+        // The same stop can reach export one level down, as the interrupted
+        // step of an immutable batch or of a decision-history read; on the
+        // expired request it names the deadline too. On a live request it is
+        // returned unchanged, and so is an integrity or no-response refusal on
+        // the expired one.
+        let timed_out = || {
+            fgit_authority::AuthorityFailure::Ambiguous(fgit_authority::AmbiguityReason::Timeout)
+        };
+        let nested_stops = || {
+            [
+                AdmissionMaterializationRefusal::ImmutableBatch(
+                    fgit_authority::ImmutableBatchFailure::Interrupted {
+                        completed: 2,
+                        source: timed_out(),
+                    },
+                ),
+                AdmissionMaterializationRefusal::DecisionHistory(Box::new(
+                    fgit_authority::OutcomeFailure::from(timed_out()),
+                )),
+            ]
+        };
+        for stop in nested_stops() {
+            assert!(super::admission_stopped_by_context(&stop), "{stop:?}");
+            let refusal = super::selected_pack_admission_refusal(&expired_request, stop);
+            assert!(refusal.ended_at_deadline(), "{refusal:?}");
+        }
+        for stop in nested_stops() {
+            let refusal = super::selected_pack_admission_refusal(&long_request, stop);
+            assert!(!refusal.ended_at_deadline(), "{refusal:?}");
+        }
+        for not_a_stop in [
+            AdmissionMaterializationRefusal::DecisionHistory(Box::new(
+                fgit_authority::OutcomeFailure::CheckpointRootMismatch,
+            )),
+            AdmissionMaterializationRefusal::Authority(
+                fgit_authority::AuthorityFailure::Ambiguous(
+                    fgit_authority::AmbiguityReason::NoResponse,
+                ),
+            ),
+            AdmissionMaterializationRefusal::HeadAbsent,
+        ] {
+            assert!(
+                !super::admission_stopped_by_context(&not_a_stop),
+                "{not_a_stop:?}"
+            );
+            let refusal = super::selected_pack_admission_refusal(&expired_request, not_a_stop);
+            assert!(!refusal.ended_at_deadline(), "{refusal:?}");
+        }
 
         // A cancelled request is not a clock that ran out.
         let cancelled_request = node.command_request_context(Some(long_timeout));

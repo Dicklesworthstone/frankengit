@@ -187,9 +187,15 @@ fn a_lone_file_is_omitted_only_when_its_real_encoding_passes_a_segment() {
     let packing = pack_segments(&at_bound, real_build, real_omit).unwrap();
     assert!(packing.omissions.is_empty());
     assert_eq!(ids(&packing), [vec![1]]);
+    let segment = &packing.segments[0];
+    let bytes = segment.encode(&mut || true).unwrap();
+    assert_eq!(bytes.len(), MAX_SEGMENT_BYTES);
+    // The largest admissible segment is also readable: the decoder's bound is
+    // inclusive, so it round-trips to the same segment.
+    let root = segment.root(&mut || true).unwrap();
     assert_eq!(
-        packing.segments[0].encode(&mut || true).unwrap().len(),
-        MAX_SEGMENT_BYTES
+        &LexicalSegment::decode(&bytes, root, segment.namespace(), &mut || true).unwrap(),
+        segment
     );
     // One more byte of word is over the bound: a segment_bytes omission.
     let over = file(8);

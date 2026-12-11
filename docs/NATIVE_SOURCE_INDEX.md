@@ -67,8 +67,9 @@ document of a window, so no packing can place it. Its own distinct terms pass
 the 32,768-term segment dictionary, or its own encoding passes the 1 MiB
 segment bound. Admission charges the exact encoded size, not an estimate: each
 distinct word costs its length plus 21 bytes (9 of term framing and a 12-byte
-posting). The second bound can therefore be passed below 1 MiB of source:
-32,000 distinct 12-byte words, about 416 KB, encode past 1 MiB. The file is
+posting; 14 under the Unicode profile below). The second bound can therefore
+be passed below 1 MiB of source: 32,000 distinct 12-byte words, about 416 KB,
+encode past 1 MiB. The file is
 recorded as an authenticated `segment_terms` or `segment_bytes` omission with
 its exact path, blob, byte count and that fixed bound as `limit` (32768 or
 1048576). Its document ID stays unused and its neighbours keep theirs, so the
