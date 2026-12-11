@@ -35,6 +35,8 @@ The exact runtime, cancellation, connection, retry, shutdown and verification ob
 
 ## Current one-node integration boundary
 
+**December 11, 2026.** At `2de0f4fc0`, the [release assessment](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) found ten outstanding single-node owners. Suite discovery also found eleven missing required entries and one unregistered suite. A prior build completed a pinned raw Git differential and a local backup and restore in both hash formats. The single-node release remains on hold.
+
 As of November 24, a stock Git push can feed an existing pull request, and a protected fast-forward can require a successful check for the exact refreshed tip. Two Linux machines exercised this workflow in both Git hash formats. A signed repository backup restored the original Git files and issue history on a second machine. Supported team deployment, independent whole-installation recovery and release qualification remain open. The [dated reality check and bridge plan](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) records revisions, failures and remaining work.
 
 Pinned stock Git 2.54.0 also mirrored this project’s 5.35 GB history over raw Git, smart HTTP and SSH at `f5960537`. With the expanded-object limit set to 8,192 MiB, all three transports returned the original pack and all 45,661 object IDs. Each mirror passed strict `fsck`. Raw Git took 80 seconds, smart HTTP 116 seconds and SSH 79 seconds on the Linux test host. The default size limit and a short session deadline each produced an actionable error with both quiet and ordinary clients. [Measured clone costs and flags](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md)
@@ -854,11 +856,10 @@ remain advisory: an agent may claim a bead only when the exact ID appears in
 
 ### Reality snapshot: 2026-10-21
 
-FrankenGit contains a substantial bounded native Git node and real forge
-mechanisms. It remains an integration-stage product. The
-[reality check and bridge plan](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) assesses
-source `26c6a7f1`, supersedes the October 20 snapshot in place, and maps 30
-vision goals to current code, evidence and existing owning work.
+This historical snapshot describes `26c6a7f1`. The
+[December 11 assessment and bridge plan](docs/REALITY_CHECK_AND_BRIDGE_PLAN.md)
+maps the updated product goals to implementation evidence, known failures
+and the tests needed for release.
 
 **Progress since October 20:**
 
@@ -1551,7 +1552,9 @@ The documentation/constitution/fast bootstrap lanes exist today. `full` and `rel
 
 ### Single-node release profile (`single-node`)
 
-Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv). While any of its 45 kept FG-091 release-gate owners remains open, the lane exits `3` and lists every open blocker; `./scripts/verify.sh release` continues to gate the full FG-091 release surface unchanged.
+Under the 2026-12-09 owner ruling on `frankengit-epic-zy8q.2` (implemented in `frankengit-epic-zy8q.56`), `./scripts/verify.sh release-single-node` gates a **pre-1.0 single-node, single-tenant release profile** defined by [`docs/SINGLE_NODE_RELEASE_PROFILE.md`](docs/SINGLE_NODE_RELEASE_PROFILE.md), [`scripts/e2e/manifests/single-node.tsv`](scripts/e2e/manifests/single-node.tsv), and [`registries/release_profiles.tsv`](registries/release_profiles.tsv).
+
+The profile checks 45 retained FG-091 owners. Open owners produce a dormant exit `3` when earlier checks succeed. A structural error such as an unregistered suite can fail the lane first. Graph-only diagnostics skip execution. The full FG-091 release surface remains under `./scripts/verify.sh release`.
 
 A `single-node` release carries four explicit, published non-claims — it does **not** cover:
 
