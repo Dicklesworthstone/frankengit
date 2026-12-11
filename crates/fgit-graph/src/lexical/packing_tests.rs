@@ -2,7 +2,8 @@
 //! the encode-time, attempt and segment-count boundaries.
 use super::*;
 use crate::lexical::{
-    LexicalNamespace, LexicalOmissionReason, LexicalTokenProfile, SourceDocument,
+    LexicalNamespace, LexicalOmissionReason, LexicalTokenProfile, MAX_SEGMENT_BYTES, MAX_TERMS,
+    SEGMENT_FRAME_BYTES, SourceDocument, document_frame_bytes, term_frame_bytes,
 };
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, RepositoryIncarnationId, TenantId};
@@ -94,6 +95,136 @@ fn a_refusal_at_document_k_cuts_after_k_and_a_lone_refusal_is_the_only_omission(
             right.encode(&mut || true).unwrap()
         );
     }
+}
+
+/// The encoded size a segment's layout implies, from the same per-field
+/// accounting admission charges.
+fn accounted(segment: &LexicalSegment) -> usize {
+    SEGMENT_FRAME_BYTES
+        + segment
+            .documents
+            .iter()
+            .map(|d| document_frame_bytes(&d.path, &d.blob))
+            .sum::<usize>()
+        + segment
+            .terms
+            .iter()
+            .map(|(term, postings)| {
+                term_frame_bytes(&term.bytes)
+                    + postings.documents.len() * segment.token_profile.posting_bytes()
+            })
+            .sum::<usize>()
+}
+
+#[test]
+fn segment_size_accounting_is_the_exact_encoded_size() {
+    // Raw path order; shared and repeated words, an empty file, a non-ASCII
+    // path and words, in both formats and both token profiles, whole and
+    // concatenated from two halves.
+    let files: [(&[u8], &[u8]); 4] = [
+        (b"README.md", b"Alpha beta gamma alpha"),
+        (b"src/empty.rs", b""),
+        (b"src/lib.rs", b"fn alpha() { beta_gamma(42) }"),
+        (
+            "z/\u{e9}t\u{e9}.txt".as_bytes(),
+            "caf\u{e9} na\u{ef}ve r\u{e9}sum\u{e9} \u{3b1}\u{3b2}".as_bytes(),
+        ),
+    ];
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scope = LexicalNamespace {
+            object_format: format,
+            ..namespace()
+        };
+        for profile in [
+            LexicalTokenProfile::AsciiWordV1,
+            LexicalTokenProfile::UnicodeWordV1,
+        ] {
+            let build = |first: usize, files: &[(&[u8], &[u8])]| {
+                LexicalSegment::build_with_profile(
+                    profile,
+                    scope,
+                    first as u64,
+                    files.iter().map(|&(path, content)| SourceDocument {
+                        path,
+                        blob: git_object_id(format, GitObjectKind::Blob, content),
+                        content,
+                    }),
+                    &mut || true,
+                )
+                .unwrap()
+            };
+            let whole = build(1, &files);
+            let halves = [build(1, &files[..2]), build(3, &files[2..])];
+            let joined = LexicalSegment::concatenate(&halves, &mut || true).unwrap();
+            for segment in [&whole, &halves[0], &halves[1], &joined] {
+                assert!(segment.posting_count() > segment.documents.len());
+                assert_eq!(
+                    segment.encode(&mut || true).unwrap().len(),
+                    accounted(segment),
+                    "{format:?} {profile:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lone_file_is_omitted_only_when_its_real_encoding_passes_a_segment() {
+    // SHA-256, path "a": 131 frame + 49 document + 22 for the path term "a"
+    // = 202 bytes. Each distinct 40-byte word costs 61 (term 9 + 40, posting
+    // 12); 17,186 of them cost 1,048,346, and a 7-byte tail word costs 28, for
+    // exactly 1,048,576. The earlier estimate (13 bytes per term, 64 per
+    // document) refused this file as segment_bytes although it encodes to
+    // exactly the bound.
+    let file = |tail: usize| {
+        let mut bytes: Vec<u8> = (0..17_186)
+            .flat_map(|n| format!("{n:0>40} ").into_bytes())
+            .collect();
+        bytes.extend(std::iter::repeat_n(b'z', tail));
+        [doc("a", bytes)]
+    };
+    let at_bound = file(7);
+    let packing = pack_segments(&at_bound, real_build, real_omit).unwrap();
+    assert!(packing.omissions.is_empty());
+    assert_eq!(ids(&packing), [vec![1]]);
+    assert_eq!(
+        packing.segments[0].encode(&mut || true).unwrap().len(),
+        MAX_SEGMENT_BYTES
+    );
+    // One more byte of word is over the bound: a segment_bytes omission.
+    let over = file(8);
+    let packing = pack_segments(&over, real_build, real_omit).unwrap();
+    assert!(packing.segments.is_empty());
+    assert_eq!(
+        packing.omissions,
+        [LexicalOmission {
+            path: b"a".to_vec(),
+            blob: over[0].blob,
+            source_bytes: over[0].bytes.len(),
+            reason: LexicalOmissionReason::SegmentBytes,
+            limit: MAX_SEGMENT_BYTES,
+        }]
+    );
+
+    // The dictionary bound is exact as well: 32,767 content words plus the
+    // path term "a" fill it; one more word is a segment_terms omission.
+    let full = [doc("a", words(0, MAX_TERMS - 1))];
+    let packing = pack_segments(&full, real_build, real_omit).unwrap();
+    assert!(packing.omissions.is_empty());
+    assert_eq!(packing.segments[0].term_count(), MAX_TERMS);
+    let over = [doc("a", words(0, MAX_TERMS))];
+    let packing = pack_segments(&over, real_build, real_omit).unwrap();
+    assert!(packing.segments.is_empty());
+    assert_eq!(
+        packing.omissions,
+        [LexicalOmission {
+            path: b"a".to_vec(),
+            blob: over[0].blob,
+            source_bytes: over[0].bytes.len(),
+            reason: LexicalOmissionReason::SegmentTerms,
+            limit: MAX_TERMS,
+        }]
+    );
 }
 
 #[test]

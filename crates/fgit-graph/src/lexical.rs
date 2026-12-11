@@ -48,6 +48,30 @@ use std::collections::{BTreeMap, btree_map::Entry};
 pub const PROFILE: &str = "ascii-word-postings-v1";
 pub const OMISSION_PROFILE: &str = "ascii-word-postings-omissions-v1";
 pub const MAX_SEGMENT_BYTES: usize = 1024 * 1024;
+
+// Segment admission charges the exact size of the canonical encoding, never an
+// estimate, so a segment (or one file alone) is refused only when its real
+// encoding would pass MAX_SEGMENT_BYTES (frankengit-1v5k). Every field is
+// fixed-width (encoding.rs `frame` plus fgit-codec's frame header).
+// `segment_size_accounting_is_the_exact_encoded_size` pins these against
+// `encode` in both formats and token profiles.
+//
+// Outside its documents, terms and postings a segment spends 131 bytes: the
+// codec frame (magic 4, codec version 4, domain tag 4 + 24, schema family
+// 4 + 22, schema version 4, payload length 4) and the segment byte string's
+// length 4, then three 16-byte namespace IDs, the format byte, and the document
+// and term counts (4 + 4).
+pub(crate) const SEGMENT_FRAME_BYTES: usize = 131;
+/// One document: ID 8, length-prefixed path 4 + len, native blob 20 or 32,
+/// content size 4.
+pub(crate) fn document_frame_bytes(path: &[u8], blob: &GitOid) -> usize {
+    16 + path.len() + blob.as_bytes().len()
+}
+/// One dictionary term: channel 1, length-prefixed term 4 + len, posting
+/// count 4. Each posting adds [`LexicalTokenProfile::posting_bytes`].
+pub(crate) const fn term_frame_bytes(term: &[u8]) -> usize {
+    9 + term.len()
+}
 pub const MAX_DOCUMENTS: usize = 2048;
 pub const MAX_POSTINGS: usize = 65_536;
 pub const MAX_TERMS: usize = 32_768;
@@ -279,7 +303,8 @@ impl LexicalSegment {
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
-        let (mut source_bytes, mut postings, mut encoded_bound) = (0usize, 0usize, 128usize);
+        let (mut source_bytes, mut postings, mut encoded_bytes) =
+            (0usize, 0usize, SEGMENT_FRAME_BYTES);
         for document in documents {
             *admitted = result.documents.len();
             check(live)?;
@@ -318,8 +343,8 @@ impl LexicalSegment {
                 .checked_add(result.documents.len() as u64)
                 .ok_or(LexicalError::Limit("document IDs"))?;
             bounded_add(
-                &mut encoded_bound,
-                64 + document.path.len(),
+                &mut encoded_bytes,
+                document_frame_bytes(document.path, &document.blob),
                 MAX_SEGMENT_BYTES,
                 "segment bytes",
             )?;
@@ -334,7 +359,6 @@ impl LexicalSegment {
                 (LexicalChannel::Path, document.path),
             ] {
                 token_profile.tokenize(bytes, live, |token, offset, length| {
-                    let token_bytes = token.len();
                     let term = Term {
                         channel,
                         bytes: token,
@@ -347,8 +371,8 @@ impl LexicalSegment {
                                 return Err(LexicalError::Limit("dictionary terms"));
                             }
                             bounded_add(
-                                &mut encoded_bound,
-                                13 + token_bytes,
+                                &mut encoded_bytes,
+                                term_frame_bytes(&entry.key().bytes),
                                 MAX_SEGMENT_BYTES,
                                 "segment bytes",
                             )?;
@@ -358,7 +382,7 @@ impl LexicalSegment {
                     if list.documents.last() != Some(&id) {
                         bounded_add(&mut postings, 1, MAX_POSTINGS, "postings")?;
                         bounded_add(
-                            &mut encoded_bound,
+                            &mut encoded_bytes,
                             token_profile.posting_bytes(),
                             MAX_SEGMENT_BYTES,
                             "segment bytes",
@@ -418,7 +442,7 @@ impl LexicalSegment {
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
-        let (mut postings, mut encoded_bound) = (0usize, 128usize);
+        let (mut postings, mut encoded_bytes) = (0usize, SEGMENT_FRAME_BYTES);
         for segment in segments {
             check(live)?;
             if segment.namespace != result.namespace {
@@ -438,8 +462,8 @@ impl LexicalSegment {
             for document in &segment.documents {
                 check(live)?;
                 bounded_add(
-                    &mut encoded_bound,
-                    64 + document.path.len(),
+                    &mut encoded_bytes,
+                    document_frame_bytes(&document.path, &document.blob),
                     MAX_SEGMENT_BYTES,
                     "segment bytes",
                 )?;
@@ -461,8 +485,8 @@ impl LexicalSegment {
                             return Err(LexicalError::Limit("dictionary terms"));
                         }
                         bounded_add(
-                            &mut encoded_bound,
-                            13 + term.bytes.len(),
+                            &mut encoded_bytes,
+                            term_frame_bytes(&term.bytes),
                             MAX_SEGMENT_BYTES,
                             "segment bytes",
                         )?;
@@ -470,7 +494,7 @@ impl LexicalSegment {
                     }
                 };
                 bounded_add(
-                    &mut encoded_bound,
+                    &mut encoded_bytes,
                     result.token_profile.posting_bytes() * columns.documents.len(),
                     MAX_SEGMENT_BYTES,
                     "segment bytes",

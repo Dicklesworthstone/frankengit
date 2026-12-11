@@ -2,7 +2,7 @@
 //! are explicit fixtures. These tests do not establish durable-backend behavior.
 use super::*;
 use crate::GenerationAuthority;
-use crate::lexical::{LexicalChannel, LexicalNamespace, LexicalQuery};
+use crate::lexical::{LexicalChannel, LexicalNamespace, LexicalOmissionReason, LexicalQuery};
 use fgit_authority::{
     AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityVersionToken, CasOutcome,
     HeadInit, HeadKey, HeadRead, HeadReadReceipt, ImmutableKey, MemoryAuthorityStore, PutOutcome,
@@ -192,6 +192,91 @@ fn refreshed_insert_delete_replace_and_rename_equal_full_rebuild_in_both_formats
         assert_eq!(hits.results.hits[0].document_id, 2);
         assert_eq!(hits.results.hits[0].spans[0].byte_offset, 0);
         assert_eq!(hits.results.hits[0].path, b"a");
+    }
+}
+
+/// A full rebuild through the shared first-fit packer, as the node builds one:
+/// cut at capacity, and a file over a segment by itself omitted.
+fn packed(source: LexicalSource, values: &Corpus) -> PreparedLexicalIndex {
+    let (namespace, format) = (source.namespace, source.namespace.object_format);
+    let packing = pack_segments(
+        values,
+        |window, position| {
+            LexicalSegment::build_prefix_with_profile(
+                LexicalTokenProfile::AsciiWordV1,
+                namespace,
+                position as u64 + 1,
+                window.iter().map(|(path, bytes)| SourceDocument {
+                    path,
+                    blob: blob(format, bytes),
+                    content: bytes,
+                }),
+                &mut || true,
+            )
+        },
+        |(path, bytes), error| {
+            LexicalOmission::for_segment_capacity(error, path, blob(format, bytes), bytes.len())
+        },
+    )
+    .unwrap();
+    PreparedLexicalIndex::with_omissions(
+        source,
+        packing.segments,
+        2,
+        packing.omissions,
+        &mut || true,
+    )
+    .unwrap()
+}
+
+#[test]
+fn refresh_with_cuts_and_a_segment_omission_equals_the_packed_full_rebuild() {
+    // `count` distinct 6-byte words from `from`.
+    let words = |from: usize, count: usize| -> Vec<u8> {
+        (from..from + count)
+            .flat_map(|n| format!("w{n:05} ").into_bytes())
+            .collect()
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let store = memory();
+        let old = source(format, 1);
+        let new = source(format, 2);
+        let index = LexicalIndexStore::new(&store, old.namespace, old.reference.clone()).unwrap();
+        let kept = words(0, 20_000);
+        let before = vec![
+            (b"m".to_vec(), kept.clone()),
+            (b"q".to_vec(), b"deleted".to_vec()),
+        ];
+        let reuse = base(&index, &packed(old, &before));
+        // a and k share one dictionary; the reused m cannot join them (40,000
+        // terms), so it starts the next segment; o alone exceeds a dictionary
+        // and is omitted; z starts a third segment with its absolute ID.
+        let after = vec![
+            (b"a".to_vec(), b"new small file".to_vec()),
+            (b"k".to_vec(), words(20_000, 20_000)),
+            (b"m".to_vec(), kept),
+            (b"o".to_vec(), words(40_000, 33_000)),
+            (b"z".to_vec(), b"tail".to_vec()),
+        ];
+        let rows = inputs(&reuse, &after);
+        assert_eq!(rows[2].content, None, "m is reused, not reread");
+        let (candidate, stats) = reuse
+            .prepare_with_omissions(new.clone(), &rows, 2, Vec::new(), &mut || true)
+            .unwrap();
+        let expected = packed(new, &after);
+        assert_same(&candidate, &expected);
+        assert_eq!(expected.segments.len(), 3);
+        assert_eq!(candidate.document_count(), 4);
+        assert_eq!(
+            candidate
+                .omissions()
+                .iter()
+                .map(|o| (o.path.as_slice(), o.reason))
+                .collect::<Vec<_>>(),
+            [(b"o".as_slice(), LexicalOmissionReason::SegmentTerms)]
+        );
+        // The omitted o was read and judged, so it counts as rebuilt.
+        assert_eq!((stats.reused_documents, stats.rebuilt_documents), (1, 4));
     }
 }
 

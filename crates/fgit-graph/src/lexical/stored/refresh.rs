@@ -12,7 +12,9 @@ use super::{
     SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid,
     payload, payload_key,
 };
-use crate::lexical::{SegmentRefusal, pack_segments};
+use crate::lexical::{
+    SEGMENT_FRAME_BYTES, SegmentRefusal, document_frame_bytes, pack_segments, term_frame_bytes,
+};
 
 /// A complete new inventory row. `None` explicitly requests the exact prior
 /// path/blob's postings. `Some(&[])` is a freshly read empty blob, not reuse.
@@ -247,7 +249,7 @@ impl LexicalReuse {
             documents: Vec::new(),
             terms: BTreeMap::new(),
         };
-        let (mut postings, mut encoded_bound) = (0, 128);
+        let (mut postings, mut encoded_bytes) = (0, SEGMENT_FRAME_BYTES);
         for (offset, &row) in rows.iter().enumerate() {
             *admitted = offset;
             check(live)?;
@@ -263,8 +265,8 @@ impl LexicalReuse {
                 .next()
                 .ok_or(LexicalError::Invalid("empty refresh document"))?;
             bounded_add(
-                &mut encoded_bound,
-                64 + document.path.len(),
+                &mut encoded_bytes,
+                document_frame_bytes(&document.path, &document.blob),
                 MAX_SEGMENT_BYTES,
                 "segment bytes",
             )?;
@@ -282,8 +284,8 @@ impl LexicalReuse {
                             return Err(LexicalError::Limit("dictionary terms"));
                         }
                         bounded_add(
-                            &mut encoded_bound,
-                            13 + entry.key().bytes.len(),
+                            &mut encoded_bytes,
+                            term_frame_bytes(&entry.key().bytes),
                             MAX_SEGMENT_BYTES,
                             "segment bytes",
                         )?;
@@ -291,7 +293,7 @@ impl LexicalReuse {
                     }
                 };
                 bounded_add(
-                    &mut encoded_bound,
+                    &mut encoded_bytes,
                     self.token_profile.posting_bytes(),
                     MAX_SEGMENT_BYTES,
                     "segment bytes",

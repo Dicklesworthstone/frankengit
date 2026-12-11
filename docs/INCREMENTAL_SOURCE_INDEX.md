@@ -69,7 +69,9 @@ recorded as an omission; its old postings cannot bypass the narrower limit.
 Previously omitted paths are always reread and reclassified. Restoring a limit
 therefore rebuilds newly admissible files while continuing to reuse unaffected
 postings. Indexed and omitted bytes both count toward the same source budget.
-Returned reused/rebuilt counts describe posting-bearing documents; omission
+Returned reused counts describe posting-bearing documents. Rebuilt counts
+cover every new or changed file the refresh read and tokenized, including one
+that then became a `segment_terms` or `segment_bytes` omission; omission
 coverage is read from the resulting index report.
 
 All present regular files enter the complete successor inventory. Old paths

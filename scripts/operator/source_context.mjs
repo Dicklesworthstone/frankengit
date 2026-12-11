@@ -14,8 +14,8 @@ const SYMBOL_INDEX_DECLARATIONS = 131_072, SYMBOL_TABLE_DECLARATIONS = 20_000;
 // `source` is this request's excerpt allowance (the server bounds
 // context_max_source_bytes to 64 MiB). `corpus` is the indexed corpus a reply
 // describes: the lexical and Rust-symbol indexes' shared source ceiling,
-// fgit-graph and fgit-forge MAX_SOURCE_BYTES, raised to 256 MiB by 2808b727c
-// (frankengit-xohj).
+// fgit-graph and fgit-forge MAX_SOURCE_BYTES. 2808b727c (x2mv.4.19) raised it
+// to 256 MiB; frankengit-xohj brought this script's corpus checks into line.
 export const LIMITS = Object.freeze({ response: 8 * 1024 * 1024, request: 256 * 1024,
   files: 32, anchors: 4096, windows: 128, source: 64 * 1024 * 1024, corpus: 256 * 1024 * 1024,
   file: 8 * 1024 * 1024, excerpts: 1024 * 1024, results: 100, work: 16 * 1024 * 1024,
@@ -272,8 +272,8 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence)
 // A file over the selected per-file bound, or one admitted file that alone
 // exceeds a fixed index-segment bound: 32,768 distinct terms or 1 MiB encoded
 // (docs/NATIVE_SOURCE_INDEX.md, frankengit-1v5k). Each segment reason binds
-// exactly one limit, and such a file can be smaller than its limit: about
-// 300 KB of distinct 8-byte words already encodes past 1 MiB.
+// exactly one limit, and such a file can be smaller than its limit: 32,000
+// distinct 12-byte words (about 416 KB) already encode past 1 MiB.
 const LEXICAL_SEGMENT_LIMITS = new Map([['segment_terms', 32_768], ['segment_bytes', 1024 * 1024]]);
 function lexicalOmissionDiagnostic(omission) {
   if (omission.reason === 'file_bytes') return omission.source_bytes > omission.limit;
