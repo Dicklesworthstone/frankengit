@@ -353,3 +353,88 @@ fn cancellation_after_a_deferred_batch_drains_every_private_batch_without_linkin
         close(node, root);
     }
 }
+
+#[test]
+fn segment_batches_pack_hundreds_of_objects_into_one_durable_unit_and_abandon_cleanly() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (node, root) = node(format);
+        let mut input: Vec<_> = (0..520)
+            .map(|index| {
+                let body = format!("segment batch import {index}").into_bytes();
+                (git_object_id(format, ObjectType::Blob, &body), body)
+            })
+            .collect();
+        input.sort_by_key(|(id, _)| *id);
+
+        // Refused/abandoned path: 520 objects stage into 1 single file in
+        // staging/, readable privately through ReceiveStaging, 0 files in
+        // objects/ or segments/, and dropping ReceiveStaging removes it cleanly.
+        let staging = ReceiveStaging::default();
+        let mut live = || true;
+        let control = ImportControl::new(&mut live);
+        let mut placement = Placements::new(&node)
+            .with_deferred(Some(&staging))
+            .with_segment_batches(true);
+        for (id, body) in &input {
+            placement
+                .push(
+                    *id,
+                    IdentifiedGitObject::identify(format, ObjectType::Blob, body.clone()),
+                    &control,
+                )
+                .unwrap();
+        }
+        placement.finish(&control).unwrap();
+        assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 1);
+        assert!(!node.fabric.batch_segments_dir().exists());
+        for (id, body) in &input {
+            assert!(matches!(
+                node.fabric.read_whole(*id),
+                Err(StoreRefusal::ObjectAbsent)
+            ));
+            let private = staging
+                .read_object_bounded(&node.fabric, *id, 1024)
+                .unwrap()
+                .expect("object readable from private staged segment");
+            assert_eq!(private.payload(), body.as_slice());
+        }
+        drop(placement);
+        drop(staging);
+        assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
+        assert!(!node.fabric.batch_segments_dir().exists());
+
+        // Permitted twin: publish links 1 single `.seg` file in segments/<ns>/
+        // and clears staging/, making all 520 objects durably readable.
+        let staging = ReceiveStaging::default();
+        let mut live = || true;
+        let control = ImportControl::new(&mut live);
+        let mut placement = Placements::new(&node)
+            .with_deferred(Some(&staging))
+            .with_segment_batches(true);
+        for (id, body) in &input {
+            placement
+                .push(
+                    *id,
+                    IdentifiedGitObject::identify(format, ObjectType::Blob, body.clone()),
+                    &control,
+                )
+                .unwrap();
+        }
+        placement.finish(&control).unwrap();
+        assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 1);
+        staging.publish(&node.fabric, &mut || true).unwrap();
+        assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(node.fabric.batch_segments_dir())
+                .unwrap()
+                .count(),
+            1
+        );
+        for (id, body) in &input {
+            assert_eq!(node.fabric.read_whole(*id).unwrap().object.payload(), body);
+        }
+        drop(placement);
+        drop(staging);
+        close(node, root);
+    }
+}

@@ -913,7 +913,10 @@ impl OneNode {
         if compacted_is_real_dir {
             dirs.push((compacted_root.join("segments"), ".seg", true));
         }
-        let mut any_dir = false;
+        let batch_seg_candidates = self
+            .fabric
+            .list_batch_segment_candidates(MAX_GC_PHYSICAL_SCAN)?;
+        let mut any_dir = !batch_seg_candidates.is_empty();
         for (dir, _, _) in &dirs {
             if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
                 any_dir = true;
@@ -927,6 +930,7 @@ impl OneNode {
             .fabric
             .active_compaction_info()?
             .map_or_else(BTreeSet::new, |info| info.active_segment_filenames);
+        let initial_compacted_oids = self.fabric.active_compacted_object_ids()?;
 
         let initial_materialized = self
             .materialize_admission_in(request)
@@ -1009,15 +1013,36 @@ impl OneNode {
             }
         }
 
-        if candidates.is_empty() {
+        let mut superseded_batch_segs: Vec<(String, u64, Vec<GitOid>)> = Vec::new();
+        for (name, _path, len, oids) in batch_seg_candidates {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            if oids.is_empty() {
+                continue;
+            }
+            let all_superseded = oids.iter().all(|oid| {
+                !initial_retained.contains(oid) || initial_compacted_oids.contains(oid)
+            });
+            if all_superseded {
+                superseded_batch_segs.push((name, len, oids));
+            }
+        }
+
+        if candidates.is_empty() && superseded_batch_segs.is_empty() {
             return Ok(MicrosegmentArtifactGcSummary::default());
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         let mut summary = MicrosegmentArtifactGcSummary {
-            superseded_entries: candidates.len(),
+            superseded_entries: candidates.len().saturating_add(superseded_batch_segs.len()),
             reclaimable_bytes: candidates
                 .iter()
-                .fold(0_u64, |acc, (_, _, len, _)| acc.saturating_add(*len)),
+                .fold(0_u64, |acc, (_, _, len, _)| acc.saturating_add(*len))
+                .saturating_add(
+                    superseded_batch_segs
+                        .iter()
+                        .fold(0_u64, |acc, (_, len, _)| acc.saturating_add(*len)),
+                ),
             freed_bytes: 0,
         };
         if !apply {
@@ -1059,6 +1084,7 @@ impl OneNode {
             .fabric
             .active_compaction_info()?
             .map_or_else(BTreeSet::new, |info| info.active_segment_filenames);
+        let fresh_compacted_oids = self.fabric.active_compacted_object_ids()?;
         let mut deleted = 0_usize;
         let mut reclaimable = 0_u64;
         for (path, manifest_id, len, is_compacted_seg) in candidates {
@@ -1110,6 +1136,34 @@ impl OneNode {
                         detail: err.to_string(),
                     });
                 }
+            }
+        }
+        for (name, len, oids) in superseded_batch_segs {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            let mut safe_to_remove = true;
+            for oid in &oids {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                if fresh_retained.contains(oid)
+                    && (!fresh_compacted_oids.contains(oid)
+                        || self.fabric.verify_compacted_object_readback(*oid).is_err())
+                {
+                    safe_to_remove = false;
+                    break;
+                }
+            }
+            if !safe_to_remove {
+                continue;
+            }
+            if self.fabric.remove_superseded_batch_segment(&name)?
+                == fgit_object_fabric::fabric::DeletionReceipt::Deleted
+            {
+                deleted = deleted.saturating_add(1);
+                reclaimable = reclaimable.saturating_add(len);
+                summary.freed_bytes = summary.freed_bytes.saturating_add(len);
             }
         }
         summary.superseded_entries = deleted;

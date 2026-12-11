@@ -11,12 +11,22 @@ use crate::receive_staging::ReceiveStaging;
 use crate::{NodeRefusal, OBJECT_CODEC_NAMESPACE};
 use fgit_crypto::IdentifiedGitObject;
 use fgit_object_fabric::fabric::{PlacementAdmission, VerifiedObject};
-use fgit_object_fabric::local::StagedBatch;
+use fgit_object_fabric::local::{
+    BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES, BATCH_SEGMENT_MAX_PAYLOAD_BYTES,
+    BATCH_SEGMENT_MAX_RECORDS, StagedBatch,
+};
 use fgit_resource::{Grade, LeakDisposition, ObligationLedger, RegionId, ResourceVector};
 use fgit_types::GitOid;
 
 const CHUNK_OBJECTS: usize = 256;
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Minimum total object count at which bulk local imports switch from loose
+/// per-object files to durable immutable batch segments (analogous to upstream
+/// Git's `transfer.unpackLimit`; avoids tiny-segment fragmentation on small
+/// imports while eliminating thousands of per-object `fsync`s on bulk imports).
+pub(super) const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
+const SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT: usize = 512;
+const SEGMENT_TARGET_ENCODED_BYTES: usize = 14 * 1024 * 1024;
 
 pub(super) struct Placements<'a> {
     node: &'a OneNode,
@@ -24,6 +34,7 @@ pub(super) struct Placements<'a> {
     bytes: usize,
     in_flight: Option<InFlight>,
     deferred: Option<&'a ReceiveStaging>,
+    segment_batches: bool,
 }
 
 /// A staged batch and the ledger holding its reservations.
@@ -40,6 +51,7 @@ impl<'a> Placements<'a> {
             bytes: 0,
             in_flight: None,
             deferred: None,
+            segment_batches: false,
         }
     }
 
@@ -47,12 +59,38 @@ impl<'a> Placements<'a> {
         self.deferred = staging;
         self
     }
+
+    pub(super) const fn with_segment_batches(mut self, enabled: bool) -> Self {
+        self.segment_batches = enabled;
+        self
+    }
+
     pub(super) fn prepare(
         &mut self,
         length: usize,
         control: &ImportControl<'_>,
     ) -> Result<(), LooseGitImportRefusal> {
         control.checkpoint()?;
+        if self.segment_batches {
+            if self.objects.is_empty() {
+                return Ok(());
+            }
+            let max_raw = BATCH_SEGMENT_MAX_PAYLOAD_BYTES as usize;
+            let next_raw = self.bytes.saturating_add(length);
+            let next_est = self
+                .objects
+                .len()
+                .saturating_add(1)
+                .saturating_mul(SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT)
+                .saturating_add(next_raw);
+            if self.objects.len() == BATCH_SEGMENT_MAX_RECORDS
+                || next_raw > max_raw
+                || next_est > SEGMENT_TARGET_ENCODED_BYTES
+            {
+                self.flush(control)?;
+            }
+            return Ok(());
+        }
         if self.objects.len() == CHUNK_OBJECTS || length > CHUNK_BYTES.saturating_sub(self.bytes) {
             self.flush(control)?;
         }
@@ -85,7 +123,12 @@ impl Placements<'_> {
         mut observe: Option<&mut dyn FnMut(GitOid, [u8; 32])>,
     ) -> Result<(), LooseGitImportRefusal> {
         self.prepare(object.body().len(), control)?;
-        if object.body().len() > CHUNK_BYTES {
+        let single_object_limit = if self.segment_batches {
+            BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES
+        } else {
+            CHUNK_BYTES
+        };
+        if object.body().len() > single_object_limit {
             if let Some(staging) = self.deferred {
                 // Large objects must use the same private custody as ordinary
                 // chunks; the direct placement fast path would leak them on
@@ -191,12 +234,41 @@ impl Placements<'_> {
                 return Err(node_error(NodeRefusal::from(error)));
             }
         };
+        let pending_objects = std::mem::take(&mut self.objects);
+        self.bytes = 0;
+        if self.segment_batches {
+            if let Some(staging) = self.deferred {
+                return match self.node.fabric.stage_synced_segment_if_absent(
+                    &pending_objects,
+                    PlacementAdmission::new(&ledger, grant),
+                    &mut || control.is_live(),
+                ) {
+                    Ok(segment) => {
+                        control.after(staging.retain_synced_segment((ledger, segment)), node_error)
+                    }
+                    Err(error) => {
+                        if !ledger.close().is_quiescent() {
+                            return Err(node_error(NodeRefusal::ResourceContainment));
+                        }
+                        control.after(Err(error), |e| node_error(NodeRefusal::from(e)))
+                    }
+                };
+            }
+            let result = self.node.fabric.put_segment_batch_if_absent(
+                &pending_objects,
+                PlacementAdmission::new(&ledger, grant),
+                &mut || control.is_live(),
+            );
+            if !ledger.close().is_quiescent() {
+                return Err(node_error(NodeRefusal::ResourceContainment));
+            }
+            return control.after(result, |e| node_error(NodeRefusal::from(e))).map(|_| ());
+        }
         let staged = self.node.fabric.stage_batch_if_absent(
-            std::mem::take(&mut self.objects),
+            pending_objects,
             PlacementAdmission::new(&ledger, grant),
             &mut || control.is_live(),
         );
-        self.bytes = 0;
         match staged {
             Ok(batch) => {
                 self.in_flight = Some(InFlight { batch, ledger });

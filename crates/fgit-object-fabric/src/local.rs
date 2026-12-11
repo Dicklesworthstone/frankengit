@@ -38,6 +38,13 @@ pub use compacted::{
     compacted_segment_limits,
 };
 
+#[path = "local_segments.rs"]
+mod segments;
+pub use segments::{
+    BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES, BATCH_SEGMENT_MAX_PAYLOAD_BYTES,
+    BATCH_SEGMENT_MAX_RECORDS, SyncedSegment,
+};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -239,6 +246,7 @@ pub struct LocalFilesystemFabric {
     crash_point: Option<LocalCrashPoint>,
     staging_leases: Arc<staging::StageLeases>,
     compacted_cache: Arc<std::sync::RwLock<compacted::CompactedIndexCache>>,
+    segments_cache: Arc<std::sync::RwLock<segments::BatchSegmentsCache>>,
 }
 
 impl LocalFilesystemFabric {
@@ -266,6 +274,7 @@ impl LocalFilesystemFabric {
             crash_point: config.crash_point,
             staging_leases: Arc::default(),
             compacted_cache: Arc::new(Self::new_compacted_cache()),
+            segments_cache: Arc::new(Self::new_batch_segments_cache()),
         };
         for directory in [
             fabric.root.clone(),
@@ -533,7 +542,13 @@ impl LocalFilesystemFabric {
         match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
             Ok(object) => Ok(object),
             Err(StoreRefusal::ObjectAbsent) => {
-                self.load_compacted_object_within(identity, maximum_payload)
+                match self.load_compacted_object_within(identity, maximum_payload) {
+                    Ok(object) => Ok(object),
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        self.load_batch_segment_object_within(identity, maximum_payload)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         }
@@ -640,7 +655,13 @@ impl LocalFilesystemFabric {
         ) {
             Ok(pair) => pair,
             Err(StoreRefusal::ObjectAbsent) => {
-                return self.read_compacted_header_bounded(identity, maximum_payload_bytes);
+                return match self.read_compacted_header_bounded(identity, maximum_payload_bytes) {
+                    Ok(header) => Ok(header),
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        self.read_batch_segment_header_bounded(identity, maximum_payload_bytes)
+                    }
+                    Err(error) => Err(error),
+                };
             }
             Err(error) => return Err(error),
         };
@@ -985,13 +1006,15 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
                     return Err(StoreRefusal::StoredObjectIdentityCollision);
                 }
                 // Establish our own fence: another writer may have linked a
-                // verified loose file (or activated a compacted segment) whose
-                // parent directory still needs a durability fence.
+                // verified loose file, compacted segment, or batch segment
+                // whose parent directory still needs a durability fence.
                 let path = self.object_path(object.identity());
                 if fs::symlink_metadata(&path).is_ok() {
                     sync_directory(path.parent().ok_or(StoreRefusal::MalformedStoredObject)?)?;
-                } else {
+                } else if self.lookup_compacted_location(object.identity())?.is_some() {
                     sync_directory(&self.compacted_segments_dir())?;
+                } else {
+                    sync_directory(&self.batch_segments_dir())?;
                 }
                 self.crash_if(LocalCrashPoint::AfterPublishDirectorySync)?;
                 return Ok(PutIfAbsent::AlreadyPresent {

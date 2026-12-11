@@ -118,7 +118,7 @@ pub(super) struct CompactedIndexCache {
     active_ptr_bytes: Option<Vec<u8>>,
     hwm_bytes: Option<Vec<u8>>,
     active_info: Option<ActiveCompactionInfo>,
-    locations: BTreeMap<GitOid, CompactedObjectLocation>,
+    pub(super) locations: BTreeMap<GitOid, CompactedObjectLocation>,
 }
 
 #[derive(Debug, Clone)]
@@ -530,15 +530,13 @@ impl LocalFilesystemFabric {
     }
 
     /// Loads and cryptographically verifies one whole object directly from a
-    /// published compacted `.seg` file under `maximum_payload`.
-    pub(super) fn load_compacted_object_within(
+    /// verified segment location under `maximum_payload`.
+    pub(super) fn load_segment_location_within(
         &self,
+        loc: &CompactedObjectLocation,
         identity: GitOid,
         maximum_payload: Option<u64>,
     ) -> Result<VerifiedObject, StoreRefusal> {
-        let loc = self
-            .lookup_compacted_location(identity)?
-            .ok_or(StoreRefusal::ObjectAbsent)?;
         if let Some(maximum) = maximum_payload
             && loc.payload_len > maximum
         {
@@ -548,7 +546,7 @@ impl LocalFilesystemFabric {
             });
         }
         let mut file = open_regular_segment_file(&loc.segment_path)?;
-        let envelope = self.read_envelope_at(&mut file, &loc, identity)?;
+        let envelope = self.read_envelope_at(&mut file, loc, identity)?;
         let payload_len =
             usize::try_from(loc.payload_len).map_err(|_| StoreRefusal::LengthOverflow)?;
         file.seek(SeekFrom::Start(loc.payload_offset))
@@ -567,6 +565,41 @@ impl LocalFilesystemFabric {
         Ok(object)
     }
 
+    /// Loads and cryptographically verifies one whole object directly from a
+    /// published compacted `.seg` file under `maximum_payload`.
+    pub(super) fn load_compacted_object_within(
+        &self,
+        identity: GitOid,
+        maximum_payload: Option<u64>,
+    ) -> Result<VerifiedObject, StoreRefusal> {
+        let loc = self
+            .lookup_compacted_location(identity)?
+            .ok_or(StoreRefusal::ObjectAbsent)?;
+        self.load_segment_location_within(&loc, identity, maximum_payload)
+    }
+
+    /// Reads one verified segment object's envelope header without buffering
+    /// its payload.
+    pub(super) fn read_segment_header_at(
+        &self,
+        loc: &CompactedObjectLocation,
+        identity: GitOid,
+        maximum_payload_bytes: u64,
+    ) -> Result<StoredObjectHeader, StoreRefusal> {
+        if loc.payload_len > maximum_payload_bytes {
+            return Err(StoreRefusal::StreamingBudgetExceeded {
+                offered: loc.payload_len,
+                maximum: maximum_payload_bytes,
+            });
+        }
+        let mut file = open_regular_segment_file(&loc.segment_path)?;
+        let envelope = self.read_envelope_at(&mut file, loc, identity)?;
+        Ok(StoredObjectHeader {
+            kind: envelope.object_kind(),
+            payload_length: loc.payload_len,
+        })
+    }
+
     /// Reads one compacted object's verified envelope header without reading or
     /// buffering its payload.
     pub(super) fn read_compacted_header_bounded(
@@ -577,6 +610,21 @@ impl LocalFilesystemFabric {
         let loc = self
             .lookup_compacted_location(identity)?
             .ok_or(StoreRefusal::ObjectAbsent)?;
+        self.read_segment_header_at(&loc, identity, maximum_payload_bytes)
+    }
+
+    /// Opens a verified segment file positioned at the exact start of
+    /// `identity`'s payload for bounded chunked verification in `LocalBlobStream`.
+    pub(super) fn open_segment_payload_slice_at(
+        &self,
+        loc: &CompactedObjectLocation,
+        identity: GitOid,
+        maximum_payload_bytes: u64,
+        expected_kind: Option<ObjectKind>,
+    ) -> Result<(File, ObjectEnvelope, u64), StoreRefusal> {
+        if expected_kind.is_some_and(|kind| loc.object_kind != kind) {
+            return Err(StoreRefusal::NativeObjectIdentityMismatch);
+        }
         if loc.payload_len > maximum_payload_bytes {
             return Err(StoreRefusal::StreamingBudgetExceeded {
                 offered: loc.payload_len,
@@ -584,11 +632,13 @@ impl LocalFilesystemFabric {
             });
         }
         let mut file = open_regular_segment_file(&loc.segment_path)?;
-        let envelope = self.read_envelope_at(&mut file, &loc, identity)?;
-        Ok(StoredObjectHeader {
-            kind: envelope.object_kind(),
-            payload_length: loc.payload_len,
-        })
+        let envelope = self.read_envelope_at(&mut file, loc, identity)?;
+        if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
+            return Err(StoreRefusal::NativeObjectIdentityMismatch);
+        }
+        file.seek(SeekFrom::Start(loc.payload_offset))
+            .map_err(|err| storage_error(StorageOperation::ReadBody, err))?;
+        Ok((file, envelope, loc.payload_len))
     }
 
     /// Opens a compacted segment file positioned at the exact start of
@@ -602,23 +652,7 @@ impl LocalFilesystemFabric {
         let loc = self
             .lookup_compacted_location(identity)?
             .ok_or(StoreRefusal::ObjectAbsent)?;
-        if expected_kind.is_some_and(|kind| loc.object_kind != kind) {
-            return Err(StoreRefusal::NativeObjectIdentityMismatch);
-        }
-        if loc.payload_len > maximum_payload_bytes {
-            return Err(StoreRefusal::StreamingBudgetExceeded {
-                offered: loc.payload_len,
-                maximum: maximum_payload_bytes,
-            });
-        }
-        let mut file = open_regular_segment_file(&loc.segment_path)?;
-        let envelope = self.read_envelope_at(&mut file, &loc, identity)?;
-        if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
-            return Err(StoreRefusal::NativeObjectIdentityMismatch);
-        }
-        file.seek(SeekFrom::Start(loc.payload_offset))
-            .map_err(|err| storage_error(StorageOperation::ReadBody, err))?;
-        Ok((file, envelope, loc.payload_len))
+        self.open_segment_payload_slice_at(&loc, identity, maximum_payload_bytes, expected_kind)
     }
 
     /// Performs an independent fresh cryptographic readback of `identity`
@@ -816,7 +850,7 @@ fn open_regular_lock_file(path: &Path) -> Result<File, StoreRefusal> {
     Ok(file)
 }
 
-fn open_regular_segment_file(path: &Path) -> Result<File, StoreRefusal> {
+pub(super) fn open_regular_segment_file(path: &Path) -> Result<File, StoreRefusal> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             StoreRefusal::CompactionStateCorrupt

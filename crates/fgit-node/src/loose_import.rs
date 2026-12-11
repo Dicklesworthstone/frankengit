@@ -416,7 +416,10 @@ impl OneNode {
         // All required local edges and object bodies have now verified. The
         // standalone API places immutable names; durable import retains only
         // private synced batches until admission prepares its first commit.
-        let mut placements = placement::Placements::new(self).with_deferred(staging);
+        let use_segment_batches = validated.objects.len() >= placement::SEGMENT_BATCH_MIN_OBJECTS;
+        let mut placements = placement::Placements::new(self)
+            .with_deferred(staging)
+            .with_segment_batches(use_segment_batches);
         let has_captures = !captured.is_empty();
         let placed = (|| {
             let mut observe = |identity, commitment| {

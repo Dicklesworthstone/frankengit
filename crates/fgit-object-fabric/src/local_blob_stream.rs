@@ -229,11 +229,19 @@ impl LocalFilesystemFabric {
                 (file, envelope, stored, false)
             }
             Err(StoreRefusal::ObjectAbsent) => {
-                let (file, envelope, stored) = self.open_compacted_payload_slice(
+                let (file, envelope, stored) = match self.open_compacted_payload_slice(
                     identity,
                     maximum_payload_bytes,
                     expected_kind,
-                )?;
+                ) {
+                    Ok(opened) => opened,
+                    Err(StoreRefusal::ObjectAbsent) => self.open_batch_segment_payload_slice(
+                        identity,
+                        maximum_payload_bytes,
+                        expected_kind,
+                    )?,
+                    Err(error) => return Err(error),
+                };
                 (file, envelope, stored, true)
             }
             Err(error) => return Err(error),

@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fgit_object_fabric::fabric::{PlacementAdmission, StoreRefusal, VerifiedObject};
-use fgit_object_fabric::local::{LocalFilesystemFabric, SyncedBatch, SyncedBlob};
+use fgit_object_fabric::local::{LocalFilesystemFabric, SyncedBatch, SyncedBlob, SyncedSegment};
 use fgit_pack::{CanonicalObjectSource, CanonicalPackObject, PackWriteError};
 use fgit_resource::{Grade, LeakDisposition, ObligationLedger, RegionId, ResourceVector};
 use fgit_types::{GitOid, RefusalCode};
@@ -51,6 +51,7 @@ pub struct ReceiveStaging {
 #[derive(Default)]
 struct State {
     batches: Vec<(ObligationLedger, SyncedBatch)>,
+    segments: Vec<(ObligationLedger, SyncedSegment)>,
     blobs: Vec<(ObligationLedger, SyncedBlob)>,
     // Exact owned identity -> batch index: private graph reads never scan all batches.
     staged: BTreeMap<GitOid, Custody>,
@@ -66,6 +67,7 @@ struct State {
 #[derive(Clone, Copy)]
 enum Custody {
     Batch(usize),
+    Segment(usize),
     Blob(usize),
 }
 
@@ -89,6 +91,7 @@ impl std::fmt::Debug for ReceiveStaging {
         let state = self.lock();
         f.debug_struct("ReceiveStaging")
             .field("batches", &state.batches.len())
+            .field("segments", &state.segments.len())
             .field("streamed_blobs", &state.blobs.len())
             .field("staged", &state.staged.len())
             .field("received_packs_pending", &state.received_packs.len())
@@ -145,6 +148,12 @@ impl ReceiveStaging {
         let object = match *custody {
             Custody::Batch(index) => state
                 .batches
+                .get(index)
+                .ok_or(NodeRefusal::ResourceContainment)?
+                .1
+                .read_object_bounded(fabric, identity, maximum_payload_bytes),
+            Custody::Segment(index) => state
+                .segments
                 .get(index)
                 .ok_or(NodeRefusal::ResourceContainment)?
                 .1
@@ -228,6 +237,30 @@ impl ReceiveStaging {
         Ok(())
     }
 
+    /// Retains one already-synced private batch segment (up to `4,096`
+    /// objects synced in a single `.seg` file) and its reservation owner
+    /// (`frankengit-pc9g`).
+    pub(crate) fn retain_synced_segment(
+        &self,
+        staged: (ObligationLedger, SyncedSegment),
+    ) -> Result<(), NodeRefusal> {
+        let mut state = self.lock();
+        if state.published || state.failed.is_some() {
+            drop(state);
+            settle_abandoned_segment(staged);
+            return Err(NodeRefusal::ResourceContainment);
+        }
+        let index = state.segments.len();
+        for identity in staged.1.identities() {
+            state
+                .staged
+                .entry(*identity)
+                .or_insert(Custody::Segment(index));
+        }
+        state.segments.push(staged);
+        Ok(())
+    }
+
     /// Retain a fully authenticated, synced streamed blob without linking its
     /// permanent name. The owner keeps the original commitments for publication.
     pub(crate) fn retain_synced_blob(
@@ -276,6 +309,30 @@ impl ReceiveStaging {
                 for remaining in batches {
                     settle_abandoned(remaining);
                 }
+                for remaining in state.segments.drain(..) {
+                    settle_abandoned_segment(remaining);
+                }
+                for remaining in state.blobs.drain(..) {
+                    settle_abandoned_blob(remaining);
+                }
+                let refusal = failure.refusal();
+                state.failed = Some(failure);
+                state.received_packs.clear();
+                return Err(refusal);
+            }
+        }
+        let mut segments = std::mem::take(&mut state.segments).into_iter();
+        while let Some((ledger, segment)) = segments.next() {
+            let outcome = fabric.publish_synced_segment(segment, live);
+            let failure = if ledger.close().is_quiescent() {
+                outcome.err().map(Failure::Store)
+            } else {
+                Some(Failure::Containment)
+            };
+            if let Some(failure) = failure {
+                for remaining in segments {
+                    settle_abandoned_segment(remaining);
+                }
                 for remaining in state.blobs.drain(..) {
                     settle_abandoned_blob(remaining);
                 }
@@ -321,6 +378,9 @@ impl Drop for ReceiveStaging {
         for staged in state.batches.drain(..) {
             settle_abandoned(staged);
         }
+        for staged in state.segments.drain(..) {
+            settle_abandoned_segment(staged);
+        }
         for staged in state.blobs.drain(..) {
             settle_abandoned_blob(staged);
         }
@@ -330,6 +390,11 @@ impl Drop for ReceiveStaging {
 /// Abandons one batch: removes its staged files and settles its reservations.
 fn settle_abandoned((ledger, batch): (ObligationLedger, SyncedBatch)) {
     let _abandoned = batch.abandon();
+    let _closed = ledger.close();
+}
+
+fn settle_abandoned_segment((ledger, segment): (ObligationLedger, SyncedSegment)) {
+    let _abandoned = segment.abandon();
     let _closed = ledger.close();
 }
 
