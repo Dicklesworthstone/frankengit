@@ -55,8 +55,9 @@ test('the symbol corpus is bounded by the 256 MiB index ceiling, not the 64 MiB 
     for (const channel of [r.content, r.path]) channel.indexed_source_bytes = lexicalBytes;
     try { validate(response, q); return 'ok'; } catch (error) { return error.code ?? error.message; }
   };
-  // Each channel exactly at the ceiling is accepted; the two corpora are
-  // checked separately (Rust files are a subset of the lexical corpus).
+  // Each channel exactly at the ceiling is accepted. The corpora are checked
+  // separately: the symbol corpus can exceed the lexical one, since a Rust
+  // file omitted lexically (segment_bytes) can still be symbol-indexed.
   for (const [symbolBytes, lexicalBytes] of [[64 * MIB + 1, 64 * MIB + 1025], [200 * MIB, 200 * MIB + 1024],
     [256 * MIB - 1024, 256 * MIB], [256 * MIB, 4 * MIB]]) assert.equal(outcome(symbolBytes, lexicalBytes), 'ok', `${symbolBytes}/${lexicalBytes}`);
   assert.equal(outcome(256 * MIB + 1, 256 * MIB), 'invalid_context_counter');
