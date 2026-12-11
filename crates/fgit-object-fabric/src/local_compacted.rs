@@ -50,6 +50,17 @@ const MAX_COMPACTED_PTR_BYTES: u64 = 4_096;
 const GENERATION_SCHEMA: &str = "frankengit.compacted_generation.v1";
 const ACTIVE_PTR_SCHEMA: &str = "frankengit.compaction_active.v1";
 const HWM_SCHEMA: &str = "frankengit.compaction_hwm.v1";
+const ACTIVATION_LOCK_FILE: &str = ".activate-v1.lock";
+
+struct ActivationLockGuard {
+    file: File,
+}
+
+impl Drop for ActivationLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 
 /// Limits covering both Tier-1 microsegments (`<= 64 KiB`) and Tier-2 medium
 /// segments (`<= 4 MiB` payloads, `<= 16 MiB` total segment bytes).
@@ -257,6 +268,12 @@ impl LocalFilesystemFabric {
             return Err(StoreRefusal::TooManyEntries);
         }
 
+        // Serialize concurrent cross-process / cross-thread activations under an
+        // exclusive OS file lock on `compacted/<ns>/.activate-v1.lock` so the
+        // read-hwm -> read-ptr -> write .gen -> rename active.ptr -> rename hwm.seq
+        // critical section can never race or regress sequence/authority_generation.
+        let _activation_lock = self.acquire_compaction_activation_lock()?;
+
         // First validate any existing active/hwm state fail-closed.
         let existing_hwm = self.read_hwm_checked()?;
         let existing_ptr = self.read_active_ptr_checked()?;
@@ -276,6 +293,9 @@ impl LocalFilesystemFabric {
                         observed_sequence: ptr.sequence,
                         high_water_sequence: hwm.sequence,
                     });
+                }
+                if ptr.sequence == hwm.sequence && ptr.generation_id_hex != hwm.generation_id_hex {
+                    return Err(StoreRefusal::CompactionStateCorrupt);
                 }
                 (
                     ptr.sequence.max(hwm.sequence),
@@ -387,8 +407,14 @@ impl LocalFilesystemFabric {
     /// Validates active/hwm anti-rollback state and refreshes the derived
     /// in-memory location index whenever `active.ptr` or `hwm.seq` bytes changed.
     pub(super) fn ensure_compacted_index_fresh(&self) -> Result<(), StoreRefusal> {
-        let ptr_bytes = read_optional_small_file(&self.compacted_active_pointer_path())?;
+        // Linearizable lock-free read ordering: writers always publish
+        // `.gen(N+1)` -> `active.ptr(N+1)` -> `hwm.seq(N+1)` under the
+        // exclusive activation lock. Reading `hwm.seq` FIRST and `active.ptr`
+        // SECOND guarantees a concurrent activation can only advance
+        // `active.ptr` to `>= hwm`, preventing false-positive rollback errors
+        // while still failing closed on genuine rollback (`active.ptr < hwm`).
         let hwm_bytes = read_optional_small_file(&self.compacted_hwm_path())?;
+        let ptr_bytes = read_optional_small_file(&self.compacted_active_pointer_path())?;
         {
             let cache = self
                 .compacted_cache
@@ -477,6 +503,13 @@ impl LocalFilesystemFabric {
             .compacted_cache
             .write()
             .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
+        if cache
+            .active_info
+            .as_ref()
+            .is_some_and(|existing| existing.sequence > info.sequence)
+        {
+            return Ok(());
+        }
         cache.active_ptr_bytes = ptr_bytes;
         cache.hwm_bytes = hwm_bytes;
         cache.active_info = Some(info);
@@ -722,31 +755,65 @@ impl LocalFilesystemFabric {
         Ok((locations, active_seg_names, total_bytes))
     }
 
-    fn read_hwm_checked(&self) -> Result<Option<ParsedHwm>, StoreRefusal> {
-        let path = self.compacted_hwm_path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => return Err(StoreRefusal::CompactionStateCorrupt),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(storage_error(StorageOperation::ReadBody, err)),
+    fn acquire_compaction_activation_lock(&self) -> Result<ActivationLockGuard, StoreRefusal> {
+        let comp_dir = self.compacted_dir();
+        self.create_directory(&comp_dir)?;
+        if !self.managed_directory_exists(&comp_dir, StorageOperation::PublishRetentionRoot)? {
+            return Err(StoreRefusal::CompactionStateCorrupt);
         }
-        let bytes = bounded_read::read(&path, MAX_COMPACTED_PTR_BYTES)
-            .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-        parse_hwm(&bytes).map(Some)
+        let lock_path = comp_dir.join(ACTIVATION_LOCK_FILE);
+        let file = open_regular_lock_file(&lock_path)?;
+        file.lock()
+            .map_err(|err| storage_error(StorageOperation::PublishRetentionRoot, err))?;
+        Ok(ActivationLockGuard { file })
+    }
+
+    fn read_hwm_checked(&self) -> Result<Option<ParsedHwm>, StoreRefusal> {
+        read_optional_small_file(&self.compacted_hwm_path())?
+            .as_deref()
+            .map(parse_hwm)
+            .transpose()
     }
 
     fn read_active_ptr_checked(&self) -> Result<Option<ParsedActivePtr>, StoreRefusal> {
-        let path = self.compacted_active_pointer_path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => return Err(StoreRefusal::CompactionStateCorrupt),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(storage_error(StorageOperation::ReadBody, err)),
-        }
-        let bytes = bounded_read::read(&path, MAX_COMPACTED_PTR_BYTES)
-            .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-        parse_active_ptr(&bytes).map(Some)
+        read_optional_small_file(&self.compacted_active_pointer_path())?
+            .as_deref()
+            .map(parse_active_ptr)
+            .transpose()
     }
+}
+
+fn open_regular_lock_file(path: &Path) -> Result<File, StoreRefusal> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err(StoreRefusal::CompactionStateCorrupt);
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(linux_o_nofollow_cloexec())
+            .open(path)
+            .map_err(|err| storage_error(StorageOperation::PublishRetentionRoot, err))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|err| storage_error(StorageOperation::PublishRetentionRoot, err))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| storage_error(StorageOperation::PublishRetentionRoot, err))?;
+    if !opened.is_file() {
+        return Err(StoreRefusal::CompactionStateCorrupt);
+    }
+    Ok(file)
 }
 
 fn open_regular_segment_file(path: &Path) -> Result<File, StoreRefusal> {
@@ -1152,4 +1219,269 @@ fn is_simple_filename(name: &str) -> bool {
         && !name.contains('\\')
         && !name.contains("..")
         && !name.starts_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use fgit_crypto::git_object_id;
+    use fgit_types::{
+        CANONICAL_CODEC_VERSION, Digest, DigestAlgorithmId, DigestBytes, GenerationId,
+        GitHashAlgorithm,
+    };
+
+    use super::{
+        CompactionActivationRequest, LocalFilesystemFabric, ObjectKind, StoreRefusal,
+        VerifiedObject, compacted_segment_limits, encode_hwm, hex,
+    };
+    use crate::fabric::{ManifestLimits, SegmentManifest};
+    use crate::local::LocalFilesystemConfig;
+    use crate::{
+        CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, ObjectEnvelope, SegmentLimits,
+        SegmentRecordInput,
+    };
+    use fgit_resource::OpaqueHandle;
+
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "fgit-local-compacted-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_limits() -> SegmentLimits {
+        SegmentLimits {
+            max_segment_bytes: 4096,
+            max_records: 16,
+            max_namespace_bytes: 32,
+            max_object_identity_bytes: 32,
+            max_envelope_bytes: 256,
+            max_record_bytes: 512,
+        }
+    }
+
+    fn test_digest(seed: u8) -> Digest {
+        let alg = DigestAlgorithmId::try_new(2).expect("sha256 alg");
+        let bytes = DigestBytes::try_new(&[seed; 32]).expect("32-byte digest");
+        Digest::new(alg, bytes)
+    }
+
+    fn test_generation_id(seed: u8) -> GenerationId {
+        let alg = DigestAlgorithmId::try_new(2).expect("sha256 alg");
+        let bytes = DigestBytes::try_new(&[seed; 32]).expect("32-byte digest");
+        GenerationId::from_digest(alg, CANONICAL_CODEC_VERSION, bytes)
+    }
+
+    fn open_test_fabric(root: &std::path::Path) -> LocalFilesystemFabric {
+        LocalFilesystemFabric::open(LocalFilesystemConfig::new(
+            root.to_path_buf(),
+            b"compacted-test-ns".to_vec(),
+            OpaqueHandle::new(b"rack-a").expect("rack"),
+            OpaqueHandle::new(b"key-a").expect("key"),
+            65_536,
+            test_limits(),
+        ))
+        .expect("open test fabric")
+    }
+
+    fn stage_single_blob_segment(
+        fabric: &LocalFilesystemFabric,
+        payload: &[u8],
+    ) -> (fgit_types::SegmentManifestId, fgit_types::GitOid) {
+        let oid = git_object_id(GitHashAlgorithm::Sha1, fgit_crypto::GitObjectKind::Blob, payload);
+        let commitment = fgit_crypto::git_payload_commitment(
+            fgit_crypto::GitObjectKind::Blob,
+            payload,
+            CANONICAL_CODEC_VERSION,
+        );
+        let mut commitment_bytes = [0_u8; 32];
+        commitment_bytes.copy_from_slice(commitment.digest().as_bytes());
+        let envelope = ObjectEnvelope::new(
+            b"compacted-test-ns".to_vec(),
+            oid,
+            ObjectKind::Blob,
+            u64::try_from(payload.len()).expect("len fits"),
+            commitment_bytes,
+            b"raw".to_vec(),
+            [7; 32],
+            None,
+            &test_limits(),
+        )
+        .expect("envelope");
+        let obj = VerifiedObject::new(envelope, payload.to_vec()).expect("verified object");
+        let limits = compacted_segment_limits(&test_limits());
+        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, limits.clone());
+        builder
+            .push(SegmentRecordInput {
+                envelope: obj.envelope().clone(),
+                payload: obj.payload().to_vec(),
+            })
+            .expect("push record");
+        let seg = builder.build().expect("build segment");
+        let reader = MicrosegmentReader::open(seg.as_bytes(), &CryptoDigest, &limits)
+            .expect("open segment");
+        let manifest = SegmentManifest::from_verified_segment(
+            &reader,
+            Vec::new(),
+            &ManifestLimits {
+                max_namespace_bytes: 64,
+                max_entries: 64,
+                max_placements: 8,
+            },
+        )
+        .expect("build manifest");
+        let (manifest_id, _) = fabric
+            .stage_compacted_segment(&manifest, seg.as_bytes())
+            .expect("stage compacted segment");
+        (manifest_id, oid)
+    }
+
+    #[test]
+    fn activate_compaction_generation_refuses_same_sequence_generation_id_tamper_and_accepts_permitted_twin() {
+        // Permitted twin: untampered gen 1 -> gen 2 succeeds monotonically.
+        let ok_dir = TempDirGuard::new("ok-twin");
+        let ok_fabric = open_test_fabric(&ok_dir.path);
+        let (manifest_id, oid) = stage_single_blob_segment(&ok_fabric, b"compacted-twin-payload");
+        let info1 = ok_fabric
+            .activate_compaction_generation(&CompactionActivationRequest {
+                generation_id: test_generation_id(0x11),
+                compaction_generation_link: test_digest(0x21),
+                authority_head_digest: [0x31; 32],
+                authority_generation: 5,
+                manifest_ids: vec![manifest_id],
+            })
+            .expect("gen 1 activation must succeed");
+        assert_eq!(info1.sequence, 1);
+
+        let info2 = ok_fabric
+            .activate_compaction_generation(&CompactionActivationRequest {
+                generation_id: test_generation_id(0x12),
+                compaction_generation_link: test_digest(0x22),
+                authority_head_digest: [0x32; 32],
+                authority_generation: 6,
+                manifest_ids: vec![manifest_id],
+            })
+            .expect("permitted twin gen 2 activation must succeed");
+        assert_eq!(info2.sequence, 2);
+        assert_eq!(
+            ok_fabric
+                .load_object(oid)
+                .expect("read from active compacted gen")
+                .payload(),
+            b"compacted-twin-payload"
+        );
+
+        // Refused twin: tamper hwm.seq with a valid checksum but mismatched
+        // generation_id at sequence == 1; next activation MUST fail closed.
+        let bad_dir = TempDirGuard::new("tamper-twin");
+        let bad_fabric = open_test_fabric(&bad_dir.path);
+        let (bad_manifest_id, _) = stage_single_blob_segment(&bad_fabric, b"compacted-twin-payload");
+        let _ = bad_fabric
+            .activate_compaction_generation(&CompactionActivationRequest {
+                generation_id: test_generation_id(0x11),
+                compaction_generation_link: test_digest(0x21),
+                authority_head_digest: [0x31; 32],
+                authority_generation: 5,
+                manifest_ids: vec![bad_manifest_id],
+            })
+            .expect("initial activation must succeed");
+
+        let tampered_hwm = encode_hwm(1, 5, &hex(&[0xEE; 32]));
+        std::fs::write(bad_fabric.compacted_hwm_path(), tampered_hwm).expect("plant tampered hwm");
+
+        let err = bad_fabric
+            .activate_compaction_generation(&CompactionActivationRequest {
+                generation_id: test_generation_id(0x12),
+                compaction_generation_link: test_digest(0x22),
+                authority_head_digest: [0x32; 32],
+                authority_generation: 6,
+                manifest_ids: vec![bad_manifest_id],
+            })
+            .expect_err("tampered same-sequence hwm must fail closed");
+        assert_eq!(err, StoreRefusal::CompactionStateCorrupt);
+    }
+
+    #[test]
+    fn concurrent_activations_and_reads_serialize_monotonically_without_false_rollback() {
+        let dir = TempDirGuard::new("concurrent-activate");
+        let fabric = Arc::new(open_test_fabric(&dir.path));
+        let (manifest_id, oid) = stage_single_blob_segment(&fabric, b"concurrent-activation-blob");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_fabric = Arc::clone(&fabric);
+        let reader_done = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            let mut max_seen = 0_u64;
+            while !reader_done.load(Ordering::Acquire) {
+                let info = reader_fabric
+                    .active_compaction_info()
+                    .expect("concurrent reader must never observe false rollback or corruption");
+                if let Some(active) = info {
+                    assert!(
+                        active.sequence >= max_seen,
+                        "observed non-monotonic sequence {} after {}",
+                        active.sequence,
+                        max_seen
+                    );
+                    max_seen = active.sequence;
+                }
+            }
+        });
+
+        let mut writers = Vec::new();
+        for idx in 0_u8..4 {
+            let f = Arc::clone(&fabric);
+            writers.push(thread::spawn(move || {
+                f.activate_compaction_generation(&CompactionActivationRequest {
+                    generation_id: test_generation_id(0x40 + idx),
+                    compaction_generation_link: test_digest(0x50 + idx),
+                    authority_head_digest: [0x60 + idx; 32],
+                    authority_generation: 10,
+                    manifest_ids: vec![manifest_id],
+                })
+                .expect("serialized concurrent activation must succeed")
+                .sequence
+            }));
+        }
+
+        let mut sequences = BTreeSet::new();
+        for w in writers {
+            let seq = w.join().expect("writer thread joined");
+            assert!(sequences.insert(seq), "duplicate sequence {seq} allocated");
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("reader thread joined");
+
+        assert_eq!(sequences, BTreeSet::from([1, 2, 3, 4]));
+        let final_info = fabric
+            .active_compaction_info()
+            .expect("final active info")
+            .expect("active generation present");
+        assert_eq!(final_info.sequence, 4);
+        assert_eq!(
+            fabric.load_object(oid).expect("read compacted blob").payload(),
+            b"concurrent-activation-blob"
+        );
+    }
 }
