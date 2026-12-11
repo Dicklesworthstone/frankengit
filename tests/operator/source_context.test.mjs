@@ -233,6 +233,32 @@ test('segment-capacity omissions bind their one fixed limit and forged twins ref
     { source_bytes: 1024 * 1024, reason: 'file_bytes', limit: 1024 * 1024 }]) assert.equal(outcome(fields), 'invalid_context_omission', JSON.stringify(fields));
 });
 
+test('the indexed corpus is bounded by the 256 MiB index ceiling, not the 64 MiB excerpt allowance', () => {
+  // frankengit-xohj: 2808b727c raised the index source ceiling to 256 MiB; the
+  // 64 MiB context_max_source_bytes bounds excerpts, not the indexed corpus.
+  const MIB = 1024 * 1024;
+  const outcome = (indexed, omitted = 0) => {
+    const q = input(), raw = report(q);
+    for (const c of [raw.retrieval.content, raw.retrieval.path]) c.indexed_source_bytes = indexed;
+    if (omitted) {
+      const omissions = [{ path_hex: hex('large'), blob: 'e'.repeat(40), source_bytes: omitted, reason: 'file_bytes', limit: 50 }];
+      for (const c of [raw.retrieval.content, raw.retrieval.path]) Object.assign(c, { schema_version: 2, index_profile: 'ascii-word-postings-omissions-v1',
+        coverage_complete: false, omitted_files: 1, omitted_source_bytes: omitted, omissions: structuredClone(omissions) });
+      raw.retrieval.retained_result_bytes += 2 * (5 + 96); raw.retrieval.complete = raw.complete = false;
+    }
+    try { validate(raw, q); return 'ok'; } catch (error) { return error.code ?? error.message; }
+  };
+  for (const indexed of [64 * MIB + 1, 200 * MIB, 256 * MIB]) assert.equal(outcome(indexed), 'ok', String(indexed));
+  assert.equal(outcome(256 * MIB + 1), 'invalid_context_counter');
+  // An omitted file counts toward the same ceiling: exactly at it, then one byte over.
+  assert.equal(outcome(256 * MIB - 17 * MIB, 17 * MIB), 'ok');
+  assert.equal(outcome(256 * MIB - 17 * MIB + 1, 17 * MIB), 'invalid_context_omission_accounting');
+  // The excerpt allowance is unchanged: 64 MiB, and one byte more refuses before any request.
+  const allowance = bytes => query(input('sha1', { limits: { context_max_source_bytes: bytes } })).limits.context_max_source_bytes;
+  assert.equal(allowance(64 * MIB), 64 * MIB);
+  assert.throws(() => allowance(64 * MIB + 1), /invalid_context_counter/);
+});
+
 test('maintenance may advance observed checkpoints without rewriting the queried generation', () => {
   const q = input(), raw = report(q);
   raw.retrieval.path.selected_index_number = 9; raw.retrieval.path.selected_index_token = `alg:2:${'e'.repeat(64)}`;

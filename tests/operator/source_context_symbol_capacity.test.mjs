@@ -36,11 +36,27 @@ test('context refuses excess aggregate declarations and impossible per-file coun
     s => { s.indexed_declarations = 131_073; },
     s => { s.indexed_files = 1; s.indexed_declarations = 20_001; },
     s => { s.indexed_declarations = Number.MAX_SAFE_INTEGER; },
-    s => { s.indexed_source_bytes = 64 * 1024 * 1024 + 1; },
+    s => { s.indexed_source_bytes = 256 * 1024 * 1024 + 1; },
     s => { s.max_work = 256 * 1024 * 1024; },
   ]) {
     const q = symbolInput(), response = corpus(nativeSymbols(q), 131_072);
     change(response.retrieval.symbols.result);
     assert.throws(() => validate(response, q));
   }
+});
+
+test('the symbol corpus is bounded by the 256 MiB index ceiling, not the 64 MiB excerpt allowance', () => {
+  // frankengit-xohj: 2808b727c raised the index source ceiling to 256 MiB; the
+  // 64 MiB context_max_source_bytes bounds excerpts, not the indexed corpus.
+  const MIB = 1024 * 1024;
+  const outcome = (symbolBytes, lexicalBytes) => {
+    const q = symbolInput(), response = corpus(nativeSymbols(q), 131_072), r = response.retrieval;
+    r.symbols.result.indexed_source_bytes = symbolBytes;
+    for (const channel of [r.content, r.path]) channel.indexed_source_bytes = lexicalBytes;
+    try { validate(response, q); return 'ok'; } catch (error) { return error.code ?? error.message; }
+  };
+  for (const [symbolBytes, lexicalBytes] of [[64 * MIB + 1, 64 * MIB + 1025], [200 * MIB, 200 * MIB + 1024],
+    [256 * MIB - 1024, 256 * MIB]]) assert.equal(outcome(symbolBytes, lexicalBytes), 'ok', `${symbolBytes}/${lexicalBytes}`);
+  assert.equal(outcome(256 * MIB + 1, 256 * MIB), 'invalid_context_counter');
+  assert.equal(outcome(4 * MIB, 256 * MIB + 1), 'invalid_context_counter');
 });

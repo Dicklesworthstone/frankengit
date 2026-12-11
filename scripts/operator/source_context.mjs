@@ -11,9 +11,15 @@ import { referenceField, sourceReference } from '../../crates/fgit-node/src/smar
 // or any initial query, response, work, source-byte or excerpt allowance.
 const SYMBOL_INDEX_DECLARATIONS = 131_072, SYMBOL_TABLE_DECLARATIONS = 20_000;
 
+// `source` is this request's excerpt allowance (the server bounds
+// context_max_source_bytes to 64 MiB). `corpus` is the indexed corpus a reply
+// describes: the lexical and Rust-symbol indexes' shared source ceiling,
+// fgit-graph and fgit-forge MAX_SOURCE_BYTES, raised to 256 MiB by 2808b727c
+// (frankengit-xohj).
 export const LIMITS = Object.freeze({ response: 8 * 1024 * 1024, request: 256 * 1024,
-  files: 32, anchors: 4096, windows: 128, source: 64 * 1024 * 1024, file: 8 * 1024 * 1024,
-  excerpts: 1024 * 1024, results: 100, work: 16 * 1024 * 1024, payload: 32 * 1024 * 1024 });
+  files: 32, anchors: 4096, windows: 128, source: 64 * 1024 * 1024, corpus: 256 * 1024 * 1024,
+  file: 8 * 1024 * 1024, excerpts: 1024 * 1024, results: 100, work: 16 * 1024 * 1024,
+  payload: 32 * 1024 * 1024 });
 export const RANKING_PROFILE = "context-weighted-rrf-q16-v1";
 const U64 = 18446744073709551615n;
 const SYMBOL_KINDS = Object.freeze(['enum', 'function', 'macro', 'module', 'struct', 'trait', 'type', 'union']);
@@ -225,7 +231,7 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence)
   const current = activation({ token: value.selected_index_token, number: value.selected_index_number });
   if (!same(index, generation)) fail('context_generation_join_changed');
   atLeast(current, index); atLeast(current, q.minimum_lexical);
-  count(value.indexed_documents, 20000); count(value.indexed_source_bytes, LIMITS.source);
+  count(value.indexed_documents, 20000); count(value.indexed_source_bytes, LIMITS.corpus);
   count(value.non_regular_entries, 50000); count(value.segments_read, 20000); count(value.generation_bytes_read, Number.MAX_SAFE_INTEGER);
   count(value.payload_bytes_read, share(limits.max_payload_bytes)); count(value.work_units, share(limits.max_work));
   if (value.hits.length > value.indexed_documents || (value.hits.length && (!value.segments_read || !value.payload_bytes_read))) fail('invalid_context_retrieval_accounting');
@@ -256,11 +262,11 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence)
   let total = 0; previous = ''; const paths = new Set(value.hits.map(h => h.path_hex));
   for (const omission of value.omissions) {
     check(); keys(omission, ['path_hex', 'blob', 'source_bytes', 'reason', 'limit']); path(omission.path_hex); oid(omission.blob, q.scope.object_format);
-    count(omission.limit, LIMITS.file, 1); count(omission.source_bytes, LIMITS.source, 1);
+    count(omission.limit, LIMITS.file, 1); count(omission.source_bytes, LIMITS.corpus, 1);
     if (!lexicalOmissionDiagnostic(omission) || omission.path_hex <= previous || paths.has(omission.path_hex)) fail('invalid_context_omission');
     previous = omission.path_hex; total += omission.source_bytes;
   }
-  if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.source) fail('invalid_context_omission_accounting');
+  if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.corpus) fail('invalid_context_omission_accounting');
   return false;
 }
 // A file over the selected per-file bound, or one admitted file that alone
@@ -306,7 +312,7 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
       value.matches.length > limits.max_results_per_channel || value.returned_matches !== value.matches.length) fail('invalid_context_symbol_channel');
   count(value.indexed_files, 20000);
   count(value.indexed_declarations, Math.min(SYMBOL_INDEX_DECLARATIONS, value.indexed_files * SYMBOL_TABLE_DECLARATIONS));
-  count(value.indexed_source_bytes, LIMITS.source);
+  count(value.indexed_source_bytes, LIMITS.corpus);
   count(value.unsupported_language_files, 20000 - value.indexed_files); count(value.non_regular_entries, 50000);
   count(value.tables_read, value.indexed_files); count(value.payload_bytes_read, channelShare(limits.max_payload_bytes, q, 2), 1);
   // The native renderer echoes the query's fixed scanner ceiling; actual
@@ -355,7 +361,7 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
     const syntax = ['invalid_utf8', 'unsupported_identifier', 'unterminated_comment', 'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit'];
     for (const omission of value.omissions) {
       check(); keys(omission, ['path_hex', 'blob', 'source_bytes', 'reason', 'byte_offset', 'limit']);
-      path(omission.path_hex); oid(omission.blob, q.scope.object_format); count(omission.source_bytes, LIMITS.source, 1);
+      path(omission.path_hex); oid(omission.blob, q.scope.object_format); count(omission.source_bytes, LIMITS.corpus, 1);
       if (!omission.path_hex.endsWith('2e7273') || omission.path_hex <= previous || documents.has(omission.path_hex)) fail('invalid_context_symbol_omission');
       if (omission.reason === 'file_bytes') {
         count(omission.limit, LIMITS.file, 1);
@@ -371,7 +377,7 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
       }
       previous = omission.path_hex; total += omission.source_bytes; retained += omission.path_hex.length / 2 + 96;
     }
-    if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.source) fail('context_symbol_omission_accounting');
+    if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.corpus) fail('context_symbol_omission_accounting');
   }
   return { state: 'available', generation, complete: value.complete, coverage, retained,
     payload: value.payload_bytes_read, work: value.work_units, matches: value.matches };
