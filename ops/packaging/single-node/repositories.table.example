@@ -1,0 +1,4 @@
+# FrankenGit single-node HTTP repository catalog template (`/etc/frankengit/repositories.table`, mode 0600)
+# Replace the placeholder hex IDs with the output of `fg setup init` or `fg init`.
+frankengit-http-repositories-v1
+/default/initial.git /var/lib/frankengit/11111111111111111111111111111111-22222222222222222222222222222222 11111111111111111111111111111111 22222222222222222222222222222222 33333333333333333333333333333333 /etc/frankengit/credentials/11111111111111111111111111111111-22222222222222222222222222222222.tokens receive,issues,outcomes,pulls,source -

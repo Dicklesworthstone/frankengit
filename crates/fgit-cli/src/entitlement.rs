@@ -15,6 +15,10 @@ use fgit_identity::entitlement::{
 };
 
 use crate::bounded_file::{read_private_regular_bytes_if_present, read_regular_bytes_if_present};
+use crate::installation_doctor::{
+    DoctorCheckStatus, InstallationConfig, OperationalDoctorCheck, evaluate_operational_checks,
+    parse_installation_conf,
+};
 
 const MAX_INSTALLATION_CONF_BYTES: usize = 64 * 1024;
 const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
@@ -30,7 +34,10 @@ Display-only: never modifies repository, serving, or upgrade behaviour.";
 const INSTALLATION_DOCTOR_USAGE: &str = "usage:\n\
   fg doctor --installation <config-dir> [--json]\n\n\
 Inspects a single-node FrankenGit installation configuration directory.\n\
-Runs display-only installation checks (starting with the optional support entitlement file).";
+Runs the display-only support entitlement check and all seven operational\n\
+single-node checks (binary manifest checksum, storage-root permissions,\n\
+credential file modes, catalog validity, listener bind profile, data-volume\n\
+free space, and latest backup receipt age).";
 
 /// Result of running `fg doctor --installation <config-dir>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,16 +48,40 @@ pub struct InstallationDoctorReport {
     pub entitlement_path: Option<PathBuf>,
     /// Display-only support entitlement verification report.
     pub entitlement: SupportEntitlementReport,
+    /// Operational single-node installation checks (`frankengit-epic-zy8q.57`).
+    pub operational_checks: Vec<OperationalDoctorCheck>,
 }
 
 impl InstallationDoctorReport {
-    /// Formats the extensible `installation_doctor` JSON output so later
-    /// packaging checks (`frankengit-epic-zy8q.57`) append to `checks`.
+    /// Returns `true` iff any operational check failed. Display-only
+    /// entitlement status never affects this outcome.
+    #[must_use]
+    pub fn has_operational_failures(&self) -> bool {
+        self.operational_checks
+            .iter()
+            .any(|check| check.status == DoctorCheckStatus::Fail)
+    }
+
+    /// Looks up one operational check by its stable identifier.
+    #[must_use]
+    pub fn operational_check(&self, id: &str) -> Option<&OperationalDoctorCheck> {
+        self.operational_checks.iter().find(|check| check.id == id)
+    }
+
+    /// Formats the extensible `installation_doctor` JSON output combining the
+    /// display-only entitlement check and all operational packaging checks.
     #[must_use]
     pub fn to_json(&self) -> String {
+        let overall = if self.has_operational_failures() {
+            "failed"
+        } else {
+            "ok"
+        };
         let mut out = String::from("{\"type\":\"installation_doctor\",\"schema_version\":1");
         out.push_str(",\"config_dir\":");
         out.push_str(&json_quote(&self.config_dir.display().to_string()));
+        out.push_str(",\"overall_status\":");
+        out.push_str(&json_quote(overall));
         out.push_str(",\"entitlement_path\":");
         match &self.entitlement_path {
             Some(path) => out.push_str(&json_quote(&path.display().to_string())),
@@ -61,7 +92,12 @@ impl InstallationDoctorReport {
             ",\"checks\":[{\"id\":\"installation_entitlement\",\"kind\":\"display_only\",\"outcome\":\"ok\",\"entitlement\":",
         );
         out.push_str(&self.entitlement.to_json());
-        out.push_str("}]}");
+        out.push('}');
+        for check in &self.operational_checks {
+            out.push(',');
+            out.push_str(&check.to_json());
+        }
+        out.push_str("]}");
         out
     }
 
@@ -80,6 +116,9 @@ impl InstallationDoctorReport {
         }
         lines.push("check[installation_entitlement]: ok (display-only)".to_owned());
         lines.push(self.entitlement.to_human_text());
+        for check in &self.operational_checks {
+            lines.push(check.to_human_line());
+        }
         lines.join("\n")
     }
 }
@@ -185,12 +224,15 @@ pub fn run_installation_doctor(args: &[String]) -> Result<u8, String> {
             .entitlement
             .to_log_json(BUILD_SHA, "doctor_installation", "displayed")
     );
+    for check in &report.operational_checks {
+        check.emit_stderr_log();
+    }
     if json {
         println!("{}", report.to_json());
     } else {
         println!("{}", report.to_human_text());
     }
-    Ok(0)
+    Ok(if report.has_operational_failures() { 1 } else { 0 })
 }
 
 /// Inspects a single entitlement file path under strict private-file (`0600`)
@@ -239,16 +281,17 @@ pub fn inspect_installation_dir(
         );
     }
     let conf_path = config_dir.join("installation.conf");
-    let configured_entitlement = match read_regular_bytes_if_present(
+    let config = match read_regular_bytes_if_present(
         &conf_path,
         MAX_INSTALLATION_CONF_BYTES,
         "installation.conf",
     )? {
-        Some(bytes) => parse_entitlement_path_from_conf(&bytes, config_dir)?,
-        None => None,
+        Some(bytes) => parse_installation_conf(&bytes, config_dir)?,
+        None => InstallationConfig::default(),
     };
+    let operational_checks = evaluate_operational_checks(config_dir, &config, now_unix_secs);
 
-    let entitlement_path = if let Some(path) = configured_entitlement {
+    let entitlement_path = if let Some(path) = config.entitlement_file {
         Some(path)
     } else {
         let default_path = config_dir.join("entitlement.json");
@@ -264,6 +307,7 @@ pub fn inspect_installation_dir(
                         None,
                         0,
                     ),
+                    operational_checks,
                 });
             }
         }
@@ -278,52 +322,8 @@ pub fn inspect_installation_dir(
         config_dir: config_dir.to_path_buf(),
         entitlement_path,
         entitlement,
+        operational_checks,
     })
-}
-
-fn parse_entitlement_path_from_conf(
-    bytes: &[u8],
-    config_dir: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "installation.conf must be valid UTF-8".to_owned())?;
-    let mut entitlement_file: Option<PathBuf> = None;
-    for (line_no, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = line.split_once('=').ok_or_else(|| {
-            format!(
-                "installation.conf line {} is malformed (expected `key = value`)",
-                line_no + 1
-            )
-        })?;
-        let key = key.trim();
-        let value = value.trim();
-        if key == "entitlement_file" {
-            if value.is_empty() {
-                return Err(format!(
-                    "installation.conf line {}: entitlement_file must not be empty",
-                    line_no + 1
-                ));
-            }
-            if entitlement_file.is_some() {
-                return Err(format!(
-                    "installation.conf line {}: duplicate entitlement_file entry",
-                    line_no + 1
-                ));
-            }
-            let path = Path::new(value);
-            let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                config_dir.join(path)
-            };
-            entitlement_file = Some(resolved);
-        }
-    }
-    Ok(entitlement_file)
 }
 
 fn current_unix_seconds() -> u64 {

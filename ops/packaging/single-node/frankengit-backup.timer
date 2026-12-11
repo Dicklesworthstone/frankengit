@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily FrankenGit Single-Node Whole-Installation Backup Timer
+Documentation=https://github.com/Dicklesworthstone/frankengit/blob/main/docs/INSTALL_SINGLE_NODE.md
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+Unit=frankengit-backup.service
+
+[Install]
+WantedBy=timers.target

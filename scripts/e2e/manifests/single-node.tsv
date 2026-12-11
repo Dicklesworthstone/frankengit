@@ -113,6 +113,7 @@ suites-release-compat_ledger	frankengit-fg090-compat-ledger-u9y9	g6	scripts/e2e/
 suites-release-dsr_policy_hygiene	frankengit-fg035-dsr-release-crz.1	g6	scripts/e2e/suites/release/dsr_policy_hygiene.sh	any	required	mechanism	pass
 suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	scripts/e2e/suites/release/dsr_release_contract.sh	linux	required	mechanism	pass
 suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	scripts/e2e/suites/release/fast_lane_baseline.sh	linux	required	mechanism	pass
+suites-release-install_single_node	frankengit-epic-zy8q.57	single-node	scripts/e2e/suites/release/install_single_node.sh	linux	optional	mechanism	pass
 suites-release-single_node_profile	frankengit-epic-zy8q.56	single-node	scripts/e2e/suites/release/single_node_profile.sh	linux	optional	mechanism	pass
 suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	scripts/e2e/suites/repair/scrub_scheduler.sh	linux	required	mechanism	pass
 suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	scripts/e2e/suites/repair/storage_maintenance_e2e.sh	linux	required	mechanism	pass

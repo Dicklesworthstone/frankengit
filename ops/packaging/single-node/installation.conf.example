@@ -1,0 +1,36 @@
+# FrankenGit single-node installation configuration (`/etc/frankengit/installation.conf`)
+# Inspected by `fg doctor --installation /etc/frankengit --json`.
+
+# Dedicated data volume (owned by frankengit:frankengit, mode 0700)
+data_dir = /var/lib/frankengit
+
+# HTTP multi-repository catalog (frankengit-http-repositories-v1, mode 0600)
+catalog_file = /etc/frankengit/repositories.table
+
+# Systemd service environment file (mode 0600)
+env_file = /etc/frankengit/frankengit.env
+
+# Numeric loopback bind address (or pair non-loopback with a mode-0600 trusted_proxy_profile)
+listen_address = 127.0.0.1:8080
+# trusted_proxy_profile = /etc/frankengit/trusted-proxy.conf
+
+# Latest backup receipt written by frankengit-backup.service on the second volume
+backup_receipt_file = /var/backups/frankengit/latest-receipt.json
+max_backup_age_secs = 90000
+
+# Minimum required free bytes on the data volume (1 GiB default)
+min_free_bytes = 1073741824
+
+# Installed fg binary and signed fgit-release manifest + verifying key
+binary_path = /usr/local/bin/fg
+artifact_manifest_file = /etc/frankengit/release/manifest.signed
+artifact_manifest_pubkey = /etc/frankengit/release/release-key.pub
+
+# Optional one-time setup token file (mode 0600; transitions to state=claimed after first use)
+setup_token_file = /etc/frankengit/setup-token.json
+
+# Optional SSH host key file if running `fg serve-ssh` (mode 0600)
+# ssh_host_key_file = /etc/frankengit/ssh_host_ed25519_key
+
+# Optional display-only support entitlement file (mode 0600; never alters behaviour)
+# entitlement_file = /etc/frankengit/entitlement.json

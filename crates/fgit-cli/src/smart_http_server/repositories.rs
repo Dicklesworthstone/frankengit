@@ -2,13 +2,17 @@
 //! routing hint; each entry authenticates an existing canonical incarnation
 //! and keeps its own live credential source and publication boundaries.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fgit_cli::http_catalog::{
+    HttpCatalogRecord as Record, MAX_HTTP_CATALOG_BYTES as MAX_TABLE_BYTES, parse_http_catalog,
+    validate_absolute_catalog_path as absolute_path,
+};
 use fgit_node::smart_http::server::{
     CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute, HttpRepositoryServices,
     MAX_HTTP_REPOSITORY_ROUTES,
@@ -17,11 +21,6 @@ use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
     GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
 };
-use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
-
-const HEADER: &str = "frankengit-http-repositories-v1";
-const MAX_TABLE_BYTES: usize = 256 * 1024;
-const MAX_LINE_BYTES: usize = 16 * 1024;
 
 pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy-address>
   --trusted-local --repositories-file <absolute-private-file>
@@ -55,18 +54,6 @@ options are accepted in catalog mode. Continuous mode requires a stop file and
 excludes --max-sessions and --idle-timeout-secs. The listener remains loopback-only.
 See docs/MULTI_REPOSITORY_HTTP.md.";
 
-#[derive(Clone, Debug)]
-struct Record {
-    route: String,
-    root: PathBuf,
-    tenant: TenantId,
-    repository: RepositoryId,
-    incarnation: RepositoryIncarnationId,
-    credentials: PathBuf,
-    services: HttpRepositoryServices,
-    lfs: Option<PathBuf>,
-}
-
 struct Options<'a> {
     listen: SocketAddr,
     table: PathBuf,
@@ -77,43 +64,6 @@ struct Options<'a> {
     reload: Option<PathBuf>,
     trusted_proxy: Option<fgit_node::HttpTrustedProxyProfile>,
     flags: BTreeMap<&'a str, &'a str>,
-}
-
-fn absolute_path(value: &str) -> Result<PathBuf, String> {
-    if value.is_empty()
-        || value.len() > 4096
-        || !Path::new(value).is_absolute()
-        || value.as_bytes().contains(&0)
-    {
-        return Err(
-            "repository table paths must be absolute, non-NUL and at most 4096 bytes".into(),
-        );
-    }
-    Ok(PathBuf::from(value))
-}
-
-fn services(value: &str) -> Result<HttpRepositoryServices, String> {
-    let mut result = HttpRepositoryServices::default();
-    if value == "read-only" {
-        return Ok(result);
-    }
-    let mut previous = 0;
-    for name in value.split(',') {
-        let (order, enabled) = match name {
-            "receive" => (1, &mut result.receive),
-            "issues" => (2, &mut result.issues),
-            "outcomes" => (3, &mut result.outcomes),
-            "pulls" => (4, &mut result.pulls),
-            "source" => (5, &mut result.source),
-            _ => return Err("unknown HTTP repository service".into()),
-        };
-        if order <= previous {
-            return Err("HTTP repository services must be unique and in canonical order".into());
-        }
-        *enabled = true;
-        previous = order;
-    }
-    Ok(result)
 }
 
 fn intersect(
@@ -130,75 +80,7 @@ fn intersect(
 }
 
 fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
-    if bytes.len() > MAX_TABLE_BYTES {
-        return Err("HTTP repository table exceeds 256 KiB".into());
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| "HTTP repository table must be UTF-8")?;
-    let mut header = false;
-    let mut result = Vec::new();
-    let mut paths = BTreeSet::new();
-    let mut identities = BTreeSet::new();
-    for line in text.lines() {
-        if line.len() > MAX_LINE_BYTES {
-            return Err("HTTP repository table line exceeds 16 KiB".into());
-        }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !header {
-            if line != HEADER {
-                return Err("HTTP repository table requires its v1 header".into());
-            }
-            header = true;
-            continue;
-        }
-        if result.len() >= MAX_HTTP_REPOSITORY_ROUTES {
-            return Err("HTTP repository table exceeds 64 routes".into());
-        }
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        let [
-            route,
-            root,
-            tenant,
-            repository,
-            incarnation,
-            credentials,
-            selected,
-            lfs,
-        ] = fields.as_slice()
-        else {
-            return Err("HTTP repository table rows require exactly eight fields".into());
-        };
-        HttpRepositoryRoute::validate_path(route).map_err(|error| error.to_string())?;
-        let record = Record {
-            route: (*route).to_owned(),
-            root: absolute_path(root)?,
-            tenant: TenantId::from_hex(tenant).map_err(|_| "invalid route tenant ID")?,
-            repository: RepositoryId::from_hex(repository)
-                .map_err(|_| "invalid route repository ID")?,
-            incarnation: RepositoryIncarnationId::from_hex(incarnation)
-                .map_err(|_| "invalid route incarnation ID")?,
-            credentials: absolute_path(credentials)?,
-            services: services(selected)?,
-            lfs: if *lfs == "-" {
-                None
-            } else {
-                Some(absolute_path(lfs)?)
-            },
-        };
-        if !paths.insert(record.route.clone()) {
-            return Err("duplicate HTTP route path".into());
-        }
-        if !identities.insert((record.tenant, record.repository, record.incarnation)) {
-            return Err("duplicate HTTP repository identity".into());
-        }
-        result.push(record);
-    }
-    if !header || result.is_empty() {
-        return Err("HTTP repository table requires 1..64 routes".into());
-    }
-    Ok(result)
+    parse_http_catalog(bytes)
 }
 
 fn number(

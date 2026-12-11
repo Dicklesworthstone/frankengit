@@ -1,0 +1,26 @@
+[Unit]
+Description=FrankenGit Single-Node Whole-Installation Backup (Repositories + Metadata)
+Documentation=https://github.com/Dicklesworthstone/frankengit/blob/main/docs/INSTALL_SINGLE_NODE.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=frankengit
+Group=frankengit
+EnvironmentFile=/etc/frankengit/frankengit.env
+ExecStart=/usr/local/bin/frankengit-backup.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadOnlyPaths=/etc/frankengit /var/lib/frankengit
+ReadWritePaths=/var/backups/frankengit
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

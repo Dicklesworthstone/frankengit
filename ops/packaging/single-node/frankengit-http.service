@@ -1,0 +1,45 @@
+[Unit]
+Description=FrankenGit Single-Node Continuous Smart HTTP Service
+Documentation=https://github.com/Dicklesworthstone/frankengit/blob/main/docs/INSTALL_SINGLE_NODE.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+AssertPathExists=/etc/frankengit/repositories.table
+
+[Service]
+Type=simple
+User=frankengit
+Group=frankengit
+RuntimeDirectory=frankengit
+RuntimeDirectoryMode=0750
+StateDirectory=frankengit
+StateDirectoryMode=0700
+ConfigurationDirectory=frankengit
+ConfigurationDirectoryMode=0750
+EnvironmentFile=/etc/frankengit/frankengit.env
+ExecStart=/usr/local/bin/fg serve-http ${FG_LISTEN_ADDRESS} --trusted-local --repositories-file ${FG_REPOSITORIES_FILE} --continuous --stop-file ${FG_STOP_FILE} --backup-receipt-file ${FG_BACKUP_RECEIPT_FILE} $FG_ALLOW_FLAGS
+ExecStop=/usr/local/bin/frankengit-http-stop.sh ${FG_STOP_FILE} $MAINPID
+TimeoutStopSec=45s
+KillMode=mixed
+Restart=on-failure
+RestartSec=5s
+
+# Hardening (single-node least privilege)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadOnlyPaths=/etc/frankengit
+ReadWritePaths=/var/lib/frankengit /run/frankengit
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

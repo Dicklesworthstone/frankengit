@@ -73,6 +73,33 @@ fn main() -> ExitCode {
 fn run_subcommand(arguments: &[String]) -> ExitCode {
     if arguments
         .first()
+        .is_some_and(|argument| argument == "setup")
+    {
+        return match fgit_cli::setup_commands::run_setup(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "release")
+        && arguments
+            .get(1)
+            .is_some_and(|sub| sub == "rc-manifest")
+    {
+        return match fgit_cli::release_rc_commands::run_release(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
         .is_some_and(|argument| argument == "entitlement")
     {
         return match fgit_cli::entitlement::run_entitlement(&arguments[1..]) {

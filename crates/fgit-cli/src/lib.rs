@@ -11,7 +11,11 @@ pub mod agent_settle;
 pub mod agent_tasks;
 pub mod bounded_file;
 pub mod entitlement;
+pub mod http_catalog;
+pub mod installation_doctor;
 pub mod mcp;
+pub mod release_rc_commands;
+pub mod setup_commands;
 
 mod at;
 

@@ -756,6 +756,7 @@ dependencies = [
  "fgit-object-fabric",
  "fgit-pack",
  "fgit-raptorq",
+ "fgit-release",
  "fgit-repair",
  "fgit-resource",
  "fgit-runner",

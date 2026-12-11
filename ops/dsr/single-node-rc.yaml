@@ -1,0 +1,54 @@
+# Doodlestein Self-Releaser (DSR) manifest for the FrankenGit single-node
+# release-candidate profile (`frankengit-epic-zy8q.57`).
+#
+# Standing policy (AGENTS.md): DSR ONLY — NEVER GitHub Actions.
+# Release-candidate artifacts produced from this manifest are signed through
+# the canonical `fgit-release` SignedReleaseManifest + FileReleaseKeyProvider
+# boundary with a clearly labeled test release key until FG-035/CG5 gates open
+# production release publication.
+tool_name: frankengit-single-node-rc
+repo: Dicklesworthstone/frankengit
+language: rust
+main_package: fgit-cli
+binary_name: fg
+release_channel: release_candidate_test_key
+workflow: .github/workflows/docs-integrity.yml
+
+# Local act/DSR dispatch mapping (DSR only; never GitHub-hosted Actions).
+act_job_map:
+  linux/amd64: docs-integrity
+  linux/arm64: docs-integrity
+
+# Target profile: single-node, single-tenant (owner ruling frankengit-epic-zy8q.2).
+# Explicitly excluded non-claims: FG-036b (distributed), x2mv.4.88 (networked ATP-Git),
+# FG-053 (Git LFS transfer), FG-071 (hostile untrusted runners), native TLS client.
+targets:
+  - name: linux/amd64
+    preferred_rust_target: x86_64-unknown-linux-musl
+    fallback_rust_target: x86_64-unknown-linux-gnu
+  - name: linux/arm64
+    preferred_rust_target: aarch64-unknown-linux-musl
+    fallback_rust_target: aarch64-unknown-linux-gnu
+
+build_script: ops/dsr/build-single-node-rc.sh
+
+checks:
+  - ./scripts/verify.sh docs
+  - ./scripts/verify.sh constitution
+  - ./scripts/license_gate.sh
+  - ./scripts/e2e/suites/release/install_single_node.sh
+
+include_files:
+  - README.md
+  - LICENSE
+  - SECURITY.md
+  - docs/INSTALL_SINGLE_NODE.md
+  - docs/SECURITY_OVERVIEW_SINGLE_NODE.md
+  - ops/packaging/single-node/frankengit-http.service
+  - ops/packaging/single-node/frankengit-http-stop.sh
+  - ops/packaging/single-node/frankengit-backup.service
+  - ops/packaging/single-node/frankengit-backup.timer
+  - ops/packaging/single-node/frankengit-backup.sh
+  - ops/packaging/single-node/installation.conf.example
+  - ops/packaging/single-node/frankengit.env.example
+  - ops/packaging/single-node/repositories.table.example
