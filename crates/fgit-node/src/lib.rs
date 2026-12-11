@@ -1616,6 +1616,42 @@ pub(crate) fn checkpoint_pack_context(context: &FsqliteCx) -> PackContextCheckpo
     PackContextCheckpoint::Stopped { budget_exhaustion }
 }
 
+/// The command clock can run out during materializer catch-up, before any
+/// pack work. Catch-up then stops as cancelled, or an authority read as timed
+/// out or cancelled, and none of those names the clock. When the request's own
+/// context reports an exhausted deadline, report it as the pack phase does, so
+/// `fg export` can say which clock stopped it (frankengit-oyq1). Every other
+/// admission refusal, and any stop the context does not attribute to its
+/// deadline, is returned unchanged.
+fn selected_pack_admission_refusal(
+    request: &NodeRequestContext,
+    error: AdmissionMaterializationRefusal,
+) -> NodePackMaterializationRefusal {
+    let stopped = matches!(
+        error,
+        AdmissionMaterializationRefusal::Cancelled
+            | AdmissionMaterializationRefusal::Authority(AuthorityFailure::Ambiguous(
+                fgit_authority::AmbiguityReason::Timeout
+                    | fgit_authority::AmbiguityReason::Cancelled
+            ))
+    );
+    if stopped
+        && matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: Some(Exhaustion::Deadline)
+            }
+        )
+    {
+        return NodePackMaterializationRefusal::BudgetClassExhausted {
+            class: AUTHORITY_CONTEXT_BUDGET_CLASS,
+            dimension: Exhaustion::Deadline,
+            operation: SELECTED_PACK_MATERIALIZATION_OPERATION,
+        };
+    }
+    error.into()
+}
+
 /// Failure while staging or refreshing canonical admission state through the
 /// durable async authority surface.
 #[derive(Debug)]
@@ -12004,10 +12040,10 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
     ) -> Result<AuthoritySelectedPackPayload, NodePackMaterializationRefusal> {
-        let materialized = self
-            .materialize_admission_in(request)
-            .await
-            .map_err(NodePackMaterializationRefusal::from)?;
+        let materialized = match self.materialize_admission_in(request).await {
+            Ok(materialized) => materialized,
+            Err(error) => return Err(selected_pack_admission_refusal(request, error)),
+        };
         let pack_context = self.pack_materialization_context_for_request(request);
         let database_exhaustion = Cell::new(None);
         let mut stopped = false;
@@ -15388,12 +15424,50 @@ mod tests {
                 budget_exhaustion: Some(Exhaustion::Deadline)
             }
         ));
+        // An expired clock already stops admission catch-up, before any pack
+        // work, as a cancellation that does not name the clock by itself...
+        let expired_admission = node.command_request_context(Some(tiny));
+        std::thread::sleep(Duration::from_millis(20));
+        let catch_up = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&expired_admission))
+            .err();
         assert!(
-            node.runtime()
-                .block_on(node.authority_selected_pack_payload_in(&expired_request))
-                .is_err()
+            matches!(
+                catch_up,
+                Some(
+                    AdmissionMaterializationRefusal::Cancelled
+                        | AdmissionMaterializationRefusal::Authority(
+                            fgit_authority::AuthorityFailure::Ambiguous(
+                                fgit_authority::AmbiguityReason::Timeout
+                                    | fgit_authority::AmbiguityReason::Cancelled
+                            )
+                        )
+                )
+            ),
+            "{catch_up:?}"
         );
+        // ...so the export names the exhausted deadline, and `fg export` can
+        // name its command clock (frankengit-oyq1).
+        let expired = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&expired_request))
+            .err()
+            .expect("an expired request refuses");
+        assert!(
+            matches!(
+                expired,
+                super::NodePackMaterializationRefusal::BudgetClassExhausted {
+                    class: BudgetClass::Database,
+                    dimension: Exhaustion::Deadline,
+                    ..
+                }
+            ),
+            "{expired:?}"
+        );
+        assert!(expired.ended_at_deadline(), "{expired}");
 
+        // A cancelled request is not a clock that ran out.
         let cancelled_request = node.command_request_context(Some(long_timeout));
         cancelled_request.authority().cancel();
         let cancelled_pack = node.pack_materialization_context_for_request(&cancelled_request);
@@ -15403,11 +15477,12 @@ mod tests {
                 budget_exhaustion: None
             }
         ));
-        assert!(
-            node.runtime()
-                .block_on(node.authority_selected_pack_payload_in(&cancelled_request))
-                .is_err()
-        );
+        let cancelled = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&cancelled_request))
+            .err()
+            .expect("a cancelled request refuses");
+        assert!(!cancelled.ended_at_deadline(), "{cancelled:?}");
 
         drop((
             long_pack,
@@ -15416,6 +15491,7 @@ mod tests {
             short_request,
             expired_pack,
             expired_request,
+            expired_admission,
             cancelled_pack,
             cancelled_request,
         ));
