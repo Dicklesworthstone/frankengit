@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import selectors
 import subprocess
@@ -42,7 +43,7 @@ def projection(storage):
 
 
 class Campaign:
-    def __init__(self, fg, revision, prefix, work, profile):
+    def __init__(self, fg, revision, prefix, work, profile, advance):
         self.fg = Path(fg).resolve(strict=True)
         self.git = Path(prefix).resolve(strict=True) / "bin/git"
         self.work = Path(work).resolve(strict=True)
@@ -52,7 +53,8 @@ class Campaign:
             "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "git",
             "GIT_EXEC_PATH": str(self.git.parents[1] / "libexec/git-core"),
         }
-        self.info = dict(profile=profile, fg_source=revision,
+        require(advance in ("1", "8"), "unsupported advance")
+        self.info = dict(profile=profile, advance=int(advance), fg_source=revision,
                          fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
@@ -62,12 +64,12 @@ class Campaign:
         print(json.dumps(dict(self.info, event=event, **fields), sort_keys=True),
               file=self.out, flush=True)
 
-    def run(self, *args, data=None):
+    def run(self, *args, data=None, trace=None):
         return subprocess.run(args, input=data, stdout=subprocess.PIPE, cwd=self.work,
-                              check=True, env=self.env, timeout=TIMEOUT).stdout
+                              check=True, env={**self.env, **(trace or {})}, timeout=TIMEOUT).stdout
 
-    def client(self, repo, *args, data=None):
-        return self.run(self.git, "-C", repo, *args, data=data)
+    def client(self, repo, *args, data=None, trace=None):
+        return self.run(self.git, "-C", repo, *args, data=data, trace=trace)
 
     def init(self, where, fmt):
         self.run(self.git, "init", "--quiet", "--bare", "--template=", "-b", "main", "--object-format=" + fmt, where)
@@ -76,7 +78,7 @@ class Campaign:
         self.init(source, fmt)
         # One new marker per tree. The wide, shared content is constant.
         stream = bytearray(b"blob\nmark :1\ndata 1\nx\n")
-        for step in range(depth + 1):
+        for step in range(depth + self.info["advance"]):
             marker = str(step)
             stream.extend((f"commit {REF}\ncommitter Test <fixture@example.invalid> {1700000000+step} +0000\n"
                            f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
@@ -88,7 +90,7 @@ class Campaign:
         self.info.update(input_sha256=digest(stream))
         self.client(source, "fast-import", "--quiet", "--done", data=bytes(stream))
         tip = self.client(source, "rev-parse", REF).strip().decode()
-        base = self.client(source, "rev-parse", REF + "^").strip().decode()
+        base = self.client(source, "rev-parse", REF + "~" + str(self.info["advance"])).strip().decode()
         # Count real distinct trees, including every edge in each tree.
         trees = self.client(source, "log", "--format=%T", base).splitlines()
         require(len(set(trees)) == len(trees) == depth, "unexpected source depth")
@@ -166,7 +168,7 @@ class Campaign:
                     self.record("seed-push", through=end, tip_oid=head)
         require(not projection(storage), "preparation warmed the on-disk projection")
 
-    def series(self, root, source, base, tip, fmt, case):
+    def series(self, root, source, base, tip, fmt, case, controls):
         self.info.update(control=case)
         persist = case != "disabled"
         folder = root / case
@@ -176,11 +178,11 @@ class Campaign:
         mirror = folder / "mirror"
         self.init(mirror, fmt)
 
-        def measured(label, repo, *args):
+        def measured(label, repo, *args, trace=None):
             self.step = label
             before = projection(storage)
             start = time.monotonic_ns()
-            result = self.client(repo, *args)
+            result = self.client(repo, *args, trace=trace)
             elapsed = time.monotonic_ns() - start
             after = projection(storage)
             self.record("request", stage=label, elapsed_ns=elapsed,
@@ -197,9 +199,35 @@ class Campaign:
                 require(projection(storage).get("bytes", 0) > 0, "projection absent")
 
         def fetch(label, target, client, expected):
+            pack = folder / (label + ".pack")
+            packets = folder / (label + ".packets")
+            trace = {"GIT_TRACE_PACKET": str(packets), "GIT_TRACE_PACKFILE": str(pack)}
             measured(label, client, "-c", "protocol.version=2", "fetch", "--quiet",
-                     "--no-tags", target, f"{REF}:{REF}")
+                     "--no-tags", target, f"{REF}:{REF}", trace=trace)
             require(self.client(client, "rev-parse", REF).strip().decode() == expected, "tip mismatch")
+            # Keep only the synthetic negotiation, excluding timestamps, port
+            # numbers, progress and sideband packets from the ordered oracle.
+            negotiation = re.findall(
+                rb"packet:\s+fetch([<>] (?:want |have |ACK |NAK|done\b|ready\b)[^\n]*)",
+                packets.read_bytes())
+            wants = [row.split()[2] for row in negotiation if row.startswith(b"> want ")]
+            require(wants == [expected.encode()], "missing or unexpected fetch wants")
+            with pack.open("rb") as stream:
+                header = stream.read(12)
+                require(len(header) == 12 and header[:4] == b"PACK", "missing raw pack")
+                sent = int.from_bytes(header[8:], "big")
+                stream.seek(0)
+                pack_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            have = label == "incremental-fetch"
+            excluded = ["^" + base] if have else []
+            needed = len(self.client(source, "rev-list", "--objects", expected, *excluded).splitlines())
+            require(sent >= needed, "fewer pack entries than missing objects")
+            order = digest(b"\n".join(negotiation))
+            self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent,
+                        pack_sha256=pack_digest, needed=needed, redundant=sent-needed, negotiation_sha256=order,
+                        negotiation_packets=len(negotiation))
+            require(controls.setdefault(label, (order, sent)) == (order, sent),
+                    "negotiation or pack count changed across controls")
             inventory = self.inventory(client, REF)
             require(inventory == self.inventory(source, expected), "object/name inventory mismatch")
             # Do not accept an identical reachable set with extra unreachable objects.
@@ -238,8 +266,9 @@ class Campaign:
                         root = Path(temp)
                         source = root / "source"
                         base, tip = self.corpus(source, fmt, width, depth)
+                        controls = {}
                         for case in ("enabled", "disabled", "repeat"):
-                            self.series(root, source, base, tip, fmt, case)
+                            self.series(root, source, base, tip, fmt, case, controls)
                     self.record("rung-complete", private_nodes_removed=True)
         except Exception as error:
             self.record("failed", stage=self.step, cause=type(error).__name__)
