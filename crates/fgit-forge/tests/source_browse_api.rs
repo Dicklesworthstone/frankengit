@@ -470,3 +470,243 @@ fn all_four_l2_source_browse_engines_work_in_sha1_and_sha256() {
         ));
     }
 }
+
+#[test]
+fn asupersync_scale_last_changes_whole_tree_and_commit_range_paginate_under_default_budget() {
+    use fgit_forge::history::last_changes::{
+        DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES, MAX_LAST_CHANGES_LIMIT,
+        MAX_LAST_CHANGES_MAX_TREE_ENTRIES,
+    };
+
+    let format = GitHashAlgorithm::Sha1;
+    let mut repo = MemoryRepo::default();
+
+    // 12 wide directories x 1,000 files + 4 root files = 12,016 tip entries.
+    // 140 commits rotating across directories exceed DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES (200k)
+    // in a single window (~2,016 entries/commit -> ~282k total entries scanned).
+    const NUM_DIRS: usize = 12;
+    const FILES_PER_DIR: usize = 1_000;
+    const TOTAL_COMMITS: usize = 140;
+
+    let base_blob = add_blob(&mut repo, format, b"pub const BASE: u32 = 0;\n");
+    let root_blobs: Vec<(&[u8], GitOid)> = [
+        (b"Cargo.lock".as_slice(), b"lock\n".as_slice()),
+        (b"Cargo.toml".as_slice(), b"[workspace]\n".as_slice()),
+        (b"LICENSE".as_slice(), b"MIT\n".as_slice()),
+        (b"README.md".as_slice(), b"# Scale\n".as_slice()),
+    ]
+    .into_iter()
+    .map(|(name, body)| (name, add_blob(&mut repo, format, body)))
+    .collect();
+
+    let mut dir_entries: Vec<Vec<MergeEntry>> = (0..NUM_DIRS)
+        .map(|_| {
+            (0..FILES_PER_DIR)
+                .map(|file_idx| MergeEntry {
+                    mode: 0o100644,
+                    name: format!("file_{file_idx:04}.rs").into_bytes(),
+                    oid: base_blob,
+                })
+                .collect()
+        })
+        .collect();
+    let mut dir_oids: Vec<GitOid> = dir_entries
+        .iter()
+        .map(|entries| add_tree(&mut repo, format, entries.clone()))
+        .collect();
+
+    let build_root = |repo: &mut MemoryRepo, dir_oids: &[GitOid]| -> GitOid {
+        let mut entries: Vec<MergeEntry> = root_blobs
+            .iter()
+            .map(|&(name, oid)| MergeEntry {
+                mode: 0o100644,
+                name: name.to_vec(),
+                oid,
+            })
+            .collect();
+        for (idx, &oid) in dir_oids.iter().enumerate() {
+            entries.push(MergeEntry {
+                mode: 0o040000,
+                name: format!("pkg_{idx:02}").into_bytes(),
+                oid,
+            });
+        }
+        add_tree(repo, format, entries)
+    };
+
+    let mut commits = Vec::with_capacity(TOTAL_COMMITS);
+    let mut expected_file_commit: BTreeMap<Vec<u8>, GitOid> = BTreeMap::new();
+    let mut expected_dir_commit: Vec<GitOid> = Vec::new();
+
+    let root0 = build_root(&mut repo, &dir_oids);
+    let c0 = add_commit(&mut repo, format, root0, vec![], "initial wide tree");
+    commits.push(c0);
+    expected_dir_commit.resize(NUM_DIRS, c0);
+
+    let mut tip_root = root0;
+    for step in 1..TOTAL_COMMITS {
+        let d = step % NUM_DIRS;
+        let f = (step * 7) % FILES_PER_DIR;
+        let updated = add_blob(
+            &mut repo,
+            format,
+            format!("pub const V: usize = {step};\n").as_bytes(),
+        );
+        dir_entries[d][f].oid = updated;
+        dir_oids[d] = add_tree(&mut repo, format, dir_entries[d].clone());
+        tip_root = build_root(&mut repo, &dir_oids);
+        let cid = add_commit(
+            &mut repo,
+            format,
+            tip_root,
+            vec![*commits.last().unwrap()],
+            &format!("update pkg_{d:02}/file_{f:04}.rs at step {step}"),
+        );
+        commits.push(cid);
+        expected_file_commit.insert(format!("pkg_{d:02}/file_{f:04}.rs").into_bytes(), cid);
+        expected_dir_commit[d] = cid;
+    }
+    let tip = *commits.last().unwrap();
+    let expected_tip_entries = NUM_DIRS * FILES_PER_DIR + NUM_DIRS + root_blobs.len();
+
+    // 1. whole_tree_page paginates all 12,016 entries cleanly across limit=1000 pages.
+    let mut wt_entries = Vec::with_capacity(expected_tip_entries);
+    let mut wt_cursor = None;
+    let mut wt_pages = 0_usize;
+    loop {
+        wt_pages += 1;
+        let page = whole_tree_page(
+            &repo,
+            format,
+            tip_root,
+            &WholeTreeOptions {
+                limit: 1000,
+                after_path: wt_cursor.clone(),
+                ..WholeTreeOptions::default()
+            },
+        )
+        .expect("whole-tree scale page");
+        wt_entries.extend(page.entries);
+        match page.next_after_path {
+            Some(next) => wt_cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(wt_entries.len(), expected_tip_entries);
+    assert_eq!(wt_pages, 13);
+
+    // 2. first_parent_commit_range paginates all 140 commits cleanly.
+    let mut ranged = Vec::with_capacity(TOTAL_COMMITS);
+    let mut next_range = Some(tip);
+    let mut range_pages = 0_usize;
+    while let Some(start) = next_range {
+        range_pages += 1;
+        let page = first_parent_commit_range(
+            &repo,
+            format,
+            start,
+            None,
+            CommitRangeOptions {
+                limit: 50,
+                ..CommitRangeOptions::default()
+            },
+        )
+        .expect("commit-range scale page");
+        ranged.extend(page.commits.iter().map(|c| c.id));
+        next_range = page.next_commit;
+    }
+    assert_eq!(range_pages, 3);
+    let mut expected_order = commits.clone();
+    expected_order.reverse();
+    assert_eq!(ranged, expected_order);
+
+    // 3. last_changes_window under DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES (200k) with
+    // max_commits=2048 stops cleanly at commit boundaries across >=2 windows with ZERO Budget
+    // refusals and resolves 100% of all 12,016 tip paths identically to a 500k single-window walk.
+    let mut merged = BTreeMap::new();
+    let mut start = Some(tip);
+    let mut windows = 0_usize;
+    let mut total_scanned = 0_usize;
+    let mut total_tree_entries = 0_usize;
+    while let Some(commit) = start {
+        windows += 1;
+        let mut after = None;
+        let (scanned_this_window, visited_this_window) = loop {
+            let page = last_changes_window(
+                &repo,
+                format,
+                commit,
+                &LastChangesOptions {
+                    max_commits: 2048,
+                    max_tree_entries: DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES,
+                    limit: MAX_LAST_CHANGES_LIMIT,
+                    after_path: after.clone(),
+                    ..LastChangesOptions::default()
+                },
+            )
+            .expect("default-budget scale last-changes window must not 413");
+            assert!(page.commits_scanned >= 1);
+            assert!(page.tree_entries_visited <= DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES);
+            for entry in page.entries {
+                merged.entry(entry.path).or_insert(entry.commit_id);
+            }
+            if let Some(next_after) = page.next_after_path {
+                after = Some(next_after);
+            } else {
+                start = page.next_commit;
+                break (page.commits_scanned, page.tree_entries_visited);
+            }
+        };
+        total_scanned += scanned_this_window;
+        total_tree_entries += visited_this_window;
+    }
+    assert!(
+        windows >= 2,
+        "expected default 200k budget to split cleanly across >=2 windows, got {windows} (visited={total_tree_entries})"
+    );
+    assert_eq!(total_scanned, TOTAL_COMMITS);
+    assert!(
+        total_tree_entries > DEFAULT_LAST_CHANGES_MAX_TREE_ENTRIES,
+        "scale fixture must exceed single-window 200k default budget (visited={total_tree_entries})"
+    );
+    assert_eq!(merged.len(), expected_tip_entries);
+
+    // Compare against a single 500k-ceiling walk to prove exact path-for-path equivalence.
+    let mut single_window = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let page = last_changes_window(
+            &repo,
+            format,
+            tip,
+            &LastChangesOptions {
+                max_commits: 2048,
+                max_tree_entries: MAX_LAST_CHANGES_MAX_TREE_ENTRIES,
+                limit: MAX_LAST_CHANGES_LIMIT,
+                after_path: after.clone(),
+                ..LastChangesOptions::default()
+            },
+        )
+        .expect("500k ceiling walk");
+        assert!(page.root_reached);
+        assert_eq!(page.commits_scanned, TOTAL_COMMITS);
+        for entry in page.entries {
+            single_window.insert(entry.path, entry.commit_id);
+        }
+        match page.next_after_path {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(merged, single_window);
+    assert_eq!(merged.get(b"README.md".as_slice()), Some(&c0));
+    for (path, expected_cid) in &expected_file_commit {
+        assert_eq!(merged.get(path), Some(expected_cid));
+    }
+    for (d, expected_cid) in expected_dir_commit.iter().enumerate() {
+        assert_eq!(
+            merged.get(format!("pkg_{d:02}").as_bytes()),
+            Some(expected_cid)
+        );
+    }
+}

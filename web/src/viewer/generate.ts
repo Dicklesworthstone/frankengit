@@ -51,6 +51,7 @@ import {
   issuePage,
   isBinary,
   type ListItem,
+  MAX_INLINE_TEXT,
   provenance,
   pullCommentCount,
   pullImport,
@@ -94,7 +95,14 @@ interface Config {
 const args = process.argv.slice(2);
 const flag = (name: string) => {
   const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const value = args[i + 1];
+  if (!value || value.startsWith("--")) {
+    console.error(`missing value for ${name}`);
+    console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]");
+    process.exit(2);
+  }
+  return value;
 };
 const configPath = flag("--config");
 if (!configPath) {
@@ -132,14 +140,6 @@ const tipRefName = `refs/heads/${branch}`;
 const advertisedTip = ad.refs.get(tipRefName);
 if (!advertisedTip) throw new Error(`the forge advertises no ${tipRefName}`);
 
-let snapshotHead: string | null = null;
-let refs: Ref[];
-let tipRef: Ref;
-let entries: TreeEntry[];
-let commits: Map<string, Commit>;
-const commitAnchor = new Map<string, { ref: string; tip: string }>();
-let order: string[];
-let last: Map<string, string>;
 let legacyBundle: Awaited<ReturnType<typeof import("./legacy-mirror").loadLegacyMirror>> | undefined;
 
 let treeData: Awaited<ReturnType<typeof wholeTree>> | undefined;
@@ -164,358 +164,378 @@ try {
   }
 }
 
-if (treeData) {
-  snapshotHead = treeData.snapshotToken;
-  entries = treeData.entries;
-  refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
-  tipRef = refs.find((r) => r.name === tipRefName)!;
-  step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
-} else {
-  refs = legacyBundle!.refs;
-  tipRef = legacyBundle!.tipRef;
-  entries = legacyBundle!.entries;
-}
+let entries: TreeEntry[];
+let chrome: Chrome;
+try {
+  let snapshotHead: string | null = null;
+  let refs: Ref[];
+  let tipRef: Ref;
+  let commits: Map<string, Commit>;
+  const commitAnchor = new Map<string, { ref: string; tip: string }>();
+  let order: string[];
+  let last: Map<string, string>;
 
-const byPath = new Map(entries.map((e) => [e.path, e]));
-const children = new Map<string, TreeEntry[]>([["", []]]);
-for (const e of entries) if (e.type === "tree") children.set(e.path, []);
-for (const e of entries) {
-  const slash = e.path.lastIndexOf("/");
-  children.get(slash < 0 ? "" : e.path.slice(0, slash))!.push(e);
-}
-const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
-for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-
-if (treeData) {
-  step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead!.slice(0, 20)}…)`);
-  commits = new Map<string, Commit>();
-  const defaultRange = await commitRange(forge, {
-    ref: tipRef.name,
-    format,
-    expectedHead: snapshotHead!,
-    expectedRefTip: tipRef.commit,
-  });
-  order = [];
-  for (const c of defaultRange.commits) {
-    commits.set(c.oid, c);
-    commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
-    order.push(c.oid);
+  if (treeData) {
+    snapshotHead = treeData.snapshotToken;
+    entries = treeData.entries;
+    refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
+    tipRef = refs.find((r) => r.name === tipRefName)!;
+    step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
+  } else {
+    refs = legacyBundle!.refs;
+    tipRef = legacyBundle!.tipRef;
+    entries = legacyBundle!.entries;
   }
-  for (const r of refs) {
-    if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
-    const branchRange = await commitRange(forge, {
-      ref: r.name,
+
+  const byPath = new Map(entries.map((e) => [e.path, e]));
+  const children = new Map<string, TreeEntry[]>([["", []]]);
+  for (const e of entries) if (e.type === "tree") children.set(e.path, []);
+  for (const e of entries) {
+    const slash = e.path.lastIndexOf("/");
+    children.get(slash < 0 ? "" : e.path.slice(0, slash))!.push(e);
+  }
+  const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
+  for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  if (treeData) {
+    step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead!.slice(0, 20)}…)`);
+    commits = new Map<string, Commit>();
+    const defaultRange = await commitRange(forge, {
+      ref: tipRef.name,
       format,
       expectedHead: snapshotHead!,
-      expectedRefTip: r.commit,
-      stopWhenKnown: commits,
+      expectedRefTip: tipRef.commit,
     });
-    for (const c of branchRange.commits) {
-      if (!commits.has(c.oid)) {
-        commits.set(c.oid, c);
-        commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
-      }
+    order = [];
+    for (const c of defaultRange.commits) {
+      commits.set(c.oid, c);
+      commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
+      order.push(c.oid);
     }
-  }
-  step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
-
-  last = await forgeLastChanges(forge, {
-    ref: tipRef.name,
-    format,
-    expectedHead: snapshotHead!,
-    expectedRefTip: tipRef.commit,
-    maxCommits: 128,
-    maxTreeEntries: 500_000,
-    stopWhenResolved: byPath,
-    onProgress: ({ windows, commitsScanned, resolved, remainingTipPaths, windowCommits }) => {
-      if (windows % 25 === 0) {
-        step(
-          `last-changes: ${windows} windows, ${commitsScanned} commits scanned, ${resolved} paths resolved (${remainingTipPaths ?? 0} tip paths remaining, window=${windowCommits})`,
-        );
-      }
-    },
-  });
-  if (!last.has("")) last.set("", tipRef.commit);
-  step(`last change found for ${last.size} paths`);
-} else {
-  commits = legacyBundle!.commits;
-  order = legacyBundle!.order;
-  last = legacyBundle!.last;
-}
-
-const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
-step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
-
-const numbers = new Map<number, "issues" | "pulls">();
-for (const h of issueData.issues) numbers.set(h.issue.number, "issues");
-for (const h of pullData.pulls) numbers.set(h.pull.number, "pulls");
-
-const raw = new Set(entries.filter((e) => e.type === "blob" && e.size >= 0 && e.size <= RAW_MAX).map((e) => e.oid));
-const branches = refs.filter((r) => r.name.startsWith("refs/heads/")).length;
-const tags = refs.filter((r) => r.name.startsWith("refs/tags/")).length;
-
-const repo: Repo = {
-  slug: cfg.slug,
-  base,
-  owner: cfg.owner,
-  name: cfg.name,
-  description: cfg.description,
-  upstream: cfg.upstream,
-  branch,
-  tip: commits.get(tipRef.commit)!,
-  entries: byPath,
-  children,
-  last,
-  commits,
-  ids: [...commits.keys()].sort(),
-  importer: cfg.importer,
-  numbers,
-  raw,
-  counts: { commits: order.length, branches, tags },
-};
-
-const issueCounts = { open: issueData.issues.filter((h) => h.issue.state === "open").length, closed: 0 };
-issueCounts.closed = issueData.issues.length - issueCounts.open;
-const pullCounts = { open: pullData.pulls.filter((h) => h.pull.state === "open").length, closed: 0 };
-pullCounts.closed = pullData.pulls.length - pullCounts.open;
-
-const chrome: Chrome = {
-  slug: cfg.slug,
-  owner: cfg.owner,
-  name: cfg.name,
-  description: cfg.description,
-  upstream: cfg.upstream,
-  branch,
-  tip: tipRef.commit,
-  counts: {
-    commits: order.length,
-    branches,
-    tags,
-    issuesOpen: issueCounts.open,
-    issuesClosed: issueCounts.closed,
-    pullsOpen: pullCounts.open,
-    pullsClosed: pullCounts.closed,
-    files: entries.filter((e) => e.type === "blob").length,
-  },
-  generatedAt,
-  snapshot: issueData.snapshot ?? snapshotHead,
-  cloneUrl: cfg.cloneUrl,
-  liveUi: cfg.liveUi,
-};
-
-/* ---------------------------------------------------------------- files */
-
-const readBytes = (e: TreeEntry) =>
-  legacyBundle
-    ? legacyBundle.readBlob(e)
-    : readBlob(forge, {
-        ref: tipRef.name,
-        path: e.path,
+    for (const r of refs) {
+      if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
+      const branchRange = await commitRange(forge, {
+        ref: r.name,
         format,
         expectedHead: snapshotHead!,
-        expectedCommit: tipRef.commit,
+        expectedRefTip: r.commit,
+        stopWhenKnown: commits,
       });
-const readText = async (e: TreeEntry) => new TextDecoder("utf-8", { fatal: false }).decode(await readBytes(e));
-
-const readmeFor = (dir: string) => {
-  const kids = (children.get(dir) ?? []).filter((e) => e.type === "blob" && /^readme(\.(md|markdown|mdown|txt|rst))?$/i.test(e.path.slice(dir ? dir.length + 1 : 0)));
-  return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
-};
-
-try {
-  {
-    const readme = readmeFor("");
-  await putPage("", home(repo, { readme: readme && { entry: readme, text: await readText(readme) }, issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
-  let n = 0;
-  for (const e of entries) {
-    if (e.type !== "tree") continue;
-    const r = readmeFor(e.path);
-    await putPage(`tree/${e.path}`, treePage(repo, e.path, r && { entry: r, text: await readText(r) }));
-    n++;
-  }
-  step(`home and ${n} directories`);
-}
-
-{
-  let pages = 0;
-  let raws = 0;
-  for (const e of entries) {
-    if (e.type !== "blob") continue;
-    const source = `${RENDER_VERSION}:${e.oid}:${last.get(e.path) ?? ""}:${branch}:${raw.has(e.oid)}:${commits.get(last.get(e.path) ?? "")?.subject ?? ""}`;
-    const key = await pageKey(cfg.slug, `blob/${e.path}`);
-    const needPage = !store.current(key, source);
-    const needRaw = raw.has(e.oid) && !store.current(rawKey(cfg.slug, e.oid), "raw");
-    if (!needPage && !needRaw) continue;
-    const data = await readBytes(e);
-    if (needRaw) {
-      await store.put({ key: rawKey(cfg.slug, e.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
-      raws++;
+      for (const c of branchRange.commits) {
+        if (!commits.has(c.oid)) {
+          commits.set(c.oid, c);
+          commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
+        }
+      }
     }
-    if (needPage) {
-      await putPage(`blob/${e.path}`, blob(repo, e, data), source);
-      pages++;
-    }
-    if ((pages + raws) % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
-  }
-  step(`files: ${pages} pages and ${raws} raw copies rendered (others unchanged)`);
-}
+    step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
 
-await store.put({
-  key: filesKey(cfg.slug),
-  value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map((e) => e.path))),
-});
-
-/* ---------------------------------------------------------------- history */
-
-// Abbreviated commit URLs (/commit/1a2b3c4) resolve through the ids sharing their first two hex
-// digits: 256 small lists rather than one key per commit.
-{
-  const buckets = new Map<string, string[]>();
-  for (const id of repo.ids) {
-    const key = id.slice(0, 2);
-    const list = buckets.get(key);
-    if (list) list.push(id);
-    else buckets.set(key, [id]);
-  }
-  for (const [prefix, ids] of buckets) await store.put({ key: idsKey(cfg.slug, prefix), value: new TextEncoder().encode(JSON.stringify(ids)) });
-  step(`${buckets.size} abbreviated-id lists`);
-}
-
-{
-  const pages = Math.max(1, Math.ceil(order.length / COMMITS_PER_PAGE));
-  for (let p = 1; p <= pages; p++) {
-    const list = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE).map((oid) => commits.get(oid)!);
-    await putPage(`commits/${p}`, commitList(repo, list, p, pages));
-  }
-  step(`${pages} commit list pages`);
-}
-
-{
-  const todo: string[] = [];
-  for (const oid of commits.keys()) {
-    const source = `${RENDER_VERSION}:commit`;
-    if (!store.current(await pageKey(cfg.slug, `commit/${oid}`), source)) todo.push(oid);
-  }
-  step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
-  let n = 0;
-  let oversized = 0;
-  if (legacyBundle) {
-    const res = await legacyBundle.readCommitDiffs(todo, async (commit, files) => {
-      await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
-      if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+    last = await forgeLastChanges(forge, {
+      ref: tipRef.name,
+      format,
+      expectedHead: snapshotHead!,
+      expectedRefTip: tipRef.commit,
+      maxCommits: 128,
+      maxTreeEntries: 500_000,
+      limit: 5000,
+      stopWhenResolved: byPath,
+      onProgress: ({ windows, commitsScanned, resolved, remainingTipPaths, windowCommits }) => {
+        if (windows % 25 === 0) {
+          step(
+            `last-changes: ${windows} windows, ${commitsScanned} commits scanned, ${resolved} paths resolved (${remainingTipPaths ?? 0} tip paths remaining, window=${windowCommits})`,
+          );
+        }
+      },
     });
-    oversized = res.oversized;
+    if (!last.has("")) last.set("", tipRef.commit);
+    step(`last change found for ${last.size} paths`);
   } else {
-    for (const oid of todo) {
-      const commit = commits.get(oid)!;
-      const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
-      const { files, listedOnly } = await commitDiff(forge, {
-        ref: anchor.ref,
-        format,
-        expectedHead: snapshotHead!,
-        expectedRefTip: anchor.tip,
-        atCommit: commit.oid,
-      });
-      if (listedOnly) oversized++;
-      await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
-      if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
-    }
+    commits = legacyBundle!.commits;
+    order = legacyBundle!.order;
+    last = legacyBundle!.last;
   }
-  step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
-}
 
-{
-  const all = refs;
-  await putPage("branches", refList(repo, all, "branches"));
-  await putPage("tags", refList(repo, all, "tags"));
-}
+  const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
+  step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
-/* ---------------------------------------------------------------- issues and pull requests */
+  const numbers = new Map<number, "issues" | "pulls">();
+  for (const h of issueData.issues) numbers.set(h.issue.number, "issues");
+  for (const h of pullData.pulls) numbers.set(h.pull.number, "pulls");
 
-async function lists(kind: "issues" | "pulls", items: ListItem[], counts: { open: number; closed: number }) {
-  for (const state of ["open", "closed"] as const) {
-    const subset = items.filter((i) => (state === "open" ? i.state === "open" : i.state !== "open")).sort((a, b) => b.number - a.number);
-    const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
-    for (let p = 1; p <= pages; p++) await putPage(`${kind}/${state}/${p}`, recordList(repo, kind, subset, state, p, counts));
-  }
-}
+  const raw = new Set(entries.filter((e) => e.type === "blob" && e.size >= 0 && e.size <= RAW_MAX).map((e) => e.oid));
+  const branches = refs.filter((r) => r.name.startsWith("refs/heads/")).length;
+  const tags = refs.filter((r) => r.name.startsWith("refs/tags/")).length;
 
-await lists(
-  "issues",
-  issueData.issues.map((h) => {
-    const open = h.events.find((e) => e.action.name === "open");
-    return {
-      number: h.issue.number,
-      title: h.issue.title,
-      state: h.issue.state,
-      labels: h.issue.labels,
-      comments: h.issue.comments,
-      principal: open?.actor ?? h.issue.opened_by,
-      prov: open ? provenance(repo, open.actor, open.action.body) : provenance(repo, h.issue.opened_by, h.issue.body),
-    };
-  }),
-  issueCounts,
-);
-for (const h of issueData.issues) await putPage(`issues/${h.issue.number}`, issuePage(repo, h));
-step(`${issueData.issues.length} issue pages`);
+  const repo: Repo = {
+    slug: cfg.slug,
+    base,
+    owner: cfg.owner,
+    name: cfg.name,
+    description: cfg.description,
+    upstream: cfg.upstream,
+    branch,
+    tip: commits.get(tipRef.commit)!,
+    entries: byPath,
+    children,
+    last,
+    commits,
+    ids: [...commits.keys()].sort(),
+    importer: cfg.importer,
+    numbers,
+    raw,
+    counts: { commits: order.length, branches, tags },
+  };
 
-await lists(
-  "pulls",
-  pullData.pulls.map((h) => ({
-    number: h.pull.number,
-    title: h.pull.data?.title ?? `Pull request ${h.pull.number}`,
-    state: h.pull.state,
-    labels: h.pull.labels,
-    comments: pullCommentCount(repo, h),
-    principal: h.pull.opened_by,
-    prov: pullImport(repo, h)?.prov,
-  })),
-  pullCounts,
-);
-const defaultBranchCommits = new Set(order);
-for (const h of pullData.pulls) {
-  const d = h.pull.data;
-  let prCommits: Commit[] = [];
-  let files: FileDiff[] | undefined;
-  if (d) {
-    if (legacyBundle) {
-      const prData = await legacyBundle.readPullCommitsAndDiff(h, commits);
-      prCommits = prData.prCommits;
-      files = prData.files;
-    } else {
-      const stopSet = new Set<string>([d.target_tip]);
-      if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
-      if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
-        const range = await commitRange(forge, {
-          ref: d.source_ref,
+  const issueCounts = { open: issueData.issues.filter((h) => h.issue.state === "open").length, closed: 0 };
+  issueCounts.closed = issueData.issues.length - issueCounts.open;
+  const pullCounts = { open: pullData.pulls.filter((h) => h.pull.state === "open").length, closed: 0 };
+  pullCounts.closed = pullData.pulls.length - pullCounts.open;
+
+  chrome = {
+    slug: cfg.slug,
+    owner: cfg.owner,
+    name: cfg.name,
+    description: cfg.description,
+    upstream: cfg.upstream,
+    branch,
+    tip: tipRef.commit,
+    counts: {
+      commits: order.length,
+      branches,
+      tags,
+      issuesOpen: issueCounts.open,
+      issuesClosed: issueCounts.closed,
+      pullsOpen: pullCounts.open,
+      pullsClosed: pullCounts.closed,
+      files: entries.filter((e) => e.type === "blob").length,
+    },
+    generatedAt,
+    snapshot: issueData.snapshot ?? snapshotHead,
+    cloneUrl: cfg.cloneUrl,
+    liveUi: cfg.liveUi,
+  };
+
+  /* ---------------------------------------------------------------- files */
+
+  const readBytes = (e: TreeEntry) =>
+    legacyBundle
+      ? legacyBundle.readBlob(e)
+      : readBlob(forge, {
+          ref: tipRef.name,
+          path: e.path,
           format,
           expectedHead: snapshotHead!,
-          expectedRefTip: d.source_tip,
-          stopWhenKnown: stopSet,
-          maxTotal: 250,
-        }).catch(() => undefined);
-        if (range) {
-          prCommits = [...range.commits].reverse();
-          for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
-        }
-      } else {
-        const chain: Commit[] = [];
-        const seen = new Set<string>();
-        let cur: string | undefined = d.source_tip;
-        while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
-          seen.add(cur);
-          const c = commits.get(cur);
-          if (!c) break;
-          chain.push(c);
-          cur = c.parents[0];
-        }
-        prCommits = chain.reverse();
+          expectedCommit: tipRef.commit,
+        });
+  const readText = async (e: TreeEntry) => new TextDecoder("utf-8", { fatal: false }).decode(await readBytes(e));
+
+  const readmeFor = (dir: string) => {
+    const kids = (children.get(dir) ?? []).filter(
+      (e) =>
+        e.type === "blob" &&
+        e.size >= 0 &&
+        e.size <= MAX_INLINE_TEXT &&
+        /^readme(\.(md|markdown|mdown|txt|rst))?$/i.test(e.path.slice(dir ? dir.length + 1 : 0)),
+    );
+    return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
+  };
+
+  {
+    const readme = readmeFor("");
+    await putPage("", home(repo, { readme: readme && { entry: readme, text: await readText(readme) }, issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
+    let n = 0;
+    for (const e of entries) {
+      if (e.type !== "tree") continue;
+      const r = readmeFor(e.path);
+      await putPage(`tree/${e.path}`, treePage(repo, e.path, r && { entry: r, text: await readText(r) }));
+      n++;
+    }
+    step(`home and ${n} directories`);
+  }
+
+  {
+    let pages = 0;
+    let raws = 0;
+    for (const e of entries) {
+      if (e.type !== "blob") continue;
+      const source = `${RENDER_VERSION}:${e.oid}:${last.get(e.path) ?? ""}:${branch}:${raw.has(e.oid)}:${commits.get(last.get(e.path) ?? "")?.subject ?? ""}`;
+      const key = await pageKey(cfg.slug, `blob/${e.path}`);
+      const needPage = !store.current(key, source);
+      const needRaw = raw.has(e.oid) && !store.current(rawKey(cfg.slug, e.oid), "raw");
+      if (!needPage && !needRaw) continue;
+      // Blobs exceeding both RAW_MAX (10 MiB) and MAX_INLINE_TEXT (1.5 MiB) never publish a raw
+      // copy or inline text and may exceed source/blob's 16 MiB per-object read ceiling.
+      const skipBlobFetch = !needRaw && e.size > RAW_MAX && e.size > MAX_INLINE_TEXT;
+      const data = skipBlobFetch ? null : await readBytes(e);
+      if (needRaw && data !== null) {
+        await store.put({ key: rawKey(cfg.slug, e.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
+        raws++;
       }
-      files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead! });
+      if (needPage) {
+        await putPage(`blob/${e.path}`, blob(repo, e, data), source);
+        pages++;
+      }
+      if (needPage && pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
+    }
+    step(`files: ${pages} pages and ${raws} raw copies rendered (others unchanged)`);
+  }
+
+  await store.put({
+    key: filesKey(cfg.slug),
+    value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map((e) => e.path))),
+  });
+
+  /* ---------------------------------------------------------------- history */
+
+  // Abbreviated commit URLs (/commit/1a2b3c4) resolve through the ids sharing their first two hex
+  // digits: 256 small lists rather than one key per commit.
+  {
+    const buckets = new Map<string, string[]>();
+    for (const id of repo.ids) {
+      const key = id.slice(0, 2);
+      const list = buckets.get(key);
+      if (list) list.push(id);
+      else buckets.set(key, [id]);
+    }
+    for (const [prefix, ids] of buckets) await store.put({ key: idsKey(cfg.slug, prefix), value: new TextEncoder().encode(JSON.stringify(ids)) });
+    step(`${buckets.size} abbreviated-id lists`);
+  }
+
+  {
+    const pages = Math.max(1, Math.ceil(order.length / COMMITS_PER_PAGE));
+    for (let p = 1; p <= pages; p++) {
+      const list = order.slice((p - 1) * COMMITS_PER_PAGE, p * COMMITS_PER_PAGE).map((oid) => commits.get(oid)!);
+      await putPage(`commits/${p}`, commitList(repo, list, p, pages));
+    }
+    step(`${pages} commit list pages`);
+  }
+
+  {
+    const todo: string[] = [];
+    for (const oid of commits.keys()) {
+      const source = `${RENDER_VERSION}:commit`;
+      if (!store.current(await pageKey(cfg.slug, `commit/${oid}`), source)) todo.push(oid);
+    }
+    step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
+    let n = 0;
+    let oversized = 0;
+    if (legacyBundle) {
+      const res = await legacyBundle.readCommitDiffs(todo, async (commit, files) => {
+        await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
+        if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+      });
+      oversized = res.oversized;
+    } else {
+      for (const oid of todo) {
+        const commit = commits.get(oid)!;
+        const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
+        const { files, listedOnly } = await commitDiff(forge, {
+          ref: anchor.ref,
+          format,
+          expectedHead: snapshotHead!,
+          expectedRefTip: anchor.tip,
+          atCommit: commit.oid,
+        });
+        if (listedOnly) oversized++;
+        await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
+        if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+      }
+    }
+    step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
+  }
+
+  {
+    const all = refs;
+    await putPage("branches", refList(repo, all, "branches"));
+    await putPage("tags", refList(repo, all, "tags"));
+  }
+
+  /* ---------------------------------------------------------------- issues and pull requests */
+
+  async function lists(kind: "issues" | "pulls", items: ListItem[], counts: { open: number; closed: number }) {
+    for (const state of ["open", "closed"] as const) {
+      const subset = items.filter((i) => (state === "open" ? i.state === "open" : i.state !== "open")).sort((a, b) => b.number - a.number);
+      const pages = Math.max(1, Math.ceil(subset.length / ISSUES_PER_PAGE));
+      for (let p = 1; p <= pages; p++) await putPage(`${kind}/${state}/${p}`, recordList(repo, kind, subset, state, p, counts));
     }
   }
-  await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
-}
+
+  await lists(
+    "issues",
+    issueData.issues.map((h) => {
+      const open = h.events.find((e) => e.action.name === "open");
+      return {
+        number: h.issue.number,
+        title: h.issue.title,
+        state: h.issue.state,
+        labels: h.issue.labels,
+        comments: h.issue.comments,
+        principal: open?.actor ?? h.issue.opened_by,
+        prov: open ? provenance(repo, open.actor, open.action.body) : provenance(repo, h.issue.opened_by, h.issue.body),
+      };
+    }),
+    issueCounts,
+  );
+  for (const h of issueData.issues) await putPage(`issues/${h.issue.number}`, issuePage(repo, h));
+  step(`${issueData.issues.length} issue pages`);
+
+  await lists(
+    "pulls",
+    pullData.pulls.map((h) => ({
+      number: h.pull.number,
+      title: h.pull.data?.title ?? `Pull request ${h.pull.number}`,
+      state: h.pull.state,
+      labels: h.pull.labels,
+      comments: pullCommentCount(repo, h),
+      principal: h.pull.opened_by,
+      prov: pullImport(repo, h)?.prov,
+    })),
+    pullCounts,
+  );
+  const defaultBranchCommits = new Set(order);
+  for (const h of pullData.pulls) {
+    const d = h.pull.data;
+    let prCommits: Commit[] = [];
+    let files: FileDiff[] | undefined;
+    if (d) {
+      if (legacyBundle) {
+        const prData = await legacyBundle.readPullCommitsAndDiff(h, commits);
+        prCommits = prData.prCommits;
+        files = prData.files;
+      } else {
+        const stopSet = new Set<string>([d.target_tip]);
+        if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
+        if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
+          const range = await commitRange(forge, {
+            ref: d.source_ref,
+            format,
+            expectedHead: snapshotHead!,
+            expectedRefTip: d.source_tip,
+            stopWhenKnown: stopSet,
+            maxTotal: 250,
+          }).catch(() => undefined);
+          if (range) {
+            prCommits = [...range.commits].reverse();
+            for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
+          }
+        } else {
+          const chain: Commit[] = [];
+          const seen = new Set<string>();
+          let cur: string | undefined = d.source_tip;
+          while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
+            seen.add(cur);
+            const c = commits.get(cur);
+            if (!c) break;
+            chain.push(c);
+            cur = c.parents[0];
+          }
+          prCommits = chain.reverse();
+        }
+        files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead! });
+      }
+    }
+    await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
+  }
   step(`${pullData.pulls.length} pull request pages`);
 } finally {
   legacyBundle?.close();

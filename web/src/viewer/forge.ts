@@ -394,8 +394,9 @@ export class ForgeHttpError extends Error {
   constructor(path: string, status: number, body: string) {
     let code: string | undefined;
     try {
-      const parsed = JSON.parse(body) as { error?: unknown };
-      if (typeof parsed.error === "string") code = parsed.error;
+      const parsed = JSON.parse(body) as { code?: unknown; error?: unknown };
+      if (typeof parsed.code === "string") code = parsed.code;
+      else if (typeof parsed.error === "string") code = parsed.error;
     } catch {
       // Non-JSON error body.
     }
@@ -506,7 +507,7 @@ export async function wholeTree(
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let afterPathHex: string | undefined;
-  const limit = String(params.limit ?? 1000);
+  const limit = String(params.limit ?? 2000);
   for (;;) {
     const page = await postFormJson<{
       snapshot_token: string;
@@ -576,12 +577,12 @@ export async function forgeLastChanges(
   let cursor: string | undefined;
   let startCommit: string | undefined;
   let windowCommits = Math.max(1, params.maxCommits ?? 128);
-  const maxWindowCommits = Math.max(windowCommits, 256);
+  const maxWindowCommits = Math.max(windowCommits, 2048);
   let maxTreeEntries = Math.min(
     SERVER_MAX_LAST_CHANGES_TREE_ENTRIES,
     Math.max(1, params.maxTreeEntries ?? SERVER_MAX_LAST_CHANGES_TREE_ENTRIES),
   );
-  const limit = String(params.limit ?? 2000);
+  const limit = String(params.limit ?? 5000);
   const tipPaths = params.stopWhenResolved;
   let remainingTipPaths = tipPaths ? tipPaths.size : undefined;
   let windows = 0;
@@ -672,6 +673,10 @@ export async function forgeLastChanges(
 
     if (remainingTipPaths === 0 || rootReached || (!nextCursor && !nextCommit)) break;
 
+    if ((nextCursor && nextCursor === cursor) || (!nextCursor && nextCommit && nextCommit === startCommit)) {
+      throw new Error(`forge /api/v1/source/last-changes made no progress at ${startCommit ?? cursor ?? "tip"}`);
+    }
+
     // Grow window back gradually on sparse segments when far below tree-entry budget.
     if (
       windowCommits < maxWindowCommits &&
@@ -706,7 +711,7 @@ export async function commitRange(
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let cursor: string | undefined;
-  const pageLimit = params.limit ?? 250;
+  const pageLimit = params.limit ?? 500;
   for (;;) {
     const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
     if (remaining <= 0) break;

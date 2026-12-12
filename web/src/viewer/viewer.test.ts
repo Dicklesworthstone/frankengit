@@ -598,7 +598,7 @@ describe("native Forge Source API viewer client", () => {
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
       const body = new URLSearchParams(String(init?.body ?? ""));
       seen.push([Number(body.get("max_commits")), Number(body.get("max_tree_entries"))]);
-      return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+      return new Response(JSON.stringify({ type: "source_error", schema_version: 1, code: "tree_entries_limit_exceeded" }), { status: 413 });
     }) as typeof fetch;
     try {
       let caught: unknown;
@@ -623,6 +623,106 @@ describe("native Forge Source API viewer client", () => {
         [1, 200_000],
         [1, 500_000],
       ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("forgeLastChanges at asupersync-style scale: adapts 413 windows, resolves 4,500 tip paths, stops early, and refuses zero-progress", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const tipPaths = new Set<string>();
+    const expectedCommit = new Map<string, string>();
+    const windowBuckets: { path: string; commit: string }[][] = [[], [], [], []];
+    for (let i = 0; i < 4500; i++) {
+      const path = `src/mod_${String(i % 16).padStart(2, "0")}/f_${String(i).padStart(4, "0")}.rs`;
+      const bucket = i % 4;
+      const cid = (bucket + 1).toString(16).repeat(40);
+      tipPaths.add(path);
+      expectedCommit.set(path, cid);
+      windowBuckets[bucket]!.push({ path, commit: cid });
+    }
+    // Also inject older duplicate & historical deleted paths in later buckets.
+    windowBuckets[1]!.push({ path: "src/mod_00/f_0000.rs", commit: "9".repeat(40) });
+    windowBuckets[2]!.push({ path: "deleted/old_file.rs", commit: "8".repeat(40) });
+
+    let sawLimit5000 = false;
+    let saw413 = false;
+    const progressEvents: number[] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      const mc = Number(body.get("max_commits"));
+      const limit = Number(body.get("limit"));
+      if (limit === 5000) sawLimit5000 = true;
+      const cursor = body.get("cursor");
+      if (mc > 64) {
+        saw413 = true;
+        return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+      }
+      const idx = cursor ? Number(cursor.replace("v1:scale:", "")) : 0;
+      if (idx >= windowBuckets.length) {
+        throw new Error("should have stopped early as soon as all 4,500 tip paths resolved");
+      }
+      const rows = windowBuckets[idx]!.map((r) => ({ path_hex: strToHex(r.path), commit_id: r.commit }));
+      return new Response(
+        JSON.stringify({
+          entries: rows,
+          next_after_path_hex: null,
+          next_commit: (idx + 2).toString(16).repeat(40),
+          next_cursor: `v1:scale:${idx + 1}`,
+          root_reached: false,
+          commits_scanned: mc,
+          tree_entries_visited: 180_000,
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    try {
+      const resolved = await forgeLastChanges(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: "alg:1:" + "0".repeat(64),
+        expectedRefTip: C,
+        maxCommits: 128,
+        stopWhenResolved: tipPaths,
+        onProgress: ({ remainingTipPaths }) => progressEvents.push(remainingTipPaths ?? -1),
+      });
+      expect(saw413).toBe(true);
+      expect(sawLimit5000).toBe(true);
+      expect(progressEvents).toEqual([3375, 2250, 1125, 0]);
+      for (const [p, cid] of expectedCommit) {
+        expect(resolved.get(p)).toBe(cid);
+      }
+
+      // Defensive zero-progress refusal: repeating the same cursor must fail closed instead of looping.
+      globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            entries: [],
+            next_after_path_hex: null,
+            next_commit: B,
+            next_cursor: "v1:stuck",
+            root_reached: false,
+            commits_scanned: 1,
+            tree_entries_visited: 10,
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      let stuckErr: unknown;
+      try {
+        await forgeLastChanges(forge, {
+          ref: "refs/heads/main",
+          format: "sha1",
+          expectedHead: "alg:1:" + "0".repeat(64),
+          expectedRefTip: C,
+          maxCommits: 64,
+        });
+      } catch (err) {
+        stuckErr = err;
+      }
+      expect(stuckErr).toBeInstanceOf(Error);
+      expect((stuckErr as Error).message).toContain("made no progress");
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -709,6 +809,8 @@ describe("native Forge Source API viewer client", () => {
             source_ref_tip: tipOid,
             entries: [
               { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: blobOid, size: 7 },
+              // Simulate asupersync's 48.6 MiB .beads/issues.jsonl (> RAW_MAX & > 16 MiB source/blob cap).
+              { path_hex: strToHex("huge.jsonl"), mode: "100644", kind: "file", object_id: "f".repeat(40), size: 48_666_137 },
             ],
             next_after_path_hex: null,
           });
@@ -740,6 +842,9 @@ describe("native Forge Source API viewer client", () => {
           });
         }
         if (p === "/api/v1/source/blob") {
+          if (form.get("path_hex") === strToHex("huge.jsonl")) {
+            return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
+          }
           return Response.json({ content_hex: strToHex("# Demo\n"), next_offset: null });
         }
         if (p === "/api/v1/source/commit-diff") {
