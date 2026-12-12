@@ -94,6 +94,16 @@ env fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --index-ref refs/heads/main --index-interval-secs 5
 ```
 
+To accept a push with a 45 MiB blob, add `--receive-max-blob-mib 64` to the
+HTTP command on both initial startup and restart. The workers inherit that
+node's stored-object allowance. The per-file indexing limit still applies.
+In a combined search, check each channel's `coverage_complete` and
+`omissions` even when both indexes name the requested commit. A large Rust
+file can be omitted from both channels while another file with too many
+declarations remains searchable by content.
+The [native search campaign](../scripts/e2e/suites/search/initial_retrieval_cli.sh)
+checks these cases after two pushes and a restart in both object formats.
+
 `--index-state-dir` owns lexical progress in this mode, and
 `--index-symbol-state-dir` owns symbol progress. The extra symbol directory is
 required for `both` and rejected for a single profile. Neither directory is

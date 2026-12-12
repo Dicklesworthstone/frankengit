@@ -19,7 +19,7 @@ AGENT = "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)"
 
 
 @contextlib.contextmanager
-def listening(binary, scope, work, fmt, mode, credentials):
+def listening(binary, scope, work, fmt, mode, credentials, *, receive=False):
     stop = work / (mode + ".stop")
     out = work / (mode + ".out")
     err = work / (mode + ".err")
@@ -28,6 +28,8 @@ def listening(binary, scope, work, fmt, mode, credentials):
             "--index-format", fmt, "--index-state", mode, "--index-state-dir", work / "lexical",
             "--index-symbol-state-dir", work / "symbols", "--index-ref", "refs/heads/main",
             "--index-interval-secs", "1"]
+    if receive:
+        args.extend(["--allow-receive", "--receive-max-blob-mib", "64", "--session-timeout-secs", "120"])
     with out.open("xb") as stdout, err.open("xb") as stderr:
         server = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
         try:
@@ -39,7 +41,8 @@ def listening(binary, scope, work, fmt, mode, credentials):
                 ready = next((row for row in rows if row.get("type") == "smart_http_listening"), None)
                 if ready:
                     endpoint = urlsplit(ready["url"])
-                    assert endpoint.hostname == "127.0.0.1" and endpoint.path == "/" + REPOSITORY + ".git"
+                    assert endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1"
+                    assert endpoint.path == "/" + REPOSITORY + ".git"
                     yield endpoint
                     break
                 time.sleep(0.05)
@@ -58,6 +61,8 @@ def listening(binary, scope, work, fmt, mode, credentials):
     for name in ("lexical", "symbols"):
         assert (work / name / "checkpoint").is_file()
         assert not (work / name / "run.lock").exists()
+    events = (json.loads(line) for line in out.read_bytes().splitlines() if line.strip())
+    assert sum(event.get("type") == "smart_http_drained" for event in events) == 1
 
 
 def query(endpoint, token, fmt, word, *, route="search-initial", **limits):
@@ -168,5 +173,115 @@ def main():
                       "reader": 200, "restricted_reader": denied_status, "progressive": ["Initial", "Refined", "RefinementFailed"], "controllers_drained": 2}))
 
 
+def oversized(binary, work, fmt, git):
+    """frankengit-v3wo: exercise the actual receive and automatic maintenance path."""
+    from active_repo_index import isolated_env, remote_git
+
+    work.mkdir(mode=0o700)
+    for name in ("lexical", "symbols"):
+        (work / name).mkdir(mode=0o700)
+    scope = [work / "node", TENANT, REPOSITORY]
+    subprocess.run([binary, "init", *scope, fmt], check=True, timeout=60)
+    header = subprocess.check_output([binary, "serve-http", *scope, "127.0.0.1:0",
+                                      "--trusted-local", "--print-credentials-header"], timeout=60).strip()
+    token = secrets.token_hex(32)
+    grant = f"{hashlib.sha256(token.encode()).hexdigest()} {PRINCIPAL} read,receive"
+    ref = "refs/heads/main"
+    # Match the observed Asupersync ledger size with synthetic content. The
+    # .rs suffix exercises the same per-file bound in both indexing workers.
+    large_bytes = 48_666_137
+    observations = []
+    with tempfile.TemporaryDirectory(dir=work) as private:
+        root = Path(private)
+        credentials = root / "credentials"
+        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(header + b"\n" + grant.encode() + b"\n")
+        client = root / "client"
+        env = isolated_env(root / "home")
+        env.update(GIT_ALLOW_PROTOCOL="http", GIT_EXEC_PATH=str(git.parents[1] / "libexec/git-core"))
+        subprocess.run([git, "init", "--bare", "--quiet", "--template=", "--initial-branch=main",
+                        "--object-format=" + fmt, client], env=env, check=True, timeout=30)
+
+        def publish(endpoint, word, parent=None):
+            body = bytearray(f"commit {ref}\ncommitter A <a@example.invalid> 1700000000 +0000\ndata 1\nm\n".encode())
+            if parent:
+                body.extend(f"from {parent}\n".encode())
+            else:
+                body.extend(f"M 100644 inline src/big.rs\ndata {large_bytes}\n".encode())
+                body.extend(b"x" * large_bytes)
+                many = b"pub fn repeated() {}\n" * 20_001
+                body.extend(f"\nM 100644 inline src/many.rs\ndata {len(many)}\n".encode() + many + b"\n")
+            good = b"pub fn " + word + b"() {}\n"
+            body.extend(f"M 100644 inline src/good.rs\ndata {len(good)}\n".encode() + good + b"\n\ndone\n")
+            subprocess.run([git, "fast-import", "--quiet"], cwd=client, env=env, input=body, check=True, timeout=60)
+            ids = subprocess.check_output([git, "rev-parse", ref, ref + ":src/good.rs", ref + ":src/big.rs",
+                                           ref + ":src/many.rs"], cwd=client, env=env, timeout=30).decode().splitlines()
+            remote_git(str(git), env, token, ["push", "--quiet", endpoint.geturl(), ref + ":" + ref],
+                       cwd=client, idempotency_key="oversized-" + word.decode())
+            return ids
+
+        def observe(endpoint, word, ids, generation):
+            tip, good, big, many = ids
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                status, raw = query(endpoint, token, fmt, word)
+                if status == 200:
+                    break
+                assert status == 409, status
+                time.sleep(0.2)
+            else:
+                raise TimeoutError(f"both indexes did not reach {tip}")
+            result = json.loads(raw)
+            assert result["source_commit"] == tip and result["complete"] is False
+            assert result["symbols"]["state"] == "available"
+            content, symbols = result["content"], result["symbols"]["result"]
+            for part, key in ((content, "hits"), (symbols, "matches")):
+                assert part["source_commit"] == tip and part["coverage_complete"] is False
+                assert int(part["index_number"]) == generation
+                hit, = part[key]
+                assert hit["blob"] == good and bytes.fromhex(hit["path_hex"]) == b"src/good.rs"
+                omitted = part["omissions"][0]
+                assert omitted["blob"] == big and bytes.fromhex(omitted["path_hex"]) == b"src/big.rs"
+                assert omitted["reason"] == "file_bytes" and int(omitted["source_bytes"]) == large_bytes
+                assert int(omitted["limit"]) == 8 * 1024 * 1024
+            assert len(content["omissions"]) == 1
+            _, declarations = symbols["omissions"]
+            assert declarations["blob"] == many and bytes.fromhex(declarations["path_hex"]) == b"src/many.rs"
+            assert declarations["reason"] == "declaration_limit" and int(declarations["limit"]) == 20_000
+            # The declaration ceiling applies to just one channel. Its sibling
+            # still indexes this file, and no partial symbol table leaks through.
+            status, raw = query(endpoint, token, fmt, b"repeated")
+            assert status == 200, status
+            repeated = json.loads(raw)
+            assert repeated["source_commit"] == tip and repeated["complete"] is False
+            assert repeated["content"]["index_token"] == content["index_token"]
+            assert repeated["symbols"]["result"]["index_token"] == symbols["index_token"]
+            hit, = repeated["content"]["hits"]
+            assert hit["blob"] == many and bytes.fromhex(hit["path_hex"]) == b"src/many.rs"
+            assert repeated["symbols"]["result"]["matches"] == []
+            observations.append({"tip": tip, "lexical_generation": content["index_number"],
+                                 "symbol_generation": symbols["index_number"],
+                                 "declaration_limited_content_hit": hit["blob"],
+                                 "lexical_omissions": [row["reason"] for row in content["omissions"]],
+                                 "symbol_omissions": [row["reason"] for row in symbols["omissions"]]})
+            return content["index_token"], symbols["index_token"]
+
+        with listening(binary, scope, work, fmt, "init", credentials, receive=True) as endpoint:
+            first = publish(endpoint, b"Needle")
+            original = observe(endpoint, b"Needle", first, 1)
+            second = publish(endpoint, b"NextNeedle", first[0])
+            changed = observe(endpoint, b"NextNeedle", second, 2)
+            assert all(old != new for old, new in zip(original, changed, strict=True))
+        with listening(binary, scope, work, fmt, "resume", credentials, receive=True) as endpoint:
+            resumed = observe(endpoint, b"NextNeedle", second, 2)
+            assert resumed == changed
+    print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations}))
+
+
 if __name__ == "__main__":
-    main()
+    if not __debug__:
+        raise RuntimeError("index maintenance checks require Python assertions")
+    if sys.argv[1] == "--oversized":
+        oversized(sys.argv[2], Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5]))
+    else:
+        main()
