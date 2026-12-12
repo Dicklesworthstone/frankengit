@@ -210,6 +210,27 @@ def main():
                       "reader": 200, "restricted_reader": denied_status, "progressive": ["Initial", "Refined", "RefinementFailed"], "controllers_drained": 2}))
 
 
+def check_current_unicode(binary, scope, fmt, ref, published, page):
+    """The agent-facing reader must agree with the pinned writer, including partial coverage."""
+    result = subprocess.run([
+        binary, "search", "--indexed-current", *scope, ref, "--trusted-local", "--object-format", fmt,
+        "--term", "İSTANBUL", "--token-profile", "unicode-word-postings-v1",
+        "--expected-head", published["snapshot_token"], "--expected-commit", published["source_commit"],
+        "--generation", published["index_token"], "--generation-number", str(published["index_number"]),
+    ], stdout=subprocess.PIPE, timeout=60)
+    # The page is complete but the omitted file prevents a complete answer.
+    assert result.returncode == 3, result.returncode
+    answer = json.loads(result.stdout)
+    assert answer["complete"] and not answer["coverage_complete"]
+    assert answer["node_closed"] and not answer["index_changed"] and not answer["repository_changed"]
+    assert answer["generation"]["token"] == page["index_token"]
+    assert answer["omissions"] == page["omissions"]
+    indexed, = answer["hits"]
+    direct, = page["hits"]
+    assert indexed["blob"] == direct["blob"]
+    assert indexed["spans"] == [{"query_index": 0, "byte_offset": 26, "byte_length": 9}]
+
+
 def writer_receipts(binary, scope, fmt, ref, private, predecessors):
     """After both workers stop, compare each direct publication with its own query."""
     source = [*scope, fmt, ref]
@@ -244,6 +265,7 @@ def writer_receipts(binary, scope, fmt, ref, private, predecessors):
         assert published["index_token"] != lexical
         lexical = published["index_token"]
         page = run("index", *source, "query", "content", "İSTANBUL", *profile)
+        check_current_unicode(binary, scope, fmt, ref, published, page)
         yield "index-unicode", action, published, page
 
     for action in ("build", "refresh"):
@@ -378,7 +400,8 @@ def oversized(binary, work, fmt, git):
             assert published.get("coverage_complete") is False, (kind, action, published)
             assert page["coverage_complete"] is False
             if kind in ("scope-unicode", "index-unicode"):
-                assert published["schema_version"] == page["schema_version"] == 4
+                assert published["schema_version"] == page["schema_version"] == 4, (
+                    kind, action, published["schema_version"], page["schema_version"])
                 assert published["token_profile"] == page["token_profile"] == "unicode-word-postings-v1"
                 assert page["index_profile"] == "unicode-word-postings-omissions-v1"
                 if action == "refresh":
@@ -394,6 +417,7 @@ def oversized(binary, work, fmt, git):
             assert int(published["omitted_files"]) == len(expected)
             assert int(published["omitted_source_bytes"]) == large_bytes + (len(many) if kind == "symbol-index" else 0)
             writers.append([kind, action, published["index_token"], published["omitted_files"]])
+        assert len(writers) == 10
     print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations, "writers": writers}))
 
 
