@@ -353,7 +353,30 @@ fn whole_lexical_activation_reports_the_omissions_of_its_own_generation() {
         assert_eq!(field(&page, "index_token"), predecessor);
         assert_eq!(field(&page, "reason"), "segment_terms");
         for report in [&out, &page] {
+            assert_eq!(number(report, "schema_version"), 2);
             assert!(report.contains("\"coverage_complete\":false"));
+            assert_eq!(number(report, "omitted_files"), 1);
+            assert_eq!(number(report, "omitted_source_bytes"), words.len() as u64);
+        }
+    }
+    // A rebuild changes the profile of this same head. The subsequent
+    // refresh has no profile argument and must still report Unicode.
+    let profile = "unicode-word-postings-v1";
+    for action in ["build", "refresh"] {
+        let mut flags = vec![action, predecessor.as_str()];
+        if action == "build" {
+            flags.extend(["--token-profile", profile]);
+        }
+        let out = run(&flags);
+        let current = field(&out, "index_token");
+        assert_ne!(predecessor, current);
+        predecessor = current;
+        let page = run(&["query", "content", "needle", "--token-profile", profile]);
+        assert_eq!(field(&page, "index_token"), predecessor);
+        assert_eq!(field(&page, "reason"), "segment_terms");
+        for report in [&out, &page] {
+            assert_eq!(number(report, "schema_version"), 4);
+            assert_eq!(field(report, "token_profile"), profile);
             assert_eq!(number(report, "omitted_files"), 1);
             assert_eq!(number(report, "omitted_source_bytes"), words.len() as u64);
         }

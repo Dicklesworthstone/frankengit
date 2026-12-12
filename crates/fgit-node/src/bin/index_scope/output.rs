@@ -6,6 +6,7 @@ use fgit_graph::lexical::{
 };
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::IndexCoverage;
+use fgit_node::source_retrieval::command_budget::lexical_schema_version;
 use fgit_types::{InternalObjectId, RepositoryIncarnationId};
 use std::fmt::Write as _;
 use std::io;
@@ -163,12 +164,7 @@ fn start_lexical(
     profile: LexicalTokenProfile,
     partial: bool,
 ) -> io::Result<Output> {
-    let version = match (profile, partial) {
-        (LexicalTokenProfile::AsciiWordV1, false) => 1,
-        (LexicalTokenProfile::AsciiWordV1, true) => 2,
-        (LexicalTokenProfile::UnicodeWordV1, false) => 3,
-        (LexicalTokenProfile::UnicodeWordV1, true) => 4,
-    };
+    let version = lexical_schema_version(profile, !partial);
     let mut out = start_version(kind, options, incarnation, version)?;
     if profile == LexicalTokenProfile::UnicodeWordV1 {
         out.pair("token_profile", profile.as_str())?;

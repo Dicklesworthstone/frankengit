@@ -18,7 +18,7 @@ use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::scoped::ScopedLexicalReuse;
 use fgit_graph::lexical::{
     LexicalError, LexicalIndexStore, LexicalOmission, LexicalOmissionReason, LexicalReadLimits,
-    LexicalRefreshStats, LexicalReuse, LexicalSource, RefreshDocument,
+    LexicalRefreshStats, LexicalReuse, LexicalSource, LexicalTokenProfile, RefreshDocument,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
@@ -344,6 +344,42 @@ impl OneNode {
         ),
         NodeWorkspaceRefusal,
     > {
+        self.refresh_source_index_with_metadata_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, stats, coverage, _)| (source, activation, stats, coverage))
+    }
+
+    /// Return the exact successor's profile and omitted-file totals together.
+    /// A later rebuild may change the profile immediately after activation.
+    pub async fn refresh_source_index_with_metadata_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            IndexCoverage,
+            LexicalTokenProfile,
+        ),
+        NodeWorkspaceRefusal,
+    > {
         limits.validate().map_err(search_error)?;
         live(request)?;
         admits_staging_intake(self.cell_state()).map_err(NodeWorkspaceRefusal::Cell)?;
@@ -513,6 +549,12 @@ impl OneNode {
                 candidate,
                 error: Box::new(error),
             })?;
-        Ok((source, activation, stats, coverage))
+        Ok((
+            source,
+            activation,
+            stats,
+            coverage,
+            prepared.token_profile(),
+        ))
     }
 }

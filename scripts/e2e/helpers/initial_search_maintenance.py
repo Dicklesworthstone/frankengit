@@ -217,12 +217,15 @@ def writer_receipts(binary, scope, fmt, ref, private, predecessors):
     def run(*args):
         return json.loads(subprocess.check_output([binary, *args], timeout=60))
 
-    for kind, channel, previous in (("index", "content", predecessors[0]),
+    lexical = predecessors[0]
+    for kind, channel, previous in (("index", "content", lexical),
                                     ("symbol-index", "exact", predecessors[1])):
         for action in ("refresh", "build"):
             published = run(kind, *source, action, previous, "--pack-max-blob-mib", "64")
             previous = published["index_token"]
             yield kind, action, published, run(kind, *source, "query", channel, "NextNeedle")
+        if kind == "index":
+            lexical = previous
 
     union = [*source, "--trusted-local", "--prefix", "src"]
     predecessor = []
@@ -232,22 +235,35 @@ def writer_receipts(binary, scope, fmt, ref, private, predecessors):
         predecessor = ["--predecessor-token", published["index_token"]]
         yield "scope", action, published, run("index", "scope", "search", *union, "--term", "NextNeedle")
 
-    # Migrate the same partial scope. This ASCII word occurs under both
-    # tokenizers, so a default query must still refuse the Unicode generation.
+    # Migrate each head independently. Hold the original input and omissions
+    # fixed across the rebuild and the subsequent reuse of Unicode postings.
     profile = ["--token-profile", "unicode-word-postings-v1"]
+    for action in ("build", "refresh"):
+        published = run("index", *source, action, lexical, *(profile if action == "build" else []),
+                        "--pack-max-blob-mib", "64")
+        assert published["index_token"] != lexical
+        lexical = published["index_token"]
+        page = run("index", *source, "query", "content", "İSTANBUL", *profile)
+        yield "index-unicode", action, published, page
+
     for action in ("build", "refresh"):
         published = run("index", "scope", action, *union, *predecessor,
                         "--candidate-file", private / ("unicode-" + action),
                         "--pack-max-blob-mib", "64", *(profile if action == "build" else []))
         assert published["index_token"] != predecessor[1]
         predecessor = ["--predecessor-token", published["index_token"]]
-        query = [binary, "index", "scope", "search", *union, "--term", "NextNeedle",
-                 "--index-token", published["index_token"], "--index-number", published["index_number"]]
-        refused = subprocess.run(query, stdout=subprocess.PIPE, timeout=60)
-        assert refused.returncode == 1 and not refused.stdout
-        page = run(*query[1:], *profile)
-        assert published["token_profile"] == page["token_profile"] == profile[1]
-        assert page["index_profile"] == "unicode-word-postings-omissions-v1"
+        query = ["index", "scope", "search", *union, "--index-token", published["index_token"],
+                 "--index-number", published["index_number"]]
+        # This word exists under both tokenizers. Only the profile differs.
+        refused = subprocess.run([binary, *query, "--term", "NextNeedle"], capture_output=True, timeout=60)
+        assert refused.returncode == 1 and not refused.stdout and b"token profile mismatch" in refused.stderr, refused
+        matched = run(*query, "--term", "NextNeedle", *profile)
+        page = run(*query, "--term", "İSTANBUL", *profile)
+        assert matched["index_token"] == page["index_token"]
+        assert [r["blob"] for r in matched["hits"]] == [r["blob"] for r in page["hits"]]
+        span, = page["hits"][0]["spans"]
+        assert int(span["byte_offset"]) == len(b"pub fn NextNeedle() {}\n// ")
+        assert int(span["byte_length"]) == len("İSTANBUL".encode())
         assert page["page_complete"] and not page["complete_within_scope"]
         yield "scope-unicode", action, published, page
 
@@ -290,7 +306,7 @@ def oversized(binary, work, fmt, git):
                 body.extend(f"M 100644 inline src/big.rs\ndata {large_bytes}\n".encode())
                 body.extend(b"x" * large_bytes)
                 body.extend(f"\nM 100644 inline src/many.rs\ndata {len(many)}\n".encode() + many + b"\n")
-            good = b"pub fn " + word + b"() {}\n"
+            good = b"pub fn " + word + b"() {}\n// " + "İSTANBUL\n".encode()
             body.extend(f"M 100644 inline src/good.rs\ndata {len(good)}\n".encode() + good + b"\n\ndone\n")
             subprocess.run([git, "fast-import", "--quiet"], cwd=client, env=env, input=body, check=True, timeout=60)
             ids = subprocess.check_output([git, "rev-parse", ref, ref + ":src/good.rs", ref + ":src/big.rs",
@@ -361,8 +377,12 @@ def oversized(binary, work, fmt, git):
             assert published["index_token"] == page["index_token"]
             assert published.get("coverage_complete") is False, (kind, action, published)
             assert page["coverage_complete"] is False
-            if kind == "scope-unicode":
+            if kind in ("scope-unicode", "index-unicode"):
                 assert published["schema_version"] == page["schema_version"] == 4
+                assert published["token_profile"] == page["token_profile"] == "unicode-word-postings-v1"
+                assert page["index_profile"] == "unicode-word-postings-omissions-v1"
+                if action == "refresh":
+                    assert int(published["reused_documents"]) == 2 and int(published["rebuilt_documents"]) == 0
                 hit, = page["hits"]
                 assert hit["blob"] == second[1] and bytes.fromhex(hit["path_hex"]) == b"src/good.rs"
             else:
