@@ -57,11 +57,12 @@ The HTTP server can own lexical and Rust-symbol controllers throughout its
 serving lifetime. Enable one profile or both, with a fixed set of refs. Each
 controller opens a separate node-owned database/request lane against the same
 existing repository, using the listener's exact repository incarnation and
-inherited runtime policy.
+inherited runtime policy. The examples use `env fg` to run the executable
+on PATH even in shells where `fg` controls background jobs.
 
 ```bash
 mkdir -m 700 "$PROGRESS_DIR"
-fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
+env fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --trusted-local --credentials-file "$CREDENTIALS_FILE" \
   --allow-source --allow-receive --continuous --stop-file "$HTTP_STOP_FILE" \
   --index-state-dir "$PROGRESS_DIR" --index-state init \
@@ -84,7 +85,7 @@ service. Supply a separate existing private directory for each profile:
 
 ```bash
 mkdir -m 700 "$LEXICAL_PROGRESS_DIR" "$SYMBOL_PROGRESS_DIR"
-fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
+env fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --trusted-local --credentials-file "$CREDENTIALS_FILE" \
   --allow-source --allow-receive --continuous --stop-file "$HTTP_STOP_FILE" \
   --index-profile both --index-format sha1 --index-state init \
