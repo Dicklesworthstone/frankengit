@@ -232,6 +232,28 @@ const editorCreate = path => `${editorBase}
   fg.set('change-kind', 'create');
   fg.set('file-text', 'Notes written from the served source editor.\\n');
   ${act("fg.click('queue-file')", '/exact file effect\\(s\\) queued/')}
+  // Real Chrome File reads. Force a selection change in the same event turn
+  // so the pending arrayBuffer cannot finish first, even on a fast host.
+  const choose = bytes => {
+    const picker = document.getElementById('replacement');
+    const files = new DataTransfer();
+    if (bytes) files.items.add(new File([bytes], 'asset.bin'));
+    picker.files = files.files;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  fg.set('path', 'stale.bin');
+  choose(Uint8Array.of(42));
+  fg.set('path', 'asset.bin');
+  await fg.until(() => /selection changed while reading/.test(fg.text('status')), 'superseded binary read');
+  choose(null);
+  await fg.until(() => /selection cleared/.test(fg.text('status')), 'cancelled file selection');
+  choose(new Uint8Array(256 * 1024 + 1));
+  await fg.until(() => /exceeds this operation/.test(fg.text('status')), 'over-limit refusal');
+  fg.click('queue-file');
+  await fg.until(() => /not completed validation/.test(fg.text('status')), 'no fallback after refusal');
+  choose(Uint8Array.from({ length: 256 }, (_, i) => i));
+  await fg.until(() => /Exact replacement loaded: 256 bytes/.test(fg.text('status')), 'binary retry');
+  ${act("fg.click('queue-file')", '/2 exact file effect\\(s\\) queued/')}
   fg.set('author', ${js(IDENTITY)});
   fg.set('committer', ${js(IDENTITY)});
   fg.set('timestamp', ${js(TIMESTAMP)});

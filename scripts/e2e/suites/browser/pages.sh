@@ -14,7 +14,7 @@ fge_init browser-pages
 fge_kind real-browser
 fge_context bead frankengit-root-doctrine-x2mv.4.46
 fge_context evidence_class e2e_binary_real_browser
-fge_context non_claim 'One headless Chrome build over loopback HTTP, SHA-1 only, one small repository. Each page is driven along one read and one write path; recovery receipts, conflict resolution, uploads other than one bundle, paging and every other control remain covered only by the tests/browser unit suites.'
+fge_context non_claim 'One headless Chrome build over loopback HTTP, SHA-1 only, one small repository. Covers ordinary binary edits and one bundle upload. No LFS publication, recovery receipt, conflict resolution or paging claim.'
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -101,7 +101,7 @@ PAGES = {
     "transfers": (lambda r: r["status"].startswith("Complete snapshot-pinned export and reachable Git history verified.")
                   and '"pack_checksum_verified": true' in r["export"],
                   REFUSED, "source/bundle/fetch", lambda w: w["status"].startswith("Canonical committed: ")),
-    "issues": (lambda r: "#1 Seeded issueopen · version 1" in r["listing"],
+    "issues": (lambda r: "#1 Seeded issueopen · unlocked · version 1" in r["listing"],
                "Required issue or outcome scope is missing", "issues/2/open", lambda w: w["status"].startswith("Committed · transaction ")),
     "pulls": (lambda r: "#1 · open · Seeded pull request" in r["listing"],
               REFUSED, "pulls/2/open", lambda w: w["status"].startswith("Canonical committed: transaction ")),
@@ -168,6 +168,11 @@ check("PAGES-209", "the probe exited 0 and the continuous server drained on its 
       lambda: summary["browser_probe_exit"] == 0 and summary["server_drained_exit"] == 0)
 check("PAGES-210", "the served UI carries the strict same-origin CSP",
       lambda: summary["ui_status"] == 200 and "script-src 'self'" in summary["ui_csp"] and "connect-src 'self'" in summary["ui_csp"])
+check("PAGES-211", "stock Git reads all 256 bytes after stale selection, cancellation, over-limit refusal and retry",
+      lambda: canonical["binary_edit"]["exact"] and canonical["binary_edit"]["bytes"] == 256
+      and set(canonical["refs/heads/main"]["files"]) == set(canonical["refs/heads/main~1"]["files"]) | {"notes.txt", "asset.bin"}
+      and [status for path, status in api("source-edit", "write") if path == "source/apply"] == [200]
+      and [status for path, status in api("source-edit", "forbidden") if path == "source/apply"] == [403])
 for ident, ok, description in rows:
     print(f"{ident}\t{str(ok).lower()}\t{description}")
 PY
@@ -178,7 +183,7 @@ while IFS=$'\t' read -r ident observed description; do
   fge_assert_eq "$ident" true "$observed" "$description"
   rows=$((rows + 1))
 done < <(checks)
-# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 11 canonical checks.
-fge_assert_eq PAGES-299 72 "$rows" 'every planned check produced a row'
+# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 12 canonical checks.
+fge_assert_eq PAGES-299 73 "$rows" 'every planned check produced a row'
 
 fge_phase teardown

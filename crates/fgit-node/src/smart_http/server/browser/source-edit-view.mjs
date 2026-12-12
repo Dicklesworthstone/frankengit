@@ -123,7 +123,8 @@ export function mountSourceEditor(doc, options = {}) {
     return !selected || (controls.branch.value === selected.fields.ref && controls.format.value === selected.fields.object_format);
   }
   function editableBase() {
-    if (!client.connected || client.recoveryOnly || client.pending || !client.selection || !matchingBase()) {
+    if (client.pending) throw new Error('Resolve the original publication before editing. Keep its receipt and check the outcome.');
+    if (!client.connected || client.recoveryOnly || !client.selection || !matchingBase()) {
       throw new Error('Select a branch base matching the displayed branch and format before editing. Save the retained draft before replacing its base.');
     }
   }

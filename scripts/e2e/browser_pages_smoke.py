@@ -53,7 +53,8 @@ OTHER_SCOPES = "issues-read"
 def run(args: list, env: dict[str, str], cwd: Path | None = None) -> str:
     result = subprocess.run([str(a) for a in args], env=env, cwd=cwd, capture_output=True,
                             text=True, timeout=TIMEOUT)
-    require(result.returncode == 0, f"{[str(a) for a in args[:4]]!r} failed: {result.stderr[-2000:]}")
+    # A clone can carry a private HTTP header in the argument vector.
+    require(result.returncode == 0, f"{args[0]} failed (exit {result.returncode}): {result.stderr[-2000:]}")
     return result.stdout.strip()
 
 
@@ -208,6 +209,11 @@ def canonical(url: str, token: str, env: dict[str, str], root: Path) -> dict:
          url + "/", clone], env)
     listing = run(["git", "-C", clone, "for-each-ref", "--format=%(refname) %(objectname)"], env)
     facts["refs"] = dict(line.split(" ", 1) for line in listing.splitlines())
+    if "asset.bin" in run(["git", "-C", clone, "ls-tree", "--name-only", "refs/heads/main"], env).splitlines():
+        asset = subprocess.run(["git", "-C", str(clone), "cat-file", "blob", "refs/heads/main:asset.bin"],
+                               env=env, capture_output=True, check=True, timeout=TIMEOUT).stdout
+        facts["binary_edit"] = {"bytes": len(asset), "exact": asset == bytes(range(256)),
+                                "sha256": hashlib.sha256(asset).hexdigest()}
 
     def shape(rev: str) -> dict:
         parents = run(["git", "-C", clone, "rev-list", "--parents", "-n", "1", rev], env).split()[1:]

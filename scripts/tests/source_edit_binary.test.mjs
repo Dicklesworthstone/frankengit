@@ -1,8 +1,8 @@
 // Run from the repository root:
 // node --experimental-vm-modules --test scripts/tests/source_edit_binary.test.mjs
 //
-// Execute the actual browser controller AND full-file patch encoder. The DOM,
-// network client and unrelated recovery module are explicit unit-test doubles;
+// Link the shipped controller, encoder, LFS and shared modules. The DOM and
+// injected client below are explicit unit-test doubles for controller actions;
 // these tests do not claim live browser, transport or native admission coverage.
 // Ported onto the concurrent hex-editor implementation; retain its existing
 // controls and upload semantics rather than replacing them with the older patch.
@@ -21,53 +21,27 @@ const directory = process.env.FG_SOURCE_BROWSER_DIR
   : fileURLToPath(new URL('../../crates/fgit-node/src/smart_http/server/browser/', import.meta.url));
 const utf8 = new TextEncoder();
 const hex = bytes => Buffer.from(bytes).toString('hex');
-const fail = message => { throw new Error(message); };
-// The controller's shared primitive boundary is deliberately small. Keep these
-// refusals aligned with pulls-core.mjs; authority and network work is not faked.
-const core = {
-  utf8, hex, fail,
-  keys(value, allowed) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) fail('Invalid API record.');
-    if (Object.keys(value).some(key => !allowed.includes(key))) fail('Unknown or inapplicable field.');
-  },
-  unhex(value, maximum = 8 * 1024 * 1024) {
-    if (typeof value !== 'string' || value.length > maximum * 2 || value.length % 2 || !/^[0-9a-f]*$/.test(value)) fail('Invalid hex bytes.');
-    return Uint8Array.from(Buffer.from(value, 'hex'));
-  },
-  decimal(value, name, minimum = 0) {
-    if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value)) fail(`Invalid ${name}.`);
-    const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || parsed < minimum) fail(`Invalid ${name}.`);
-    return parsed;
-  },
-  text(value, maximum, name, single = false) {
-    if (typeof value !== 'string' || value.length > maximum || utf8.encode(value).length > maximum ||
-        /[\uD800-\uDFFF]/u.test(value) || value.includes('\0') ||
-        (single && (!value.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(value)))) fail(`Invalid or oversized ${name}.`);
-    return value;
-  },
-};
-function synthetic(exports, identifier) {
-  return new vm.SyntheticModule(Object.keys(exports), function () {
-    for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
-  }, { identifier });
+const modules = new Map();
+for (const file of ['source-edit-view', 'source-edit', 'source-edit-patch', 'source-edit-lfs',
+  'source-edit-protocol', 'pulls-core', 'pulls-candidate', 'pulls-actions', 'pulls-comments']) {
+  const identifier = `./${file}.mjs`;
+  modules.set(identifier, new vm.SourceTextModule(await readFile(resolve(directory, identifier), 'utf8'), { identifier }));
 }
-const patch = new vm.SourceTextModule(await readFile(resolve(directory, 'source-edit-patch.mjs'), 'utf8'), { identifier: 'source-edit-patch.mjs' });
-const view = new vm.SourceTextModule(await readFile(resolve(directory, 'source-edit-view.mjs'), 'utf8'), { identifier: 'source-edit-view.mjs' });
-const modules = {
-  './pulls-core.mjs': synthetic(core, 'core-boundary'),
-  './source-edit.mjs': synthetic({ SourceEditClient: class {
-    constructor() { throw new Error('This test must inject its explicit client double.'); }
-  } }, 'client-boundary'),
-  './pulls-actions.mjs': synthetic({ RECEIPT_LIMIT: 32 * 1024 * 1024 }, 'recovery-boundary'),
-  './source-edit-patch.mjs': patch,
-};
-await view.link(specifier => {
-  const module = modules[specifier];
+function reviewedModule(specifier) {
+  const module = modules.get(specifier);
   if (!module) throw new Error(`Unreviewed controller dependency: ${specifier}`);
   return module;
-});
+}
+const view = reviewedModule('./source-edit-view.mjs'), patch = reviewedModule('./source-edit-patch.mjs');
+await view.link(reviewedModule);
 await view.evaluate();
+
+test('controller links the shipped dependency set and refuses any other module', async () => {
+  for (const module of modules.values()) assert.equal(module.status, 'evaluated', module.identifier);
+  const planted = new vm.SourceTextModule("import './unreviewed.mjs';");
+  await assert.rejects(planted.link(reviewedModule), /Unreviewed controller dependency: \.\/unreviewed\.mjs/);
+  assert.throws(() => reviewedModule('constructor'), /Unreviewed controller dependency/);
+});
 const { mountSourceEditor, editorBytes, chosenBytes } = view.namespace;
 const { FILE_LIMIT, fullFilePatch, fileBytes } = patch.namespace;
 
@@ -109,7 +83,8 @@ function fixture(original = utf8.encode('old\n'), kind = 'modify') {
     branch: 'refs/heads/main', format: 'sha1', timestamp: '0',
     author: 'A <a@example.test>', committer: 'A <a@example.test>', message: 'edit' })) get(id).value = value;
   const client = {
-    connected: true, pending: null, candidate: null, selection: { branch: 'refs/heads/main' },
+    connected: true, pending: null, candidate: null,
+    selection: { fields: { ref: 'refs/heads/main', object_format: 'sha1' } },
     prepared: [], sends: 0,
     invalidateCandidate() { this.candidate = null; },
     clearSelection() { this.selection = null; },
@@ -124,7 +99,7 @@ function fixture(original = utf8.encode('old\n'), kind = 'modify') {
     async send() { this.sends += 1; throw new Error('Publication was not authorized by this test.'); },
   };
   const app = mountSourceEditor({ getElementById: get, createElement: () => new Element() }, {
-    client, events: { addEventListener() {} },
+    client, href: 'https://example.test/repo/ui/source/', events: { addEventListener() {} },
   });
   return {
     app, client, get,
@@ -155,6 +130,18 @@ test('create a binary file containing every byte without submitting a mutation',
   assert.equal(f.app.queued[0].before, null);
   bytesEqual(f.app.queued[0].after.bytes, data);
   assert.equal(f.client.prepared.length, 0); assert.equal(f.client.sends, 0);
+});
+test('selecting LFS explicitly without a grant leaves the ordinary binary draft intact', async () => {
+  const f = fixture(undefined, 'create'), data = Uint8Array.of(0, 13, 255);
+  await f.upload(selectedFile(data));
+  f.get('lfs-file').files = [selectedFile(Uint8Array.of(1, 2))];
+  await f.get('lfs-file').emit('change');
+  await f.get('lfs-upload').emit('click');
+  assert.match(f.status(), /LFS pointer was not applied.*lfs-write token/);
+  assert.equal(f.app.queued.length, 0); assert.equal(f.client.sends, 0);
+  await f.queue();
+  assert.equal(f.app.queued.length, 1, f.status());
+  bytesEqual(f.app.queued[0].after.bytes, data);
 });
 test('replace text with binary bytes and pass the exact pair to native preparation', async () => {
   const before = utf8.encode('before\r\n'), after = Uint8Array.of(0, 255, 10, 13, 0, 128);
