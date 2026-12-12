@@ -490,7 +490,8 @@ def start_server(fg: str, storage: Path, run_dir: Path, listen: str,
             "--credentials-file", str(credentials), "--continuous", "--stop-file", str(stop_file),
             *flags]
     with stderr_path.open("w") as stderr_sink:  # the child keeps its own descriptor
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr_sink)
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr_sink,
+                                   env={**os.environ, "FGIT_TRACE_UPLOAD_VISIBILITY": "1"})
     deadline = time.monotonic() + 180
     pending = b""
     while time.monotonic() < deadline:
@@ -580,6 +581,7 @@ def clone_stage(args, ids: RepoIds, rung_dir: Path, run_dir: Path, git: GitClien
         "client_stderr_tail": (client_stderr or "")[-600:],
         "server_exit": serve_exit,
         "server_log_causes": [m.group(0) for m in UPLOAD_CAUSE.finditer(server_log)][-3:],
+        "visibility_reads": visibility_reads(server_log),
         "serve_flags": list(flags),
         **verdict.as_fields(),
     }
@@ -842,6 +844,25 @@ ADVERTISE_ATTEMPTS = 3
 ADVERTISE_RETRY_PAUSE_S = 60.0
 
 
+def visibility_reads(server_log: str) -> list[dict]:
+    """Keep only the typed measurements. The transport verdict is independent."""
+    counters = ("elapsed_us", "armed_us", "verified_bytes", "body_reads",
+                "blob_headers", "credited_headers")
+    reads = []
+    for line in server_log.splitlines():
+        if len(line) > 1024 or not line.startswith("{") or '"upload_visibility_reads"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (row.get("type") == "upload_visibility_reads"
+                and row.get("state") in ("complete", "refused", "session_deadline", "database_deadline")
+                and all(type(row.get(key)) is int and row[key] >= 0 for key in counters)):
+            reads.append({key: row[key] for key in ("state", *counters)})
+    return reads
+
+
 def advertised_refs(args, rung_dir: Path, git: GitClient, ids: RepoIds,
                     flags: tuple[str, ...], attempts: list[dict] | None = None,
                     pause=time.sleep) -> dict[str, str]:
@@ -863,9 +884,11 @@ def advertised_refs(args, rung_dir: Path, git: GitClient, ids: RepoIds,
             elapsed_ms = int((time.monotonic() - started) * 1000)
         finally:
             stop_server(server)
-        cold = COLD_PROOF_REFUSAL in server.stderr_path.read_text(errors="replace")
+        server_log = server.stderr_path.read_text(errors="replace")
+        cold = COLD_PROOF_REFUSAL in server_log
         attempts.append({"exit": listed.returncode, "elapsed_ms": elapsed_ms,
                          "started_after_s": round(started - began, 1),
+                         "visibility_reads": visibility_reads(server_log),
                          "refusal": "database_deadline" if cold else None})
         if listed.returncode == 0:
             listing = listed.stdout

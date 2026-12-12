@@ -54,6 +54,14 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
             .sum();
         assert!(structured > 0 && blobs >= 4096);
         assert_eq!(
+            deadline.shared.disclosure_headers.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            deadline.fabric_extension(),
+            Duration::from_nanos(953 * (structured as u64 + 2 * 1024))
+        );
+        assert_eq!(
             deadline
                 .shared
                 .verified_fabric_bytes
@@ -64,6 +72,10 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
             .prepare_visible_upload_pack(&context, &materialized, &WireLimits::default(), &deadline)
             .unwrap();
         assert!(Arc::ptr_eq(&first.objects, &resumed.objects));
+        assert_eq!(
+            deadline.shared.disclosure_headers.load(Ordering::Relaxed),
+            2
+        );
         assert_eq!(
             deadline
                 .shared
@@ -86,12 +98,117 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
             )
             .unwrap();
         assert!(Arc::ptr_eq(&first.objects, &cached.objects));
+        assert_eq!(other.fabric_extension(), Duration::ZERO);
         assert_eq!(
             other.shared.verified_fabric_bytes.load(Ordering::Relaxed),
             0
         );
         node.shutdown().unwrap();
     }
+}
+
+#[test]
+fn slow_blob_headers_fund_the_next_read_but_stalled_and_repeated_walks_do_not() {
+    use crate::Exhaustion;
+
+    let Fixture {
+        scratch: _scratch,
+        node,
+        ..
+    } = fixture(GitHashAlgorithm::Sha1);
+    let ids = [b'a', b'b', b'c'].map(|byte| {
+        node.put_git_object(ObjectType::Blob, vec![byte])
+            .unwrap()
+            .identity()
+    });
+    let start = || {
+        let mut deadline = GitDaemonSessionDeadline::new(
+            GitDaemonSessionTimeout::DEFAULT,
+            GitDaemonSessionWorkScaling::try_new(Duration::from_millis(1), Duration::from_secs(3))
+                .unwrap(),
+        );
+        // Leave one second of the real class budget after the greeting.
+        let base = node
+            .service_config
+            .runtime_budgets
+            .limits_for(BudgetClass::Database)
+            .timeout
+            .unwrap();
+        deadline.started -= base - Duration::from_secs(1);
+        deadline
+    };
+    let running = start();
+    let idle = start();
+    let request = node.upload_request_context(&running);
+    let stalled = node.upload_request_context(&idle);
+    let exhaustion = Cell::new(None);
+    let source = VerifiedFabricPackSource {
+        fabric: &node.fabric,
+        object_format: node.object_format,
+        maximum_object_bytes: 1,
+        database_context: request.authority(),
+        database_exhaustion: &exhaustion,
+        session_is_live: None,
+    };
+    let ceiling = FabricReadCeiling::for_upload(&node, request.authority(), &running).unwrap();
+    let reads = CeiledFabricSource {
+        inner: &source,
+        ceiling: Some(&ceiling),
+    };
+    let absent = git_object_id(node.object_format, GitObjectKind::Blob, b"absent");
+    assert!(reads.load_header(absent).is_err());
+    assert_eq!(running.fabric_extension(), Duration::ZERO);
+    for (i, id) in ids.into_iter().enumerate() {
+        if i != 0 {
+            std::thread::sleep(Duration::from_millis(550));
+        }
+        assert_eq!(reads.load_header(id).unwrap(), (ObjectType::Blob, 1));
+    }
+    // The third read crossed the original deadline. The same class that
+    // waited without delivering anything can no longer start its first read.
+    let idle_ceiling = FabricReadCeiling::for_upload(&node, stalled.authority(), &idle);
+    let idle_stop = Cell::new(None);
+    let idle_source = VerifiedFabricPackSource {
+        database_context: stalled.authority(),
+        database_exhaustion: &idle_stop,
+        ..source
+    };
+    let idle_reads = CeiledFabricSource {
+        inner: &idle_source,
+        ceiling: idle_ceiling.as_ref(),
+    };
+    assert!(idle_reads.load_header(ids[0]).is_err());
+    assert_eq!(idle_stop.get(), Some(Exhaustion::Deadline));
+    assert_eq!(exhaustion.get(), None);
+    assert_eq!(idle.fabric_extension(), Duration::ZERO);
+    assert_eq!(running.fabric_extension(), Duration::from_secs(3));
+    assert_eq!(
+        running.shared.verified_fabric_bytes.load(Ordering::Relaxed),
+        0
+    );
+    let resumed = node.upload_request_context(&running);
+    assert!(
+        resumed
+            .authority()
+            .attached_native_cx()
+            .unwrap()
+            .budget()
+            .remaining_time(node.runtime.now())
+            .unwrap()
+            > Duration::from_secs(1)
+    );
+    // A failed delta and its fallback may visit the same IDs.
+    ceiling.visibility.restart_walk();
+    for id in ids {
+        assert_eq!(reads.load_header(id).unwrap(), (ObjectType::Blob, 1));
+    }
+    assert_eq!(running.shared.disclosure_headers.load(Ordering::Relaxed), 3);
+    assert_eq!(ceiling.visibility.headers.get(), 6);
+    assert_eq!(
+        running.budget(),
+        GitDaemonSessionTimeout::DEFAULT.duration()
+    );
+    node.shutdown().unwrap();
 }
 
 #[test]

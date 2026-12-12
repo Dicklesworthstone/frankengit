@@ -640,6 +640,10 @@ at the session's greeting.
   byte read earns the session's per-byte allowance (about 1 s per MiB by
   default, up to the extension ceiling). The poll and cost quotas carry over
   unchanged.
+- A successful typed blob header in a disclosure walk earns a fixed 1024
+  times that per-byte allowance. The largest count from one walk shares the
+  Database extension cap with the verified bytes. Blob lengths, page advice
+  and memo hits earn nothing. See [disclosure accounting](UPLOAD_PACK_VISIBILITY_AND_TAGS.md#disclosure-read-budget).
 - A read that delivers nothing earns nothing, and the session deadline still
   bounds everything.
 

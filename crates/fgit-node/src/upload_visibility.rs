@@ -1119,6 +1119,9 @@ impl OneNode {
                                 }
                                 Ok(None) => {
                                     cache.record_full_walk();
+                                    if let Some(ceiling) = &ceiling {
+                                        ceiling.visibility.restart_walk();
+                                    }
                                     walk_visible_graph(
                                         &source,
                                         admitted,
@@ -1169,6 +1172,42 @@ impl OneNode {
             )
             .map(|tags| (projection, tags))
         });
+        if computed_now
+            && !loaded_exact_from_disk
+            && let Some(ceiling) = &ceiling
+            && std::env::var_os("FGIT_TRACE_UPLOAD_VISIBILITY").as_deref() == Some("1".as_ref())
+        {
+            use std::io::Write;
+            let state = if deadline.expired() {
+                "session_deadline"
+            } else if exhaustion.get() == Some(super::Exhaustion::Deadline) {
+                "database_deadline"
+            } else if derived.is_err() || exhaustion.get().is_some() {
+                "refused"
+            } else {
+                "complete"
+            };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{{\"type\":\"upload_visibility_reads\",\"state\":\"{state}\",\"elapsed_us\":{},\"armed_us\":{},\"verified_bytes\":{},\"body_reads\":{},\"blob_headers\":{},\"credited_headers\":{}}}",
+                deadline.started.elapsed().as_micros(),
+                ceiling
+                    .armed
+                    .get()
+                    .saturating_duration_since(deadline.started)
+                    .as_micros(),
+                deadline
+                    .shared
+                    .verified_fabric_bytes
+                    .load(AtomicOrdering::Relaxed),
+                ceiling.visibility.bodies.get(),
+                ceiling.visibility.headers.get(),
+                deadline
+                    .shared
+                    .disclosure_headers
+                    .load(AtomicOrdering::Relaxed),
+            );
+        }
         // Preserve the established outer-session > Database > object-refusal
         // precedence, including a deadline crossed inside an immutable read.
         deadline.check(DISCLOSURE_OPERATION)?;
@@ -1291,6 +1330,40 @@ impl VisibilitySource for VerifiedFabricPackSource<'_> {
     }
 }
 
+/// Reads completed by the owner of a disclosure proof. Both walks pop each
+/// admitted ID once. Start the per-walk count over on fallback, retaining
+/// actual I/O totals for the operator and the session high-water for credit.
+#[derive(Default)]
+pub(super) struct VisibilityReadCounts {
+    bodies: Cell<u64>,
+    headers: Cell<u64>,
+    previous_headers: Cell<u64>,
+}
+
+impl VisibilityReadCounts {
+    fn restart_walk(&self) {
+        self.previous_headers.set(self.headers.get());
+    }
+}
+
+impl FabricReadCeiling<'_> {
+    pub(super) fn note_disclosure_header(&self, context: &super::FsqliteCx) {
+        let Some(session) = self.session else { return };
+        let counts = &self.visibility;
+        let total = counts.headers.get().saturating_add(1);
+        counts.headers.set(total);
+        if session.expired() || self.live_budget(context).is_none() {
+            return;
+        }
+        let completed = total.saturating_sub(counts.previous_headers.get());
+        session
+            .shared
+            .disclosure_headers
+            .fetch_max(completed, AtomicOrdering::Relaxed);
+        self.rearm(context);
+    }
+}
+
 impl VisibilitySource for CeiledFabricSource<'_, '_> {
     #[cfg(target_os = "linux")]
     fn advise_pending(&self, pending: &mut BTreeMap<GitOid, bool>) {
@@ -1323,16 +1396,25 @@ impl VisibilitySource for CeiledFabricSource<'_, '_> {
     }
 
     fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
-        self.inner
-            .read_object_within(&id, self.ceiling)
-            .map_err(NodePackMaterializationRefusal::from)
+        let object = self.inner.read_object_within(&id, self.ceiling)?;
+        if let Some(ceiling) = self.ceiling {
+            let bodies = &ceiling.visibility.bodies;
+            bodies.set(bodies.get().saturating_add(1));
+        }
+        Ok(object)
     }
 
     fn load_header(
         &self,
         id: GitOid,
     ) -> Result<(ObjectType, usize), NodePackMaterializationRefusal> {
-        self.inner.load_header(id)
+        let header = self.inner.load_header(id)?;
+        if header.0 == ObjectType::Blob
+            && let Some(ceiling) = self.ceiling
+        {
+            ceiling.note_disclosure_header(self.inner.database_context);
+        }
+        Ok(header)
     }
 }
 

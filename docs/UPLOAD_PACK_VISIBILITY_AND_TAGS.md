@@ -26,6 +26,37 @@ byte and deadline envelopes. It is not a streaming large-repository or latency
 optimization by itself. No end-to-end throughput or side-channel-freedom claim
 is made.
 
+## Disclosure read budget
+
+A cold discovery can open many small files before it reaches a large tree.
+The Database clock starts at the session greeting. A completed, checked
+blob header in that walk earns 1024 times the configured per-byte allowance,
+independent of the length in the header. At 953 ns per byte this gives
+975,872 ns per header. After the base timeout, a walk doing only that work
+must sustain roughly 1,025 headers per second. A zero rate gives no extension.
+
+The work count is the largest number of successful blob header reads in
+one walk of the session. Each walk queues a given admitted ID once. A full
+walk after an abandoned delta starts its own count at zero. Advice, cache
+hits, failed reads and metadata from a previous projection add nothing.
+Header work and verified payload bytes share the Database extension cap,
+including when a later phase opens a new context. The outer session,
+remaining poll and cost quotas, and graph bounds still apply. A stopped
+context cannot earn more time. A selected blob still requires verification
+through EOF before it contributes payload bytes.
+
+For cold discovery diagnostics, set `FGIT_TRACE_UPLOAD_VISIBILITY=1` on
+the server. The walk owner writes an `upload_visibility_reads` JSON line to
+standard error at the end of graph and tag derivation, including refusals.
+`elapsed_us` and `armed_us` are measured from the same session start.
+`body_reads` and `blob_headers` count completed reads during this proof,
+including retries. `verified_bytes` and `credited_headers` are the session
+counters used to compute the allowance. The event contains no identities
+or payloads. It excludes later persistence, negotiation and pack production.
+The clone ladder enables this for its listeners and keeps the counters in
+`visibility_reads` for each advertisement attempt and clone. An empty list
+means no such event was observed, including when running older binaries.
+
 ## Shared immutable upload indexes
 
 Sessions opened from the same service configuration reuse a complete visible

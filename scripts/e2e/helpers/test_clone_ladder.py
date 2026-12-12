@@ -367,6 +367,27 @@ class AdvertiseRetryTest(unittest.TestCase):
         refs, attempts, calls, servers, pauses = self.run_with([(0, "")])
         self.assertEqual((refs, calls, len(servers), pauses), ({"refs/heads/main": "aa"}, 1, 1, []))
         self.assertIsNone(attempts[0]["refusal"])
+        self.assertEqual(attempts[0]["visibility_reads"], [])
+
+    def test_visibility_counters_are_scoped_to_each_listener_and_cannot_authorize_retry(self):
+        def event(state, **extra):
+            return json.dumps(dict(type="upload_visibility_reads", state=state, elapsed_us=15123,
+                                   armed_us=15000, verified_bytes=937, body_reads=3,
+                                   blob_headers=4, credited_headers=2) | extra, separators=(",", ":"))
+
+        first = event("database_deadline", unwanted="private")
+        later = event("complete", body_reads=9, armed_us=42000)
+        log = "\n".join((self.COLD, first, later[:-1], event("complete", body_reads=-1),
+                         event("complete", elapsed_us=True), event("unknown")))
+        _, attempts, calls, _, _ = self.run_with([(128, log), (0, later)])
+        self.assertEqual(calls, 2)
+        self.assertEqual(attempts[0]["visibility_reads"], [
+            dict(state="database_deadline", elapsed_us=15123, armed_us=15000, verified_bytes=937,
+                 body_reads=3, blob_headers=4, credited_headers=2)])
+        self.assertEqual(attempts[1]["visibility_reads"][0]["body_reads"], 9)
+        refs, _, calls, _, _ = self.run_with([(128, first), (0, later)])
+        self.assertIsInstance(refs, ladder.LadderError)
+        self.assertEqual(calls, 1)
 
     def test_any_other_failure_is_not_retried(self):
         refs, attempts, calls, servers, pauses = self.run_with([(128, self.OTHER), (0, "")])

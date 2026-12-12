@@ -4644,9 +4644,9 @@ impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
     }
 }
 
-/// The Database ceiling over one served pack's object-fabric reads, scaled
-/// by the verified object bytes those reads deliver
-/// (frankengit-root-doctrine-x2mv.4.53, owner ruling 2026-09-29).
+/// The Database ceiling over one served pack's object-fabric reads. The
+/// verified-byte rule (frankengit-root-doctrine-x2mv.4.53, owner ruling
+/// 2026-09-29) and disclosure header allowance (frankengit-xz5l) share it.
 ///
 /// x7ja R5 places fabric reads under the Database class, with a ceiling
 /// anchored at the session's greeting. A session that idles or stalls past
@@ -4659,6 +4659,8 @@ impl CanonicalBlobReader for VerifiedFabricBlobReader<'_, '_> {
 /// work:
 /// - each verified byte read earns the node's session work-scaling allowance
 ///   (about 1 s per MiB by default, up to its hard cap);
+/// - a completed disclosure header earns a fixed quantum under that same cap,
+///   regardless of the unread blob's length (frankengit-xz5l);
 /// - a read that delivers nothing earns nothing;
 /// - the poll and cost quotas carry over unchanged;
 /// - the outer session deadline still bounds everything.
@@ -4673,6 +4675,7 @@ struct FabricReadCeiling<'n> {
     /// counter on the original session so a phase boundary cannot reset its cap.
     bytes: Cell<u64>,
     session: Option<&'n GitDaemonSessionDeadline>,
+    visibility: upload_visibility::VisibilityReadCounts,
 }
 
 impl<'n> FabricReadCeiling<'n> {
@@ -4695,6 +4698,7 @@ impl<'n> FabricReadCeiling<'n> {
             armed: Cell::new(base),
             bytes: Cell::new(0),
             session: None,
+            visibility: upload_visibility::VisibilityReadCounts::default(),
         })
     }
 
@@ -4746,18 +4750,18 @@ impl<'n> FabricReadCeiling<'n> {
         }
     }
 
-    /// Re-arms `context` when the delivered bytes have earned a later deadline
+    /// Re-arms `context` when completed reads have earned a later deadline
     /// than the one it holds, before anything checkpoints the expiring one.
     ///
     /// Only the wall clock grows: the replacement carries the remaining poll
     /// and cost quotas and priority of the context it replaces. A context already stopped
     /// is never revived, and a deadline already in the past is never granted.
     fn rearm(&self, context: &FsqliteCx) {
-        let bytes = self.session.map_or_else(
-            || self.bytes.get(),
-            |session| session.shared.verified_fabric_bytes.load(Ordering::Relaxed),
+        let extension = self.session.map_or_else(
+            || self.scaling.extension(self.bytes.get()),
+            GitDaemonSessionDeadline::fabric_extension,
         );
-        let Some(mut earned) = self.base.checked_add(self.scaling.extension(bytes)) else {
+        let Some(mut earned) = self.base.checked_add(extension) else {
             return;
         };
         if let Some(session) = self.session
@@ -6288,6 +6292,12 @@ impl Error for GitDaemonReceiveProcessingTimeoutRefusal {}
 /// base timeout alone, exactly as before this knob existed.  The compatibility
 /// default scales, so large pushes and selected clone/fetch work are bounded
 /// by their admitted size instead of one fixed 300 s value.
+///
+/// During upload disclosure, each completed typed blob header earns 1024
+/// times the byte rate on the Database clock only. At the default that is
+/// 975,872 ns per header (at least 1,025 headers/s for header-only progress
+/// past the base). Verified payloads and header work share one extension cap.
+/// Neither the transfer clock nor the payload counter includes this quantum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GitDaemonSessionWorkScaling {
     per_byte: Duration,
@@ -6547,6 +6557,9 @@ struct GitDaemonSessionDeadlineShared {
     selected_upload_bytes: AtomicU64,
     /// Canonical payload bytes actually verified by this upload, across all read phases.
     verified_fabric_bytes: AtomicU64,
+    /// Largest count of distinct typed blob headers read in one graph walk.
+    /// Never accumulate a retry or delta-to-full fallback twice.
+    disclosure_headers: AtomicU64,
     /// One finite terminal-write phase, independent of the expired work clock.
     terminal_response: OnceLock<Instant>,
     /// Set when an early upload write failed while the selected pack was
@@ -6565,10 +6578,20 @@ impl GitDaemonSessionDeadline {
                 admitted_bytes: AtomicU64::new(0),
                 selected_upload_bytes: AtomicU64::new(0),
                 verified_fabric_bytes: AtomicU64::new(0),
+                disclosure_headers: AtomicU64::new(0),
                 terminal_response: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// One Database allowance for both the active reader and any resumed
+    /// phase. Header work is independent of the advertised payload length.
+    fn fabric_extension(&self) -> Duration {
+        let bytes = self.shared.verified_fabric_bytes.load(Ordering::Relaxed);
+        let headers = self.shared.disclosure_headers.load(Ordering::Relaxed);
+        self.scaling
+            .extension(bytes.saturating_add(headers.saturating_mul(1024)))
     }
 
     /// A flat deadline that ends at `until`: the remaining allowance of
@@ -10967,8 +10990,8 @@ impl OneNode {
         self.session_request_context_with_timeout(deadline.budget())
     }
 
-    /// The greeting starts both clocks. Only verified fabric reads can earn
-    /// Database time; the outer transport bounds both initial and earned time.
+    /// The greeting starts both clocks. Completed fabric work earns Database
+    /// time within the outer transport's remaining allowance.
     fn upload_request_context(&self, deadline: &GitDaemonSessionDeadline) -> NodeRequestContext {
         let transport = deadline.remaining().unwrap_or_default();
         let class = self
@@ -10976,11 +10999,7 @@ impl OneNode {
             .runtime_budgets
             .limits_for(AUTHORITY_CONTEXT_BUDGET_CLASS);
         let wall = class.timeout.map_or(transport, |timeout| {
-            let verified = deadline
-                .shared
-                .verified_fabric_bytes
-                .load(Ordering::Relaxed);
-            let earned = deadline.scaling.extension(verified);
+            let earned = deadline.fabric_extension();
             timeout
                 .saturating_add(earned)
                 .saturating_sub(deadline.started.elapsed())

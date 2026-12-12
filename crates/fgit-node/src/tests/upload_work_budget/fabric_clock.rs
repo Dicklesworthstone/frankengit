@@ -81,6 +81,41 @@ fn verified_fabric_credit_cannot_exceed_the_original_transport_allowance() {
 }
 
 #[test]
+fn header_work_shares_the_database_cap_and_cannot_extend_a_flat_or_short_session() {
+    let scratch = ScratchDirectory::new();
+    let (node, _) = OneNode::init(test_config(scratch.path().to_path_buf())).unwrap();
+    for session in [
+        session_deadline(),
+        GitDaemonSessionDeadline::new(
+            GitDaemonSessionTimeout::DEFAULT,
+            GitDaemonSessionWorkScaling::FLAT,
+        ),
+    ] {
+        let flat = session.scaling == GitDaemonSessionWorkScaling::FLAT;
+        let request = node.upload_request_context(&session);
+        let before = request.authority().attached_native_cx().unwrap().budget();
+        let ceiling = FabricReadCeiling::for_upload(&node, request.authority(), &session).unwrap();
+        ceiling.note_disclosure_header(request.authority());
+        assert_eq!(
+            session.fabric_extension(),
+            if flat {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(1024)
+            }
+        );
+        ceiling.note_read(request.authority(), 29_500);
+        ceiling.rearm(request.authority());
+        assert_eq!(session.fabric_extension(), session.scaling.max_extension());
+        assert_eq!(
+            request.authority().attached_native_cx().unwrap().budget(),
+            before
+        );
+    }
+    node.shutdown().unwrap();
+}
+
+#[test]
 fn upload_database_clock_shares_actual_verified_reads_across_phases_with_one_cap() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = ScratchDirectory::new();
@@ -273,6 +308,8 @@ fn fabric_credit_cannot_revive_a_cancelled_or_exhausted_native_context() {
             );
             assert!(before.is_past_deadline(node.runtime.now()));
         }
+        ceiling.note_disclosure_header(&context);
+        assert_eq!(session.fabric_extension(), Duration::ZERO);
         ceiling.note_read(&context, usize::MAX);
         ceiling.rearm(&context);
         assert_eq!(
@@ -294,6 +331,8 @@ fn fabric_credit_cannot_revive_a_cancelled_or_exhausted_native_context() {
     let ceiling = FabricReadCeiling::for_upload(&node, request.authority(), &session).unwrap();
     request.cancel();
     let before = request.authority().attached_native_cx().unwrap().budget();
+    ceiling.note_disclosure_header(request.authority());
+    assert_eq!(session.fabric_extension(), Duration::ZERO);
     ceiling.note_read(request.authority(), usize::MAX);
     ceiling.rearm(request.authority());
     assert_eq!(
