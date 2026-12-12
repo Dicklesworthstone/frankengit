@@ -1188,6 +1188,7 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
             .transpose()?;
         // This is the step admission boundary. After admission a drain leaves
         // the runner's own liveness, deadlines and containment checks intact.
+        let step = self.control.enter_step();
         if self.control.is_stopped() {
             self.request.cancel();
         }
@@ -1207,6 +1208,7 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
                 }),
             &|| !self.control.interrupt_requested() && live(),
         );
+        drop(step);
         // Keep the actual step observation, including any retention duty.
         // The scheduler observes cancellation before another step or a green
         // job result, and still owns workspace close and the terminal journal.

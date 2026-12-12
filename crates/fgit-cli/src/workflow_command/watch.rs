@@ -23,7 +23,8 @@ const USAGE: &str =
   [--ordered-branch-updates [--allow-ancestor-checks]]
   [--land-queue-head --landing-principal <id>]
   [--refresh-queue-head --refresh-principal <id>]
-  [--continuous --stop-file <initially-absent-path> [--attempt-timeout-secs <1..3600>]]
+  [--continuous --stop-file <initially-absent-path> [--drain-current-step]
+   [--attempt-timeout-secs <1..3600>]]
   [--ref-hex] [--workflow-hex <hex> instead of --workflow] [--input-hex <hex>]
   [--workflow-step-timeout-secs <1..3600>] [--workflow-run-timeout-secs <1..3600>]
   [--workflow-stream-bytes <1..2097152>] [--workflow-total-output-bytes <2..16777216>]
@@ -42,6 +43,8 @@ waits, and caps each attempt's remaining time. No live attempt renews its budget
 The four workflow budget options set inner execution caps; attempt and command
 deadlines can only shorten them. Saved event custody binds these exact limits.
 Create the initially absent regular stop file, or send SIGTERM/SIGINT, to drain.
+With --drain-current-step only the stop file lets the running step finish under
+its existing limits. No later step starts. Signals still interrupt immediately.
 The stop file is never removed. A failed stop-file observation also stops work.
 Continuous readiness is emitted before polling; an idle operator stop exits 0.
 Custody remains bounded to 1024 distinct events per scope; retain it on restart.
@@ -148,6 +151,7 @@ struct WatchOptions {
     merge_queue: Option<u64>,
     merge_candidate: Option<crate::workflow_merge_watch::Options>,
     stop_file: Option<PathBuf>,
+    drain_current_step: bool,
     attempt_timeout: Duration,
     ordered_branch_updates: bool,
     check_source_policy: WorkflowCheckSourcePolicy,
@@ -185,6 +189,7 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
     let mut merge_queue = None;
     let mut merge_fields = std::collections::BTreeMap::new();
     let mut continuous = false;
+    let mut drain_current_step = false;
     let mut ordered_branch_updates = false;
     let mut allow_ancestor_checks = false;
     let mut stop_file = None;
@@ -204,6 +209,11 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
                 return Err("duplicate --continuous".into());
             }
             continuous = true;
+        } else if flag == "--drain-current-step" {
+            if drain_current_step {
+                return Err("duplicate --drain-current-step".into());
+            }
+            drain_current_step = true;
         } else if flag == "--ordered-branch-updates" {
             if ordered_branch_updates {
                 return Err("duplicate --ordered-branch-updates".into());
@@ -398,6 +408,9 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
     if !continuous && attempt_timeout.is_some() {
         return Err("--attempt-timeout-secs requires --continuous".into());
     }
+    if !continuous && drain_current_step {
+        return Err("--drain-current-step requires --continuous and --stop-file".into());
+    }
     Ok(WatchOptions {
         publisher,
         landing_principal,
@@ -409,6 +422,7 @@ fn options(args: &[String]) -> Result<WatchOptions, String> {
         polls: polls.unwrap_or(1),
         interval: Duration::from_millis(u64::from(interval.unwrap_or(1000))),
         stop_file,
+        drain_current_step,
         attempt_timeout: Duration::from_secs(u64::from(attempt_timeout.unwrap_or(300))),
         ordered_branch_updates,
         check_source_policy: if allow_ancestor_checks {

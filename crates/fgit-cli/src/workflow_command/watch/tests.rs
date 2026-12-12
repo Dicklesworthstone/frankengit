@@ -404,6 +404,12 @@ fn continuous_lifetime_requires_explicit_control_and_preserves_finite_attempts()
     .concat();
     let opts = options(&input).unwrap();
     assert_eq!(opts.stop_file, Some(PathBuf::from("watch.stop")));
+    assert!(!opts.drain_current_step);
+    let mut draining = input.clone();
+    draining.push("--drain-current-step".into());
+    assert!(options(&draining).unwrap().drain_current_step);
+    draining.push("--drain-current-step".into());
+    assert!(options(&draining).unwrap_err().contains("duplicate"));
     assert_eq!(opts.attempt_timeout, Duration::from_secs(300));
     let mut configured = input.clone();
     configured.extend(["--attempt-timeout-secs".into(), "3600".into()]);
@@ -413,6 +419,7 @@ fn continuous_lifetime_requires_explicit_control_and_preserves_finite_attempts()
     );
     for flags in [
         vec!["--continuous"],
+        vec!["--drain-current-step"],
         vec!["--stop-file", "watch.stop"],
         vec!["--continuous", "--stop-file", ""],
         vec!["--attempt-timeout-secs", "2"],

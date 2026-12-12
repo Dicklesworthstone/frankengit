@@ -2,6 +2,44 @@ use super::*;
 use fgit_forge::preparation::{MergeCommitStyle, MergeMetadata, MergeProfile};
 use fgit_types::{RepositoryId, TenantId};
 
+#[test]
+fn a_drain_defers_request_interruption_only_while_admitted_steps_are_running() {
+    let control = WorkflowWatchControl::default();
+    assert!(!control.should_interrupt_attempt());
+    let first = control.enter_step();
+    let second = control.enter_step();
+    assert!(!control.is_stopped());
+    let observer = control.clone();
+    observer.request_drain();
+    assert!(control.is_stopped());
+    assert!(!control.interrupt_requested());
+    assert!(!observer.should_interrupt_attempt());
+    drop(first);
+    assert!(!observer.should_interrupt_attempt());
+    drop(second);
+    assert!(observer.should_interrupt_attempt());
+    assert!(!observer.interrupt_requested());
+
+    let idle = WorkflowWatchControl::default();
+    idle.request_drain();
+    assert!(idle.should_interrupt_attempt());
+    assert!(idle.is_stopped());
+}
+
+#[test]
+fn a_force_stop_always_interrupts_even_during_a_drain() {
+    let control = WorkflowWatchControl::default();
+    let step = control.enter_step();
+    control.request_drain();
+    control.clone().request_stop();
+    control.request_drain();
+    assert!(control.should_interrupt_attempt());
+    assert!(control.interrupt_requested());
+    drop(step);
+    assert!(control.should_interrupt_attempt());
+    assert!(control.interrupt_requested());
+}
+
 fn config(reference: &[u8]) -> io::Result<WorkflowWatchConfig> {
     WorkflowWatchConfig::try_new(
         GitHashAlgorithm::Sha256,
