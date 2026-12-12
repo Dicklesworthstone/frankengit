@@ -710,10 +710,30 @@ impl ScrubWorker {
         if let Some(outcome) = checkpoint(cx) {
             return outcome;
         }
-        let mut worker_budget = match self.acquire_budget(ledger) {
+        let worker_budget = match self.acquire_budget(ledger) {
             Ok(budget) => budget,
             Err(refusal) => return Outcome::Err(refusal),
         };
+        self.walk_with_budget(cx, source, ledger, worker_budget, health, security, after)
+    }
+
+    /// Drives one bounded scrub page using a caller-admitted [`BudgetGrant`]
+    /// (such as a grant allocated under joint foreground/repair/checkpoint/outbox
+    /// service-floor control). Releases any unspent budget on every exit path.
+    pub fn walk_with_budget<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        source: &impl AuthenticatedScrubSource,
+        ledger: &ObligationLedger,
+        mut worker_budget: BudgetGrant,
+        health: &impl DurabilityHealthLedger,
+        security: &SecurityContext,
+        after: Option<SegmentManifestId>,
+    ) -> Outcome<ScrubReport, ScrubRefusal> {
+        if let Some(outcome) = checkpoint(cx) {
+            let _released = worker_budget.release();
+            return outcome;
+        }
         let batch = match source.load_batch(after, self.profile.max_targets()) {
             Ok(batch) => batch,
             Err(refusal) => {

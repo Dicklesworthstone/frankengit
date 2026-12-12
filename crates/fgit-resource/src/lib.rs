@@ -104,12 +104,14 @@ const _: () = {
     assert!(size_of::<kinds::RepairRefusal>() <= LIMIT);
     assert!(size_of::<kinds::ContextRefusal>() <= LIMIT);
     assert!(size_of::<kinds::ChargeAboveCeiling>() <= LIMIT);
+    assert!(size_of::<joint_budget::JointBudgetRefusal>() <= LIMIT);
 };
 
 pub mod algebra;
 pub mod cache_grant;
 pub mod custody;
 pub mod ids;
+pub mod joint_budget;
 pub mod kinds;
 pub mod quota;
 pub mod settlement;
@@ -130,6 +132,11 @@ pub use custody::{
     ReplayError, ReserveError, replay_journal,
 };
 pub use ids::{GrantId, IdempotencyKey, IdentityError, ObligationId, OpaqueHandle, RegionId};
+pub use joint_budget::{
+    BACKGROUND_CLASS_COUNT, ClassBudgetPolicy, ClassDiagnostics, DispatchReason, GrantTraceEvent,
+    JointBudgetController, JointBudgetPermit, JointBudgetProfile, JointBudgetRefusal,
+    JointBudgetSnapshot, PermitSettlement, SERVICE_CLASS_COUNT, ServiceClass, WaiterTicket,
+};
 pub use settlement::{
     DownstreamChannel, DownstreamIdempotency, ReconcileOutcome, ReconcilePlan, ReconcilePolicy,
     ReconcileState, reconcile,

@@ -95,7 +95,13 @@ mod bounded_receive_intake;
 mod capsule_history;
 mod closure_selection;
 mod evidence_staging;
+mod joint_budget;
 mod object_publication;
+pub use fgit_resource::{
+    ClassBudgetPolicy, ClassDiagnostics, Grade, JointBudgetProfile, JointBudgetRefusal,
+    JointBudgetSnapshot, ServiceClass,
+};
+pub use joint_budget::ScopedJointPermit;
 pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
 mod outcome_collection;
@@ -203,7 +209,7 @@ use fgit_pack::{
 };
 use fgit_reference::intent::TransactionRequest;
 use fgit_resource::{
-    CacheBinding, CacheGrant, CacheGrantRefusal, CachePermit, CacheScope, Grade, LeakDisposition,
+    CacheBinding, CacheGrant, CacheGrantRefusal, CachePermit, CacheScope, LeakDisposition,
     ObligationLedger, OpaqueHandle, RegionCloseOutcome, RegionId, ResourceError, ResourceVector,
 };
 use fgit_runtime::{
@@ -6133,6 +6139,9 @@ pub enum NodeReceiveTransportRefusal {
         /// The state observed when publication was attempted.
         state: CellState,
     },
+    /// Joint foreground/repair/checkpoint/outbox service-floor budget refused
+    /// or cancelled admission before canonical state or external delivery was touched.
+    JointBudget(fgit_resource::JointBudgetRefusal),
 }
 
 impl Display for NodeReceiveTransportRefusal {
@@ -6156,6 +6165,7 @@ impl Display for NodeReceiveTransportRefusal {
                 formatter,
                 "a cell in {state} staged the work and refused to publish it"
             ),
+            Self::JointBudget(refusal) => Display::fmt(refusal, formatter),
         }
     }
 }
@@ -6174,6 +6184,7 @@ impl Error for NodeReceiveTransportRefusal {
             | Self::StagedWithoutPublication { .. } => None,
             Self::ReceiveProcessingDeadlineExceeded { source, .. } => Some(source.as_ref()),
             Self::Admission(error) => Some(error.as_ref()),
+            Self::JointBudget(refusal) => Some(refusal),
         }
     }
 }
@@ -9026,6 +9037,9 @@ pub struct NodeConfig {
     /// Optional Prometheus `/metrics` listener and off-path sampler settings
     /// (`frankengit-epic-zy8q.66`).
     http_metrics: HttpMetricsConfig,
+    /// Shared joint foreground/repair/checkpoint/outbox resource-budget profile
+    /// (`frankengit-6cyf`, Plan A4/O2/O5).
+    joint_budget_profile: JointBudgetProfile,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -9126,6 +9140,7 @@ impl NodeConfig {
             workflow_artifact_root: None,
             support_entitlement_file: None,
             http_metrics: HttpMetricsConfig::default(),
+            joint_budget_profile: JointBudgetProfile::default_node_profile(),
         }
     }
 
@@ -9180,6 +9195,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn runtime_budgets(&self) -> BudgetPolicy {
         self.runtime_budgets
+    }
+
+    /// Replaces the validated joint foreground/repair/checkpoint/outbox budget
+    /// profile enforced by this node (`frankengit-6cyf`).
+    #[must_use]
+    pub const fn with_joint_budget_profile(mut self, profile: JointBudgetProfile) -> Self {
+        self.joint_budget_profile = profile;
+        self
+    }
+
+    /// Returns the validated joint budget profile configured for this node.
+    #[must_use]
+    pub const fn joint_budget_profile(&self) -> JointBudgetProfile {
+        self.joint_budget_profile
     }
 
     /// Selects the native Git object identity domain.
@@ -10148,6 +10177,7 @@ pub struct DoctorReport {
     repository_incarnation_id: RepositoryIncarnationId,
     object_format: GitHashAlgorithm,
     sampled_object: Option<GitOid>,
+    joint_budget: JointBudgetSnapshot,
 }
 
 /// Request-owned authority context for one node operation.
@@ -10216,6 +10246,13 @@ impl DoctorReport {
     pub const fn sampled_object(&self) -> Option<GitOid> {
         self.sampled_object
     }
+
+    /// Point-in-time O2 diagnostics snapshot of this node's shared joint
+    /// foreground/repair/checkpoint/outbox budget controller.
+    #[must_use]
+    pub const fn joint_budget(&self) -> &JointBudgetSnapshot {
+        &self.joint_budget
+    }
 }
 
 /// In-process authority/fabric bootstrap for the future one-node server assembly.
@@ -10271,6 +10308,9 @@ pub struct OneNode {
     service_config: NodeConfig,
     /// Abuse-skeleton state (plan 36.6) for push intake.
     pub(crate) push_quota: PushQuota,
+    /// Shared joint foreground/repair/checkpoint/outbox budget controller
+    /// (`frankengit-6cyf`).
+    pub(crate) joint_budget: joint_budget::NodeJointBudget,
     runtime: NodeRuntime,
     workspaces: treefs_workspace::NodeWorkspaceSessions,
     atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
@@ -10725,6 +10765,7 @@ impl OneNode {
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
         let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
+        let joint_budget = joint_budget::NodeJointBudget::new(config.joint_budget_profile);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),
@@ -10766,6 +10807,7 @@ impl OneNode {
             serving_cell: config.serving_cell,
             service_config,
             push_quota: PushQuota::default(),
+            joint_budget,
         })
     }
 
@@ -11878,7 +11920,21 @@ impl OneNode {
             .durable_admission_projection(&context)
             .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?
             .with_authentication(authenticated.authentication());
-        Box::pin(admit_validated_receive_async(
+        let joint_permit = if matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Live
+        ) {
+            let cost =
+                joint_budget::foreground_branch_cost(1, &self.service_config.joint_budget_profile);
+            Some(
+                self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
+                    .await
+                    .map_err(NodeReceiveTransportRefusal::JointBudget)?,
+            )
+        } else {
+            None
+        };
+        let result = Box::pin(admit_validated_receive_async(
             &self.authority,
             request.authority(),
             &context,
@@ -11887,7 +11943,17 @@ impl OneNode {
             &projection,
         ))
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        if let Some(permit) = joint_permit {
+            match &result {
+                Ok(_) => permit.complete_full(),
+                Err(_) if !request.is_live() => {
+                    permit.cancel(fgit_resource::ResourceVector::ZERO);
+                }
+                Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
+            }
+        }
+        result
     }
 
     /// Admits a basis-bound receive through the authenticated loopback
@@ -11936,7 +12002,21 @@ impl OneNode {
             idempotency_key: authenticated.client_idempotency_key().clone(),
             object_format: self.object_format,
         };
-        Box::pin(
+        let joint_permit = if matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Live
+        ) {
+            let cost =
+                joint_budget::foreground_branch_cost(1, &self.service_config.joint_budget_profile);
+            Some(
+                self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
+                    .await
+                    .map_err(NodeReceiveTransportRefusal::JointBudget)?,
+            )
+        } else {
+            None
+        };
+        let result = Box::pin(
             self.admit_basis_bound_validated_receive_with_authentication_in(
                 request,
                 &context,
@@ -11947,7 +12027,17 @@ impl OneNode {
             ),
         )
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        if let Some(permit) = joint_permit {
+            match &result {
+                Ok(_) => permit.complete_full(),
+                Err(_) if !request.is_live() => {
+                    permit.cancel(fgit_resource::ResourceVector::ZERO);
+                }
+                Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
+            }
+        }
+        result
     }
 
     /// Receives one contiguous raw receive-pack request and admits it through
@@ -13924,6 +14014,7 @@ impl OneNode {
             repository_incarnation_id: self.repository_incarnation_id(),
             object_format: self.object_format(),
             sampled_object,
+            joint_budget: self.joint_budget_diagnostics(),
         })
     }
 
@@ -13969,7 +14060,12 @@ impl OneNode {
                 AuthorityShutdownBlocked::new(self, authority_engine_refusal(cause)),
             )));
         }
-        if self.runtime.join_root(SHUTDOWN_TIMEOUT) {
+        let budget_quiescent = self
+            .joint_budget
+            .close()
+            .is_ok_and(|outcome| outcome.is_quiescent());
+        let runtime_joined = self.runtime.join_root(SHUTDOWN_TIMEOUT);
+        if budget_quiescent && runtime_joined {
             Ok(())
         } else {
             Err(NodeRefusal::RuntimeContainment)

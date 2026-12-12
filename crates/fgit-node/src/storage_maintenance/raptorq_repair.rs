@@ -729,239 +729,323 @@ impl OneNode {
                 "repair cursor settings differ from this request",
             ));
         }
-        let materialized = self
-            .materialize_admission_in(request)
-            .await
-            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
-        let authority_head = materialized.basis().id();
-        let generation = materialized.basis().generation().get();
-        if let Some(cursor) = &options.cursor
-            && cursor.authority_head() != authority_head
-        {
-            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
-                expected: cursor.authority_head(),
-                current: authority_head,
-            });
-        }
-        if let Some(expected) = options.expected_head
-            && expected != authority_head
-        {
-            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
-                expected,
-                current: authority_head,
-            });
-        }
-
-        let retained: BTreeSet<GitOid> =
-            materialized.selected_closure().closure().objects().clone();
-        let rq_dir = self.maintenance_root().join("raptorq");
-        let inventory = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut live)?;
-        let selected = match inventory.as_ref() {
-            Some(inventory) => targets::preflight(
-                self,
-                inventory,
-                &retained,
-                authority_head,
-                options.drop_source_symbols_for_drill,
-                &mut live,
-            )?,
-            None => Vec::new(),
-        };
-        ensure_live(request, &mut live)?;
-        let targets_loaded = selected.len();
-        let inventory_digest = targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
-        let skipped_before_cursor = targets::resume_position(
-            inventory.as_ref(),
-            &selected,
-            inventory_digest,
-            options.cursor.as_ref(),
-        )?;
-        let inventory_entries = inventory
-            .as_ref()
-            .map_or(0, ProtectedInventory::scanned_entries);
-        let inventory_metadata_bytes = inventory
-            .as_ref()
-            .map_or(0, ProtectedInventory::metadata_bytes)
-            + targets::selection_bytes(&selected);
-
-        if targets_loaded == 0 {
-            let _final_lease = self.try_object_gc_lease().map_err(|error| {
-                StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
-            })?;
-            self.require_repair_head_current(request, authority_head, &mut live)
-                .await?;
-            if let Some(inventory) = &inventory {
-                inventory.verify_unchanged(&mut live)?;
-            }
-            return Ok(NodeRepairReport {
-                authority_head,
-                generation,
-                apply: options.apply,
-                targets_loaded: 0,
-                inventory_digest,
-                skipped_before_cursor,
-                remaining_targets: 0,
-                inventory_complete: true,
-                next_cursor: None,
-                inventory_entries,
-                inventory_metadata_bytes,
-                peak_loaded_targets: 0,
-                peak_loaded_bundle_bytes: 0,
-                peak_loaded_target_bytes: 0,
-                objects_repaired: 0,
-                dry_run_repairable_targets: 0,
-                scrub_pages: Vec::new(),
-                health: DurabilityHealth::default().metrics(),
-            });
-        }
-
-        let repair_budget = ResourceVector::from_grades(&[
-            (Grade::Bytes, 64 * 1024),
-            (Grade::CpuMicros, 1_000_000),
-        ]);
-        let worker_budget = ResourceVector::from_grades(&[
-            (Grade::Bytes, 16 * 1024 * 1024),
-            (Grade::CpuMicros, 200_000_000),
-        ]);
-        let foreground_floor = ResourceVector::from_grades(&[
-            (Grade::Bytes, 1024 * 1024),
-            (Grade::CpuMicros, 10_000_000),
-        ]);
-        let total_pool = ResourceVector::from_grades(&[
-            (Grade::Bytes, 64 * 1024 * 1024),
-            (Grade::CpuMicros, 500_000_000),
-        ]);
-        let profile = ScrubProfile::new(
-            ScrubMode::Full,
+        let requested_budget = crate::joint_budget::repair_walk_cost(
             options.max_targets,
-            u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(8192),
-            foreground_floor,
-            worker_budget,
-            repair_budget,
-        )?;
-        let ledger =
-            ObligationLedger::root(RegionId::new(1), LeakDisposition::FailFast, total_pool);
-        let worker = ScrubWorker::new(profile, microsegment_limits(self));
-        let security = raptorq_security_context(self);
-        let health_ledger = FileDurabilityHealthLedger {
-            storage_root: self.storage_root.clone(),
-            log_path: self.maintenance_root().join("health.log"),
-            health: RefCell::new(DurabilityHealth::default()),
-            apply: options.apply,
-            live: &live,
-        };
-        let source = NodeScrubSource {
-            node: self,
-            request,
-            inventory,
-            selected,
-            drop_source_symbols_for_drill: options.drop_source_symbols_for_drill,
-            page_error: RefCell::new(None),
-            peak_loaded_targets: Cell::new(0),
-            peak_loaded_bundle_bytes: Cell::new(0),
-            peak_loaded_target_bytes: Cell::new(0),
-            schedule_sequence: generation,
-            apply: options.apply,
-            objects_repaired: Cell::new(0),
-            dry_run_repairable: Cell::new(0),
-            before_revalidate_hook: RefCell::new(before_revalidate),
-            retained: &retained,
-            authority_basis: authority_head,
-            live: &live,
-        };
-
-        let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
-            self.runtime
-                .request_cx(fgit_runtime::BudgetClass::BackgroundController)
-        });
-        let mut after = options.cursor.as_ref().map(NodeRepairCursor::after);
-        let mut scrub_pages = Vec::new();
-        let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
-            if !live() {
-                break Err(StorageMaintenanceRefusal::Cancelled);
-            }
-            let outcome = worker.walk(&cx, &source, &ledger, &health_ledger, &security, after);
-            let report = match outcome {
-                Outcome::Ok(report) => report,
-                Outcome::Err(_) if !live() => break Err(StorageMaintenanceRefusal::Cancelled),
-                Outcome::Err(refusal) => {
-                    break Err(source
-                        .page_error
-                        .borrow_mut()
-                        .take()
-                        .unwrap_or(StorageMaintenanceRefusal::Scrub(refusal)));
+            &self.joint_budget_profile(),
+        );
+        let joint_permit = self
+            .acquire_joint_budget_permit_in(
+                request,
+                fgit_resource::ServiceClass::Repair,
+                requested_budget,
+            )
+            .await
+            .map_err(|err| match err {
+                fgit_resource::JointBudgetRefusal::Cancelled { .. } => {
+                    StorageMaintenanceRefusal::Cancelled
                 }
-                Outcome::Cancelled(_) | Outcome::Panicked(_) => {
-                    break Err(StorageMaintenanceRefusal::Cancelled);
+                other => StorageMaintenanceRefusal::JointBudget(other),
+            })?;
+        let granted_budget = joint_permit.amount();
+        let outcome: Result<(NodeRepairReport, ResourceVector), StorageMaintenanceRefusal> =
+            async {
+                let materialized = self
+                    .materialize_admission_in(request)
+                    .await
+                    .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+                let authority_head = materialized.basis().id();
+                let generation = materialized.basis().generation().get();
+                if let Some(cursor) = &options.cursor
+                    && cursor.authority_head() != authority_head
+                {
+                    return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                        expected: cursor.authority_head(),
+                        current: authority_head,
+                    });
                 }
-            };
-            let remaining = report.remaining_targets;
-            if report.resume_after <= after && remaining != 0 {
-                break Err(ScrubRefusal::NonCanonicalTargetOrder.into());
-            }
-            after = report.resume_after;
-            scrub_pages.push(report);
-            if remaining == 0
-                || options
-                    .max_pages
-                    .is_some_and(|limit| scrub_pages.len() >= limit as usize)
-            {
-                break Ok(());
-            }
-        };
-        let closed = ledger.close();
-        if !closed.is_quiescent() {
-            return Err(StorageMaintenanceRefusal::Raptor(
-                RaptorRefusal::RepairSettlementRefused,
-            ));
-        }
-        walk_result?;
-        if !live() {
-            return Err(StorageMaintenanceRefusal::Cancelled);
-        }
+                if let Some(expected) = options.expected_head
+                    && expected != authority_head
+                {
+                    return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                        expected,
+                        current: authority_head,
+                    });
+                }
 
-        let _final_lease = self.try_object_gc_lease().map_err(|error| {
-            StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
-        })?;
-        self.require_repair_head_current(request, authority_head, &mut || live())
-            .await?;
-        source.verify_custody()?;
-        let health = health_ledger.health.borrow().metrics();
-        let remaining_targets = health.remaining_targets as usize;
-        let next_cursor = if remaining_targets == 0 {
-            None
-        } else {
-            Some(NodeRepairCursor::new(
-                authority_head,
-                inventory_digest,
-                after.ok_or(StorageMaintenanceRefusal::InvalidQuery(
-                    "repair window made no progress",
-                ))?,
-                targets_loaded - remaining_targets,
-                options.apply,
-                options.drop_source_symbols_for_drill,
-            )?)
-        };
-        Ok(NodeRepairReport {
-            authority_head,
-            generation,
-            apply: options.apply,
-            targets_loaded,
-            inventory_digest,
-            skipped_before_cursor,
-            remaining_targets,
-            inventory_complete: remaining_targets == 0,
-            next_cursor,
-            inventory_entries,
-            inventory_metadata_bytes,
-            peak_loaded_targets: source.peak_loaded_targets.get(),
-            peak_loaded_bundle_bytes: source.peak_loaded_bundle_bytes.get(),
-            peak_loaded_target_bytes: source.peak_loaded_target_bytes.get(),
-            objects_repaired: source.objects_repaired.get(),
-            dry_run_repairable_targets: source.dry_run_repairable.get(),
-            scrub_pages,
-            health,
-        })
+                let retained: BTreeSet<GitOid> =
+                    materialized.selected_closure().closure().objects().clone();
+                let rq_dir = self.maintenance_root().join("raptorq");
+                let inventory = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut live)?;
+                let selected = match inventory.as_ref() {
+                    Some(inventory) => targets::preflight(
+                        self,
+                        inventory,
+                        &retained,
+                        authority_head,
+                        options.drop_source_symbols_for_drill,
+                        &mut live,
+                    )?,
+                    None => Vec::new(),
+                };
+                ensure_live(request, &mut live)?;
+                let targets_loaded = selected.len();
+                let inventory_digest =
+                    targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
+                let skipped_before_cursor = targets::resume_position(
+                    inventory.as_ref(),
+                    &selected,
+                    inventory_digest,
+                    options.cursor.as_ref(),
+                )?;
+                let inventory_entries = inventory
+                    .as_ref()
+                    .map_or(0, ProtectedInventory::scanned_entries);
+                let inventory_metadata_bytes = inventory
+                    .as_ref()
+                    .map_or(0, ProtectedInventory::metadata_bytes)
+                    + targets::selection_bytes(&selected);
+
+                if targets_loaded == 0 {
+                    let _final_lease = self.try_object_gc_lease().map_err(|error| {
+                        StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
+                    })?;
+                    self.require_repair_head_current(request, authority_head, &mut live)
+                        .await?;
+                    if let Some(inventory) = &inventory {
+                        inventory.verify_unchanged(&mut live)?;
+                    }
+                    return Ok((
+                        NodeRepairReport {
+                            authority_head,
+                            generation,
+                            apply: options.apply,
+                            targets_loaded: 0,
+                            inventory_digest,
+                            skipped_before_cursor,
+                            remaining_targets: 0,
+                            inventory_complete: true,
+                            next_cursor: None,
+                            inventory_entries,
+                            inventory_metadata_bytes,
+                            peak_loaded_targets: 0,
+                            peak_loaded_bundle_bytes: 0,
+                            peak_loaded_target_bytes: 0,
+                            objects_repaired: 0,
+                            dry_run_repairable_targets: 0,
+                            scrub_pages: Vec::new(),
+                            health: DurabilityHealth::default().metrics(),
+                        },
+                        ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]),
+                    ));
+                }
+
+                let worker_budget = ResourceVector::from_grades(&[
+                    (Grade::Bytes, granted_budget.get(Grade::Bytes).max(1)),
+                    (
+                        Grade::CpuMicros,
+                        granted_budget.get(Grade::CpuMicros).max(1),
+                    ),
+                ]);
+                let repair_budget = ResourceVector::from_grades(&[
+                    (
+                        Grade::Bytes,
+                        (64 * 1024).min(worker_budget.get(Grade::Bytes)),
+                    ),
+                    (
+                        Grade::CpuMicros,
+                        1_000_000_u64.min(worker_budget.get(Grade::CpuMicros)),
+                    ),
+                ]);
+                // Foreground protection is enforced across all controllers by OneNode's
+                // shared JointBudgetController prior to entering this bounded walk.
+                let foreground_floor = ResourceVector::ZERO;
+                let profile = ScrubProfile::new(
+                    ScrubMode::Full,
+                    options.max_targets,
+                    u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(8192),
+                    foreground_floor,
+                    worker_budget,
+                    repair_budget,
+                )?;
+                let ledger = ObligationLedger::root(
+                    RegionId::new(1),
+                    LeakDisposition::FailFast,
+                    worker_budget,
+                );
+                let worker = ScrubWorker::new(profile, microsegment_limits(self));
+                let security = raptorq_security_context(self);
+                let health_ledger = FileDurabilityHealthLedger {
+                    storage_root: self.storage_root.clone(),
+                    log_path: self.maintenance_root().join("health.log"),
+                    health: RefCell::new(DurabilityHealth::default()),
+                    apply: options.apply,
+                    live: &live,
+                };
+                let source = NodeScrubSource {
+                    node: self,
+                    request,
+                    inventory,
+                    selected,
+                    drop_source_symbols_for_drill: options.drop_source_symbols_for_drill,
+                    page_error: RefCell::new(None),
+                    peak_loaded_targets: Cell::new(0),
+                    peak_loaded_bundle_bytes: Cell::new(0),
+                    peak_loaded_target_bytes: Cell::new(0),
+                    schedule_sequence: generation,
+                    apply: options.apply,
+                    objects_repaired: Cell::new(0),
+                    dry_run_repairable: Cell::new(0),
+                    before_revalidate_hook: RefCell::new(before_revalidate),
+                    retained: &retained,
+                    authority_basis: authority_head,
+                    live: &live,
+                };
+
+                let cx = request.authority().attached_native_cx().unwrap_or_else(|| {
+                    self.runtime
+                        .request_cx(fgit_runtime::BudgetClass::BackgroundController)
+                });
+                let mut after = options.cursor.as_ref().map(NodeRepairCursor::after);
+                let mut scrub_pages = Vec::new();
+                let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
+                    if !live() {
+                        break Err(StorageMaintenanceRefusal::Cancelled);
+                    }
+                    let page_budget = match ledger.grant(ledger.snapshot().available()) {
+                        Ok(grant) => grant,
+                        Err(err) => break Err(ScrubRefusal::Resource(err).into()),
+                    };
+                    let outcome = worker.walk_with_budget(
+                        &cx,
+                        &source,
+                        &ledger,
+                        page_budget,
+                        &health_ledger,
+                        &security,
+                        after,
+                    );
+                    let report = match outcome {
+                        Outcome::Ok(report) => report,
+                        Outcome::Err(_) if !live() => {
+                            break Err(StorageMaintenanceRefusal::Cancelled);
+                        }
+                        Outcome::Err(refusal) => {
+                            break Err(source
+                                .page_error
+                                .borrow_mut()
+                                .take()
+                                .unwrap_or(StorageMaintenanceRefusal::Scrub(refusal)));
+                        }
+                        Outcome::Cancelled(_) | Outcome::Panicked(_) => {
+                            break Err(StorageMaintenanceRefusal::Cancelled);
+                        }
+                    };
+                    let remaining = report.remaining_targets;
+                    if report.resume_after <= after && remaining != 0 {
+                        break Err(ScrubRefusal::NonCanonicalTargetOrder.into());
+                    }
+                    after = report.resume_after;
+                    scrub_pages.push(report);
+                    if remaining == 0
+                        || options
+                            .max_pages
+                            .is_some_and(|limit| scrub_pages.len() >= limit as usize)
+                    {
+                        break Ok(());
+                    }
+                };
+                let remaining_budget = ledger.snapshot().available();
+                let closed = ledger.close();
+                if !closed.is_quiescent() {
+                    return Err(StorageMaintenanceRefusal::Raptor(
+                        RaptorRefusal::RepairSettlementRefused,
+                    ));
+                }
+                walk_result?;
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+
+                let _final_lease = self.try_object_gc_lease().map_err(|error| {
+                    StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
+                })?;
+                self.require_repair_head_current(request, authority_head, &mut || live())
+                    .await?;
+                source.verify_custody()?;
+                let health = health_ledger.health.borrow().metrics();
+                let remaining_targets = health.remaining_targets as usize;
+                let next_cursor = if remaining_targets == 0 {
+                    None
+                } else {
+                    Some(NodeRepairCursor::new(
+                        authority_head,
+                        inventory_digest,
+                        after.ok_or(StorageMaintenanceRefusal::InvalidQuery(
+                            "repair window made no progress",
+                        ))?,
+                        targets_loaded - remaining_targets,
+                        options.apply,
+                        options.drop_source_symbols_for_drill,
+                    )?)
+                };
+                let consumed = ResourceVector::from_grades(&[
+                    (
+                        Grade::Bytes,
+                        worker_budget
+                            .get(Grade::Bytes)
+                            .saturating_sub(remaining_budget.get(Grade::Bytes)),
+                    ),
+                    (
+                        Grade::Objects,
+                        u64::try_from(source.objects_repaired.get()).unwrap_or(u64::MAX),
+                    ),
+                    (
+                        Grade::CpuMicros,
+                        worker_budget
+                            .get(Grade::CpuMicros)
+                            .saturating_sub(remaining_budget.get(Grade::CpuMicros)),
+                    ),
+                    (Grade::FailureDomainSlots, 1),
+                ]);
+                Ok((
+                    NodeRepairReport {
+                        authority_head,
+                        generation,
+                        apply: options.apply,
+                        targets_loaded,
+                        inventory_digest,
+                        skipped_before_cursor,
+                        remaining_targets,
+                        inventory_complete: remaining_targets == 0,
+                        next_cursor,
+                        inventory_entries,
+                        inventory_metadata_bytes,
+                        peak_loaded_targets: source.peak_loaded_targets.get(),
+                        peak_loaded_bundle_bytes: source.peak_loaded_bundle_bytes.get(),
+                        peak_loaded_target_bytes: source.peak_loaded_target_bytes.get(),
+                        objects_repaired: source.objects_repaired.get(),
+                        dry_run_repairable_targets: source.dry_run_repairable.get(),
+                        scrub_pages,
+                        health,
+                    },
+                    consumed,
+                ))
+            }
+            .await;
+        match outcome {
+            Ok((report, consumed)) => {
+                joint_permit.complete(consumed);
+                Ok(report)
+            }
+            Err(StorageMaintenanceRefusal::Cancelled) => {
+                joint_permit.cancel(ResourceVector::ZERO);
+                Err(StorageMaintenanceRefusal::Cancelled)
+            }
+            Err(err) => {
+                joint_permit.fail(ResourceVector::ZERO);
+                Err(err)
+            }
+        }
     }
 
     async fn require_repair_head_current(

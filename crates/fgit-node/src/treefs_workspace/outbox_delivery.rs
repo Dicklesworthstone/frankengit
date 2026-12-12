@@ -54,17 +54,6 @@ impl OneNode {
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
         self.receive_publication_admitted()?;
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
-        };
-        let projection = self
-            .durable_admission_projection(&context)
-            .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
         let checkpoint = || match checkpoint_pack_context(request.authority()) {
             PackContextCheckpoint::Live => Ok(()),
             PackContextCheckpoint::Stopped {
@@ -74,7 +63,32 @@ impl OneNode {
                 budget_exhaustion: None,
             } => Err(RefusalCode::CancellationInProgress),
         };
-        deliver_outbox_async(
+        checkpoint().map_err(|code| {
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+            ))
+        })?;
+        let cost = crate::joint_budget::outbox_drain_cost(1, &self.joint_budget_profile());
+        let joint_permit = self
+            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Outbox, cost)
+            .await
+            .map_err(NodeReceiveTransportRefusal::JointBudget)?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let projection = match self.durable_admission_projection(&context) {
+            Ok(projection) => projection,
+            Err(error) => {
+                joint_permit.fail(fgit_resource::ResourceVector::ZERO);
+                return Err(NodeReceiveTransportRefusal::Admission(Box::new(error)));
+            }
+        };
+        let result = deliver_outbox_async(
             &self.authority,
             request.authority(),
             &context,
@@ -86,7 +100,15 @@ impl OneNode {
             &checkpoint,
         )
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        match &result {
+            Ok(_) => joint_permit.complete_full(),
+            Err(_) if !request.is_live() => {
+                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
+            }
+            Err(_) => joint_permit.fail(fgit_resource::ResourceVector::ZERO),
+        }
+        result
     }
     /// Run an explicitly owned, immutable set of Weak routes. Canonical markers
     /// precede transport I/O; every observed outcome and terminal removal uses
@@ -110,17 +132,6 @@ impl OneNode {
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
         self.receive_publication_admitted()?;
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
-        };
-        let projection = self
-            .durable_admission_projection(&context)
-            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
         let checkpoint = || match checkpoint_pack_context(request.authority()) {
             PackContextCheckpoint::Live => Ok(()),
             PackContextCheckpoint::Stopped {
@@ -130,7 +141,35 @@ impl OneNode {
                 budget_exhaustion: None,
             } => Err(RefusalCode::CancellationInProgress),
         };
-        dispatch_outbox_async(
+        checkpoint().map_err(|code| {
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                fgit_admission::AdmissionError::AsyncProjectionUnavailable(code),
+            ))
+        })?;
+        let cost = crate::joint_budget::outbox_drain_cost(
+            usize::try_from(send_allowance.max(1)).unwrap_or(1),
+            &self.joint_budget_profile(),
+        );
+        let joint_permit = self
+            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Outbox, cost)
+            .await
+            .map_err(NodeReceiveTransportRefusal::JointBudget)?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let projection = match self.durable_admission_projection(&context) {
+            Ok(projection) => projection,
+            Err(e) => {
+                joint_permit.fail(fgit_resource::ResourceVector::ZERO);
+                return Err(NodeReceiveTransportRefusal::Admission(Box::new(e)));
+            }
+        };
+        let result = dispatch_outbox_async(
             &self.authority,
             request.authority(),
             &context,
@@ -143,7 +182,15 @@ impl OneNode {
             now,
         )
         .await
-        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)));
+        match &result {
+            Ok(_) => joint_permit.complete_full(),
+            Err(_) if !request.is_live() => {
+                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
+            }
+            Err(_) => joint_permit.fail(fgit_resource::ResourceVector::ZERO),
+        }
+        result
     }
 
     /// Read canonical route ownership before selecting a local dispatcher plan.

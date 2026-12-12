@@ -63,6 +63,7 @@ pub enum StorageMaintenanceRefusal {
     Raptor(RaptorRefusal),
     Compaction(CompactionRefusal),
     CompactionPublication(CompactionPublicationRefusal),
+    JointBudget(fgit_resource::JointBudgetRefusal),
     Node(Box<NodeRefusal>),
     Io {
         operation: &'static str,
@@ -91,6 +92,7 @@ impl std::fmt::Display for StorageMaintenanceRefusal {
             Self::CompactionPublication(err) => {
                 write!(f, "compaction publication refusal: {err}")
             }
+            Self::JointBudget(err) => write!(f, "joint budget refusal: {err}"),
             Self::Node(err) => write!(f, "node refusal: {err}"),
             Self::Io { operation, detail } => {
                 write!(f, "maintenance I/O failed during {operation}: {detail}")
@@ -147,6 +149,12 @@ impl From<CompactionRefusal> for StorageMaintenanceRefusal {
 impl From<CompactionPublicationRefusal> for StorageMaintenanceRefusal {
     fn from(value: CompactionPublicationRefusal) -> Self {
         Self::CompactionPublication(value)
+    }
+}
+
+impl From<fgit_resource::JointBudgetRefusal> for StorageMaintenanceRefusal {
+    fn from(value: fgit_resource::JointBudgetRefusal) -> Self {
+        Self::JointBudget(value)
     }
 }
 
