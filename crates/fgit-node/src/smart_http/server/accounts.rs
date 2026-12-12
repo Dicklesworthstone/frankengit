@@ -230,7 +230,10 @@ pub(super) fn serve(
     let deadline =
         GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
     let lanes = profile.identity_lanes();
-    let node = lanes.lease().ok_or(Status::Unavailable)?;
+    let node = lanes
+        .lease_with_cancel(&|| !deadline.expired())
+        .ok()
+        .ok_or(Status::Unavailable)?;
     let context = node.session_request_context(&deadline);
 
     let auth_result = drive_request_while(

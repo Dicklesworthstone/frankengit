@@ -236,7 +236,13 @@ fn prepare_head(
         .source_quota
         .evaluate(&grant.principal)
         .map_err(|_| ApiError::new(Status::RateLimited, "rate_limited"))?;
-    let node = profile.nodes.lease().ok_or_else(ApiError::unavailable)?;
+    let lease_deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    let node = profile
+        .nodes
+        .lease_with_cancel(&|| !lease_deadline.expired())
+        .ok()
+        .ok_or_else(ApiError::unavailable)?;
     let result = execute(&node, &request, grant, profile.maximum_response_bytes);
     // Recheck even a refused read: snapshot movement itself reveals repository
     // activity and must not outlive the credential that authorized the wait.

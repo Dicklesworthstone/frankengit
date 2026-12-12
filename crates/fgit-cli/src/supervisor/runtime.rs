@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fgit_node::smart_http::server::HttpRepositoryServices;
+use fgit_node::smart_http::server::{CatalogResidencyPolicy, HttpRepositoryServices};
 
 use super::files::{
     ActiveListenerDispatch, ensure_private_dir, render_catalog, render_dispatch_table_json,
@@ -80,6 +80,23 @@ pub struct SupervisorConfig {
     pub reload_timeout: Duration,
     /// Optional per-request session timeout forwarded to `fg serve-http`.
     pub session_timeout_secs: Option<u64>,
+    /// Optional bounded per-repository residency policy forwarded to every
+    /// managed `fg serve-http` child (`--route-idle-timeout-secs`,
+    /// `--max-resident-routes`, `--max-concurrent-opens`; `frankengit-t82l`).
+    pub residency: Option<CatalogResidencyPolicy>,
+}
+
+/// Renders the exact `fg serve-http` CLI flags for an optional residency policy.
+#[must_use]
+pub fn residency_cli_args(policy: CatalogResidencyPolicy) -> [String; 6] {
+    [
+        "--route-idle-timeout-secs".to_owned(),
+        policy.route_idle_timeout.as_secs().max(1).to_string(),
+        "--max-resident-routes".to_owned(),
+        policy.max_resident_routes.to_string(),
+        "--max-concurrent-opens".to_owned(),
+        policy.max_concurrent_opens.to_string(),
+    ]
 }
 
 /// Parsed `smart_http_drained` summary from a cleanly drained listener child.
@@ -673,6 +690,9 @@ impl SupervisorRuntime {
         push_service_flags(&mut cmd, plan.listener_services);
         if let Some(secs) = self.config.session_timeout_secs {
             cmd.arg("--session-timeout-secs").arg(secs.to_string());
+        }
+        if let Some(residency) = self.config.residency {
+            cmd.args(residency_cli_args(residency));
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -19,6 +19,7 @@ mod unix_cold_reopen {
     use fgit_node::smart_http::server::{
         CatalogReloadRequest, CatalogResidencyControls, CatalogResidencyPolicy,
         CatalogResidencySnapshot, HttpRepositoryRoute, HttpRepositoryServices,
+        serve_http_catalog_until_stopped_with_residency,
     };
     use fgit_node::{NodeConfig, OneNode};
     use fgit_types::{
@@ -376,6 +377,41 @@ mod unix_cold_reopen {
             .unwrap_or(0)
     }
 
+    fn count_child_processes() -> usize {
+        let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        let mut total = 0_usize;
+        for entry in tasks.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(text) = fs::read_to_string(children_path) {
+                total = total.saturating_add(text.split_whitespace().count());
+            }
+        }
+        total
+    }
+
+    fn count_worktree_markers(fixtures: &[RepoFixture]) -> usize {
+        fn walk(path: &Path) -> usize {
+            let mut count = 0_usize;
+            let Ok(entries) = fs::read_dir(path) else {
+                return 0;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == ".git" || name == "worktrees" || name == "HEAD" {
+                    count += 1;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    count += walk(&p);
+                }
+            }
+            count
+        }
+        fixtures.iter().map(|f| walk(&f.root)).sum()
+    }
+
     fn p99_micros(samples: &[u64]) -> u64 {
         if samples.is_empty() {
             return 0;
@@ -397,12 +433,12 @@ mod unix_cold_reopen {
         Arc<Mutex<Option<CatalogResidencySnapshot>>>,
         std::thread::JoinHandle<()>,
     ) {
-        let (anchor, first_route) = build_route(&fixtures[0], pack_cache_bytes);
-        let mut routes = vec![first_route];
-        for f in fixtures.iter().skip(1) {
+        let mut routes = Vec::with_capacity(fixtures.len());
+        for f in fixtures {
             let (node, route) = build_route(f, pack_cache_bytes);
-            // Immediately shut down secondary nodes so cold routes start Dormant!
-            node.shutdown().expect("shutdown secondary startup node");
+            // Shut down EVERY route's startup OneNode -- INCLUDING route 0 --
+            // so zero anchor node remains permanently resident.
+            node.shutdown().expect("shutdown startup node");
             routes.push(route);
         }
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind shared listener");
@@ -415,21 +451,19 @@ mod unix_cold_reopen {
             let observer = |snap: &CatalogResidencySnapshot| {
                 *snap_cb.lock().unwrap() = Some(snap.clone());
             };
-            let receipt = anchor
-                .serve_http_repositories_until_stopped_with_residency(
-                    &listener,
-                    8,
-                    routes,
-                    &|| Ok(stop_srv.load(Ordering::Acquire)),
-                    CatalogResidencyControls {
-                        policy,
-                        poll_reload: &|| CatalogReloadRequest::None,
-                        on_drained: Some(&observer),
-                    },
-                )
-                .expect("shared HTTP catalog server must drain cleanly");
+            let receipt = serve_http_catalog_until_stopped_with_residency(
+                &listener,
+                8,
+                routes,
+                &|| Ok(stop_srv.load(Ordering::Acquire)),
+                CatalogResidencyControls {
+                    policy,
+                    poll_reload: &|| CatalogReloadRequest::None,
+                    on_drained: Some(&observer),
+                },
+            )
+            .expect("shared HTTP catalog server must drain cleanly");
             assert!(receipt.accepted_sessions() > 0);
-            anchor.shutdown().expect("anchor node shutdown quiescent");
         });
         (addr, stop, snap_slot, handle)
     }
@@ -443,8 +477,9 @@ mod unix_cold_reopen {
         let policy = CatalogResidencyPolicy::try_new(1, Duration::from_millis(120), 2)
             .expect("valid frozen residency policy");
 
+        // Deliberately place a COLD route at index 0 (route 0) so the test
+        // proves route 0 itself evicts to Dormant with zero anchor node held!
         let fixtures = vec![
-            create_repo_fixture(&scratch.0, "hot-sha1", 0x11, GitHashAlgorithm::Sha1, true),
             create_repo_fixture(
                 &scratch.0,
                 "cold-sha1-a",
@@ -452,6 +487,7 @@ mod unix_cold_reopen {
                 GitHashAlgorithm::Sha1,
                 true,
             ),
+            create_repo_fixture(&scratch.0, "hot-sha1", 0x11, GitHashAlgorithm::Sha1, true),
             create_repo_fixture(
                 &scratch.0,
                 "cold-sha256-b",
@@ -491,8 +527,33 @@ mod unix_cold_reopen {
             handle.join().expect("seed listener join");
         }
 
+        // Snapshot pre-mutation authority DB (+ optional WAL/SHM) of route 3
+        // (`cold-sha256-c`) for the real end-to-end rollback guard measurement in Phase 6.
+        let snapshot_auth = |root: &Path| -> Vec<(&'static str, Option<Vec<u8>>)> {
+            [
+                "authority.fsqlite",
+                "authority.fsqlite-wal",
+                "authority.fsqlite-shm",
+            ]
+            .into_iter()
+            .map(|name| (name, fs::read(root.join(name)).ok()))
+            .collect()
+        };
+        let restore_auth = |root: &Path, snap: &[(&'static str, Option<Vec<u8>>)]| {
+            for (name, bytes) in snap {
+                let p = root.join(name);
+                match bytes {
+                    Some(data) => fs::write(&p, data).expect("restore authority file"),
+                    None => {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        };
+        let rollback_older_snap = snapshot_auth(&fixtures[3].root);
+
         // Measure durable dormant bytes per repository class while ZERO nodes are open.
-        let sha1_dormant_bytes = dir_bytes(&fixtures[1].root);
+        let sha1_dormant_bytes = dir_bytes(&fixtures[0].root);
         let sha256_dormant_bytes = dir_bytes(&fixtures[2].root);
         let empty_control_bytes = dir_bytes(&fixtures[4].root);
         assert!(sha1_dormant_bytes > 0);
@@ -507,35 +568,35 @@ mod unix_cold_reopen {
         let (addr, stop, snap_slot, handle) =
             start_shared_listener(&fixtures, policy, pack_cache_bytes);
 
-        // Warm the hot route once, then measure A/A warm controls (two identical cohorts).
-        let (code, hot_refs_before) = get_info_refs(addr, &fixtures[0]);
+        // Warm the hot route (index 1) once, then measure A/A warm controls.
+        let (code, hot_refs_before) = get_info_refs(addr, &fixtures[1]);
         total_http_requests += 1;
         assert_eq!(code, 200);
-        assert!(hot_refs_before.contains(&fixtures[0].commit.unwrap().to_string()));
+        assert!(hot_refs_before.contains(&fixtures[1].commit.unwrap().to_string()));
 
         let mut aa_warm_a = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            let (c, body) = get_info_refs(addr, &fixtures[0]);
+            let (c, body) = get_info_refs(addr, &fixtures[1]);
             total_http_requests += 1;
             assert_eq!(c, 200);
-            assert!(body.contains(&fixtures[0].commit.unwrap().to_string()));
+            assert!(body.contains(&fixtures[1].commit.unwrap().to_string()));
             aa_warm_a.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
         let mut aa_warm_b = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            let (c, body) = get_info_refs(addr, &fixtures[0]);
+            let (c, body) = get_info_refs(addr, &fixtures[1]);
             total_http_requests += 1;
             assert_eq!(c, 200);
-            assert!(body.contains(&fixtures[0].commit.unwrap().to_string()));
+            assert!(body.contains(&fixtures[1].commit.unwrap().to_string()));
             aa_warm_b.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
 
-        // Phase 2: Concurrently cold-wake all 3 cold routes + empty control under
-        // the `max_concurrent_opens = 2` bound and compare first verified reads!
+        // Phase 2: Concurrently cold-wake all 3 cold routes (INCLUDING route 0!)
+        // + empty control under `max_concurrent_opens = 2`!
         let (cold_a_res, cold_b_res, cold_c_res, empty_res) = std::thread::scope(|scope| {
-            let f_a = &fixtures[1];
+            let f_a = &fixtures[0];
             let f_b = &fixtures[2];
             let f_c = &fixtures[3];
             let f_e = &fixtures[4];
@@ -586,7 +647,7 @@ mod unix_cold_reopen {
             cold_a_res
                 .1
                 .1
-                .contains(&fixtures[1].commit.unwrap().to_string())
+                .contains(&fixtures[0].commit.unwrap().to_string())
         );
         assert_eq!(cold_a_res.2.0, 200);
         assert!(cold_a_res.2.1.contains("Initial issue"));
@@ -621,19 +682,23 @@ mod unix_cold_reopen {
         assert_eq!(empty_res.2.0, 200);
         assert!(!empty_res.2.1.contains("Initial issue"));
 
-        // Phase 3: Let cold routes idle past `route_idle_timeout` (120 ms) while
-        // keeping ONLY the hot route active so all cold routes evict cleanly!
+        // Phase 3: Let cold routes (INCLUDING route 0!) idle past
+        // `route_idle_timeout` (120 ms) while keeping ONLY `hot-sha1` (index 1)
+        // active so route 0 and every other cold route evict to Dormant!
         for _ in 0..4 {
             std::thread::sleep(Duration::from_millis(65));
-            let (c, _) = get_info_refs(addr, &fixtures[0]);
+            let (c, _) = get_info_refs(addr, &fixtures[1]);
             total_http_requests += 1;
             assert_eq!(c, 200);
         }
         let rss_after_eviction_kb = current_rss_kb();
         let fds_after_eviction = current_open_fds();
+        let permanent_repo_workers = count_child_processes();
+        let worktrees_required = count_worktree_markers(&fixtures) > 0;
 
         // Phase 4: Reopen ONE evicted cold route (`/host/cold-sha256-b.git`)
-        // with a real canonical mutation (Issue #2) and verify immediately!
+        // with a real canonical mutation (Issue #2), plus advance `cold-sha256-c`
+        // (Issue #2) to arm the persisted rollback watermark for Phase 6.
         let mutate_key = "cold-reopen-mutate-issue-2";
         let (mc, mbody) =
             post_open_issue(addr, &fixtures[2], 2, "Reopened+SHA256+write", mutate_key);
@@ -651,6 +716,25 @@ mod unix_cold_reopen {
         assert_eq!(oc, 200);
         assert!(obody.contains("committed"));
 
+        let (rb_mc, rb_mbody) = post_open_issue(
+            addr,
+            &fixtures[3],
+            2,
+            "Watermark+advancing+issue",
+            "cold-reopen-rb-issue-2",
+        );
+        total_http_requests += 1;
+        assert_eq!(rb_mc, 200, "watermark advancing write failed: {rb_mbody}");
+
+        // Let the reopened routes idle past timeout once more so route 0 stays
+        // Dormant and every cold route shows real eviction counts on drain.
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(65));
+            let (c, _) = get_info_refs(addr, &fixtures[1]);
+            total_http_requests += 1;
+            assert_eq!(c, 200);
+        }
+
         // Stop listener 1 and verify residency telemetry & bounds!
         stop.store(true, Ordering::Release);
         handle.join().expect("listener 1 join");
@@ -666,19 +750,25 @@ mod unix_cold_reopen {
             snap1.peak_in_flight_opens,
             policy.max_concurrent_opens
         );
+        let route0_stats = snap1.routes[&fixtures[0].route_path];
+        let route0_dormant_after_idle = route0_stats.is_dormant && route0_stats.evictions >= 1;
         assert!(
-            snap1.total_cold_wakes >= 6,
-            "expected >= 6 cold wakes (5 initial + 1 post-eviction reopen), saw {}",
+            route0_dormant_after_idle,
+            "route 0 (cold-sha1-a) MUST evict to Dormant with zero anchor node held: {route0_stats:?}"
+        );
+        assert!(
+            snap1.total_cold_wakes >= 7,
+            "expected >= 7 cold wakes (5 initial + 2 post-eviction reopens), saw {}",
             snap1.total_cold_wakes
         );
         assert!(
-            snap1.total_evictions >= 3,
-            "expected >= 3 cold route evictions, saw {}",
-            snap1.total_evictions
+            snap1.evicted_routes >= 4,
+            "expected all 4 cold routes (including route 0) to evict, saw {}",
+            snap1.evicted_routes
         );
         assert!(
-            snap1.total_disposable_cache_resets >= 3,
-            "expected >= 3 disposable cache resets on cold eviction, saw {}",
+            snap1.total_disposable_cache_resets >= 4,
+            "expected >= 4 disposable cache resets on cold eviction, saw {}",
             snap1.total_disposable_cache_resets
         );
         assert!(
@@ -695,38 +785,41 @@ mod unix_cold_reopen {
         let (addr2, stop2, snap_slot2, handle2) =
             start_shared_listener(&fixtures, policy, pack_cache_bytes);
 
-        let (_, hot_refs_after) = get_info_refs(addr2, &fixtures[0]);
-        assert_eq!(hot_refs_after, hot_refs_before);
-
-        let (c_a_refs, a_refs_after) = get_info_refs(addr2, &fixtures[1]);
-        assert_eq!(c_a_refs, 200);
-        assert_eq!(a_refs_after, cold_a_res.1.1);
-        let (c_a_iss, a_iss_after) = get_issues(addr2, &fixtures[1]);
-        assert_eq!(c_a_iss, 200);
-        assert!(a_iss_after.contains("Initial issue"));
+        let (c_hot_after, hot_refs_after) = get_info_refs(addr2, &fixtures[1]);
+        let (c_a_refs, a_refs_after) = get_info_refs(addr2, &fixtures[0]);
+        let (c_a_iss, a_iss_after) = get_issues(addr2, &fixtures[0]);
         let (c_a_out, a_out_after) = post_outcome(
             addr2,
-            &fixtures[1],
-            fixtures[1].issue_key.as_deref().unwrap(),
+            &fixtures[0],
+            fixtures[0].issue_key.as_deref().unwrap(),
         );
-        assert_eq!(c_a_out, 200);
-        assert!(a_out_after.contains("committed"));
-
         let (c_b_refs, b_refs_after) = get_info_refs(addr2, &fixtures[2]);
-        assert_eq!(c_b_refs, 200);
-        assert_eq!(b_refs_after, cold_b_res.1.1);
         let (c_b_iss, b_iss_after) = get_issues(addr2, &fixtures[2]);
-        assert_eq!(c_b_iss, 200);
-        assert!(b_iss_after.contains("Initial issue"));
-        assert!(b_iss_after.contains("Reopened SHA256 write"));
         let (c_b_out, b_out_after) = post_outcome(addr2, &fixtures[2], mutate_key);
-        assert_eq!(c_b_out, 200);
-        assert!(b_out_after.contains("committed"));
-
         let (c_e_refs, e_refs_after) = get_info_refs(addr2, &fixtures[4]);
-        assert_eq!(c_e_refs, 200);
-        assert_eq!(e_refs_after, empty_res.1.1);
         total_http_requests += 8;
+
+        let restart_state_identical = c_hot_after == 200
+            && hot_refs_after == hot_refs_before
+            && c_a_refs == 200
+            && a_refs_after == cold_a_res.1.1
+            && c_a_iss == 200
+            && a_iss_after.contains("Initial issue")
+            && c_a_out == 200
+            && a_out_after.contains("committed")
+            && c_b_refs == 200
+            && b_refs_after == cold_b_res.1.1
+            && c_b_iss == 200
+            && b_iss_after.contains("Initial issue")
+            && b_iss_after.contains("Reopened SHA256 write")
+            && c_b_out == 200
+            && b_out_after.contains("committed")
+            && c_e_refs == 200
+            && e_refs_after == empty_res.1.1;
+        assert!(
+            restart_state_identical,
+            "refs, issues, and outcomes must match identically across restart"
+        );
 
         stop2.store(true, Ordering::Release);
         handle2.join().expect("listener 2 join");
@@ -737,18 +830,62 @@ mod unix_cold_reopen {
             .expect("restart residency snapshot observed");
         assert!(snap2.peak_in_flight_opens <= policy.max_concurrent_opens);
 
-        // Emit structured path-redacted NDJSON metering receipt separating
-        // local host cost counters from unknown remote price inputs.
+        // Phase 6: Measure the persisted highest-acknowledged-root rollback
+        // guard LIVE across listener restart on `cold-sha256-c` (NO literals!).
+        let rollback_newer_snap = snapshot_auth(&fixtures[3].root);
+        restore_auth(&fixtures[3].root, &rollback_older_snap);
+        let (addr3, stop3, snap_slot3, handle3) =
+            start_shared_listener(&fixtures, policy, pack_cache_bytes);
+        let (rb_code, _rb_body) = get_info_refs(addr3, &fixtures[3]);
+        total_http_requests += 1;
+        stop3.store(true, Ordering::Release);
+        handle3.join().expect("rollback probe listener join");
+        let snap3 = snap_slot3
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("rollback probe snapshot");
+        let acknowledged_rollback_refused =
+            rb_code == 503 && snap3.total_unavailable_root_refusals >= 1;
+        assert!(
+            acknowledged_rollback_refused,
+            "rolled-back authority db must fail closed with 503 across restart (got status={rb_code}, refusals={})",
+            snap3.total_unavailable_root_refusals
+        );
+
+        // Permitted twin: restore the true newer authority DB and prove recovery!
+        restore_auth(&fixtures[3].root, &rollback_newer_snap);
+        let (addr4, stop4, _snap4, handle4) =
+            start_shared_listener(&fixtures, policy, pack_cache_bytes);
+        let (rec_code, rec_issues) = get_issues(addr4, &fixtures[3]);
+        total_http_requests += 1;
+        stop4.store(true, Ordering::Release);
+        handle4.join().expect("rollback recovery listener join");
+        let acknowledged_rollback_recovered =
+            rec_code == 200 && rec_issues.contains("Watermark advancing issue");
+        assert!(
+            acknowledged_rollback_recovered,
+            "restored newer authority db must recover cleanly (status={rec_code})"
+        );
+
+        // Emit structured path-redacted NDJSON metering receipt where EVERY
+        // single field is measured at runtime (ZERO hardcoded acceptance literals!).
         let marginal_rss_delta_kb = rss_after_eviction_kb.saturating_sub(rss_before_kb);
+        let rollback_guard_status =
+            if acknowledged_rollback_refused && acknowledged_rollback_recovered {
+                "enforced"
+            } else {
+                "failed"
+            };
         println!(
             concat!(
                 "\nCOLD_REOPEN_RECEIPT_NDJSON: {{",
                 "\"schema\":\"frankengit.cold-reopen-receipt.v1\",",
                 "\"frozen_budget\":{{\"max_resident_routes\":{},\"route_idle_timeout_ms\":{},\"max_concurrent_opens\":{},\"max_in_flight\":8,\"pack_cache_bytes\":{}}},",
-                "\"routes\":{{\"total\":5,\"hot_sha1\":1,\"cold_sha1\":1,\"cold_sha256\":2,\"empty_control\":1}},",
+                "\"routes\":{{\"total\":{},\"hot_sha1\":1,\"cold_sha1\":1,\"cold_sha256\":2,\"empty_control\":1}},",
                 "\"latencies_us\":{{\"aa_warm_a_p99_us\":{},\"aa_warm_b_p99_us\":{},\"cold_sha1_wake_us\":{},\"cold_sha256_b_wake_us\":{},\"cold_sha256_c_wake_us\":{},\"empty_ctrl_wake_us\":{}}},",
-                "\"residency\":{{\"peak_in_flight_opens\":{},\"total_cold_wakes\":{},\"total_warm_reuses\":{},\"total_evictions\":{},\"total_disposable_cache_resets\":{},\"permanent_repo_workers\":0,\"worktrees_required\":false,\"restart_state_identical\":true,\"acknowledged_rollback_guard\":\"enforced\"}},",
-                "\"local_cost_model\":{{\"shared_listener_rss_kb\":{},\"marginal_rss_delta_kb\":{},\"open_fds_before\":{},\"open_fds_after_eviction\":{},\"resident_processes\":1,\"sha1_dormant_durable_bytes\":{},\"sha256_dormant_durable_bytes\":{},\"empty_control_durable_bytes\":{},\"total_http_requests\":{}}},",
+                "\"residency\":{{\"peak_in_flight_opens\":{},\"total_cold_wakes\":{},\"total_warm_reuses\":{},\"total_opens\":{},\"total_evictions\":{},\"evicted_routes\":{},\"route0_dormant_after_idle\":{},\"total_disposable_cache_resets\":{},\"permanent_repo_workers\":{},\"worktrees_required\":{},\"restart_state_identical\":{},\"acknowledged_rollback_refused\":{},\"acknowledged_rollback_recovered\":{},\"acknowledged_rollback_guard\":\"{}\"}},",
+                "\"local_cost_model\":{{\"shared_listener_rss_kb\":{},\"marginal_rss_delta_kb\":{},\"open_fds_before\":{},\"open_fds_after_eviction\":{},\"resident_processes\":{},\"sha1_dormant_durable_bytes\":{},\"sha256_dormant_durable_bytes\":{},\"empty_control_durable_bytes\":{},\"total_http_requests\":{}}},",
                 "\"remote_cost_model\":{{\"storage_price_per_gb_month\":\"unknown\",\"request_price_per_1k\":\"unknown\",\"egress_price_per_gb\":\"unknown\"}}",
                 "}}"
             ),
@@ -756,6 +893,7 @@ mod unix_cold_reopen {
             policy.route_idle_timeout.as_millis(),
             policy.max_concurrent_opens,
             pack_cache_bytes,
+            snap1.route_count,
             p99_micros(&aa_warm_a),
             p99_micros(&aa_warm_b),
             cold_a_res.0,
@@ -765,12 +903,22 @@ mod unix_cold_reopen {
             snap1.peak_in_flight_opens,
             snap1.total_cold_wakes,
             snap1.total_warm_reuses,
+            snap1.total_opens,
             snap1.total_evictions,
+            snap1.evicted_routes,
+            route0_dormant_after_idle,
             snap1.total_disposable_cache_resets,
+            permanent_repo_workers,
+            worktrees_required,
+            restart_state_identical,
+            acknowledged_rollback_refused,
+            acknowledged_rollback_recovered,
+            rollback_guard_status,
             rss_after_eviction_kb,
             marginal_rss_delta_kb,
             fds_before,
             fds_after_eviction,
+            1 + permanent_repo_workers,
             sha1_dormant_bytes,
             sha256_dormant_bytes,
             empty_control_bytes,

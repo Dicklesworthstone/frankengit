@@ -22,6 +22,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fgit_node::smart_http::server::CatalogResidencyPolicy;
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 
 use crate::publication_support::quote;
@@ -45,6 +46,7 @@ const USAGE: &str = "usage:
     [--poll-ms <10..5000>] [--startup-timeout-secs <1..300>]
     [--drain-timeout-secs <1..300>] [--reload-timeout-secs <1..300>]
     [--session-timeout-secs <1..3600>]
+    [--route-idle-timeout-secs <1..86400>] [--max-resident-routes <1..64>] [--max-concurrent-opens <1..16>]
     [--rlimit-memory-mib <64..1048576>] [--rlimit-nofile <64..1048576>] [--rlimit-nproc <8..1048576>]
   fg supervise rebuild --accounts-root <dir> --output-spec <file>
     [--default-isolation dedicated|shared] [--services <services>] [--max-in-flight <1..16>]
@@ -52,7 +54,9 @@ const USAGE: &str = "usage:
     --incarnation <hex> [--grant <sha256>:<principal_hex>:<scopes> ...]
 
 Placement is an operator routing hint and holds no repository authority (AGENTS.md §5.1).
-Account and repository names are immutable (frankengit-b5ph Option C).
+Per-repository idle eviction is opt-in and forwarded to every managed `fg serve-http` listener
+whenever any of `--route-idle-timeout-secs`, `--max-resident-routes`, or `--max-concurrent-opens`
+is specified. Account and repository names are immutable (frankengit-b5ph Option C).
 See docs/HOSTED_PLACEMENT_TOPOLOGY.md.";
 
 /// Structured NDJSON audit/telemetry record emitted on stderr for every supervisor event.
@@ -266,6 +270,9 @@ fn parse_run_config(args: &[String]) -> Result<SupervisorConfig, String> {
     let mut drain_timeout_secs: u64 = 30;
     let mut reload_timeout_secs: u64 = 15;
     let mut session_timeout_secs: Option<u64> = None;
+    let mut route_idle_timeout_secs: Option<u64> = None;
+    let mut max_resident_routes: Option<usize> = None;
+    let mut max_concurrent_opens: Option<usize> = None;
     let mut default_limits = OsResourceLimits::default();
 
     let mut idx = 0;
@@ -304,6 +311,32 @@ fn parse_run_config(args: &[String]) -> Result<SupervisorConfig, String> {
             "--session-timeout-secs" => {
                 session_timeout_secs = Some(parse_bounded_secs(flag, value, 1, 3600)?);
             }
+            "--route-idle-timeout-secs" => {
+                if route_idle_timeout_secs.is_some() {
+                    return Err("duplicate --route-idle-timeout-secs".into());
+                }
+                route_idle_timeout_secs = Some(parse_bounded_secs(flag, value, 1, 86_400)?);
+            }
+            "--max-resident-routes" => {
+                if max_resident_routes.is_some() {
+                    return Err("duplicate --max-resident-routes".into());
+                }
+                let parsed = parse_bounded_secs(flag, value, 1, MAX_ROUTES_PER_LISTENER as u64)?;
+                max_resident_routes = Some(
+                    usize::try_from(parsed)
+                        .map_err(|_| format!("--max-resident-routes out of range: {value:?}"))?,
+                );
+            }
+            "--max-concurrent-opens" => {
+                if max_concurrent_opens.is_some() {
+                    return Err("duplicate --max-concurrent-opens".into());
+                }
+                let parsed = parse_bounded_secs(flag, value, 1, u64::from(MAX_LISTENER_IN_FLIGHT))?;
+                max_concurrent_opens = Some(
+                    usize::try_from(parsed)
+                        .map_err(|_| format!("--max-concurrent-opens out of range: {value:?}"))?,
+                );
+            }
             "--rlimit-memory-mib" => {
                 let mib = parse_bounded_secs(flag, value, 64, 1_048_576)?;
                 default_limits.memory_bytes = Some(mib.saturating_mul(1024 * 1024));
@@ -332,6 +365,21 @@ fn parse_run_config(args: &[String]) -> Result<SupervisorConfig, String> {
     {
         return Err("--reconcile-file must be distinct from --stop-file".into());
     }
+    let residency = if route_idle_timeout_secs.is_some()
+        || max_resident_routes.is_some()
+        || max_concurrent_opens.is_some()
+    {
+        Some(
+            CatalogResidencyPolicy::try_new(
+                max_resident_routes.unwrap_or(16),
+                Duration::from_secs(route_idle_timeout_secs.unwrap_or(300)),
+                max_concurrent_opens.unwrap_or(4),
+            )
+            .map_err(str::to_owned)?,
+        )
+    } else {
+        None
+    };
     Ok(SupervisorConfig {
         fg_bin,
         spec_path: spec_path.ok_or("--spec is required")?,
@@ -346,6 +394,7 @@ fn parse_run_config(args: &[String]) -> Result<SupervisorConfig, String> {
         drain_timeout: Duration::from_secs(drain_timeout_secs),
         reload_timeout: Duration::from_secs(reload_timeout_secs),
         session_timeout_secs,
+        residency,
     })
 }
 

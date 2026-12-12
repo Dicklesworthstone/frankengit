@@ -21,6 +21,8 @@ use fgit_cli::http_catalog::{
 use fgit_node::smart_http::server::{
     CatalogReloadFailure, CatalogReloadRequest, CatalogResidencyControls, CatalogResidencyPolicy,
     HttpRepositoryRoute, HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES,
+    serve_http_catalog_bounded_with_reload, serve_http_catalog_bounded_with_residency,
+    serve_http_catalog_until_stopped_with_reload, serve_http_catalog_until_stopped_with_residency,
 };
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
@@ -610,72 +612,47 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
     {
         return Err("--reload-file must be distinct from --stop-file".into());
     }
-    let mut configurations = configurations.into_iter();
-    let first = configurations
-        .next()
-        .ok_or("HTTP repository table is empty")?;
-    let (anchor, first_route) = open_route(&records[0], first, options.services)?;
-    let serving: Result<GitDaemonServerReceipt, String> = (|| {
-        let mut routes = vec![first_route];
-        for (record, config) in records.iter().skip(1).zip(configurations) {
-            let (node, route) = open_route(record, config, options.services)?;
-            node.shutdown()
-                .map_err(|error| format!("route startup shutdown failed: {error}"))?;
-            routes.push(route);
-        }
-        HttpRepositoryRoute::validate_catalog(&routes).map_err(|error| error.to_string())?;
-        let control = stop.as_ref().map(crate::service_stop::StopControl::new);
-        let reload_control = crate::service_stop::ReloadControl::new(reload_file.as_ref());
-        if let Some(control) = &control
-            && control
-                .should_stop()
-                .map_err(|error| format!("cannot inspect HTTP stop control: {error}"))?
-        {
-            return Err("HTTP stop requested during catalog startup".into());
-        }
-        let listener = TcpListener::bind(options.listen)
-            .map_err(|error| format!("cannot bind HTTP listener: {error}"))?;
-        let address = listener.local_addr().map_err(|error| error.to_string())?;
-        let mut output = io::stdout().lock();
-        writeln!(output, "{{\"type\":\"smart_http_listening\",\"schema_version\":1,\"address\":\"{address}\",\"routing\":\"explicit-v1\",\"repositories\":{},\"credential_mode\":\"reloadable\",\"lifetime\":\"{}\"}}",
-            routes.len(), if control.is_some() { "continuous" } else { "bounded" })
-            .and_then(|()| output.flush()).map_err(|error| format!("cannot report HTTP readiness: {error}"))?;
-        drop(output);
-        let poll_reload = || match reload_control.take_reload_request() {
-            Ok(false) => CatalogReloadRequest::None,
-            Ok(true) => CatalogReloadRequest::Requested(prepare_reload_catalog(&options)),
-            Err(_) => {
-                CatalogReloadRequest::Requested(Err(CatalogReloadFailure::InvalidReloadControl))
-            }
-        };
-        if let Some(control) = control {
-            if let Some(policy) = options.residency {
-                anchor.serve_http_repositories_until_stopped_with_residency(
-                    &listener,
-                    options.limits.max_in_flight(),
-                    routes,
-                    &|| control.should_stop(),
-                    CatalogResidencyControls {
-                        policy,
-                        poll_reload: &poll_reload,
-                        on_drained: None,
-                    },
-                )
-            } else {
-                anchor.serve_http_repositories_until_stopped_with_reload(
-                    &listener,
-                    options.limits.max_in_flight(),
-                    routes,
-                    &|| control.should_stop(),
-                    &poll_reload,
-                )
-            }
-        } else if let Some(policy) = options.residency {
-            anchor.serve_http_repositories_bounded_with_residency(
+    // Validate every route sequentially (peak open concurrency == 1 <= any
+    // configured max_concurrent_opens) and shut down every startup OneNode --
+    // including route 0 -- before entering the listener loop so no anchor
+    // repository stays permanently resident when idle.
+    let mut routes = Vec::with_capacity(records.len());
+    for (record, config) in records.iter().zip(configurations) {
+        let (node, route) = open_route(record, config, options.services)?;
+        node.shutdown()
+            .map_err(|error| format!("route startup shutdown failed: {error}"))?;
+        routes.push(route);
+    }
+    HttpRepositoryRoute::validate_catalog(&routes).map_err(|error| error.to_string())?;
+    let control = stop.as_ref().map(crate::service_stop::StopControl::new);
+    let reload_control = crate::service_stop::ReloadControl::new(reload_file.as_ref());
+    if let Some(control) = &control
+        && control
+            .should_stop()
+            .map_err(|error| format!("cannot inspect HTTP stop control: {error}"))?
+    {
+        return Err("HTTP stop requested during catalog startup".into());
+    }
+    let listener = TcpListener::bind(options.listen)
+        .map_err(|error| format!("cannot bind HTTP listener: {error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let mut output = io::stdout().lock();
+    writeln!(output, "{{\"type\":\"smart_http_listening\",\"schema_version\":1,\"address\":\"{address}\",\"routing\":\"explicit-v1\",\"repositories\":{},\"credential_mode\":\"reloadable\",\"lifetime\":\"{}\"}}",
+        routes.len(), if control.is_some() { "continuous" } else { "bounded" })
+        .and_then(|()| output.flush()).map_err(|error| format!("cannot report HTTP readiness: {error}"))?;
+    drop(output);
+    let poll_reload = || match reload_control.take_reload_request() {
+        Ok(false) => CatalogReloadRequest::None,
+        Ok(true) => CatalogReloadRequest::Requested(prepare_reload_catalog(&options)),
+        Err(_) => CatalogReloadRequest::Requested(Err(CatalogReloadFailure::InvalidReloadControl)),
+    };
+    let receipt: GitDaemonServerReceipt = if let Some(control) = control {
+        if let Some(policy) = options.residency {
+            serve_http_catalog_until_stopped_with_residency(
                 &listener,
-                options.limits,
+                options.limits.max_in_flight(),
                 routes,
-                options.idle_timeout,
+                &|| control.should_stop(),
                 CatalogResidencyControls {
                     policy,
                     poll_reload: &poll_reload,
@@ -683,30 +660,36 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
                 },
             )
         } else {
-            anchor.serve_http_repositories_bounded_with_reload(
+            serve_http_catalog_until_stopped_with_reload(
                 &listener,
-                options.limits,
+                options.limits.max_in_flight(),
                 routes,
-                options.idle_timeout,
+                &|| control.should_stop(),
                 &poll_reload,
             )
         }
-        .map_err(|error| error.to_string())
-    })();
-    let receipt = match (serving, anchor.shutdown()) {
-        (Ok(receipt), Ok(())) => receipt,
-        (Err(error), Ok(())) => return Err(error),
-        (Ok(_), Err(error)) => {
-            return Err(format!(
-                "HTTP service drained but node shutdown failed: {error}"
-            ));
-        }
-        (Err(error), Err(cleanup)) => {
-            return Err(format!(
-                "HTTP service failed ({error}); node shutdown also failed ({cleanup})"
-            ));
-        }
-    };
+    } else if let Some(policy) = options.residency {
+        serve_http_catalog_bounded_with_residency(
+            &listener,
+            options.limits,
+            routes,
+            options.idle_timeout,
+            CatalogResidencyControls {
+                policy,
+                poll_reload: &poll_reload,
+                on_drained: None,
+            },
+        )
+    } else {
+        serve_http_catalog_bounded_with_reload(
+            &listener,
+            options.limits,
+            routes,
+            options.idle_timeout,
+            &poll_reload,
+        )
+    }
+    .map_err(|error| error.to_string())?;
     let mut output = io::stdout().lock();
     writeln!(output, "{{\"type\":\"smart_http_drained\",\"schema_version\":1,\"accepted\":{},\"completed_transports\":{},\"refused_transports\":{}}}",
         receipt.accepted_sessions(), receipt.completed_sessions(), receipt.refused_sessions())

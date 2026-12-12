@@ -574,3 +574,88 @@ fn fresh_eyes_regressions_shard_collision_pool_merge_whitespace_creds_and_symlin
         ));
     }
 }
+
+#[test]
+fn supervisor_run_config_parses_validates_and_renders_residency_flags() {
+    let base = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "--spec".to_owned(),
+            "/tmp/spec.txt".to_owned(),
+            "--state-dir".to_owned(),
+            "/tmp/state".to_owned(),
+            "--dispatch-file".to_owned(),
+            "/tmp/dispatch.json".to_owned(),
+            "--stop-file".to_owned(),
+            "/tmp/stop".to_owned(),
+            "--fg-bin".to_owned(),
+            "/usr/bin/true".to_owned(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args
+    };
+
+    // Opt-in default: omitted residency flags keep residency disabled.
+    let default_cfg = super::parse_run_config(&base(&[])).expect("default config parses");
+    assert_eq!(default_cfg.residency, None);
+
+    // Explicit bounded residency flags parse and forward exact serve-http flags.
+    let explicit_cfg = super::parse_run_config(&base(&[
+        "--route-idle-timeout-secs",
+        "12",
+        "--max-resident-routes",
+        "4",
+        "--max-concurrent-opens",
+        "2",
+    ]))
+    .expect("explicit residency config parses");
+    let policy = explicit_cfg.residency.expect("residency policy enabled");
+    assert_eq!(
+        policy.route_idle_timeout,
+        std::time::Duration::from_secs(12)
+    );
+    assert_eq!(policy.max_resident_routes, 4);
+    assert_eq!(policy.max_concurrent_opens, 2);
+    assert_eq!(
+        super::runtime::residency_cli_args(policy),
+        [
+            "--route-idle-timeout-secs",
+            "12",
+            "--max-resident-routes",
+            "4",
+            "--max-concurrent-opens",
+            "2",
+        ]
+    );
+
+    // Partial flag fills documented bounded defaults.
+    let partial_cfg = super::parse_run_config(&base(&["--route-idle-timeout-secs", "45"]))
+        .expect("partial residency flag parses");
+    let partial = partial_cfg.residency.expect("residency enabled");
+    assert_eq!(
+        partial.route_idle_timeout,
+        std::time::Duration::from_secs(45)
+    );
+    assert_eq!(partial.max_resident_routes, 16);
+    assert_eq!(partial.max_concurrent_opens, 4);
+
+    // Out-of-bounds and duplicate residency flags refuse cleanly.
+    for bad in [
+        &["--route-idle-timeout-secs", "0"][..],
+        &["--route-idle-timeout-secs", "86401"][..],
+        &["--max-resident-routes", "0"][..],
+        &["--max-resident-routes", "65"][..],
+        &["--max-concurrent-opens", "0"][..],
+        &["--max-concurrent-opens", "17"][..],
+        &[
+            "--route-idle-timeout-secs",
+            "10",
+            "--route-idle-timeout-secs",
+            "20",
+        ][..],
+    ] {
+        assert!(
+            super::parse_run_config(&base(bad)).is_err(),
+            "expected residency flag rejection for {bad:?}"
+        );
+    }
+}

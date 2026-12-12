@@ -413,7 +413,11 @@ pub(super) fn serve(
     let session = grant.session(idempotency_key);
 
     // 4. Lease a pooled OneNode and execute under the request deadline.
-    let Some(node) = ctx.profile.nodes.lease() else {
+    let Ok(node) = ctx
+        .profile
+        .nodes
+        .lease_with_cancel(&|| !ctx.deadline.expired())
+    else {
         return finish_error(
             writer,
             ctx.envelope.version,

@@ -137,7 +137,11 @@ fn prepare(
         .source_quota
         .evaluate(&principal)
         .map_err(|_| ApiError::new(Status::RateLimited, "rate_limited"))?;
-    let node = profile.nodes.lease().ok_or_else(ApiError::unavailable)?;
+    let node = profile
+        .nodes
+        .lease_with_cancel(&|| !deadline.expired())
+        .ok()
+        .ok_or_else(ApiError::unavailable)?;
     let result = execute(&node, &query, deadline, profile.maximum_response_bytes);
     match result {
         Ok(reply) => Ok((node, reply)),

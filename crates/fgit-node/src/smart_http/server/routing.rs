@@ -22,7 +22,7 @@ use super::{
 pub use crate::node_lanes::{
     CatalogResidencyPolicy, CatalogResidencySnapshot, NodeLaneRefusal, RouteResidencyStats,
 };
-use crate::node_lanes::{NodeLanes, OpenConcurrencyLimiter};
+use crate::node_lanes::{EvictionBatch, HeadWatermark, NodeLanes, OpenConcurrencyLimiter};
 use crate::{
     GitDaemonRepositoryPath, GitDaemonServerLimits, GitDaemonServerReceipt, NodeRefusal, OneNode,
     RepositoryResolutionInput, WriterWaitHistogram,
@@ -442,6 +442,64 @@ impl Profiles {
         max_in_flight: usize,
         residency: Option<CatalogResidencyPolicy>,
     ) -> Result<Self, NodeSmartHttpRefusal> {
+        Self::routed_with_residency_and_watermarks(
+            routes,
+            max_in_flight,
+            residency,
+            &BTreeMap::new(),
+        )
+    }
+
+    pub(super) fn extract_watermarks(
+        &self,
+    ) -> BTreeMap<(TenantId, RepositoryId, Option<RepositoryIncarnationId>), HeadWatermark> {
+        let mut out = BTreeMap::new();
+        match self {
+            Self::Single(profile) => {
+                if let Some(wm) = profile.nodes.current_watermark() {
+                    out.insert(
+                        (
+                            profile.config.tenant_id,
+                            profile.config.repository_id,
+                            profile
+                                .config
+                                .resolution_input
+                                .map(RepositoryResolutionInput::repository_incarnation_id),
+                        ),
+                        wm,
+                    );
+                }
+            }
+            Self::Routed { routes, .. } => {
+                for profile in routes.values() {
+                    if let Some(wm) = profile.nodes.current_watermark() {
+                        out.insert(
+                            (
+                                profile.config.tenant_id,
+                                profile.config.repository_id,
+                                profile
+                                    .config
+                                    .resolution_input
+                                    .map(RepositoryResolutionInput::repository_incarnation_id),
+                            ),
+                            wm,
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn routed_with_residency_and_watermarks(
+        routes: Vec<HttpRepositoryRoute>,
+        max_in_flight: usize,
+        residency: Option<CatalogResidencyPolicy>,
+        carried_watermarks: &BTreeMap<
+            (TenantId, RepositoryId, Option<RepositoryIncarnationId>),
+            HeadWatermark,
+        >,
+    ) -> Result<Self, NodeSmartHttpRefusal> {
         HttpRepositoryRoute::validate_catalog(&routes)?;
         let base_idle = idle_retention_per_route(max_in_flight, routes.len());
         let idle_capacity = if residency.is_some() {
@@ -468,6 +526,17 @@ impl Profiles {
                 idle_hint,
                 "routed Smart HTTP",
             ));
+            let wm_key = (
+                profile.config.tenant_id,
+                profile.config.repository_id,
+                profile
+                    .config
+                    .resolution_input
+                    .map(RepositoryResolutionInput::repository_incarnation_id),
+            );
+            if let Some(carried) = carried_watermarks.get(&wm_key) {
+                lanes.seed_acknowledged_head(carried.generation, carried.head_id);
+            }
             if let Some((generation, head_id)) = route.initial_head {
                 lanes.seed_acknowledged_head(generation, head_id);
             }
@@ -491,26 +560,30 @@ impl Profiles {
         })
     }
 
-    /// Evicts idle routes past `route_idle_timeout` and trims excess idle
-    /// routes in least-recently-used order down to `max_resident_routes`.
-    pub(super) fn evict_idle_routes(&self) -> usize {
+    /// Extracts idle routes past `route_idle_timeout` and trims excess idle
+    /// routes in least-recently-used order down to `max_resident_routes`
+    /// without running synchronous `OneNode::shutdown` on the accept thread.
+    pub(super) fn begin_evict_idle_routes(&self) -> Vec<EvictionBatch> {
         let Self::Routed {
             routes,
             residency: Some(policy),
             ..
         } = self
         else {
-            return 0;
+            return Vec::new();
         };
-        let mut evicted = 0_usize;
+        let mut batches = Vec::new();
         for profile in routes.values() {
-            evicted = evicted.saturating_add(
-                profile
-                    .nodes
-                    .evict_idle_older_than(policy.route_idle_timeout),
-            );
-            if let Some(id_lanes) = &profile.identity_nodes {
-                let _ = id_lanes.evict_idle_older_than(policy.route_idle_timeout);
+            if let Some(batch) = profile
+                .nodes
+                .begin_evict_idle_older_than(policy.route_idle_timeout)
+            {
+                batches.push(batch);
+            }
+            if let Some(id_lanes) = &profile.identity_nodes
+                && let Some(batch) = id_lanes.begin_evict_idle_older_than(policy.route_idle_timeout)
+            {
+                batches.push(batch);
             }
         }
         // Enforce global `max_resident_routes` cap across resident routes (LRU
@@ -530,14 +603,17 @@ impl Profiles {
             resident_idle.sort_by(|(t1, p1, _), (t2, p2, _)| t1.cmp(t2).then_with(|| p1.cmp(p2)));
             let excess = resident_idle.len() - idle_budget;
             for (_, _, profile) in resident_idle.into_iter().take(excess) {
-                evicted =
-                    evicted.saturating_add(profile.nodes.evict_idle_older_than(Duration::ZERO));
-                if let Some(id_lanes) = &profile.identity_nodes {
-                    let _ = id_lanes.evict_idle_older_than(Duration::ZERO);
+                if let Some(batch) = profile.nodes.begin_evict_idle_older_than(Duration::ZERO) {
+                    batches.push(batch);
+                }
+                if let Some(id_lanes) = &profile.identity_nodes
+                    && let Some(batch) = id_lanes.begin_evict_idle_older_than(Duration::ZERO)
+                {
+                    batches.push(batch);
                 }
             }
         }
-        evicted
+        batches
     }
 
     /// Captures point-in-time aggregate and per-route residency metrics.
@@ -558,7 +634,9 @@ impl Profiles {
                     total_cold_wakes: stats.cold_wakes,
                     total_warm_reuses: stats.warm_reuses,
                     total_coalesced_waiters: stats.coalesced_waiters,
+                    total_opens: stats.total_opens,
                     total_evictions: stats.evictions,
+                    evicted_routes: usize::from(stats.evictions > 0),
                     total_disposable_cache_resets: stats.disposable_cache_resets,
                     total_cancelled_opens: stats.cancelled_opens,
                     total_stale_routing_refusals: stats.stale_routing_refusals,
@@ -580,7 +658,9 @@ impl Profiles {
                 let mut total_cold_wakes = 0_u64;
                 let mut total_warm_reuses = 0_u64;
                 let mut total_coalesced_waiters = 0_u64;
+                let mut total_opens = 0_u64;
                 let mut total_evictions = 0_u64;
+                let mut evicted_routes = 0_usize;
                 let mut total_disposable_cache_resets = 0_u64;
                 let mut total_cancelled_opens = 0_u64;
                 let mut total_stale_routing_refusals = 0_u64;
@@ -597,10 +677,14 @@ impl Profiles {
                     if stats.active_leases > 0 {
                         active_routes += 1;
                     }
+                    if stats.evictions > 0 {
+                        evicted_routes += 1;
+                    }
                     total_cold_wakes = total_cold_wakes.saturating_add(stats.cold_wakes);
                     total_warm_reuses = total_warm_reuses.saturating_add(stats.warm_reuses);
                     total_coalesced_waiters =
                         total_coalesced_waiters.saturating_add(stats.coalesced_waiters);
+                    total_opens = total_opens.saturating_add(stats.total_opens);
                     total_evictions = total_evictions.saturating_add(stats.evictions);
                     total_disposable_cache_resets =
                         total_disposable_cache_resets.saturating_add(stats.disposable_cache_resets);
@@ -625,7 +709,9 @@ impl Profiles {
                     total_cold_wakes,
                     total_warm_reuses,
                     total_coalesced_waiters,
+                    total_opens,
                     total_evictions,
+                    evicted_routes,
                     total_disposable_cache_resets,
                     total_cancelled_opens,
                     total_stale_routing_refusals,
@@ -971,6 +1057,148 @@ impl OneNode {
             },
         )
     }
+}
+
+fn serve_catalog_on_standalone_runtime(
+    listener: &TcpListener,
+    max_in_flight: usize,
+    profiles: Profiles,
+    acceptance: lifetime::Acceptance<'_>,
+    controllers: Controllers<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let first_cfg = &profiles.first().config;
+    let runtime = fgit_runtime::RuntimeProfile::production(first_cfg.worker_threads.max(1))
+        .with_budgets(first_cfg.runtime_budgets)
+        .build()
+        .map_err(|error| {
+            super::io_error(
+                "open Smart HTTP catalog runtime",
+                std::io::Error::other(error.to_string()),
+            )
+        })?;
+    let serving = super::serve_smart_http_profiles_on_runtime(
+        &runtime,
+        None,
+        listener,
+        max_in_flight,
+        profiles,
+        acceptance,
+        controllers,
+    );
+    let joined = runtime.join_root(crate::SHUTDOWN_TIMEOUT);
+    match (serving, joined) {
+        (Ok(receipt), true) => Ok(receipt),
+        (Err(error), true) => Err(error),
+        (Ok(_), false) => Err(super::io_error(
+            "drain Smart HTTP catalog runtime",
+            std::io::Error::other("catalog runtime failed to quiesce cleanly"),
+        )),
+        (Err(error), false) => Err(super::io_error(
+            "drain Smart HTTP catalog runtime after service failure",
+            std::io::Error::other(format!("{error}; catalog runtime did not quiesce")),
+        )),
+    }
+}
+
+/// Serve a validated multi-repository HTTP catalog with bounded residency and
+/// ZERO permanently resident anchor `OneNode` — every route, including route 0,
+/// starts `Dormant`, wakes on demand, and evicts back to `Dormant`.
+pub fn serve_http_catalog_bounded_with_residency(
+    listener: &TcpListener,
+    limits: GitDaemonServerLimits,
+    routes: Vec<HttpRepositoryRoute>,
+    idle_timeout: Duration,
+    controls: CatalogResidencyControls<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles =
+        Profiles::routed_with_residency(routes, limits.max_in_flight(), Some(controls.policy))?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        limits.max_in_flight(),
+        profiles,
+        lifetime::Acceptance::Bounded {
+            max_sessions: limits.max_sessions(),
+            idle_timeout,
+        },
+        Controllers {
+            reload: Some(controls.poll_reload),
+            residency: Some(controls.policy),
+            on_residency_drained: controls.on_drained,
+            ..Controllers::default()
+        },
+    )
+}
+
+/// Serve a validated multi-repository HTTP catalog until stop with bounded
+/// residency and ZERO permanently resident anchor `OneNode` — every route,
+/// including route 0, starts `Dormant`, wakes on demand, and evicts cleanly.
+pub fn serve_http_catalog_until_stopped_with_residency(
+    listener: &TcpListener,
+    max_in_flight: usize,
+    routes: Vec<HttpRepositoryRoute>,
+    should_stop: &dyn Fn() -> std::io::Result<bool>,
+    controls: CatalogResidencyControls<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles = Profiles::routed_with_residency(routes, max_in_flight, Some(controls.policy))?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        max_in_flight,
+        profiles,
+        lifetime::Acceptance::UntilStopped(should_stop),
+        Controllers {
+            reload: Some(controls.poll_reload),
+            residency: Some(controls.policy),
+            on_residency_drained: controls.on_drained,
+            ..Controllers::default()
+        },
+    )
+}
+
+/// Serve a validated multi-repository HTTP catalog on a bounded loopback
+/// listener with live reload and zero permanently resident anchor `OneNode`.
+pub fn serve_http_catalog_bounded_with_reload(
+    listener: &TcpListener,
+    limits: GitDaemonServerLimits,
+    routes: Vec<HttpRepositoryRoute>,
+    idle_timeout: Duration,
+    poll_reload: &dyn Fn() -> CatalogReloadRequest,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles = Profiles::routed(routes, limits.max_in_flight())?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        limits.max_in_flight(),
+        profiles,
+        lifetime::Acceptance::Bounded {
+            max_sessions: limits.max_sessions(),
+            idle_timeout,
+        },
+        Controllers {
+            reload: Some(poll_reload),
+            ..Controllers::default()
+        },
+    )
+}
+
+/// Serve a validated multi-repository HTTP catalog until stop with live reload
+/// and zero permanently resident anchor `OneNode`.
+pub fn serve_http_catalog_until_stopped_with_reload(
+    listener: &TcpListener,
+    max_in_flight: usize,
+    routes: Vec<HttpRepositoryRoute>,
+    should_stop: &dyn Fn() -> std::io::Result<bool>,
+    poll_reload: &dyn Fn() -> CatalogReloadRequest,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let profiles = Profiles::routed(routes, max_in_flight)?;
+    serve_catalog_on_standalone_runtime(
+        listener,
+        max_in_flight,
+        profiles,
+        lifetime::Acceptance::UntilStopped(should_stop),
+        Controllers {
+            reload: Some(poll_reload),
+            ..Controllers::default()
+        },
+    )
 }
 
 #[cfg(test)]
