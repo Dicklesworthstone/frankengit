@@ -655,18 +655,12 @@ impl VisibleUploadPack {
                 .objects
                 .get(&id)
                 .ok_or(PackWriteError::MissingCanonicalObject(id))?;
-            let maximum_object_bytes = if object.kind == ObjectType::Blob {
-                limits.max_object_bytes
-            } else {
-                buffered_object_bytes
-            };
-            if object.size > maximum_object_bytes {
-                return Err(PackWriteError::from(PackError::ObjectSizeLimit {
-                    actual: object.size,
-                    limit: maximum_object_bytes,
-                })
-                .into());
-            }
+            NodePackMaterializationRefusal::check_selected_size(
+                object.kind,
+                object.size,
+                limits.max_object_bytes,
+                buffered_object_bytes,
+            )?;
             expanded_bytes = expanded_bytes.checked_add(object.size).ok_or_else(|| {
                 PackWriteError::from(PackError::IntegerOverflow {
                     context: "selected upload expanded bytes",
@@ -1326,7 +1320,7 @@ impl VisibilitySource for VerifiedFabricPackSource<'_> {
     }
     fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
         self.read_object(&id)
-            .map_err(NodePackMaterializationRefusal::from)
+            .map_err(NodePackMaterializationRefusal::buffered_read_refusal)
     }
     fn load_header(
         &self,
@@ -1407,7 +1401,10 @@ impl VisibilitySource for CeiledFabricSource<'_, '_> {
     }
 
     fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
-        let object = self.inner.read_object_within(&id, self.ceiling)?;
+        let object = self
+            .inner
+            .read_object_within(&id, self.ceiling)
+            .map_err(NodePackMaterializationRefusal::buffered_read_refusal)?;
         if let Some(ceiling) = self.ceiling {
             let bodies = &ceiling.visibility.bodies;
             bodies.set(bodies.get().saturating_add(1));

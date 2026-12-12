@@ -1370,6 +1370,14 @@ pub enum NodePackMaterializationRefusal {
         /// Stable operation name for machine- and human-readable evidence.
         operation: &'static str,
     },
+    /// A buffered object exceeded the read or parser bound. Only a selected
+    /// blob has a streaming path outside this bound.
+    BufferedObjectLimit {
+        /// Exact bytes reported by the bounded read or selection.
+        actual: usize,
+        /// Maximum bytes permitted for that operation.
+        limit: usize,
+    },
     /// The bounded deterministic pack planner or writer refused the closure.
     Pack(Box<PackWriteError>),
 }
@@ -1415,6 +1423,42 @@ impl Display for RefusalFor<'_> {
 }
 
 impl NodePackMaterializationRefusal {
+    /// Selection knows the kind before any body allocation. Preserve which
+    /// bound failed even when both limits have the same numeric value.
+    fn check_selected_size(
+        kind: ObjectType,
+        actual: usize,
+        blob_limit: usize,
+        buffered_limit: usize,
+    ) -> Result<(), Self> {
+        if kind == ObjectType::Blob {
+            if actual > blob_limit {
+                return Err(PackWriteError::from(PackError::ObjectSizeLimit {
+                    actual,
+                    limit: blob_limit,
+                })
+                .into());
+            }
+        } else if actual > buffered_limit {
+            return Err(Self::BufferedObjectLimit {
+                actual,
+                limit: buffered_limit,
+            });
+        }
+        Ok(())
+    }
+
+    // Disclosure may hit the bounded body reader before selection, including
+    // on an untyped ref root. Never infer an object kind from a byte count.
+    fn buffered_read_refusal(error: PackWriteError) -> Self {
+        match error {
+            PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit }) => {
+                Self::BufferedObjectLimit { actual, limit }
+            }
+            other => other.into(),
+        }
+    }
+
     /// The refusal text for `command`. It differs from [`Display`] only for a
     /// pack over its envelope, an object over the per-object limit, or a delta
     /// window over its bound: those name the command's own limit and flag, so
@@ -1453,6 +1497,13 @@ impl NodePackMaterializationRefusal {
                 formatter,
                 "{operation} exhausted {} runtime budget ({dimension})",
                 class.code()
+            ),
+            Self::BufferedObjectLimit { actual, limit } => write!(
+                formatter,
+                "an object of {} is over {} buffered object limit ({}); only blobs support streaming",
+                envelope_size(*actual),
+                command.owner(),
+                envelope_size(*limit)
             ),
             // The selected-pack envelope bounds both the planned object bytes and
             // the emitted pack, and an operator sets it. Since the disclosure
@@ -1507,7 +1558,8 @@ impl NodePackMaterializationRefusal {
                 error.as_ref(),
                 PackWriteError::Pack(PackError::DeadlineExceeded)
             ),
-            Self::UnsupportedFetch(_)
+            Self::BufferedObjectLimit { .. }
+            | Self::UnsupportedFetch(_)
             | Self::DisclosureGraph(_)
             | Self::Admission(_)
             | Self::RequestedWantOutsideClosure(_)
@@ -1546,7 +1598,8 @@ impl Error for NodePackMaterializationRefusal {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Admission(error) => Some(error.as_ref()),
-            Self::UnsupportedFetch(_)
+            Self::BufferedObjectLimit { .. }
+            | Self::UnsupportedFetch(_)
             | Self::DisclosureGraph(_)
             | Self::RequestedWantOutsideClosure(_)
             | Self::RequestedWantObjectFormatMismatch { .. }
@@ -12303,7 +12356,7 @@ impl OneNode {
         let (keys, held, expanded_bytes) = disclosure.prepare_selection(
             request,
             &limits,
-            maximum_object_bytes,
+            source.buffered_object_limit(),
             &mut load_pattern,
             live,
         )?;
@@ -12730,9 +12783,15 @@ impl OneNode {
             let object_type = match known {
                 Some(kind) => kind,
                 None => {
-                    let (kind, size) = source
-                        .read_object_header_within(id, limits.max_object_bytes)
-                        .map_err(NodePackMaterializationRefusal::from)?;
+                    // As in discovery, read only the bounded envelope. Apply
+                    // the payload bound with the declared kind still in hand.
+                    let (kind, size) = source.read_object_header_within(id, usize::MAX)?;
+                    NodePackMaterializationRefusal::check_selected_size(
+                        kind,
+                        size,
+                        limits.max_object_bytes,
+                        source.buffered_object_limit(),
+                    )?;
                     planned_object_bytes = planned_object_bytes.saturating_add(size);
                     kind
                 }
@@ -12741,7 +12800,7 @@ impl OneNode {
             if collect_export_path_hints && !over_envelope && object_type == ObjectType::Tree {
                 let (actual_type, body) = source
                     .read_object_within(id, ceiling.as_ref())
-                    .map_err(NodePackMaterializationRefusal::from)?;
+                    .map_err(NodePackMaterializationRefusal::buffered_read_refusal)?;
                 if actual_type == ObjectType::Tree {
                     let entries = parse_tree(
                         &body,

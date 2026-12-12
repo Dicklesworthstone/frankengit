@@ -55,6 +55,12 @@ built in memory.
 malformed, duplicate, missing or overflowing values before opening the node.
 The selected byte count must also fit the finite compression-work envelope.
 
+Trees, commits and tags still require a buffered read. When serving or
+exporting reports a buffered object limit, the message gives the observed
+size and the applicable bound. Raising the blob allowance cannot raise the
+32 MiB buffer ceiling. A selected blob over its own limit retains the
+command-specific flag in its diagnostic.
+
 Embedded callers use `NodeConfig::with_selected_pack_blob_limit(maximum_blob_bytes)`,
 for example `.with_selected_pack_blob_limit(96 * 1024 * 1024)`. This separate policy
 also admits the corresponding stored file plus bounded envelope/framing bytes,

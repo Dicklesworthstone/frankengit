@@ -6,12 +6,14 @@
 use crate::{GitDaemonTransportRefusal, NodePackMaterializationRefusal};
 use fgit_pack::{PackError, PackWriteError};
 
-/// Whether an operator-configured serving bound refused the request: the
-/// pack envelope, its output cap, the delta window or the per-object limit.
-/// Retrying cannot succeed until the operator raises it, so Smart HTTP gives
-/// this cause in place of its generic retry advice (frankengit-ryqh).
+/// Whether a serving bound refused the request. Retrying the same selection
+/// cannot clear it. A fixed buffered limit also replaces generic HTTP retry
+/// advice, even though there is no flag to raise it.
 pub(super) fn is_configured_bound(refusal: &NodePackMaterializationRefusal) -> bool {
     matches!(
+        refusal,
+        NodePackMaterializationRefusal::BufferedObjectLimit { .. }
+    ) || matches!(
         refusal,
         NodePackMaterializationRefusal::Pack(error)
             if matches!(

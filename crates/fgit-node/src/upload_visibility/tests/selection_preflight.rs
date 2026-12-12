@@ -616,6 +616,65 @@ fn selected_work_follows_have_subtraction_filters_shallow_and_explicit_lazy_want
 }
 
 #[test]
+fn disclosure_and_authority_export_keep_the_buffered_limit_separate_from_blobs() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch: _scratch,
+            mut node,
+            ..
+        } = fixture_with_configuration(format, b"small blob".to_vec(), |config| {
+            config.with_selected_pack_blob_limit(128 * 1024 * 1024)
+        });
+        // Keep the real stored files and stream allowance. Reduce only the
+        // in-process reader bound so the first metadata body exceeds it.
+        let original = node.max_object_bytes;
+        node.max_object_bytes = 1;
+        let context = node.request_context();
+        let materialized = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&context))
+            .unwrap();
+        let discover = |node: &OneNode| {
+            let deadline = GitDaemonSessionDeadline::new(
+                GitDaemonSessionTimeout::DEFAULT,
+                GitDaemonSessionWorkScaling::FLAT,
+            );
+            node.prepare_visible_upload_pack(
+                &context,
+                &materialized,
+                &WireLimits::default(),
+                &deadline,
+            )
+            .map(|_| ())
+        };
+        let Err(crate::NodeGitDaemonServeRefusal::Pack(served)) = discover(&node) else {
+            panic!("discovery must refuse the buffered commit")
+        };
+        let Err(exported) = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload())
+        else {
+            panic!("export must refuse oversized metadata before emitting a pack")
+        };
+        for refusal in [served.as_ref(), &exported] {
+            let NodePackMaterializationRefusal::BufferedObjectLimit { actual, limit } = refusal
+            else {
+                panic!("unexpected metadata refusal {refusal:?}");
+            };
+            assert_eq!(*limit, 1);
+            assert!(*actual > *limit);
+            assert!(!refusal.to_string().contains("--pack-max-blob-mib"));
+        }
+        node.max_object_bytes = original;
+        discover(&node).unwrap();
+        node.runtime()
+            .block_on(node.authority_selected_pack_payload())
+            .unwrap();
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn preflight_allows_streamed_blob_metadata_above_the_buffered_body_cap() {
     let Fixture {
         scratch: _scratch,
@@ -673,9 +732,8 @@ fn preflight_allows_streamed_blob_metadata_above_the_buffered_body_cap() {
         .size = large;
     assert!(
         matches!(scope.prepare_selection(&fetch(public), &limits, 32 * 1024 * 1024, &mut |_, _| panic!("ordinary filters never read a pattern blob"), &mut || true),
-            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(error.as_ref(),
-                PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit })
-                    if *actual == large && *limit == 32 * 1024 * 1024)
+            Err(NodePackMaterializationRefusal::BufferedObjectLimit { actual, limit })
+                if actual == large && limit == 32 * 1024 * 1024
         )
     );
     node.shutdown().unwrap();

@@ -13,6 +13,48 @@ use fgit_wire::{
 use std::io::{self, Cursor, Read, Write};
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn selected_objects_report_the_limit_that_applies_to_their_kind() {
+    use crate::{ObjectType, PackEnvelopeCommand};
+    let buffered = 32 * 1024 * 1024;
+    let expanded = 128 * 1024 * 1024;
+    let check = |kind, size, maximum| {
+        NodePackMaterializationRefusal::check_selected_size(kind, size, maximum, buffered)
+    };
+    let size = buffered + 1;
+    check(ObjectType::Blob, size, expanded).unwrap();
+    let blob = check(ObjectType::Blob, size, buffered).unwrap_err();
+    assert_eq!(
+        blob.to_string(),
+        "an object of 33554433 bytes is over this server's per-object limit (32 MiB); the operator can raise the blob limit with fg serve --pack-max-blob-mib"
+    );
+    assert_eq!(
+        blob.display_for(PackEnvelopeCommand::Export).to_string(),
+        "an object of 33554433 bytes is over this export's per-object limit (32 MiB); the operator can raise the blob limit with fg export ... --pack-max-blob-mib <MiB>"
+    );
+    for kind in [ObjectType::Tree, ObjectType::Commit, ObjectType::Tag] {
+        check(kind, buffered, expanded).unwrap();
+        let failure = check(kind, size, expanded).unwrap_err();
+        assert!(matches!(
+            failure,
+            NodePackMaterializationRefusal::BufferedObjectLimit {
+                actual: 33_554_433,
+                limit: 33_554_432
+            }
+        ));
+        assert!(!failure.ended_at_deadline());
+        for command in [PackEnvelopeCommand::Serve, PackEnvelopeCommand::Export] {
+            let text = failure.display_for(command).to_string();
+            assert!(
+                text.contains("33554433 bytes") && text.contains("buffered object limit (32 MiB)")
+            );
+            assert!(!text.contains("--pack-max-blob-mib"));
+        }
+        let packet = pack_line(&failure).unwrap();
+        assert_eq!(packet, format!("ERR {failure}\n").as_bytes());
+    }
+}
+
 struct Repository(Vec<AdvertisedRef>);
 impl UploadPackRepository for Repository {
     fn object_format(&self) -> GitObjectFormat {
