@@ -40,8 +40,9 @@ mod workflow;
 pub use source::{source_agent_context_json, source_index_json, source_retrieval_json};
 mod routing;
 pub use routing::{
-    CatalogReloadDiff, CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute,
-    HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES, diff_catalog_routes,
+    CatalogReloadDiff, CatalogReloadFailure, CatalogReloadRequest, CatalogResidencyControls,
+    CatalogResidencyPolicy, CatalogResidencySnapshot, HttpRepositoryRoute, HttpRepositoryServices,
+    MAX_HTTP_REPOSITORY_ROUTES, NodeLaneRefusal, RouteResidencyStats, diff_catalog_routes,
     idle_retention_per_route,
 };
 mod stock_receive;
@@ -108,6 +109,8 @@ struct Controllers<'a> {
     maintenance: Option<crate::index_maintenance::MaintenanceGroup>,
     on_ready: Option<&'a dyn Fn() -> io::Result<()>>,
     reload: Option<&'a dyn Fn() -> routing::CatalogReloadRequest>,
+    residency: Option<routing::CatalogResidencyPolicy>,
+    on_residency_drained: Option<&'a dyn Fn(&routing::CatalogResidencySnapshot)>,
     #[cfg(target_os = "linux")]
     workflow: Option<crate::workflow_watch::WorkflowWatchConfig>,
     #[cfg(target_os = "linux")]
@@ -927,8 +930,15 @@ impl OneNode {
         if failure.is_none() && !startup_stopped {
             warmup.activate(&self.runtime);
         }
+        let mut last_eviction_sweep = Instant::now();
         while failure.is_none() && !startup_stopped {
             warmup.poll(&self.runtime);
+            if controllers.residency.is_some()
+                && last_eviction_sweep.elapsed() >= Duration::from_millis(25)
+            {
+                let _ = profiles.evict_idle_routes();
+                last_eviction_sweep = Instant::now();
+            }
             let mut index = 0;
             while index < pending.len() {
                 if pending[index].finished.load(Ordering::Acquire) {
@@ -1017,7 +1027,11 @@ impl OneNode {
                             }
                             Ok(true) => {}
                         }
-                        match routing::Profiles::routed(new_routes, max_in_flight) {
+                        match routing::Profiles::routed_with_residency(
+                            new_routes,
+                            max_in_flight,
+                            controllers.residency,
+                        ) {
                             Ok(new_profiles_val) => {
                                 new_profiles_val.attach_wait_histogram(
                                     metrics_registry.writer_wait_histogram(),
@@ -1201,6 +1215,15 @@ impl OneNode {
                 });
             }
         }
+        if controllers.residency.is_some() || controllers.on_residency_drained.is_some() {
+            let residency_snapshot = profiles.residency_snapshot();
+            if let Some(observer) = controllers.on_residency_drained {
+                observer(&residency_snapshot);
+            }
+            if controllers.residency.is_some() {
+                emit_smart_http_residency(&residency_snapshot);
+            }
+        }
         if let Err(error) = profiles.close() {
             log_cleanup(&error);
             failure.get_or_insert_with(|| {
@@ -1262,6 +1285,25 @@ fn emit_catalog_reloaded(
     eprintln!(
         "{{\"type\":\"catalog_reloaded\",\"schema_version\":1,\"reload_generation\":{reload_generation},\"routes_before\":{},\"routes_after\":{},\"routes\":{},\"added\":{},\"removed\":{},\"in_flight\":{in_flight},\"elapsed_ms\":{elapsed_ms}}}",
         diff.routes_before, diff.routes_after, diff.routes_after, diff.added, diff.removed,
+    );
+}
+
+fn emit_smart_http_residency(snap: &routing::CatalogResidencySnapshot) {
+    eprintln!(
+        "{{\"type\":\"smart_http_residency\",\"schema_version\":1,\"routes\":{},\"resident_routes\":{},\"dormant_routes\":{},\"peak_in_flight_opens\":{},\"cold_wakes\":{},\"warm_reuses\":{},\"coalesced_waiters\":{},\"evictions\":{},\"disposable_cache_resets\":{},\"cancelled_opens\":{},\"stale_routing_refusals\":{},\"unavailable_root_refusals\":{},\"racing_close_reclaims\":{}}}",
+        snap.route_count,
+        snap.resident_routes,
+        snap.dormant_routes,
+        snap.peak_in_flight_opens,
+        snap.total_cold_wakes,
+        snap.total_warm_reuses,
+        snap.total_coalesced_waiters,
+        snap.total_evictions,
+        snap.total_disposable_cache_resets,
+        snap.total_cancelled_opens,
+        snap.total_stale_routing_refusals,
+        snap.total_unavailable_root_refusals,
+        snap.total_racing_close_reclaims,
     );
 }
 
@@ -2488,7 +2530,13 @@ fn serve_connection_with_routes_and_metrics(
         if body_not_allowed && !initial.is_empty() {
             return Err(Status::BadRequest);
         }
-        let node = profile.nodes.lease().ok_or(Status::Unavailable)?;
+        let node = profile
+            .nodes
+            .lease_with_cancel(&|| !admission_deadline.expired())
+            .map_err(|error| {
+                eprintln!("Smart HTTP refused repository lease: {error}");
+                Status::Unavailable
+            })?;
         let result = (|| -> Result<(), Status> {
             if envelope.expect_continue {
                 // No interim success before credentials, scopes, incarnation,

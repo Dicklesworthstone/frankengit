@@ -19,8 +19,8 @@ use fgit_cli::http_catalog::{
     validate_absolute_catalog_path as absolute_path,
 };
 use fgit_node::smart_http::server::{
-    CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute, HttpRepositoryServices,
-    MAX_HTTP_REPOSITORY_ROUTES,
+    CatalogReloadFailure, CatalogReloadRequest, CatalogResidencyControls, CatalogResidencyPolicy,
+    HttpRepositoryRoute, HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES,
 };
 use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
@@ -38,6 +38,7 @@ pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-truste
   [--session-secs-per-mib <n>] [--session-max-extension-secs <n>]
   [--processing-timeout-secs <1..3600>] [--continuous --stop-file <absent-path>]
   [--reload-file <absent-path>]
+  [--route-idle-timeout-secs <1..86400>] [--max-resident-routes <1..64>] [--max-concurrent-opens <1..16>]
   [--receive-max-input-mib <1..1024>] [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>]
   [--pack-max-expanded-mib <1..65536>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
@@ -69,6 +70,7 @@ struct Options<'a> {
     idle_timeout: Duration,
     stop: Option<PathBuf>,
     reload: Option<PathBuf>,
+    residency: Option<CatalogResidencyPolicy>,
     trusted_proxy: Option<fgit_node::HttpTrustedProxyProfile>,
     flags: BTreeMap<&'a str, &'a str>,
 }
@@ -178,6 +180,9 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--identity-object-format"
                     | "--stop-file"
                     | "--reload-file"
+                    | "--route-idle-timeout-secs"
+                    | "--max-resident-routes"
+                    | "--max-concurrent-opens"
             )
         {
             return Err(format!(
@@ -237,6 +242,27 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     )
     .map_err(|error| error.to_string())?;
     let idle_timeout = Duration::from_secs(number(&flags, "--idle-timeout-secs", 300, 86400)?);
+    let residency = if flags.contains_key("--route-idle-timeout-secs")
+        || flags.contains_key("--max-resident-routes")
+        || flags.contains_key("--max-concurrent-opens")
+    {
+        let max_resident = number(
+            &flags,
+            "--max-resident-routes",
+            4,
+            MAX_HTTP_REPOSITORY_ROUTES as u64,
+        )? as usize;
+        let route_idle =
+            Duration::from_secs(number(&flags, "--route-idle-timeout-secs", 300, 86400)?);
+        let default_opens = u64::try_from(limits.max_in_flight().min(4).max(1)).unwrap_or(1);
+        let max_opens = number(&flags, "--max-concurrent-opens", default_opens, 16)? as usize;
+        Some(
+            CatalogResidencyPolicy::try_new(max_resident, route_idle, max_opens)
+                .map_err(str::to_owned)?,
+        )
+    } else {
+        None
+    };
     Ok(Options {
         listen,
         table,
@@ -251,6 +277,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         idle_timeout,
         stop,
         reload,
+        residency,
         trusted_proxy,
         flags,
     })
@@ -622,12 +649,38 @@ pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
             }
         };
         if let Some(control) = control {
-            anchor.serve_http_repositories_until_stopped_with_reload(
+            if let Some(policy) = options.residency {
+                anchor.serve_http_repositories_until_stopped_with_residency(
+                    &listener,
+                    options.limits.max_in_flight(),
+                    routes,
+                    &|| control.should_stop(),
+                    CatalogResidencyControls {
+                        policy,
+                        poll_reload: &poll_reload,
+                        on_drained: None,
+                    },
+                )
+            } else {
+                anchor.serve_http_repositories_until_stopped_with_reload(
+                    &listener,
+                    options.limits.max_in_flight(),
+                    routes,
+                    &|| control.should_stop(),
+                    &poll_reload,
+                )
+            }
+        } else if let Some(policy) = options.residency {
+            anchor.serve_http_repositories_bounded_with_residency(
                 &listener,
-                options.limits.max_in_flight(),
+                options.limits,
                 routes,
-                &|| control.should_stop(),
-                &poll_reload,
+                options.idle_timeout,
+                CatalogResidencyControls {
+                    policy,
+                    poll_reload: &poll_reload,
+                    on_drained: None,
+                },
             )
         } else {
             anchor.serve_http_repositories_bounded_with_reload(

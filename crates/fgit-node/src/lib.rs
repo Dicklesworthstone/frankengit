@@ -102,6 +102,9 @@ pub use fgit_resource::{
     JointBudgetSnapshot, ServiceClass,
 };
 pub use joint_budget::ScopedJointPermit;
+pub use node_lanes::{
+    CatalogResidencyPolicy, CatalogResidencySnapshot, NodeLaneRefusal, RouteResidencyStats,
+};
 pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
 mod outcome_collection;
@@ -10066,6 +10069,38 @@ impl NodeConfig {
     #[must_use]
     pub fn received_pack_cache_bytes(&self) -> usize {
         self.received_pack_cache.max_bytes()
+    }
+
+    /// Replaces every disposable in-memory cache handle on this configuration
+    /// with a fresh empty cache preserving the exact configured byte ceilings.
+    ///
+    /// Never modifies canonical storage, authority state, identity/incarnation
+    /// expectations, or the shared authority-CAS retry controller. Used when a
+    /// dormant catalog route evicts its last resident node so old disposable
+    /// cache allocations drop to zero refcount immediately (`frankengit-t82l`).
+    pub(crate) fn reset_disposable_caches(&mut self) {
+        self.pack_computation_cache = Arc::new(PackComputationCache::new(
+            self.pack_computation_cache.max_bytes(),
+        ));
+        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::new(
+            self.received_pack_cache.max_bytes(),
+        ));
+        self.ancestry_metadata_cache = Arc::new(ancestry_metadata::AncestryMetadataCache::new(
+            self.ancestry_metadata_cache.max_bytes(),
+        ));
+        self.event_history_index_cache = Arc::new(event_history::EventHistoryIndexCache::new(
+            self.event_history_index_cache.max_bytes(),
+        ));
+        self.aggregate_history_index_cache =
+            Arc::new(aggregate_history::AggregateHistoryIndexCache::new(
+                self.aggregate_history_index_cache.max_bytes(),
+            ));
+        self.admission_closure_cache =
+            Arc::new(closure_selection::AdmissionClosureCache::default());
+        self.lexical_read_cache = Arc::new(fgit_graph::lexical::LexicalReadCache::new(
+            self.lexical_read_cache.max_bytes(),
+        ));
+        self.upload_visibility_cache = Arc::default();
     }
 }
 
