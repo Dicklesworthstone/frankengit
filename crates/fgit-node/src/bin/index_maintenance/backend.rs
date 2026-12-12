@@ -6,6 +6,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{OsString, State, generation, parse};
+use fgit_forge::source_search::{SearchError, SearchLimits};
 use fgit_forge::source_symbols::index as symbols;
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 
@@ -28,6 +29,15 @@ pub enum AttemptFailure {
         definite_race: bool,
     },
 }
+// Both maintenance profiles reconcile with SearchLimits::default(). Explain
+// the exhausted budget without changing the refusal or starting a scoped job.
+fn snapshot_limit(cause: impl std::fmt::Display, limit: usize, unit: &str) -> AttemptFailure {
+    AttemptFailure::Refused(format!(
+        "{cause}. Whole-snapshot limit of {limit} {unit} exceeded. A larger blob allowance will not help. \
+         For selected paths use fg index scope build (lexical only, separate index)."
+    ))
+}
+
 impl From<NodeWorkspaceRefusal> for AttemptFailure {
     fn from(error: NodeWorkspaceRefusal) -> Self {
         match error {
@@ -38,6 +48,17 @@ impl From<NodeWorkspaceRefusal> for AttemptFailure {
                     error: error.to_string(),
                 }
             }
+            NodeWorkspaceRefusal::SourceSearch(ref cause) => match cause.as_ref() {
+                SearchError::Budget("index files") => {
+                    snapshot_limit(&error, SearchLimits::default().max_files, "regular files")
+                }
+                SearchError::Budget("index source bytes") => snapshot_limit(
+                    &error,
+                    SearchLimits::default().max_total_bytes,
+                    "source bytes",
+                ),
+                _ => Self::Refused(error.to_string()),
+            },
             error => Self::Refused(error.to_string()),
         }
     }
@@ -70,6 +91,14 @@ impl From<SymbolFailure> for AttemptFailure {
                     error: cause.to_string(),
                 }
             }
+            SymbolFailure::Index(symbols::Error::Source(SearchError::Budget("files"))) => {
+                snapshot_limit(error, SearchLimits::default().max_files, "regular files")
+            }
+            SymbolFailure::Index(symbols::Error::Limit("source bytes")) => snapshot_limit(
+                error,
+                SearchLimits::default().max_total_bytes,
+                "source bytes",
+            ),
             error => Self::Refused(error.to_string()),
         }
     }
@@ -175,6 +204,54 @@ impl IndexKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_whole_snapshot_limits_suggest_explicit_lexical_coverage() {
+        let lexical = |cause| NodeWorkspaceRefusal::SourceSearch(Box::new(cause));
+        let symbols = |cause| SymbolFailure::Index(symbols::Error::Source(cause));
+        let limits = SearchLimits::default();
+        for (failure, expected, kind) in [
+            (
+                AttemptFailure::from(lexical(SearchError::Budget("index files"))),
+                limits.max_files,
+                "regular files",
+            ),
+            (
+                AttemptFailure::from(symbols(SearchError::Budget("files"))),
+                limits.max_files,
+                "regular files",
+            ),
+            (
+                AttemptFailure::from(lexical(SearchError::Budget("index source bytes"))),
+                limits.max_total_bytes,
+                "source bytes",
+            ),
+            (
+                AttemptFailure::from(SymbolFailure::Index(symbols::Error::Limit("source bytes"))),
+                limits.max_total_bytes,
+                "source bytes",
+            ),
+        ] {
+            let AttemptFailure::Refused(message) = failure else {
+                panic!("unexpected publication")
+            };
+            assert!(message.contains(&format!("{expected} {kind}")), "{message}");
+            assert!(message.contains("fg index scope build") && message.contains("lexical only"));
+            assert!(!message.contains("--pack-max-blob-mib"));
+        }
+        for cause in [SearchError::Cancelled, SearchError::Budget("file bytes")] {
+            let original = lexical(cause);
+            let diagnostic = original.to_string();
+            assert!(
+                matches!(AttemptFailure::from(original), AttemptFailure::Refused(s) if s == diagnostic)
+            );
+        }
+        let original = SymbolFailure::Index(symbols::Error::Limit("index bytes"));
+        let diagnostic = original.to_string();
+        assert!(
+            matches!(AttemptFailure::from(original), AttemptFailure::Refused(s) if s == diagnostic)
+        );
+    }
+
     #[test]
     fn symbol_progress_cannot_be_resumed_as_lexical_or_vice_versa() {
         let namespace = "tenant repository incarnation sha1".to_owned();
