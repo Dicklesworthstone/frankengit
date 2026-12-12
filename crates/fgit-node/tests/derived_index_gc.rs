@@ -1017,12 +1017,14 @@ fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin()
         let done = Arc::new(AtomicBool::new(false));
         let deleted_objects = Arc::new(AtomicUsize::new(0));
         let gc_attempts = Arc::new(AtomicUsize::new(0));
+        let gc_stale_basis_retries = Arc::new(AtomicUsize::new(0));
         let gc_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
         let gc_cfg = config.clone();
         let gc_done = Arc::clone(&done);
         let gc_deleted_ref = Arc::clone(&deleted_objects);
         let gc_attempts_ref = Arc::clone(&gc_attempts);
+        let gc_stale_ref = Arc::clone(&gc_stale_basis_retries);
         let gc_err_ref = Arc::clone(&gc_errors);
         let gc_worker = thread::spawn(move || {
             let gc_node = reopen(&gc_cfg);
@@ -1042,6 +1044,11 @@ fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin()
                     Ok(report) => {
                         gc_deleted_ref
                             .fetch_add(report.physically_deleted_objects, Ordering::Relaxed);
+                    }
+                    Err(StorageMaintenanceRefusal::StaleAuthorityBasis { .. }) => {
+                        // Typed, retryable refusal if concurrent writers advance the
+                        // authority head past GC's internal basis-refresh retry cap.
+                        gc_stale_ref.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(StorageMaintenanceRefusal::Gc(GcRefusal::RootRevalidation(
                         StoreRefusal::RetentionRevalidationFailed,
@@ -1142,9 +1149,11 @@ fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin()
                 "format={format:?} orphans={orphan_count}: applied commit {committed} must remain intact after GC"
             );
         }
+        let total_attempts = gc_attempts.load(Ordering::Relaxed);
+        let stale_retries = gc_stale_basis_retries.load(Ordering::Relaxed);
         assert!(
-            gc_attempts.load(Ordering::Relaxed) >= 1,
-            "gc worker must execute during race (format={format:?}, orphans={orphan_count})"
+            total_attempts >= 1 && stale_retries <= total_attempts,
+            "gc worker must execute during race (format={format:?}, orphans={orphan_count}, attempts={total_attempts}, stale_retries={stale_retries})"
         );
         node.shutdown().expect("shutdown main node");
     }
