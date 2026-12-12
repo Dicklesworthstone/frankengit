@@ -387,7 +387,7 @@ fn run_create(args: &[String]) -> Result<u8, String> {
         },
     };
     let node = open_serving(&common)?;
-    let request = node.request_context();
+    let request = fgit_cli::command_request_context(&node);
     let res = node.runtime().block_on(node.admit_account_durable_in(
         &request,
         &session,
@@ -420,7 +420,7 @@ fn run_show(args: &[String]) -> Result<u8, String> {
     }
     let now_secs = now_epoch_secs()?;
     let node = open_serving(&common)?;
-    let request = node.request_context();
+    let request = fgit_cli::command_request_context(&node);
     let all_ownerships = node
         .runtime()
         .block_on(node.read_all_repository_ownerships_in(&request))
@@ -484,7 +484,7 @@ fn run_update_attribution(args: &[String]) -> Result<u8, String> {
     let number = parse_account_number(&common, "--number")?;
     let login = req(&common, "--login")?.to_owned();
     let node = open_serving(&common)?;
-    let request = node.request_context();
+    let request = fgit_cli::command_request_context(&node);
     let existing = node
         .runtime()
         .block_on(node.read_account_in(&request, number))
@@ -562,7 +562,7 @@ fn run_session(args: &[String]) -> Result<u8, String> {
                 .unwrap_or_else(|| "operator-session".to_owned());
 
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let existing = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -628,7 +628,7 @@ fn run_session(args: &[String]) -> Result<u8, String> {
             let session_id = parse_u64(req(&common, "--session-id")?, "--session-id")?;
             let reason = common.flags.get("--reason").cloned().unwrap_or_default();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let Some(account) = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -663,7 +663,7 @@ fn run_session(args: &[String]) -> Result<u8, String> {
             let account_num = parse_account_number(&common, "--account")?;
             let reason = common.flags.get("--reason").cloned().unwrap_or_default();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let Some(account) = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -749,7 +749,7 @@ fn run_token(args: &[String]) -> Result<u8, String> {
                 .cloned()
                 .unwrap_or_else(|| "account-pat".to_owned());
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node.runtime().block_on(node.create_account_token_in(
                 &request,
                 &session,
@@ -795,7 +795,7 @@ fn run_token(args: &[String]) -> Result<u8, String> {
             }
             let account_num = parse_account_number(&common, "--account")?;
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node
                 .runtime()
                 .block_on(node.list_account_tokens_in(&request, account_num));
@@ -845,7 +845,7 @@ fn run_token(args: &[String]) -> Result<u8, String> {
                     .ok_or_else(|| "--number must be >= 1".to_owned())?;
             let reason = common.flags.get("--reason").cloned().unwrap_or_default();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node.runtime().block_on(node.revoke_account_token_in(
                 &request,
                 &session,
@@ -880,7 +880,7 @@ fn run_ssh_key(args: &[String]) -> Result<u8, String> {
             let public_key = parse_ed25519_key(req(&common, "--public-key")?)?;
             let label = req(&common, "--label")?.to_owned();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let all_accounts = node
                 .runtime()
                 .block_on(node.read_accounts_in(&request))
@@ -944,7 +944,7 @@ fn run_ssh_key(args: &[String]) -> Result<u8, String> {
             }
             let account_num = parse_account_number(&common, "--account")?;
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let found = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -985,7 +985,7 @@ fn run_ssh_key(args: &[String]) -> Result<u8, String> {
             let key_id = parse_u64(req(&common, "--key-id")?, "--key-id")?;
             let reason = common.flags.get("--reason").cloned().unwrap_or_default();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let Some(account) = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -1069,7 +1069,7 @@ fn run_agent_credential(args: &[String]) -> Result<u8, String> {
                 }
             };
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let account = node
                 .runtime()
                 .block_on(node.read_account_in(&request, account_num))
@@ -1132,7 +1132,7 @@ fn run_agent_credential(args: &[String]) -> Result<u8, String> {
             }
             let account_num = parse_account_number(&common, "--account")?;
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node
                 .runtime()
                 .block_on(node.list_account_agent_credentials_in(&request, account_num));
@@ -1174,7 +1174,7 @@ fn run_agent_credential(args: &[String]) -> Result<u8, String> {
             let credential_id = AgentCredentialId::try_new(id_bytes)
                 .ok_or_else(|| "invalid zero --credential-id".to_owned())?;
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node
                 .runtime()
                 .block_on(node.revoke_account_agent_credential_in(
@@ -1210,7 +1210,7 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
                 .map_err(|_| "invalid --repo-id")?;
             let route = common.flags.get("--route").cloned().unwrap_or_default();
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node.runtime().block_on(node.assign_repository_owner_in(
                 &request,
                 &session,
@@ -1244,7 +1244,7 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
             }
             let account_num = parse_account_number(&common, "--account")?;
             let node = open_serving(&common)?;
-            let request = node.request_context();
+            let request = fgit_cli::command_request_context(&node);
             let res = node
                 .runtime()
                 .block_on(node.list_account_repositories_in(&request, account_num));
@@ -1322,7 +1322,7 @@ fn run_render_credentials(args: &[String]) -> Result<u8, String> {
         None => node.repository_incarnation_id(),
     };
     let now_secs = now_epoch_secs()?;
-    let request = node.request_context();
+    let request = fgit_cli::command_request_context(&node);
     let http_sha = if let Some(path) = &http_out {
         let rendered = node
             .runtime()
