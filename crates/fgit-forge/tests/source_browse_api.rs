@@ -380,6 +380,48 @@ fn all_four_l2_source_browse_engines_work_in_sha1_and_sha256() {
         assert_eq!(merged_lc.get(b"foo/b.rs".as_slice()), Some(&c3));
         assert_eq!(merged_lc.get(b"foo".as_slice()), Some(&c3));
 
+        // 3b. Budget-bounded window stopping on max_tree_entries when max_commits=2048:
+        // stops cleanly at commit boundary (commits_scanned >= 1) and matches full walk;
+        // single commit exceeding budget still refuses with Budget("tree entries").
+        let mut budget_lc = BTreeMap::new();
+        let mut budget_start = Some(c3);
+        let mut budget_windows = 0_usize;
+        while let Some(c) = budget_start {
+            budget_windows += 1;
+            let p = last_changes_window(
+                &repo,
+                format,
+                c,
+                &LastChangesOptions {
+                    max_commits: 2048,
+                    max_tree_entries: 9,
+                    ..LastChangesOptions::default()
+                },
+            )
+            .expect("budget-stopped window");
+            assert!(p.commits_scanned >= 1);
+            assert!(p.tree_entries_visited <= 9);
+            for e in p.entries {
+                budget_lc.entry(e.path).or_insert(e.commit_id);
+            }
+            budget_start = p.next_commit;
+        }
+        assert!(budget_windows >= 2);
+        assert_eq!(budget_lc, expected_lc);
+        assert!(matches!(
+            last_changes_window(
+                &repo,
+                format,
+                c3,
+                &LastChangesOptions {
+                    max_commits: 2048,
+                    max_tree_entries: 1,
+                    ..LastChangesOptions::default()
+                },
+            ),
+            Err(HistoryError::Budget("tree entries"))
+        ));
+
         // 4. first_parent_commit_range: O(page) pagination + exclusive stop + metadata limit refusal.
         let mut ids = Vec::new();
         let mut next = Some(c3);

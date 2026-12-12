@@ -3,13 +3,15 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   commitDiff,
   commitRange,
   detectObjectFormat,
   type Forge,
+  ForgeHttpError,
   forgeLastChanges,
   type NativeReviewEntry,
   observations,
@@ -519,7 +521,114 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
-  test("generate.ts uses the native Forge Source API and never imports ./git or invokes stock git", () => {
+  test("forgeLastChanges adapts window size on 413, ramps back when sparse, and stops once all tip paths resolve", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const requestedMaxCommits: number[] = [];
+    const requestedMaxTreeEntries: number[] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      const mc = Number(body.get("max_commits"));
+      const mte = Number(body.get("max_tree_entries"));
+      const cursor = body.get("cursor");
+      requestedMaxCommits.push(mc);
+      requestedMaxTreeEntries.push(mte);
+      // Simulate asupersync-style dense tip: >32 commits exceeds tree-entry budget -> 413.
+      if (!cursor && mc > 32) {
+        return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+      }
+      if (!cursor) {
+        return new Response(
+          JSON.stringify({
+            entries: [{ path_hex: strToHex("src/lib.rs"), commit_id: C }],
+            next_after_path_hex: null,
+            next_commit: B,
+            next_cursor: "v1:w2",
+            root_reached: false,
+            commits_scanned: mc,
+            tree_entries_visited: 40_000,
+          }),
+          { status: 200 },
+        );
+      }
+      if (cursor === "v1:w2") {
+        // Sparse older window: triggers ramp-up (32 -> 64) and resolves remaining tip path README.md.
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { path_hex: strToHex("src/lib.rs"), commit_id: B },
+              { path_hex: strToHex("README.md"), commit_id: B },
+            ],
+            next_after_path_hex: null,
+            next_commit: A,
+            next_cursor: "v1:w3",
+            root_reached: false,
+            commits_scanned: mc,
+            tree_entries_visited: 10_000,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error("should have stopped early once all tip paths resolved");
+    }) as typeof fetch;
+    try {
+      const tipPaths = new Set(["src/lib.rs", "README.md"]);
+      const resolved = await forgeLastChanges(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: "alg:1:" + "0".repeat(64),
+        expectedRefTip: C,
+        maxCommits: 128,
+        stopWhenResolved: tipPaths,
+      });
+      // Halved 128 -> 64 -> 32 on 413, ramped 32 -> 64 on sparse window 1, stopped after window 2!
+      expect(requestedMaxCommits).toEqual([128, 64, 32, 64]);
+      expect(requestedMaxTreeEntries).toEqual([500_000, 500_000, 500_000, 500_000]);
+      expect(resolved.get("src/lib.rs")).toBe(C);
+      expect(resolved.get("README.md")).toBe(B);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("forgeLastChanges fails closed with ForgeHttpError when even max_commits=1 at max_tree_entries=500000 returns 413", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const seen: [number, number][] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      seen.push([Number(body.get("max_commits")), Number(body.get("max_tree_entries"))]);
+      return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+    }) as typeof fetch;
+    try {
+      let caught: unknown;
+      try {
+        await forgeLastChanges(forge, {
+          ref: "refs/heads/main",
+          format: "sha1",
+          expectedHead: "alg:1:" + "0".repeat(64),
+          expectedRefTip: C,
+          maxCommits: 4,
+          maxTreeEntries: 200_000,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ForgeHttpError);
+      expect((caught as ForgeHttpError).status).toBe(413);
+      expect((caught as ForgeHttpError).code).toBe("tree_entries_limit_exceeded");
+      expect(seen).toEqual([
+        [4, 200_000],
+        [2, 200_000],
+        [1, 200_000],
+        [1, 500_000],
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("generate.ts uses the native Forge Source API primarily and gates legacy 404 compatibility explicitly", () => {
     const genSource = readFileSync(resolve(import.meta.dir, "./generate.ts"), "utf8");
     expect(genSource).not.toContain('from "./git"');
     expect(genSource).not.toContain("new Git(");
@@ -528,5 +637,216 @@ describe("native Forge Source API viewer client", () => {
     expect(genSource).toContain("forgeLastChanges(");
     expect(genSource).toContain("commitRange(");
     expect(genSource).toContain("commitDiff(");
+    expect(genSource).toContain("--no-mirror-fallback");
+    expect(genSource).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
+    expect(genSource).toContain('await import("./legacy-mirror")');
+  });
+
+  test("generate.ts end-to-end: native API with 413 adaptation, 404 refusal with --no-mirror-fallback, and explicit 404 compatibility fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
+    const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
+    let mode: "native" | "legacy404" = "native";
+    let sawAdaptiveHalving = false;
+
+    // Create a tiny real bare git repository ONLY to exercise the explicit 404 compatibility path.
+    const workRepo = join(dir, "work");
+    const bareMirror = join(dir, "mirror.git");
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Ada",
+      GIT_AUTHOR_EMAIL: "ada@example.com",
+      GIT_COMMITTER_NAME: "Ada",
+      GIT_COMMITTER_EMAIL: "ada@example.com",
+      GIT_AUTHOR_DATE: "1700000000 +0000",
+      GIT_COMMITTER_DATE: "1700000000 +0000",
+    };
+    const runGit = (cwd: string, argv: string[]) => {
+      const res = Bun.spawnSync(["git", ...argv], { cwd, env: gitEnv });
+      if (res.exitCode !== 0) throw new Error(`git ${argv.join(" ")}: ${res.stderr.toString()}`);
+      return res.stdout.toString().trim();
+    };
+    runGit(dir, ["init", "-b", "main", workRepo]);
+    writeFileSync(join(workRepo, "README.md"), "# Demo\n");
+    runGit(workRepo, ["add", "README.md"]);
+    runGit(workRepo, ["commit", "-m", "Initial commit"]);
+    const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
+    const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
+    const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
+    runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
+
+    const snap = "alg:1:" + "0".repeat(64);
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const p = u.pathname.replace(/^\/repo\.git/, "");
+        if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
+          const adBody =
+            pkt("# service=git-upload-pack\n") +
+            "0000" +
+            pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) +
+            pkt(`${tipOid} refs/heads/main\n`) +
+            "0000";
+          return new Response(adBody, {
+            status: 200,
+            headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+          });
+        }
+        if (p === "/api/v1/issues") {
+          return Response.json({ snapshot_token: snap, next_after: null, issues: [] });
+        }
+        if (p === "/api/v1/pulls") {
+          return Response.json({ snapshot_token: snap, next_after: null, pull_requests: [] });
+        }
+        if (mode === "legacy404" && p.startsWith("/api/v1/source/")) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/whole-tree") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            entries: [
+              { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: blobOid, size: 7 },
+            ],
+            next_after_path_hex: null,
+          });
+        }
+        if (p === "/api/v1/source/commit-range") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            commits: [{ object_id: tipOid, body_hex: strToHex(commitRaw) }],
+            next_cursor: null,
+            root_reached: true,
+            stop_reached: false,
+          });
+        }
+        if (p === "/api/v1/source/last-changes") {
+          const mc = Number(form.get("max_commits"));
+          if (mc > 32) {
+            sawAdaptiveHalving = true;
+            return Response.json({ error: "tree_entries_limit_exceeded" }, { status: 413 });
+          }
+          return Response.json({
+            entries: [{ path_hex: strToHex("README.md"), commit_id: tipOid }],
+            next_after_path_hex: null,
+            next_commit: null,
+            next_cursor: null,
+            root_reached: true,
+            commits_scanned: 1,
+            tree_entries_visited: 1,
+          });
+        }
+        if (p === "/api/v1/source/blob") {
+          return Response.json({ content_hex: strToHex("# Demo\n"), next_offset: null });
+        }
+        if (p === "/api/v1/source/commit-diff") {
+          return Response.json({
+            entries: [
+              {
+                path_hex: strToHex("README.md"),
+                kind: "added",
+                before: null,
+                after: { object_id: blobOid, mode: "100644" },
+                content: {
+                  kind: "text",
+                  additions: 1,
+                  deletions: 0,
+                  before_bytes: 0,
+                  after_bytes: 7,
+                  hunks: [
+                    {
+                      old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
+                      new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
+                      before_hex: "",
+                      after_hex: strToHex("# Demo\n"),
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        return new Response("unexpected " + p, { status: 500 });
+      },
+    });
+
+    try {
+      const tokenFile = join(dir, "token");
+      writeFileSync(tokenFile, "test-read-token\n");
+      const genScript = resolve(import.meta.dir, "./generate.ts");
+      const webRoot = resolve(import.meta.dir, "../..");
+
+      const runGen = async (extraArgs: string[]) => {
+        const p = Bun.spawn(["bun", genScript, ...extraArgs], {
+          cwd: webRoot,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(p.stdout).text(),
+          new Response(p.stderr).text(),
+          p.exited,
+        ]);
+        return { stdout, stderr, exitCode };
+      };
+
+      // 1. Modern forge: succeeds 100% natively (even with mirror configured!) and adapts on 413.
+      const nativeCfg = join(dir, "native.json");
+      const nativeOut = join(dir, "out-native");
+      writeFileSync(
+        nativeCfg,
+        JSON.stringify({
+          slug: "demo",
+          owner: "o",
+          name: "demo",
+          description: "demo",
+          forge: `http://127.0.0.1:${server.port}/repo.git`,
+          tokenFile,
+          mirror: "/nonexistent/must-not-be-read.git",
+          state: join(dir, "state-native"),
+          namespaceId: "unused-local",
+        }),
+      );
+      const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
+      expect(r1.exitCode).toBe(0);
+      expect(sawAdaptiveHalving).toBe(true);
+      expect(r1.stderr).not.toContain("COMPATIBILITY FALLBACK");
+      expect(existsSync(nativeOut)).toBe(true);
+
+      // 2. Legacy forge (404) with --no-mirror-fallback: refuses closed.
+      mode = "legacy404";
+      const legacyCfg = join(dir, "legacy.json");
+      writeFileSync(
+        legacyCfg,
+        JSON.stringify({
+          slug: "demo",
+          owner: "o",
+          name: "demo",
+          description: "demo",
+          forge: `http://127.0.0.1:${server.port}/repo.git`,
+          tokenFile,
+          mirror: bareMirror,
+          state: join(dir, "state-legacy-refused"),
+          namespaceId: "unused-local",
+        }),
+      );
+      const r2 = await runGen(["--config", legacyCfg, "--local", join(dir, "out-refused"), "--no-mirror-fallback"]);
+      expect(r2.exitCode).not.toBe(0);
+      expect(r2.stderr).toContain("--no-mirror-fallback");
+
+      // 3. Legacy forge (404) with explicit mirror configured (without --no-mirror-fallback):
+      // emits loud COMPATIBILITY FALLBACK notice and generates pages cleanly.
+      const legacyOut = join(dir, "out-legacy");
+      const r3 = await runGen(["--config", legacyCfg, "--local", legacyOut]);
+      expect(r3.exitCode).toBe(0);
+      expect(r3.stderr).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
+      expect(existsSync(legacyOut)).toBe(true);
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

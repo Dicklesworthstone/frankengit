@@ -59,8 +59,8 @@ fn commit_diff_whole_tree_last_changes_and_commit_range_work_end_to_end() {
         let credentials_path = root.0.join("credentials");
         credentials(&node, &credentials_path);
 
-        // 25 HTTP sessions across all 4 endpoints + negative twins.
-        let server = Server::start(node, &credentials_path, 25, true, false);
+        // 26 HTTP sessions across all 4 endpoints + negative twins.
+        let server = Server::start(node, &credentials_path, 26, true, false);
         let base_form = common(format);
 
         // 1. commit-range: paginate limit=1 from tip to root using authenticated cursor.
@@ -342,6 +342,17 @@ fn commit_diff_whole_tree_last_changes_and_commit_range_work_end_to_end() {
         }
         assert_eq!(merged_lc, full_lc_map);
 
+        // 4b. Single commit exceeding max_tree_entries refuses 413 tree_entries_limit_exceeded.
+        let lc_single_over = post(
+            &server.client,
+            "last-changes",
+            'a',
+            &format!("{base_form}&max_commits=2048&max_tree_entries=1"),
+            false,
+        );
+        status(&lc_single_over, 413);
+        assert!(lc_single_over.body.contains("tree_entries_limit_exceeded"));
+
         // Unauthorized token on commit-diff, whole-tree, and last-changes refuses 403.
         status(
             &post(&server.client, "commit-diff", 'b', &base_form, false),
@@ -356,10 +367,178 @@ fn commit_diff_whole_tree_last_changes_and_commit_range_work_end_to_end() {
             403,
         );
 
-        assert_eq!(server.finish().accepted_sessions(), 25);
+        assert_eq!(server.finish().accepted_sessions(), 26);
         let reopened = reopen(&config);
         assert_eq!(generation(&reopened), before_gen);
         reopened.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn last_changes_budget_boundary_paginates_over_http_across_windows() {
+    use fgit_crypto::{GitObjectKind, git_object_id};
+    use fgit_node::OneNode;
+    use fgit_types::{GitOid, PrincipalId};
+    use std::fs;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let config = root.config(format);
+        let (mut node, _) = OneNode::init(config.clone()).unwrap();
+        let selected = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .unwrap();
+        node.bring_into_service(selected.receipt().generation())
+            .unwrap();
+
+        let git = root.0.join("wide-source");
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git.join("config"),
+            match format {
+                GitHashAlgorithm::Sha1 => "[core]\nrepositoryformatversion = 0\nbare = true\n",
+                GitHashAlgorithm::Sha256 => {
+                    "[core]\nrepositoryformatversion = 1\nbare = true\n[extensions]\nobjectformat = sha256\n"
+                }
+            },
+        )
+        .unwrap();
+
+        let loose_obj = |kind: GitObjectKind, tag: &str, body: &[u8]| -> GitOid {
+            let id = git_object_id(format, kind, body);
+            let raw = [format!("{tag} {}\0", body.len()).as_bytes(), body].concat();
+            let mut encoded = vec![0x78, 0x01];
+            let chunks = raw.chunks(usize::from(u16::MAX));
+            let count = chunks.len();
+            for (ordinal, chunk) in chunks.enumerate() {
+                let length = u16::try_from(chunk.len()).unwrap();
+                encoded.push(u8::from(ordinal + 1 == count));
+                encoded.extend(length.to_le_bytes());
+                encoded.extend((!length).to_le_bytes());
+                encoded.extend(chunk);
+            }
+            let (a, b) = raw.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+                let next = (a + u32::from(*byte)) % 65_521;
+                (next, (b + next) % 65_521)
+            });
+            encoded.extend(((b << 16) | a).to_be_bytes());
+            let hex_id = id.to_string();
+            let obj_dir = git.join("objects").join(&hex_id[..2]);
+            fs::create_dir_all(&obj_dir).unwrap();
+            fs::write(obj_dir.join(&hex_id[2..]), encoded).unwrap();
+            id
+        };
+
+        // 10 commits over a 30-file root tree; each commit edits one file.
+        let mut blobs: Vec<GitOid> = (0..30)
+            .map(|i| {
+                loose_obj(
+                    GitObjectKind::Blob,
+                    "blob",
+                    format!("init {i}\n").as_bytes(),
+                )
+            })
+            .collect();
+        let mut parent: Option<GitOid> = None;
+        for step in 0..10 {
+            if step > 0 {
+                blobs[step] = loose_obj(
+                    GitObjectKind::Blob,
+                    "blob",
+                    format!("edit {step}\n").as_bytes(),
+                );
+            }
+            let mut tree_body = Vec::new();
+            for (i, oid) in blobs.iter().enumerate() {
+                tree_body.extend_from_slice(format!("100644 file_{i:02}.txt\0").as_bytes());
+                tree_body.extend_from_slice(oid.as_bytes());
+            }
+            let tree_id = loose_obj(GitObjectKind::Tree, "tree", &tree_body);
+            let mut commit_body = format!("tree {tree_id}\n");
+            if let Some(p) = parent {
+                commit_body.push_str(&format!("parent {p}\n"));
+            }
+            commit_body.push_str(&format!(
+                "author Scale <scale@example.invalid> {} +0000\ncommitter Scale <scale@example.invalid> {} +0000\n\nstep {step}\n",
+                1_700_000_000 + step,
+                1_700_000_000 + step
+            ));
+            parent = Some(loose_obj(
+                GitObjectKind::Commit,
+                "commit",
+                commit_body.as_bytes(),
+            ));
+        }
+        let tip = parent.expect("tip");
+        fs::write(git.join("refs/heads/main"), format!("{tip}\n")).unwrap();
+        let imported = node
+            .runtime()
+            .block_on(node.import_loose_git_directory_durable_in(
+                &node.request_context(),
+                &git,
+                PrincipalId::from_bytes([1; 16]),
+                b"wide-import",
+            ))
+            .unwrap();
+        assert_eq!(imported.commands.len(), 1);
+
+        let credentials_path = root.0.join("credentials");
+        credentials(&node, &credentials_path);
+        // Budget 120 tree entries:
+        //   window 1: commits 9, 8, 7 (60 + 30 + 30 = 120)
+        //   window 2: commits 6, 5, 4 (60 + 30 + 30 = 120)
+        //   window 3: commits 3, 2, 1, 0 (60 + 30 + 30 + 0 root cache hit = 120)
+        // Plus 1 full baseline + 1 single-commit 413 = 5 sessions.
+        let server = Server::start(node, &credentials_path, 5, true, false);
+        let base_form = common(format);
+
+        let full = post(&server.client, "last-changes", 'a', &base_form, false);
+        status(&full, 200);
+        assert!(full.body.contains("\"root_reached\":true"));
+        let head = token(&full);
+        let full_map: BTreeMap<String, String> =
+            collect_last_change_pairs(&full.body).into_iter().collect();
+        assert_eq!(full_map.len(), 30);
+
+        // Single commit over budget (60 > 40) still refuses 413.
+        let over = post(
+            &server.client,
+            "last-changes",
+            'a',
+            &format!("{base_form}&max_commits=2048&max_tree_entries=40"),
+            false,
+        );
+        status(&over, 413);
+        assert!(over.body.contains("tree_entries_limit_exceeded"));
+
+        // Multi-commit request (max_commits=2048, max_tree_entries=120) stops cleanly at
+        // commit boundaries and reassembles the exact same 30-path map across windows.
+        let mut merged = BTreeMap::new();
+        let mut cursor: Option<String> = None;
+        let mut windows = 0_usize;
+        loop {
+            windows += 1;
+            let mut form = format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_commits=2048&max_tree_entries=120"
+            );
+            if let Some(c) = &cursor {
+                form.push_str(&format!("&cursor={c}"));
+            }
+            let resp = post(&server.client, "last-changes", 'a', &form, false);
+            status(&resp, 200);
+            for (path, cid) in collect_last_change_pairs(&resp.body) {
+                merged.entry(path).or_insert(cid);
+            }
+            if resp.body.contains("\"root_reached\":true") {
+                break;
+            }
+            cursor = Some(text(&resp.body, "next_cursor").to_owned());
+        }
+        assert_eq!(windows, 3);
+        assert_eq!(merged, full_map);
+        assert_eq!(server.finish().accepted_sessions(), 5);
     }
 }
 

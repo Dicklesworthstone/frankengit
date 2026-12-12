@@ -385,10 +385,33 @@ async function postForm(forge: Forge, path: string, fields: Record<string, strin
   }
 }
 
+export class ForgeHttpError extends Error {
+  readonly status: number;
+  readonly path: string;
+  readonly body: string;
+  readonly code?: string;
+
+  constructor(path: string, status: number, body: string) {
+    let code: string | undefined;
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown };
+      if (typeof parsed.error === "string") code = parsed.error;
+    } catch {
+      // Non-JSON error body.
+    }
+    super(`forge ${path}: ${status} ${body.slice(0, 300)}`);
+    this.name = "ForgeHttpError";
+    this.status = status;
+    this.path = path;
+    this.body = body;
+    this.code = code;
+  }
+}
+
 async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>): Promise<T> {
   const r = await postForm(forge, path, fields);
   const body = await r.text();
-  if (!r.ok) throw new Error(`forge ${path}: ${r.status} ${body.slice(0, 300)}`);
+  if (!r.ok) throw new ForgeHttpError(path, r.status, body);
   return JSON.parse(body) as T;
 }
 
@@ -518,7 +541,17 @@ export async function wholeTree(
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, entries };
 }
 
-/** Paginates `POST /api/v1/source/last-changes` across commit windows and pages. */
+const SERVER_MAX_LAST_CHANGES_TREE_ENTRIES = 500_000;
+
+/**
+ * Paginates `POST /api/v1/source/last-changes` across commit windows and pages.
+ *
+ * Adapts the commit window automatically when a dense repository (such as asupersync) exceeds the
+ * server's per-request tree-entry or resolved-entry budget (HTTP 413), halving `max_commits` down
+ * to 1 and raising `max_tree_entries` up to the server ceiling (500,000) before failing closed.
+ * When `stopWhenResolved` is provided (e.g. every path present at the tip tree), stops as soon as
+ * every live tip path has its newest touching commit.
+ */
 export async function forgeLastChanges(
   forge: Forge,
   params: {
@@ -527,40 +560,85 @@ export async function forgeLastChanges(
     expectedHead: string;
     expectedRefTip: string;
     maxCommits?: number;
+    maxTreeEntries?: number;
     limit?: number;
+    stopWhenResolved?: ReadonlyMap<string, unknown> | ReadonlySet<string>;
+    onProgress?: (stats: {
+      windows: number;
+      commitsScanned: number;
+      resolved: number;
+      remainingTipPaths?: number;
+      windowCommits: number;
+    }) => void;
   },
 ): Promise<Map<string, string>> {
   const last = new Map<string, string>();
   let cursor: string | undefined;
   let startCommit: string | undefined;
-  const maxCommits = String(params.maxCommits ?? 2048);
+  let windowCommits = Math.max(1, params.maxCommits ?? 128);
+  const maxWindowCommits = Math.max(windowCommits, 256);
+  let maxTreeEntries = Math.min(
+    SERVER_MAX_LAST_CHANGES_TREE_ENTRIES,
+    Math.max(1, params.maxTreeEntries ?? SERVER_MAX_LAST_CHANGES_TREE_ENTRIES),
+  );
   const limit = String(params.limit ?? 2000);
+  const tipPaths = params.stopWhenResolved;
+  let remainingTipPaths = tipPaths ? tipPaths.size : undefined;
+  let windows = 0;
+  let totalCommitsScanned = 0;
+
   for (;;) {
     let afterPathHex: string | undefined;
     let nextCursor: string | null = null;
     let nextCommit: string | null = null;
     let rootReached = false;
+    let windowCommitsScanned = 0;
+    let windowTreeEntries = 0;
+    const windowEntries: [string, string][] = [];
+    let retrySmallerWindow = false;
+
     for (;;) {
-      const page = await postFormJson<{
+      let page: {
         entries: { path_hex: string; commit_id: string }[];
         next_after_path_hex: string | null;
         next_commit: string | null;
         next_cursor: string | null;
         root_reached: boolean;
-      }>(forge, "/api/v1/source/last-changes", {
-        object_format: params.format,
-        ref_hex: strToHex(params.ref),
-        expected_head: params.expectedHead,
-        expected_ref_tip: params.expectedRefTip,
-        cursor,
-        start_commit: cursor ? undefined : startCommit,
-        after_path_hex: afterPathHex,
-        max_commits: maxCommits,
-        limit,
-      });
+        commits_scanned?: number;
+        tree_entries_visited?: number;
+      };
+      try {
+        page = await postFormJson(forge, "/api/v1/source/last-changes", {
+          object_format: params.format,
+          ref_hex: strToHex(params.ref),
+          expected_head: params.expectedHead,
+          expected_ref_tip: params.expectedRefTip,
+          cursor,
+          start_commit: cursor ? undefined : startCommit,
+          after_path_hex: afterPathHex,
+          max_commits: String(windowCommits),
+          max_tree_entries: String(maxTreeEntries),
+          limit,
+        });
+      } catch (err) {
+        if (err instanceof ForgeHttpError && err.status === 413) {
+          if (windowCommits > 1) {
+            windowCommits = Math.max(1, Math.floor(windowCommits / 2));
+            retrySmallerWindow = true;
+            break;
+          }
+          if (maxTreeEntries < SERVER_MAX_LAST_CHANGES_TREE_ENTRIES) {
+            maxTreeEntries = SERVER_MAX_LAST_CHANGES_TREE_ENTRIES;
+            retrySmallerWindow = true;
+            break;
+          }
+        }
+        throw err;
+      }
+      windowCommitsScanned = page.commits_scanned ?? windowCommitsScanned;
+      windowTreeEntries = page.tree_entries_visited ?? windowTreeEntries;
       for (const e of page.entries) {
-        const path = hexToStr(e.path_hex);
-        if (!last.has(path)) last.set(path, e.commit_id);
+        windowEntries.push([hexToStr(e.path_hex), e.commit_id]);
       }
       if (page.next_after_path_hex) {
         afterPathHex = page.next_after_path_hex;
@@ -571,7 +649,39 @@ export async function forgeLastChanges(
         break;
       }
     }
-    if (rootReached || (!nextCursor && !nextCommit)) break;
+
+    if (retrySmallerWindow) continue;
+
+    for (const [path, commitId] of windowEntries) {
+      if (!last.has(path)) {
+        last.set(path, commitId);
+        if (remainingTipPaths !== undefined && tipPaths!.has(path)) {
+          remainingTipPaths--;
+        }
+      }
+    }
+    windows++;
+    totalCommitsScanned += windowCommitsScanned;
+    params.onProgress?.({
+      windows,
+      commitsScanned: totalCommitsScanned,
+      resolved: last.size,
+      remainingTipPaths,
+      windowCommits,
+    });
+
+    if (remainingTipPaths === 0 || rootReached || (!nextCursor && !nextCommit)) break;
+
+    // Grow window back gradually on sparse segments when far below tree-entry budget.
+    if (
+      windowCommits < maxWindowCommits &&
+      windowCommitsScanned >= windowCommits &&
+      windowTreeEntries > 0 &&
+      windowTreeEntries * 4 < maxTreeEntries
+    ) {
+      windowCommits = Math.min(maxWindowCommits, windowCommits * 2);
+    }
+
     cursor = nextCursor ?? undefined;
     startCommit = nextCommit ?? undefined;
   }

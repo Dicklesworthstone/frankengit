@@ -3,19 +3,21 @@
  * Generates the static pages of one repository directly from a FrankenGit forge (`fg serve-http`)
  * and uploads them to Workers KV, where worker.js serves them under /forge/<slug>/.
  *
- *   bun src/viewer/generate.ts --config <repo.json> [--local <dir>]
+ *   bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]
  *
  * The config (kept outside the repository; it names a credential file) is:
  *   { "slug", "owner", "name", "description", "upstream"?, "forge": "http://127.0.0.1:8092/<id>.git",
  *     "tokenFile": "<read-only token file>", "state": "<state dir>",
  *     "namespaceId": "<KV namespace>", "cloneUrl"?, "liveUi"? }
  *
- * No bare Git mirror or stock `git` subprocess is needed or invoked. Every ref, tree entry, blob,
- * first-parent commit range, last-change-per-path table, bounded commit diff, issue, and pull
- * request is read directly from `fg serve-http` pinned to one authority snapshot token. Commit
- * pages and raw blobs are immutable and rendered once; other pages are re-rendered and re-uploaded
- * only when their bytes change. Nothing is deleted: a page whose source disappeared is reported,
- * not removed.
+ * No bare Git mirror or stock `git` subprocess is needed or invoked against any forge with the
+ * native Forge Source API (`POST /api/v1/source/{whole-tree,last-changes,commit-range,commit-diff}`).
+ * If a legacy live forge returns HTTP 404 on `/api/v1/source/whole-tree` AND the config explicitly
+ * provides `mirror` AND `--no-mirror-fallback` is not passed, emits a loud non-silent warning and
+ * delegates to `./legacy-mirror.ts` until that forge is redeployed (frankengit-br5r). Commit pages
+ * and raw blobs are immutable and rendered once; other pages are re-rendered and re-uploaded only
+ * when their bytes change. Nothing is deleted: a page whose source disappeared is reported, not
+ * removed.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -26,11 +28,13 @@ import {
   commitRange,
   detectObjectFormat,
   type Forge,
+  ForgeHttpError,
   forgeLastChanges,
   issues as forgeIssues,
   pullDiff,
   pulls as forgePulls,
   readBlob,
+  type Ref,
   resolveForgeRefs,
   type TreeEntry,
   wholeTree,
@@ -94,11 +98,12 @@ const flag = (name: string) => {
 };
 const configPath = flag("--config");
 if (!configPath) {
-  console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>]");
+  console.error("usage: bun src/viewer/generate.ts --config <repo.json> [--local <dir>] [--no-mirror-fallback]");
   process.exit(2);
 }
 const cfg: Config = JSON.parse(readFileSync(configPath, "utf8"));
 const local = flag("--local");
+const noMirrorFallback = args.includes("--no-mirror-fallback");
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
@@ -127,12 +132,50 @@ const tipRefName = `refs/heads/${branch}`;
 const advertisedTip = ad.refs.get(tipRefName);
 if (!advertisedTip) throw new Error(`the forge advertises no ${tipRefName}`);
 
-const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
-const snapshotHead = treeData.snapshotToken;
-const entries = treeData.entries;
-const refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
-const tipRef = refs.find((r) => r.name === tipRefName)!;
-step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
+let snapshotHead: string | null = null;
+let refs: Ref[];
+let tipRef: Ref;
+let entries: TreeEntry[];
+let commits: Map<string, Commit>;
+const commitAnchor = new Map<string, { ref: string; tip: string }>();
+let order: string[];
+let last: Map<string, string>;
+let legacyBundle: Awaited<ReturnType<typeof import("./legacy-mirror").loadLegacyMirror>> | undefined;
+
+let treeData: Awaited<ReturnType<typeof wholeTree>> | undefined;
+try {
+  treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
+} catch (err) {
+  if (err instanceof ForgeHttpError && err.status === 404) {
+    if (noMirrorFallback || !cfg.mirror) {
+      throw new Error(
+        `forge returned 404 on /api/v1/source/whole-tree (predates frankengit-sbmj) and ${
+          noMirrorFallback ? "--no-mirror-fallback was requested" : "no legacy mirror is configured"
+        }`,
+      );
+    }
+    const notice = `COMPATIBILITY FALLBACK (frankengit-br5r): forge returned 404 on /api/v1/source/whole-tree (predates frankengit-sbmj); using explicitly configured legacy mirror until fg is redeployed. Pass --no-mirror-fallback to refuse.`;
+    console.error(notice);
+    step(notice);
+    const { loadLegacyMirror } = await import("./legacy-mirror");
+    legacyBundle = await loadLegacyMirror(cfg.mirror, ad, branch, step);
+  } else {
+    throw err;
+  }
+}
+
+if (treeData) {
+  snapshotHead = treeData.snapshotToken;
+  entries = treeData.entries;
+  refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
+  tipRef = refs.find((r) => r.name === tipRefName)!;
+  step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
+} else {
+  refs = legacyBundle!.refs;
+  tipRef = legacyBundle!.tipRef;
+  entries = legacyBundle!.entries;
+}
+
 const byPath = new Map(entries.map((e) => [e.path, e]));
 const children = new Map<string, TreeEntry[]>([["", []]]);
 for (const e of entries) if (e.type === "tree") children.set(e.path, []);
@@ -142,48 +185,63 @@ for (const e of entries) {
 }
 const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
 for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
 
-const commits = new Map<string, Commit>();
-const commitAnchor = new Map<string, { ref: string; tip: string }>();
-const defaultRange = await commitRange(forge, {
-  ref: tipRef.name,
-  format,
-  expectedHead: snapshotHead,
-  expectedRefTip: tipRef.commit,
-});
-const order: string[] = [];
-for (const c of defaultRange.commits) {
-  commits.set(c.oid, c);
-  commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
-  order.push(c.oid);
-}
-for (const r of refs) {
-  if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
-  const branchRange = await commitRange(forge, {
-    ref: r.name,
+if (treeData) {
+  step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead!.slice(0, 20)}…)`);
+  commits = new Map<string, Commit>();
+  const defaultRange = await commitRange(forge, {
+    ref: tipRef.name,
     format,
-    expectedHead: snapshotHead,
-    expectedRefTip: r.commit,
-    stopWhenKnown: commits,
+    expectedHead: snapshotHead!,
+    expectedRefTip: tipRef.commit,
   });
-  for (const c of branchRange.commits) {
-    if (!commits.has(c.oid)) {
-      commits.set(c.oid, c);
-      commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
+  order = [];
+  for (const c of defaultRange.commits) {
+    commits.set(c.oid, c);
+    commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
+    order.push(c.oid);
+  }
+  for (const r of refs) {
+    if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
+    const branchRange = await commitRange(forge, {
+      ref: r.name,
+      format,
+      expectedHead: snapshotHead!,
+      expectedRefTip: r.commit,
+      stopWhenKnown: commits,
+    });
+    for (const c of branchRange.commits) {
+      if (!commits.has(c.oid)) {
+        commits.set(c.oid, c);
+        commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
+      }
     }
   }
-}
-step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
+  step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
 
-const last = await forgeLastChanges(forge, {
-  ref: tipRef.name,
-  format,
-  expectedHead: snapshotHead,
-  expectedRefTip: tipRef.commit,
-});
-if (!last.has("")) last.set("", tipRef.commit);
-step(`last change found for ${last.size} paths`);
+  last = await forgeLastChanges(forge, {
+    ref: tipRef.name,
+    format,
+    expectedHead: snapshotHead!,
+    expectedRefTip: tipRef.commit,
+    maxCommits: 128,
+    maxTreeEntries: 500_000,
+    stopWhenResolved: byPath,
+    onProgress: ({ windows, commitsScanned, resolved, remainingTipPaths, windowCommits }) => {
+      if (windows % 25 === 0) {
+        step(
+          `last-changes: ${windows} windows, ${commitsScanned} commits scanned, ${resolved} paths resolved (${remainingTipPaths ?? 0} tip paths remaining, window=${windowCommits})`,
+        );
+      }
+    },
+  });
+  if (!last.has("")) last.set("", tipRef.commit);
+  step(`last change found for ${last.size} paths`);
+} else {
+  commits = legacyBundle!.commits;
+  order = legacyBundle!.order;
+  last = legacyBundle!.last;
+}
 
 const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
 step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
@@ -248,13 +306,15 @@ const chrome: Chrome = {
 /* ---------------------------------------------------------------- files */
 
 const readBytes = (e: TreeEntry) =>
-  readBlob(forge, {
-    ref: tipRef.name,
-    path: e.path,
-    format,
-    expectedHead: snapshotHead,
-    expectedCommit: tipRef.commit,
-  });
+  legacyBundle
+    ? legacyBundle.readBlob(e)
+    : readBlob(forge, {
+        ref: tipRef.name,
+        path: e.path,
+        format,
+        expectedHead: snapshotHead!,
+        expectedCommit: tipRef.commit,
+      });
 const readText = async (e: TreeEntry) => new TextDecoder("utf-8", { fatal: false }).decode(await readBytes(e));
 
 const readmeFor = (dir: string) => {
@@ -262,8 +322,9 @@ const readmeFor = (dir: string) => {
   return kids.find((e) => /\.(md|markdown|mdown)$/i.test(e.path)) ?? kids[0];
 };
 
-{
-  const readme = readmeFor("");
+try {
+  {
+    const readme = readmeFor("");
   await putPage("", home(repo, { readme: readme && { entry: readme, text: await readText(readme) }, issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
   let n = 0;
   for (const e of entries) {
@@ -338,19 +399,27 @@ await store.put({
   step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
   let n = 0;
   let oversized = 0;
-  for (const oid of todo) {
-    const commit = commits.get(oid)!;
-    const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
-    const { files, listedOnly } = await commitDiff(forge, {
-      ref: anchor.ref,
-      format,
-      expectedHead: snapshotHead,
-      expectedRefTip: anchor.tip,
-      atCommit: commit.oid,
+  if (legacyBundle) {
+    const res = await legacyBundle.readCommitDiffs(todo, async (commit, files) => {
+      await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
+      if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
     });
-    if (listedOnly) oversized++;
-    await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
-    if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+    oversized = res.oversized;
+  } else {
+    for (const oid of todo) {
+      const commit = commits.get(oid)!;
+      const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
+      const { files, listedOnly } = await commitDiff(forge, {
+        ref: anchor.ref,
+        format,
+        expectedHead: snapshotHead!,
+        expectedRefTip: anchor.tip,
+        atCommit: commit.oid,
+      });
+      if (listedOnly) oversized++;
+      await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
+      if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+    }
   }
   step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
 }
@@ -409,39 +478,48 @@ for (const h of pullData.pulls) {
   let prCommits: Commit[] = [];
   let files: FileDiff[] | undefined;
   if (d) {
-    const stopSet = new Set<string>([d.target_tip]);
-    if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
-    if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
-      const range = await commitRange(forge, {
-        ref: d.source_ref,
-        format,
-        expectedHead: snapshotHead,
-        expectedRefTip: d.source_tip,
-        stopWhenKnown: stopSet,
-        maxTotal: 250,
-      }).catch(() => undefined);
-      if (range) {
-        prCommits = [...range.commits].reverse();
-        for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
-      }
+    if (legacyBundle) {
+      const prData = await legacyBundle.readPullCommitsAndDiff(h, commits);
+      prCommits = prData.prCommits;
+      files = prData.files;
     } else {
-      const chain: Commit[] = [];
-      const seen = new Set<string>();
-      let cur: string | undefined = d.source_tip;
-      while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
-        seen.add(cur);
-        const c = commits.get(cur);
-        if (!c) break;
-        chain.push(c);
-        cur = c.parents[0];
+      const stopSet = new Set<string>([d.target_tip]);
+      if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
+      if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
+        const range = await commitRange(forge, {
+          ref: d.source_ref,
+          format,
+          expectedHead: snapshotHead!,
+          expectedRefTip: d.source_tip,
+          stopWhenKnown: stopSet,
+          maxTotal: 250,
+        }).catch(() => undefined);
+        if (range) {
+          prCommits = [...range.commits].reverse();
+          for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
+        }
+      } else {
+        const chain: Commit[] = [];
+        const seen = new Set<string>();
+        let cur: string | undefined = d.source_tip;
+        while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
+          seen.add(cur);
+          const c = commits.get(cur);
+          if (!c) break;
+          chain.push(c);
+          cur = c.parents[0];
+        }
+        prCommits = chain.reverse();
       }
-      prCommits = chain.reverse();
+      files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead! });
     }
-    files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead });
   }
   await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
 }
-step(`${pullData.pulls.length} pull request pages`);
+  step(`${pullData.pulls.length} pull request pages`);
+} finally {
+  legacyBundle?.close();
+}
 
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
