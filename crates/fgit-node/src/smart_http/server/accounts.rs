@@ -232,8 +232,10 @@ pub(super) fn serve(
     let lanes = profile.identity_lanes();
     let node = lanes
         .lease_with_cancel(&|| !deadline.expired())
-        .ok()
-        .ok_or(Status::Unavailable)?;
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+            _ => Status::Unavailable,
+        })?;
     let context = node.session_request_context(&deadline);
 
     let auth_result = drive_request_while(

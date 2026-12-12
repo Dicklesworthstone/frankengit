@@ -241,8 +241,12 @@ fn prepare_head(
     let node = profile
         .nodes
         .lease_with_cancel(&|| !lease_deadline.expired())
-        .ok()
-        .ok_or_else(ApiError::unavailable)?;
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => {
+                ApiError::new(Status::Timeout, "event_read_cancelled")
+            }
+            _ => ApiError::unavailable(),
+        })?;
     let result = execute(&node, &request, grant, profile.maximum_response_bytes);
     // Recheck even a refused read: snapshot movement itself reveals repository
     // activity and must not outlive the credential that authorized the wait.

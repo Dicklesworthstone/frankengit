@@ -413,20 +413,34 @@ pub(super) fn serve(
     let session = grant.session(idempotency_key);
 
     // 4. Lease a pooled OneNode and execute under the request deadline.
-    let Ok(node) = ctx
+    let node = match ctx
         .profile
         .nodes
         .lease_with_cancel(&|| !ctx.deadline.expired())
-    else {
-        return finish_error(
-            writer,
-            ctx.envelope.version,
-            &fields,
-            Status::Unavailable,
-            "node_pool_exhausted",
-            "repository node pool unavailable",
-            started,
-        );
+    {
+        Ok(node) => node,
+        Err(crate::node_lanes::NodeLaneRefusal::Cancelled) => {
+            return finish_error(
+                writer,
+                ctx.envelope.version,
+                &fields,
+                Status::Timeout,
+                "request_timeout",
+                "request deadline expired before repository node lease",
+                started,
+            );
+        }
+        Err(_) => {
+            return finish_error(
+                writer,
+                ctx.envelope.version,
+                &fields,
+                Status::Unavailable,
+                "node_pool_exhausted",
+                "repository node pool unavailable",
+                started,
+            );
+        }
     };
 
     let mut restored_ok = true;

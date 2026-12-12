@@ -2638,9 +2638,12 @@ fn serve_connection_with_routes_and_metrics(
         let node = profile
             .nodes
             .lease_with_cancel(&|| !admission_deadline.expired())
-            .map_err(|error| {
-                eprintln!("Smart HTTP refused repository lease: {error}");
-                Status::Unavailable
+            .map_err(|error| match error {
+                crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+                other => {
+                    eprintln!("Smart HTTP refused repository lease: {other}");
+                    Status::Unavailable
+                }
             })?;
         let result = (|| -> Result<(), Status> {
             if envelope.expect_continue {
