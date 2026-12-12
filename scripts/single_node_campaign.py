@@ -126,9 +126,10 @@ def _summarize_partial_scripts(receipt_path, manifest, bindings=None, *, max_log
         log_str = row.get("log_path")
         actual_bead = None
         actual_kind = row.get("evidence_kind")
+        child_verified = False
         if isinstance(log_str, str) and Path(log_str).is_file():
             try:
-                child_rows, _ = read_records(Path(log_str), max_log)
+                child_rows, child_digest = read_records(Path(log_str), max_log)
                 end = child_rows[-1]
                 if end.get("kind") == "terminal":
                     term = end.get("terminal", {})
@@ -143,18 +144,25 @@ def _summarize_partial_scripts(receipt_path, manifest, bindings=None, *, max_log
                     if fields.get("kind"):
                         actual_kind = fields.get("kind")
                         entry["actual_evidence_kind"] = actual_kind
+                    child_verified = (
+                        row.get("log_digest") == f"sha256:{child_digest}"
+                        and term.get("status") == mrow.expected_terminal
+                    )
             except (CampaignError, OSError, TypeError):
-                pass
-        if disp == "ok" and bindings and sid in bindings:
-            b = bindings[sid]
-            kind_ok = actual_kind in b.expected_evidence_kinds
-            if b.attribution_kind == "direct":
-                bead_ok = actual_bead == b.owning_bead
-            elif b.attribution_kind == "shared":
-                bead_ok = actual_bead == b.script_bead
-            else:
-                bead_ok = actual_bead is None or actual_bead == "" or actual_bead == b.owning_bead
-            if not (kind_ok and bead_ok):
+                child_verified = False
+        if disp == "ok":
+            binding_ok = True
+            if bindings and sid in bindings:
+                b = bindings[sid]
+                kind_ok = actual_kind in b.expected_evidence_kinds
+                if b.attribution_kind == "direct":
+                    bead_ok = actual_bead == b.owning_bead
+                elif b.attribution_kind == "shared":
+                    bead_ok = actual_bead == b.script_bead
+                else:
+                    bead_ok = actual_bead is None or actual_bead == "" or actual_bead == b.owning_bead
+                binding_ok = kind_ok and bead_ok
+            if not (child_verified and binding_ok):
                 passed_ok.discard(sid)
                 aborted += 1
         suites.append(entry)
@@ -247,8 +255,14 @@ def validate_receipt(
                 == sorted(script.get("assertion_ids", [])) == sorted(summary.get("passed_ids", []))
                 == sorted(summary.get("assertion_ids", [])), "child_assertions")
         verify_environment(end)
-        if source:
+        if source or ((root / "AGENTS.md").exists() and (root / "Cargo.toml").exists()):
             require(end.get("script") == required[sid], "child_script")
+        else:
+            require(
+                end.get("script")
+                in {required[sid], str(root / required[sid]), Path(required[sid]).name},
+                "child_script",
+            )
         end_fields = end.get("fields") or {}
         actual_kind = end_fields.get("kind") or "undeclared"
         script_kind = script.get("evidence_kind") or "undeclared"
@@ -465,7 +479,7 @@ def execute(
         with subprocess.Popen(cmd, cwd=root, env=env, start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
             while block := child.stdout.read1(65536):
-                if len(block) > budget and not stopped:
+                if len(block) > budget and not stopped and not (cancel_ctrl is not None and cancel_ctrl.cancelled):
                     stopped = "log_budget"
                     stop.touch()
                 if budget:

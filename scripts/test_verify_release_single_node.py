@@ -14,6 +14,7 @@ Exercises:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -1221,6 +1222,94 @@ exec "{paths['run_all']}" "$@"
                     self.assertEqual(r2["refusal_cause"], "release_input_override")
                     self.assertEqual(r2["suites_passed"], 0)
                     self.assertFalse(r2["release_evidence"])
+
+    def test_fresh_eyes_hardening_heredoc_triples_partial_digest_and_child_script(self) -> None:
+        from single_node_campaign import CampaignError, _summarize_partial_scripts, validate_receipt
+        from verify_release_single_node import parse_declared_target
+
+        # 1. Malformed / bogus triples rejected as invalid_target.
+        for bad_triple in (
+            "bogus-vendor-linux-gnu",
+            "x86_64-apple-darwin-extra",
+            "x86_64-unknown-linux-bogus",
+            "x86_64-pc-windows-bogus",
+            "any",
+        ):
+            with self.subTest(bad_triple=bad_triple), self.assertRaises(ProfileValidationError) as ctx:
+                parse_declared_target(bad_triple)
+            self.assertEqual(ctx.exception.cause, "invalid_target")
+
+        # 2. Quoted/commented '<<EOF' cannot spoof heredoc mode to hide a bad fge_kind or bead.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-heredoc-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["suite_a"].write_text(
+                """#!/usr/bin/env bash
+set -euo pipefail
+E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "${FGE_LIB:-$E2E_ROOT/lib.sh}"
+echo "<<FAKE_HEREDOC" >/dev/null # also <<ANOTHER_FAKE
+fge_init fixture-spoof
+fge_kind static-check
+fge_phase assert
+fge_assert_eq FIX-A-001 ok ok 'fixture assertion passed'
+fge_phase teardown
+""",
+                encoding="utf-8",
+            )
+            paths["suite_a"].chmod(0o755)
+            rec = self.diagnostic(root, code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "evidence_kind_mismatch")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 3. target_class is populated accurately on inapplicable_target / incompatible_host_target.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-tclass-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            rec_incompat = self.diagnostic(
+                root,
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--host-target",
+                "x86_64-unknown-linux-gnu",
+                code=1,
+            )
+            self.assertEqual(rec_incompat["refusal_cause"], "incompatible_host_target")
+            self.assertEqual(rec_incompat["target_class"], "linux")
+
+        # 4. Partial-receipt summarizer refuses to credit an 'ok' suite with a corrupted child log,
+        #    and validate_receipt refuses a swapped child log script path even in diagnostic mode.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-child-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            ok_rec = self.diagnostic(root, code=0)
+            receipt = Path(ok_rec["campaign"]["receipt"])
+            manifest = parse_manifest(paths["manifest"])
+            bindings = parse_suite_bindings(paths["bindings"])
+
+            # Corrupt suite_a child log -> _summarize_partial_scripts must drop suite_a from passed_ok.
+            log_a = receipt.parent / "scripts" / "suites-alpha-check_a" / "attempt-1" / "e2e.ndjson"
+            orig_log_a = log_a.read_bytes()
+            log_a.write_bytes(b'{"truncated": true')
+            passed_ok, _, aborted, _ = _summarize_partial_scripts(receipt, manifest, bindings)
+            self.assertNotIn("suites-alpha-check_a", passed_ok)
+            self.assertIn("suites-beta-check_b", passed_ok)
+            self.assertEqual(aborted, 1)
+
+            # Rewrite suite_a child log with a swapped script path + updated receipt digest -> child_script.
+            rows_a = [json.loads(l) for l in orig_log_a.splitlines()]
+            rows_a[-1]["script"] = "scripts/e2e/suites/beta/check_b.sh"
+            new_log_a = "".join(json.dumps(r) + "\n" for r in rows_a).encode("utf-8")
+            log_a.write_bytes(new_log_a)
+            new_digest = "sha256:" + hashlib.sha256(new_log_a).hexdigest()
+            rec_rows = [json.loads(l) for l in receipt.read_text().splitlines()]
+            for rr in rec_rows:
+                if rr.get("script_id") == "suites-alpha-check_a":
+                    rr["log_digest"] = new_digest
+            receipt.write_text("".join(json.dumps(r) + "\n" for r in rec_rows), encoding="utf-8")
+            with self.assertRaisesRegex(CampaignError, "child_script"):
+                validate_receipt(receipt, root, manifest, "single-node", bindings=bindings)
 
 
 if __name__ == "__main__":

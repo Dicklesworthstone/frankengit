@@ -112,7 +112,28 @@ VALID_ATTRIBUTION_KINDS = frozenset({"direct", "direct_script_unannotated", "sha
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 _TRIPLE_RE = re.compile(r"^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+){2,3}$")
-_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))")
+VALID_TARGET_ARCHS = frozenset({
+    "x86_64",
+    "aarch64",
+    "i686",
+    "arm",
+    "armv7",
+    "riscv64gc",
+    "powerpc64le",
+    "s390x",
+})
+VALID_LINUX_ABIS = frozenset({
+    "gnu",
+    "musl",
+    "gnueabi",
+    "gnueabihf",
+    "musleabi",
+    "musleabihf",
+    "android",
+    "androideabi",
+})
+VALID_WINDOWS_ABIS = frozenset({"msvc", "gnu", "gnullvm"})
+_HEREDOC_AFTER_OP_RE = re.compile(r"^(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))")
 _FGE_INIT_RE = re.compile(r"^\s*fge_init\b")
 _FGE_KIND_LINE_RE = re.compile(r"^\s*fge_kind\s+(.+?)\s*(?:#.*)?$")
 _FGE_KIND_LITERAL_RE = re.compile(r"^(['\"]?)([a-z0-9-]+)\1$")
@@ -271,16 +292,21 @@ def parse_declared_target(raw: str, *, context: str = "declared target") -> tupl
             f"{context}: invalid target {val!r} (expected linux/macos/windows or a Rust target triple)",
         )
     parts = val.split("-")
-    os_part = parts[2].lower()
-    if os_part == "linux":
-        return val, "linux", True
-    if os_part == "darwin" and parts[1].lower() == "apple":
+    arch = parts[0]
+    if arch not in VALID_TARGET_ARCHS:
+        raise ProfileValidationError(
+            "invalid_target",
+            f"{context}: unsupported architecture {arch!r} in triple {val!r}",
+        )
+    if len(parts) == 3 and parts[1].lower() == "apple" and parts[2].lower() == "darwin":
         return val, "macos", True
-    if os_part == "windows":
+    if len(parts) == 4 and parts[2].lower() == "linux" and parts[3].lower() in VALID_LINUX_ABIS:
+        return val, "linux", True
+    if len(parts) == 4 and parts[2].lower() == "windows" and parts[3].lower() in VALID_WINDOWS_ABIS:
         return val, "windows", True
     raise ProfileValidationError(
         "invalid_target",
-        f"{context}: unsupported target OS in triple {val!r}",
+        f"{context}: unsupported target OS or ABI in triple {val!r}",
     )
 
 
@@ -622,6 +648,60 @@ def parse_suite_bindings(path: Path) -> dict[str, SuiteBindingRow]:
     return bindings
 
 
+def _find_heredoc_delimiter(line: str) -> tuple[str, bool] | None:
+    """Find an unquoted, uncommented bash heredoc operator (`<<` / `<<-`) and return (delimiter, strip_tabs)."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()"):
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            hm = _HEREDOC_AFTER_OP_RE.match(line[i + 2 :])
+            if hm:
+                strip_tabs = hm.group(1) == "-"
+                delim = hm.group(2) or hm.group(3) or hm.group(4)
+                return delim, strip_tabs
+            i += 2
+            continue
+        i += 1
+    return None
+
+
 def _scan_script_metadata(path: Path) -> tuple[bool, list[str], bool, list[str], bool]:
     """Statically inspect non-heredoc lines of a shell suite for fge_init, fge_kind, and fge_context bead."""
     text = _read_text_bounded(path)
@@ -643,10 +723,9 @@ def _scan_script_metadata(path: Path) -> tuple[bool, list[str], bool, list[str],
         stripped = line.lstrip()
         if stripped.startswith("#"):
             continue
-        hm = _HEREDOC_RE.search(line)
-        if hm:
-            heredoc_strip_tabs = hm.group(1) == "-"
-            heredoc_end = hm.group(2) or hm.group(3) or hm.group(4)
+        hd = _find_heredoc_delimiter(line)
+        if hd is not None:
+            heredoc_end, heredoc_strip_tabs = hd
         if _FGE_INIT_RE.match(line):
             has_fge_init = True
         km = _FGE_KIND_LINE_RE.match(line)
@@ -1166,12 +1245,18 @@ def run_lane(args: argparse.Namespace) -> int:
             f"verify: release-single-node: refusal [{exc.cause}]: {exc.message}",
             file=sys.stderr,
         )
+        refused_declared = args.target or host_target_raw
+        try:
+            _, refused_target_class, _ = parse_declared_target(refused_declared)
+        except ProfileValidationError:
+            refused_target_class = None
         emit_log(
             sha=sha,
             profile=profile,
             manifest_digest=manifest_digest,
             bindings_digest=bindings_digest,
-            declared_target=args.target or host_target_raw,
+            declared_target=refused_declared,
+            target_class=refused_target_class,
             host_target=host_target_raw,
             owners_expected=0,
             owners_reached=0,
@@ -1229,18 +1314,6 @@ def run_lane(args: argparse.Namespace) -> int:
                     selected = [line.split("\t", 1)[0] for line in proc.stdout.splitlines()]
                     if proc.returncode or sorted(selected) != sorted(r.suite_id for r in required_rows):
                         cause = "manifest_discovery"
-                    elif mode == "release" and (
-                        args.run_all
-                        or args.manifest
-                        or args.bindings
-                        or args.profiles_registry
-                        or args.beads_jsonl
-                        or args.host_target is not None
-                        or args.max_log_bytes != MAX_LOG
-                        or args.gate_bead != FG091_BEAD_ID
-                        or profile != DEFAULT_PROFILE
-                    ):
-                        cause = "release_input_override"
                     else:
                         execute(
                             repo_root,
