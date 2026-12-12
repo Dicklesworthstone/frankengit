@@ -116,6 +116,12 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
 
         // Concurrent client session arriving for the EXACT SAME basis B2 must
         // wait on the in-flight warm-up rather than starting a second walk.
+        let (wait_b2_tx, wait_b2_rx) = mpsc::channel();
+        config
+            .upload_visibility_cache()
+            .set_wait_entered_hook(Some(Arc::new(move || {
+                let _ = wait_b2_tx.send(());
+            })));
         let waiter_config = config.clone();
         let waiter = thread::spawn(move || {
             let child = OneNode::open_existing(waiter_config).unwrap();
@@ -138,9 +144,11 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
             (objects, ptr)
         });
 
-        // Give the waiter a brief moment to enter the single-flight slot and
-        // confirm it has NOT finished while the B2 warm-up is still paused.
-        thread::sleep(Duration::from_millis(50));
+        // Wait deterministically until the B2 waiter actually enters the
+        // single-flight slot before verifying it stays blocked until release.
+        wait_b2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("exact-basis B2 waiter entered single-flight wait");
         assert!(
             !waiter.is_finished(),
             "exact-basis waiter must wait for the in-flight warm-up walk"
@@ -176,6 +184,7 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
         // Drop hidden_ancestor ONLY AFTER B2's seeded warm-up finished cleanly.
         drop(hidden_ancestor);
         config.upload_visibility_cache().set_walk_hook(None);
+        config.upload_visibility_cache().set_wait_entered_hook(None);
 
         // Next session on B2 pins the exact same Arc allocation published by
         // the warmer and reused by the single-flight waiter.
@@ -237,6 +246,12 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
             .recv_timeout(Duration::from_secs(10))
             .expect("B3 warmer entered walk_visible_graph");
 
+        let (wait_b3_tx, wait_b3_rx) = mpsc::channel();
+        config
+            .upload_visibility_cache()
+            .set_wait_entered_hook(Some(Arc::new(move || {
+                let _ = wait_b3_tx.send(());
+            })));
         let waiter_b3_config = config.clone();
         let waiter_b3 = thread::spawn(move || {
             let child = OneNode::open_existing(waiter_b3_config).unwrap();
@@ -257,7 +272,9 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
             child.shutdown().unwrap();
             objects
         });
-        thread::sleep(Duration::from_millis(50));
+        wait_b3_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("exact-basis B3 waiter entered single-flight wait");
         assert!(
             !waiter_b3.is_finished(),
             "exact-basis B3 waiter must wait for the in-flight B3 warm-up"
@@ -291,6 +308,7 @@ fn single_flight_waiter_reuses_seeded_head_change_walk_while_different_basis_com
         assert!(matches!(warm_b3_res, WarmupOutcome::Warmed { .. }));
         assert_eq!(waiter_b3.join().unwrap(), visible);
         config.upload_visibility_cache().set_walk_hook(None);
+        config.upload_visibility_cache().set_wait_entered_hook(None);
 
         let stats = node.upload_visibility_cache_detailed_stats();
         assert_eq!(
@@ -368,6 +386,12 @@ fn single_flight_waiter_honors_its_own_deadline_without_aborting_leader() {
 
         // A waiter whose own deadline expires while waiting fails closed
         // without incrementing reused/computed and without aborting the leader.
+        let (wait_tx, wait_rx) = mpsc::channel();
+        config
+            .upload_visibility_cache()
+            .set_wait_entered_hook(Some(Arc::new(move || {
+                let _ = wait_tx.send(());
+            })));
         let req = node.request_context();
         let mat = node
             .runtime()
@@ -378,6 +402,10 @@ fn single_flight_waiter_honors_its_own_deadline_without_aborting_leader() {
         let err =
             node.prepare_visible_upload_pack(&req, &mat, &WireLimits::default(), &short_deadline);
         assert!(err.is_err());
+        assert!(
+            wait_rx.try_recv().is_ok(),
+            "short-deadline waiter must have entered the single-flight wait before expiring"
+        );
         assert_eq!(
             node.upload_visibility_cache_detailed_stats(),
             VisibleProjectionCacheStats::default()
@@ -387,6 +415,7 @@ fn single_flight_waiter_honors_its_own_deadline_without_aborting_leader() {
         let warm_res = warmer.join().unwrap().unwrap();
         assert!(matches!(warm_res, WarmupOutcome::Warmed { .. }));
         config.upload_visibility_cache().set_walk_hook(None);
+        config.upload_visibility_cache().set_wait_entered_hook(None);
 
         let after = prepare(&node).unwrap();
         assert!(!after.closure.objects().is_empty());

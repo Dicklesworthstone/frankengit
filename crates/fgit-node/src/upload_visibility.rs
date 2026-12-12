@@ -223,6 +223,8 @@ pub struct VisibleProjectionCache {
     head_change_epoch: AtomicU64,
     #[cfg(test)]
     walk_hook: RwLock<Option<WalkHook>>,
+    #[cfg(test)]
+    wait_entered_hook: RwLock<Option<WalkHook>>,
 }
 
 impl std::fmt::Debug for VisibleProjectionCache {
@@ -336,6 +338,26 @@ impl VisibleProjectionCache {
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_wait_entered_hook(&self, hook: Option<WalkHook>) {
+        *self
+            .wait_entered_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn notify_wait_entered(&self) {
+        let hook = self
+            .wait_entered_hook
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn lookup_cached(&self, key: &ProjectionKey<'_>) -> Option<Arc<VisibleProjection>> {
         // A poisoned lock only loses the reuse; the session recomputes.
         self.entry.read().ok().and_then(|entry| {
@@ -383,6 +405,8 @@ impl VisibleProjectionCache {
         live: &dyn Fn() -> bool,
     ) -> WaitOutcome {
         const WAIT_SLICE: StdDuration = StdDuration::from_millis(5);
+        #[cfg(test)]
+        self.notify_wait_entered();
         let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &*state {
