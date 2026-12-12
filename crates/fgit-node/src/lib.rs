@@ -5320,6 +5320,7 @@ fn reachable_within_permitted_closure_bounded(
         source
             .selection_checkpoint()
             .map_err(NodePackMaterializationRefusal::from)?;
+        let mut previous = None;
         for reference in source
             .references(&id)
             .map_err(NodePackMaterializationRefusal::from)?
@@ -5341,6 +5342,13 @@ fn reachable_within_permitted_closure_bounded(
                 )
                 .into());
             }
+            // Consecutive tree entries can name the same object. After the
+            // first edge it is either visited or outside the immutable
+            // closure. Only skip the set lookups, never the poll or charge.
+            if previous == Some(reference) {
+                continue;
+            }
+            previous = Some(reference);
             // Only permitted IDs enter this walk's visited set. A shared
             // child still pays the edge budget and checkpoint above, but
             // needs no second lookup in the authenticated closure.
@@ -15189,6 +15197,60 @@ mod tests {
             "a C1 -> C0 have must omit C0, its tree, and its blob while retaining C1's distinct tree"
         );
         node.shutdown().expect("node closes cleanly");
+    }
+
+    #[test]
+    fn adjacent_edges_pay_every_checkpoint_even_for_denied_and_held_children() {
+        let [root, held, other, hidden] = [1, 2, 3, 4].map(graph_oid);
+        let closure = PermittedObjectClosure::new(BTreeSet::from([root, held, other]));
+        let source = GraphTraversalSource {
+            edges: BTreeMap::from([
+                (
+                    root,
+                    vec![held, held, hidden, hidden, other, other, held, held],
+                ),
+                (held, vec![held]),
+                (other, vec![root]),
+            ]),
+            checkpoints: Cell::new(0),
+            reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
+        };
+        let limits = fgit_pack::PackLimits {
+            max_entries: 3,
+            ..Default::default()
+        };
+        let select = |budget| {
+            super::selected_pack_ids_and_held_with_edge_limit(
+                &source,
+                &closure,
+                Some(&[root]),
+                &[hidden, held],
+                &limits,
+                budget,
+            )
+        };
+        // Cut in the middle of the denied pair. The first hidden edge
+        // cannot exempt its duplicate from the original traversal limit.
+        assert!(matches!(
+            select(3),
+            Err(super::NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), fgit_pack::PackWriteError::Pack(
+                    fgit_pack::PackError::EntryCountLimit { actual: 4, limit: 3 }
+                ))
+        ));
+        assert_eq!(source.edges_yielded.get(), 4);
+        assert_eq!(source.checkpoints.get(), 6); // root, pop, four edges
+        source.edges_yielded.set(0);
+        source.reference_reads.set(0);
+        source.checkpoints.set(0);
+        let (selected, bases) = select(10).unwrap();
+        assert_eq!(selected, vec![root, other]);
+        assert_eq!(bases, BTreeSet::from([held]));
+        assert_eq!(source.reference_reads.get(), 4); // three wanted objects, one held
+        assert_eq!(source.edges_yielded.get(), 11);
+        // Three roots, four frontier pops, eleven edges, three subtractions.
+        assert_eq!(source.checkpoints.get(), 21);
     }
 
     #[test]
