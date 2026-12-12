@@ -1617,40 +1617,19 @@ pub(crate) fn checkpoint_pack_context(context: &FsqliteCx) -> PackContextCheckpo
     PackContextCheckpoint::Stopped { budget_exhaustion }
 }
 
-/// Whether admission catch-up stopped because its context stopped: the scope
-/// was cancelled, or an authority operation timed out or was cancelled, either
-/// directly or as the interrupted step of an immutable batch or a
-/// decision-history read. Integrity, absence and resource refusals are not
-/// stops, even when they happen after the clock ran out.
+/// Whether admission catch-up stopped because its context stopped. This is the
+/// same classification read-only preparation already uses
+/// (`treefs_workspace::read_refusal::materialization`): the scope was
+/// cancelled, or an authority operation timed out or was cancelled, directly or
+/// nested in an immutable batch, a decision-history read, a delivery or
+/// epoch-advance read, or a cancellation-in-progress root. Integrity, absence
+/// and resource refusals are not stops, even when they happen after the clock
+/// ran out.
 fn admission_stopped_by_context(error: &AdmissionMaterializationRefusal) -> bool {
-    let stopped = |failure: &AuthorityFailure| {
-        matches!(
-            failure,
-            AuthorityFailure::Ambiguous(
-                fgit_authority::AmbiguityReason::Timeout
-                    | fgit_authority::AmbiguityReason::Cancelled
-            )
-        )
-    };
-    match error {
-        AdmissionMaterializationRefusal::Cancelled => true,
-        AdmissionMaterializationRefusal::Authority(failure)
-        | AdmissionMaterializationRefusal::ImmutableBatch(
-            fgit_authority::ImmutableBatchFailure::Interrupted {
-                source: failure, ..
-            },
-        ) => stopped(failure),
-        AdmissionMaterializationRefusal::DecisionHistory(outcome) => {
-            if let fgit_authority::OutcomeFailure::Seal(seal) = outcome.as_ref()
-                && let fgit_authority::SealFailure::Store(failure) = seal.as_ref()
-            {
-                stopped(failure)
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    matches!(
+        treefs_workspace::read_refusal::materialization(error),
+        Some(treefs_workspace::read_refusal::ReadRefusalClass::Cancelled)
+    )
 }
 
 /// The command clock can run out during materializer catch-up, before any
@@ -15537,11 +15516,12 @@ mod tests {
         );
         assert!(expired.ended_at_deadline(), "{expired}");
 
-        // The same stop can reach export one level down, as the interrupted
-        // step of an immutable batch or of a decision-history read; on the
-        // expired request it names the deadline too. On a live request it is
-        // returned unchanged, and so is an integrity or no-response refusal on
-        // the expired one.
+        // The same stop can reach export one level down: as the interrupted
+        // step of an immutable batch, of a decision-history read or of a
+        // delivery read, or as a cancellation-in-progress root. On the expired
+        // request it names the deadline too. On a live request it is returned
+        // unchanged, and so is an integrity, no-response or resource refusal
+        // on the expired one.
         let timed_out = || {
             fgit_authority::AuthorityFailure::Ambiguous(fgit_authority::AmbiguityReason::Timeout)
         };
@@ -15556,6 +15536,12 @@ mod tests {
                 AdmissionMaterializationRefusal::DecisionHistory(Box::new(
                     fgit_authority::OutcomeFailure::from(timed_out()),
                 )),
+                AdmissionMaterializationRefusal::Delivery(Box::new(
+                    fgit_admission::AdmissionError::Authority(timed_out()),
+                )),
+                AdmissionMaterializationRefusal::CanonicalRoot(
+                    fgit_types::RefusalCode::CancellationInProgress,
+                ),
             ]
         };
         for stop in nested_stops() {
@@ -15576,6 +15562,10 @@ mod tests {
                     fgit_authority::AmbiguityReason::NoResponse,
                 ),
             ),
+            // A throttled store is a resource refusal, not the clock.
+            AdmissionMaterializationRefusal::Authority(fgit_authority::AuthorityFailure::Refused(
+                fgit_authority::AuthorityRefusal::Throttled,
+            )),
             AdmissionMaterializationRefusal::HeadAbsent,
         ] {
             assert!(

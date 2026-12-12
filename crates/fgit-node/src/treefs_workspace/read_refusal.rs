@@ -15,7 +15,7 @@ use fgit_resource::CacheGrantRefusal;
 use fgit_types::RefusalCode;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ReadRefusalClass {
+pub(crate) enum ReadRefusalClass {
     Cancelled,
     Resource,
 }
@@ -61,7 +61,7 @@ pub(super) const fn pack(error: &PackWriteError) -> Option<ReadRefusalClass> {
     }
 }
 
-pub(super) fn materialization(error: &AdmissionMaterializationRefusal) -> Option<ReadRefusalClass> {
+pub(crate) fn materialization(error: &AdmissionMaterializationRefusal) -> Option<ReadRefusalClass> {
     match error {
         AdmissionMaterializationRefusal::Cancelled => Some(ReadRefusalClass::Cancelled),
         AdmissionMaterializationRefusal::Authority(error) => authority(error),
