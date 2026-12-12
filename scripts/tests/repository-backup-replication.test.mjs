@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, lstat, unlink, rm, symlin
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { performance } from 'node:perf_hooks';
 import { replicateRepositoryBackup, repositoryBackupReplicationOptions } from '../lib/repository-backup-replication.mjs';
 import { selectRepositoryBackup } from '../lib/repository-backup-selection.mjs';
 import { signRepositoryBackupFile } from '../lib/repository-backup-approval.mjs';
@@ -319,3 +320,55 @@ test('an existing archive with another hard link is not treated as private immut
   await assert.rejects(f.replicate(), hasCode('backup_replica_private_file_required'));
   await absent(f.paths.approval); assert.equal((await lstat(f.paths.input)).nlink, 2);
 });
+
+// Force the interval between link and unlink, without relying on FS timing.
+for (const object of ['archive', 'approval']) test(`reuse waits for the ${object} staging name before readback`, async t => {
+  const f = await fixture(t), staging = join(f.root, 'in-flight');
+  const target = object === 'archive' ? f.paths.input : f.paths.approval;
+  await writeFile(staging, object === 'archive' ? DATA : f.envelope, { mode: 0o600 });
+  await link(staging, target);
+  const before = await lstat(target);
+  let observed = 0;
+  const result = await f.replicate({ maximumTotalBytes: DATA.length * (object === 'archive' ? 2 : 3),
+    async onProgress(e) {
+      if (e.phase !== `${object}_settling`) return;
+      assert.equal((await lstat(target)).nlink, 2);
+      assert.equal(e.total_payload_bytes_read, String(DATA.length));
+      await unlink(staging); observed++;
+    } });
+  assert.equal(observed, 1); assert.equal(result.disposition[object], 'reused');
+  assert.equal((await lstat(target)).ino, before.ino);
+  assert.equal((await lstat(target)).nlink, 1);
+  assert.deepEqual(await readFile(f.paths.input), DATA);
+  assert.deepEqual(await readFile(f.paths.approval), f.envelope);
+  assert.equal(result.files_and_directory_synced, true); await noTemporary(f.destination);
+});
+
+for (const fault of ['cancelled', 'deadline', 'substitution', 'corrupt']) {
+  test(`concurrent publication preserves custody on ${fault}`, async t => {
+    const f = await fixture(t), controller = new AbortController(), staging = join(f.root, 'other-writer');
+    const clock = performance.now.bind(performance);
+    let elapsed = 0, observed = 0;
+    if (fault === 'deadline') t.mock.method(performance, 'now', () => clock() + elapsed);
+    await writeFile(staging, fault === 'corrupt' ? Buffer.alloc(DATA.length, 1) : DATA, { mode: 0o600 });
+    const expected = { cancelled: 'backup_cancelled', deadline: 'backup_deadline',
+      substitution: 'backup_replica_file_changed', corrupt: 'backup_replica_digest_mismatch' }[fault];
+    await assert.rejects(f.replicate({ signal: controller.signal, timeoutMs: 5000, async onProgress(e) {
+      if (e.phase === 'archive_staged') await link(staging, f.paths.input);
+      if (e.phase !== 'archive_settling') return;
+      observed++;
+      if (fault === 'cancelled') controller.abort();
+      if (fault === 'deadline') elapsed += 5001;
+      if (fault === 'corrupt') await unlink(staging);
+      if (fault === 'substitution') {
+        await unlink(f.paths.input);
+        await writeFile(f.paths.input, DATA, { flag: 'wx', mode: 0o600 });
+      }
+    } }), error => {
+      assert.equal(error.code, expected); assert.equal(error.publication_state, 'archive_visible');
+      assert.equal(error.cleanup_error, undefined); return true;
+    });
+    assert.equal(observed, 1); await absent(f.paths.approval); await noTemporary(f.destination);
+    if (fault !== 'corrupt') assert.deepEqual(await readFile(staging), DATA);
+  });
+}

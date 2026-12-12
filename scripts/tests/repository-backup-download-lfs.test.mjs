@@ -2,7 +2,9 @@
 // peer models pair identity over opaque JSON; it is NOT a Rust/FGLF verifier.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, readdir, lstat, rm, symlink } from 'node:fs/promises';
+import { readFile, writeFile, readdir, lstat, rm, symlink, link, unlink } from 'node:fs/promises';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -246,6 +248,88 @@ test('concurrent pair downloads converge on identical immutable outputs', async 
   assert.deepEqual(one.candidate, two.candidate); assert.equal(one.lfs_archive, two.lfs_archive);
   assert.equal((await readdir(f.destination)).length, 3); assert.deepEqual(await readFile(one.lfs_archive), LFS);
   for (const path of Object.values(f.paths)) assert.equal((await lstat(path)).nlink, 1);
+  await f.noQuarantine(); await f.noSockets();
+});
+
+// Barrier the actual downloads at a publication boundary. Each process has
+// its own TLS client, native-schema peer, independent directory and file FDs.
+async function pauseDownload(t, f, stop) {
+  const child = fork(new URL('./backup-publication-worker.mjs', import.meta.url), [], {
+    execArgv: [], timeout: 20000, serialization: 'advanced',
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  });
+  const receive = () => Promise.race([once(child, 'message').then(([m]) => m),
+    exited.then(([exit, signal]) => assert.fail(`missing operator receipt (${exit}, ${signal})`))]);
+  const paused = receive();
+  child.send({ options: { ...f.options, maximumTotalBytes: f.needed }, stop });
+  assert.deepEqual(await paused, { paused: stop });
+  return async (command = 'continue') => {
+    const terminal = receive();
+    child.send(command);
+    const receipt = await terminal;
+    assert.deepEqual(await exited, [command === 'cancel' ? 1 : 0, null]);
+    return receipt;
+  };
+}
+
+for (const winner of [0, 1]) test(`independent pair downloaders, writer ${winner} publishes first`, async t => {
+  const f = await fixture(t, winner ? 'sha256' : 'sha1');
+  const finish = await Promise.all([pauseDownload(t, f, 'archive_staged'), pauseDownload(t, f, 'archive_staged')]);
+  await absent(f.paths.approval);
+  const first = await finish[winner]();
+  const inode = await Promise.all(Object.values(f.paths).map(async path => (await lstat(path)).ino));
+  const other = await finish[1 - winner]();
+  assert.deepEqual(first.disposition, { archive: 'created', lfs: 'created', approval: 'created' });
+  assert.deepEqual(other.disposition, { archive: 'reused', lfs: 'reused', approval: 'reused' });
+  assert.equal(first.checkpoint.approval_sha256, digest(f.signed.envelope));
+  assert.deepEqual(other.checkpoint, first.checkpoint);
+  for (const receipt of [first, other]) {
+    assert.equal(receipt.state, 'complete'); assert.equal(receipt.files_and_directory_synced, true);
+    assert.equal(receipt.archive_readback_verified, true); assert.equal(receipt.lfs_readback_verified, true);
+    assert.ok(Number(receipt.bytes) > 0 && Number(receipt.bytes) <= f.needed);
+  }
+  for (const [i, path] of Object.values(f.paths).entries()) {
+    const stat = await lstat(path); assert.equal(stat.nlink, 1); assert.equal(stat.ino, inode[i]);
+  }
+  assert.deepEqual(await readFile(f.paths.input), f.source);
+  assert.deepEqual(await readFile(f.paths.lfs), LFS);
+  assert.deepEqual(await readFile(f.paths.approval), f.signed.envelope);
+  assert.equal((await readdir(f.destination)).length, 3); assert.equal(f.requests.length, 4);
+  await f.noQuarantine(); await f.noSockets();
+});
+
+for (const stop of ['archive_staged', 'lfs_durable']) test(`restart after operator cancellation at ${stop}`, async t => {
+  const f = await fixture(t), finish = await pauseDownload(t, f, stop);
+  assert.equal((await finish('cancel')).code, 'backup_cancelled');
+  await absent(f.paths.approval); await f.noQuarantine();
+  assert.equal((await readdir(f.destination)).length, stop === 'lfs_durable' ? 2 : 0);
+  const resumed = await f.run();
+  assert.equal(resumed.publication.disposition.lfs, stop === 'lfs_durable' ? 'reused' : 'created');
+  assert.deepEqual(await readFile(f.paths.lfs), LFS);
+  assert.deepEqual(await readFile(f.paths.input), f.source);
+  assert.deepEqual(await readFile(f.paths.approval), f.signed.envelope);
+  await f.noQuarantine(); await f.noSockets();
+});
+
+test('companion waits for a competing staging link before publishing approval', async t => {
+  const f = await fixture(t), stage = join(f.root, 'companion-stage');
+  await writeFile(stage, LFS, { mode: 0o600 });
+  let waits = 0;
+  const result = await f.run({ maximumTotalBytes: f.needed, async onProgress(e) {
+    if (e.phase !== 'publication') return;
+    if (e.event.phase === 'lfs_staged') await link(stage, f.paths.lfs);
+    if (e.event.phase === 'lfs_settling') {
+      await absent(f.paths.approval); await unlink(stage); waits++;
+    }
+  } });
+  assert.equal(waits, 1); assert.equal(result.publication.disposition.lfs, 'reused');
+  assert.equal(result.streaming.total_payload_bytes_read, String(f.needed));
+  assert.equal(result.publication.lfs_before_approval, true);
+  assert.deepEqual(await readFile(f.paths.lfs), LFS);
   await f.noQuarantine(); await f.noSockets();
 });
 

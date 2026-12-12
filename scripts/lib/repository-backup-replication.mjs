@@ -5,6 +5,7 @@ import { constants } from 'node:fs';
 import { open, lstat, realpath, link, unlink } from 'node:fs/promises';
 import { join, resolve, isAbsolute, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { BACKUP_LIMITS, checkBackupInventoryLimits, backupError, backupLifetime, backupPath, readBackupControl,
   publishBackupControl, exact } from './repository-backup-io.mjs';
 import { backupDecimal, backupPolicy, verifyRepositoryBackupApproval } from './repository-backup-approval.mjs';
@@ -131,6 +132,38 @@ export async function replicateRepositoryBackup(raw) {
     const after = await handle.stat({ bigint: true }), named = await lstat(path, { bigint: true });
     if (!named.isFile() || !sameFile(before, after) || !sameFile(after, named)) fail('backup_replica_file_changed');
   }
+  // A competing no-replace link becomes visible before its writer removes
+  // the private staging name. Wait on the SAME descriptor before starting
+  // readback, so that unlink's ctime change cannot split the verified scan.
+  // Never adopt, remove or read through the other writer's temporary name.
+  async function settledReplica(handle, path, kind, initial) {
+    if (initial.nlink !== 2n) return initial;
+    if (initial.uid !== BigInt(process.getuid()) || (initial.mode & 0o077n)) fail('backup_replica_private_file_required');
+    await progress(`${kind}_settling`);
+    // Cap even a permanent alias independently of the operation deadline.
+    // Only metadata polls are retried. Payload reads retain their full cost.
+    for (const ms of [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512]) {
+      gate();
+      if (ms) {
+        try { await delay(Math.min(ms, live.remaining()), undefined, { signal: live.signal }); }
+        catch (error) { gate(); throw error; }
+      }
+      gate();
+      const current = await handle.stat({ bigint: true });
+      const named = await lstat(path, { bigint: true });
+      for (const stat of [current, named]) {
+        if (!sameInode(initial, stat) || initial.size !== stat.size || initial.mode !== stat.mode
+          || initial.uid !== stat.uid || initial.mtimeNs !== stat.mtimeNs) fail('backup_replica_file_changed');
+      }
+      if (current.nlink === 1n) {
+        if (!sameFile(current, named)) fail('backup_replica_file_changed');
+        await checkDirectory(); gate();
+        return current;
+      }
+      if (current.nlink !== 2n || named.nlink > 2n) break;
+    }
+    gate(); fail('backup_replica_private_file_required');
+  }
   async function checkPairInputs() {
     if (!lfsSource) return;
     await unchanged(source, selected.report.selected.input, sourceIdentity);
@@ -165,9 +198,10 @@ export async function replicateRepositoryBackup(raw) {
   // One bounded scan of an already-owned descriptor, optionally streaming to
   // an exclusively-created destination. Explicit offsets and partial-write
   // handling avoid ever assembling an archive-sized Buffer in memory.
-  async function scan(handle, path, expected, phase, output = null) {
+  async function scan(handle, path, expected, phase, output = null, reuseKind = null) {
     gate(); budget(Number(expected.bytes));
-    const before = await handle.stat({ bigint: true }); archiveStat(before, expected);
+    let before = await handle.stat({ bigint: true }); archiveStat(before, expected);
+    if (reuseKind) before = await settledReplica(handle, path, reuseKind, before);
     const hash = createHash('sha256'), scratch = Buffer.alloc(CHUNK);
     let offset = 0;
     try {
@@ -208,8 +242,9 @@ export async function replicateRepositoryBackup(raw) {
     try {
       file = await absentOrFile(candidate.approval);
       if (!file) return false;
-      const stat = await file.stat({ bigint: true });
+      let stat = await file.stat({ bigint: true });
       if (!stat.isFile() || stat.size !== BigInt(bytes.length)) fail('backup_replica_approval_conflict');
+      stat = await settledReplica(file, candidate.approval, 'approval', stat);
       const existing = await readBackupControl(candidate.approval, BACKUP_LIMITS.envelopeBytes, controlLive());
       if (!bytes.equals(existing)) fail('backup_replica_approval_conflict');
       privateReplica(stat);
@@ -226,7 +261,7 @@ export async function replicateRepositoryBackup(raw) {
     let target = await absentOrFile(path), stableTarget, disposition = 'reused';
     if (target) {
       handles.add(target);
-      stableTarget = await scan(target, path, artifact, `verify_existing_${kind}`);
+      stableTarget = await scan(target, path, artifact, `verify_existing_${kind}`, null, kind);
     } else {
       budget(Number(artifact.bytes) * 2);
       const inputFile = pinned ?? await open(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -251,7 +286,7 @@ export async function replicateRepositoryBackup(raw) {
         target = await absentOrFile(path);
         if (!target) fail('backup_replica_archive_disappeared');
         handles.add(target);
-        stableTarget = await scan(target, path, artifact, `verify_concurrent_${kind}`);
+        stableTarget = await scan(target, path, artifact, `verify_concurrent_${kind}`, null, kind);
       }
       mark(`${kind}_visible`);
       await directory.sync(); await removeTemporary();
