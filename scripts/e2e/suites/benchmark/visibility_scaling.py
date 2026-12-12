@@ -65,8 +65,18 @@ class Campaign:
               file=self.out, flush=True)
 
     def run(self, *args, data=None, trace=None):
-        return subprocess.run(args, input=data, stdout=subprocess.PIPE, cwd=self.work,
-                              check=True, env={**self.env, **(trace or {})}, timeout=TIMEOUT).stdout
+        result = subprocess.run(args, input=data, stdout=subprocess.PIPE, cwd=self.work,
+                                env={**self.env, **(trace or {})}, timeout=TIMEOUT)
+        if result.returncode:
+            # fsck reports missing objects on stdout. Keep the actual finding
+            # when the private reproduction directory is retired.
+            detail = {}
+            if "fsck" in args:
+                detail["fsck"] = result.stdout[:4096].decode(errors="replace").replace(str(self.work), "<work>")
+            self.record("command-failed", stage=self.step, tool=Path(args[0]).name,
+                        exit=result.returncode, stdout_sha256=digest(result.stdout), **detail)
+            raise RuntimeError(f"{Path(args[0]).name} exited {result.returncode} during {self.step}")
+        return result.stdout
 
     def client(self, repo, *args, data=None, trace=None):
         return self.run(self.git, "-C", repo, *args, data=data, trace=trace)
@@ -202,7 +212,10 @@ class Campaign:
             pack = folder / (label + ".pack")
             packets = folder / (label + ".packets")
             trace = {"GIT_TRACE_PACKET": str(packets), "GIT_TRACE_PACKFILE": str(pack)}
-            measured(label, client, "-c", "protocol.version=2", "fetch", "--quiet",
+            # Keep Git's real client maintenance inside this sample. A detached
+            # repack can unlink loose objects during the subsequent strict fsck.
+            measured(label, client, "-c", "protocol.version=2", "-c", "maintenance.autoDetach=false",
+                     "fetch", "--quiet",
                      "--no-tags", target, f"{REF}:{REF}", trace=trace)
             require(self.client(client, "rev-parse", REF).strip().decode() == expected, "tip mismatch")
             # Keep only the synthetic negotiation, excluding timestamps, port
