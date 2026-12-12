@@ -20,10 +20,13 @@
 //!   calls `sync_directory` ONCE, unlinks the temporary staging entry, and
 //!   indexes its verified locations in memory — strictly before any authority
 //!   head CAS (preserving root-last durability, `INV-010`).
-//! - **Verification:** every `.seg` filename is bound cryptographically to its
-//!   `Microsegment` `segment_digest` (`SHA-256` over header, index, Merkle
-//!   root, records, and footer), and every object read re-verifies `ObjectEnvelope`,
-//!   native `GitOid`, and strong SHA-256 payload commitment before returning bytes.
+//! - **Verification:** every `.seg` filename is bound to its `Microsegment`
+//!   footer `segment_digest` (`SHA-256` over header, index, Merkle root,
+//!   records, and footer) with O(index) structural, namespace, Merkle-root, and
+//!   filename verification on index open, full-file digest verification on
+//!   creation and collision (`MicrosegmentReader::open`), and per-read Merkle
+//!   leaf, `ObjectEnvelope`, native `GitOid`, and strong SHA-256 payload
+//!   commitment verification before returning any object bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -64,7 +67,25 @@ const MAX_BATCH_SEGMENT_FILES: usize = 65_536;
 #[derive(Debug, Default)]
 pub(super) struct BatchSegmentsCache {
     indexed_filenames: BTreeSet<String>,
+    corrupt_filenames: BTreeSet<String>,
     locations: BTreeMap<GitOid, CompactedObjectLocation>,
+}
+
+pub(super) enum BatchCacheLookup {
+    Hit(CompactedObjectLocation),
+    Miss,
+    EvictedStale,
+}
+
+#[cfg(unix)]
+pub(super) fn open_file_unlinked(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|meta| meta.nlink() == 0)
+}
+
+#[cfg(not(unix))]
+pub(super) fn open_file_unlinked(_file: &File) -> bool {
+    false
 }
 
 /// One object's reservation state inside a staged [`SyncedSegment`].
@@ -89,6 +110,7 @@ pub struct SyncedSegment {
     stage: Option<StageFile>,
     locations: BTreeMap<GitOid, CompactedObjectLocation>,
     already_present: BTreeSet<GitOid>,
+    already_present_dirs: BTreeSet<PathBuf>,
     entries: Vec<SegmentObjectEntry>,
 }
 
@@ -183,14 +205,17 @@ impl LocalFilesystemFabric {
             self.stage_synced_segment_inner(objects, ledger, &mut budget, &mut entries, live);
         let _released = budget.release();
         match result {
-            Ok((segment_digest_hex, stage, locations, already_present)) => Ok(SyncedSegment {
-                identities: objects.iter().map(VerifiedObject::identity).collect(),
-                segment_digest_hex,
-                stage,
-                locations,
-                already_present,
-                entries,
-            }),
+            Ok((segment_digest_hex, stage, locations, already_present, already_present_dirs)) => {
+                Ok(SyncedSegment {
+                    identities: objects.iter().map(VerifiedObject::identity).collect(),
+                    segment_digest_hex,
+                    stage,
+                    locations,
+                    already_present,
+                    already_present_dirs,
+                    entries,
+                })
+            }
             Err(error) => {
                 let abort_err = abort_segment_entries(
                     entries,
@@ -219,6 +244,7 @@ impl LocalFilesystemFabric {
             Option<StageFile>,
             BTreeMap<GitOid, CompactedObjectLocation>,
             BTreeSet<GitOid>,
+            BTreeSet<PathBuf>,
         ),
         StoreRefusal,
     > {
@@ -227,7 +253,13 @@ impl LocalFilesystemFabric {
             return Err(StoreRefusal::Resource(error));
         }
         if objects.is_empty() {
-            return Ok((None, None, BTreeMap::new(), BTreeSet::new()));
+            return Ok((
+                None,
+                None,
+                BTreeMap::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            ));
         }
 
         // Validate compaction anti-rollback state and refresh existing segment
@@ -236,6 +268,7 @@ impl LocalFilesystemFabric {
         self.refresh_batch_segments_index()?;
 
         let mut already_present = BTreeSet::new();
+        let mut already_present_dirs = BTreeSet::new();
         let mut to_pack_indices = Vec::with_capacity(objects.len());
 
         // Cache whether each native hash algorithm's loose objects directory
@@ -258,8 +291,9 @@ impl LocalFilesystemFabric {
             });
 
             let existing = if check_loose {
-                match self.load_object_path_within(&self.object_path(identity), identity, None) {
-                    Ok(found) => Some(found),
+                let loose_path = self.object_path(identity);
+                match self.load_object_path_within(&loose_path, identity, None) {
+                    Ok(found) => Some((found, loose_path.parent().map(PathBuf::from))),
                     Err(StoreRefusal::ObjectAbsent) => {
                         self.load_existing_from_segments(identity)?
                     }
@@ -269,11 +303,14 @@ impl LocalFilesystemFabric {
                 self.load_existing_from_segments(identity)?
             };
 
-            if let Some(existing) = existing {
+            if let Some((existing, parent_dir)) = existing {
                 if existing != *object {
                     return Err(StoreRefusal::StoredObjectIdentityCollision);
                 }
                 already_present.insert(identity);
+                if let Some(dir) = parent_dir {
+                    already_present_dirs.insert(dir);
+                }
                 entries.push(SegmentObjectEntry::AlreadyPresent { placement });
                 continue;
             }
@@ -316,7 +353,13 @@ impl LocalFilesystemFabric {
         }
 
         if to_pack_indices.is_empty() {
-            return Ok((None, None, BTreeMap::new(), already_present));
+            return Ok((
+                None,
+                None,
+                BTreeMap::new(),
+                already_present,
+                already_present_dirs,
+            ));
         }
 
         segment_checkpoint(live)?;
@@ -376,7 +419,13 @@ impl LocalFilesystemFabric {
             }
         }
 
-        Ok((Some(digest_hex), Some(stage), locations, already_present))
+        Ok((
+            Some(digest_hex),
+            Some(stage),
+            locations,
+            already_present,
+            already_present_dirs,
+        ))
     }
 
     /// Hard-links the single synced `.seg` file into `segments/<ns_hex>/`,
@@ -391,8 +440,10 @@ impl LocalFilesystemFabric {
         let stage = segment.stage.take();
         let digest_hex = segment.segment_digest_hex.take();
         let locations = std::mem::take(&mut segment.locations);
+        let already_present_dirs = std::mem::take(&mut segment.already_present_dirs);
 
-        let published = self.link_synced_segment(stage, digest_hex, locations, live);
+        let published =
+            self.link_synced_segment(stage, digest_hex, locations, already_present_dirs, live);
         match published {
             Ok(created) => {
                 let epochs = PublicationState::new(true, false, true);
@@ -474,10 +525,19 @@ impl LocalFilesystemFabric {
         stage: Option<StageFile>,
         digest_hex: Option<String>,
         locations: BTreeMap<GitOid, CompactedObjectLocation>,
+        already_present_dirs: BTreeSet<PathBuf>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<bool, StoreRefusal> {
         let (Some(stage), Some(digest_hex)) = (stage, digest_hex) else {
             segment_checkpoint(live)?;
+            // Even when every object in this batch was already present on disk,
+            // another writer may have linked the directory entry without yet
+            // completing the directory fsync. Complete the durability fence
+            // before returning `durable: true` receipts (matching `put_if_absent`).
+            for dir in &already_present_dirs {
+                segment_checkpoint(live)?;
+                sync_directory(dir)?;
+            }
             return Ok(false);
         };
         segment_checkpoint(live)?;
@@ -501,6 +561,12 @@ impl LocalFilesystemFabric {
             Err(err) => return Err(storage_error(StorageOperation::PublishImmutableBody, err)),
         };
         sync_directory(&seg_dir)?;
+        for dir in &already_present_dirs {
+            if dir != &seg_dir {
+                segment_checkpoint(live)?;
+                sync_directory(dir)?;
+            }
+        }
         self.crash_if(LocalCrashPoint::AfterPublishDirectorySync)?;
         self.crash_if(LocalCrashPoint::BeforeStageCleanup)?;
         drop(stage);
@@ -513,6 +579,7 @@ impl LocalFilesystemFabric {
             } else {
                 None
             };
+            cache.corrupt_filenames.remove(&filename);
             cache.indexed_filenames.insert(filename);
             for (oid, mut loc) in locations {
                 loc.segment_path = final_path.clone();
@@ -527,18 +594,82 @@ impl LocalFilesystemFabric {
     fn load_existing_from_segments(
         &self,
         identity: GitOid,
-    ) -> Result<Option<VerifiedObject>, StoreRefusal> {
+    ) -> Result<Option<(VerifiedObject, Option<PathBuf>)>, StoreRefusal> {
         if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
+            let parent = loc.segment_path.parent().map(PathBuf::from);
             return self
                 .load_segment_location_within(&loc, identity, None)
-                .map(Some);
+                .map(|obj| Some((obj, parent)));
         }
         if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
-            return self
-                .load_segment_location_within(&loc, identity, None)
-                .map(Some);
+            let path_missing = loc.open_file.as_deref().is_some_and(open_file_unlinked)
+                || matches!(
+                    fs::symlink_metadata(&loc.segment_path),
+                    Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                );
+            if path_missing {
+                // Another process's GC deleted this batch segment after
+                // compaction or grace expiry: evict the stale entry and
+                // re-check compacted storage before reporting absence so we
+                // never skip publishing an object whose `.seg` was unlinked.
+                self.evict_batch_segment_path(&loc.segment_path);
+                self.ensure_compacted_index_fresh()?;
+                if let Some(compacted_loc) = self.lookup_compacted_location_cached(identity)? {
+                    let parent = compacted_loc.segment_path.parent().map(PathBuf::from);
+                    return self
+                        .load_segment_location_within(&compacted_loc, identity, None)
+                        .map(|obj| Some((obj, parent)));
+                }
+                return Ok(None);
+            }
+            let parent = loc.segment_path.parent().map(PathBuf::from);
+            match self.load_segment_location_within(&loc, identity, None) {
+                Ok(obj) => return Ok(Some((obj, parent))),
+                Err(err)
+                    if matches!(
+                        fs::symlink_metadata(&loc.segment_path),
+                        Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    self.evict_batch_segment_path(&loc.segment_path);
+                    self.ensure_compacted_index_fresh()?;
+                    if let Some(compacted_loc) = self.lookup_compacted_location_cached(identity)? {
+                        let parent = compacted_loc.segment_path.parent().map(PathBuf::from);
+                        return self
+                            .load_segment_location_within(&compacted_loc, identity, None)
+                            .map(|obj| Some((obj, parent)));
+                    }
+                    let _ = err;
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(None)
+    }
+
+    pub(super) fn evict_batch_segment_object(&self, identity: GitOid) {
+        if let Ok(mut cache) = self.segments_cache.write() {
+            cache.locations.remove(&identity);
+        }
+    }
+
+    pub(super) fn evict_batch_segment_path(&self, path: &std::path::Path) {
+        if let Ok(mut cache) = self.segments_cache.write() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                cache.indexed_filenames.remove(name);
+                cache.corrupt_filenames.remove(name);
+            }
+            cache.locations.retain(|_, loc| loc.segment_path != path);
+        }
+    }
+
+    pub(super) fn has_corrupt_batch_segments(&self) -> Result<bool, StoreRefusal> {
+        let cache = self
+            .segments_cache
+            .read()
+            .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
+        Ok(!cache.corrupt_filenames.is_empty())
     }
 
     pub(super) fn lookup_compacted_location_cached(
@@ -563,6 +694,24 @@ impl LocalFilesystemFabric {
         Ok(cache.locations.get(&identity).cloned())
     }
 
+    /// Looks up a cached batch-segment location and proactively evicts it if
+    /// its cached open file handle has already been unlinked by cross-process
+    /// GC (`nlink == 0`), returning [`BatchCacheLookup::EvictedStale`] so
+    /// callers re-check compacted storage before falling through.
+    pub(super) fn live_batch_segment_location_cached(
+        &self,
+        identity: GitOid,
+    ) -> Result<BatchCacheLookup, StoreRefusal> {
+        let Some(loc) = self.lookup_batch_segment_location_cached(identity)? else {
+            return Ok(BatchCacheLookup::Miss);
+        };
+        if loc.open_file.as_deref().is_some_and(open_file_unlinked) {
+            self.evict_batch_segment_path(&loc.segment_path);
+            return Ok(BatchCacheLookup::EvictedStale);
+        }
+        Ok(BatchCacheLookup::Hit(loc))
+    }
+
     /// Looks up `identity` in published batch segments (`segments/<ns_hex>/*.seg`),
     /// refreshing newly linked `.seg` files on cache miss so cross-process writes
     /// become visible immediately without rescanning already-verified segments.
@@ -570,35 +719,63 @@ impl LocalFilesystemFabric {
         &self,
         identity: GitOid,
     ) -> Result<Option<CompactedObjectLocation>, StoreRefusal> {
-        if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
+        if let BatchCacheLookup::Hit(loc) = self.live_batch_segment_location_cached(identity)? {
             return Ok(Some(loc));
         }
         self.refresh_batch_segments_index()?;
-        self.lookup_batch_segment_location_cached(identity)
+        match self.live_batch_segment_location_cached(identity)? {
+            BatchCacheLookup::Hit(loc) => Ok(Some(loc)),
+            BatchCacheLookup::Miss | BatchCacheLookup::EvictedStale => Ok(None),
+        }
     }
 
     /// Scans `segments/<ns_hex>/` for any `.seg` files not yet in memory,
     /// cryptographically verifying each new segment's namespace, structure,
     /// Merkle root, and filename-to-digest binding before indexing its records.
+    ///
+    /// One corrupt `.seg` file is isolated in `corrupt_filenames` rather than
+    /// aborting indexing of intact sibling segments; missing-object lookups fail
+    /// closed with [`StoreRefusal::CompactionStateCorrupt`] while any corrupt
+    /// segment remains present. Files removed cross-process by GC are pruned.
     pub(super) fn refresh_batch_segments_index(&self) -> Result<(), StoreRefusal> {
         let seg_dir = self.batch_segments_dir();
         if !self.managed_directory_exists(&seg_dir, StorageOperation::ReadBody)? {
+            let mut cache = self
+                .segments_cache
+                .write()
+                .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
+            cache.indexed_filenames.clear();
+            cache.corrupt_filenames.clear();
+            cache.locations.clear();
             return Ok(());
         }
         let entries = match fs::read_dir(&seg_dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut cache = self
+                    .segments_cache
+                    .write()
+                    .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
+                cache.indexed_filenames.clear();
+                cache.corrupt_filenames.clear();
+                cache.locations.clear();
+                return Ok(());
+            }
             Err(err) => return Err(storage_error(StorageOperation::ReadBody, err)),
         };
 
-        let known: BTreeSet<String> = {
+        let (known_indexed, known_corrupt): (BTreeSet<String>, BTreeSet<String>) = {
             let cache = self
                 .segments_cache
                 .read()
                 .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
-            cache.indexed_filenames.clone()
+            (
+                cache.indexed_filenames.clone(),
+                cache.corrupt_filenames.clone(),
+            )
         };
 
+        let mut present_filenames: BTreeSet<String> = BTreeSet::new();
         let mut pending_files: Vec<(String, PathBuf)> = Vec::new();
         for (visited, entry) in entries.enumerate() {
             if visited >= MAX_BATCH_SEGMENT_FILES {
@@ -613,12 +790,15 @@ impl LocalFilesystemFabric {
             if name.starts_with('.') || !name.ends_with(".seg") {
                 continue;
             }
-            if known.contains(&name) {
+            present_filenames.insert(name.clone());
+            if known_indexed.contains(&name) {
                 continue;
             }
             pending_files.push((name, entry.path()));
         }
-        if pending_files.is_empty() {
+        let has_removals = !known_indexed.is_subset(&present_filenames)
+            || !known_corrupt.is_subset(&present_filenames);
+        if pending_files.is_empty() && !has_removals {
             return Ok(());
         }
         pending_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -626,70 +806,129 @@ impl LocalFilesystemFabric {
         let seg_limits = compacted_segment_limits(&self.envelope_limits);
         let mut newly_indexed: Vec<(String, Vec<(GitOid, CompactedObjectLocation)>)> =
             Vec::with_capacity(pending_files.len());
+        let mut newly_corrupt: Vec<String> = Vec::new();
+        let objects_ns_dir = self.objects_dir().join(hex(&self.namespace));
+        let check_loose_override =
+            fs::symlink_metadata(&objects_ns_dir).is_ok_and(|meta| meta.file_type().is_dir());
 
         for (name, path) in pending_files {
-            let stem = name
-                .strip_suffix(".seg")
-                .ok_or(StoreRefusal::CompactionStateCorrupt)?;
-            if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                return Err(StoreRefusal::CompactionStateCorrupt);
+            let allow_cached_handle = known_indexed.len().saturating_add(newly_indexed.len())
+                < MAX_CACHED_SEGMENT_HANDLES;
+            match self.open_batch_segment_locations(&name, &path, &seg_limits, allow_cached_handle)
+            {
+                Ok(locs) => newly_indexed.push((name, locs)),
+                Err(_)
+                    if matches!(
+                        fs::symlink_metadata(&path),
+                        Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    // Concurrently removed by cross-process GC between read_dir
+                    // and open; do not misclassify as corruption.
+                    present_filenames.remove(&name);
+                }
+                Err(_) => {
+                    newly_corrupt.push(name);
+                }
             }
-            let mut file = open_regular_segment_file(&path)
-                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-            let index = MicrosegmentIndex::open_from_reader(&mut file, &CryptoDigest, &seg_limits)
-                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-            if index.namespace() != self.namespace.as_slice() {
-                return Err(StoreRefusal::CompactionStateCorrupt);
-            }
-            let observed_hex = hex(&index.segment_digest());
-            if observed_hex != stem {
-                return Err(StoreRefusal::CompactionStateCorrupt);
-            }
-            let mut locs = Vec::with_capacity(index.len());
-            let cached_file =
-                if known.len().saturating_add(newly_indexed.len()) < MAX_CACHED_SEGMENT_HANDLES {
-                    Some(Arc::new(file))
-                } else {
-                    None
-                };
-            for idx in 0..index.len() {
-                let rec = index
-                    .record_location(idx)
-                    .ok_or(StoreRefusal::CompactionStateCorrupt)?;
-                locs.push((
-                    rec.identity,
-                    CompactedObjectLocation {
-                        segment_path: path.clone(),
-                        open_file: cached_file.clone(),
-                        record_offset: u64::try_from(rec.record_offset)
-                            .map_err(|_| StoreRefusal::LengthOverflow)?,
-                        record_len: rec.record_len,
-                        envelope_offset: u64::try_from(rec.envelope_offset)
-                            .map_err(|_| StoreRefusal::LengthOverflow)?,
-                        envelope_len: rec.envelope_len,
-                        payload_offset: u64::try_from(rec.payload_offset)
-                            .map_err(|_| StoreRefusal::LengthOverflow)?,
-                        payload_len: u64::try_from(rec.payload_len)
-                            .map_err(|_| StoreRefusal::LengthOverflow)?,
-                        object_kind: rec.object_kind,
-                        leaf: rec.leaf,
-                    },
-                ));
-            }
-            newly_indexed.push((name, locs));
         }
 
         let mut cache = self
             .segments_cache
             .write()
             .map_err(|_| StoreRefusal::ReferenceStatePoisoned)?;
+        if has_removals {
+            let removed_paths: BTreeSet<PathBuf> = cache
+                .indexed_filenames
+                .iter()
+                .filter(|name| !present_filenames.contains(*name))
+                .map(|name| seg_dir.join(name))
+                .collect();
+            cache
+                .indexed_filenames
+                .retain(|name| present_filenames.contains(name));
+            cache
+                .corrupt_filenames
+                .retain(|name| present_filenames.contains(name));
+            if !removed_paths.is_empty() {
+                cache
+                    .locations
+                    .retain(|_, loc| !removed_paths.contains(&loc.segment_path));
+            }
+        }
         for (name, locs) in newly_indexed {
+            cache.corrupt_filenames.remove(&name);
             cache.indexed_filenames.insert(name);
             for (oid, loc) in locs {
+                if check_loose_override
+                    && fs::symlink_metadata(self.object_path(oid))
+                        .is_ok_and(|meta| meta.file_type().is_file())
+                {
+                    continue;
+                }
                 cache.locations.entry(oid).or_insert(loc);
             }
         }
+        for name in newly_corrupt {
+            cache.corrupt_filenames.insert(name);
+        }
         Ok(())
+    }
+
+    fn open_batch_segment_locations(
+        &self,
+        name: &str,
+        path: &PathBuf,
+        seg_limits: &crate::SegmentLimits,
+        allow_cached_handle: bool,
+    ) -> Result<Vec<(GitOid, CompactedObjectLocation)>, StoreRefusal> {
+        let stem = name
+            .strip_suffix(".seg")
+            .ok_or(StoreRefusal::CompactionStateCorrupt)?;
+        if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(StoreRefusal::CompactionStateCorrupt);
+        }
+        let mut file =
+            open_regular_segment_file(path).map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
+        let index = MicrosegmentIndex::open_from_reader(&mut file, &CryptoDigest, seg_limits)
+            .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
+        if index.namespace() != self.namespace.as_slice() {
+            return Err(StoreRefusal::CompactionStateCorrupt);
+        }
+        if hex(&index.segment_digest()) != stem {
+            return Err(StoreRefusal::CompactionStateCorrupt);
+        }
+        let cached_file = if allow_cached_handle {
+            Some(Arc::new(file))
+        } else {
+            None
+        };
+        let mut locs = Vec::with_capacity(index.len());
+        for idx in 0..index.len() {
+            let rec = index
+                .record_location(idx)
+                .ok_or(StoreRefusal::CompactionStateCorrupt)?;
+            locs.push((
+                rec.identity,
+                CompactedObjectLocation {
+                    segment_path: path.clone(),
+                    open_file: cached_file.clone(),
+                    record_offset: u64::try_from(rec.record_offset)
+                        .map_err(|_| StoreRefusal::LengthOverflow)?,
+                    record_len: rec.record_len,
+                    envelope_offset: u64::try_from(rec.envelope_offset)
+                        .map_err(|_| StoreRefusal::LengthOverflow)?,
+                    envelope_len: rec.envelope_len,
+                    payload_offset: u64::try_from(rec.payload_offset)
+                        .map_err(|_| StoreRefusal::LengthOverflow)?,
+                    payload_len: u64::try_from(rec.payload_len)
+                        .map_err(|_| StoreRefusal::LengthOverflow)?,
+                    object_kind: rec.object_kind,
+                    leaf: rec.leaf,
+                },
+            ));
+        }
+        Ok(locs)
     }
 
     fn verify_batch_segment_file_matches(
@@ -721,10 +960,11 @@ impl LocalFilesystemFabric {
         identity: GitOid,
         maximum_payload: Option<u64>,
     ) -> Result<VerifiedObject, StoreRefusal> {
-        let loc = self
-            .lookup_batch_segment_location(identity)?
-            .ok_or(StoreRefusal::ObjectAbsent)?;
-        self.load_segment_location_within(&loc, identity, maximum_payload)
+        match self.lookup_batch_segment_location(identity)? {
+            Some(loc) => self.load_segment_location_within(&loc, identity, maximum_payload),
+            None if self.has_corrupt_batch_segments()? => Err(StoreRefusal::CompactionStateCorrupt),
+            None => Err(StoreRefusal::ObjectAbsent),
+        }
     }
 
     pub(super) fn read_batch_segment_header_bounded(
@@ -732,10 +972,11 @@ impl LocalFilesystemFabric {
         identity: GitOid,
         maximum_payload_bytes: u64,
     ) -> Result<StoredObjectHeader, StoreRefusal> {
-        let loc = self
-            .lookup_batch_segment_location(identity)?
-            .ok_or(StoreRefusal::ObjectAbsent)?;
-        self.read_segment_header_at(&loc, identity, maximum_payload_bytes)
+        match self.lookup_batch_segment_location(identity)? {
+            Some(loc) => self.read_segment_header_at(&loc, identity, maximum_payload_bytes),
+            None if self.has_corrupt_batch_segments()? => Err(StoreRefusal::CompactionStateCorrupt),
+            None => Err(StoreRefusal::ObjectAbsent),
+        }
     }
 
     pub(super) fn open_batch_segment_payload_slice(
@@ -744,10 +985,16 @@ impl LocalFilesystemFabric {
         maximum_payload_bytes: u64,
         expected_kind: Option<ObjectKind>,
     ) -> Result<(File, ObjectEnvelope, u64), StoreRefusal> {
-        let loc = self
-            .lookup_batch_segment_location(identity)?
-            .ok_or(StoreRefusal::ObjectAbsent)?;
-        self.open_segment_payload_slice_at(&loc, identity, maximum_payload_bytes, expected_kind)
+        match self.lookup_batch_segment_location(identity)? {
+            Some(loc) => self.open_segment_payload_slice_at(
+                &loc,
+                identity,
+                maximum_payload_bytes,
+                expected_kind,
+            ),
+            None if self.has_corrupt_batch_segments()? => Err(StoreRefusal::CompactionStateCorrupt),
+            None => Err(StoreRefusal::ObjectAbsent),
+        }
     }
 
     /// Lists untrusted batch-segment files under `segments/<ns_hex>/` along with
@@ -855,6 +1102,7 @@ impl LocalFilesystemFabric {
         };
         if let Ok(mut cache) = self.segments_cache.write() {
             cache.indexed_filenames.remove(filename);
+            cache.corrupt_filenames.remove(filename);
             cache.locations.retain(|_, loc| loc.segment_path != path);
         }
         Ok(receipt)
@@ -966,6 +1214,7 @@ mod tests {
         LocalCrashPoint, LocalFilesystemFabric, ObjectKind, PlacementAdmission, PutIfAbsent,
         StorageOperation, StoreRefusal, VerifiedObject,
     };
+    use crate::fabric::ImmutableObjectFabric;
     use crate::local::LocalFilesystemConfig;
     use crate::{ObjectEnvelope, SegmentLimits};
 
@@ -1018,9 +1267,17 @@ mod tests {
     }
 
     fn make_sorted_blobs(alg: GitHashAlgorithm, count: usize) -> Vec<VerifiedObject> {
+        make_sorted_blobs_with_prefix(alg, "segment-object-payload", count)
+    }
+
+    fn make_sorted_blobs_with_prefix(
+        alg: GitHashAlgorithm,
+        prefix: &str,
+        count: usize,
+    ) -> Vec<VerifiedObject> {
         let mut objects: Vec<VerifiedObject> = (0..count)
             .map(|idx| {
-                let payload = format!("segment-object-payload-{idx:05}\n").into_bytes();
+                let payload = format!("{prefix}-{idx:05}\n").into_bytes();
                 let oid = git_object_id(alg, fgit_crypto::GitObjectKind::Blob, &payload);
                 let commitment = fgit_crypto::git_payload_commitment(
                     fgit_crypto::GitObjectKind::Blob,
@@ -1384,5 +1641,457 @@ mod tests {
             fabric.read_header_bounded(target, 1024).is_err(),
             "read_header_bounded must not serve from an unlinked cached inode"
         );
+    }
+
+    #[test]
+    fn repair_corrupt_batch_segment_object_visible_same_process_cross_process_and_cold_reopen() {
+        let dir = TempDirGuard::new("repair-batch-seg");
+        let fabric_a = open_fabric(&dir.0, None);
+        let objects = make_sorted_blobs(GitHashAlgorithm::Sha1, 8);
+        let (ledger, grant) = ledger_for(&objects);
+        let _ = fabric_a
+            .put_segment_batch_if_absent(
+                &objects,
+                PlacementAdmission::new(&ledger, grant),
+                &mut || true,
+            )
+            .expect("publish batch segment");
+        assert!(ledger.close().is_quiescent());
+
+        // Warm a second independent handle before corruption so both handles
+        // hold cached batch-segment locations and open file descriptors.
+        let fabric_b = open_fabric(&dir.0, None);
+        for obj in &objects {
+            assert_eq!(
+                fabric_b
+                    .read_whole_bounded(obj.identity(), 1024)
+                    .expect("warm fabric_b")
+                    .object,
+                *obj
+            );
+        }
+
+        let seg_path = fs::read_dir(fabric_a.batch_segments_dir())
+            .expect("read segments dir")
+            .next()
+            .expect("one segment")
+            .expect("entry")
+            .path();
+        let mut seg_bytes = fs::read(&seg_path).expect("read segment");
+
+        // Flip 1 byte strictly inside `target`'s payload so the segment index
+        // and sibling records remain valid while `target` fails verification.
+        let target = &objects[3];
+        let target_loc = fabric_a
+            .lookup_batch_segment_location_cached(target.identity())
+            .expect("lookup target loc")
+            .expect("target loc cached");
+        seg_bytes[target_loc.payload_offset as usize] ^= 0xFF;
+
+        // Also corrupt the start of `env_target`'s envelope framing so
+        // `read_header_bounded` and `open_blob_stream_bounded` fail before
+        // repair and recover via loose fallback on both handles after repair.
+        let env_target = &objects[5];
+        let env_loc = fabric_a
+            .lookup_batch_segment_location_cached(env_target.identity())
+            .expect("lookup env_target loc")
+            .expect("env_target loc cached");
+        seg_bytes[env_loc.envelope_offset as usize] ^= 0xFF;
+        fs::write(&seg_path, &seg_bytes).expect("write tampered segment");
+
+        // Both same-process and cross-process handles must fail closed before repair.
+        assert!(
+            fabric_a
+                .read_whole_bounded(target.identity(), 1024)
+                .is_err()
+        );
+        assert!(
+            fabric_b
+                .read_whole_bounded(target.identity(), 1024)
+                .is_err()
+        );
+        assert!(
+            fabric_a
+                .read_header_bounded(env_target.identity(), 1024)
+                .is_err()
+        );
+        assert!(
+            fabric_b
+                .read_header_bounded(env_target.identity(), 1024)
+                .is_err()
+        );
+        assert!(
+            fabric_b
+                .verify_object_integrity_bounded(env_target.identity(), 1024, &mut || true)
+                .is_err()
+        );
+        // Intact sibling in the same segment still verifies cleanly.
+        assert_eq!(
+            fabric_a
+                .read_whole_bounded(objects[0].identity(), 1024)
+                .expect("intact sibling")
+                .object,
+            objects[0]
+        );
+
+        // Repair both corrupted objects via `repair_corrupt_or_missing_object`.
+        let pub_state = fabric_a
+            .repair_corrupt_or_missing_object(target)
+            .expect("repair payload-corrupt object");
+        assert_eq!(
+            pub_state,
+            crate::fabric::PublicationState::new(true, true, true)
+        );
+        let pub_state_env = fabric_a
+            .repair_corrupt_or_missing_object(env_target)
+            .expect("repair envelope-corrupt object");
+        assert_eq!(
+            pub_state_env,
+            crate::fabric::PublicationState::new(true, true, true)
+        );
+
+        // Same-process handle sees repaired objects immediately across all 3 read paths.
+        for repaired in [target, env_target] {
+            assert_eq!(
+                fabric_a
+                    .read_whole_bounded(repaired.identity(), 1024)
+                    .expect("same-process whole read after repair")
+                    .object,
+                *repaired
+            );
+            assert_eq!(
+                fabric_a
+                    .read_header_bounded(repaired.identity(), 1024)
+                    .expect("same-process header read after repair")
+                    .payload_length,
+                repaired.payload().len() as u64
+            );
+            assert_eq!(
+                fabric_a
+                    .verify_object_integrity_bounded(repaired.identity(), 1024, &mut || true)
+                    .expect("same-process stream verify after repair")
+                    .identity(),
+                repaired.identity()
+            );
+        }
+
+        // Cross-process already-cached handle falls back to verified loose copy and evicts cache.
+        assert_eq!(
+            fabric_b
+                .read_whole_bounded(target.identity(), 1024)
+                .expect("cross-process whole read after repair")
+                .object,
+            *target
+        );
+        assert_eq!(
+            fabric_b
+                .verify_object_integrity_bounded(target.identity(), 1024, &mut || true)
+                .expect("cross-process stream verify after eviction")
+                .identity(),
+            target.identity()
+        );
+        assert_eq!(
+            fabric_b
+                .read_header_bounded(env_target.identity(), 1024)
+                .expect("cross-process header read after repair")
+                .payload_length,
+            env_target.payload().len() as u64
+        );
+        assert_eq!(
+            fabric_b
+                .verify_object_integrity_bounded(env_target.identity(), 1024, &mut || true)
+                .expect("cross-process stream verify of env_target")
+                .identity(),
+            env_target.identity()
+        );
+
+        // Cold reopen prefers repaired loose files across whole, header, and streaming APIs.
+        let fabric_c = open_fabric(&dir.0, None);
+        for repaired in [target, env_target] {
+            assert_eq!(
+                fabric_c
+                    .read_whole_bounded(repaired.identity(), 1024)
+                    .expect("cold whole read after repair")
+                    .object,
+                *repaired
+            );
+            assert_eq!(
+                fabric_c
+                    .read_header_bounded(repaired.identity(), 1024)
+                    .expect("cold header read after repair")
+                    .payload_length,
+                repaired.payload().len() as u64
+            );
+            assert_eq!(
+                fabric_c
+                    .verify_object_integrity_bounded(repaired.identity(), 1024, &mut || true)
+                    .expect("cold stream verify after repair")
+                    .identity(),
+                repaired.identity()
+            );
+        }
+        assert_eq!(
+            fabric_c
+                .read_whole_bounded(objects[0].identity(), 1024)
+                .expect("cold intact sibling")
+                .object,
+            objects[0]
+        );
+    }
+
+    #[test]
+    fn corrupt_batch_segment_is_isolated_from_intact_sibling_segments_and_loose_objects() {
+        let dir = TempDirGuard::new("corrupt-seg-isolation");
+        let fabric = open_fabric(&dir.0, None);
+
+        let batch_a = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "seg-a-payload", 8);
+        let batch_b = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "seg-b-payload", 8);
+        let loose_only =
+            make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "loose-only-payload", 1);
+        let absent_obj =
+            make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "never-written-payload", 1);
+
+        let (la, ga) = ledger_for(&batch_a);
+        let _ = fabric
+            .put_segment_batch_if_absent(&batch_a, PlacementAdmission::new(&la, ga), &mut || true)
+            .expect("publish batch_a");
+        assert!(la.close().is_quiescent());
+        let seg_a_path = fs::read_dir(fabric.batch_segments_dir())
+            .expect("list segs after batch_a")
+            .next()
+            .expect("seg_a")
+            .expect("entry")
+            .path();
+
+        let (lb, gb) = ledger_for(&batch_b);
+        let _ = fabric
+            .put_segment_batch_if_absent(&batch_b, PlacementAdmission::new(&lb, gb), &mut || true)
+            .expect("publish batch_b");
+        assert!(lb.close().is_quiescent());
+
+        let (ll, gl) = ledger_for(&loose_only);
+        let _ = fabric
+            .put_if_absent(loose_only[0].clone(), PlacementAdmission::new(&ll, gl))
+            .expect("publish loose object");
+        assert!(ll.close().is_quiescent());
+
+        // Corrupt seg_a's footer so its index/Merkle verification fails completely.
+        let mut bad_a = fs::read(&seg_a_path).expect("read seg_a");
+        let footer_idx = bad_a.len() - 40;
+        bad_a[footer_idx] ^= 0xFF;
+        fs::write(&seg_a_path, &bad_a).expect("corrupt seg_a footer");
+
+        let cold = open_fabric(&dir.0, None);
+
+        // Intact sibling segment `batch_b` and loose object MUST stay readable!
+        for obj in &batch_b {
+            assert_eq!(
+                cold.read_whole_bounded(obj.identity(), 1024)
+                    .expect("intact batch_b whole read")
+                    .object,
+                *obj
+            );
+            assert_eq!(
+                cold.read_header_bounded(obj.identity(), 1024)
+                    .expect("intact batch_b header read")
+                    .payload_length,
+                obj.payload().len() as u64
+            );
+            assert_eq!(
+                cold.verify_object_integrity_bounded(obj.identity(), 1024, &mut || true)
+                    .expect("intact batch_b stream verify")
+                    .identity(),
+                obj.identity()
+            );
+        }
+        assert_eq!(
+            cold.read_whole_bounded(loose_only[0].identity(), 1024)
+                .expect("loose object survives corrupt sibling segment")
+                .object,
+            loose_only[0]
+        );
+
+        // Objects in corrupt `batch_a` (and unknown misses) fail closed with CompactionStateCorrupt.
+        assert!(matches!(
+            cold.read_whole_bounded(batch_a[0].identity(), 1024),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+        assert!(matches!(
+            cold.read_header_bounded(batch_a[0].identity(), 1024),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+        assert!(matches!(
+            cold.verify_object_integrity_bounded(batch_a[0].identity(), 1024, &mut || true),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+        assert!(matches!(
+            cold.read_whole_bounded(absent_obj[0].identity(), 1024),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+
+        // Repairing one object from corrupt `batch_a` restores it immediately
+        // while unrepaired siblings from `batch_a` still fail closed.
+        cold.repair_corrupt_or_missing_object(&batch_a[0])
+            .expect("repair batch_a[0]");
+        assert_eq!(
+            cold.read_whole_bounded(batch_a[0].identity(), 1024)
+                .expect("repaired batch_a[0] readable")
+                .object,
+            batch_a[0]
+        );
+        assert!(matches!(
+            cold.read_whole_bounded(batch_a[1].identity(), 1024),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+    }
+
+    #[test]
+    fn all_already_present_batch_runs_durability_fence_and_honors_cancellation() {
+        let dir = TempDirGuard::new("already-present-fence");
+        let fabric = open_fabric(&dir.0, None);
+        let loose_objs = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "loose-dup", 2);
+        let seg_objs = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "seg-dup", 4);
+
+        // Seed 2 loose objects and 4 batch-segment objects.
+        for obj in &loose_objs {
+            let (l, g) = ledger_for(std::slice::from_ref(obj));
+            let _ = fabric
+                .put_if_absent(obj.clone(), PlacementAdmission::new(&l, g))
+                .expect("put loose");
+            assert!(l.close().is_quiescent());
+        }
+        let (ls, gs) = ledger_for(&seg_objs);
+        let _ = fabric
+            .put_segment_batch_if_absent(&seg_objs, PlacementAdmission::new(&ls, gs), &mut || true)
+            .expect("put seg batch");
+        assert!(ls.close().is_quiescent());
+
+        let mut all_existing = [loose_objs.as_slice(), seg_objs.as_slice()].concat();
+        all_existing.sort_by_key(VerifiedObject::identity);
+
+        // Stage the all-already-present batch, then cancel before `publish_synced_segment`
+        // can execute the directory fsync fence: must fail closed without durable receipts.
+        let (lc, gc) = ledger_for(&all_existing);
+        let staged_cancel = fabric
+            .stage_synced_segment_if_absent(
+                &all_existing,
+                PlacementAdmission::new(&lc, gc),
+                &mut || true,
+            )
+            .expect("stage all-already-present");
+        let cancel_err = fabric
+            .publish_synced_segment(staged_cancel, &mut || false)
+            .expect_err("cancelled durability fence must refuse");
+        assert_eq!(cancel_err, StoreRefusal::RuntimeCheckpointRejected);
+        assert!(lc.close().is_quiescent());
+
+        // Healthy publish executes the directory fsync checkpoints for both
+        // `objects/<ns>/<fmt>` and `segments/<ns>` and returns durable AlreadyPresent receipts.
+        let (ld, gd) = ledger_for(&all_existing);
+        let staged_ok = fabric
+            .stage_synced_segment_if_absent(
+                &all_existing,
+                PlacementAdmission::new(&ld, gd),
+                &mut || true,
+            )
+            .expect("stage all-already-present ok");
+        let mut checkpoint_hits = 0_usize;
+        let receipts = fabric
+            .publish_synced_segment(staged_ok, &mut || {
+                checkpoint_hits += 1;
+                true
+            })
+            .expect("publish all-already-present");
+        assert!(ld.close().is_quiescent());
+        // At least 1 entry checkpoint + 2 distinct parent dir sync checkpoints
+        // (loose object dir + batch segments dir).
+        assert!(
+            checkpoint_hits >= 3,
+            "expected durability fence checkpoints for both parent dirs, got {checkpoint_hits}"
+        );
+        assert_eq!(receipts.len(), all_existing.len());
+        assert!(receipts.iter().all(|r| matches!(
+            r,
+            PutIfAbsent::AlreadyPresent { epochs, .. }
+                if *epochs == crate::fabric::PublicationState::new(true, false, true)
+        )));
+        assert_eq!(
+            fs::read_dir(fabric.batch_segments_dir()).unwrap().count(),
+            1,
+            "all-already-present re-publish must create 0 extra segment files"
+        );
+    }
+
+    #[test]
+    fn cross_process_gc_deletion_evicts_stale_cached_batch_segment_entries() {
+        let dir = TempDirGuard::new("cross-proc-gc");
+        let fabric_a = open_fabric(&dir.0, None);
+        let fabric_b = open_fabric(&dir.0, None);
+        let objects = make_sorted_blobs(GitHashAlgorithm::Sha1, 8);
+
+        let (l1, g1) = ledger_for(&objects);
+        let _ = fabric_a
+            .put_segment_batch_if_absent(&objects, PlacementAdmission::new(&l1, g1), &mut || true)
+            .expect("fabric_a publish");
+        assert!(l1.close().is_quiescent());
+
+        // Warm fabric_b's in-memory index and cached open handle.
+        assert_eq!(
+            fabric_b
+                .read_whole_bounded(objects[0].identity(), 1024)
+                .expect("warm fabric_b")
+                .object,
+            objects[0]
+        );
+
+        let seg_name = fs::read_dir(fabric_a.batch_segments_dir())
+            .expect("list segs")
+            .next()
+            .expect("one seg")
+            .expect("entry")
+            .file_name()
+            .into_string()
+            .expect("utf8 name");
+
+        // Cross-process GC removes the `.seg` via fabric_a.
+        assert_eq!(
+            fabric_a
+                .remove_superseded_batch_segment(&seg_name)
+                .expect("remove batch seg"),
+            crate::fabric::DeletionReceipt::Deleted
+        );
+
+        // fabric_b must NOT serve from the unlinked FD nor report false AlreadyPresent on rewrite.
+        assert!(matches!(
+            fabric_b.read_whole_bounded(objects[0].identity(), 1024),
+            Err(StoreRefusal::ObjectAbsent)
+        ));
+        assert!(matches!(
+            fabric_b.read_header_bounded(objects[0].identity(), 1024),
+            Err(StoreRefusal::ObjectAbsent)
+        ));
+
+        // Re-publishing through fabric_b must write a brand-new durable `.seg` (`Created`),
+        // not treat the deleted segment as `AlreadyPresent`!
+        let (l2, g2) = ledger_for(&objects);
+        let repub = fabric_b
+            .put_segment_batch_if_absent(&objects, PlacementAdmission::new(&l2, g2), &mut || true)
+            .expect("republish after cross-process GC");
+        assert!(l2.close().is_quiescent());
+        assert!(
+            repub
+                .iter()
+                .all(|r| matches!(r, PutIfAbsent::Created { .. })),
+            "re-publishing objects whose segment was GC-deleted must emit Created"
+        );
+        let cold = open_fabric(&dir.0, None);
+        for obj in &objects {
+            assert_eq!(
+                cold.read_whole_bounded(obj.identity(), 1024)
+                    .expect("republished object readable on cold reopen")
+                    .object,
+                *obj
+            );
+        }
     }
 }

@@ -516,6 +516,8 @@ impl LocalFilesystemFabric {
         fs::rename(stage.path(), &final_path)
             .map_err(|error| storage_error(StorageOperation::PublishImmutableBody, error))?;
         sync_directory(parent)?;
+        self.evict_batch_segment_object(identity);
+        self.evict_compacted_object(identity);
         Ok(PublicationState::new(true, true, true))
     }
 
@@ -669,10 +671,84 @@ impl LocalFilesystemFabric {
     ) -> Result<VerifiedObject, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
         if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
-            return self.load_segment_location_within(&loc, identity, maximum_payload);
+            match self.load_segment_location_within(&loc, identity, maximum_payload) {
+                Ok(object) => return Ok(object),
+                Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => return Err(error),
+                Err(seg_err) => {
+                    // Fall back to a verified loose copy (e.g. written by
+                    // `repair_corrupt_or_missing_object` in this or another
+                    // process) before failing closed with `seg_err`.
+                    match self.load_object_path_within(
+                        &self.object_path(identity),
+                        identity,
+                        maximum_payload,
+                    ) {
+                        Ok(repaired) => {
+                            self.evict_compacted_object(identity);
+                            return Ok(repaired);
+                        }
+                        Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => {
+                            return Err(error);
+                        }
+                        Err(_) => return Err(seg_err),
+                    }
+                }
+            }
         }
-        if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
-            return self.load_segment_location_within(&loc, identity, maximum_payload);
+        match self.live_batch_segment_location_cached(identity)? {
+            segments::BatchCacheLookup::Hit(loc) => {
+                match self.load_segment_location_within(&loc, identity, maximum_payload) {
+                    Ok(object) => return Ok(object),
+                    Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => return Err(error),
+                    Err(seg_err) => {
+                        if matches!(
+                            fs::symlink_metadata(&loc.segment_path),
+                            Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                        ) {
+                            // Cross-process GC deleted this batch segment:
+                            // evict its stale index entries and re-check
+                            // compacted storage before falling through.
+                            self.evict_batch_segment_path(&loc.segment_path);
+                            self.ensure_compacted_index_fresh()?;
+                            if let Some(compacted_loc) =
+                                self.lookup_compacted_location_cached(identity)?
+                            {
+                                return self.load_segment_location_within(
+                                    &compacted_loc,
+                                    identity,
+                                    maximum_payload,
+                                );
+                            }
+                        } else {
+                            match self.load_object_path_within(
+                                &self.object_path(identity),
+                                identity,
+                                maximum_payload,
+                            ) {
+                                Ok(repaired) => {
+                                    self.evict_batch_segment_object(identity);
+                                    return Ok(repaired);
+                                }
+                                Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => {
+                                    return Err(error);
+                                }
+                                Err(_) => return Err(seg_err),
+                            }
+                        }
+                    }
+                }
+            }
+            segments::BatchCacheLookup::EvictedStale => {
+                self.ensure_compacted_index_fresh()?;
+                if let Some(compacted_loc) = self.lookup_compacted_location_cached(identity)? {
+                    return self.load_segment_location_within(
+                        &compacted_loc,
+                        identity,
+                        maximum_payload,
+                    );
+                }
+            }
+            segments::BatchCacheLookup::Miss => {}
         }
         match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
             Ok(object) => Ok(object),
@@ -778,22 +854,90 @@ impl LocalFilesystemFabric {
     ) -> Result<StoredObjectHeader, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
         if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
-            return self.read_segment_header_at(&loc, identity, maximum_payload_bytes);
+            match self.read_segment_header_at(&loc, identity, maximum_payload_bytes) {
+                Ok(header) => return Ok(header),
+                Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => return Err(error),
+                Err(seg_err) => {
+                    match self.read_loose_header_bounded(identity, maximum_payload_bytes) {
+                        Ok(repaired) => {
+                            self.evict_compacted_object(identity);
+                            return Ok(repaired);
+                        }
+                        Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => {
+                            return Err(error);
+                        }
+                        Err(_) => return Err(seg_err),
+                    }
+                }
+            }
         }
-        if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
-            return self.read_segment_header_at(&loc, identity, maximum_payload_bytes);
+        match self.live_batch_segment_location_cached(identity)? {
+            segments::BatchCacheLookup::Hit(loc) => {
+                match self.read_segment_header_at(&loc, identity, maximum_payload_bytes) {
+                    Ok(header) => return Ok(header),
+                    Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => return Err(error),
+                    Err(seg_err) => {
+                        if matches!(
+                            fs::symlink_metadata(&loc.segment_path),
+                            Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                        ) {
+                            self.evict_batch_segment_path(&loc.segment_path);
+                            self.ensure_compacted_index_fresh()?;
+                            if let Some(compacted_loc) =
+                                self.lookup_compacted_location_cached(identity)?
+                            {
+                                return self.read_segment_header_at(
+                                    &compacted_loc,
+                                    identity,
+                                    maximum_payload_bytes,
+                                );
+                            }
+                        } else {
+                            match self.read_loose_header_bounded(identity, maximum_payload_bytes) {
+                                Ok(repaired) => {
+                                    self.evict_batch_segment_object(identity);
+                                    return Ok(repaired);
+                                }
+                                Err(error @ StoreRefusal::StreamingBudgetExceeded { .. }) => {
+                                    return Err(error);
+                                }
+                                Err(_) => return Err(seg_err),
+                            }
+                        }
+                    }
+                }
+            }
+            segments::BatchCacheLookup::EvictedStale => {
+                self.ensure_compacted_index_fresh()?;
+                if let Some(compacted_loc) = self.lookup_compacted_location_cached(identity)? {
+                    return self.read_segment_header_at(
+                        &compacted_loc,
+                        identity,
+                        maximum_payload_bytes,
+                    );
+                }
+            }
+            segments::BatchCacheLookup::Miss => {}
         }
-        let (bytes, stored) = match bounded_read::read_envelope(
+        match self.read_loose_header_bounded(identity, maximum_payload_bytes) {
+            Ok(header) => Ok(header),
+            Err(StoreRefusal::ObjectAbsent) => {
+                self.read_batch_segment_header_bounded(identity, maximum_payload_bytes)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_loose_header_bounded(
+        &self,
+        identity: GitOid,
+        maximum_payload_bytes: u64,
+    ) -> Result<StoredObjectHeader, StoreRefusal> {
+        let (bytes, stored) = bounded_read::read_envelope(
             &self.object_path(identity),
             self.max_stored_object_bytes,
             self.envelope_limits.max_envelope_bytes,
-        ) {
-            Ok(pair) => pair,
-            Err(StoreRefusal::ObjectAbsent) => {
-                return self.read_batch_segment_header_bounded(identity, maximum_payload_bytes);
-            }
-            Err(error) => return Err(error),
-        };
+        )?;
         let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
         if envelope.namespace() != self.namespace {
             return Err(StoreRefusal::NamespaceMismatch);

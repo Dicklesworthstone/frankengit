@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fgit_authority::read_current_authority_head_descendant_async;
 use fgit_codec::{DecodeLimits, Decoder, Encoder};
@@ -231,6 +231,7 @@ impl Snapshot {
 pub(super) struct GraceState {
     snapshot: Snapshot,
     placements: BTreeMap<GitOid, PlacementVersion>,
+    placement_paths: BTreeMap<GitOid, PathBuf>,
     store: Option<LocalStore>,
     apply: bool,
 }
@@ -293,6 +294,7 @@ impl GraceState {
         Ok(Self {
             snapshot,
             placements: BTreeMap::new(),
+            placement_paths: BTreeMap::new(),
             store,
             apply,
         })
@@ -307,6 +309,21 @@ impl GraceState {
         retained: bool,
         grace_generations: u64,
     ) -> Result<GcCandidate, StorageMaintenanceRefusal> {
+        let path = node.local_object_file_path(oid);
+        self.observe_at_path(node, oid, &path, retained, grace_generations)
+    }
+
+    /// Same as [`Self::observe`], pinning the placement identity to `path`
+    /// (used for batch-segment-only objects whose physical backing file is a
+    /// content-addressed `.seg` rather than a loose object file).
+    pub(super) fn observe_at_path(
+        &mut self,
+        node: &OneNode,
+        oid: GitOid,
+        path: &Path,
+        retained: bool,
+        grace_generations: u64,
+    ) -> Result<GcCandidate, StorageMaintenanceRefusal> {
         if oid.algorithm() != node.object_format() {
             return Err(invalid("GC grace candidate object format mismatch"));
         }
@@ -315,7 +332,8 @@ impl GraceState {
         if retained {
             self.snapshot.entries.remove(&oid);
             self.placements.remove(&oid);
-        } else if let Some(placement) = placement_version(&node.local_object_file_path(oid))? {
+            self.placement_paths.remove(&oid);
+        } else if let Some(placement) = placement_version(path)? {
             let observation = match self.snapshot.entries.get(&oid) {
                 Some(previous) if previous.placement == placement => Observation {
                     horizon: previous
@@ -337,9 +355,11 @@ impl GraceState {
             horizon = observation.horizon;
             self.snapshot.entries.insert(oid, observation);
             self.placements.insert(oid, placement);
+            self.placement_paths.insert(oid, path.to_path_buf());
         } else {
             self.snapshot.entries.remove(&oid);
             self.placements.remove(&oid);
+            self.placement_paths.remove(&oid);
         }
         Ok(GcCandidate::new(
             oid,
@@ -355,20 +375,24 @@ impl GraceState {
     pub(super) fn retain_candidates(&mut self, present: &BTreeSet<GitOid>) {
         self.snapshot.entries.retain(|oid, _| present.contains(oid));
         self.placements.retain(|oid, _| present.contains(oid));
+        self.placement_paths.retain(|oid, _| present.contains(oid));
     }
 
-    /// Retire all mature marks durably before any possible physical deletion.
-    /// Keep this sweep's fingerprints in memory for the final placement check.
-    /// A crash after retirement but before unlink conservatively restarts grace.
-    pub(super) fn prepare_sweep(
+    /// Retire all mature marks durably before any possible physical deletion,
+    /// except OIDs in `defer_retire` whose shared batch segment cannot yet be
+    /// unlinked (because a sibling OID in the same `.seg` is still retained or
+    /// still in grace). Keeping those mature marks bound to the unchanged `.seg`
+    /// placement prevents alternating-maturity livelock across sibling OIDs.
+    pub(super) fn prepare_sweep_retaining(
         &mut self,
+        defer_retire: &BTreeSet<GitOid>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), StorageMaintenanceRefusal> {
         if self.apply {
             let generation = self.snapshot.generation;
             self.snapshot
                 .entries
-                .retain(|_, mark| mark.horizon > generation);
+                .retain(|oid, mark| mark.horizon > generation || defer_retire.contains(oid));
         }
         self.persist(live)
     }
@@ -393,7 +417,10 @@ impl GraceState {
         node: &OneNode,
         oid: GitOid,
     ) -> Result<bool, StorageMaintenanceRefusal> {
-        let current = placement_version(&node.local_object_file_path(oid))?;
+        let current = match self.placement_paths.get(&oid) {
+            Some(path) => placement_version(path)?,
+            None => placement_version(&node.local_object_file_path(oid))?,
+        };
         Ok(match current {
             // Absence is not custody over a future placement of the same OID.
             // Refuse this candidate instead of racing a newly created file.
@@ -410,6 +437,7 @@ impl GraceState {
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), StorageMaintenanceRefusal> {
         self.placements.remove(&oid);
+        self.placement_paths.remove(&oid);
         if self.snapshot.entries.remove(&oid).is_some() {
             self.persist(live)?;
         }
@@ -905,6 +933,7 @@ mod tests {
         let mut state = GraceState {
             snapshot: saved,
             placements: fingerprints,
+            placement_paths: BTreeMap::new(),
             store: Some(store),
             apply: true,
         };
@@ -917,7 +946,9 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply = false;
-        state.prepare_sweep(&mut || true).unwrap();
+        state
+            .prepare_sweep_retaining(&BTreeSet::new(), &mut || true)
+            .unwrap();
         assert_eq!(
             state
                 .store
@@ -929,7 +960,9 @@ mod tests {
             original
         );
         state.apply = true;
-        state.prepare_sweep(&mut || true).unwrap();
+        state
+            .prepare_sweep_retaining(&BTreeSet::new(), &mut || true)
+            .unwrap();
         assert_eq!(
             state.placements.len(),
             2,

@@ -14,8 +14,8 @@ use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{
-    COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint, NodeCompactionOptions,
-    NodeGcOptions, NodeRepairOptions, RaptorProtectOptions, StorageMaintenanceRefusal,
+    COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint, NodeCompactionOptions, NodeGcOptions,
+    NodeRepairOptions, RaptorProtectOptions, StorageMaintenanceRefusal,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, NodeRefusal, OneNode, StoredObject};
 use fgit_object_fabric::fabric::StoreRefusal;
@@ -1643,11 +1643,20 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
                 ("100644", "g-over4m.bin".to_owned(), b_over_4m),
             ],
         );
-        let commit = write_commit(&git_dir, format, tree, &[], "mixed size compaction corpus", 55);
+        let commit = write_commit(
+            &git_dir,
+            format,
+            tree,
+            &[],
+            "mixed size compaction corpus",
+            55,
+        );
         fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
         seed_node(&node, &git_dir, b"mixed-size-seed");
 
-        let all_oids = [b_100, b_4k, b_60k, b_128k, b_1m, b_3m, b_over_4m, tree, commit];
+        let all_oids = [
+            b_100, b_4k, b_60k, b_128k, b_1m, b_3m, b_over_4m, tree, commit,
+        ];
         let packed_candidates = [b_100, b_4k, b_60k, b_128k, b_1m, b_3m, tree, commit];
 
         let head_before = node
@@ -1664,7 +1673,8 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
                 None,
             ))
             .expect("baseline bundle");
-        let (loose_count_before, loose_bytes_before) = count_loose_object_files(node.storage_root());
+        let (loose_count_before, loose_bytes_before) =
+            count_loose_object_files(node.storage_root());
         assert_eq!(loose_count_before, all_oids.len());
 
         // 1. Dry-run compaction validates Tier 1 + Tier 2 + DocumentedDrop without publishing.
@@ -1684,7 +1694,10 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
         assert_eq!(dry.objects_documented_oversized, 1);
         assert_eq!(dry.totality_entries, all_oids.len());
         assert!(dry.tier1_segments >= 1, "expected >=1 Tier-1 microsegment");
-        assert!(dry.tier2_segments >= 1, "expected >=1 Tier-2 medium segment");
+        assert!(
+            dry.tier2_segments >= 1,
+            "expected >=1 Tier-2 medium segment"
+        );
         assert!(!dry.toolchain_identity.is_empty());
         assert!(
             !dry.toolchain_identity.contains("rust-2024-local"),
@@ -1755,7 +1768,10 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
             .runtime()
             .block_on(node.run_gc_in(&node.request_context(), NodeGcOptions::default()))
             .expect("gc dry-run after compaction");
-        assert_eq!(gc_dry.reclaimable_compacted_loose_objects, packed_candidates.len());
+        assert_eq!(
+            gc_dry.reclaimable_compacted_loose_objects,
+            packed_candidates.len()
+        );
         assert_eq!(gc_dry.reclaimed_compacted_loose_objects, 0);
         assert!(gc_dry.reclaimable_compacted_loose_bytes > 0);
         assert_eq!(gc_dry.freed_compacted_loose_bytes, 0);
@@ -1775,7 +1791,10 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
                 },
             ))
             .expect("gc apply after compaction");
-        assert_eq!(gc_apply.reclaimed_compacted_loose_objects, packed_candidates.len());
+        assert_eq!(
+            gc_apply.reclaimed_compacted_loose_objects,
+            packed_candidates.len()
+        );
         assert!(gc_apply.freed_compacted_loose_bytes > 0);
         for oid in packed_candidates {
             assert!(
@@ -1841,7 +1860,13 @@ fn compaction_crash_points_preserve_loose_files_and_reads() {
 
     let git_dir = scratch.0.join("src.git");
     init_bare_git_dir(&git_dir, format);
-    let b1 = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &vec![b'K'; 2048]);
+    let b1 = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        &vec![b'K'; 2048],
+    );
     let b2 = write_loose_object(
         &git_dir,
         format,
@@ -2010,7 +2035,13 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
 
     let git_dir = scratch.0.join("src.git");
     init_bare_git_dir(&git_dir, format);
-    let b1 = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", b"gen1-blob\n");
+    let b1 = write_loose_object(
+        &git_dir,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        b"gen1-blob\n",
+    );
     let t1 = write_tree(&git_dir, format, vec![("100644", "a.txt".to_owned(), b1)]);
     let c1 = write_commit(&git_dir, format, t1, &[], "gen1 commit", 70);
     fs::write(git_dir.join("refs/heads/main"), format!("{c1}\n")).expect("main");
@@ -2149,4 +2180,397 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
         .expect("healthy bundle");
     assert_eq!(recovered_bundle.bytes(), expected_bundle.bytes());
     healthy.shutdown().expect("shutdown healthy");
+}
+
+#[cfg(unix)]
+fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0, "even hex length");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex byte"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn place_unreferenced_batch_segment(
+    node: &OneNode,
+    format: GitHashAlgorithm,
+    payloads: &[Vec<u8>],
+) -> (Vec<GitOid>, PathBuf) {
+    use fgit_object_fabric::fabric::{PlacementAdmission, VerifiedObject};
+    use fgit_object_fabric::local::{LocalFilesystemConfig, LocalFilesystemFabric};
+    use fgit_object_fabric::{ObjectEnvelope, ObjectKind, SegmentLimits};
+    use fgit_resource::{
+        Grade, LeakDisposition, ObligationLedger, OpaqueHandle, RegionId, ResourceVector,
+    };
+
+    let sample_oid = git_object_id(format, GitObjectKind::Blob, &payloads[0]);
+    let loose_sample = node.local_object_file_path(sample_oid);
+    let ns_hex = loose_sample
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .expect("utf8 namespace hex");
+    let ns_bytes = decode_hex_bytes(ns_hex);
+    let fabric_root = loose_sample
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let limits = SegmentLimits::default();
+    let cfg = LocalFilesystemConfig::new(
+        fabric_root,
+        ns_bytes.clone(),
+        OpaqueHandle::new(b"local-test-rack").expect("rack"),
+        OpaqueHandle::new(b"local-test-key").expect("key"),
+        64 * 1024 * 1024,
+        limits.clone(),
+    );
+    let fabric = LocalFilesystemFabric::open(cfg).expect("open fabric for batch segment");
+
+    let mut objects: Vec<VerifiedObject> = payloads
+        .iter()
+        .map(|body| {
+            let oid = git_object_id(format, GitObjectKind::Blob, body);
+            let commitment = fgit_crypto::git_payload_commitment(
+                GitObjectKind::Blob,
+                body,
+                fgit_types::CANONICAL_CODEC_VERSION,
+            );
+            let mut commitment_bytes = [0_u8; 32];
+            commitment_bytes.copy_from_slice(commitment.digest().as_bytes());
+            let envelope = ObjectEnvelope::new(
+                ns_bytes.clone(),
+                oid,
+                ObjectKind::Blob,
+                u64::try_from(body.len()).expect("len fits"),
+                commitment_bytes,
+                b"git-object-body/v1".to_vec(),
+                commitment_bytes,
+                None,
+                &limits,
+            )
+            .expect("envelope");
+            VerifiedObject::new(envelope, body.clone()).expect("verified object")
+        })
+        .collect();
+    objects.sort_by_key(VerifiedObject::identity);
+    let total_bytes: u64 = objects
+        .iter()
+        .map(|o| (o.payload().len() as u64).max(1))
+        .sum();
+    let resources = ResourceVector::from_grades(&[
+        (Grade::Bytes, total_bytes),
+        (Grade::Objects, objects.len() as u64),
+    ]);
+    let ledger = ObligationLedger::root(
+        RegionId::new(1),
+        LeakDisposition::RecordAndContinue,
+        resources,
+    );
+    let grant = ledger.grant(resources).expect("grant resources");
+    let _ = fabric
+        .put_segment_batch_if_absent(
+            &objects,
+            PlacementAdmission::new(&ledger, grant),
+            &mut || true,
+        )
+        .expect("publish unreferenced batch segment");
+    assert!(ledger.close().is_quiescent());
+
+    let seg_files: Vec<PathBuf> = fs::read_dir(fabric.batch_segments_dir())
+        .expect("read batch segments dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("seg"))
+        .collect();
+    assert_eq!(seg_files.len(), 1, "expected 1 published batch .seg");
+    let oids = objects.iter().map(VerifiedObject::identity).collect();
+    (oids, seg_files[0].clone())
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_batch_segment_enforces_grace_tombstones_and_mixed_sibling_livelock_freedom() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("gc-batch-seg-grace");
+        let (node, config) = open_node(&scratch.0, "node", format);
+
+        // Place 70 unreferenced orphan blobs inside ONE content-addressed batch
+        // `.seg` (simulating a CAS-loser / aborted bulk writer) with zero loose
+        // files on disk. Split logically into `group_a` (35) and `group_b` (35).
+        let mut payloads = Vec::with_capacity(70);
+        let mut group_a_oids = Vec::with_capacity(35);
+        let mut group_b_oids = Vec::with_capacity(35);
+        for idx in 0..35_u32 {
+            let body_a = format!("orphan-batch-seg-group-a-{idx:03}\n").into_bytes();
+            group_a_oids.push(git_object_id(format, GitObjectKind::Blob, &body_a));
+            payloads.push(body_a);
+            let body_b = format!("orphan-batch-seg-group-b-{idx:03}\n").into_bytes();
+            group_b_oids.push(git_object_id(format, GitObjectKind::Blob, &body_b));
+            payloads.push(body_b);
+        }
+        let (_all_oids, seg_path) = place_unreferenced_batch_segment(&node, format, &payloads);
+        assert!(
+            !node.local_object_file_path(group_a_oids[0]).exists(),
+            "batch-segment orphans must have zero loose files"
+        );
+        assert!(node.read_git_object(group_a_oids[0]).is_ok());
+        assert!(node.read_git_object(group_b_oids[0]).is_ok());
+
+        // Phase 1: Hold `group_b` while `group_a` is unreferenced in the same `.seg`.
+        let held_b: BTreeSet<GitOid> = group_b_oids.iter().copied().collect();
+        let phase1_opts = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            held_objects: held_b.clone(),
+            ..NodeGcOptions::default()
+        };
+        let gc1 = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), phase1_opts.clone()))
+            .expect("gc1 tombstones group_a in grace");
+        assert_eq!(gc1.tombstoned_in_grace, 35);
+        assert!(seg_path.is_file(), "batch .seg must survive grace window");
+        let tombstones = fs::read_to_string(node.maintenance_root().join("tombstones.log"))
+            .expect("read tombstones.log");
+        assert!(
+            tombstones.contains(&group_a_oids[0].to_string()),
+            "tombstones.log must durably record unreferenced batch-segment OIDs"
+        );
+
+        // Shortening grace_generations to 0 must NOT delete the segment prematurely.
+        let gc_shorter = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 0,
+                    held_objects: held_b.clone(),
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("shorter grace retains existing promise");
+        assert_eq!(gc_shorter.tombstoned_in_grace, 35);
+        assert!(seg_path.is_file());
+
+        // Advance real authority head by 2 generations so group_a matures while group_b is held.
+        let _ = advance_gc_head(&node, &scratch.0, format, 1);
+        let _ = advance_gc_head(&node, &scratch.0, format, 2);
+        let gc_held_b = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), phase1_opts))
+            .expect("gc while group_b still held");
+        assert!(
+            seg_path.is_file(),
+            "batch .seg must survive while sibling group_b objects are held"
+        );
+        assert_eq!(
+            gc_held_b.tombstoned_in_grace, 35,
+            "matured group_a objects deferred cleanly while group_b holds segment"
+        );
+        assert!(node.read_git_object(group_b_oids[0]).is_ok());
+
+        // Phase 2: Release the hold on `group_b`. `group_b` must receive its
+        // full 2-generation grace period, and once it matures the segment must
+        // delete on the very first sweep (zero alternating-maturity livelock).
+        let unheld_opts = NodeGcOptions {
+            apply: true,
+            grace_generations: 2,
+            ..NodeGcOptions::default()
+        };
+        let gc_b_first = node
+            .runtime()
+            .block_on(node.run_gc_in(&node.request_context(), unheld_opts.clone()))
+            .expect("gc tombstones group_b in grace");
+        assert_eq!(gc_b_first.tombstoned_in_grace, 70);
+        assert!(
+            seg_path.is_file(),
+            "batch .seg must survive group_b grace period"
+        );
+        let tombstones2 = fs::read_to_string(node.maintenance_root().join("tombstones.log"))
+            .expect("read tombstones.log after group_b unheld");
+        assert!(tombstones2.contains(&group_b_oids[0].to_string()));
+
+        // Advance 1 generation and try grace_generations: 0 -> promise still holds!
+        let _ = advance_gc_head(&node, &scratch.0, format, 3);
+        let _ = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 0,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("cannot shorten group_b grace promise");
+        assert!(
+            seg_path.is_file(),
+            "batch .seg must still survive after only 1 of 2 grace generations"
+        );
+
+        // Advance 1 more generation (reaching group_b horizon) and cold-reopen!
+        let live_tip = advance_gc_head(&node, &scratch.0, format, 4);
+        node.shutdown().expect("shutdown before reopen");
+        let reopened = reopen_node(&config);
+
+        // Dry-run sees the matured segment as reclaimable without unlinking it.
+        let dry = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(
+                &reopened.request_context(),
+                NodeGcOptions {
+                    apply: false,
+                    ..unheld_opts.clone()
+                },
+            ))
+            .expect("dry-run after maturity");
+        assert!(dry.superseded_cache_entries >= 1);
+        assert!(dry.reclaimable_cache_bytes > 0);
+        assert!(seg_path.is_file(), "dry-run must never delete batch .seg");
+
+        // Apply deletes the matured batch `.seg` on the very first run!
+        let applied = reopened
+            .runtime()
+            .block_on(reopened.run_gc_in(&reopened.request_context(), unheld_opts))
+            .expect("apply deletes matured batch .seg");
+        assert!(applied.superseded_cache_entries >= 1);
+        assert!(applied.freed_cache_bytes > 0);
+        assert!(
+            !seg_path.exists(),
+            "matured unreferenced batch .seg must be deleted without sibling livelock"
+        );
+        assert!(reopened.read_git_object(live_tip).is_ok());
+        reopened.shutdown().expect("shutdown reopened");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_deduplicates_compacted_batch_segment_immediately_with_readback_verification() {
+    let scratch = Scratch::new("gc-batch-seg-compacted");
+    let (node, config) = open_node(&scratch.0, "node", GitHashAlgorithm::Sha1);
+
+    let git_dir = scratch.0.join("git-compact-batch");
+    init_bare_git_dir(&git_dir, GitHashAlgorithm::Sha1);
+    let mut entries = Vec::new();
+    let mut blobs = Vec::new();
+    for idx in 0..70_u32 {
+        let body = format!("compacted-batch-seg-blob-{idx:03}\n");
+        let oid = write_loose_object(
+            &git_dir,
+            GitHashAlgorithm::Sha1,
+            GitObjectKind::Blob,
+            "blob",
+            body.as_bytes(),
+        );
+        blobs.push(oid);
+        entries.push(("100644", format!("f-{idx:03}.txt"), oid));
+    }
+    let tree = write_tree(&git_dir, GitHashAlgorithm::Sha1, entries);
+    let commit = write_commit(
+        &git_dir,
+        GitHashAlgorithm::Sha1,
+        tree,
+        &[],
+        "compact batch",
+        30,
+    );
+    fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+    seed_node(&node, &git_dir, b"compact-batch-seed");
+
+    let (_, expected_bundle) = node
+        .runtime()
+        .block_on(node.export_full_git_bundle_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("baseline bundle");
+
+    let loose_sample = node.local_object_file_path(blobs[0]);
+    let ns_hex = loose_sample
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    let seg_dir = loose_sample
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("segments")
+        .join(ns_hex);
+    let seg_files: Vec<PathBuf> = fs::read_dir(&seg_dir)
+        .expect("read batch segments dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("seg"))
+        .collect();
+    assert_eq!(seg_files.len(), 1);
+    let seg_path = seg_files[0].clone();
+
+    // Compact all objects into active root-last compacted storage.
+    let compacted = node
+        .runtime()
+        .block_on(node.compact_segments_in(
+            &node.request_context(),
+            NodeCompactionOptions {
+                apply: true,
+                reclaim_loose: true,
+                ..NodeCompactionOptions::default()
+            },
+        ))
+        .expect("compact batch segment objects");
+    assert!(compacted.objects_packed >= 72);
+
+    // Even with a huge grace_generations window, the redundant batch `.seg`
+    // is deduplicated immediately because every object passes compacted readback!
+    let gc = node
+        .runtime()
+        .block_on(node.run_gc_in(
+            &node.request_context(),
+            NodeGcOptions {
+                apply: true,
+                grace_generations: 100,
+                ..NodeGcOptions::default()
+            },
+        ))
+        .expect("gc deduplicates compacted batch segment");
+    assert!(gc.superseded_cache_entries >= 1);
+    assert!(gc.freed_cache_bytes > 0);
+    assert!(
+        !seg_path.exists(),
+        "batch .seg superseded by verified compacted generation must be deduplicated"
+    );
+
+    node.shutdown().expect("shutdown");
+    let reopened = reopen_node(&config);
+    let (_, after_bundle) = reopened
+        .runtime()
+        .block_on(reopened.export_full_git_bundle_in(
+            &reopened.request_context(),
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("bundle after compacted batch seg dedup");
+    assert_eq!(after_bundle.bytes(), expected_bundle.bytes());
+    reopened.shutdown().expect("shutdown reopened");
 }

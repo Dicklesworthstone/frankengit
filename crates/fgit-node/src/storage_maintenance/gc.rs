@@ -23,6 +23,7 @@ mod grace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use asupersync::Outcome;
 use fgit_object_fabric::fabric::{
@@ -31,8 +32,8 @@ use fgit_object_fabric::fabric::{
 };
 use fgit_repair::gc::{
     AuthenticatedGcAuthority, GcCandidate, GcCandidateBatch, GcCandidateDisposition,
-    GcCandidateRevalidation, GcEpoch, GcPhysicalStore, GcProfile, GcRefusal, GcReport, GcRootClass,
-    GcTombstone, GcWorker,
+    GcCandidateRevalidation, GcCreationReceipt, GcEpoch, GcGraceHorizons, GcPhysicalStore,
+    GcProfile, GcRefusal, GcReport, GcRootClass, GcTombstone, GcWorker,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
@@ -438,11 +439,44 @@ impl OneNode {
         let proposal = RetentionRootProposal::new(authority_head, retention_root, Vec::new())?;
         let epoch = GcEpoch::new(proposal.clone(), generation, GcRootClass::ALL.to_vec())?;
 
-        // Discover untrusted physical object candidates + explicit candidates.
+        // Discover untrusted physical object candidates + batch-segment-only
+        // candidates + explicit candidates. Unreferenced objects stored only in
+        // batch `.seg` files must pass through the exact same grace-horizon,
+        // tombstone-log, and live-revalidation pipeline as loose objects before
+        // their `.seg` file may be unlinked (frankengit-pc9g).
         let physical = self
             .fabric
             .list_untrusted_physical_object_candidates(self.object_format, MAX_GC_PHYSICAL_SCAN)?;
         let mut size_by_oid: BTreeMap<GitOid, u64> = physical.into_iter().collect();
+        let batch_seg_candidates = self
+            .fabric
+            .list_batch_segment_candidates(MAX_GC_PHYSICAL_SCAN)?;
+        let initial_compacted_oids = self.fabric.active_compacted_object_ids()?;
+        let mut batch_seg_all_oids: BTreeSet<GitOid> = BTreeSet::new();
+        let mut segment_only_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
+        for (_name, path, _len, oids) in &batch_seg_candidates {
+            if !live() {
+                return Err(StorageMaintenanceRefusal::Cancelled);
+            }
+            for &oid in oids {
+                if oid.algorithm() != self.object_format {
+                    continue;
+                }
+                batch_seg_all_oids.insert(oid);
+                if size_by_oid.contains_key(&oid) || initial_compacted_oids.contains(&oid) {
+                    continue;
+                }
+                segment_only_paths
+                    .entry(oid)
+                    .or_insert_with(|| path.clone());
+                size_by_oid.entry(oid).or_insert(0);
+                if size_by_oid.len() > MAX_GC_PHYSICAL_SCAN {
+                    return Err(StorageMaintenanceRefusal::InvalidQuery(
+                        "GC candidate bound exceeded",
+                    ));
+                }
+            }
+        }
         for oid in &options.extra_candidates {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
@@ -469,18 +503,77 @@ impl OneNode {
         let present = size_by_oid.keys().copied().collect();
         grace.retain_candidates(&present);
         let mut candidates = Vec::with_capacity(size_by_oid.len());
+        let mut horizon_by_oid: BTreeMap<GitOid, u64> = BTreeMap::new();
         for &oid in size_by_oid.keys() {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            candidates.push(grace.observe(
-                self,
-                oid,
-                initial_retained.contains(&oid),
-                options.grace_generations,
-            )?);
+            let candidate = if let Some(seg_path) = segment_only_paths.get(&oid) {
+                grace.observe_at_path(
+                    self,
+                    oid,
+                    seg_path,
+                    initial_retained.contains(&oid),
+                    options.grace_generations,
+                )?
+            } else {
+                grace.observe(
+                    self,
+                    oid,
+                    initial_retained.contains(&oid),
+                    options.grace_generations,
+                )?
+            };
+            horizon_by_oid.insert(oid, candidate.horizons().latest());
+            candidates.push(candidate);
         }
-        grace.prepare_sweep(&mut || live())?;
+
+        // A batch `.seg` file can only be unlinked as a whole unit when every
+        // contained OID is either compacted or unreachable-and-matured. Keep
+        // mature grace observations for segment-only OIDs whose `.seg` still
+        // carries a retained or in-grace sibling so siblings never livelock.
+        let mut unit_eligible_batch_oids: BTreeSet<GitOid> = BTreeSet::new();
+        for (_name, _path, _len, oids) in &batch_seg_candidates {
+            if oids.is_empty() {
+                continue;
+            }
+            let unit_ready = oids.iter().all(|oid| {
+                initial_compacted_oids.contains(oid)
+                    || (!initial_retained.contains(oid)
+                        && horizon_by_oid.get(oid).is_some_and(|&h| h <= generation))
+            });
+            if unit_ready {
+                unit_eligible_batch_oids.extend(oids.iter().copied());
+            }
+        }
+        let mut deferred_segment_oids: BTreeSet<GitOid> = BTreeSet::new();
+        for &oid in segment_only_paths.keys() {
+            if !initial_retained.contains(&oid)
+                && horizon_by_oid.get(&oid).is_some_and(|&h| h <= generation)
+                && !unit_eligible_batch_oids.contains(&oid)
+            {
+                deferred_segment_oids.insert(oid);
+            }
+        }
+        grace.prepare_sweep_retaining(&deferred_segment_oids, &mut || live())?;
+        if !deferred_segment_oids.is_empty() {
+            let deferred_horizon = generation.saturating_add(1);
+            for candidate in &mut candidates {
+                if deferred_segment_oids.contains(&candidate.identity()) {
+                    *candidate = GcCandidate::new(
+                        candidate.identity(),
+                        GcCreationReceipt::new(authority_head, generation),
+                        GcGraceHorizons::new(
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                        ),
+                    );
+                }
+            }
+        }
         let total_candidates = candidates.len();
 
         let authority = NodeGcAuthority {
@@ -532,6 +625,7 @@ impl OneNode {
         let mut physically_deleted_objects = 0_usize;
         let mut reclaimable_object_bytes = 0_u64;
         let mut freed_object_bytes = 0_u64;
+        let mut matured_segment_oids: BTreeSet<GitOid> = BTreeSet::new();
 
         loop {
             if !live() {
@@ -640,16 +734,29 @@ impl OneNode {
                     GcCandidateDisposition::Tombstoned { .. } => {
                         tombstoned_in_grace = tombstoned_in_grace.saturating_add(1);
                     }
-                    GcCandidateDisposition::PhysicalDeletionUnsupported { .. } => {
+                    GcCandidateDisposition::PhysicalDeletionUnsupported { identity } => {
                         // Dry-run mode: passed exact mark, grace, AND live revalidation!
                         reclaimable_object_bytes = reclaimable_object_bytes.saturating_add(sz);
+                        if batch_seg_all_oids.contains(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
                     }
-                    GcCandidateDisposition::PhysicallyDeleted { .. } => {
+                    GcCandidateDisposition::PhysicallyDeleted { identity } => {
                         physically_deleted_objects = physically_deleted_objects.saturating_add(1);
                         reclaimable_object_bytes = reclaimable_object_bytes.saturating_add(sz);
                         freed_object_bytes = freed_object_bytes.saturating_add(sz);
+                        if batch_seg_all_oids.contains(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
                     }
-                    GcCandidateDisposition::AlreadyPhysicallyAbsent { .. } => {}
+                    GcCandidateDisposition::AlreadyPhysicallyAbsent { identity } => {
+                        // Segment-only unreachable object passed exact mark,
+                        // tombstone, grace, exclusive-fence live revalidation,
+                        // and `permits_placement_deletion` (`placement_unchanged`).
+                        if segment_only_paths.contains_key(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
+                    }
                 }
             }
             let remaining = report.remaining_candidates;
@@ -685,6 +792,7 @@ impl OneNode {
             .sweep_superseded_microsegment_artifacts_in(
                 request,
                 &options.held_objects,
+                &matured_segment_oids,
                 options.apply,
                 &mut || live(),
             )
@@ -905,11 +1013,11 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         held_objects: &BTreeSet<GitOid>,
+        matured_segment_oids: &BTreeSet<GitOid>,
         apply: bool,
         live: &mut impl FnMut() -> bool,
     ) -> Result<MicrosegmentArtifactGcSummary, StorageMaintenanceRefusal> {
         use std::fs;
-        use std::path::PathBuf;
 
         use super::raptorq_repair::{parse_manifest_id_hex, read_manifest_bounded_for_gc};
 
@@ -1065,9 +1173,10 @@ impl OneNode {
             if oids.is_empty() {
                 continue;
             }
-            let all_superseded = oids
-                .iter()
-                .all(|oid| !initial_retained.contains(oid) || initial_compacted_oids.contains(oid));
+            let all_superseded = oids.iter().all(|oid| {
+                initial_compacted_oids.contains(oid)
+                    || (!initial_retained.contains(oid) && matured_segment_oids.contains(oid))
+            });
             if all_superseded {
                 superseded_batch_segs.push((name, len, oids));
             }
@@ -1191,10 +1300,11 @@ impl OneNode {
                 if !live() {
                     return Err(StorageMaintenanceRefusal::Cancelled);
                 }
-                if fresh_retained.contains(oid)
-                    && (!fresh_compacted_oids.contains(oid)
-                        || self.fabric.verify_compacted_object_readback(*oid).is_err())
-                {
+                let covered_by_compaction = fresh_compacted_oids.contains(oid)
+                    && self.fabric.verify_compacted_object_readback(*oid).is_ok();
+                let matured_unreferenced =
+                    !fresh_retained.contains(oid) && matured_segment_oids.contains(oid);
+                if !covered_by_compaction && !matured_unreferenced {
                     safe_to_remove = false;
                     break;
                 }
@@ -1612,6 +1722,7 @@ mod microsegment_gc_tests {
                 .runtime()
                 .block_on(node.sweep_superseded_microsegment_artifacts_in(
                     &node.request_context(),
+                    &BTreeSet::new(),
                     &BTreeSet::new(),
                     true,
                     &mut || true,
