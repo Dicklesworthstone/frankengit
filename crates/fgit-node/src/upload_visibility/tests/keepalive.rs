@@ -14,6 +14,7 @@ use fgit_wire::PktLineDecoder;
 use fgit_wire::smart_http::{HttpLimits, parse_head};
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -246,6 +247,64 @@ fn discover(node: &OneNode) {
         .unwrap();
 }
 
+// The peer checkpoint also runs during admission and negotiation, on a
+// different clock. Slowing every call can exhaust that clock before we
+// even have a pack request. Only stall the real preparation's first poll.
+struct TimedResponse<'a> {
+    preparing: &'a AtomicBool,
+    bytes: Vec<u8>,
+}
+
+impl io::Write for TimedResponse<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.bytes.flush()
+    }
+}
+
+impl crate::UploadResponseWriter for TimedResponse<'_> {
+    fn observe_pack_preparation(&mut self) {
+        self.preparing.store(true, Ordering::Release);
+    }
+}
+
+fn refused_during_preparation(
+    node: &OneNode,
+    format: GitHashAlgorithm,
+    case: (u8, &str, bool),
+    public: GitOid,
+) -> (NodeSmartHttpRefusal, Vec<u8>) {
+    let preparing = AtomicBool::new(false);
+    let mut response = TimedResponse {
+        preparing: &preparing,
+        bytes: Vec::new(),
+    };
+    let mut paused = false;
+    let refusal = serve(
+        node,
+        format,
+        case,
+        public,
+        &mut || {
+            if !paused && preparing.load(Ordering::Acquire) {
+                paused = true;
+                std::thread::sleep(PAUSE_BUDGET);
+            }
+            true
+        },
+        &mut response,
+    )
+    .unwrap_err();
+    assert!(
+        paused,
+        "refused before pack preparation: {format:?} {case:?} {refusal:?}"
+    );
+    (refusal, response.bytes)
+}
+
 /// Serves the two sideband fetches once with keepalives off and once with an
 /// eager interval, under a configuration whose preparation is refused.
 fn refused_twice(
@@ -264,18 +323,7 @@ fn refused_twice(
     discover(&quiet);
     let mut refused_quietly = Vec::new();
     for case in cases {
-        let mut clock = SlowClock::new();
-        let mut response = Vec::new();
-        let refusal = serve(
-            &quiet,
-            format,
-            case,
-            public,
-            &mut || clock.tick(true),
-            &mut response,
-        )
-        .unwrap_err();
-        refused_quietly.push((refusal, response));
+        refused_quietly.push(refused_during_preparation(&quiet, format, case, public));
     }
     quiet.shutdown().unwrap();
 
@@ -287,17 +335,7 @@ fn refused_twice(
     discover(&eager);
     let mut outcomes = Vec::new();
     for (case, (quiet_refusal, quiet_response)) in cases.into_iter().zip(refused_quietly) {
-        let mut clock = SlowClock::new();
-        let mut response = Vec::new();
-        let refusal = serve(
-            &eager,
-            format,
-            case,
-            public,
-            &mut || clock.tick(true),
-            &mut response,
-        )
-        .unwrap_err();
+        let (refusal, response) = refused_during_preparation(&eager, format, case, public);
         outcomes.push((case, quiet_refusal, quiet_response, refusal, response));
     }
     eager.shutdown().unwrap();
@@ -313,6 +351,7 @@ fn assert_band_three_after_prefix(version: u8, observed: &[Packet], text: &[u8])
         "{observed:?}"
     );
     assert_eq!(observed[0], prefix_packet(version), "{observed:?}");
+    assert!(observed.len() >= 4, "missing keepalive: {observed:?}");
     assert!(
         observed[1..observed.len() - 2]
             .iter()
@@ -332,7 +371,7 @@ fn a_public_refusal_after_the_released_prefix_is_one_band_three_message() {
             ..
         } = fixture(format);
         node.shutdown().unwrap();
-        // The slowed walk outlasts a short flat session clock: the refusal a
+        // The stalled preparation outlasts a short flat session clock: the refusal a
         // long preparation meets in production.
         let short = config
             .with_git_daemon_session_timeout(
@@ -344,14 +383,22 @@ fn a_public_refusal_after_the_released_prefix_is_one_band_three_message() {
         {
             let (version, http, _) = case;
             // The same typed refusal either way.
-            assert_eq!(refusal.to_string(), quiet_refusal.to_string(), "{case:?}");
-            assert!(
-                matches!(&refusal, NodeSmartHttpRefusal::Serve(serve)
+            assert_eq!(
+                refusal.to_string(),
+                quiet_refusal.to_string(),
+                "{format:?} {case:?} eager {refusal:?} quiet {quiet_refusal:?}"
+            );
+            for observed in [&quiet_refusal, &refusal] {
+                assert!(
+                    matches!(observed, NodeSmartHttpRefusal::Serve(serve)
                     if matches!(serve.as_ref(), NodeGitDaemonServeRefusal::Transport(transport)
                         if matches!(transport.as_ref(),
-                            GitDaemonTransportRefusal::SessionDeadlineExceeded { .. }))),
-                "{refusal:?}"
-            );
+                            GitDaemonTransportRefusal::SessionDeadlineExceeded {
+                                operation: crate::SELECTED_PACK_MATERIALIZATION_OPERATION
+                            }))),
+                    "{format:?} {case:?} {observed:?}"
+                );
+            }
             // Before the prefix it is one ERR packet; after it, band 3 carries
             // the same public text, then the closing flush.
             let quiet_packets = packets(&response_body(&quiet_response, http));

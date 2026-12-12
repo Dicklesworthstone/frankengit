@@ -858,6 +858,10 @@ impl OneNode {
         // the keepalive interval elapses first. The current pack writer has its
         // own explicit memory envelope; this HTTP adapter does not introduce
         // another pack-sized buffer.
+        #[cfg(test)]
+        if pack_requested {
+            writer.observe_pack_preparation();
+        }
         let mut early = EarlyUploadResponse {
             writer: &mut *writer,
             pending: &mut pending,
