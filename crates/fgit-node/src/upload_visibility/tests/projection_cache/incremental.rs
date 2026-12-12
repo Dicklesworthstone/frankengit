@@ -807,6 +807,67 @@ fn promoting_existing_blob_to_ref_root_matches_fresh_oracle_and_enforces_byte_bu
 }
 
 #[test]
+fn warmup_drain_after_memory_publication_skips_disk_and_preserves_the_visible_set() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture { scratch, node, .. } =
+            super::super::fixture_with_configuration(format, b"late drain".to_vec(), |cfg| {
+                cfg.with_persistent_upload_visibility(true)
+            });
+        let path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id(),
+        );
+        let request = node.request_context();
+        let materialized = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&request))
+            .unwrap();
+        let drained = Cell::new(false);
+        let outcome = node
+            .warm_visible_upload_pack_while(
+                &request,
+                &materialized,
+                &WireLimits::default(),
+                &session_deadline(),
+                &|| {
+                    // The listener starts draining immediately after the walk.
+                    // Its probe must never run under the shared rename lock.
+                    let cache = &node.service_config.upload_visibility_cache;
+                    assert!(cache.persist_write_lock.try_lock().is_ok());
+                    if cache.detailed_stats().warmed == 1 {
+                        drained.set(true);
+                    }
+                    !drained.get()
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, WarmupOutcome::Warmed { .. }));
+        assert!(drained.get());
+        assert!(!path.try_exists().unwrap());
+        let visible = prepare(&node).unwrap();
+        assert_eq!(node.upload_visibility_cache_detailed_stats().reused, 1);
+        assert_eq!(
+            node.upload_visibility_persistence_stats().persisted_writes,
+            0
+        );
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &visible, "drained warmup");
+        node.shutdown().unwrap();
+
+        // A new service can persist normally after the abandoned optimization.
+        let retry = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let next = prepare(&retry).unwrap();
+        assert_eq!(next.closure.objects(), visible.closure.objects());
+        assert_eq!(
+            retry.upload_visibility_persistence_stats().persisted_writes,
+            1
+        );
+        assert!(path.is_file());
+        retry.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn superseded_writers_stop_before_staging_during_writes_and_under_the_rename_lock() {
     use std::cell::Cell;
 
@@ -884,8 +945,18 @@ fn superseded_writers_stop_before_staging_during_writes_and_under_the_rename_loc
                 })
         };
         let save = |live: &dyn Fn() -> bool| {
-            persistence::store_persisted_projection(&scratch.0, scope, &projection, &lock, live)
-                .unwrap()
+            persistence::store_persisted_projection(
+                &scratch.0,
+                scope,
+                &projection,
+                &lock,
+                &|| {
+                    assert!(lock.try_lock().is_ok());
+                    true
+                },
+                live,
+            )
+            .unwrap()
         };
         // Observe checkpoints on a successful write. Interrupt at every
         // corresponding boundary, including the last check under the lock.
@@ -990,6 +1061,7 @@ fn stale_generation_persistence_gate_refuses_to_overwrite_newer_file_and_cleans_
             scope,
             &older_projection,
             &lock,
+            &|| true,
             || false,
         )
         .unwrap();
@@ -1018,6 +1090,7 @@ fn stale_generation_persistence_gate_refuses_to_overwrite_newer_file_and_cleans_
             scope,
             &older_projection,
             &lock,
+            &|| true,
             || true,
         )
         .unwrap();

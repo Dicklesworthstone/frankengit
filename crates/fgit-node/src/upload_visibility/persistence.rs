@@ -113,6 +113,8 @@ pub(super) fn load_persisted_projection(
 ///
 /// Encoding, writing the temporary file, and `sync_all()` run outside the
 /// commit lock. Stop obsolete work before staging and between bounded chunks.
+/// A peer or warm-up probe can run transport code, so poll it only outside
+/// the lock. The locked check uses only local cancellation and cache state.
 /// These checks are only for shedding work. Even after the last chunk,
 /// `commit_lock` serializes only the final freshness check and atomic rename so
 /// a slower earlier generation can never overwrite a newer persisted file.
@@ -123,12 +125,14 @@ pub(super) fn store_persisted_projection(
     scope: PersistenceScope,
     projection: &VisibleProjection,
     commit_lock: &Mutex<()>,
+    peer_alive: &dyn Fn() -> bool,
     can_commit: impl Fn() -> bool,
 ) -> Result<bool, String> {
-    let Some(encoded) = encode_projection(scope, projection, &can_commit)? else {
+    let live = || can_commit() && peer_alive();
+    let Some(encoded) = encode_projection(scope, projection, &live)? else {
         return Ok(false);
     };
-    if !can_commit() {
+    if !live() {
         return Ok(false);
     }
     let path = persisted_projection_path(storage_root, scope.repository_id, scope.incarnation_id);
@@ -153,18 +157,21 @@ pub(super) fn store_persisted_projection(
         .map_err(|err| format!("create temp file: {err}"))?;
     let write_result = (|| -> Result<bool, String> {
         for chunk in encoded.chunks(PERSISTENCE_CHUNK_BYTES) {
-            if !can_commit() {
+            if !live() {
                 return Ok(false);
             }
             file.write_all(chunk)
                 .map_err(|err| format!("write temp file: {err}"))?;
         }
-        if !can_commit() {
+        if !live() {
             return Ok(false);
         }
         file.sync_all()
             .map_err(|err| format!("sync temp file: {err}"))?;
         drop(file);
+        if !peer_alive() {
+            return Ok(false);
+        }
         let _guard = commit_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !can_commit() {
             return Ok(false);

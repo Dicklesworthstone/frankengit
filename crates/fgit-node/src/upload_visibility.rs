@@ -1182,6 +1182,7 @@ impl OneNode {
                     persistence_scope,
                     &projection,
                     &cache.persist_write_lock,
+                    peer_alive,
                     || {
                         !deadline.expired()
                             && !request.authority().is_cancel_requested()
