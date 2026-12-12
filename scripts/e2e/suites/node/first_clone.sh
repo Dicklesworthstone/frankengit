@@ -34,7 +34,6 @@
 # Pinning v1 is now a deliberate control, not a limitation.
 set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-REPO_ROOT="$(cd "$E2E_ROOT/../../.." && pwd)"
 # shellcheck source=../../lib.sh
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 
@@ -47,20 +46,11 @@ PRINCIPAL=44444444444444444444444444444444
 
 fge_phase action
 
-# Locate or assemble the node binary. Building is preferred; a prebuilt binary
-# is accepted so the cell stays runnable while cargo is contended elsewhere.
-FG_BIN=${FG_BIN:-}
-if [ -z "$FG_BIN" ]; then
-  ALT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/fg"
-  CAND="$REPO_ROOT/target/debug/fg"
-  if command -v cargo >/dev/null 2>&1; then
-    RCH_CARGO_WRAPPER_BYPASS=1 cargo build -q -p fgit-cli >&2 || true
-  fi
-  [ -x "$ALT" ] && FG_BIN=$ALT
-  [ -z "$FG_BIN" ] && [ -x "$CAND" ] && FG_BIN=$CAND
-fi
+readonly FG_BIN=${FG_BIN:-}
 fge_assert_cmd FG-028B-CLONE-001 'an fg node binary is available' test -n "$FG_BIN"
 fge_assert_cmd FG-028B-CLONE-002 'the node binary is executable' test -x "$FG_BIN"
+[[ -f "$FG_BIN" && -x "$FG_BIN" ]] || fge_die 'FG_BIN must name a prebuilt executable'
+fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 
 PORT_BASE=$(( 20000 + ($$ % 20000) ))
 
@@ -92,11 +82,11 @@ git -C "$SRC" tag -a v1.0 -m 'annotated' main~1
 
 STORAGE="$WORK/storage"
 INIT_RC=0
-"$FG_BIN" init "$STORAGE" "$TENANT" "$REPOID" >/dev/null 2>&1 || INIT_RC=$?
+fge_capture first-init "$FG_BIN" init "$STORAGE" "$TENANT" "$REPOID" || INIT_RC=$?
 fge_assert_eq FG-028B-CLONE-003 0 "$INIT_RC" 'node initializes'
 
 IMP_RC=0
-"$FG_BIN" import "$STORAGE" "$TENANT" "$REPOID" "$PRINCIPAL" fc-fixture-001 "$SRC" >/dev/null 2>&1 || IMP_RC=$?
+fge_capture first-import "$FG_BIN" import "$STORAGE" "$TENANT" "$REPOID" "$PRINCIPAL" fc-fixture-001 "$SRC" || IMP_RC=$?
 fge_assert_eq FG-028B-CLONE-004 0 "$IMP_RC" 'import publishes the source history'
 
 # One-shot serve sessions. A candidate port whose child dies within the grace
@@ -107,7 +97,8 @@ fge_assert_eq FG-028B-CLONE-004 0 "$IMP_RC" 'import publishes the source history
 SERVE_STATE=''
 START_SERVE() { # NAME STORAGE PORT
   local name=$1 store=$2 port=$3
-  fge_spawn "$name" bash -c 'exec "$1" serve "$2" "$3" "$4" "127.0.0.1:$5" 2>"/tmp/serve-$5.err"' _ "$FG_BIN" "$store" "$TENANT" "$REPOID" "$port"
+  fge_spawn "$name" "$FG_BIN" serve "$store" "$TENANT" "$REPOID" "127.0.0.1:$port" \
+    2>"$FGE_ARTIFACT_DIR/$name.stderr"
   sleep 1
   if kill -0 "$FGE_LAST_PID" 2>/dev/null; then
     SERVE_STATE=ok
@@ -119,7 +110,6 @@ START_SERVE() { # NAME STORAGE PORT
 CLONE_PORT='' CLONE_NAME=''
 for off in 0 4 8 12 16 20 24 28; do
   cand=$(( PORT_BASE + off ))
-  PORT_BASE_LOCAL=$cand
   START_SERVE "serve-$cand" "$STORAGE" "$cand"
   if [ "$SERVE_STATE" = ok ]; then CLONE_PORT=$cand; CLONE_NAME="serve-$cand"; break; fi
 done
@@ -134,17 +124,17 @@ fge_assert_eq FG-028B-CLONE-006 0 "$CLONE_RC" 'a real git clone exits zero'
 fge_assert_file FG-028B-CLONE-007 "$CLONE/.git/HEAD" 'the clone materialized a repository'
 
 FSCK_RC=0
-git -C "$CLONE" fsck --strict >/dev/null 2>&1 || FSCK_RC=$?
+fge_capture first-fsck git -C "$CLONE" fsck --strict || FSCK_RC=$?
 fge_assert_eq FG-028B-CLONE-008 0 "$FSCK_RC" 'every transferred object passes strict fsck'
 
 CHECKOUT_RC=0
 # `-B` (not `-b`): the node now advertises symref=HEAD:refs/heads/main, so the
 # clone already created local main; `-b` would fail with "already exists" (128).
-git -C "$CLONE" checkout -q -B main origin/main 2>/dev/null || CHECKOUT_RC=$?
+fge_capture first-checkout git -C "$CLONE" checkout -q -B main origin/main || CHECKOUT_RC=$?
 fge_assert_eq FG-028B-CLONE-009 0 "$CHECKOUT_RC" 'main checks out from the transferred refs'
 
 DIFF_RC=0
-diff -r --exclude=.git "$SRC" "$CLONE" >/dev/null 2>&1 || DIFF_RC=$?
+fge_capture first-diff diff -r --exclude=.git "$SRC" "$CLONE" || DIFF_RC=$?
 # Every advertised tip identity must arrive exactly: compared as sorted OID
 # sets over BOTH ref universes, which covers branches, the twin, and both tag
 # kinds without depending on remote-tracking name mapping.
@@ -224,16 +214,16 @@ fge_reap "$RETRY_NAME"
 fge_assert_eq FG-028B-CLONE-013 0 "$RETRY_RC" 'node still serves completely after an aborted session'
 CO2_RC=0
 # Same `-B` rationale as FG-028B-CLONE-009 above.
-git -C "$WORK/retry" checkout -q -B main origin/main 2>/dev/null || CO2_RC=$?
+fge_capture retry-checkout git -C "$WORK/retry" checkout -q -B main origin/main || CO2_RC=$?
 fge_assert_eq FG-028B-CLONE-017 0 "$CO2_RC" 'post-abort clone checks main out from transferred refs'
 DIFF2_RC=0
-diff -r --exclude=.git "$SRC" "$WORK/retry" >/dev/null 2>&1 || DIFF2_RC=$?
+fge_capture retry-diff diff -r --exclude=.git "$SRC" "$WORK/retry" || DIFF2_RC=$?
 fge_assert_eq FG-028B-CLONE-014 0 "$DIFF2_RC" 'post-abort clone is byte-identical too'
 
 # Genesis twin: empty repository advertisement unchanged.
 EMPTY_STORE="$WORK/empty"
 EINIT_RC=0
-"$FG_BIN" init "$EMPTY_STORE" "$TENANT" "$REPOID" >/dev/null 2>&1 || EINIT_RC=$?
+fge_capture empty-init "$FG_BIN" init "$EMPTY_STORE" "$TENANT" "$REPOID" || EINIT_RC=$?
 fge_assert_eq FG-028B-CLONE-015 0 "$EINIT_RC" 'second node initializes for genesis lane'
 EMPTY_PORT=$(( PORT_BASE + 192 + ($$ % 32) ))
 EMPTY_NAME="serve-e$EMPTY_PORT"

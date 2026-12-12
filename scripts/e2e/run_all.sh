@@ -1006,6 +1006,20 @@ for f in "${RA_SCRIPTS[@]+"${RA_SCRIPTS[@]}"}"; do
   sid=$(ra_script_id "$f")
   S_SELECTED+=("$sid")
 
+  # The release driver owns this stop request. Drain the previous child
+  # through the normal watchdog and cleanup path before refusing new work.
+  if [[ -n "${FGE_STOP_FILE:-}" && -e "$FGE_STOP_FILE" ]]; then
+    S_NOTRUN+=("$sid")
+    FGE__J=''
+    fge__jstr script "$f"
+    FGE__J+=','
+    fge__jstr script_id "$sid"
+    FGE__J+=','
+    fge__jstr disposition cancelled_before_start
+    ra_emit suite_script "$FGE__J"
+    continue
+  fi
+
   if [ ! -f "$f" ] || [ ! -x "$f" ]; then
     S_NOTRUN+=("$sid")
     if [ ! -e "$f" ]; then

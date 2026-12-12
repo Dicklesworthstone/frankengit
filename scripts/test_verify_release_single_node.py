@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -26,6 +29,7 @@ from verify_release_single_node import (
     FG091_BEAD_ID,
     ProfileValidationError,
     derive_suite_id,
+    sha256_file,
     load_beads_jsonl,
     parse_manifest,
     parse_release_profiles,
@@ -149,6 +153,147 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
 
 
 class TestSingleNodeReleaseProfile(unittest.TestCase):
+    def diagnostic(self, root, *args, code=1):
+        proc = subprocess.run(
+            ["python3", REPO_ROOT / "scripts/verify_release_single_node.py",
+             "--skip-prereqs", "--repo-root", root, "--sha", "fixture", *args],
+            env={**os.environ, "FG_BIN": "/ambient/never-selected",
+                 "VERIFY_ARTIFACT_DIR": str(root / "audit")},
+            capture_output=True, text=True, timeout=40,
+        )
+        self.assertEqual(proc.returncode, code, proc.stderr[-1500:] + proc.stdout[-1500:])
+        return json.loads(proc.stdout.splitlines()[-1])
+
+    def test_graph_only_cannot_claim_suite_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            rec = self.diagnostic(root, "--graph-only", code=0)
+            self.assertEqual(rec["outcome"], "graph_checked")
+            self.assertEqual(rec["suites_passed"], 0)
+            self.assertFalse(rec["release_evidence"])
+            self.assertFalse((root / "audit").exists())
+
+    def test_source_identity_and_resource_limits(self):
+        from single_node_campaign import CampaignError, read_records, verify_source
+        from verify_release_single_node import git_head_sha
+        self.assertEqual(git_head_sha(REPO_ROOT), subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip())
+        with self.assertRaisesRegex(CampaignError, "candidate_source_changed"):
+            verify_source(REPO_ROOT, "0" * 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            self.assertEqual(self.diagnostic(root, "--timeout", "0")["refusal_cause"], "invalid_timeout")
+            path = root / "test.ndjson"
+            path.write_bytes(b'{"test":1}\n')
+            self.assertEqual(read_records(path, 11)[0], [{"test": 1}])
+            with self.assertRaisesRegex(CampaignError, "log_budget"):
+                read_records(path, 10)
+
+    def test_first_clone_requires_an_explicit_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "FG_BIN": "", "FGE_RUN_DIR": tmp}
+            run = subprocess.run([REPO_ROOT / "scripts/e2e/suites/node/first_clone.sh"],
+                                 capture_output=True, text=True, env=env, timeout=15)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("FG_BIN must name a prebuilt executable", run.stderr + run.stdout)
+
+    def test_receipt_storage_and_candidate_refusals_precede_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            (root / "audit").write_text("occupied")
+            self.assertEqual(self.diagnostic(root)["refusal_cause"], "receipt_storage")
+            (root / "audit").unlink()
+            for path, cause in ((root / "missing", "candidate_missing"),
+                                (paths["suite_a"], "candidate_digest_mismatch")):
+                rec = self.diagnostic(root, "--diagnostic-fg", path,
+                                      "--diagnostic-sha256", "1" * 64)
+                self.assertEqual(rec["refusal_cause"], cause)
+                self.assertEqual(rec["suites_passed"], 0)
+            paths["suite_b"].unlink()
+            rec = self.diagnostic(root, "--diagnostic-fg", root / "absent")
+            self.assertEqual(rec["refusal_cause"], "manifest_missing")
+
+    def test_retained_real_receipt_detects_corruption_and_stale_candidate(self):
+        from single_node_campaign import CampaignError, validate_receipt
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            candidate = root / "fg"
+            candidate.write_text("#!/bin/sh\nexit 17\n")
+            candidate.chmod(0o700)
+            args = ("--diagnostic-fg", candidate, "--diagnostic-sha256", sha256_file(candidate))
+            rec = self.diagnostic(root, *args, code=0)
+            self.assertFalse(rec["release_evidence"])
+            self.assertEqual(rec["campaign"]["fg_sha256"], sha256_file(candidate))
+            receipt = Path(rec["campaign"]["receipt"])
+            self.assertEqual(rec["campaign"]["receipt_sha256"], sha256_file(receipt))
+            manifest = parse_manifest(paths["manifest"])
+            original = [json.loads(line) for line in receipt.read_text().splitlines()]
+            planted = receipt.with_name("corrupt.ndjson")
+            self.assertEqual(original[-1]["manifest_optional"], ["suites-alpha-optional_note"])
+            self.assertIn("suites-alpha-optional_note", original[-1]["filtered"])
+            for defect in ("selected", "started", "passed", "manifest_required",
+                           "duplicate", "omitted", "script", "log", "zero"):
+                rows = json.loads(json.dumps(original))
+                if defect == "duplicate":
+                    rows.append(rows[-1])
+                elif defect == "omitted":
+                    rows.pop()
+                elif defect == "script":
+                    rows[1]["script_id"] = rows[2]["script_id"]
+                elif defect == "log":
+                    rows[1]["log_digest"] = "sha256:" + "0" * 64
+                elif defect == "zero":
+                    rows[-1]["passed"] = []
+                else:
+                    rows[-1][defect][0] = "suites-alpha-optional_note"
+                planted.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with self.subTest(defect=defect), self.assertRaises(CampaignError):
+                    validate_receipt(planted, root, manifest, "single-node")
+            suite = paths["suite_a"]
+            suite.write_text(suite.read_text().replace("fge_phase assert",
+                'printf "changed" >> "$FG_BIN"\nfge_phase assert'))
+            changed = self.diagnostic(root, *args)
+            self.assertEqual(changed["refusal_cause"], "candidate_changed")
+            self.assertNotEqual(changed["campaign"]["receipt"], str(receipt))
+            self.assertEqual(sha256_file(receipt), rec["campaign"]["receipt_sha256"])
+
+    def test_cancelled_driver_retains_first_disposition_and_retry_is_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            suite = paths["suite_a"]
+            original = suite.read_text()
+            suite.write_text(original.replace("fge_phase assert",
+                "touch ready\nfor i in {1..100}; do [[ -e continue ]] && break; sleep 0.05; done\nfge_phase assert"))
+            env = {**os.environ, "VERIFY_ARTIFACT_DIR": str(root / "audit")}
+            with subprocess.Popen(
+                ["python3", REPO_ROOT / "scripts/verify_release_single_node.py",
+                 "--skip-prereqs", "--repo-root", root, "--sha", "fixture"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as driver:
+                for _ in range(250):
+                    if (root / "ready").exists() or driver.poll() is not None:
+                        break
+                    time.sleep(0.04)
+                self.assertTrue((root / "ready").exists())
+                driver.send_signal(signal.SIGTERM)
+                (root / "continue").touch()
+                out, err = driver.communicate(timeout=20)
+            self.assertEqual(driver.returncode, 1, err[-500:])
+            interrupted = json.loads(out.splitlines()[-1])
+            self.assertEqual(interrupted["refusal_cause"], "campaign_cancelled")
+            receipt = Path(interrupted["campaign"]["receipt"])
+            before = receipt.read_bytes()
+            self.assertNotIn("suites-beta-check_b", json.loads(before.splitlines()[-1])["started"])
+            retry = self.diagnostic(root, code=0)
+            self.assertEqual(retry["manifest_digest"], interrupted["manifest_digest"])
+            self.assertEqual(retry["suites_passed"], 2)
+            self.assertEqual(receipt.read_bytes(), before)
+
     def test_parsers_and_real_repo_consistency(self) -> None:
         profiles = parse_release_profiles(
             REPO_ROOT / "registries" / "release_profiles.tsv", "single-node"
@@ -412,6 +557,11 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                 repair = root / "scripts/e2e/suites/repair/compaction_e2e.sh"
                 repair.parent.mkdir()
                 paths["suite_a"].rename(repair)
+                # Exercise the native-path digest handshake in this fixture
+                # with an explicitly pinned interpreter, never ambient fg.
+                repair.write_text(repair.read_text().replace("fge_phase assert",
+                    'fge_context fg_digest "$(fge_digest_file "$FG_BIN")"\n'
+                    'fge_phase assert\nfge_assert_cmd FIX-INTERPRETER "run the supplied interpreter" "$FG_BIN" -V'))
                 rows = paths["manifest"].read_text().replace(
                     "suites-alpha-check_a", "suites-repair-compaction_e2e"
                 ).replace("alpha/check_a.sh", "repair/compaction_e2e.sh").splitlines()
@@ -420,7 +570,9 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                 def run(code, cause, missing, passed):
                     p = subprocess.run(
                         ["python3", REPO_ROOT / "scripts/verify_release_single_node.py",
-                         "--repo-root", root, "--sha", "fixture", "--skip-prereqs"],
+                         "--repo-root", root, "--sha", "fixture", "--skip-prereqs",
+                         "--diagnostic-fg", sys.executable,
+                         "--diagnostic-sha256", sha256_file(Path(sys.executable))],
                         capture_output=True, text=True, timeout=30,
                     )
                     self.assertEqual(p.returncode, code, p.stderr + p.stdout)

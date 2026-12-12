@@ -29,7 +29,9 @@ fge_assert_cmd FG-028B-FETCH-002 'the supplied fg binary is executable' test -x 
 fge_assert_cmd FG-028B-FETCH-ORACLE-COMMAND 'the pinned oracle command is executable' test -x "${ORACLE}"
 [ -x "${FG_BIN}" ] || fge_die 'FG_BIN must name a prebuilt executable; this suite does not silently build or reuse another binary'
 [ -x "${ORACLE}" ] || fge_die 'the checked-in pinned oracle command is unavailable'
-fge_note FG-028B-FETCH-BINARY "uses prebuilt FG_BIN sha256=$(fge_digest_file "${FG_BIN}"); this suite does not build cargo targets"
+fg_digest=$(fge_digest_file "$FG_BIN")
+fge_context fg_digest "$fg_digest"
+fge_note FG-028B-FETCH-BINARY "uses prebuilt FG_BIN sha256=$fg_digest; this suite does not build cargo targets"
 fge_field push_transport_status unsupported
 fge_field push_transport_scenarios 5
 fge_note FG-028B-FETCH-PUSH-STATUS 'five push cases remain typed unsupported until fg047/hh37 publishes authenticated SSH receive-pack'

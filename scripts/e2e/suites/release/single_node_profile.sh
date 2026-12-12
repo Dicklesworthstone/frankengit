@@ -36,9 +36,13 @@ fge_assert_exit SNP-003 0 "$LIC_RC" 'D14 license gate passes on the repository'
 
 REAL_OUT="$WORK/real.out"
 REAL_ERR="$WORK/real.err"
+diagnostic=()
+if [[ -n "${FG_BIN:-}" && -x "$FG_BIN" ]]; then
+  diagnostic=(--diagnostic-fg "$FG_BIN" --diagnostic-sha256 "$(fge_digest_file "$FG_BIN")")
+fi
 set +e
 PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/verify_release_single_node.py" \
-  --repo-root "$REPO_ROOT" --skip-prereqs >"$REAL_OUT" 2>"$REAL_ERR"
+  --repo-root "$REPO_ROOT" --skip-prereqs "${diagnostic[@]}" >"$REAL_OUT" 2>"$REAL_ERR"
 REAL_RC=$?
 set -e
 # Compute the missing set independently. Only an open owner's absent suite
@@ -83,6 +87,7 @@ required = (
 missing = [k for k in required if k not in rec]
 assert not missing, f"missing log fields: {missing}"
 assert rec["profile"] == "single-node", rec
+assert rec["mode"] == "diagnostic" and rec["release_evidence"] is False, rec
 assert rec["owners_expected"] == 45, rec
 assert rec["owners_reached"] == 45, rec
 assert "unregistered:[]" in err_text or "unregistered" not in err_text, err_text

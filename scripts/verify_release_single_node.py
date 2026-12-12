@@ -21,11 +21,12 @@ import hashlib
 import json
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+from single_node_campaign import CampaignError, execute, read_records, MAX_RECEIPT
 
 FG091_BEAD_ID = "frankengit-fg091-release-gate-vem2"
 DEFAULT_PROFILE = "single-node"
@@ -376,7 +377,7 @@ def verify_owner_graph(
 
 def git_head_sha(repo_root: Path) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "--no-optional-locks", "rev-parse", "--short=12", "HEAD"],
+        ["git", "-C", str(repo_root), "--no-optional-locks", "rev-parse", "--verify", "HEAD"],
         capture_output=True,
         text=True,
         check=False,
@@ -384,23 +385,6 @@ def git_head_sha(repo_root: Path) -> str:
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
     return "unknown"
-
-
-def parse_run_all_receipt(receipt_path: Path) -> dict | None:
-    if not receipt_path.is_file():
-        return None
-    terminal = None
-    for raw in receipt_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if rec.get("kind") == "suite_terminal":
-            terminal = rec
-    return terminal
 
 
 def emit_log(
@@ -417,9 +401,14 @@ def emit_log(
     outcome: str,
     refusal_cause: str | None,
     elapsed_ms: int,
+    mode: str = "preflight",
+    campaign: dict | None = None,
 ) -> dict:
     record = {
         "type": "single_node_release_profile",
+        "mode": mode,
+        "release_evidence": mode == "release" and outcome == "pass",
+        "campaign": campaign,
         "schema_version": 1,
         "sha": sha,
         "profile": profile,
@@ -469,7 +458,7 @@ def run_lane(args: argparse.Namespace) -> int:
         return int((time.monotonic() - started) * 1000)
 
     # 1. Prerequisite lanes (license_gate, docs, constitution).
-    if not args.skip_prereqs:
+    if not args.skip_prereqs and not args.graph_only:
         prereqs = [
             ("license_gate", [str(repo_root / "scripts" / "license_gate.sh")]),
             ("docs", [str(repo_root / "scripts" / "verify.sh"), "--no-artifact", "docs"]),
@@ -533,75 +522,56 @@ def run_lane(args: argparse.Namespace) -> int:
     required_rows = [r for r in manifest_rows if r.classification == "required"]
     suites_required = len(required_rows)
     suites_passed = 0
-    suites_missing = 0
-    unregistered_detected = False
-    run_all_exit = 0
-
-    # 3. Run `scripts/e2e/run_all.sh --profile <profile>` (unless graph-only unit mode).
-    if not args.graph_only:
-        with tempfile.TemporaryDirectory(prefix="fg-single-node-profile-") as out_dir:
-            cmd = [
-                str(run_all_path),
-                "--profile",
-                profile,
-                "--out",
-                out_dir,
-                "--timeout",
-                str(args.timeout),
-            ]
-            proc = subprocess.run(
-                cmd,
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            run_all_exit = proc.returncode
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
-            terminal = parse_run_all_receipt(Path(out_dir) / "receipt.ndjson")
-            if terminal is not None:
-                suites_passed = len(terminal.get("passed") or [])
-                suites_missing = len(terminal.get("manifest_missing") or [])
-                unregistered_detected = bool(terminal.get("manifest_unregistered"))
-            else:
-                # run_all exited during pre-run set check; count missing/unregistered directly.
-                if "unregistered:[" in proc.stderr and "unregistered:[]" not in proc.stderr:
-                    unregistered_detected = True
-                suites_missing = sum(
-                    1 for r in required_rows if not (repo_root / r.script_path).is_file()
-                )
-    else:
-        suites_missing = sum(
-            1 for r in required_rows if not (repo_root / r.script_path).is_file()
-        )
-
+    missing = [r.suite_id for r in required_rows if not (repo_root / r.script_path).is_file()]
+    suites_missing = len(missing)
+    mode = "graph_only" if args.graph_only else "diagnostic" if args.skip_prereqs else "release"
+    campaign = {"missing": missing, "optional": [r.suite_id for r in manifest_rows
+                                                if r.classification == "optional"]}
     open_ids = [bid for bid, _ in graph.owners_open]
-
-    if unregistered_detected:
-        print(
-            f"verify: release-single-node: unregistered suite(s) detected in claimed area for profile {profile}",
-            file=sys.stderr,
-        )
-        emit_log(
-            sha=sha,
-            profile=profile,
-            manifest_digest=manifest_digest,
-            owners_expected=graph.owners_expected,
-            owners_reached=graph.owners_reached,
-            owners_open=open_ids,
-            suites_required=suites_required,
-            suites_passed=suites_passed,
-            suites_missing=suites_missing,
-            outcome="refused",
-            refusal_cause="manifest_unregistered",
-            elapsed_ms=elapsed(),
-        )
-        return 1
+    cause = "manifest_missing" if missing else None
+    if not args.graph_only:
+        # Require the real discovery set before preparing an executable. A
+        # renamed script can be both missing and unregistered in one run.
+        try:
+            proc = subprocess.run([run_all_path, "--profile", profile, "--list"],
+                                  cwd=repo_root, capture_output=True, text=True, timeout=60)
+            sys.stderr.write(proc.stderr)
+            if "unregistered:[" in proc.stderr and "unregistered:[]" not in proc.stderr:
+                cause = "manifest_unregistered"
+            elif not missing:
+                selected = [line.split("\t", 1)[0] for line in proc.stdout.splitlines()]
+                if proc.returncode or sorted(selected) != sorted(r.suite_id for r in required_rows):
+                    cause = "manifest_discovery"
+                elif mode == "release" and (args.run_all or args.manifest or args.profiles_registry
+                                            or args.beads_jsonl or args.gate_bead != FG091_BEAD_ID
+                                            or profile != DEFAULT_PROFILE):
+                    cause = "release_input_override"
+                else:
+                    execute(repo_root, run_all_path, args, manifest_rows, sha, campaign)
+                    if sha256_file(manifest_path) != manifest_digest:
+                        cause = "manifest_changed"
+                    else:
+                        suites_passed = suites_required
+        except CampaignError as exc:
+            cause = str(exc)
+            if cause == "run_all_failed" and "receipt_sha256" in campaign:
+                # Partial dispositions are diagnostic only. Do not turn a
+                # malformed or stale terminal into any successful execution.
+                try:
+                    records, _ = read_records(Path(campaign["receipt"]), MAX_RECEIPT)
+                    suites_passed = len({r["script_id"] for r in records
+                                         if r.get("kind") == "suite_script" and
+                                         r.get("disposition") == "ok" and "script_id" in r}
+                                        & {r.suite_id for r in required_rows})
+                except (CampaignError, OSError, TypeError):
+                    campaign["partial_receipt"] = "unreadable"
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as exc:
+            cause = "campaign_io"
+            print(f"verify: release-single-node: {type(exc).__name__}", file=sys.stderr)
 
     # Dormancy is meaningful only for an intact profile. A missing suite, a
     # cancelled runner or an incomplete receipt must survive an open owner.
-    complete = run_all_exit == 0 and not suites_missing and (
+    complete = not cause and not suites_missing and (
         args.graph_only or suites_passed == suites_required
     )
     if graph.owners_open and complete:
@@ -623,16 +593,17 @@ def run_lane(args: argparse.Namespace) -> int:
             suites_passed=suites_passed,
             suites_missing=suites_missing,
             outcome="dormant_open_owners",
+            mode=mode, campaign=campaign,
             refusal_cause="open_kept_owners",
             elapsed_ms=elapsed(),
         )
         return 3
 
     if not complete:
-        cause = "manifest_missing" if suites_missing > 0 else "run_all_failed"
+        cause = cause or "run_all_failed"
         print(
             f"verify: release-single-node: failed [{cause}] "
-            f"(run_all_exit={run_all_exit}, suites_passed={suites_passed}/{suites_required}, suites_missing={suites_missing})",
+            f"(run_all_exit={campaign.get('exit')}, suites_passed={suites_passed}/{suites_required}, suites_missing={suites_missing})",
             file=sys.stderr,
         )
         emit_log(
@@ -646,6 +617,7 @@ def run_lane(args: argparse.Namespace) -> int:
             suites_passed=suites_passed,
             suites_missing=suites_missing,
             outcome="failed",
+            mode=mode, campaign=campaign,
             refusal_cause=cause,
             elapsed_ms=elapsed(),
         )
@@ -661,7 +633,8 @@ def run_lane(args: argparse.Namespace) -> int:
         suites_required=suites_required,
         suites_passed=suites_passed,
         suites_missing=0,
-        outcome="pass",
+        outcome="graph_checked" if args.graph_only else "pass",
+        mode=mode, campaign=campaign,
         refusal_cause=None,
         elapsed_ms=elapsed(),
     )
@@ -681,6 +654,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gate-bead", default=FG091_BEAD_ID)
     parser.add_argument("--sha", default=None)
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--diagnostic-fg", type=Path, help="Explicit prebuilt executable for --skip-prereqs only.")
+    parser.add_argument("--diagnostic-sha256", help="Expected SHA-256 of --diagnostic-fg.")
     parser.add_argument(
         "--skip-prereqs",
         action="store_true",

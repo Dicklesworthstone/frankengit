@@ -13,11 +13,14 @@ fge_context non_claim 'Layer policy includes dev dependencies. Acyclicity covers
 fge_phase setup
 work=$(fge_tempdir layers)
 fixtures="$ROOT/tools/registry-check/tests/fixtures/layers"
-if [[ -n "${FGIT_REGISTRY_CHECK_BIN:-}" ]]; then
-  checker=("$FGIT_REGISTRY_CHECK_BIN")
-else
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
-  checker=(cargo run --locked --quiet --manifest-path "$ROOT/tools/registry-check/Cargo.toml" --)
+checker=${FGIT_REGISTRY_CHECK_BIN:-}
+if [[ -z "$checker" ]]; then
+  # Run against the caller's manifests, including the private planted cases.
+  # A remote cargo run cannot see those directories.
+  cd "$ROOT"
+  # shellcheck source=../../../verify_native_tools.sh
+  . "$ROOT/scripts/verify_native_tools.sh"
+  checker=$(verified_tool_path fgit-registry-check fgit-registry-check)
 fi
 
 # Isolate a cycle that the individual L2 edge rules permit. The original
@@ -76,7 +79,7 @@ PY
 fge_phase action
 check_layers() {
   local label=$1 root=$2 id=$3 expected=$4
-  fge_capture "$label" "${checker[@]}" layer-report --root "$root" || :
+  fge_capture "$label" "$checker" layer-report --root "$root" || :
   fge_assert_exit "$id" "$expected" "$FGE_LAST_EXIT" "layer-report for $label"
 }
 check_dag() {

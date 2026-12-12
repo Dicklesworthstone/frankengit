@@ -20,6 +20,7 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd MAINT-E2E-001 'FG_BIN names a prebuilt fg binary' test -n "$FG_BIN"
 [ -x "$FG_BIN" ] || fge_die 'FG_BIN must name a prebuilt executable'
+fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 
 fge_phase action
 WORK="$(fge_tempdir storage-maintenance-e2e)"

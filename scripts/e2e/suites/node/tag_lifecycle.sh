@@ -29,6 +29,8 @@ fge_phase setup
 fge_assert_cmd FG-097-TAGS-001 'a prebuilt fg binary is supplied for the live node lane' \
   test -n "${FG_BIN}"
 fge_assert_cmd FG-097-TAGS-002 'the supplied fg binary is executable' test -x "${FG_BIN}"
+[[ -f "$FG_BIN" && -x "$FG_BIN" ]] || fge_die 'FG_BIN must name a prebuilt executable'
+fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
 
 WORK="$(fge_tempdir fg097-tags)"
 CLIENT_RUN="$(env "FGIT_ORACLE_ROOT=${ORACLE_ROOT}" "${ORACLE}" create-run "${ORACLE_PIN}" fg097-client)"

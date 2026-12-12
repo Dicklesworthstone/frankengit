@@ -72,10 +72,18 @@ The lane runs in order:
 2. `./scripts/verify.sh docs`
 3. `./scripts/verify.sh constitution`
 4. Read-only bead-graph verification against `.beads/issues.jsonl`
-5. `scripts/e2e/run_all.sh --profile single-node`
+5. `scripts/e2e/run_all.sh --profile single-node --list` for exact discovery before the candidate build
+6. A native-host release build of `fg` through [the shared native tools](../scripts/verify_native_tools.sh) and an [owner-private executable copy](../scripts/prepare_operator_native.py) under the caller's private `CARGO_TARGET_DIR`
+7. `scripts/e2e/run_all.sh --profile single-node` with the selected executable in `FG_BIN`
+
+The driver requires the same clean commit before and after compilation and after execution. It checks executable identity and SHA-256 at entry and exit. Clone, incremental fetch, tags, maintenance and compaction record the digest they used. The driver compares the exact required, selected, started and passed IDs with the individual script records and their retained child logs. A later success cannot replace a failed first attempt. These checks depend on trusted build delivery and do not authenticate release signatures or exclude transient changes between inspections.
+
+Each execution gets a private `single-node-*` directory under `VERIFY_ARTIFACT_DIR` (default `evidence/verify`). Keep the receipt and logs for replay, including failures. A stop request drains the active script under its timeout and prevents dispatch of the next one. The driver bounds its combined output and each inspected child log at 64 MiB and its suite receipt at 16 MiB. A retry uses a fresh directory.
+
+`--graph-only` checks the owner graph and declared file presence without invoking a build or suites. An intact all-closed fixture returns `graph_checked` with zero executions. `--skip-prereqs` selects diagnostic mode. Native diagnostics require an explicit `--diagnostic-fg` and matching `--diagnostic-sha256`. Both modes set `release_evidence` to false. An ambient `FG_BIN` cannot select a release candidate.
 
 Every run emits a structured NDJSON record carrying:
-`sha`, `profile`, `manifest_digest`, `owners_expected`, `owners_reached`, `owners_open`, `suites_required`, `suites_passed`, `suites_missing`, `outcome`, `refusal_cause`, `elapsed_ms`.
+`sha`, `profile`, `manifest_digest`, `owners_expected`, `owners_reached`, `owners_open`, `suites_required`, `suites_passed`, `suites_missing`, `outcome`, `refusal_cause`, `elapsed_ms`, `mode`, `release_evidence`, `campaign`. The campaign records missing and optional IDs separately and includes the receipt location, digest and executable identity when available.
 
 Exit codes:
 
