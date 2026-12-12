@@ -6,8 +6,10 @@ use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
 use fgit_forge::source_symbols::index::{AccessError, MAX_INDEX_BYTES};
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
 use fgit_graph::{GenerationAuthorityError, GenerationRecovery, GraphGenerationId};
-use fgit_node::source_retrieval::command_budget::OperatorDeadline;
-use fgit_node::{NodeConfig, NodeWorkspaceRefusal, OneNode};
+use fgit_node::source_retrieval::command_budget::{
+    OperatorDeadline, index_node_config, split_index_blob_limit,
+};
+use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, InternalObjectId, RefName,
@@ -24,6 +26,7 @@ const USAGE: &str = "fg-symbol-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 
 fg-symbol-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF refresh INDEX_TOKEN\n\
 fg-symbol-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF recover CANDIDATE_TOKEN\n\
 fg-symbol-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF query exact|prefix NAME\n\
+Build/refresh may end with --pack-max-blob-mib 1..256 for streamed blob verification. Index limits still apply.\n\
 Index tokens have the form alg:CODE:LOWERCASE_HEX. No latest/force or repository initialization.";
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -83,9 +86,11 @@ struct Options {
     repository: RepositoryId,
     format: GitHashAlgorithm,
     reference: RefName,
+    pack_blob_limit: Option<usize>,
     action: Action,
 }
 fn parse(args: &[OsString]) -> Result<Options, String> {
+    let (args, pack_blob_limit) = split_index_blob_limit(args)?;
     if !(7..=8).contains(&args.len()) || args.iter().any(|s| s.len() > 4096) {
         return Err(USAGE.to_owned());
     }
@@ -94,6 +99,9 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
             .to_str()
             .ok_or_else(|| "Only the root path may contain non-UTF-8 bytes.".to_owned())
     };
+    if pack_blob_limit.is_some() && !matches!(text(5)?, "build" | "refresh") {
+        return Err(USAGE.to_owned());
+    }
     let tenant = TenantId::from_hex(text(1)?).map_err(|e| e.to_string())?;
     let repository = RepositoryId::from_hex(text(2)?).map_err(|e| e.to_string())?;
     let format = match text(3)? {
@@ -132,6 +140,7 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
         repository,
         format,
         reference,
+        pack_blob_limit,
         action,
     })
 }
@@ -256,7 +265,7 @@ fn execute(
 }
 #[must_use]
 pub fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).take(9).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).take(10).collect();
     run_os_cli(&args)
 }
 #[must_use]
@@ -265,7 +274,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 }
 #[must_use]
 pub fn run_cli_with_timeout(args: &[String], timeout: Option<Duration>) -> ExitCode {
-    let args: Vec<OsString> = args.iter().take(9).map(OsString::from).collect();
+    let args: Vec<OsString> = args.iter().take(10).map(OsString::from).collect();
     run_os_cli_with_timeout(&args, timeout)
 }
 #[must_use]
@@ -287,9 +296,13 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
-    let config = NodeConfig::new(options.root.clone(), options.tenant, options.repository)
-        .with_object_format(options.format)
-        .with_worker_threads(2);
+    let config = index_node_config(
+        &options.root,
+        options.tenant,
+        options.repository,
+        options.format,
+        options.pack_blob_limit,
+    );
     let mut node = match OneNode::open_existing(config) {
         Ok(node) => node,
         Err(e) => {
@@ -367,6 +380,20 @@ mod tests {
         out.extend(tail.iter().map(|s| OsString::from(*s)));
         out
     }
+    #[test]
+    fn only_symbol_writers_can_request_streamed_blob_storage() {
+        let key = "--pack-max-blob-mib";
+        let token = format!("alg:2:{}", "a".repeat(64));
+        for (action, predecessor) in [("build", "genesis"), ("refresh", token.as_str())] {
+            let options = parse(&args(&[action, predecessor, key, "64"])).unwrap();
+            assert_eq!(options.pack_blob_limit, Some(64 << 20));
+            assert!(parse(&args(&[action, predecessor, key, "64", "extra"])).is_err());
+            assert!(parse(&args(&[action, predecessor, key, "0"])).is_err());
+        }
+        assert!(parse(&args(&["recover", &token, key, "64"])).is_err());
+        assert!(parse(&args(&["query", "exact", "Name", key, "64"])).is_err());
+    }
+
     #[test]
     fn build_and_recovery_never_guess_or_refresh_predecessors() {
         assert!(matches!(

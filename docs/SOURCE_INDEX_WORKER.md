@@ -22,6 +22,15 @@ fg-index-maintain "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
   "$PROGRESS_DIR" init 60 10 refs/heads/main refs/heads/release
 ```
 
+For an existing store with large blobs, append `--pack-max-blob-mib N`
+after the last reference on both `init` and `resume`. Both foreground
+profiles accept the [same storage allowance](SCOPED_INDEX_COMMAND.md#when-one-selected-blob-exceeds-the-local-storage-allowance).
+The in-process HTTP worker already uses the server's node configuration.
+Lexical `Budget("index files")` and symbol `Budget("files")` indicate an
+aggregate file limit. Increasing the blob allowance cannot resolve either.
+An operator can still [search selected paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
+through a separate scoped lexical index.
+
 This runs at most 60 passes with a 10-second delay AFTER each completed pass,
 in raw reference order. Use `sha256` for that repository format. A single pass
 uses `1 0`. Limits remain 32 unique refs, 3600 passes, 3600 seconds per delay and

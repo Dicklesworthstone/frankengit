@@ -30,6 +30,61 @@ fn remove(args: &mut Vec<OsString>, name: &str, width: usize) {
 }
 
 #[test]
+fn stored_blob_profile_is_explicit_bounded_and_only_for_writers() {
+    for action in ["build", "refresh", "search", "recover"] {
+        let mut args = arguments("sha256");
+        args[0] = action.into();
+        if action != "refresh" {
+            remove(&mut args, "--predecessor-token", 2);
+        }
+        if action == "search" || action == "recover" {
+            remove(&mut args, "--candidate-file", 2);
+            if action == "search" {
+                add(&mut args, &["--term", "needle"]);
+            } else {
+                add(
+                    &mut args,
+                    &["--candidate", &format!("alg:2:{}", "b".repeat(64))],
+                );
+            }
+        }
+        assert_eq!(parse(&args).unwrap().pack_blob_limit, None);
+        for bad in [
+            "0",
+            "+64",
+            "064",
+            "-1",
+            "1.5",
+            "257",
+            "18446744073709551616",
+        ] {
+            let mut invalid = args.clone();
+            add(&mut invalid, &["--pack-max-blob-mib", bad]);
+            assert!(parse(&invalid).is_err(), "{action} {bad}");
+        }
+        add(&mut args, &["--pack-max-blob-mib", "64"]);
+        if matches!(action, "build" | "refresh") {
+            let parsed = parse(&args).unwrap();
+            assert_eq!(parsed.pack_blob_limit, Some(64 << 20));
+            let (Command::Build { limits, .. } | Command::Refresh { limits, .. }) = parsed.command
+            else {
+                panic!("writer expected");
+            };
+            assert_eq!(
+                limits.max_file_bytes,
+                SearchLimits::default().max_file_bytes
+            );
+            assert_eq!(
+                limits.max_total_bytes,
+                SearchLimits::default().max_total_bytes
+            );
+            add(&mut args, &["--pack-max-blob-mib", "128"]);
+        }
+        assert!(parse(&args).is_err(), "{action}");
+    }
+}
+
+#[test]
 fn refresh_requires_explicit_predecessor_record_trust_and_coverage() {
     for name in ["sha1", "sha256"] {
         let valid = arguments(name);

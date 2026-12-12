@@ -14,6 +14,31 @@ fn args(tail: &[&str]) -> Vec<OsString> {
     out
 }
 #[test]
+fn foreground_blob_profile_preserves_reference_and_schedule_bounds() {
+    let key = "--pack-max-blob-mib";
+    for symbols in [false, true] {
+        let mut input = args(&["resume", "1", "0"]);
+        if symbols {
+            input.insert(0, "--symbols".into());
+        }
+        input
+            .extend((0..state::MAX_REFS).map(|n| OsString::from(format!("refs/heads/branch-{n}"))));
+        input.extend([key.into(), "64".into()]);
+        let (options, bytes) = parse_foreground(&input).unwrap();
+        assert_eq!(bytes, Some(64 << 20));
+        assert_eq!(options.refs.len(), state::MAX_REFS);
+        assert_eq!(options.profile == IndexKind::Symbols, symbols);
+        input.insert(input.len() - 2, "refs/heads/extra".into());
+        assert!(parse_foreground(&input).is_err());
+    }
+    for value in ["0", "257", "0001", "-1", "64MiB"] {
+        assert!(
+            parse_foreground(&args(&["init", "1", "0", "refs/heads/main", key, value])).is_err()
+        );
+    }
+}
+
+#[test]
 fn scope_mode_and_work_horizon_are_explicit_and_bounded() {
     let one = parse(&args(&["init", "1", "0", "refs/heads/main"])).unwrap();
     assert!(one.initialize);

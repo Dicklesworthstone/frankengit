@@ -16,6 +16,7 @@ use std::path::PathBuf;
 pub const USAGE: &str = "fg-index-scope build|refresh|search|recover ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF --trusted-local --prefix PATH [--prefix PATH | --prefix-hex HEX ...]\n\
 Build: --candidate-file NEW_PRIVATE_FILE [--predecessor-token TOKEN] [--max-file-bytes N --max-source-bytes N --max-files N --max-entries N --max-depth N]\n\
 Refresh: --candidate-file NEW_PRIVATE_FILE --predecessor-token TOKEN [build limits] [--max-payload-bytes N]\n\
+Build/refresh: [--pack-max-blob-mib 1..256] match the node's stored-blob profile for streaming verification. Index limits still apply.\n\
 Search: --term WORD [--term WORD | --term-hex HEX ...] [--channel content|path] [--filter-prefix PATH | --filter-prefix-hex HEX ...] [--limit N --max-work N --max-payload-bytes N]\n\
 Search continuation: --after ID --expected-head TOKEN --expected-commit HEX --index-token TOKEN --index-number N\n\
 Search/recover floor: --minimum-index-token TOKEN --minimum-index-number N\n\
@@ -132,6 +133,7 @@ pub struct Options {
     pub scope: LexicalScope,
     pub head: Option<RepositoryAuthorityHeadId>,
     pub commit: Option<GitOid>,
+    pub pack_blob_limit: Option<usize>,
     pub command: Command,
 }
 type Scalars = BTreeMap<String, OsString>;
@@ -255,8 +257,15 @@ pub fn parse(args: &[OsString]) -> io::Result<Options> {
                 .transpose()?,
         )
     };
+    let mut pack_blob_limit = None;
     let command = match op {
         "build" | "refresh" => {
+            pack_blob_limit = scalars
+                .remove("--pack-max-blob-mib")
+                .as_deref()
+                .map(fgit_node::source_retrieval::command_budget::index_blob_limit)
+                .transpose()
+                .map_err(invalid)?;
             let predecessor = take(&mut scalars, "--predecessor-token")?
                 .map(|v| generation(&v))
                 .transpose()?;
@@ -402,6 +411,7 @@ pub fn parse(args: &[OsString]) -> io::Result<Options> {
         scope,
         head,
         commit,
+        pack_blob_limit,
         command,
     })
 }

@@ -35,6 +35,13 @@ identity and strong commitment via bounded chunked streaming without buffering
 the full payload in memory before recording the `file_bytes` omission. The
 admitted stored-object ceiling and shared fetch/corpus budgets still constrain
 intake; metadata retains its separate 8 MiB ceiling.
+
+For standalone `fg index` build and refresh, append `--pack-max-blob-mib N`
+after any token profile to select the [stored-blob allowance](SCOPED_INDEX_COMMAND.md#when-one-selected-blob-exceeds-the-local-storage-allowance).
+The server's settings do not persist into a separate command. For aggregate
+limits, [select explicit paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
+if partial lexical coverage is useful.
+
 Missing objects, unsupported paths/modes, incomplete scope, cancellation or
 exhausted budgets fail the entire build. Words beyond the selected token
 profile's representable bounds are consumed whole without false prefix/suffix

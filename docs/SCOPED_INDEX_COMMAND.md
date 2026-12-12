@@ -13,9 +13,9 @@ Build the binary using the repository's pinned toolchain:
 cargo build --locked -p fgit-node --bin fg-index-scope
 ```
 
-The command source and regression tests were added in an environment without
-Rust/Cargo. The commands below describe the implementation; they are not an
-observed end-to-end pass or a claim that the workspace compiles.
+The unified `fg index scope` command uses the same implementation. Both forms
+require a trusted local node. Use a private candidate directory outside the
+repository and retain each record for recovery.
 
 ## Build only the selected code subtree
 
@@ -40,6 +40,51 @@ recorded as explicit omissions; their bytes still consume the source budget.
 Host limits, corruption and exhausted aggregate limits refuse the build.
 Build limits can be reduced with `--max-file-bytes`,
 `--max-source-bytes`, `--max-files`, `--max-entries` and `--max-depth`.
+
+### When the snapshot exceeds whole-tree limits
+
+For a file-count or total-source refusal, choose a smaller explicit scope.
+For example, to search `src` and `tests` independently, select the same
+authority head and commit for both builds. The following Bash example
+uses a SHA-1 node and requires `jq`. It stops if the first branch page
+does not contain main. Use the branch listing's continuation for a larger
+inventory and keep the head fixed across pages.
+
+```bash
+set -euo pipefail
+node=("$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX")
+page=$(fg branch list "${node[@]}" --trusted-local --object-format sha1 --limit 100)
+head=$(jq -er '.snapshot_token' <<<"$page")
+tip=$(jq -er '.branches[] | select(.reference_hex == "726566732f68656164732f6d61696e") | .tip' <<<"$page")
+base=("${node[@]}" sha1 refs/heads/main --trusted-local --expected-head "$head" --expected-commit "$tip")
+for scope in src tests; do
+  fg index scope build "${base[@]}" --prefix "$scope" \
+    --candidate-file "$CANDIDATE_DIR/$scope-first.json"
+  fg index scope search "${base[@]}" --prefix "$scope" --term runtimebuilder --limit 100
+done
+```
+
+Each scope has its own index token, cursor and omission inventory. This example
+prints the first page per scope. It leaves whole-tree lexical and symbol heads
+unchanged. A second build needs the corresponding predecessor and a fresh
+record. To reuse postings, use `fg index scope refresh` with the same scope,
+`--predecessor-token` and a new `--candidate-file`.
+
+### When one selected blob exceeds the local storage allowance
+
+If the serving node admitted large blobs, the standalone writer must also
+open storage with a sufficient allowance. For example, append
+`--pack-max-blob-mib 64` to **build and refresh** for a 45 MiB blob.
+The writer accepts canonical decimal values from 1 to 256 MiB. With no
+option it retains the default 32 MiB storage ceiling. Explicit values select
+the normal pack storage profile including separate framing space, with the
+ordinary buffered ceiling as a floor. This option does not reduce that floor,
+raise the 32 MiB buffer or change the 8 MiB default indexing limit.
+
+The writer streams and verifies oversized blobs before recording a
+`file_bytes` omission. The full verified length still counts against the
+corpus and fetch budgets. An invalid commitment or exhausted budget refuses
+publication. Search and recovery reject the writer option.
 
 ## Search, paginate and retain independent floors
 

@@ -5,8 +5,10 @@ use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{LexicalChannel, LexicalQuery, LexicalTokenProfile};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
-use fgit_node::source_retrieval::command_budget::OperatorDeadline;
-use fgit_node::{NodeConfig, NodeWorkspaceRefusal, OneNode};
+use fgit_node::source_retrieval::command_budget::{
+    OperatorDeadline, index_node_config, split_index_blob_limit,
+};
+use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, InternalObjectId, RefName,
@@ -24,6 +26,7 @@ fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF refresh INDEX_TOKEN
 fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF recover CANDIDATE_TOKEN\n\
 fg-index ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 FULL_REF query content|path TOKEN [TOKEN ...] [--token-profile PROFILE]\n\
 PROFILE is ascii-word-postings-v1 (default) or unicode-word-postings-v1. Refresh preserves the existing profile.\n\
+Build/refresh may end with --pack-max-blob-mib 1..256 for streamed blob verification. Index limits still apply.\n\
 Index tokens are alg:CODE:LOWERCASE_HEX, as printed by build and HTTP indexed search.\n\
 Open existing nodes only. Build/refresh require trusted local access and an explicit predecessor.";
 fn hex(bytes: &[u8]) -> String {
@@ -88,9 +91,11 @@ struct Command {
     format: GitHashAlgorithm,
     reference: RefName,
     token_profile: LexicalTokenProfile,
+    pack_blob_limit: Option<usize>,
     action: Action,
 }
 fn parse(args: &[OsString]) -> Result<Command, String> {
+    let (args, pack_blob_limit) = split_index_blob_limit(args)?;
     if args.len() < 7 || args.len() > 41 {
         return Err(USAGE.to_owned());
     }
@@ -102,6 +107,9 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             .to_str()
             .ok_or_else(|| "Only the node root may contain non-UTF-8 bytes.".to_owned())
     };
+    if pack_blob_limit.is_some() && !matches!(text(5)?, "build" | "refresh") {
+        return Err(USAGE.to_owned());
+    }
     // Only a trailing explicit selector is accepted. Refresh/recovery retain
     // the profile authenticated by their predecessor generation.
     let (operation_len, token_profile) =
@@ -168,6 +176,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         format,
         reference,
         token_profile,
+        pack_blob_limit,
         action,
     })
 }
@@ -373,9 +382,13 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
-    let config = NodeConfig::new(command.root.clone(), command.tenant, command.repository)
-        .with_object_format(command.format)
-        .with_worker_threads(2);
+    let config = index_node_config(
+        &command.root,
+        command.tenant,
+        command.repository,
+        command.format,
+        command.pack_blob_limit,
+    );
     let mut node = match OneNode::open_existing(config) {
         Ok(n) => n,
         Err(e) => {
@@ -457,6 +470,42 @@ mod tests {
         out.extend(action.iter().map(|s| OsString::from(*s)));
         out
     }
+    #[test]
+    fn storage_profile_is_a_writer_option_independent_of_word_profile() {
+        let key = "--pack-max-blob-mib";
+        let token = format!("alg:2:{}", "a".repeat(64));
+        let build = parse(&args(&[
+            "build",
+            "genesis",
+            "--token-profile",
+            "unicode-word-postings-v1",
+            key,
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!(build.token_profile, LexicalTokenProfile::UnicodeWordV1);
+        assert_eq!(build.pack_blob_limit, Some(64 << 20));
+        assert_eq!(
+            parse(&args(&["refresh", &token, key, "256"]))
+                .unwrap()
+                .pack_blob_limit,
+            Some(256 << 20)
+        );
+        assert_eq!(
+            parse(&args(&["build", "genesis"])).unwrap().pack_blob_limit,
+            None
+        );
+        for tail in [
+            &["build", "genesis", key, "065"][..],
+            &["refresh", &token, key, "257"],
+            &["query", "content", "needle", key, "64"],
+            &["recover", &token, key, "64"],
+            &["build", "genesis", key, "64", key, "64"],
+        ] {
+            assert!(parse(&args(tail)).is_err(), "{tail:?}");
+        }
+    }
+
     #[test]
     fn build_requires_explicit_genesis_or_exact_predecessor_before_open() {
         assert!(matches!(

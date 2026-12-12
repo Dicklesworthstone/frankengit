@@ -74,6 +74,10 @@ by `--receive-max-blob-mib`), the remaining snapshot corpus budget, and the
 remaining fetch budget, the builder verifies every byte against its native
 identity and strong commitment via bounded chunked streaming without buffering
 the full payload in memory, then records `file_bytes`.
+Standalone `fg index symbols` build and refresh accept a final
+`--pack-max-blob-mib N` to match the [stored-blob allowance](SCOPED_INDEX_COMMAND.md#when-one-selected-blob-exceeds-the-local-storage-allowance)
+of a node that already contains large blobs. This setting leaves file,
+snapshot and declaration budgets unchanged.
 The original bytes must still verify against the selected native identity.
 Commit and tree reads keep their separate 8 MiB metadata ceiling. Ordinary live
 search keeps its per-file allocation ceiling; it does not acquire this

@@ -7,8 +7,8 @@ mod checkpoint;
 mod options;
 #[path = "index_scope/output.rs"]
 mod output;
-use fgit_node::source_retrieval::command_budget::OperatorDeadline;
-use fgit_node::{NodeConfig, NodeWorkspaceRefusal, OneNode};
+use fgit_node::source_retrieval::command_budget::{OperatorDeadline, index_node_config};
+use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
 use options::{Command, Options, failure};
 use std::ffi::OsString;
@@ -177,12 +177,14 @@ fn run(options: &Options, budget: OperatorDeadline) -> io::Result<(String, bool)
     if let Command::Build { record, .. } | Command::Refresh { record, .. } = &options.command {
         checkpoint::preflight(record)?;
     }
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(options.root.clone(), options.tenant, options.repository)
-            .with_object_format(options.format)
-            .with_worker_threads(2),
-    )
-    .map_err(failure)?;
+    let config = index_node_config(
+        &options.root,
+        options.tenant,
+        options.repository,
+        options.format,
+        options.pack_blob_limit,
+    );
+    let mut node = OneNode::open_existing(config).map_err(failure)?;
     let outcome = (|| {
         let class = match options.command {
             Command::Build { .. } | Command::Refresh { .. } => BudgetClass::BackgroundController,

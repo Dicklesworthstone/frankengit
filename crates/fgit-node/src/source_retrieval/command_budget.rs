@@ -1,11 +1,61 @@
-//! One absolute operator deadline across preparation, native work and idle waits.
+//! Index operator storage budgets and one absolute deadline across preparation,
+//! native work and idle waits.
 //! Cleanup keeps its independent budget; expiry never proves publication rollback.
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fgit_runtime::{BudgetClass, boot::NodeRuntime};
+use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 use fsqlite_types::cx::Cx;
 
-use crate::{GitDaemonSessionTimeout, NodeRequestContext, OneNode};
+use crate::{GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode};
+
+/// Parse a canonical MiB allowance. No blob larger than the entire v1
+/// source corpus can be admitted, even for a verified omission.
+pub fn index_blob_limit(value: &OsStr) -> Result<usize, &'static str> {
+    const INVALID: &str = "Expected --pack-max-blob-mib in 1..256 (canonical decimal).";
+    let digits = value.to_str().ok_or(INVALID)?;
+    if digits.len() > 3 || !matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) {
+        return Err(INVALID);
+    }
+    let bytes = digits.parse::<usize>().map_err(|_| INVALID)? << 20;
+    if bytes > fgit_forge::source_search::MAX_TOTAL_BYTES {
+        return Err(INVALID);
+    }
+    Ok(bytes)
+}
+
+/// Positional writer commands accept one final pair. Leave earlier arguments
+/// intact so the command's own closed grammar rejects duplicate selectors.
+pub fn split_index_blob_limit(
+    args: &[OsString],
+) -> Result<(&[OsString], Option<usize>), &'static str> {
+    match args {
+        [head @ .., flag, value] if flag == "--pack-max-blob-mib" => {
+            Ok((head, Some(index_blob_limit(value)?)))
+        }
+        _ => Ok((args, None)),
+    }
+}
+
+/// Match a serving node's framed storage allowance before opening the
+/// existing fabric. Neither the buffered object nor indexing limits change.
+pub fn index_node_config(
+    root: &Path,
+    tenant: TenantId,
+    repository: RepositoryId,
+    format: GitHashAlgorithm,
+    pack_blob_limit: Option<usize>,
+) -> NodeConfig {
+    let config = NodeConfig::new(root.to_path_buf(), tenant, repository)
+        .with_object_format(format)
+        .with_worker_threads(2);
+    match pack_blob_limit {
+        Some(bytes) => config.with_selected_pack_blob_limit(bytes),
+        None => config,
+    }
+}
 
 /// An optional wall-clock ceiling, created once at the host command boundary.
 /// Absence preserves each operation's existing finite class policy.

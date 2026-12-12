@@ -14,7 +14,9 @@ use fgit_graph::lexical::{IndexError, LexicalError};
 use fgit_graph::{
     GenerationActivation, GenerationAuthorityError, GenerationRecovery, GraphGenerationId,
 };
-use fgit_node::source_retrieval::command_budget::OperatorDeadline;
+use fgit_node::source_retrieval::command_budget::{
+    OperatorDeadline, index_node_config, split_index_blob_limit,
+};
 use fgit_node::{NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
 use fgit_types::{
@@ -35,7 +37,7 @@ use std::process::ExitCode;
 use std::task::Poll;
 use std::time::Duration;
 
-const USAGE: &str = "fg-index-maintain [--symbols] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
+const USAGE: &str = "fg-index-maintain [--symbols] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
 const TICK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,12 @@ struct Options {
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+// Service workers already own their node configuration. Only the standalone
+// foreground command selects a local storage allowance here.
+fn parse_foreground(args: &[OsString]) -> io::Result<(Options, Option<usize>)> {
+    let (args, pack_blob_limit) = split_index_blob_limit(args).map_err(invalid)?;
+    Ok((parse(args)?, pack_blob_limit))
 }
 fn parse(args: &[OsString]) -> io::Result<Options> {
     let (profile, args) = if args.first().is_some_and(|a| a == "--symbols") {
@@ -532,7 +540,7 @@ fn run_controlled_with_budget(
 pub fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os()
         .skip(1)
-        .take(8 + state::MAX_REFS + 2)
+        .take(8 + state::MAX_REFS + 4)
         .collect();
     run_os_cli(&args)
 }
@@ -544,7 +552,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 pub fn run_cli_with_timeout(args: &[String], timeout: Option<Duration>) -> ExitCode {
     let args: Vec<OsString> = args
         .iter()
-        .take(8 + state::MAX_REFS + 2)
+        .take(8 + state::MAX_REFS + 4)
         .map(OsString::from)
         .collect();
     run_os_cli_with_timeout(&args, timeout)
@@ -561,7 +569,7 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             return ExitCode::FAILURE;
         }
     };
-    let options = match parse(args) {
+    let (options, pack_blob_limit) = match parse_foreground(args) {
         Ok(value) => value,
         Err(e) => {
             eprintln!("{e}");
@@ -575,9 +583,13 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
         eprintln!("This progress profile requires Unix and SHA-256 generation codec v1.");
         return ExitCode::FAILURE;
     }
-    let config = NodeConfig::new(options.root.clone(), options.tenant, options.repository)
-        .with_object_format(options.format)
-        .with_worker_threads(2);
+    let config = index_node_config(
+        &options.root,
+        options.tenant,
+        options.repository,
+        options.format,
+        pack_blob_limit,
+    );
     let mut node = match OneNode::open_existing(config) {
         Ok(node) => node,
         Err(e) => {

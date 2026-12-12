@@ -89,6 +89,73 @@ fn private(root: &Scratch) {
 }
 
 #[test]
+fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
+    let root = Scratch::new();
+    private(&root);
+    let format = GitHashAlgorithm::Sha1;
+    let config = root.config(format).with_max_object_bytes(64 << 20);
+    let text = vec![b'x'; (32 << 20) + 17];
+    let (node, _) = fixture_with_text(&root, format, config.clone(), &text);
+    let before = generation(&node);
+    node.shutdown().unwrap();
+
+    // The fixture always selects dir/nested.txt. Select the large blob too.
+    let mut predecessor = None::<String>;
+    for action in ["build", "refresh"] {
+        let record = candidate(&root, action);
+        let mut options = args(&["--prefix", "alpha.txt", "--candidate-file", &record]);
+        if let Some(token) = &predecessor {
+            options.extend(args(&["--predecessor-token", token]));
+        }
+        for (case, extra, reason) in [
+            ("default", vec![], "TooLarge"),
+            (
+                "total",
+                vec!["--pack-max-blob-mib", "64", "--max-source-bytes", "8388608"],
+                "index source bytes",
+            ),
+        ] {
+            let mut refused = options.clone();
+            refused.extend(args(&extra));
+            let (status, out, err) =
+                cli(&root, &format!("{action}-{case}"), action, format, &refused);
+            assert!(
+                !status.success() && out.is_empty() && err.contains(reason),
+                "{err}"
+            );
+            assert!(!std::path::Path::new(&record).try_exists().unwrap());
+        }
+        options.extend(args(&["--pack-max-blob-mib", "64"]));
+        let (status, out, err) = cli(&root, action, action, format, &options);
+        assert!(status.success(), "{err}");
+        predecessor = Some(field(&out, "index_token"));
+        let (status, page, err) = cli(
+            &root,
+            &format!("{action}-search"),
+            "search",
+            format,
+            &args(&["--prefix", "alpha.txt", "--term", "needle"]),
+        );
+        assert!(status.success(), "{err}");
+        assert_eq!(field(&page, "index_token"), *predecessor.as_ref().unwrap());
+        assert_eq!(field(&page, "indexed_documents"), "1");
+        assert!(page.contains(&format!("\"path_hex\":\"{}\"", hex(b"dir/nested.txt"))));
+        assert!(page.contains(&format!(
+            "\"omissions\":[{{\"path_hex\":\"{}\"",
+            hex(b"alpha.txt")
+        )));
+        assert_eq!(field(&page, "omitted_files"), "1");
+        assert_eq!(field(&page, "source_bytes"), text.len().to_string());
+        assert_eq!(field(&page, "reason"), "file_bytes");
+        assert_eq!(field(&page, "limit"), "8388608");
+        assert!(page.contains("\"coverage_complete\":false"));
+    }
+    let node = reopen(&config);
+    assert_eq!(generation(&node), before);
+    node.shutdown().unwrap();
+}
+
+#[test]
 fn native_command_build_refresh_search_and_candidate_recovery_survive_reopen_in_both_formats() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();
