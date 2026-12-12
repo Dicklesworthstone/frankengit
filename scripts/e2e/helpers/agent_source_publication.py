@@ -3,7 +3,9 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 from urllib.parse import urlencode
@@ -298,11 +300,123 @@ def task_branch_campaign(f):
     record(f, 'task-creation-retains-original-outcome-after-revocation-rotation-and-restart')
 
 
+def operator_campaign(f):
+    """One durable CLI journal, distinct preparation, publication and read grants."""
+    f.root.chmod(0o700)
+    reference = 'refs/heads/agent/operator'
+    prepare = credential(f, 'operator-prepare', candidate_only=True)
+    create = credential(f, 'operator-create', reference, operations='source-branch-create')
+    writer = credential(f, 'operator-write', reference, operations='source-publish')
+    limited = credential(f, 'operator-limited', reference, paths=(b'src',), operations='source-publish')
+    retired = credential(f, 'operator-retired', operations='outcomes-read')
+    revoked = json.loads(f.command('revoke-reader', [
+        'agent-credential', 'revoke', *f.scope, '--trusted-local', '--incarnation', f.incarnation,
+        '--principal', PRINCIPAL, '--credential-id', retired['id'], '--expected-version', '1',
+        '--idempotency-key', 'revoke-reader', '--object-format', f.fmt]))
+    assert revoked['outcome'] == 'committed'
+    reader = credential(f, 'operator-read', operations='outcomes-read')
+    secrets = [g['token'].encode() for g in (prepare, create, writer, limited, retired, reader)]
+    helpers = Path(__file__).resolve().parent
+    cli = helpers.parents[1] / 'fg_source_edit.mjs'
+    candidate = f.root / 'candidate'
+
+    def run(*args, status=0, script=cli):
+        result = subprocess.run([os.environ.get('FGE_NODE') or 'node', script, *map(str, args)],
+                                capture_output=True, timeout=90)
+        assert not any(token in result.stdout or token in result.stderr for token in secrets)
+        if result.stderr:
+            sys.stderr.buffer.write(result.stderr)
+        assert result.returncode == status, (args[0], result.returncode, status)
+        return json.loads(result.stdout or result.stderr)
+
+    def private(name, body):
+        path = f.root / name
+        path.write_bytes(body)
+        path.chmod(0o600)
+        return path
+
+    with HTTP(f, 'operator-http') as server:
+        form = urlencode(dict(object_format=f.fmt, ref=reference, new_commit=f.base)).encode()
+        assert request(server, 'source/branches/create', create, 'operator-task', form)['outcome'] == 'committed'
+        selection = dict(endpoint=server.url.geturl(), ref=reference, expected_commit=f.base,
+                         scope=dict(tenant_id=f.scope[1], repository_id=f.scope[2],
+                                    repository_incarnation=f.incarnation, object_format=f.fmt),
+                         metadata=dict(author=AUTHOR, committer=AUTHOR, timestamp=2, message=f.form()['message']),
+                         paths_hex=sorted(p.hex() for p in set(f.files) ^ set(f.expected_files)),
+                         expected_result_tree=f.expected_tree, patch_profile='exact-tree-binary-v1')
+        saved = run('prepare', '--selection', private('selection.json', json.dumps(selection).encode()),
+                    '--patch-file', private('edit.patch', f.patch), '--token-file', prepare['path'],
+                    '--output', candidate)
+        assert saved['candidate_commit'] == f.candidate and saved['metrics']['requests'] == 2
+        assert not saved['publication_attempted']
+        bundle = (candidate / 'candidate.bundle').read_bytes()
+        f.validate(json.loads((candidate / 'capture.json').read_bytes())['preparation'], bundle, reference)
+        stage = ['stage', '--candidate', candidate, '--sha256', saved['manifest_sha256'],
+                 '--principal', AGENT, '--confirm-candidate']
+        denied = f.root / 'denied'
+        assert run(*stage, f.base, '--journal', denied, status=2)['code'] == 'source_edit_candidate_confirmation'
+        assert not denied.exists()
+        def stage_for(name):
+            journal = f.root / name
+            staged = run(*stage, f.candidate, '--journal', journal)
+            assert not staged['transmission_attempted']
+            return journal, staged['request_sha256'], staged['key']
+
+        for name, grant in [('denied', prepare), ('limited', limited)]:
+            journal, pin, key = stage_for(name)
+            args = ['--journal', journal, '--request-sha256', pin, '--token-file']
+            refusal = run('apply', *args, grant['path'], status=3 if name == 'denied' else 2)
+            if name == 'denied':
+                assert refusal['http_status'] == 403 and refusal['retained_request']['key'] == key
+                assert not (journal / 'terminal.json').exists()
+                assert run('apply', *args, writer['path'], status=2)['code'] == 'source_edit_already_dispatched'
+            else:
+                assert refusal['decision']['refusal_code'] == 'CapabilityScopeViolation'
+                ordered = request(server, 'outcomes', reader, key)
+                assert ordered['state'] == 'refused' and ordered['transaction']['tx_id'] == refusal['decision']['tx_id']
+            # The expected old tip still admits precisely the original candidate.
+            replay, _ = server.request('prepare', dict(f.form(), ref=reference), f.patch, token=prepare['token'])
+            assert replay['candidate_commit'] == f.candidate
+        record(f, 'cli-candidate-only-denied-and-ordered-refusal-preserve-task-tip')
+        journal, pin, key = stage_for('accepted')
+        args = ['--journal', journal, '--request-sha256', pin, '--token-file']
+        pending = run(journal, pin, writer['path'], script=helpers / 'sponsored_source_operator.mjs')
+        assert pending['key'] == key and pending['state'] == 'outcome_unknown'
+        assert run('apply', *args, writer['path'], status=2)['code'] == 'source_edit_already_dispatched'
+        for grant, status in [(writer, 403), (retired, 401)]:
+            err = run('recover', *args, grant['path'], status=2)
+            assert err['code'] == 'source_edit_http' and err['http_status'] == status
+            assert not (journal / 'terminal.json').exists()
+        original = request(server, 'outcomes', reader, key)
+        assert original['state'] == 'committed'
+        provenance(original, writer['id'])
+        second, payload = server.request('prepare', dict(f.form(), ref=reference, expected_commit=f.candidate,
+                                         timestamp='3'), edit_patch(f, 'after', 'second'), token=prepare['token'])
+        advanced = apply(server, writer, 'operator-advance', f.candidate, second['candidate_commit'], payload,
+                         reference=reference)
+        assert advanced['outcome'] == 'committed'
+        recovered = run('recover', *args, reader['path'])
+        assert recovered['key'] == key and recovered['request_sha256'] == pin
+        assert recovered['decision']['tx_id'] == original['transaction']['tx_id'] != advanced['tx_id']
+        assert recovered['decision']['decision_record'] == original['decision']['repository_commit_id']
+        assert recovered['decision']['outcome'] == 'committed' and not recovered['submission_retried']
+        assert run('recover', *args, reader['path']) == recovered
+        assert request(server, 'outcomes', reader, key) == original
+        for directory in (candidate, denied, f.root / 'limited', journal):
+            for path in directory.rglob('*'):
+                if path.is_file():
+                    body = path.read_bytes()
+                    assert not any(token in body for token in secrets)
+        record(f, 'cli-original-key-recovery-after-reply-budget-revocation-and-tip-change',
+               tx_id=recovered['decision']['tx_id'], request_sha256=pin)
+
+
 if __name__ == '__main__':
     fg, root = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     for fmt in ['sha1', 'sha256']:
         campaign(Fixture(fg, root, fmt))
         task_branch_campaign(Fixture(fg, root / 'task-branches', fmt))
+        operator_campaign(Fixture(fg, root / 'sponsored-operator', fmt))
         large_publication(Fixture(fg, root / 'large-publication', fmt))
     (root / 'results.json').write_text(json.dumps(RESULTS, indent=2) + '\n')

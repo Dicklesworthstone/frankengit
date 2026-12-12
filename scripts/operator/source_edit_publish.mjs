@@ -304,7 +304,9 @@ export async function dispatchSourceApply(path, requestHash, credential, options
   } catch (error) { error.retained_request = pending(s); throw error; }
 }
 export async function recoverSourceApply(path, requestHash, credential, options = {}) {
-  const time = clock(options), s = await state(path, requestHash, time.check);
+  const time = clock(options);
+  if (!isCredentialToken(credential)) fail('source_edit_credential');
+  const s = await state(path, requestHash, time.check);
   if (s.terminal) return settle(s, s.terminal.value.decision);
   if (!s.start) return pending(s, s.dispatched ? 'dispatch_incomplete' : 'not_dispatched');
   // Nothing about a missing outcome authorizes resubmission. This route has no

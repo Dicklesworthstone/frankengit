@@ -10,12 +10,14 @@ import { main as editMain } from '../fg_source_edit.mjs';
 import { main as changesMain } from '../fg_source_changes.mjs';
 import { buildSourceChanges, canonical, sha256 } from '../operator/source_changes.mjs';
 import { prepareSourceChanges } from '../operator/source_changes_prepare.mjs';
-import { saveSourceEdit, stageSourceApply, dispatchSourceApply, inspectSourceApply } from '../operator/source_edit_publish.mjs';
+import { saveSourceEdit, stageSourceApply, dispatchSourceApply, recoverSourceApply, inspectSourceApply } from '../operator/source_edit_publish.mjs';
 import { exchange, clock } from '../operator/source_edit_wire.mjs';
 import { nativePeer, TOKEN, PRINCIPAL } from './source_changes_native_fixture.mjs';
 import { intent, replace } from './source_changes_fixture.mjs';
 
 const AGENT = `fgagent_${'c'.repeat(64)}`;
+const WRITER = `fgagent_${'d'.repeat(64)}`, READER = `fgagent_${'e'.repeat(64)}`;
+const forbidden = { code: 'source_edit_http', status: 403 };
 const denied = error => error.code === 'source_edit_credential';
 function collector() {
   const chunks = [];
@@ -25,12 +27,16 @@ function collector() {
 async function invoke(main, args) {
   const stdout = collector(), stderr = collector();
   const code = await main(args, { stdout: stdout.stream, stderr: stderr.stream });
-  assert.equal(stdout.text().includes(AGENT), false);
-  assert.equal(stderr.text().includes(AGENT), false);
+  for (const credential of [AGENT, WRITER, READER]) {
+    assert.equal(stdout.text().includes(credential), false);
+    assert.equal(stderr.text().includes(credential), false);
+  }
   return { code, stdout: stdout.text(), stderr: stderr.text() };
 }
 async function setup(t, format = 'sha256') {
-  const peer = await nativePeer(format, { candidateToken: AGENT, nativePatchBundle: true });
+  const sponsoredRoutes = new Map([[`Bearer ${AGENT}`, ['source/prepare', 'source/inspect']],
+    [`Bearer ${WRITER}`, ['source/apply']], [`Bearer ${READER}`, ['outcomes']]]);
+  const peer = await nativePeer(format, { sponsoredRoutes, nativePatchBundle: true });
   const root = await mkdtemp(join(tmpdir(), 'fg-sponsored-source-candidate-'));
   t.after(async () => { await peer.close(); await rm(root, { recursive: true, force: true }); });
   const changes = intent([replace('src/main.rs', 'fn main() { sponsored_candidate(); }\n')]);
@@ -65,7 +71,7 @@ for (const format of ['sha1', 'sha256']) {
       assert.equal((await readFile(join(path, name))).includes(Buffer.from(AGENT)), false);
     }
     const staged = await stageSourceApply(journal, path, saved.manifest_sha256, PRINCIPAL);
-    await assert.rejects(dispatchSourceApply(journal, staged.request_sha256, AGENT), denied);
+    await assert.rejects(dispatchSourceApply(journal, staged.request_sha256, AGENT + 'x'), denied);
     await assert.rejects(lstat(join(journal, 'dispatch')), { code: 'ENOENT' });
     assert.equal((await inspectSourceApply(journal, staged.request_sha256)).state, 'not_dispatched');
     assert.equal(s.peer.requests.length, 2);
@@ -77,14 +83,56 @@ for (const format of ['sha1', 'sha256']) {
     assert.equal(s.peer.requests.at(-1).headers.authorization, `Bearer ${TOKEN}`);
     assert.deepEqual(s.peer.failures, []);
   });
+
+  test(`${format}: independent sponsored grants, one dispatch and original-key recovery`, async t => {
+    const s = await setup(t, format), candidate = await s.prepare(), path = join(s.root, 'candidate');
+    const saved = await saveSourceEdit(path, candidate.capture, candidate.bundle);
+    for (const token of [AGENT, READER]) {
+      const j = join(s.root, 'denied-' + s.peer.requests.length);
+      const { request_sha256: pin, key } = await stageSourceApply(j, path, saved.manifest_sha256, PRINCIPAL);
+      const before = s.peer.requests.length;
+      await assert.rejects(dispatchSourceApply(j, pin, token), error => {
+        assert.equal(error.code, forbidden.code); assert.equal(error.status, 403);
+        assert.equal(error.retained_request.key, key); assert.equal(error.retained_request.state, 'outcome_unknown');
+        return true;
+      });
+      assert.equal((await inspectSourceApply(j, pin)).state, 'outcome_unknown');
+      await assert.rejects(dispatchSourceApply(j, pin, WRITER), { code: 'source_edit_already_dispatched' });
+      assert.equal(s.peer.requests.length, before + 1); assert.equal(s.peer.applies, 0);
+      assert.equal(s.peer.requests.at(-1).headers['idempotency-key'], key);
+      await assert.rejects(lstat(join(j, 'terminal.json')), { code: 'ENOENT' });
+    }
+    const j = join(s.root, 'permitted');
+    const { request_sha256: pin, key } = await stageSourceApply(j, path, saved.manifest_sha256, PRINCIPAL);
+    const before = s.peer.requests.length;
+    await assert.rejects(recoverSourceApply(j, pin, READER + 'x'), denied);
+    assert.equal(s.peer.requests.length, before);
+    await assert.rejects(dispatchSourceApply(j, pin, WRITER, { maxWireBytes: 1 }), { code: 'source_edit_framing' });
+    assert.equal((await inspectSourceApply(j, pin)).state, 'outcome_unknown');
+    for (const token of [AGENT, WRITER]) await assert.rejects(recoverSourceApply(j, pin, token), forbidden);
+    const recovered = await recoverSourceApply(j, pin, READER);
+    assert.equal(recovered.decision.tx_id, 'tx-authored'); assert.equal(recovered.key, key);
+    assert.equal(recovered.decision.outcome, 'committed'); assert.equal(s.peer.applies, 1);
+    assert.deepEqual(await recoverSourceApply(j, pin, READER), recovered);
+    const sent = s.peer.requests.slice(before);
+    assert.deepEqual(sent.map(r => r.route), ['source/apply', 'outcomes', 'outcomes', 'outcomes']);
+    for (const request of sent) {
+      assert.equal(request.headers['idempotency-key'], key);
+      if (request.route === 'outcomes') assert.equal(request.bytes.length, 0);
+    }
+    for (const name of ['request.json', 'dispatch/started.json', 'transaction.json', 'terminal.json']) {
+      assert.equal((await readFile(join(j, name))).includes('fgagent_'), false);
+    }
+    assert.deepEqual(s.peer.failures, []);
+  });
 }
 
-test('source transport rejects sponsored publication, recovery and route substitutions before networking', async t => {
+test('source transport rejects malformed credentials, missing keys and route substitutions before networking', async t => {
   const s = await setup(t);
   for (const operation of ['apply', 'outcomes', 'initial/prepare', 'rebase/prepare', 'rebase/inspect', 'bundle/import', 'prepare/extra', 'inspect?force=true']) {
     await assert.rejects(exchange(s.peer.endpoint, AGENT, operation,
       operation === 'outcomes' ? null : { bytes: Buffer.from('unsubmitted'), contentType: 'application/octet-stream' },
-      clock(), 65536, ['apply', 'outcomes'].includes(operation) ? 'original-key' : null), denied);
+      clock(), 65536), { code: 'source_edit_operation' });
   }
   for (const token of [`${AGENT}x`, AGENT.toUpperCase(), `fgagent_${'c'.repeat(63)}`, `${AGENT}\n`, `${AGENT}\0`]) {
     await assert.rejects(exchange(s.peer.endpoint, token, 'prepare', { bytes: Buffer.from('unsubmitted') }, clock(), 65536), denied);
@@ -127,13 +175,18 @@ test('both shipped authoring CLIs read complete private sponsored tokens and onl
   assert.deepEqual(s.peer.failures, []);
 });
 
-test('source publication CLI rejects sponsored apply and recovery before touching a journal', async t => {
+test('source publication CLI validates token shape before opening a journal and leaves grants to the server', async t => {
   const s = await setup(t);
   for (const op of ['apply', 'recover']) {
     const journal = join(s.root, `absent-${op}`);
-    const result = await invoke(editMain, [op, '--journal', journal, '--request-sha256', 'd'.repeat(64), '--token-file', s.files.token]);
+    const args = [op, '--journal', journal, '--request-sha256', 'd'.repeat(64), '--token-file', s.files.token];
+    await writeFile(s.files.token, AGENT + 'x');
+    const result = await invoke(editMain, args);
     assert.equal(result.code, 2);
     assert.equal(JSON.parse(result.stderr).code, 'source_edit_credential');
+    await writeFile(s.files.token, AGENT);
+    const missing = await invoke(editMain, args);
+    assert.equal(missing.code, 2); assert.equal(JSON.parse(missing.stderr).code, 'ENOENT');
     await assert.rejects(lstat(journal), { code: 'ENOENT' });
   }
   assert.equal(s.peer.requests.length, 0);
