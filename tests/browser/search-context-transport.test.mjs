@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { webcrypto } from 'node:crypto';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { Transport, FORM_LIMIT, REPLY_LIMIT, form } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 
 const TOKEN = '7'.repeat(64), ROUTE = 'source/context-initial';
@@ -17,7 +17,7 @@ async function peer(t, answer, options = {}) {
     requests.push({ path: request.url, method: request.method, headers: request.headers, body: bytes });
     answer(request, response, requests.at(-1));
   });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  await listenForFetch(server);
   const href = `http://127.0.0.1:${server.address().port}/r.git/ui/search/`;
   const client = new Transport({ href, cryptoImpl: webcrypto, pageSuffix: '/ui/search/', ...options });
   t.after(async () => { client.disconnect(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });

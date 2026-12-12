@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { uploadLfsPointer, MAX_LFS_UPLOAD_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/source-edit-lfs.mjs';
 import { parseLfsPointer } from '../../crates/fgit-node/src/smart_http/server/browser/source-lfs.mjs';
 
@@ -29,7 +30,7 @@ test('native basic upload and verification use the same byte identity over HTTP,
         body.toString() === JSON.stringify({ oid, size })) { status = 200; result = '{}'; }
     res.writeHead(status, { 'Content-Type': media, 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(result) }); res.end(result);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   for (const payload of [Buffer.alloc(0), Buffer.from([0,255,13,10,0])]) {
     const oid = createHash('sha256').update(payload).digest('hex');

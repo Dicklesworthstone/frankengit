@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { webcrypto } from 'node:crypto';
 import { checksReply } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-checks.mjs';
 import { Transport, showReply } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
@@ -131,7 +131,7 @@ async function peer(t, handle) {
     requests.push({ url: request.url, method: request.method, headers: request.headers });
     handle(request, response);
   });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  await listenForFetch(server);
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const transport = new Transport({ href: `http://127.0.0.1:${server.address().port}/repo/ui/pulls/`,
     cryptoImpl: webcrypto, timeoutMs: 5000 });

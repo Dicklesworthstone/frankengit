@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { createServer } from 'node:http';
 import { mount } from '../../crates/fgit-node/src/smart_http/server/browser/browser.mjs';
 import { fixture, dom, waitFor, webcrypto } from './source-browser-fixtures.mjs';
@@ -45,8 +45,7 @@ async function serve(t, { format = 'sha1', bytes = pointer, kind = 'file', serve
     unexpected.push(req.url);
     res.writeHead(404).end();
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenForFetch(server);
   t.after(async () => {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

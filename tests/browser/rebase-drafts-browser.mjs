@@ -3,6 +3,7 @@
 // Run: node tests/browser/rebase-drafts-browser.mjs /absolute/path/to/chromium
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -83,7 +84,7 @@ const server = createServer(async (req, res) => {
     }
   } catch (error) { if (!res.headersSent) res.writeHead(500); res.end(error.message); }
 });
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+await listenForFetch(server);
 const origin = `http://127.0.0.1:${server.address().port}`;
 try {
   let chromeError = '';

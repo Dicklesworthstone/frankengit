@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { readFile } from 'node:fs/promises';
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
 import { Transport, form } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
@@ -166,7 +166,7 @@ test('real loopback HTTP/fetch carries exact pins and only read requests (server
     const response = await f.fetchImpl(`http://localhost${req.url}`, { method: req.method, body, headers: req.headers });
     res.writeHead(response.status, { 'Content-Type': 'application/json' }); res.end(Buffer.from(await response.arrayBuffer()));
   });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  await listenForFetch(server);
   try {
     const c = new CodeSearch({ href: `http://127.0.0.1:${server.address().port}/repo.git/ui/search/`, cryptoImpl: crypto });
     await c.connect(token, f.common.ref, 'sha1'); await c.search(input()); await c.nextIndexed(); await c.openIndexed(0); c.disconnect();
