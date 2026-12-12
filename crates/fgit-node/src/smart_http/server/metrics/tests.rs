@@ -90,6 +90,7 @@ fn test_profile(
     ));
     let profile = Profile {
         nodes: Arc::new(NodeLanes::new(config.clone(), 0, "metrics test")),
+        identity_nodes: None,
         config,
         route: route.as_bytes().to_vec(),
         credentials: CredentialSource::File {

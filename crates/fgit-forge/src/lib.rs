@@ -59,7 +59,7 @@ pub use federation::{
 };
 
 pub use aggregate::{
-    AggregateHead, AggregateId, AggregateVersion, AttachmentNumber, DeployKeyNumber,
+    AccountNumber, AggregateHead, AggregateId, AggregateVersion, AttachmentNumber, DeployKeyNumber,
     DiscussionNumber, ExpectedVersion, IssueNumber, MilestoneNumber, OrganisationNumber,
     PrincipalTokenNumber, PullRequestNumber, QueueNumber, ReleaseNumber, TeamNumber,
 };

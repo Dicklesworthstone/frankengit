@@ -259,6 +259,14 @@ pub enum ForgeEventKind {
     TeamChanged {
         team: ForgeEntityId,
     },
+    /// Canonical account lifecycle (identity, sessions, account SSH keys).
+    AccountChanged {
+        account: ForgeEntityId,
+    },
+    /// Canonical immutable repository-to-account ownership record.
+    RepositoryOwnershipChanged {
+        ownership: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -284,6 +292,8 @@ impl ForgeEventKind {
             | Self::DeployKeyChanged { .. }
             | Self::OrganisationChanged { .. }
             | Self::TeamChanged { .. }
+            | Self::AccountChanged { .. }
+            | Self::RepositoryOwnershipChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -317,6 +327,8 @@ impl ForgeEventKind {
             Self::DeployKeyChanged { deploy_key } => *deploy_key,
             Self::OrganisationChanged { organisation } => *organisation,
             Self::TeamChanged { team } => *team,
+            Self::AccountChanged { account } => *account,
+            Self::RepositoryOwnershipChanged { ownership } => *ownership,
         }
     }
 }

@@ -107,6 +107,67 @@ all other repository truth (`frankengit-root-doctrine-x2mv.4.13`):
   using `bring_into_service_at_current_head()` (the persisted authority head
   generation rather than hardcoded `HeadGeneration::FIRST`).
 
+## Canonical accounts and immutable repository ownership (`frankengit-epic-zy8q.26`)
+
+Accounts live in the same canonical authority-head CAS event stream established
+above (`crates/fgit-forge/src/event/account.rs` and
+`crates/fgit-forge/src/event/repository_ownership.rs`), never in a local
+database row or credential file of record:
+
+- **Account aggregate (`AggregateId::Account(AccountNumber)`, stream `account/<n>`, wire kind `41`)**:
+  maps 1:1 to a canonical `PrincipalId`, records `AccountKind` (`human` or
+  `organisation`), and holds one immutable primary identity key:
+  1. `ExternalNumericId { provider, external_id, login }` — deduplicated strictly
+     on `(provider, external_id)` so two accounts with the same `login` and
+     different external numeric IDs are distinct accounts and renaming `login`
+     attribution (`UpdateAttribution`) preserves identity;
+  2. `VerifiedEmail { email }` (lowercase canonical email); or
+  3. `OperatorHandle { handle }` (self-hosted ASCII slug).
+- **Short-lived account sessions (`fg_ses_<64 lowercase hex>`)**: only SHA-256
+  digests commit to `AggregateId::Account`. Every HTTP self-management request
+  (`/api/v1/account`, `/api/v1/account/tokens`, `/api/v1/account/ssh-keys`,
+  `/api/v1/account/sessions/end`, `/api/v1/account/sessions/end-all`) verifies
+  the session live via `fgit_identity::session::Session::establish` and
+  `Session::authorize` (maximum lifetime 7 days, no cache). `EndSession` and
+  atomic `EndAllSessions` take effect on the very next request across every
+  route of the account.
+- **Account personal access tokens, SSH keys, and sponsored agent credentials**:
+  - Account PATs reuse canonical `AggregateId::PrincipalToken` (`fg_pat_<64hex>`)
+    bound to the account's `PrincipalId` (`fg account token create|list|revoke`
+    and HTTP self-management).
+  - Account SSH public keys commit to `AggregateId::Account` (validated Ed25519;
+    duplicate keys across accounts are refused with `duplicate_ssh_key`;
+    removed keys immediately fail closed with `DeployKeyRefusal::Revoked` in
+    `CanonicalDeployKeyAuthorizer` without file fallback).
+  - Account sponsored agent credentials reuse canonical
+    `AggregateId::AgentCredential` (`fgagent_<64hex>`) with `sponsor = account.principal`,
+    enforcing the 30-day maximum lifetime (`2_592_000` seconds).
+  - Multi-repository deployments point each route at a shared canonical identity
+    authority node (`--identity-storage-root`, `--identity-tenant`,
+    `--identity-repository`) so one canonical revocation applies on the very
+    next request across every repository route and transport.
+  - Derived `frankengit-http-credentials-v3` and `frankengit-ssh-deploy-keys-v2`
+    files can be deterministically regenerated atomically from canonical state
+    (`fg account render-credentials`), reproducing exact grants with zero
+    file-only credentials.
+- **Canonical repository ownership encoding choice and rationale
+  (`AggregateId::RepositoryOwnership(RepositoryId)`, stream `repo-owner/<32hex>`, wire kind `42`)**:
+  repository ownership is encoded as its own single-version immutable aggregate
+  keyed by `RepositoryId` rather than a list field on `Account`. Keying the
+  stream by `RepositoryId` makes the one-owner invariant structural at
+  `AggregateVersion::FIRST`: any second owner assignment fails closed at
+  `ExpectedVersion::NewStream` even under concurrent CAS, while single-repository
+  authorization checks (`zy8q.28` private repos, shared-authority HTTP/SSH
+  ownership checks) resolve the owner in one stream lookup without scanning
+  every account. Listing an account's repositories reads the canonical
+  `repo-owner/*` frontier directly (`zy8q.28`, `zy8q.38`, `zy8q.40`, `zy8q.41`
+  all share this single source of truth). Ownership is recorded once on
+  creation/import (`fg init --owner-account`, `fg import --owner-account`, or
+  `fg account repo assign`) and never mutated while routing-authority decision
+  `frankengit-b5ph` remains open. It is strictly an authorization attribute —
+  never a placement record, never a local database row, and never the FG-104
+  economic tenant/billing domain (`frankengit-fg104-billing-ledger-1v3q`).
+
 Protection activation remains administrator-authorized, exact-version and
 exact-epoch, with the existing authority-head CAS as its publication point.
 An allow result never substitutes for a required review or CI check.

@@ -9,6 +9,7 @@
 //! headers never authenticate. Git RPCs stream to native machines; metadata
 //! forms have a separate small envelope. Outcome queries never mutate state.
 
+mod accounts;
 mod agent;
 #[cfg(unix)]
 mod artifacts;
@@ -188,9 +189,16 @@ struct Profile {
     writers: Arc<WriterGate>,
     /// Opened nodes reused across this service's connections.
     nodes: Arc<NodeLanes>,
+    /// Optional separate canonical identity/account authority pool
+    /// (`frankengit-epic-zy8q.26`). When `None`, `nodes` itself is the
+    /// canonical identity authority.
+    identity_nodes: Option<Arc<NodeLanes>>,
 }
 
 impl Profile {
+    fn identity_lanes(&self) -> &Arc<NodeLanes> {
+        self.identity_nodes.as_ref().unwrap_or(&self.nodes)
+    }
     const fn allow_receive(&self) -> bool {
         self.services.contains(RepositoryHttpService::Receive)
     }
@@ -702,8 +710,16 @@ impl OneNode {
             .service_config
             .clone()
             .with_expected_repository_incarnation(self.repository_incarnation_id());
+        let identity_nodes = config.identity_authority().map(|identity_cfg| {
+            Arc::new(NodeLanes::new(
+                identity_cfg.to_node_config(),
+                idle_capacity,
+                "Smart HTTP Identity",
+            ))
+        });
         Ok(Profile {
             nodes: Arc::new(NodeLanes::new(config.clone(), idle_capacity, "Smart HTTP")),
+            identity_nodes,
             config,
             route: self.git_daemon_repository_path().as_bytes().to_vec(),
             credentials,
@@ -2047,7 +2063,10 @@ fn serve_connection_with_routes_and_metrics(
                 service_class = metrics::ServiceClass::Lfs;
             } else if path.contains("/api/v1/artifacts") {
                 service_class = metrics::ServiceClass::Artifacts;
-            } else if path.contains("/api/v1/releases") || path.contains("/api/v1/attachments") {
+            } else if path.contains("/api/v1/releases")
+                || path.contains("/api/v1/attachments")
+                || path.contains("/api/v1/account")
+            {
                 service_class = metrics::ServiceClass::NativeApi;
             } else if path.ends_with("/ui") || path.contains("/ui/") {
                 service_class = metrics::ServiceClass::Browser;
@@ -2074,17 +2093,29 @@ fn serve_connection_with_routes_and_metrics(
         // attempt-scoped RPCs authenticate live against `RepositoryAuthorityHead`
         // (and revoked/malformed `fg_pat_` tokens refuse immediately with 401
         // before minting any receive nonce).
-        let canonical_profile = if !plane_channel::is_route(pre_envelope.target, &profile.route) {
-            canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
-        } else {
-            None
-        };
+        let is_account_route = accounts::is_route(pre_envelope.target, &profile.route);
+        let canonical_profile =
+            if !plane_channel::is_route(pre_envelope.target, &profile.route) && !is_account_route {
+                canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
+            } else {
+                None
+            };
         let profile = canonical_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
             return Ok(());
         };
         let envelope = head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        if accounts::is_route(envelope.target, &profile.route) {
+            return accounts::serve(
+                profile,
+                &envelope,
+                &bytes[envelope.consumed..],
+                &mut reader,
+                &mut writer,
+                &admission_deadline,
+            );
+        }
         if plane_channel::is_route(envelope.target, &profile.route) {
             return plane_channel::serve(
                 profile,
@@ -2931,6 +2962,7 @@ mod tests {
                 1,
                 "Smart HTTP",
             )),
+            identity_nodes: None,
         }
     }
     fn head(extra: &str) -> Vec<u8> {

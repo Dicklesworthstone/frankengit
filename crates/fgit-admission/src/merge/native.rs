@@ -24,6 +24,7 @@ use crate::{
 };
 use storage::root;
 
+pub mod accounts;
 pub mod agent_credentials;
 pub mod attachments;
 mod blocking;
@@ -57,6 +58,7 @@ pub mod protection;
 pub mod pull_request;
 pub mod queue;
 pub mod releases;
+pub mod repository_ownership;
 pub mod settlement;
 pub(crate) mod storage;
 pub mod teams;

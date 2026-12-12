@@ -1,0 +1,1512 @@
+#![forbid(unsafe_code)]
+//! Integration tests for canonical accounts as `fg` principals
+//! (`frankengit-epic-zy8q.26`):
+//! 1. Account creation with external numeric IDs (two accounts with same login
+//!    and different external numeric IDs are distinct; login rename preserves
+//!    immutable external numeric ID), verified email, and operator handle.
+//! 2. Canonical immutable repository ownership: first assignment accepted,
+//!    second assignment refused, and listing an account's repositories returns
+//!    exact owned repositories.
+//! 3. Two-repository account over real HTTP (`HttpRepositoryRoute`) and SSH
+//!    (`CanonicalDeployKeyAuthorizer`) backed by a shared canonical identity
+//!    authority: HTTP self-management of tokens & SSH keys, duplicate SSH key
+//!    refusal, expired/ended session refusal, revoked token refusal, and
+//!    removed SSH key refusal on every route of both repositories, each paired
+//!    with a current credential permitted.
+//! 4. Sponsored agent credentials: >30-day refused vs ==30-day accepted, real
+//!    use, immediate refusal after revocation paired with a second unrevoked
+//!    agent credential still permitted.
+//! 5. Deterministic derived credential file regeneration (`v3` HTTP and `v2`
+//!    SSH): byte-identical reproduction, exact grant parity with live canonical
+//!    state, and elimination of any file-only rogue entry.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fgit_admission::AdmissionLimits;
+use fgit_admission::evidence::AdmissionAuthentication;
+use fgit_authority::IdempotencyKey;
+use fgit_crypto::{DsseEd25519SigningKey, sha256_digest};
+use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
+use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, MAX_LIFETIME_SECONDS};
+use fgit_forge::{AccountNumber, ExpectedVersion, PrincipalTokenNumber};
+use fgit_identity::deploy_key::DeployKeyRefusal;
+use fgit_identity::session::AuthenticationStrength;
+use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
+use fgit_node::{
+    AccountOperationRefusal, CanonicalDeployKeyAuthorizer, CreateAccountAgentCredentialRequest,
+    CreateAccountTokenRequest, FileDeployKeyAuthorizer, IdentityAuthorityConfig,
+    LoopbackReceiveSession, NodeConfig, OneNode, generate_account_session_token,
+    write_private_derived_file_atomic,
+};
+use fgit_ssh::command::SshGitService;
+use fgit_ssh::{AuthRefusal, SshCommandAuthorizer};
+use fgit_types::{
+    DecisionOutcome, GitHashAlgorithm, PrincipalId, RefusalCode, RepositoryId, TenantId,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> std::io::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("fgit-accounts-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const TENANT: TenantId = TenantId::from_bytes([0x11; 16]);
+const IDENTITY_REPO: RepositoryId = RepositoryId::from_bytes([0x20; 16]);
+const REPO_A: RepositoryId = RepositoryId::from_bytes([0x21; 16]);
+const REPO_B: RepositoryId = RepositoryId::from_bytes([0x22; 16]);
+const REPO_C: RepositoryId = RepositoryId::from_bytes([0x23; 16]);
+const ADMIN: PrincipalId = PrincipalId::from_bytes([0x31; 16]);
+const ALICE: PrincipalId = PrincipalId::from_bytes([0x41; 16]);
+const BOB: PrincipalId = PrincipalId::from_bytes([0x42; 16]);
+const AGENT_1: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
+const AGENT_2: PrincipalId = PrincipalId::from_bytes([0x52; 16]);
+
+fn op_session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
+    LoopbackReceiveSession::authenticated(
+        principal,
+        IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
+    )
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn test_pubkey(seed: u8) -> [u8; 32] {
+    *DsseEd25519SigningKey::from_seed([seed; 32])
+        .verifying_key()
+        .as_bytes()
+}
+
+fn hex_32(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn init_serving_node(root: &Path, repo: RepositoryId) -> OneNode {
+    let config = NodeConfig::new(root.to_path_buf(), TENANT, repo)
+        .with_object_format(GitHashAlgorithm::Sha1);
+    let (mut node, _) = OneNode::init(config).unwrap();
+    node.bring_into_service_at_current_head().unwrap();
+    node
+}
+
+fn http_call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = body.unwrap_or("");
+    let auth_line = match bearer {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
+    let content_line = if body.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    } else {
+        "Content-Length: 0\r\n".to_owned()
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}{content_line}Connection: close\r\n\r\n{payload}",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_text = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body_text)
+}
+
+fn extract_json_string(body: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":\"");
+    let start = body
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing key {key} in {body}"))
+        + needle.len();
+    let end = body[start..].find('"').unwrap() + start;
+    body[start..end].to_owned()
+}
+
+fn extract_json_u64(body: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let start = body
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing key {key} in {body}"))
+        + needle.len();
+    let digits: String = body[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap()
+}
+
+#[test]
+fn accounts_external_numeric_ids_and_immutable_repository_ownership() {
+    let dir = TempDir::new("ids-ownership").unwrap();
+    let node = init_serving_node(dir.path(), IDENTITY_REPO);
+    let req = node.request_context();
+
+    // Two accounts with the SAME login ("alice") and DIFFERENT external numeric IDs
+    // are distinct canonical accounts.
+    let create_a1 = AccountCommand {
+        number: AccountNumber::FIRST,
+        expected_version: ExpectedVersion::NewStream,
+        action: AccountAction::Create {
+            principal: ALICE,
+            kind: AccountKind::Human,
+            identity: AccountIdentityKey::ExternalNumericId {
+                provider: "github".into(),
+                external_id: 1001,
+                login: "alice".into(),
+            },
+        },
+    };
+    let (_, out1) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "create-a1"),
+            &create_a1,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out1.outcome, DecisionOutcome::Committed { .. }));
+
+    let create_a2 = AccountCommand {
+        number: AccountNumber::try_new(2).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: AccountAction::Create {
+            principal: BOB,
+            kind: AccountKind::Organisation,
+            identity: AccountIdentityKey::ExternalNumericId {
+                provider: "github".into(),
+                external_id: 2002,
+                login: "alice".into(),
+            },
+        },
+    };
+    let (_, out2) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "create-a2"),
+            &create_a2,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out2.outcome, DecisionOutcome::Committed { .. }));
+
+    // Duplicate (provider, external_id) is refused even with a different login & principal.
+    let dup_external = AccountCommand {
+        number: AccountNumber::try_new(3).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: AccountAction::Create {
+            principal: PrincipalId::from_bytes([0x43; 16]),
+            kind: AccountKind::Human,
+            identity: AccountIdentityKey::ExternalNumericId {
+                provider: "github".into(),
+                external_id: 1001,
+                login: "alice-clone".into(),
+            },
+        },
+    };
+    let (_, dup_out) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "create-dup-ext"),
+            &dup_external,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        dup_out.outcome,
+        DecisionOutcome::Refused {
+            code: RefusalCode::EvidenceStale,
+            ..
+        }
+    ));
+
+    // Renaming login attribution preserves external_id = 1001 and principal.
+    let a1_snap = node
+        .runtime()
+        .block_on(node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let rename = AccountCommand {
+        number: AccountNumber::FIRST,
+        expected_version: ExpectedVersion::Exactly(a1_snap.version),
+        action: AccountAction::UpdateAttribution {
+            login: "alice-renamed".into(),
+        },
+    };
+    let (_, rename_out) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "rename-a1"),
+            &rename,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        rename_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let a1_after = node
+        .runtime()
+        .block_on(node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(a1_after.principal, ALICE);
+    assert_eq!(
+        a1_after.identity,
+        AccountIdentityKey::ExternalNumericId {
+            provider: "github".into(),
+            external_id: 1001,
+            login: "alice-renamed".into(),
+        }
+    );
+
+    // Repository ownership: first assignment accepted, second assignment refused,
+    // unknown account refused, and listing returns exact owned repositories.
+    let (_, assign_a) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "own-a"),
+            REPO_A,
+            AccountNumber::FIRST,
+            "/acme/repo-a.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        assign_a.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let (_, assign_b) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "own-b"),
+            REPO_B,
+            AccountNumber::FIRST,
+            "/acme/repo-b.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        assign_b.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let (_, assign_c) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "own-c"),
+            REPO_C,
+            AccountNumber::try_new(2).unwrap(),
+            "/acme/repo-c.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        assign_c.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Second owner assignment for REPO_A MUST be refused.
+    let second_assign = node.runtime().block_on(node.assign_repository_owner_in(
+        &req,
+        &op_session(ADMIN, "own-a-second"),
+        REPO_A,
+        AccountNumber::try_new(2).unwrap(),
+        "/acme/repo-a-hijack.git".into(),
+        AdmissionLimits::default(),
+    ));
+    assert!(matches!(
+        second_assign,
+        Err(AccountOperationRefusal::RepositoryAlreadyOwned(r)) if r == REPO_A
+    ));
+
+    // Unknown account refused.
+    let unknown_assign = node.runtime().block_on(node.assign_repository_owner_in(
+        &req,
+        &op_session(ADMIN, "own-unknown"),
+        RepositoryId::from_bytes([0x99; 16]),
+        AccountNumber::try_new(99).unwrap(),
+        String::new(),
+        AdmissionLimits::default(),
+    ));
+    assert!(matches!(
+        unknown_assign,
+        Err(AccountOperationRefusal::UnknownAccount(n)) if n.get() == 99
+    ));
+
+    // Exact listing per account.
+    let alice_repos: Vec<RepositoryId> = node
+        .runtime()
+        .block_on(node.list_account_repositories_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.repository_id)
+        .collect();
+    assert_eq!(alice_repos, vec![REPO_A, REPO_B]);
+
+    let bob_repos: Vec<RepositoryId> = node
+        .runtime()
+        .block_on(node.list_account_repositories_in(&req, AccountNumber::try_new(2).unwrap()))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.repository_id)
+        .collect();
+    assert_eq!(bob_repos, vec![REPO_C]);
+
+    drop(req);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn two_repository_account_revocation_across_every_route_and_transport() {
+    let dir = TempDir::new("two-repo").unwrap();
+    let id_dir = dir.path().join("identity");
+    let repo_a_dir = dir.path().join("repo-a");
+    let repo_b_dir = dir.path().join("repo-b");
+    fs::create_dir_all(&id_dir).unwrap();
+    fs::create_dir_all(&repo_a_dir).unwrap();
+    fs::create_dir_all(&repo_b_dir).unwrap();
+
+    let id_node = init_serving_node(&id_dir, IDENTITY_REPO);
+    let repo_a_node = init_serving_node(&repo_a_dir, REPO_A);
+    let repo_b_node = init_serving_node(&repo_b_dir, REPO_B);
+    let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
+
+    // Seed Alice (owns REPO_A + REPO_B) and Bob (owns neither).
+    let req = id_node.request_context();
+    for (num, principal, handle, key) in [
+        (1_u64, ALICE, "alice", "create-alice"),
+        (2_u64, BOB, "bob", "create-bob"),
+    ] {
+        let cmd = AccountCommand {
+            number: AccountNumber::try_new(num).unwrap(),
+            expected_version: ExpectedVersion::NewStream,
+            action: AccountAction::Create {
+                principal,
+                kind: AccountKind::Human,
+                identity: AccountIdentityKey::OperatorHandle {
+                    handle: handle.into(),
+                },
+            },
+        };
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, key),
+                &cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    for (repo, route, key) in [
+        (REPO_A, "/acme/repo-a.git", "assign-a"),
+        (REPO_B, "/acme/repo-b.git", "assign-b"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.assign_repository_owner_in(
+                &req,
+                &op_session(ADMIN, key),
+                repo,
+                AccountNumber::FIRST,
+                route.into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Start one active session (#1) and one ALREADY-EXPIRED session (#2) for Alice.
+    let now = now_secs();
+    let ses_active = generate_account_session_token();
+    let ses_expired = generate_account_session_token();
+    let alice = id_node
+        .runtime()
+        .block_on(id_node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "ses-1"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(alice.version),
+                action: AccountAction::StartSession {
+                    session_id: 1,
+                    token_sha256: sha256_digest(ses_active.as_bytes()),
+                    strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                    issued_at: now.saturating_sub(10),
+                    expires_at: now + 3600,
+                    label: "active-session".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let alice = id_node
+        .runtime()
+        .block_on(id_node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "ses-2-expired"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(alice.version),
+                action: AccountAction::StartSession {
+                    session_id: 2,
+                    token_sha256: sha256_digest(ses_expired.as_bytes()),
+                    strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                    issued_at: now.saturating_sub(7200),
+                    expires_at: now.saturating_sub(60),
+                    label: "expired-session".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // Add Bob's SSH key to verify Bob cannot access Alice's repositories.
+    let bob_key = test_pubkey(0xbb);
+    let bob = id_node
+        .runtime()
+        .block_on(id_node.read_account_in(&req, AccountNumber::try_new(2).unwrap()))
+        .unwrap()
+        .unwrap();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "bob-ssh-key"),
+            &AccountCommand {
+                number: AccountNumber::try_new(2).unwrap(),
+                expected_version: ExpectedVersion::Exactly(bob.version),
+                action: AccountAction::AddSshKey {
+                    key_id: 1,
+                    public_key: bob_key,
+                    label: "bob-laptop".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(req);
+
+    // Start live multi-repository HTTP server serving BOTH /acme/repo-a.git and /acme/repo-b.git.
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let route_a =
+        HttpRepositoryRoute::try_new_canonical("/acme/repo-a.git".into(), &repo_a_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_b =
+        HttpRepositoryRoute::try_new_canonical("/acme/repo-b.git".into(), &repo_b_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag_srv = std::sync::Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res = repo_a_node.serve_http_repositories_until_stopped(
+            &listener,
+            4,
+            vec![route_a, route_b],
+            &|| Ok(stop_flag_srv.load(Ordering::Acquire)),
+        );
+        let _ = stop_tx.send(());
+        let _ = repo_a_node.shutdown();
+        let _ = repo_b_node.shutdown();
+        res
+    });
+
+    // 1. Expired session refused on EVERY route of BOTH repositories, paired with active session permitted!
+    for repo_route in ["/acme/repo-a.git", "/acme/repo-b.git"] {
+        let (st_exp, body_exp) = http_call(
+            addr,
+            "GET",
+            &format!("{repo_route}/api/v1/account"),
+            Some(&ses_expired),
+            None,
+        );
+        assert_eq!(
+            st_exp, 401,
+            "expired session must fail on {repo_route}: {body_exp}"
+        );
+        assert!(body_exp.contains("session_expired"), "{body_exp}");
+
+        let (st_ok, body_ok) = http_call(
+            addr,
+            "GET",
+            &format!("{repo_route}/api/v1/account"),
+            Some(&ses_active),
+            None,
+        );
+        assert_eq!(
+            st_ok, 200,
+            "active session must succeed on {repo_route}: {body_ok}"
+        );
+        assert!(body_ok.contains(&REPO_A.to_string()));
+        assert!(body_ok.contains(&REPO_B.to_string()));
+
+        // Presenting an expired session on Git routes also returns 401.
+        let (st_git_exp, _) = http_call(
+            addr,
+            "GET",
+            &format!("{repo_route}/info/refs?service=git-upload-pack"),
+            Some(&ses_expired),
+            None,
+        );
+        assert_eq!(st_git_exp, 401);
+    }
+
+    // 2. Self-service HTTP token creation & listing via active session (two PATs).
+    let (st_t1, body_t1) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-a.git/api/v1/account/tokens",
+        Some(&ses_active),
+        Some(r#"{"scopes":["read","receive","issues-read","issues-write"],"label":"pat-1"}"#),
+    );
+    assert_eq!(st_t1, 201, "{body_t1}");
+    let pat1 = extract_json_string(&body_t1, "token");
+    let pat1_num = extract_json_u64(&body_t1, "number");
+
+    let (st_t2, body_t2) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-b.git/api/v1/account/tokens",
+        Some(&ses_active),
+        Some(r#"{"scopes":["read","receive","issues-read","issues-write"],"label":"pat-2"}"#),
+    );
+    assert_eq!(st_t2, 201, "{body_t2}");
+    let pat2 = extract_json_string(&body_t2, "token");
+
+    // Self-service escalation to protection-write is refused with scope_not_granted.
+    let (st_esc, body_esc) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-a.git/api/v1/account/tokens",
+        Some(&ses_active),
+        Some(r#"{"scopes":["protection-write"],"label":"escalate"}"#),
+    );
+    assert_eq!(st_esc, 403, "{body_esc}");
+    assert!(body_esc.contains("scope_not_granted"), "{body_esc}");
+
+    // Token listing on repo-b shows both PATs without leaking secrets.
+    let (st_list, body_list) = http_call(
+        addr,
+        "GET",
+        "/acme/repo-b.git/api/v1/account/tokens",
+        Some(&ses_active),
+        None,
+    );
+    assert_eq!(st_list, 200, "{body_list}");
+    assert!(!body_list.contains(&pat1));
+    assert!(!body_list.contains(&pat2));
+    assert!(body_list.contains("\"pat-1\"") && body_list.contains("\"pat-2\""));
+
+    // Both PATs work across EVERY route of BOTH repositories BEFORE revocation.
+    // Authenticated `/info/refs?service=git-receive-pack` responds 307 Temporary
+    // Redirect to an attempt-scoped receive URL (frankengit-g8fo), while
+    // unauthenticated / revoked tokens respond 401 before minting any nonce.
+    for repo_route in ["/acme/repo-a.git", "/acme/repo-b.git"] {
+        for (suffix, expected_status) in [
+            ("/info/refs?service=git-upload-pack", 200_u16),
+            ("/info/refs?service=git-receive-pack", 307_u16),
+            ("/api/v1/issues", 200_u16),
+        ] {
+            let (st1, b1) = http_call(
+                addr,
+                "GET",
+                &format!("{repo_route}{suffix}"),
+                Some(&pat1),
+                None,
+            );
+            assert_eq!(
+                st1, expected_status,
+                "pat1 before revoke on {repo_route}{suffix}: {b1}"
+            );
+            let (st2, b2) = http_call(
+                addr,
+                "GET",
+                &format!("{repo_route}{suffix}"),
+                Some(&pat2),
+                None,
+            );
+            assert_eq!(
+                st2, expected_status,
+                "pat2 before revoke on {repo_route}{suffix}: {b2}"
+            );
+        }
+    }
+
+    // Revoke PAT #1 via HTTP self-management route on repo-a.
+    let (st_rev, body_rev) = http_call(
+        addr,
+        "DELETE",
+        &format!("/acme/repo-a.git/api/v1/account/tokens/{pat1_num}"),
+        Some(&ses_active),
+        None,
+    );
+    assert_eq!(st_rev, 200, "{body_rev}");
+
+    // Immediately on the VERY NEXT REQUEST across EVERY route of BOTH repositories:
+    // PAT #1 is REFUSED (401), paired with PAT #2 PERMITTED!
+    for repo_route in ["/acme/repo-a.git", "/acme/repo-b.git"] {
+        for (suffix, expected_status) in [
+            ("/info/refs?service=git-upload-pack", 200_u16),
+            ("/info/refs?service=git-receive-pack", 307_u16),
+            ("/api/v1/issues", 200_u16),
+        ] {
+            let (st1, _) = http_call(
+                addr,
+                "GET",
+                &format!("{repo_route}{suffix}"),
+                Some(&pat1),
+                None,
+            );
+            assert_eq!(
+                st1, 401,
+                "revoked pat1 must be refused on {repo_route}{suffix}"
+            );
+            let (st2, b2) = http_call(
+                addr,
+                "GET",
+                &format!("{repo_route}{suffix}"),
+                Some(&pat2),
+                None,
+            );
+            assert_eq!(
+                st2, expected_status,
+                "active pat2 twin must succeed on {repo_route}{suffix}: {b2}"
+            );
+        }
+    }
+
+    // 3. Self-service HTTP SSH key management + duplicate refusal + live SSH revocation on BOTH repos!
+    let key1 = test_pubkey(0x11);
+    let key2 = test_pubkey(0x22);
+    let (st_k1, body_k1) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-a.git/api/v1/account/ssh-keys",
+        Some(&ses_active),
+        Some(&format!(
+            "{{\"public_key\":\"{}\",\"label\":\"alice-key-1\"}}",
+            hex_32(&key1)
+        )),
+    );
+    assert_eq!(st_k1, 201, "{body_k1}");
+    let key1_id = extract_json_u64(&body_k1, "key_id");
+
+    // Duplicate SSH key is refused with 409 Conflict / duplicate_ssh_key.
+    let (st_dup, body_dup) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-b.git/api/v1/account/ssh-keys",
+        Some(&ses_active),
+        Some(&format!(
+            "{{\"public_key\":\"{}\",\"label\":\"dup\"}}",
+            hex_32(&key1)
+        )),
+    );
+    assert_eq!(st_dup, 409, "{body_dup}");
+    assert!(body_dup.contains("duplicate_ssh_key"), "{body_dup}");
+
+    let (st_k2, body_k2) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-b.git/api/v1/account/ssh-keys",
+        Some(&ses_active),
+        Some(&format!(
+            "{{\"public_key\":\"{}\",\"label\":\"alice-key-2\"}}",
+            hex_32(&key2)
+        )),
+    );
+    assert_eq!(st_k2, 201, "{body_k2}");
+
+    let ssh_auth_a = CanonicalDeployKeyAuthorizer::new(
+        NodeConfig::new(repo_a_dir.clone(), TENANT, REPO_A),
+        REPO_A,
+        REPO_A,
+        None,
+    )
+    .with_identity_authority(id_cfg.clone());
+    let ssh_auth_b = CanonicalDeployKeyAuthorizer::new(
+        NodeConfig::new(repo_b_dir.clone(), TENANT, REPO_B),
+        REPO_B,
+        REPO_B,
+        None,
+    )
+    .with_identity_authority(id_cfg.clone());
+
+    // Both SSH keys authorized on BOTH repositories; Bob's key refused on both!
+    for (auth, repo) in [(&ssh_auth_a, REPO_A), (&ssh_auth_b, REPO_B)] {
+        for svc in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+            assert_eq!(auth.authorize_command(&key1, repo, svc).unwrap(), ALICE);
+            assert_eq!(auth.authorize_command(&key2, repo, svc).unwrap(), ALICE);
+            assert_eq!(
+                auth.authorize_command(&bob_key, repo, svc),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+            );
+        }
+    }
+
+    // Remove SSH key #1 via HTTP self-management route.
+    let (st_rm, body_rm) = http_call(
+        addr,
+        "DELETE",
+        &format!("/acme/repo-a.git/api/v1/account/ssh-keys/{key1_id}"),
+        Some(&ses_active),
+        None,
+    );
+    assert_eq!(st_rm, 200, "{body_rm}");
+
+    // On the VERY NEXT SSH command on BOTH repo_a and repo_b:
+    // removed key #1 is REFUSED (`Revoked`), paired with key #2 PERMITTED!
+    for (auth, repo) in [(&ssh_auth_a, REPO_A), (&ssh_auth_b, REPO_B)] {
+        for svc in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+            assert_eq!(
+                auth.authorize_command(&key1, repo, svc),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+            );
+            assert_eq!(auth.authorize_command(&key2, repo, svc).unwrap(), ALICE);
+        }
+    }
+
+    // 4. End active session via HTTP -> immediately refused on BOTH repos!
+    let (st_end, body_end) = http_call(
+        addr,
+        "POST",
+        "/acme/repo-a.git/api/v1/account/sessions/end",
+        Some(&ses_active),
+        None,
+    );
+    assert_eq!(st_end, 200, "{body_end}");
+    for repo_route in ["/acme/repo-a.git", "/acme/repo-b.git"] {
+        let (st_after, body_after) = http_call(
+            addr,
+            "GET",
+            &format!("{repo_route}/api/v1/account/tokens"),
+            Some(&ses_active),
+            None,
+        );
+        assert_eq!(st_after, 401, "{body_after}");
+        assert!(body_after.contains("session_revoked"), "{body_after}");
+    }
+
+    // Cleanly stop server & shut down.
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+    server_handle.join().unwrap().unwrap();
+    drop(ssh_auth_a);
+    drop(ssh_auth_b);
+    id_node.shutdown().unwrap();
+}
+
+#[test]
+fn sponsored_agent_credentials_30d_bound_use_and_revocation_with_active_twin() {
+    let dir = TempDir::new("agent-creds").unwrap();
+    let node = init_serving_node(dir.path(), REPO_A);
+    let req = node.request_context();
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "create-alice"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: ALICE,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::VerifiedEmail {
+                        email: "alice@example.invalid".into(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let now = now_secs();
+    // > 30 days refused with typed AgentCredentialLifetimeExceeded.
+    let over_30d = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "agent-over-30d"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::FIRST,
+                agent_principal: AGENT_1,
+                issued_at: now,
+                expires_at: now + MAX_LIFETIME_SECONDS + 1,
+                operations: ISSUES_READ | ISSUES_WRITE,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ));
+    assert!(matches!(
+        over_30d,
+        Err(AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. })
+    ));
+
+    // Exactly 30 days accepted for BOTH cred1 and cred2 (sponsored by ALICE).
+    let cred1 = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "agent-cred-1"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::FIRST,
+                agent_principal: AGENT_1,
+                issued_at: now.saturating_sub(5),
+                expires_at: now.saturating_sub(5) + MAX_LIFETIME_SECONDS,
+                operations: ISSUES_READ | ISSUES_WRITE,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        cred1.outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let cred2 = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "agent-cred-2"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::FIRST,
+                agent_principal: AGENT_2,
+                issued_at: now.saturating_sub(5),
+                expires_at: now.saturating_sub(5) + MAX_LIFETIME_SECONDS,
+                operations: ISSUES_READ | ISSUES_WRITE,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        cred2.outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Both sponsored agent credentials authenticate live before revocation.
+    let k1 = IdempotencyKey::new(b"use-agent-1-before".to_vec()).unwrap();
+    let k2 = IdempotencyKey::new(b"use-agent-2-before".to_vec()).unwrap();
+    let r1 = node
+        .runtime()
+        .block_on(node.authenticate_agent_request_in(
+            &req,
+            cred1.raw_token.as_bytes(),
+            &k1,
+            ISSUES_READ,
+            [1; 32],
+            1024,
+            1024,
+        ))
+        .unwrap();
+    r1.check_operation(&node, ISSUES_READ).unwrap();
+    let s1 = r1.authenticated_session();
+    let auth1 = s1.authenticated_session().unwrap();
+    assert_eq!(auth1.principal_id(), AGENT_1);
+    assert!(matches!(
+        auth1.authentication(),
+        AdmissionAuthentication::AgentCredential(witness) if witness.sponsor() == ALICE
+    ));
+
+    let r2 = node
+        .runtime()
+        .block_on(node.authenticate_agent_request_in(
+            &req,
+            cred2.raw_token.as_bytes(),
+            &k2,
+            ISSUES_READ,
+            [2; 32],
+            1024,
+            1024,
+        ))
+        .unwrap();
+    r2.check_operation(&node, ISSUES_READ).unwrap();
+    let s2 = r2.authenticated_session();
+    let auth2 = s2.authenticated_session().unwrap();
+    assert_eq!(auth2.principal_id(), AGENT_2);
+    assert!(matches!(
+        auth2.authentication(),
+        AdmissionAuthentication::AgentCredential(witness) if witness.sponsor() == ALICE
+    ));
+
+    // Revoke cred1; immediately refused on next request, while cred2 remains permitted!
+    let (_, rev_out) = node
+        .runtime()
+        .block_on(node.revoke_account_agent_credential_in(
+            &req,
+            &op_session(ADMIN, "revoke-agent-1"),
+            AccountNumber::FIRST,
+            cred1.credential_id,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(rev_out.outcome, DecisionOutcome::Committed { .. }));
+
+    let k1_after = IdempotencyKey::new(b"use-agent-1-after".to_vec()).unwrap();
+    let k2_after = IdempotencyKey::new(b"use-agent-2-after".to_vec()).unwrap();
+    let refused = node.runtime().block_on(node.authenticate_agent_request_in(
+        &req,
+        cred1.raw_token.as_bytes(),
+        &k1_after,
+        ISSUES_READ,
+        [3; 32],
+        1024,
+        1024,
+    ));
+    assert!(refused.is_err(), "revoked agent credential must be refused");
+
+    let permitted = node
+        .runtime()
+        .block_on(node.authenticate_agent_request_in(
+            &req,
+            cred2.raw_token.as_bytes(),
+            &k2_after,
+            ISSUES_READ,
+            [4; 32],
+            1024,
+            1024,
+        ))
+        .unwrap();
+    permitted.check_operation(&node, ISSUES_READ).unwrap();
+    assert_eq!(
+        permitted
+            .authenticated_session()
+            .authenticated_session()
+            .unwrap()
+            .principal_id(),
+        AGENT_2
+    );
+
+    drop(req);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
+    let dir = TempDir::new("derived-regen").unwrap();
+    let node = init_serving_node(dir.path(), REPO_A);
+    let req = node.request_context();
+    let now = now_secs();
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "create-alice"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: ALICE,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "alice".into(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // Issue 3 tokens: active (#1), revoked (#2), expired (#3).
+    let active_tok = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ADMIN, "tok-active"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::FIRST,
+                explicit_number: Some(PrincipalTokenNumber::FIRST),
+                scopes: vec!["issues-read".into(), "read".into(), "receive".into()],
+                ref_scope_spec: String::new(),
+                expires_at: Some(now + 3600),
+                label: "active".into(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let revoked_tok = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ADMIN, "tok-revoked"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::FIRST,
+                explicit_number: Some(PrincipalTokenNumber::try_new(2).unwrap()),
+                scopes: vec!["read".into()],
+                ref_scope_spec: String::new(),
+                expires_at: None,
+                label: "to-revoke".into(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let _expired_tok = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ADMIN, "tok-expired"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::FIRST,
+                explicit_number: Some(PrincipalTokenNumber::try_new(3).unwrap()),
+                scopes: vec!["read".into()],
+                ref_scope_spec: String::new(),
+                expires_at: Some(now.saturating_sub(10)),
+                label: "expired".into(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let (_, rev_out) = node
+        .runtime()
+        .block_on(node.revoke_account_token_in(
+            &req,
+            &op_session(ADMIN, "tok-revoke-2"),
+            AccountNumber::FIRST,
+            revoked_tok.number,
+            None,
+            "done".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(rev_out.outcome, DecisionOutcome::Committed { .. }));
+
+    // Add 2 SSH keys: active (#1) and removed (#2).
+    let ssh_active = test_pubkey(0x31);
+    let ssh_removed = test_pubkey(0x32);
+    let acc = node
+        .runtime()
+        .block_on(node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let (_, _) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "ssh-1"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(acc.version),
+                action: AccountAction::AddSshKey {
+                    key_id: 1,
+                    public_key: ssh_active,
+                    label: "active-key".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let acc = node
+        .runtime()
+        .block_on(node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let (_, _) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "ssh-2"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(acc.version),
+                action: AccountAction::AddSshKey {
+                    key_id: 2,
+                    public_key: ssh_removed,
+                    label: "removed-key".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let acc = node
+        .runtime()
+        .block_on(node.read_account_in(&req, AccountNumber::FIRST))
+        .unwrap()
+        .unwrap();
+    let (_, _) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "ssh-2-rm"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(acc.version),
+                action: AccountAction::RemoveSshKey {
+                    key_id: 2,
+                    reason: "removed".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+
+    // Render twice and assert byte-for-byte determinism.
+    let http_1 = node
+        .runtime()
+        .block_on(node.render_http_credentials_v3_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now,
+        ))
+        .unwrap();
+    let http_2 = node
+        .runtime()
+        .block_on(node.render_http_credentials_v3_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now,
+        ))
+        .unwrap();
+    assert_eq!(http_1, http_2);
+    assert!(http_1.contains(&hex_32(&active_tok.token_sha256)));
+    assert!(!http_1.contains(&hex_32(&revoked_tok.token_sha256)));
+    assert_eq!(http_1.lines().count(), 2); // header + 1 active grant
+
+    let ssh_1 = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    let ssh_2 = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    assert_eq!(ssh_1, ssh_2);
+    assert!(ssh_1.contains(&hex_32(&ssh_active)));
+    assert!(!ssh_1.contains(&hex_32(&ssh_removed)));
+    assert_eq!(ssh_1.lines().count(), 2); // header + 1 active key
+
+    // Plant a rogue entry in both files, then regenerate atomically and validate
+    // with the real HTTP credential validator and FileDeployKeyAuthorizer!
+    let http_file = dir.path().join("http.creds");
+    let ssh_file = dir.path().join("ssh.keys");
+    let rogue_key = test_pubkey(0x99);
+    write_private_derived_file_atomic(
+        &ssh_file,
+        format!("{ssh_1}{} {} read,write all\n", hex_32(&rogue_key), BOB).as_bytes(),
+    )
+    .unwrap();
+    write_private_derived_file_atomic(&http_file, http_1.as_bytes()).unwrap();
+    write_private_derived_file_atomic(&ssh_file, ssh_1.as_bytes()).unwrap();
+
+    // Real HTTP file validator accepts regenerated v3 file.
+    node.validate_smart_http_credentials_file(&http_file)
+        .unwrap();
+
+    // Real SSH FileDeployKeyAuthorizer accepts active key and refuses removed + rogue keys!
+    let file_ssh = FileDeployKeyAuthorizer::try_new(ssh_file, REPO_A, REPO_A).unwrap();
+    assert_eq!(
+        file_ssh
+            .authorize_command(&ssh_active, REPO_A, SshGitService::ReceivePack)
+            .unwrap(),
+        ALICE
+    );
+    assert!(
+        file_ssh
+            .authorize_command(&ssh_removed, REPO_A, SshGitService::UploadPack)
+            .is_err()
+    );
+    assert!(
+        file_ssh
+            .authorize_command(&rogue_key, REPO_A, SshGitService::UploadPack)
+            .is_err()
+    );
+
+    drop(req);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn single_repo_owned_by_account_one_refuses_account_two_pat_ssh_and_derived_files() {
+    let dir = TempDir::new("single-repo-cross-account").unwrap();
+    let node = init_serving_node(dir.path(), REPO_A);
+    let req = node.request_context();
+    let now = now_secs();
+
+    // Create Account #1 (Alice) and Account #2 (Bob) on the SAME primary node.
+    for (num, principal, handle, key) in [
+        (AccountNumber::FIRST, ALICE, "alice", "iso-create-1"),
+        (
+            AccountNumber::try_new(2).unwrap(),
+            BOB,
+            "bob",
+            "iso-create-2",
+        ),
+    ] {
+        let (_, out) = node
+            .runtime()
+            .block_on(node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, key),
+                &AccountCommand {
+                    number: num,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Assign REPO_A exclusively to Account #1 (Alice).
+    let (_, own_out) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "iso-own-a"),
+            REPO_A,
+            AccountNumber::FIRST,
+            "/acme/repo-a.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+
+    // Issue a PAT and an SSH key for BOTH Alice (#1) and Bob (#2).
+    let alice_pat = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ADMIN, "iso-pat-alice"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::FIRST,
+                explicit_number: Some(PrincipalTokenNumber::try_new(1).unwrap()),
+                scopes: vec!["read".into(), "receive".into()],
+                ref_scope_spec: String::new(),
+                expires_at: None,
+                label: "alice-pat".into(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    let bob_pat = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ADMIN, "iso-pat-bob"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(2).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(2).unwrap()),
+                scopes: vec!["read".into(), "receive".into()],
+                ref_scope_spec: String::new(),
+                expires_at: None,
+                label: "bob-pat".into(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+
+    let alice_key = test_pubkey(0x51);
+    let bob_key = test_pubkey(0x52);
+    for (num, pubkey, idem) in [
+        (AccountNumber::FIRST, alice_key, "iso-ssh-alice"),
+        (AccountNumber::try_new(2).unwrap(), bob_key, "iso-ssh-bob"),
+    ] {
+        let acc = node
+            .runtime()
+            .block_on(node.read_account_in(&req, num))
+            .unwrap()
+            .unwrap();
+        let (_, out) = node
+            .runtime()
+            .block_on(node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, idem),
+                &AccountCommand {
+                    number: num,
+                    expected_version: ExpectedVersion::Exactly(acc.version),
+                    action: AccountAction::AddSshKey {
+                        key_id: 1,
+                        public_key: pubkey,
+                        label: "key".into(),
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Live PAT check on REPO_A (same as node.repository_id!):
+    // Alice's PAT is PERMITTED, Bob's PAT is REFUSED!
+    let ok_pat = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            alice_pat.raw_token.as_bytes(),
+            now,
+            REPO_A,
+        ))
+        .unwrap();
+    assert_eq!(ok_pat.principal, ALICE);
+    let denied_pat = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            bob_pat.raw_token.as_bytes(),
+            now,
+            REPO_A,
+        ));
+    assert!(matches!(
+        denied_pat,
+        Err(fgit_node::NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+
+    // Live SSH check on REPO_A: Alice's key PERMITTED, Bob's key REFUSED!
+    let ok_ssh = node
+        .runtime()
+        .block_on(node.authorize_account_ssh_key_in(
+            &req,
+            &alice_key,
+            REPO_A,
+            REPO_A,
+            SshGitService::ReceivePack,
+        ))
+        .unwrap();
+    assert_eq!(ok_ssh.principal(), ALICE);
+    let denied_ssh = node.runtime().block_on(node.authorize_account_ssh_key_in(
+        &req,
+        &bob_key,
+        REPO_A,
+        REPO_A,
+        SshGitService::UploadPack,
+    ));
+    assert_eq!(
+        denied_ssh,
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+    );
+
+    // Derived credential files rendered for REPO_A include ONLY Alice, NEVER Bob!
+    let rendered_http = node
+        .runtime()
+        .block_on(node.render_http_credentials_v3_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now,
+        ))
+        .unwrap();
+    assert!(rendered_http.contains(&hex_32(&alice_pat.token_sha256)));
+    assert!(!rendered_http.contains(&hex_32(&bob_pat.token_sha256)));
+
+    let rendered_ssh = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    assert!(rendered_ssh.contains(&hex_32(&alice_key)));
+    assert!(!rendered_ssh.contains(&hex_32(&bob_key)));
+
+    drop(req);
+    node.shutdown().unwrap();
+}

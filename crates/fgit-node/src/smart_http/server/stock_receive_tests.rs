@@ -44,6 +44,7 @@ fn profile() -> Profile {
             1,
             "Smart HTTP",
         )),
+        identity_nodes: None,
     }
 }
 

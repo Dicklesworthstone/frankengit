@@ -303,6 +303,8 @@ pub enum CliRefusal {
         /// The failed node cleanup.
         cleanup: Box<fgit_node::NodeRefusal>,
     },
+    /// Recording canonical repository ownership during `init` or `import` failed.
+    OwnerAssignment(String),
 }
 
 impl Display for CliRefusal {
@@ -441,6 +443,9 @@ impl Display for CliRefusal {
                 formatter,
                 "snapshot query failed ({inspection}) and node shutdown also failed ({cleanup})"
             ),
+            Self::OwnerAssignment(reason) => {
+                write!(formatter, "canonical repository owner assignment failed: {reason}")
+            }
         }
     }
 }
@@ -472,6 +477,7 @@ impl Error for CliRefusal {
             Self::Snapshot(error) => Some(error),
             Self::AtCleanup { inspection, .. } => Some(inspection.as_ref()),
             Self::Usage
+            | Self::OwnerAssignment(_)
             | Self::UnsupportedObjectFormat(_)
             | Self::UnsupportedRootLayout(_)
             | Self::InvalidInitialBranch(_)
@@ -636,52 +642,59 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
     let (arguments, init_layout) = extract_init_root_layout(arguments)?;
     let (arguments, initial_branch) = extract_init_initial_branch(&arguments)?;
     let initial_branch = initial_branch.as_ref();
+    let (arguments, owner_assignment) = extract_owner_assignment(&arguments)?;
     let (arguments, receive_principal) = extract_receive_principal(&arguments)?;
     let (arguments, serve_envelope) = extract_serve_envelope(&arguments)?;
     match &arguments[..] {
-        [command, storage_root, tenant, repository] if command == "init" => run_init(
+        [command, storage_root, tenant, repository] if command == "init" => run_init(InitOptions {
             storage_root,
             tenant,
             repository,
-            GitHashAlgorithm::Sha1,
-            None,
-            init_layout,
+            format: GitHashAlgorithm::Sha1,
+            creation_idempotency_key: None,
+            layout: init_layout,
             initial_branch,
-        ),
-        [command, storage_root, tenant, repository, format] if command == "init" => run_init(
-            storage_root,
-            tenant,
-            repository,
-            object_format(format)?,
-            None,
-            init_layout,
-            initial_branch,
-        ),
-        [command, storage_root, tenant, repository, flag, key]
-            if command == "init" && flag == "--creation-idempotency-key" =>
-        {
-            run_init(
+            owner_assignment: owner_assignment.as_ref(),
+        }),
+        [command, storage_root, tenant, repository, format] if command == "init" => {
+            run_init(InitOptions {
                 storage_root,
                 tenant,
                 repository,
-                GitHashAlgorithm::Sha1,
-                Some(key.as_bytes()),
-                init_layout,
+                format: object_format(format)?,
+                creation_idempotency_key: None,
+                layout: init_layout,
                 initial_branch,
-            )
+                owner_assignment: owner_assignment.as_ref(),
+            })
+        }
+        [command, storage_root, tenant, repository, flag, key]
+            if command == "init" && flag == "--creation-idempotency-key" =>
+        {
+            run_init(InitOptions {
+                storage_root,
+                tenant,
+                repository,
+                format: GitHashAlgorithm::Sha1,
+                creation_idempotency_key: Some(key.as_bytes()),
+                layout: init_layout,
+                initial_branch,
+                owner_assignment: owner_assignment.as_ref(),
+            })
         }
         [command, storage_root, tenant, repository, flag, key, format]
             if command == "init" && flag == "--creation-idempotency-key" =>
         {
-            run_init(
+            run_init(InitOptions {
                 storage_root,
                 tenant,
                 repository,
-                object_format(format)?,
-                Some(key.as_bytes()),
-                init_layout,
+                format: object_format(format)?,
+                creation_idempotency_key: Some(key.as_bytes()),
+                layout: init_layout,
                 initial_branch,
-            )
+                owner_assignment: owner_assignment.as_ref(),
+            })
         }
         [
             command,
@@ -693,15 +706,16 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             source,
         ] if command == "import" => {
             let principal = PrincipalId::from_hex(principal).map_err(CliRefusal::Principal)?;
-            run_import(
+            run_import(ImportOptions {
                 storage_root,
                 tenant,
                 repository,
                 principal,
-                idempotency_key.as_bytes(),
-                Path::new(source),
-                None,
-            )
+                idempotency_key: idempotency_key.as_bytes(),
+                source: Path::new(source),
+                resolution_input: None,
+                owner_assignment: owner_assignment.as_ref(),
+            })
         }
         [
             command,
@@ -715,18 +729,19 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
             incarnation,
         ] if command == "import" && flag == "--expected-incarnation" => {
             let principal = PrincipalId::from_hex(principal).map_err(CliRefusal::Principal)?;
-            run_import(
+            run_import(ImportOptions {
                 storage_root,
                 tenant,
                 repository,
                 principal,
-                idempotency_key.as_bytes(),
-                Path::new(source),
-                Some(parse_resolution_input(
+                idempotency_key: idempotency_key.as_bytes(),
+                source: Path::new(source),
+                resolution_input: Some(parse_resolution_input(
                     incarnation,
                     RepositoryResolutionInput::CapabilityToken,
                 )?),
-            )
+                owner_assignment: owner_assignment.as_ref(),
+            })
         }
         [command, storage_root, tenant, repository] if command == "doctor" => {
             run_doctor(storage_root, tenant, repository, None, None)
@@ -970,16 +985,239 @@ fn extract_init_initial_branch(
     Ok((retained, branch))
 }
 
-/// Creates one repository in the explicitly selected object format and layout.
-fn run_init(
-    storage_root: &str,
-    tenant: &str,
-    repository: &str,
+struct OwnerAssignmentOptions {
+    account: fgit_forge::AccountNumber,
+    actor: Option<PrincipalId>,
+    idempotency_key: Option<String>,
+    route: String,
+    identity: Option<(PathBuf, TenantId, RepositoryId, GitHashAlgorithm)>,
+}
+
+fn extract_owner_assignment(
+    arguments: &[String],
+) -> Result<(Vec<String>, Option<OwnerAssignmentOptions>), CliRefusal> {
+    if !matches!(
+        arguments.first().map(String::as_str),
+        Some("init" | "import")
+    ) {
+        return Ok((arguments.to_vec(), None));
+    }
+    let mut retained = Vec::with_capacity(arguments.len());
+    let mut account: Option<fgit_forge::AccountNumber> = None;
+    let mut actor: Option<PrincipalId> = None;
+    let mut idempotency_key: Option<String> = None;
+    let mut route: Option<String> = None;
+    let mut id_root: Option<PathBuf> = None;
+    let mut id_tenant: Option<TenantId> = None;
+    let mut id_repo: Option<RepositoryId> = None;
+    let mut id_format: Option<GitHashAlgorithm> = None;
+    let mut cursor = 0;
+    while cursor < arguments.len() {
+        let arg = arguments[cursor].as_str();
+        if cursor >= 4
+            && matches!(
+                arg,
+                "--owner-account"
+                    | "--owner-actor"
+                    | "--owner-idempotency-key"
+                    | "--owner-route"
+                    | "--identity-storage-root"
+                    | "--identity-tenant"
+                    | "--identity-repository"
+                    | "--identity-object-format"
+            )
+        {
+            let value = arguments.get(cursor + 1).ok_or(CliRefusal::Usage)?;
+            match arg {
+                "--owner-account" => {
+                    if account.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    let n = value
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(fgit_forge::AccountNumber::try_new)
+                        .ok_or_else(|| {
+                            CliRefusal::OwnerAssignment(format!(
+                                "invalid --owner-account {value:?}"
+                            ))
+                        })?;
+                    account = Some(n);
+                }
+                "--owner-actor" => {
+                    if actor.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    actor = Some(PrincipalId::from_hex(value).map_err(CliRefusal::Principal)?);
+                }
+                "--owner-idempotency-key" => {
+                    if idempotency_key.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    idempotency_key = Some(value.clone());
+                }
+                "--owner-route" => {
+                    if route.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    route = Some(value.clone());
+                }
+                "--identity-storage-root" => {
+                    if id_root.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    id_root = Some(PathBuf::from(value));
+                }
+                "--identity-tenant" => {
+                    if id_tenant.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    id_tenant = Some(TenantId::from_hex(value).map_err(CliRefusal::Tenant)?);
+                }
+                "--identity-repository" => {
+                    if id_repo.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    id_repo = Some(RepositoryId::from_hex(value).map_err(CliRefusal::Repository)?);
+                }
+                "--identity-object-format" => {
+                    if id_format.is_some() {
+                        return Err(CliRefusal::Usage);
+                    }
+                    id_format = Some(object_format(value)?);
+                }
+                _ => unreachable!(),
+            }
+            cursor += 2;
+        } else {
+            retained.push(arguments[cursor].clone());
+            cursor += 1;
+        }
+    }
+    let identity = match (id_root, id_tenant, id_repo) {
+        (Some(r), Some(t), Some(repo)) => {
+            Some((r, t, repo, id_format.unwrap_or(GitHashAlgorithm::Sha1)))
+        }
+        (None, None, None) if id_format.is_none() => None,
+        _ => {
+            return Err(CliRefusal::OwnerAssignment(
+                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
+                    .into(),
+            ));
+        }
+    };
+    let Some(account) = account else {
+        if actor.is_some() || idempotency_key.is_some() || route.is_some() || identity.is_some() {
+            return Err(CliRefusal::OwnerAssignment(
+                "--owner-actor, --owner-idempotency-key, --owner-route and --identity-* require --owner-account"
+                    .into(),
+            ));
+        }
+        return Ok((retained, None));
+    };
+    Ok((
+        retained,
+        Some(OwnerAssignmentOptions {
+            account,
+            actor,
+            idempotency_key,
+            route: route.unwrap_or_default(),
+            identity,
+        }),
+    ))
+}
+
+fn record_repository_owner(
+    default_storage_root: &str,
+    default_tenant: TenantId,
+    target_repository: RepositoryId,
+    default_format: GitHashAlgorithm,
+    default_actor: Option<PrincipalId>,
+    default_idempotency_key: Option<&[u8]>,
+    owner: &OwnerAssignmentOptions,
+) -> Result<(), CliRefusal> {
+    let actor = owner.actor.or(default_actor).ok_or_else(|| {
+        CliRefusal::OwnerAssignment("--owner-actor is required with --owner-account on init".into())
+    })?;
+    let idem_bytes: Vec<u8> = match (&owner.idempotency_key, default_idempotency_key) {
+        (Some(explicit), _) => explicit.as_bytes().to_vec(),
+        (None, Some(default_key)) => {
+            let mut key = default_key.to_vec();
+            key.extend_from_slice(b"-owner");
+            key
+        }
+        (None, None) => {
+            return Err(CliRefusal::OwnerAssignment(
+                "--owner-idempotency-key is required with --owner-account on init".into(),
+            ));
+        }
+    };
+    let idem = fgit_authority::IdempotencyKey::new(idem_bytes)
+        .map_err(|_| CliRefusal::OwnerAssignment("invalid --owner-idempotency-key".into()))?;
+    let session = fgit_node::LoopbackReceiveSession::authenticated(actor, idem);
+    let config = match &owner.identity {
+        Some((root, tenant, repo, fmt)) => {
+            NodeConfig::new(root.clone(), *tenant, *repo).with_object_format(*fmt)
+        }
+        None => NodeConfig::new(
+            PathBuf::from(default_storage_root),
+            default_tenant,
+            target_repository,
+        )
+        .with_object_format(default_format),
+    };
+    let mut node =
+        OneNode::open_existing(config).map_err(|e| CliRefusal::OwnerAssignment(e.to_string()))?;
+    node.bring_into_service_at_current_head()
+        .map_err(|e| CliRefusal::OwnerAssignment(e.to_string()))?;
+    let request = command_request_context(&node);
+    let res = node.runtime().block_on(node.assign_repository_owner_in(
+        &request,
+        &session,
+        target_repository,
+        owner.account,
+        owner.route.clone(),
+        fgit_admission::AdmissionLimits::default(),
+    ));
+    drop(request);
+    let cleanup = node.shutdown();
+    match (res, cleanup) {
+        (Ok((_, terminal)), Ok(())) => match terminal.outcome {
+            DecisionOutcome::Committed { .. } => Ok(()),
+            DecisionOutcome::Refused { code, .. } => Err(CliRefusal::OwnerAssignment(format!(
+                "owner assignment refused: {code:?}"
+            ))),
+        },
+        (Err(refusal), _) => Err(CliRefusal::OwnerAssignment(refusal.to_string())),
+        (Ok(_), Err(err)) => Err(CliRefusal::OwnerAssignment(err.to_string())),
+    }
+}
+
+struct InitOptions<'a> {
+    storage_root: &'a str,
+    tenant: &'a str,
+    repository: &'a str,
     format: GitHashAlgorithm,
-    creation_idempotency_key: Option<&[u8]>,
+    creation_idempotency_key: Option<&'a [u8]>,
     layout: fgit_types::RootLayoutVersion,
-    initial_branch: Option<&fgit_types::RefName>,
-) -> Result<CliOutcome, CliRefusal> {
+    initial_branch: Option<&'a fgit_types::RefName>,
+    owner_assignment: Option<&'a OwnerAssignmentOptions>,
+}
+
+/// Creates one repository in the explicitly selected object format and layout.
+fn run_init(options: InitOptions<'_>) -> Result<CliOutcome, CliRefusal> {
+    let InitOptions {
+        storage_root,
+        tenant,
+        repository,
+        format,
+        creation_idempotency_key,
+        layout,
+        initial_branch,
+        owner_assignment,
+    } = options;
+    let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
+    let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
     let configuration =
         node_config(storage_root, tenant, repository, Some(format), None)?.with_root_layout(layout);
     let configuration = match initial_branch {
@@ -992,6 +1230,17 @@ fn run_init(
     };
     let (node, initialization) = OneNode::init(configuration).map_err(CliRefusal::Node)?;
     node.shutdown().map_err(CliRefusal::Node)?;
+    if let Some(owner) = owner_assignment {
+        record_repository_owner(
+            storage_root,
+            tenant_id,
+            repository_id,
+            format,
+            None,
+            None,
+            owner,
+        )?;
+    }
     Ok(CliOutcome::Initialized(initialization))
 }
 
@@ -1402,23 +1651,32 @@ fn extract_serve_envelope(
     Ok((retained, envelope))
 }
 
-fn run_import(
-    storage_root: &str,
-    tenant: &str,
-    repository: &str,
+struct ImportOptions<'a> {
+    storage_root: &'a str,
+    tenant: &'a str,
+    repository: &'a str,
     principal: PrincipalId,
-    idempotency_key: &[u8],
-    source: &Path,
+    idempotency_key: &'a [u8],
+    source: &'a Path,
     resolution_input: Option<RepositoryResolutionInput>,
-) -> Result<CliOutcome, CliRefusal> {
-    let mut node = OneNode::open_existing(node_config(
+    owner_assignment: Option<&'a OwnerAssignmentOptions>,
+}
+
+fn run_import(options: ImportOptions<'_>) -> Result<CliOutcome, CliRefusal> {
+    let ImportOptions {
         storage_root,
         tenant,
         repository,
-        None,
+        principal,
+        idempotency_key,
+        source,
         resolution_input,
-    )?)
-    .map_err(CliRefusal::Node)?;
+        owner_assignment,
+    } = options;
+    let tenant_id = TenantId::from_hex(tenant).map_err(CliRefusal::Tenant)?;
+    let repository_id = RepositoryId::from_hex(repository).map_err(CliRefusal::Repository)?;
+    let cfg = node_config(storage_root, tenant, repository, None, resolution_input)?;
+    let mut node = OneNode::open_existing(cfg).map_err(CliRefusal::Node)?;
     // BRING THIS CELL INTO SERVICE, EXPLICITLY. `frankengit-fg036b`,
     // `GoldLotus`'s option (A) ruling: the cell lifecycle is operator-driven, so
     // `open_existing` leaves the cell in `CellState::Bootstrapping` and the
@@ -1450,6 +1708,7 @@ fn run_import(
             (fgit_node::BringIntoServiceRefusal::Node(node_err), _) => CliRefusal::Node(node_err),
         });
     }
+    let node_format = node.object_format();
     let node = node;
     let request = node.import_request_context(None);
     let imported = node
@@ -1471,6 +1730,17 @@ fn run_import(
             }) {
                 Err(CliRefusal::ImportRefused(code))
             } else {
+                if let Some(owner) = owner_assignment {
+                    record_repository_owner(
+                        storage_root,
+                        tenant_id,
+                        repository_id,
+                        node_format,
+                        Some(principal),
+                        Some(idempotency_key),
+                        owner,
+                    )?;
+                }
                 Ok(CliOutcome::Imported {
                     command_count: admission.commands.len(),
                 })

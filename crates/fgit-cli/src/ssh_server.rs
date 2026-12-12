@@ -64,9 +64,10 @@ impl SshAuthorizerConfig {
         service: fgit_ssh::command::SshGitService,
     ) -> Result<PrincipalId, fgit_ssh::AuthRefusal> {
         match self {
-            Self::Static(auth) | Self::Canonical { fallback: Some(auth) } => {
-                auth.authorize_command(authenticated_key, repository_id, service)
-            }
+            Self::Static(auth)
+            | Self::Canonical {
+                fallback: Some(auth),
+            } => auth.authorize_command(authenticated_key, repository_id, service),
             Self::Canonical { fallback: None } => Err(fgit_ssh::AuthRefusal::DeployKey(
                 fgit_identity::deploy_key::DeployKeyRefusal::NoBindingForKey,
             )),
@@ -193,6 +194,10 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
                     | "--scopes"
                     | "--deploy-keys-file"
                     | "--expected-incarnation"
+                    | "--identity-storage-root"
+                    | "--identity-tenant"
+                    | "--identity-repository"
+                    | "--identity-object-format"
                     | "--max-sessions"
                     | "--max-in-flight"
                     | "--stop-file"
@@ -320,6 +325,44 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             configuration.with_resolution_input(RepositoryResolutionInput::TransportTarget(
                 RepositoryIncarnationId::from_hex(value).map_err(|e| e.to_string())?,
             ));
+    }
+    match (
+        flags.get("--identity-storage-root"),
+        flags.get("--identity-tenant"),
+        flags.get("--identity-repository"),
+    ) {
+        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
+            let id_tenant = TenantId::from_hex(id_tenant)
+                .map_err(|_| "invalid --identity-tenant".to_owned())?;
+            let id_repo = RepositoryId::from_hex(id_repo)
+                .map_err(|_| "invalid --identity-repository".to_owned())?;
+            let id_format = match flags.get("--identity-object-format").copied() {
+                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
+                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
+                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+            };
+            configuration =
+                configuration.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
+                    PathBuf::from(*id_root),
+                    id_tenant,
+                    id_repo,
+                    id_format,
+                ));
+        }
+        (None, None, None) => {
+            if flags.contains_key("--identity-object-format") {
+                return Err(
+                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
+                        .into(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
+                    .into(),
+            );
+        }
     }
     let configuration =
         crate::guarded_git_server::apply_session_and_envelope_flags(configuration, &flags)?;

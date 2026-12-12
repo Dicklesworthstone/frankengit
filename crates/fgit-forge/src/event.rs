@@ -14,6 +14,7 @@ use crate::aggregate::{
     IssueNumber, OrganisationNumber, PullRequestNumber, QueueNumber, TeamNumber,
 };
 
+pub mod account;
 pub mod admission;
 pub mod agent_credential;
 pub mod attachment;
@@ -32,6 +33,7 @@ pub mod pull_request_comment;
 pub mod pull_request_labels;
 pub mod queue;
 pub mod release;
+pub mod repository_ownership;
 pub mod review;
 pub mod team;
 pub mod workflow_check;
@@ -80,6 +82,8 @@ const KIND_NATIVE_PRINCIPAL_TOKEN_CHANGED: u32 = 37;
 const KIND_NATIVE_DEPLOY_KEY_CHANGED: u32 = 38;
 const KIND_NATIVE_ORGANISATION_CHANGED: u32 = 39;
 const KIND_NATIVE_TEAM_CHANGED: u32 = 40;
+const KIND_NATIVE_ACCOUNT_CHANGED: u32 = 41;
+const KIND_NATIVE_REPOSITORY_OWNERSHIP_CHANGED: u32 = 42;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -210,6 +214,10 @@ pub enum ForgeEventPayload {
     OrganisationChangedNative(organisation::NativeOrganisationEvent),
     /// Canonical team lifecycle and membership updates, required wire kind 40.
     TeamChangedNative(team::NativeTeamEvent),
+    /// Canonical account lifecycle (identity, sessions, SSH keys), required wire kind 41.
+    AccountChangedNative(account::NativeAccountEvent),
+    /// Canonical immutable repository-to-account ownership assignment, required wire kind 42.
+    RepositoryOwnershipChangedNative(repository_ownership::NativeRepositoryOwnershipEvent),
     /// Independent discussion lifecycle and conversation, required wire kind 24.
     DiscussionChangedNative(discussion::NativeDiscussionEvent),
     NotificationPreferenceChangedNative(notification::NativeNotificationEvent),
@@ -253,6 +261,8 @@ impl ForgeEventPayload {
             Self::DeployKeyChangedNative(_) => KIND_NATIVE_DEPLOY_KEY_CHANGED,
             Self::OrganisationChangedNative(_) => KIND_NATIVE_ORGANISATION_CHANGED,
             Self::TeamChangedNative(_) => KIND_NATIVE_TEAM_CHANGED,
+            Self::AccountChangedNative(_) => KIND_NATIVE_ACCOUNT_CHANGED,
+            Self::RepositoryOwnershipChangedNative(_) => KIND_NATIVE_REPOSITORY_OWNERSHIP_CHANGED,
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -382,6 +392,16 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_DEPLOY_KEY);
             out.write_scalar(number.get());
+        }
+        AggregateId::Account(number) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_ACCOUNT);
+            out.write_scalar(number.get());
+        }
+        AggregateId::RepositoryOwnership(repo_id) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_REPOSITORY_OWNERSHIP);
+            out.write_opaque_id(repo_id.as_bytes());
         }
         AggregateId::PullRequestConversation(number) => {
             out.write_scalar(0_u64);
@@ -518,6 +538,15 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
             "aggregate.deploy_key",
             input.read_scalar::<u64>("aggregate.deploy_key")?,
         )?)),
+        crate::aggregate::AGGREGATE_KIND_ACCOUNT => Ok(AggregateId::Account(counter(
+            "aggregate.account",
+            input.read_scalar::<u64>("aggregate.account")?,
+        )?)),
+        crate::aggregate::AGGREGATE_KIND_REPOSITORY_OWNERSHIP => Ok(
+            AggregateId::RepositoryOwnership(fgit_types::RepositoryId::from_bytes(
+                input.read_opaque_id("aggregate.repository_ownership")?,
+            )),
+        ),
         crate::aggregate::AGGREGATE_KIND_PULL_REQUEST_CONVERSATION => {
             Ok(AggregateId::PullRequestConversation(counter(
                 "aggregate.conversation",
@@ -643,6 +672,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
     deploy_key::validate_event(event)?;
     organisation::validate_event(event)?;
     team::validate_event(event)?;
+    account::validate_event_shape(event)?;
+    repository_ownership::validate_event_shape(event)?;
     notification::validate_event(event)?;
     validate_issue(event)?;
     validate_queue(event)?;
@@ -707,6 +738,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         ForgeEventPayload::DeployKeyChangedNative(change) => change.write(out)?,
         ForgeEventPayload::OrganisationChangedNative(change) => change.write(out)?,
         ForgeEventPayload::TeamChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::AccountChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::RepositoryOwnershipChangedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -803,6 +836,14 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_NATIVE_TEAM_CHANGED => {
             ForgeEventPayload::TeamChangedNative(team::NativeTeamEvent::read(input)?)
         }
+        KIND_NATIVE_ACCOUNT_CHANGED => {
+            ForgeEventPayload::AccountChangedNative(account::NativeAccountEvent::read(input)?)
+        }
+        KIND_NATIVE_REPOSITORY_OWNERSHIP_CHANGED => {
+            ForgeEventPayload::RepositoryOwnershipChangedNative(
+                repository_ownership::NativeRepositoryOwnershipEvent::read(input)?,
+            )
+        }
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(
                 notification::NativeNotificationEvent::read(input)?,
@@ -897,6 +938,8 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
     deploy_key::validate_event(&event)?;
     organisation::validate_event(&event)?;
     team::validate_event(&event)?;
+    account::validate_event_shape(&event)?;
+    repository_ownership::validate_event_shape(&event)?;
     notification::validate_event(&event)?;
     validate_queue(&event)?;
     workflow_check::validate_event(&event)?;
@@ -985,6 +1028,11 @@ impl Counter for crate::aggregate::PrincipalTokenNumber {
     }
 }
 impl Counter for crate::aggregate::DeployKeyNumber {
+    fn build(value: u64) -> Option<Self> {
+        Self::try_new(value)
+    }
+}
+impl Counter for crate::aggregate::AccountNumber {
     fn build(value: u64) -> Option<Self> {
         Self::try_new(value)
     }

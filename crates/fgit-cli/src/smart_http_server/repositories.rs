@@ -9,17 +9,15 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fgit_cli::http_catalog::{
-    HttpCatalogRecord as Record, MAX_HTTP_CATALOG_BYTES as MAX_TABLE_BYTES, parse_http_catalog,
-    validate_absolute_catalog_path as absolute_path,
-};
 #[cfg(test)]
 use fgit_cli::http_catalog::{
     HTTP_CATALOG_HEADER as HEADER, MAX_HTTP_CATALOG_LINE_BYTES as MAX_LINE_BYTES,
     parse_catalog_services as services,
 };
-#[cfg(test)]
-use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_cli::http_catalog::{
+    HttpCatalogRecord as Record, MAX_HTTP_CATALOG_BYTES as MAX_TABLE_BYTES, parse_http_catalog,
+    validate_absolute_catalog_path as absolute_path,
+};
 use fgit_node::smart_http::server::{
     CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute, HttpRepositoryServices,
     MAX_HTTP_REPOSITORY_ROUTES,
@@ -28,6 +26,8 @@ use fgit_node::{
     GitDaemonReceiveProcessingTimeout, GitDaemonServerLimits, GitDaemonServerReceipt,
     GitDaemonSessionTimeout, HttpTrustedOrigin, NodeConfig, OneNode,
 };
+#[cfg(test)]
+use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
 
 pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy-address>
   --trusted-local --repositories-file <absolute-private-file>
@@ -172,6 +172,10 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     | "--metrics-address"
                     | "--import-receipts-dir"
                     | "--backup-receipt-file"
+                    | "--identity-storage-root"
+                    | "--identity-tenant"
+                    | "--identity-repository"
+                    | "--identity-object-format"
                     | "--stop-file"
                     | "--reload-file"
             )
@@ -422,6 +426,43 @@ fn configuration(
     }
     if let Some(metrics_cfg) = crate::guarded_git_server::parse_http_metrics_config(flags)? {
         config = config.with_http_metrics(metrics_cfg);
+    }
+    match (
+        flags.get("--identity-storage-root"),
+        flags.get("--identity-tenant"),
+        flags.get("--identity-repository"),
+    ) {
+        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
+            let id_tenant = fgit_types::TenantId::from_hex(id_tenant)
+                .map_err(|_| "invalid --identity-tenant".to_owned())?;
+            let id_repo = fgit_types::RepositoryId::from_hex(id_repo)
+                .map_err(|_| "invalid --identity-repository".to_owned())?;
+            let id_format = match flags.get("--identity-object-format").copied() {
+                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
+                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
+                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+            };
+            config = config.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
+                PathBuf::from(*id_root),
+                id_tenant,
+                id_repo,
+                id_format,
+            ));
+        }
+        (None, None, None) => {
+            if flags.contains_key("--identity-object-format") {
+                return Err(
+                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
+                        .into(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
+                    .into(),
+            );
+        }
     }
     Ok(config)
 }

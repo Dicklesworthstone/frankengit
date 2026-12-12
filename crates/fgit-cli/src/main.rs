@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod account_commands;
 mod agent_credentials;
 mod artifact_command;
 mod bisect_command;
@@ -86,9 +87,7 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     if arguments
         .first()
         .is_some_and(|argument| argument == "release")
-        && arguments
-            .get(1)
-            .is_some_and(|sub| sub == "rc-manifest")
+        && arguments.get(1).is_some_and(|sub| sub == "rc-manifest")
     {
         return match fgit_cli::release_rc_commands::run_release(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
@@ -146,6 +145,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             eprintln!("LFS custody portability requires the Unix artifact storage profile");
             return ExitCode::from(2);
         }
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "account")
+    {
+        return match account_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"account_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
     }
     if arguments
         .first()

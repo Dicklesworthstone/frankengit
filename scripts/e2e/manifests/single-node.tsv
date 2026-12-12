@@ -22,6 +22,7 @@
 #   proof_class        what a pass establishes, in claim-lattice terms
 #   expected_terminal  the terminal status a pass must carry
 suites-account_security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/account_security/account_security_corpus.sh	linux	required	security	pass
+suites-account_security-accounts	frankengit-epic-zy8q.26	single-node	scripts/e2e/suites/account_security/accounts.sh	linux	optional	security	pass
 suites-account_security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	scripts/e2e/suites/account_security/auth_recovery_races.sh	linux	required	security	pass
 suites-adr-adr0010_reconciliation	frankengit-root-doctrine-x2mv.4.84	g0	scripts/e2e/suites/adr/adr0010_reconciliation.sh	any	required	mechanism	pass
 suites-adr-adr_contracts	frankengit-fg061-adr-sweep-hx4o	single-node	scripts/e2e/suites/adr/adr_contracts.sh	linux	optional	mechanism	pass

@@ -556,6 +556,10 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--trusted-proxy-profile"
                     | "--plane-keys-file"
                     | "--plane-staging-root"
+                    | "--identity-storage-root"
+                    | "--identity-tenant"
+                    | "--identity-repository"
+                    | "--identity-object-format"
                     | "--max-asset-bytes"
                     | "--entitlement-file"
                     | "--metrics-address"
@@ -713,11 +717,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         }
         CredentialInput::Reloadable(PathBuf::from(*path))
     } else {
-        let token_file = PathBuf::from(
-            *flags
-                .get("--token-file")
-                .ok_or("supply --canonical-credentials, --credentials-file, or --token-file with --principal")?,
-        );
+        let token_file = PathBuf::from(*flags.get("--token-file").ok_or(
+            "supply --canonical-credentials, --credentials-file, or --token-file with --principal",
+        )?);
         let principal = PrincipalId::from_hex(
             flags
                 .get("--principal")
@@ -980,6 +982,43 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             return Err("--plane-staging-root requires --plane-keys-file".into());
         }
         (None, None) => {}
+    }
+    match (
+        flags.get("--identity-storage-root"),
+        flags.get("--identity-tenant"),
+        flags.get("--identity-repository"),
+    ) {
+        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
+            let id_tenant = TenantId::from_hex(id_tenant)
+                .map_err(|_| "invalid --identity-tenant".to_owned())?;
+            let id_repo = RepositoryId::from_hex(id_repo)
+                .map_err(|_| "invalid --identity-repository".to_owned())?;
+            let id_format = match flags.get("--identity-object-format").copied() {
+                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
+                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
+                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+            };
+            config = config.with_identity_authority(fgit_node::IdentityAuthorityConfig::new(
+                PathBuf::from(*id_root),
+                id_tenant,
+                id_repo,
+                id_format,
+            ));
+        }
+        (None, None, None) => {
+            if flags.contains_key("--identity-object-format") {
+                return Err(
+                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
+                        .into(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
+                    .into(),
+            );
+        }
     }
     if let Some(raw_max) = flags.get("--max-asset-bytes") {
         let parsed = raw_max
@@ -1311,8 +1350,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     options.allow_source,
                     &should_stop,
                 ),
-                CredentialInput::CanonicalOnly => {
-                    node.serve_repository_http_with_canonical_credentials_until_stopped(
+                CredentialInput::CanonicalOnly => node
+                    .serve_repository_http_with_canonical_credentials_until_stopped(
                         &listener,
                         options.limits.max_in_flight(),
                         options.allow_receive,
@@ -1321,8 +1360,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                         options.allow_pulls,
                         options.allow_source,
                         &should_stop,
-                    )
-                }
+                    ),
                 CredentialInput::HeaderOnly => {
                     return Err("header-only operation cannot serve".into());
                 }

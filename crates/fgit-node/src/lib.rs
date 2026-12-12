@@ -16,13 +16,20 @@
 
 extern crate self as fgit_node;
 
+pub mod account_records;
 mod admission_authentication;
 pub mod agent_credentials;
 pub mod agent_journal;
 pub mod agent_publication;
 pub mod atp_transfer;
 pub mod bounded_file;
-pub mod identity_records;
+pub use account_records::{
+    AccountOperationRefusal, AuthenticatedAccountSession, CreateAccountAgentCredentialRequest,
+    CreateAccountTokenRequest, IdentityAuthorityConfig, IssuedAccountAgentCredential,
+    IssuedAccountToken, generate_account_session_token, valid_account_session_token,
+    validate_agent_credential_lifetime, write_private_derived_file_atomic,
+};
+mod identity_records;
 pub use identity_records::{
     AuthenticatedCanonicalToken, HeadDecisionEvidenceEntry, generate_principal_token,
     valid_principal_token,
@@ -8844,6 +8851,9 @@ pub struct NodeConfig {
     /// Optional operator-owned signed plane channel configuration for inbound
     /// loopback-only typed intents and staged files (`frankengit-epic-zy8q.25`).
     plane_channel: Option<PlaneChannelConfig>,
+    /// Optional shared canonical identity/account authority store used by
+    /// single- or multi-repository HTTP/SSH listeners (`frankengit-epic-zy8q.26`).
+    identity_authority: Option<IdentityAuthorityConfig>,
     /// Active per-asset and per-attachment payload byte ceiling in forge custody
     /// (`frankengit-epic-zy8q.32`). Defaults to 64 MiB; hard maximum 512 MiB.
     forge_custody_max_bytes: u64,
@@ -8963,6 +8973,7 @@ impl NodeConfig {
             http_trusted_origin: None,
             http_trusted_proxy: None,
             plane_channel: None,
+            identity_authority: None,
             forge_custody_max_bytes: releases_attachments::DEFAULT_MAX_CUSTODY_BYTES,
             http_protection_admin: false,
             http_default_branch_admin: false,
@@ -9236,6 +9247,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn plane_channel(&self) -> Option<&PlaneChannelConfig> {
         self.plane_channel.as_ref()
+    }
+
+    /// Configures a shared canonical identity/account authority store
+    /// (`frankengit-epic-zy8q.26`).
+    #[must_use]
+    pub fn with_identity_authority(mut self, config: IdentityAuthorityConfig) -> Self {
+        self.identity_authority = Some(config);
+        self
+    }
+
+    /// Returns the configured canonical identity/account authority store, if any.
+    #[must_use]
+    pub const fn identity_authority(&self) -> Option<&IdentityAuthorityConfig> {
+        self.identity_authority.as_ref()
     }
 
     /// Configures the per-asset and per-attachment byte ceiling for native release

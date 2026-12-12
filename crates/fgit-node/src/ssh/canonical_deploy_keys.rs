@@ -1,10 +1,16 @@
-//! Live canonical deploy-key authorization for SSH repositories.
+//! Live canonical account SSH key and deploy-key authorization for SSH
+//! repositories (`frankengit-root-doctrine-x2mv.4.13`, `frankengit-epic-zy8q.26`).
 //!
 //! Unlike `StaticDeployKeyAuthorizer`, every SSH Git command authenticates the
-//! current persisted `RepositoryAuthorityHead` and reads canonical deploy-key
-//! records via `OneNode::authorize_canonical_deploy_key_in`. No key table is
-//! cached across commands: revoking or rotating a deploy key takes effect on
-//! the very next SSH command.
+//! current persisted `RepositoryAuthorityHead` and checks canonical account SSH
+//! keys (against the optional shared identity authority store or the repository
+//! itself) followed by canonical deploy-key records. No key table is cached
+//! across commands: removing an account SSH key or revoking/rotating a deploy
+//! key takes effect on the very next SSH command.
+//!
+//! An explicitly removed account SSH key or revoked canonical deploy key ALWAYS
+//! fails closed with `DeployKeyRefusal::Revoked` and never falls back to a
+//! file-based key table.
 
 use std::sync::Arc;
 
@@ -14,24 +20,23 @@ use fgit_ssh::{AuthRefusal, SshCommandAuthorizer, SshCommandGrant};
 use fgit_types::{PrincipalId, RepositoryId};
 
 use crate::node_lanes::NodeLanes;
-use crate::{NodeConfig, OneNode};
+use crate::{IdentityAuthorityConfig, NodeConfig, OneNode};
 
-/// Authorizes SSH Git commands against canonical `DeployKey` records stored in
-/// the repository's authenticated authority state, with an optional fallback
-/// authorizer (for combined canonical + file-table deployments).
-///
-/// An explicitly revoked canonical deploy key ALWAYS fails closed with
-/// `DeployKeyRefusal::Revoked` and never falls back to a file table.
+/// Authorizes SSH Git commands against canonical `Account` SSH keys and
+/// canonical `DeployKey` records stored in authenticated authority state, with
+/// an optional fallback authorizer (for combined canonical + file-table
+/// deployments).
 pub struct CanonicalDeployKeyAuthorizer {
     lanes: NodeLanes,
+    identity_lanes: Option<NodeLanes>,
     repository_id: RepositoryId,
     route_repository_id: RepositoryId,
     fallback: Option<Arc<dyn SshCommandAuthorizer>>,
 }
 
 impl CanonicalDeployKeyAuthorizer {
-    /// Constructs a live canonical deploy-key authorizer bound to the given
-    /// repository configuration and exact route alias.
+    /// Constructs a live canonical authorizer bound to the given repository
+    /// configuration and exact route alias.
     #[must_use]
     pub fn new(
         configuration: NodeConfig,
@@ -39,19 +44,24 @@ impl CanonicalDeployKeyAuthorizer {
         route_repository_id: RepositoryId,
         fallback: Option<Arc<dyn SshCommandAuthorizer>>,
     ) -> Self {
+        let identity_lanes = configuration
+            .identity_authority()
+            .map(|id_cfg| NodeLanes::new(id_cfg.to_node_config(), 2, "SSH-CanonicalIdentity"));
         Self {
             lanes: NodeLanes::new(configuration, 2, "SSH-CanonicalAuth"),
+            identity_lanes,
             repository_id,
             route_repository_id,
             fallback,
         }
     }
 
-    /// Constructs a live canonical deploy-key authorizer for `node`'s current
-    /// incarnation and route alias (`{repository_id}.git`).
+    /// Constructs a live canonical authorizer for `node`'s current incarnation
+    /// and route alias (`{repository_id}.git`).
     #[must_use]
     pub fn for_node(node: &OneNode, fallback: Option<Arc<dyn SshCommandAuthorizer>>) -> Self {
-        let route_digest = fgit_crypto::sha256_digest(format!("{}.git", node.repository_id).as_bytes());
+        let route_digest =
+            fgit_crypto::sha256_digest(format!("{}.git", node.repository_id).as_bytes());
         let mut route_bytes = [0_u8; 16];
         route_bytes.copy_from_slice(&route_digest[..16]);
         let route_repository_id = RepositoryId::from_bytes(route_bytes);
@@ -66,12 +76,94 @@ impl CanonicalDeployKeyAuthorizer {
             fallback,
         )
     }
+
+    /// Attach a shared canonical identity/account authority store
+    /// (`frankengit-epic-zy8q.26`) so removing an account SSH key takes effect
+    /// immediately across every repository owned by that account.
+    #[must_use]
+    pub fn with_identity_authority(mut self, identity: IdentityAuthorityConfig) -> Self {
+        self.identity_lanes = Some(NodeLanes::new(
+            identity.to_node_config(),
+            2,
+            "SSH-CanonicalIdentity",
+        ));
+        self
+    }
+
+    fn check_account_keys(
+        &self,
+        authenticated_key: &[u8; 32],
+        repository_id: RepositoryId,
+        service: SshGitService,
+    ) -> Result<SshCommandGrant, AuthRefusal> {
+        let lanes = self.identity_lanes.as_ref().unwrap_or(&self.lanes);
+        let node = lanes
+            .lease()
+            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+        let request = node.request_context();
+        let outcome = node.runtime().block_on(node.authorize_account_ssh_key_in(
+            &request,
+            authenticated_key,
+            self.repository_id,
+            repository_id,
+            service,
+        ));
+        drop(request);
+        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
+            lanes.restore(node)
+        } else {
+            node.shutdown()
+        };
+        if let Err(error) = cleanup {
+            eprintln!("SSH canonical identity authorizer cleanup failed: {error}");
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        outcome
+    }
+
+    fn check_deploy_keys(
+        &self,
+        authenticated_key: &[u8; 32],
+        repository_id: RepositoryId,
+        service: SshGitService,
+    ) -> Result<SshCommandGrant, AuthRefusal> {
+        let node = self
+            .lanes
+            .lease()
+            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+        let request = node.request_context();
+        let outcome = node
+            .runtime()
+            .block_on(node.authorize_canonical_deploy_key_in(
+                &request,
+                authenticated_key,
+                repository_id,
+                self.route_repository_id,
+                service,
+            ));
+        drop(request);
+        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
+            self.lanes.restore(node)
+        } else {
+            node.shutdown()
+        };
+        if let Err(error) = cleanup {
+            eprintln!("SSH canonical authorizer cleanup failed: {error}");
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        outcome
+    }
 }
 
 impl Drop for CanonicalDeployKeyAuthorizer {
     fn drop(&mut self) {
         if let Err(error) = self.lanes.close() {
             eprintln!("SSH canonical authorizer could not close pooled nodes: {error}");
+        }
+        if let Some(identity_lanes) = &self.identity_lanes
+            && let Err(error) = identity_lanes.close()
+        {
+            eprintln!("SSH canonical identity authorizer could not close pooled nodes: {error}");
         }
     }
 }
@@ -96,29 +188,16 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
         if repository_id != self.repository_id && repository_id != self.route_repository_id {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
         }
-        let node = self
-            .lanes
-            .lease()
-            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
-        let request = node.request_context();
-        let outcome = node.runtime().block_on(node.authorize_canonical_deploy_key_in(
-            &request,
-            authenticated_key,
-            repository_id,
-            self.route_repository_id,
-            service,
-        ));
-        drop(request);
-        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
-            self.lanes.restore(node)
-        } else {
-            node.shutdown()
-        };
-        if let Err(error) = cleanup {
-            eprintln!("SSH canonical authorizer cleanup failed: {error}");
-            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        // 1. Check canonical Account SSH keys first; a removed account key
+        //    fails closed immediately (`DeployKeyRefusal::Revoked`) and never
+        //    falls back to deploy keys or files.
+        match self.check_account_keys(authenticated_key, repository_id, service) {
+            Ok(grant) => return Ok(grant),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {}
+            Err(other) => return Err(other),
         }
-        match outcome {
+        // 2. Check repository-local canonical deploy keys.
+        match self.check_deploy_keys(authenticated_key, repository_id, service) {
             Ok(grant) => Ok(grant),
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {
                 if let Some(fallback) = &self.fallback {

@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use fgit_cli::CliOutcome;
 use fgit_node::{
-    FileDeployKeyAuthorizer, MAX_SSH_REPOSITORY_ROUTES, NodeConfig, OneNode, SshRepositoryRoute,
-    SshServerLimits, SshServerReceipt,
+    CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, IdentityAuthorityConfig,
+    MAX_SSH_REPOSITORY_ROUTES, NodeConfig, OneNode, SshRepositoryRoute, SshServerLimits,
+    SshServerReceipt,
 };
 use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
 
@@ -56,6 +57,7 @@ struct Options<'a> {
     table: PathBuf,
     host: &'a Path,
     receive: bool,
+    canonical_deploy_keys: bool,
     limits: SshServerLimits,
     stop: Option<PathBuf>,
     flags: BTreeMap<&'a str, &'a str>,
@@ -155,6 +157,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     let mut positional = Vec::new();
     let mut receive = false;
     let mut continuous = false;
+    let mut canonical_deploy_keys = false;
     let mut index = 1;
     while index < arguments.len() {
         let name = arguments[index].as_str();
@@ -170,7 +173,13 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                 continuous = true;
                 index += 1;
             }
-            "--allow-receive" | "--continuous" => return Err(format!("duplicate {name}")),
+            "--canonical-deploy-keys" if !canonical_deploy_keys => {
+                canonical_deploy_keys = true;
+                index += 1;
+            }
+            "--allow-receive" | "--continuous" | "--canonical-deploy-keys" => {
+                return Err(format!("duplicate {name}"));
+            }
             value if crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS.contains(&value) => {
                 if flags.insert(name, "").is_some() {
                     return Err(format!("duplicate {name}"));
@@ -182,6 +191,10 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                     name,
                     "--repositories-file"
                         | "--host-key-file"
+                        | "--identity-storage-root"
+                        | "--identity-tenant"
+                        | "--identity-repository"
+                        | "--identity-object-format"
                         | "--max-sessions"
                         | "--max-in-flight"
                         | "--stop-file"
@@ -243,6 +256,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         table,
         host,
         receive,
+        canonical_deploy_keys,
         limits,
         stop,
         flags,
@@ -358,15 +372,30 @@ fn configuration(
     Ok(config)
 }
 
+#[cfg(test)]
 fn open_route(
     record: &Record,
     config: NodeConfig,
     receive: bool,
 ) -> Result<(OneNode, SshRepositoryRoute), String> {
-    let authorizer = Arc::new(
+    open_route_with_identity(record, config, receive, false, None)
+}
+
+fn open_route_with_identity(
+    record: &Record,
+    config: NodeConfig,
+    receive: bool,
+    canonical_deploy_keys: bool,
+    identity: Option<&IdentityAuthorityConfig>,
+) -> Result<(OneNode, SshRepositoryRoute), String> {
+    let file_authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = Arc::new(
         FileDeployKeyAuthorizer::try_new(record.keys.clone(), record.repository, record.repository)
             .map_err(|error| format!("invalid route deploy keys: {error}"))?,
     );
+    let config = match identity {
+        Some(id_cfg) => config.with_identity_authority(id_cfg.clone()),
+        None => config,
+    };
     let mut node = OneNode::open_existing(config).map_err(|error| error.to_string())?;
     let prepared = (|| {
         node.validate_receive_lfs_storage()
@@ -379,6 +408,15 @@ fn open_route(
             .generation();
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
+        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
+            if canonical_deploy_keys || identity.is_some() {
+                Arc::new(CanonicalDeployKeyAuthorizer::for_node(
+                    &node,
+                    Some(file_authorizer),
+                ))
+            } else {
+                file_authorizer
+            };
         SshRepositoryRoute::try_new(
             record.route.clone(),
             &node,
@@ -413,15 +451,65 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         .map(|path| crate::service_stop::StopFile::arm(path))
         .transpose()
         .map_err(|error| format!("cannot arm SSH stop control: {error}"))?;
+    let identity = match (
+        options.flags.get("--identity-storage-root"),
+        options.flags.get("--identity-tenant"),
+        options.flags.get("--identity-repository"),
+    ) {
+        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
+            let id_tenant = TenantId::from_hex(id_tenant)
+                .map_err(|_| "invalid --identity-tenant".to_owned())?;
+            let id_repo = RepositoryId::from_hex(id_repo)
+                .map_err(|_| "invalid --identity-repository".to_owned())?;
+            let id_format = match options.flags.get("--identity-object-format").copied() {
+                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
+                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
+                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
+            };
+            Some(IdentityAuthorityConfig::new(
+                PathBuf::from(*id_root),
+                id_tenant,
+                id_repo,
+                id_format,
+            ))
+        }
+        (None, None, None) => {
+            if options.flags.contains_key("--identity-object-format") {
+                return Err(
+                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
+                        .into(),
+                );
+            }
+            None
+        }
+        _ => {
+            return Err(
+                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
+                    .into(),
+            );
+        }
+    };
     let mut configurations = configurations.into_iter();
     let first = configurations
         .next()
         .ok_or_else(|| "SSH route table is empty".to_owned())?;
-    let (anchor, first_route) = open_route(&records[0], first, options.receive)?;
+    let (anchor, first_route) = open_route_with_identity(
+        &records[0],
+        first,
+        options.receive,
+        options.canonical_deploy_keys,
+        identity.as_ref(),
+    )?;
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
         let mut routes = vec![first_route];
         for (record, config) in records.iter().skip(1).zip(configurations) {
-            let (node, route) = open_route(record, config, options.receive)?;
+            let (node, route) = open_route_with_identity(
+                record,
+                config,
+                options.receive,
+                options.canonical_deploy_keys,
+                identity.as_ref(),
+            )?;
             node.shutdown()
                 .map_err(|error| format!("route startup shutdown failed: {error}"))?;
             routes.push(route);

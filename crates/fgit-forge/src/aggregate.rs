@@ -98,6 +98,10 @@ forge_counter!(
     "Repository-scoped canonical SSH deploy-key identity."
 );
 forge_counter!(
+    AccountNumber,
+    "Canonical account identity bound 1:1 to a PrincipalId."
+);
+forge_counter!(
     OrganisationNumber,
     "Tenant-scoped number identifying one organisation aggregate."
 );
@@ -203,6 +207,10 @@ pub enum AggregateId {
     PrincipalToken(PrincipalTokenNumber),
     /// A revocable, rotatable canonical SSH Ed25519 deploy key.
     DeployKey(DeployKeyNumber),
+    /// A canonical account principal with sessions and SSH keys.
+    Account(AccountNumber),
+    /// Immutable repository-to-account ownership binding.
+    RepositoryOwnership(fgit_types::RepositoryId),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -261,6 +269,15 @@ pub(crate) const AGGREGATE_KIND_ATTACHMENT: u32 = 18;
 pub(crate) const AGGREGATE_KIND_PRINCIPAL_TOKEN: u32 = 19;
 /// Canonical SSH deploy-key aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_DEPLOY_KEY: u32 = 20;
+/// Canonical account aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_ACCOUNT: u32 = 21;
+/// Canonical immutable repository-ownership aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_REPOSITORY_OWNERSHIP: u32 = 22;
+impl From<AccountNumber> for AggregateId {
+    fn from(number: AccountNumber) -> Self {
+        Self::Account(number)
+    }
+}
 impl From<PrincipalTokenNumber> for AggregateId {
     fn from(number: PrincipalTokenNumber) -> Self {
         Self::PrincipalToken(number)
@@ -344,6 +361,8 @@ impl fmt::Display for AggregateId {
             Self::Attachment(number) => write!(formatter, "attachment/{number}"),
             Self::PrincipalToken(number) => write!(formatter, "principal-token/{number}"),
             Self::DeployKey(number) => write!(formatter, "deploy-key/{number}"),
+            Self::Account(number) => write!(formatter, "account/{number}"),
+            Self::RepositoryOwnership(repo_id) => write!(formatter, "repo-owner/{repo_id}"),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

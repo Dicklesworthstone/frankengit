@@ -129,8 +129,11 @@ impl DeployKeyAction {
                 let mut public_key = [0_u8; 32];
                 public_key.copy_from_slice(input.take("deploy_key.public_key", 32)?);
                 let scope_bits = input.read_scalar::<u8>("deploy_key.scopes")?;
-                let ref_scope_spec =
-                    read_utf8(input, "deploy_key.ref_scope", MAX_DEPLOY_KEY_REF_SCOPE_BYTES)?;
+                let ref_scope_spec = read_utf8(
+                    input,
+                    "deploy_key.ref_scope",
+                    MAX_DEPLOY_KEY_REF_SCOPE_BYTES,
+                )?;
                 let label = read_utf8(input, "deploy_key.label", MAX_DEPLOY_KEY_LABEL_BYTES)?;
                 Self::Create {
                     principal,
@@ -386,7 +389,7 @@ const ED25519_SMALL_ORDER_POINTS: [[u8; 32]; 8] = [
     ],
 ];
 
-fn validate_ed25519_public_key(bytes: &[u8; 32]) -> Result<(), CodecRefusal> {
+pub(crate) fn validate_ed25519_public_key(bytes: &[u8; 32]) -> Result<(), CodecRefusal> {
     if ED25519_SMALL_ORDER_POINTS.contains(bytes) {
         return Err(invalid_native("deploy_key.public_key"));
     }

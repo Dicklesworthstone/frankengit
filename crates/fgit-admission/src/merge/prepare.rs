@@ -115,6 +115,15 @@ pub fn prepare_event(
         ForgeEventPayload::TeamChangedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::Team(_))
         }
+        ForgeEventPayload::AccountChangedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::Account(_))
+        }
+        ForgeEventPayload::RepositoryOwnershipChangedNative(_) => {
+            matches!(
+                event.aggregate,
+                fgit_forge::AggregateId::RepositoryOwnership(_)
+            )
+        }
         ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::PlaneChannelKey(_))
         }
@@ -298,6 +307,42 @@ pub fn prepare_event(
             super::native::teams::verify_event_seal(context, event, attempt)?;
             (
                 ForgeEventKind::TeamChanged { team: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::AccountChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::accounts::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::AccountChanged { account: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::RepositoryOwnershipChangedNative(change) => {
+            change
+                .action
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::repository_ownership::verify_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::RepositoryOwnershipChanged { ownership: entity },
                 Vec::new(),
                 None,
             )

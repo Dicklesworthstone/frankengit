@@ -64,6 +64,7 @@ mod tests {
             source_quota: Arc::new(PushQuota::default()),
             writers: Arc::new(WriterGate::new(1)),
             nodes: Arc::new(NodeLanes::new(config, 1, "milestone shell test")),
+            identity_nodes: None,
         }
     }
 

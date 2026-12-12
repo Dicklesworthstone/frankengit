@@ -392,6 +392,14 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(22);
             write_slug(out, "ForgeEntityId", team.label())?;
         }
+        ForgeEventKind::AccountChanged { account } => {
+            out.write_raw_byte(23);
+            write_slug(out, "ForgeEntityId", account.label())?;
+        }
+        ForgeEventKind::RepositoryOwnershipChanged { ownership } => {
+            out.write_raw_byte(24);
+            write_slug(out, "ForgeEntityId", ownership.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -491,6 +499,12 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         22 => Ok(ForgeEventKind::TeamChanged {
             team: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        23 => Ok(ForgeEventKind::AccountChanged {
+            account: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        24 => Ok(ForgeEventKind::RepositoryOwnershipChanged {
+            ownership: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

@@ -121,6 +121,10 @@ pub const fn classify_event(
             ForgeEventPayload::DeployKeyChangedNative(_) => ForgeOperation::DeployKeyChange,
             ForgeEventPayload::OrganisationChangedNative(_) => ForgeOperation::OrganisationChange,
             ForgeEventPayload::TeamChangedNative(_) => ForgeOperation::TeamChange,
+            ForgeEventPayload::AccountChangedNative(_) => ForgeOperation::AccountChange,
+            ForgeEventPayload::RepositoryOwnershipChangedNative(_) => {
+                ForgeOperation::RepositoryOwnershipChange
+            }
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange

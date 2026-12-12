@@ -258,6 +258,13 @@ impl HttpRepositoryRoute {
             0,
             "routed Smart HTTP",
         ));
+        profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
+            Arc::new(NodeLanes::new(
+                identity_cfg.to_node_config(),
+                0,
+                "routed Smart HTTP Identity",
+            ))
+        });
         Ok(Self {
             path,
             root,
@@ -268,6 +275,71 @@ impl HttpRepositoryRoute {
             ),
             profile,
         })
+    }
+
+    /// Capture a serving node using canonical-only credentials (`fg_pat_` /
+    /// `fg_ses_` / `fgagent_`) with no static or file-based credential table.
+    pub fn try_new_canonical(
+        path: String,
+        node: &OneNode,
+        services: HttpRepositoryServices,
+    ) -> Result<Self, NodeSmartHttpRefusal> {
+        Self::validate_path(&path)?;
+        if node.cell_state() != fgit_types::cell::CellState::Serving {
+            return Err(invalid_configuration(
+                "HTTP route requires a serving repository",
+            ));
+        }
+        let root = node
+            .service_config
+            .storage_root
+            .canonicalize()
+            .map_err(|error| super::io_error("resolve HTTP repository root", error))?;
+        let mut profile = node.smart_http_profile(
+            super::credentials::CredentialSource::CanonicalOnly,
+            services.into(),
+            0,
+        )?;
+        profile.config.storage_root = root.clone();
+        profile.config.git_daemon_repository_path = GitDaemonRepositoryPath::parse(path.as_bytes())
+            .map_err(|_| invalid_configuration("invalid HTTP repository route"))?;
+        profile.route = path.as_bytes().to_vec();
+        profile.nodes = Arc::new(NodeLanes::new(
+            profile.config.clone(),
+            0,
+            "routed Smart HTTP",
+        ));
+        profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
+            Arc::new(NodeLanes::new(
+                identity_cfg.to_node_config(),
+                0,
+                "routed Smart HTTP Identity",
+            ))
+        });
+        Ok(Self {
+            path,
+            root,
+            identity: (
+                node.tenant_id,
+                node.repository_id,
+                node.repository_incarnation_id(),
+            ),
+            profile,
+        })
+    }
+
+    /// Bind this route to a shared canonical identity/account authority store
+    /// (`frankengit-epic-zy8q.26`).
+    #[must_use]
+    pub fn with_identity_authority(mut self, identity: crate::IdentityAuthorityConfig) -> Self {
+        let lanes = Arc::new(NodeLanes::new(
+            identity.to_node_config(),
+            0,
+            "routed Smart HTTP Identity",
+        ));
+        self.profile.config = self.profile.config.with_identity_authority(identity);
+        self.profile.identity_nodes = Some(lanes);
+        self
     }
 
     /// Validate the entire startup snapshot before announcing readiness.
@@ -355,6 +427,13 @@ impl Profiles {
                 idle_capacity,
                 "routed Smart HTTP",
             ));
+            profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
+                Arc::new(NodeLanes::new(
+                    identity_cfg.to_node_config(),
+                    idle_capacity,
+                    "routed Smart HTTP Identity",
+                ))
+            });
             selected.insert(route.path, profile);
         }
         Ok(Self::Routed {
@@ -481,15 +560,37 @@ impl Profiles {
 
     pub(super) fn close(&self) -> Result<(), NodeRefusal> {
         match self {
-            Self::Single(profile) => profile.nodes.close(),
+            Self::Single(profile) => {
+                let r1 = profile.nodes.close();
+                let r2 = profile
+                    .identity_nodes
+                    .as_ref()
+                    .map_or(Ok(()), |lanes| lanes.close());
+                match (r1, r2) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+                    (Err(first), Err(second)) => {
+                        super::log_cleanup(&second);
+                        Err(first)
+                    }
+                }
+            }
             Self::Routed { routes, .. } => {
                 let mut first = None;
                 for profile in routes.values() {
-                    if let Err(error) = profile.nodes.close() {
-                        if first.is_none() {
-                            first = Some(error);
-                        } else {
-                            super::log_cleanup(&error);
+                    for result in [
+                        profile.nodes.close(),
+                        profile
+                            .identity_nodes
+                            .as_ref()
+                            .map_or(Ok(()), |lanes| lanes.close()),
+                    ] {
+                        if let Err(error) = result {
+                            if first.is_none() {
+                                first = Some(error);
+                            } else {
+                                super::log_cleanup(&error);
+                            }
                         }
                     }
                 }

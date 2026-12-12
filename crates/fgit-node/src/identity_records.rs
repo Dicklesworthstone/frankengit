@@ -13,9 +13,7 @@ use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::{
     AdmissionAuthentication, PolicyDecisionRecord, PrincipalSnapshotRecord, RefusalEvidence,
 };
-use fgit_admission::merge::native::{
-    deploy_keys, organisations, principal_tokens, teams,
-};
+use fgit_admission::merge::native::{deploy_keys, organisations, principal_tokens, teams};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{
     AsyncAuthorityStore, IdempotencyKey, ImmutableRead, OutcomeLookup, TerminalOutcome,
@@ -140,7 +138,7 @@ fn checkpoint(request: &NodeRequestContext) -> Result<(), NodeReceiveTransportRe
     }
 }
 
-fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperation> {
+pub(crate) fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperation> {
     let mut ops = Vec::with_capacity(3);
     for scope in scopes {
         let op = match scope.as_str() {
@@ -172,7 +170,7 @@ fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperation> {
 }
 
 impl OneNode {
-    async fn select_head_basis_in(
+    pub(crate) async fn select_head_basis_in(
         &self,
         request: &NodeRequestContext,
         expected_head: Option<RepositoryAuthorityHeadId>,
@@ -695,8 +693,9 @@ impl OneNode {
         if batch_bytes.len() > MAX_EVIDENCE_FRAME_BYTES {
             return Err(refused(RefusalCode::ResourceBudgetExceeded));
         }
-        let batch: RepositoryDecisionBatchBody = decode_body(&batch_bytes, DecodeLimits::DEFAULT)
-            .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
+        let batch: RepositoryDecisionBatchBody =
+            decode_body(&batch_bytes, DecodeLimits::DEFAULT)
+                .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
         if body_id(&CryptoBodyIdentity, &batch)
             .map_err(|_| refused(RefusalCode::EvidenceInvalid))?
             != *tail_id.as_internal_object_id()
@@ -729,7 +728,10 @@ impl OneNode {
                         authentication: principal_record.authentication(),
                         policy_profile: Some(policy_record.profile_name()),
                         actor_teams: policy_record.actor_teams().map(|teams| {
-                            teams.iter().map(|label| label.as_str().to_owned()).collect()
+                            teams
+                                .iter()
+                                .map(|label| label.as_str().to_owned())
+                                .collect()
                         }),
                     });
                 }
@@ -737,10 +739,9 @@ impl OneNode {
                     code,
                     refusal_record_id,
                 } => {
-                    let refusal_key = fgit_authority::body_key_for_id(
-                        refusal_record_id.as_internal_object_id(),
-                    )
-                    .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
+                    let refusal_key =
+                        fgit_authority::body_key_for_id(refusal_record_id.as_internal_object_id())
+                            .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
                     let ImmutableRead::Present(refusal_bytes) =
                         AsyncAuthorityStore::read_immutable(
                             &self.authority,

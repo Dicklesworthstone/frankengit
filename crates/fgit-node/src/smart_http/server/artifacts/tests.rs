@@ -165,6 +165,7 @@ impl Scratch {
             source_quota: Arc::new(PushQuota::default()),
             writers: Arc::new(WriterGate::new(MAX_CONCURRENT_WRITERS)),
             nodes: Arc::new(NodeLanes::new(config, 1, "artifact HTTP test")),
+            identity_nodes: None,
         }
     }
 }

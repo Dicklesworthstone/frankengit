@@ -110,6 +110,7 @@ fn profile(path: &str, credentials: PathBuf, binding: Binding, source: bool) -> 
             0,
             "repository discovery test",
         )),
+        identity_nodes: None,
         config,
         route: path.as_bytes().to_vec(),
         credentials: CredentialSource::File {
