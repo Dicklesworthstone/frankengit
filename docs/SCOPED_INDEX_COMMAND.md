@@ -132,6 +132,10 @@ root again at a new source selection so newly added entries are visible.
 
 ### When one selected blob exceeds the local storage allowance
 
+For a new repository, [choose an import path that admits the blob](LOCAL_SOURCE_IMPORT_PROFILES.md#reachable-object-byte-profiles)
+before building the index. A file-backed bundle import can use
+`--max-blob-mib 64`. That allowance applies only during import.
+
 If the serving node admitted large blobs, the standalone writer must also
 open storage with a sufficient allowance. For example, append
 `--pack-max-blob-mib 64` to **build and refresh** for a 45 MiB blob.
