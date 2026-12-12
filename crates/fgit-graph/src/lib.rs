@@ -15,6 +15,8 @@ mod temporal;
 
 /// Persistent lexical document/term graph primitives.
 pub mod lexical;
+/// Progressive semantic and graph search refinement pipeline (`FG-032c`).
+pub mod refinement;
 
 pub use crate::algorithms::{
     AdvisoryRank, ArticulationBridgeReport, BetweennessCentrality, BipartiteMatching,
