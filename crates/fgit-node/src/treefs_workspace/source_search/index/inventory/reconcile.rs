@@ -2,6 +2,7 @@
 //!
 //! Canonical source chooses the target; the verified index head chooses one
 //! predecessor. Neither observation is refreshed after preparation starts.
+use crate::source_retrieval::IndexCoverage;
 use crate::{
     ClosureSelectionSource, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
     PackContextCheckpoint, checkpoint_pack_context,
@@ -10,6 +11,7 @@ use fgit_forge::source_browse::SourceBrowseError;
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{
     IndexError, LexicalError, LexicalIndexStore, LexicalReadLimits, LexicalSource,
+    LexicalTokenProfile,
 };
 use fgit_graph::{GenerationActivation, GraphGenerationId};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
@@ -89,6 +91,31 @@ impl OneNode {
         read_limits: LexicalReadLimits,
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.reconcile_source_index_with_coverage_local_in(
+            request,
+            reference,
+            expected_head,
+            minimum,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, _)| (source, activation))
+    }
+
+    /// Same guarded attempt, including the omissions from the exact current
+    /// or newly activated manifest. No second generation selection occurs.
+    pub async fn reconcile_source_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        minimum: Option<&GenerationActivation>,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<(LexicalSource, GenerationActivation, IndexCoverage), NodeWorkspaceRefusal> {
         limits.validate().map_err(search_error)?;
         stopped(request)?;
         admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;
@@ -171,7 +198,8 @@ impl OneNode {
                 && source.source_rcr == rcr
                 && source.forge_position_root == forge_position
             {
-                return Ok((source.clone(), index.activation().clone()));
+                let coverage = IndexCoverage::from_sizes(index.omitted_source_sizes());
+                return Ok((source.clone(), index.activation().clone(), coverage));
             }
         }
         let predecessor = previous
@@ -184,7 +212,7 @@ impl OneNode {
         // silently accepted as the target of this same attempt.
         match predecessor {
             None => {
-                self.build_source_index_guarded_local_in(
+                self.build_source_index_with_coverage_local_in(
                     request,
                     reference,
                     Some(head),
@@ -192,11 +220,12 @@ impl OneNode {
                     None,
                     limits,
                     before_publish,
+                    LexicalTokenProfile::AsciiWordV1,
                 )
                 .await
             }
             Some(predecessor) => self
-                .refresh_source_index_guarded_local_in(
+                .refresh_source_index_with_coverage_local_in(
                     request,
                     reference,
                     Some(head),
@@ -207,7 +236,7 @@ impl OneNode {
                     before_publish,
                 )
                 .await
-                .map(|(source, activation, _stats)| (source, activation)),
+                .map(|(source, activation, _stats, coverage)| (source, activation, coverage)),
         }
         // No cancellation probe after the builder confirms root publication.
     }

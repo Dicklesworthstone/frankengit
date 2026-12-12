@@ -15,7 +15,7 @@ use fgit_graph::{
     GenerationActivation, GenerationAuthorityError, GenerationRecovery, GraphGenerationId,
 };
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_node_config, split_index_blob_limit,
+    OperatorDeadline, index_coverage_fields, index_node_config, split_index_blob_limit,
 };
 use fgit_node::{NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -461,10 +461,11 @@ fn run_controlled_with_budget(
                         reference,
                         "observed_current",
                         &format!(
-                            "{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\"",
+                            "{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\"{}",
                             pin_fields(&pin),
                             token(source.source_head.as_internal_object_id()),
-                            source.commit
+                            source.commit,
+                            index_coverage_fields(source.coverage)
                         ),
                     )?;
                 }

@@ -70,6 +70,26 @@ fn verified_omissions_survive_real_reopen_and_restored_limits_rebuild_the_file()
         assert_eq!(reopened.generation, first);
         assert_eq!(reopened.omissions, report.omissions);
         assert_eq!(reopened.results, report.results);
+        // Even when the operator now allows the larger file, an already
+        // current generation retains its original verified omissions.
+        let observe = |floor| {
+            node.runtime()
+                .block_on(node.reconcile_source_index_with_coverage_local_in(
+                    &node.outbox_delivery_context(),
+                    &reference(),
+                    Some(source.source_head),
+                    Some(floor),
+                    Default::default(),
+                    Default::default(),
+                    &mut |_| panic!("a current observation cannot publish"),
+                ))
+                .unwrap()
+        };
+        let (selected, pin, partial) = observe(&first);
+        assert_eq!(selected, source);
+        assert_eq!(pin, first);
+        assert_eq!(partial.omitted_files, 1);
+        assert_eq!(partial.omitted_source_bytes, TEXT.len());
         let (_, second, stats) = node
             .runtime()
             .block_on(node.refresh_source_index_local_in(
@@ -92,6 +112,10 @@ fn verified_omissions_survive_real_reopen_and_restored_limits_rebuild_the_file()
         assert_eq!(restored.generation, second);
         assert!(restored.coverage_complete);
         assert!(restored.omissions.is_empty());
+        let (_, pin, complete) = observe(&second);
+        assert_eq!(pin, second);
+        assert_eq!(complete.omitted_files, 0);
+        assert_eq!(complete.omitted_source_bytes, 0);
         assert_eq!(restored.indexed_documents, 5);
         assert_eq!(restored.results.hits.len(), 4);
         assert_eq!(generation(&node), before);

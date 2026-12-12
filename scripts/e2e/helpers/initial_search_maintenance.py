@@ -109,6 +109,41 @@ def current(endpoint, token, fmt, word, expected_tip):
     raise TimeoutError((status, body[:500]))
 
 
+def check_maintenance(work, mode, result):
+    """Match the worker's exact observation, including a no-op after restart."""
+    expected = {"lexical": result["content"], "symbols": result["symbols"]["result"]}
+    # On resume the previous index is immediately readable. Wait for the
+    # workers' own observations before asking the server to drain.
+    deadline = time.monotonic() + 30
+    while True:
+        seen = set()
+        for line in (work / (mode + ".err")).read_bytes().splitlines(keepends=True):
+            if not line.startswith(b'{"type":"index_maintenance"') or not line.endswith(b"\n"):
+                continue
+            row = json.loads(line)
+            if row["state"] != "observed_current" or row["source_commit"] != result["source_commit"]:
+                continue
+            kind = row["index_kind"]
+            part = expected[kind]
+            assert row["repository_transaction_created"] is False
+            assert row["snapshot_token"] == result["snapshot_token"]
+            assert row["index_token"] == part["index_token"]
+            assert row["index_number"] == int(part["index_number"])
+            assert "omissions" not in row
+            if part.get("coverage_complete") is False:
+                assert row.get("coverage_complete") is False and row["schema_version"] == 2, (mode, kind, row)
+                for key in ("omitted_files", "omitted_source_bytes"):
+                    assert type(row[key]) is int and row[key] == int(part[key])
+            else:
+                assert not {"schema_version", "coverage_complete", "omitted_files", "omitted_source_bytes"} & row.keys()
+            seen.add(kind)
+        if seen == expected.keys():
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError((mode, "missing current index observation", expected.keys() - seen))
+        time.sleep(0.05)
+
+
 def main():
     binary, output, fmt, bare, original, updated = sys.argv[1:]
     work = Path(output)
@@ -135,6 +170,7 @@ def main():
                 stream.write(f"{digest} {actor} {grant}\n")
         with listening(binary, scope, work, fmt, "init", credentials) as endpoint:
             first = current(endpoint, reader, fmt, b"Thing", original)
+            check_maintenance(work, "init", first)
         fg("branch", "update", *scope, "--trusted-local", "--principal", PRINCIPAL,
            "--idempotency-key", "search-next", "--ref", "refs/heads/main", "--object-format", fmt,
            "--expected-tip", original, "--target", updated)
@@ -142,6 +178,7 @@ def main():
             status, denied = query(endpoint, restricted, fmt, b"NextThing")
             assert status == 403 and b"authorization_label" not in denied
             second = current(endpoint, reader, fmt, b"NextThing", updated)
+            check_maintenance(work, "resume", second)
             def progressive(token, word=b"NextThing", **limits):
                 return query(endpoint, token, fmt, word, route="search-progressive", **limits)
             status, ranked_body = progressive(reader)
@@ -243,7 +280,7 @@ def oversized(binary, work, fmt, git):
                        cwd=client, idempotency_key="oversized-" + word.decode())
             return ids
 
-        def observe(endpoint, word, ids, generation):
+        def observe(endpoint, word, ids, generation, mode):
             tip, good, big, many = ids
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
@@ -282,6 +319,7 @@ def oversized(binary, work, fmt, git):
             hit, = repeated["content"]["hits"]
             assert hit["blob"] == many and bytes.fromhex(hit["path_hex"]) == b"src/many.rs"
             assert repeated["symbols"]["result"]["matches"] == []
+            check_maintenance(work, mode, result)
             observations.append({"tip": tip, "lexical_generation": content["index_number"],
                                  "symbol_generation": symbols["index_number"],
                                  "declaration_limited_content_hit": hit["blob"],
@@ -291,12 +329,12 @@ def oversized(binary, work, fmt, git):
 
         with listening(binary, scope, work, fmt, "init", credentials, receive=True) as endpoint:
             first = publish(endpoint, b"Needle")
-            original = observe(endpoint, b"Needle", first, 1)
+            original = observe(endpoint, b"Needle", first, 1, "init")
             second = publish(endpoint, b"NextNeedle", first[0])
-            changed = observe(endpoint, b"NextNeedle", second, 2)
+            changed = observe(endpoint, b"NextNeedle", second, 2, "init")
             assert all(old != new for old, new in zip(original, changed, strict=True))
         with listening(binary, scope, work, fmt, "resume", credentials, receive=True) as endpoint:
-            resumed = observe(endpoint, b"NextNeedle", second, 2)
+            resumed = observe(endpoint, b"NextNeedle", second, 2, "resume")
             assert resumed == changed
         writers = []
         for kind, action, published, page in writer_receipts(binary, scope, fmt, ref, root, resumed):

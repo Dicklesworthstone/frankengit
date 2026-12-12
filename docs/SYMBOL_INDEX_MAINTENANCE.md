@@ -116,6 +116,14 @@ JSON lines retain `type: index_maintenance`, add `index_kind: symbols` (or
 `recovered`, `pending`, `refused`, `recovery_unavailable` and
 `preparation_recovered`. Successful observations include the independent index
 token/number and source token/commit. `repository_transaction_created` is false.
+An index can be current for a commit and still exclude files. When this
+happens, the worker adds `schema_version: 2`, `coverage_complete: false`,
+`omitted_files` and `omitted_source_bytes` to `observed_current`. These
+integer counts come from the same manifest on initial build, refresh and
+resume. Complete observations keep their original fields. To inspect paths
+and reasons, query the corresponding index and match the reported
+`index_token`. A recovery event alone makes no coverage claim.
+
 A pending/refused pass returns a failing process status without erasing its
 checkpoint. Successful shutdown and progress release are explicit.
 

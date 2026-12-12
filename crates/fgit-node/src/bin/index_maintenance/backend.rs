@@ -24,6 +24,7 @@ pub enum IndexKind {
 pub struct Source {
     pub source_head: RepositoryAuthorityHeadId,
     pub commit: GitOid,
+    pub coverage: fgit_node::source_retrieval::IndexCoverage,
 }
 pub enum AttemptFailure {
     Refused(String),
@@ -133,7 +134,7 @@ impl IndexKind {
     ) -> Result<(Source, GenerationActivation), AttemptFailure> {
         match self {
             Self::Lexical => node
-                .reconcile_source_index_guarded_local_in(
+                .reconcile_source_index_with_coverage_local_in(
                     request,
                     reference,
                     None,
@@ -143,17 +144,18 @@ impl IndexKind {
                     barrier,
                 )
                 .await
-                .map(|(source, activation)| {
+                .map(|(source, activation, coverage)| {
                     (
                         Source {
                             source_head: source.source_head,
                             commit: source.commit,
+                            coverage,
                         },
                         activation,
                     )
                 })
                 .map_err(AttemptFailure::from),
-            Self::Symbols => Box::pin(node.reconcile_source_symbol_index_guarded_local_in(
+            Self::Symbols => Box::pin(node.reconcile_source_symbol_index_with_coverage_local_in(
                 request,
                 reference,
                 None,
@@ -163,11 +165,12 @@ impl IndexKind {
                 barrier,
             ))
             .await
-            .map(|(source, activation)| {
+            .map(|(source, activation, coverage)| {
                 (
                     Source {
                         source_head: source.head,
                         commit: source.commit,
+                        coverage,
                     },
                     activation,
                 )

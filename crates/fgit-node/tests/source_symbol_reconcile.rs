@@ -381,6 +381,21 @@ fn pins_limits_and_unpolled_operations_refuse_while_malformed_files_are_explicit
         report.omissions[0].reason,
         data::OmissionReason::UnbalancedDelimiter
     );
+    let (selected, active, coverage) = node
+        .runtime()
+        .block_on(node.reconcile_source_symbol_index_with_coverage_local_in(
+            &request,
+            &reference,
+            Some(partial.0.head),
+            Some(&partial.1),
+            Default::default(),
+            Default::default(),
+            &mut |_| panic!("a current observation cannot publish"),
+        ))
+        .unwrap();
+    assert_eq!((selected, active), partial);
+    assert_eq!(coverage.omitted_files, 1);
+    assert_eq!(coverage.omitted_source_bytes, b"fn ThingBroken() {\n".len());
     request.cancel();
     assert!(matches!(
         node.runtime()

@@ -7,6 +7,7 @@ use super::{
     admits_read, admits_staging_intake, data, live, symbol_manifest_root, view,
     workspace_request_live,
 };
+use crate::source_retrieval::IndexCoverage;
 
 impl OneNode {
     /// Observe a current symbol index, build a genuinely uninitialized index,
@@ -51,6 +52,31 @@ impl OneNode {
         read_limits: GenerationReadLimits,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(data::Source, GenerationActivation), Failure> {
+        self.reconcile_source_symbol_index_with_coverage_local_in(
+            request,
+            reference,
+            expected_head,
+            minimum,
+            limits,
+            read_limits,
+            barrier,
+        )
+        .await
+        .map(|(source, activation, _)| (source, activation))
+    }
+
+    /// Return omission totals from the same verified manifest as the
+    /// observation, even when the caller resumes an already current index.
+    pub async fn reconcile_source_symbol_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        minimum: Option<&GenerationActivation>,
+        limits: SearchLimits,
+        read_limits: GenerationReadLimits,
+        barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<(data::Source, GenerationActivation, IndexCoverage), Failure> {
         live(request)?;
         limits.validate().map_err(|e| Failure::Index(e.into()))?;
         admits_read(self.cell_state(), ReadMode::Current)
@@ -131,7 +157,10 @@ impl OneNode {
                 && source.forge == forge
             {
                 live(request)?;
-                return Ok((source.clone(), generation.activation().clone()));
+                let coverage = IndexCoverage::from_sizes(
+                    manifest.omissions().iter().map(|row| row.source_bytes),
+                );
+                return Ok((source.clone(), generation.activation().clone(), coverage));
             }
             Some(generation.activation().generation_id)
         } else {
@@ -148,7 +177,7 @@ impl OneNode {
         // generation race refuses this attempt; it never selects a newer basis.
         match predecessor {
             None => {
-                self.build_source_symbol_index_guarded_local_in(
+                self.build_source_symbol_index_with_coverage_local_in(
                     request,
                     reference,
                     Some(head),
@@ -160,7 +189,7 @@ impl OneNode {
                 .await
             }
             Some(predecessor) => self
-                .refresh_source_symbol_index_guarded_local_in(
+                .refresh_source_symbol_index_with_coverage_local_in(
                     request,
                     reference,
                     Some(head),
@@ -170,7 +199,7 @@ impl OneNode {
                     barrier,
                 )
                 .await
-                .map(|(source, activation, _)| (source, activation)),
+                .map(|(source, activation, _stats, coverage)| (source, activation, coverage)),
         }
         // Confirmed root publication wins; no cancellation probe follows.
     }
