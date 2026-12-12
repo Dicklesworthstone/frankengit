@@ -959,10 +959,13 @@ impl LocalFilesystemFabric {
         &self,
         identity: GitOid,
         maximum_payload: Option<u64>,
+        fail_closed_on_corrupt_miss: bool,
     ) -> Result<VerifiedObject, StoreRefusal> {
         match self.lookup_batch_segment_location(identity)? {
             Some(loc) => self.load_segment_location_within(&loc, identity, maximum_payload),
-            None if self.has_corrupt_batch_segments()? => Err(StoreRefusal::CompactionStateCorrupt),
+            None if fail_closed_on_corrupt_miss && self.has_corrupt_batch_segments()? => {
+                Err(StoreRefusal::CompactionStateCorrupt)
+            }
             None => Err(StoreRefusal::ObjectAbsent),
         }
     }
@@ -1943,6 +1946,163 @@ mod tests {
             cold.read_whole_bounded(batch_a[1].identity(), 1024),
             Err(StoreRefusal::CompactionStateCorrupt)
         ));
+    }
+
+    #[test]
+    fn corrupt_batch_segment_still_permits_verified_loose_and_batch_writes_while_refusing_corrupt_compacted_state()
+     {
+        let dir = TempDirGuard::new("corrupt-seg-allows-loose-put");
+        let fabric = open_fabric(&dir.0, None);
+        let batch_a = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "corrupt-put-a", 4);
+        let batch_b = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "corrupt-put-b", 4);
+        let new_single = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "new-push-obj", 1);
+        let new_batch = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "new-batch-obj", 2);
+        let new_segmented =
+            make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "new-seg-batch-obj", 4);
+        let absent_probe = make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "still-absent", 1);
+        let blocked_compacted =
+            make_sorted_blobs_with_prefix(GitHashAlgorithm::Sha1, "blocked-compacted", 1);
+
+        let (la, ga) = ledger_for(&batch_a);
+        let _ = fabric
+            .put_segment_batch_if_absent(&batch_a, PlacementAdmission::new(&la, ga), &mut || true)
+            .expect("publish batch_a");
+        assert!(la.close().is_quiescent());
+        let seg_a_path = fs::read_dir(fabric.batch_segments_dir())
+            .expect("list segs after batch_a")
+            .next()
+            .expect("seg_a")
+            .expect("entry")
+            .path();
+
+        let (lb, gb) = ledger_for(&batch_b);
+        let _ = fabric
+            .put_segment_batch_if_absent(&batch_b, PlacementAdmission::new(&lb, gb), &mut || true)
+            .expect("publish batch_b");
+        assert!(lb.close().is_quiescent());
+
+        // Corrupt seg_a's footer so its index/Merkle verification fails.
+        let mut bad_a = fs::read(&seg_a_path).expect("read seg_a");
+        let footer_idx = bad_a.len() - 40;
+        bad_a[footer_idx] ^= 0xFF;
+        fs::write(&seg_a_path, &bad_a).expect("corrupt seg_a footer");
+
+        // Repair all 4 objects of batch_a as verified loose copies and cold-reopen.
+        let cold = open_fabric(&dir.0, None);
+        for obj in &batch_a {
+            cold.repair_corrupt_or_missing_object(obj)
+                .expect("repair object from corrupt batch_a");
+        }
+        let reopened = open_fabric(&dir.0, None);
+        for obj in batch_a.iter().chain(batch_b.iter()) {
+            assert_eq!(
+                reopened
+                    .read_whole_bounded(obj.identity(), 1024)
+                    .expect("all repaired and sibling objects read cleanly")
+                    .object,
+                *obj
+            );
+        }
+        // Genuine read misses still fail closed with CompactionStateCorrupt.
+        assert!(matches!(
+            reopened.read_whole_bounded(absent_probe[0].identity(), 1024),
+            Err(StoreRefusal::CompactionStateCorrupt)
+        ));
+
+        // Permitted twin 1: single-object `put_if_absent` (push / TreeFS / restore path)
+        // succeeds beside the unreadable batch `.seg`, both immediately and on cold reopen.
+        let (ln, gn) = ledger_for(&new_single);
+        let put_new = reopened
+            .put_if_absent(new_single[0].clone(), PlacementAdmission::new(&ln, gn))
+            .expect("new single-object put_if_absent must succeed beside unreadable batch .seg");
+        assert!(matches!(put_new, PutIfAbsent::Created { .. }));
+        assert!(ln.close().is_quiescent());
+        assert_eq!(
+            reopened
+                .read_whole_bounded(new_single[0].identity(), 1024)
+                .expect("newly placed loose object reads cleanly")
+                .object,
+            new_single[0]
+        );
+        // Repeat put_if_absent sees the verified loose copy as AlreadyPresent.
+        let (ln2, gn2) = ledger_for(&new_single);
+        let put_dup = reopened
+            .put_if_absent(new_single[0].clone(), PlacementAdmission::new(&ln2, gn2))
+            .expect("repeat put_if_absent returns AlreadyPresent");
+        assert!(matches!(put_dup, PutIfAbsent::AlreadyPresent { .. }));
+        assert!(ln2.close().is_quiescent());
+
+        // Permitted twin 2: loose `put_batch_if_absent` also succeeds beside unreadable `.seg`.
+        let (lbn, gbn) = ledger_for(&new_batch);
+        let _ = reopened
+            .put_batch_if_absent(&new_batch, PlacementAdmission::new(&lbn, gbn), &mut || true)
+            .expect("loose put_batch_if_absent must succeed beside unreadable batch .seg");
+        assert!(lbn.close().is_quiescent());
+        for obj in &new_batch {
+            assert_eq!(
+                reopened
+                    .read_whole_bounded(obj.identity(), 1024)
+                    .expect("new loose batch object reads cleanly")
+                    .object,
+                *obj
+            );
+        }
+
+        // Permitted twin 3: segmented `put_batch_if_absent` (>= threshold) also
+        // succeeds beside the unreadable `.seg` and survives cold reopen.
+        let (lsn, gsn) = ledger_for(&new_segmented);
+        let _ = reopened
+            .put_batch_if_absent(
+                &new_segmented,
+                PlacementAdmission::new(&lsn, gsn),
+                &mut || true,
+            )
+            .expect("segmented put_batch_if_absent must succeed beside unreadable batch .seg");
+        assert!(lsn.close().is_quiescent());
+        let reopened_after_writes = open_fabric(&dir.0, None);
+        for obj in &new_segmented {
+            assert_eq!(
+                reopened_after_writes
+                    .read_whole_bounded(obj.identity(), 1024)
+                    .expect("new segmented batch object reads cleanly after cold reopen")
+                    .object,
+                *obj
+            );
+        }
+
+        // Negative twin 1: a corrupt loose file at the target path MUST still fail closed.
+        let loose_path = reopened.object_file_path(new_single[0].identity());
+        let mut corrupt_loose = fs::read(&loose_path).expect("read loose file");
+        let last = corrupt_loose.len() - 1;
+        corrupt_loose[last] ^= 0xFF;
+        fs::write(&loose_path, &corrupt_loose).expect("corrupt loose file");
+        let (lc, gc) = ledger_for(&new_single);
+        let corrupt_put =
+            reopened.put_if_absent(new_single[0].clone(), PlacementAdmission::new(&lc, gc));
+        assert!(
+            corrupt_put.is_err(),
+            "corrupt loose file at target path must still fail closed on put_if_absent"
+        );
+        assert!(lc.close().is_quiescent());
+
+        // Negative twin 2: corrupt compacted-generation authority pointer MUST still fail closed!
+        let compacted_dir = reopened.compacted_dir();
+        fs::create_dir_all(&compacted_dir).expect("compacted dir");
+        fs::write(
+            reopened.compacted_active_pointer_path(),
+            b"corrupt-pointer\n",
+        )
+        .expect("plant corrupt active.ptr");
+        let (lcomp, gcomp) = ledger_for(&blocked_compacted);
+        let blocked_put = reopened.put_if_absent(
+            blocked_compacted[0].clone(),
+            PlacementAdmission::new(&lcomp, gcomp),
+        );
+        assert!(
+            matches!(blocked_put, Err(StoreRefusal::CompactionStateCorrupt)),
+            "corrupt compacted authority pointer must still refuse put_if_absent: {blocked_put:?}"
+        );
+        assert!(lcomp.close().is_quiescent());
     }
 
     #[test]

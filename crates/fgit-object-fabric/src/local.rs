@@ -664,10 +664,35 @@ impl LocalFilesystemFabric {
         self.load_object_within(identity, None)
     }
 
+    /// Checks whether `identity` already exists before placing a verified loose
+    /// copy. If an unreadable batch segment prevents proving absence while the
+    /// compacted-generation pointer and any existing placement for `identity`
+    /// are healthy, returns `Ok(None)` so verified loose placement (pushes,
+    /// restores, TreeFS) stays unblocked beside an unreadable `.seg`.
+    pub(super) fn load_existing_for_loose_placement(
+        &self,
+        identity: GitOid,
+    ) -> Result<Option<VerifiedObject>, StoreRefusal> {
+        match self.load_object_within_policy(identity, None, false) {
+            Ok(existing) => Ok(Some(existing)),
+            Err(StoreRefusal::ObjectAbsent) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn load_object_within(
         &self,
         identity: GitOid,
         maximum_payload: Option<u64>,
+    ) -> Result<VerifiedObject, StoreRefusal> {
+        self.load_object_within_policy(identity, maximum_payload, true)
+    }
+
+    fn load_object_within_policy(
+        &self,
+        identity: GitOid,
+        maximum_payload: Option<u64>,
+        fail_closed_on_corrupt_batch_miss: bool,
     ) -> Result<VerifiedObject, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
         if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
@@ -752,9 +777,11 @@ impl LocalFilesystemFabric {
         }
         match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
             Ok(object) => Ok(object),
-            Err(StoreRefusal::ObjectAbsent) => {
-                self.load_batch_segment_object_within(identity, maximum_payload)
-            }
+            Err(StoreRefusal::ObjectAbsent) => self.load_batch_segment_object_within(
+                identity,
+                maximum_payload,
+                fail_closed_on_corrupt_batch_miss,
+            ),
             Err(error) => Err(error),
         }
     }
@@ -1272,8 +1299,8 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
                 return Err(error);
             }
         };
-        match self.load_object(object.identity()) {
-            Ok(existing) => {
+        match self.load_existing_for_loose_placement(object.identity()) {
+            Ok(Some(existing)) => {
                 let _released = budget.release();
                 if existing != object {
                     return Err(StoreRefusal::StoredObjectIdentityCollision);
@@ -1295,7 +1322,7 @@ impl ImmutableObjectFabric for LocalFilesystemFabric {
                     epochs: PublicationState::new(true, false, true),
                 });
             }
-            Err(StoreRefusal::ObjectAbsent) => {}
+            Ok(None) => {}
             Err(error) => {
                 let _released = budget.release();
                 return Err(error);

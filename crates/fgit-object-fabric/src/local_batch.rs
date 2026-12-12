@@ -325,10 +325,10 @@ impl LocalFilesystemFabric {
         let prepared = (|| {
             let id = Self::object_envelope_id(object)?;
             let placement = self.placement_for(id)?;
-            match self.load_object(object.identity()) {
-                Ok(existing) if existing == *object => return Ok((placement, None)),
-                Ok(_) => return Err(StoreRefusal::StoredObjectIdentityCollision),
-                Err(StoreRefusal::ObjectAbsent) => {}
+            match self.load_existing_for_loose_placement(object.identity()) {
+                Ok(Some(existing)) if existing == *object => return Ok((placement, None)),
+                Ok(Some(_)) => return Err(StoreRefusal::StoredObjectIdentityCollision),
+                Ok(None) => {}
                 Err(error) => return Err(error),
             }
             let reservation = ObjectAdmission {
