@@ -42,6 +42,20 @@ The server's settings do not persist into a separate command. For aggregate
 limits, [select explicit paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
 if partial lexical coverage is useful.
 
+When planning a long refresh, set the [foreground index deadline](OPERATOR_INDEX_DEADLINES.md)
+explicitly. Without an override these commands keep their runtime class's
+finite budget. Put the time option before `index` and the storage option last.
+
+```sh
+fg --timeout-secs 300 index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
+  sha256 refs/heads/main refresh "$INDEX_TOKEN" --pack-max-blob-mib 64
+```
+
+The deadline includes opening the node and preparing the index. Extra time
+does not increase the file, byte or segment limits. If activation is
+uncertain after cancellation, use `recover` with the exact candidate token
+to check its state before retrying.
+
 Missing objects, unsupported paths/modes, incomplete scope, cancellation or
 exhausted budgets fail the entire build. Words beyond the selected token
 profile's representable bounds are consumed whole without false prefix/suffix
