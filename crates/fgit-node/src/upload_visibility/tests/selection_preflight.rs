@@ -22,12 +22,33 @@ fn selected_ids(keys: &[PackOrderKey]) -> BTreeSet<GitOid> {
 
 #[test]
 fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_bytes() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, keep_private) in [
+        (GitHashAlgorithm::Sha1, true),
+        (GitHashAlgorithm::Sha1, false),
+        (GitHashAlgorithm::Sha256, true),
+        (GitHashAlgorithm::Sha256, false),
+    ] {
+        let public_body = vec![b'x'; 4096];
+        let mut expected_blobs = BTreeSet::from([
+            git_object_id(format, GitObjectKind::Blob, b"common ancestor body"),
+            git_object_id(format, GitObjectKind::Blob, &public_body),
+        ]);
         let Fixture {
             scratch: _scratch,
             node,
+            private,
+            private_blob,
             ..
-        } = fixture_with_public_body(format, vec![b'x'; 4096]);
+        } = fixture_with_public_body(format, public_body);
+        // The fixture publishes both branches. Their common ancestor counts
+        // once. After deletion the remaining gitlink must not retain a blob.
+        let expected_headers = if keep_private {
+            assert!(expected_blobs.insert(private_blob));
+            3
+        } else {
+            delete_private(&node, private);
+            2
+        };
         let deadline = GitDaemonSessionDeadline::new(
             GitDaemonSessionTimeout::DEFAULT,
             GitDaemonSessionWorkScaling::DEFAULT,
@@ -40,6 +61,14 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         let first = node
             .prepare_visible_upload_pack(&context, &materialized, &WireLimits::default(), &deadline)
             .unwrap();
+        assert_eq!(
+            first
+                .objects
+                .iter()
+                .filter_map(|(id, object)| (object.kind == ObjectType::Blob).then_some(*id))
+                .collect::<BTreeSet<_>>(),
+            expected_blobs
+        );
         let structured: usize = first
             .objects
             .values()
@@ -55,11 +84,11 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         assert!(structured > 0 && blobs >= 4096);
         assert_eq!(
             deadline.shared.disclosure_headers.load(Ordering::Relaxed),
-            2
+            expected_headers
         );
         assert_eq!(
             deadline.fabric_extension(),
-            Duration::from_nanos(953 * (structured as u64 + 2 * 1024))
+            Duration::from_nanos(953 * (structured as u64 + expected_headers * 1024))
         );
         assert_eq!(
             deadline
@@ -74,7 +103,7 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         assert!(Arc::ptr_eq(&first.objects, &resumed.objects));
         assert_eq!(
             deadline.shared.disclosure_headers.load(Ordering::Relaxed),
-            2
+            expected_headers
         );
         assert_eq!(
             deadline
@@ -99,6 +128,7 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
             .unwrap();
         assert!(Arc::ptr_eq(&first.objects, &cached.objects));
         assert_eq!(other.fabric_extension(), Duration::ZERO);
+        assert_eq!(other.shared.disclosure_headers.load(Ordering::Relaxed), 0);
         assert_eq!(
             other.shared.verified_fabric_bytes.load(Ordering::Relaxed),
             0
