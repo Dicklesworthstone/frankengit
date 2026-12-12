@@ -210,6 +210,7 @@ impl Drop for InFlightGuard<'_> {
 pub struct VisibleProjectionCache {
     entry: RwLock<Option<Arc<VisibleProjection>>>,
     in_flight: Mutex<Vec<Arc<InFlightSlot>>>,
+    persist_write_lock: Mutex<()>,
     reused: AtomicU64,
     computed: AtomicU64,
     warmed: AtomicU64,
@@ -1151,12 +1152,16 @@ impl OneNode {
             && published_by_this_caller
             && !loaded_exact_from_disk
             && cache.is_current_generation(materialized.basis().generation())
-            && persistence::store_persisted_projection(
-                &self.service_config.storage_root,
-                persistence_scope,
-                &projection,
+            && matches!(
+                persistence::store_persisted_projection(
+                    &self.service_config.storage_root,
+                    persistence_scope,
+                    &projection,
+                    &cache.persist_write_lock,
+                    || cache.is_current_generation(materialized.basis().generation()),
+                ),
+                Ok(true)
             )
-            .is_ok()
         {
             cache.record_persisted_write();
         }
@@ -1482,7 +1487,13 @@ fn try_incremental_delta_walk(
 
     for &root in &unique_new_roots {
         source.checkpoint()?;
-        if prev.objects.contains_key(&root) {
+        if let Some(existing) = prev.objects.get(&root) {
+            if existing.kind == ObjectType::Blob {
+                // A new ref pointing directly at an existing blob may be popped
+                // before any referencing tree in the canonical walk, changing
+                // body-verification and byte-budget accounting; fall back cleanly.
+                return Ok(None);
+            }
             boundary_hits.insert(root);
         } else {
             if delta_required.len() >= delta_max_objects {
@@ -1614,15 +1625,15 @@ fn try_incremental_delta_walk(
             if child.is_zero() || child.algorithm() != format {
                 return Ok(None);
             }
-            if !admitted.objects().contains(&child) {
-                return Ok(None);
-            }
             if let Some(existing) = prev.objects.get(&child) {
                 if existing.kind != expected {
                     return Ok(None);
                 }
                 boundary_hits.insert(child);
             } else {
+                if !admitted.objects().contains(&child) {
+                    return Ok(None);
+                }
                 if let Some(actual) = delta_known.get(&child)
                     && *actual != expected
                 {

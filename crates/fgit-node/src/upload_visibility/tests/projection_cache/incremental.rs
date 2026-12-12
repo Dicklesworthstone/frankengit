@@ -694,3 +694,269 @@ fn incremental_delta_falls_back_cleanly_when_force_push_shrinks_within_tight_edg
         drop(scratch);
     }
 }
+
+#[test]
+fn promoting_existing_blob_to_ref_root_matches_fresh_oracle_and_enforces_byte_budget() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // Choose a payload whose OID begins with 0x00 so it sorts before every
+        // commit and tree in the repository and the canonical walk pops it
+        // untyped when promoted to a direct ref root.
+        let mut chosen_payload = None;
+        for attempt in 0_u32..4096 {
+            let candidate = format!("existing-blob-promoted-to-root-payload-{attempt:04}\n")
+                .repeat(8)
+                .into_bytes();
+            let blob_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &candidate);
+            if blob_id.as_bytes()[0] == 0x00 {
+                chosen_payload = Some((candidate, blob_id));
+                break;
+            }
+        }
+        let (payload, blob_id) = chosen_payload.expect("found 0x00-prefixed low-OID blob payload");
+        let Fixture { scratch, node, .. } =
+            super::super::fixture_with_configuration(format, payload.clone(), |config| {
+                config.with_persistent_upload_visibility(true)
+            });
+        let initial = prepare(&node).unwrap();
+        assert_eq!(
+            initial.objects.keys().next(),
+            Some(&blob_id),
+            "blob must sort first so canonical walk pops it untyped once promoted to a root"
+        );
+        assert!(
+            !initial.facts.contains_key(&blob_id),
+            "typed blob reached only via tree has no whole-body WalkFacts"
+        );
+        let non_blob_bytes: usize = initial
+            .objects
+            .iter()
+            .filter(|(oid, _)| initial.facts.contains_key(oid))
+            .map(|(_, obj)| obj.size)
+            .sum();
+
+        // Warm a tight-budget service BEFORE promoting the blob so its cache
+        // holds the gen-2 projection (`prev`) where the blob was typed-only.
+        let tight_budget = non_blob_bytes + 16;
+        assert!(non_blob_bytes + payload.len() > tight_budget);
+        let tight_persist = OneNode::open_existing(
+            persistent_config(&scratch.0, format).with_selected_pack_byte_envelope(tight_budget),
+        )
+        .unwrap();
+        let tight_before = prepare(&tight_persist).unwrap();
+        assert_same_projection(&initial, &tight_before);
+
+        // Promote the already-visible blob directly to a ref root without
+        // introducing any new objects.
+        push_ref_with_objects(
+            &node,
+            zero_oid(format),
+            blob_id,
+            b"refs/tags/pinned-blob",
+            &[],
+            b"ij46-promote-existing-blob",
+        );
+
+        let before_walks = node.upload_visibility_persistence_stats().full_walks;
+        let promoted = prepare(&node).unwrap();
+        let after_stats = node.upload_visibility_persistence_stats();
+        assert_eq!(
+            after_stats.full_walks,
+            before_walks + 1,
+            "promoting an existing blob to a root must fall back from fast incremental delta"
+        );
+        assert_eq!(after_stats.incremental_deltas, 0);
+        assert!(
+            promoted.facts.contains_key(&blob_id),
+            "canonical walk must record whole-body WalkFacts for untyped promoted blob root"
+        );
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &promoted, "promoted-blob-root");
+        node.shutdown().unwrap();
+
+        // Now probe the already-warmed tight-budget service at gen-3: before
+        // the existing-blob-root fallback fix, try_incremental_delta_walk
+        // skipped the blob via boundary_hits and falsely accepted this!
+        let tight_oracle = OneNode::open_existing(
+            independent_config(&scratch.0, format).with_selected_pack_byte_envelope(tight_budget),
+        )
+        .unwrap();
+        assert!(
+            prepare(&tight_oracle).is_err(),
+            "fresh oracle refuses untyped blob root exceeding expanded-byte budget"
+        );
+        assert!(
+            prepare(&tight_persist).is_err(),
+            "warmed incremental service must also refuse over-budget promoted blob root"
+        );
+        tight_oracle.shutdown().unwrap();
+        tight_persist.shutdown().unwrap();
+
+        // Cold restart at normal limits hits the persisted projection with
+        // identical untyped-blob-root facts.
+        let restarted = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let reloaded = prepare(&restarted).unwrap();
+        assert_same_projection(&promoted, &reloaded);
+        assert_eq!(
+            restarted
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            1
+        );
+        restarted.shutdown().unwrap();
+        drop(scratch);
+    }
+}
+
+#[test]
+fn stale_generation_persistence_gate_refuses_to_overwrite_newer_file_and_cleans_temp() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            ..
+        } = super::super::fixture_with_configuration(
+            format,
+            b"stale gate test body\n".to_vec(),
+            |config| config.with_persistent_upload_visibility(true),
+        );
+        let derived_path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id(),
+        );
+        let _ = prepare(&node).unwrap();
+        let older_projection = node
+            .service_config
+            .upload_visibility_cache
+            .entry
+            .read()
+            .unwrap()
+            .as_ref()
+            .expect("cached gen-2 projection")
+            .clone();
+
+        // Advance head and persist the newer generation.
+        let blob2 = b"newer generation body\n".to_vec();
+        let blob2_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &blob2);
+        let tree2 = tree_bytes(&[(b"100644", b"file.txt", blob2_id)]);
+        let tree2_id = git_object_id(format, crypto_object_kind(ObjectType::Tree), &tree2);
+        let commit2 = commit_bytes(tree2_id, &[public]);
+        let commit2_id = git_object_id(format, crypto_object_kind(ObjectType::Commit), &commit2);
+        push_ref_with_objects(
+            &node,
+            public,
+            commit2_id,
+            b"refs/heads/public",
+            &[
+                (ObjectType::Blob, blob2),
+                (ObjectType::Tree, tree2),
+                (ObjectType::Commit, commit2),
+            ],
+            b"ij46-stale-gate-push",
+        );
+        let _ = prepare(&node).unwrap();
+        let newer_bytes = std::fs::read(&derived_path).unwrap();
+
+        let scope = persistence::PersistenceScope {
+            tenant_id: node.tenant_id(),
+            repository_id: node.repository_id(),
+            incarnation_id: node.repository_incarnation_id(),
+        };
+        let lock = Mutex::new(());
+        let committed = persistence::store_persisted_projection(
+            &scratch.0,
+            scope,
+            &older_projection,
+            &lock,
+            || false,
+        )
+        .unwrap();
+        assert!(
+            !committed,
+            "stale generation must not commit when can_commit() is false"
+        );
+        assert_eq!(
+            std::fs::read(&derived_path).unwrap(),
+            newer_bytes,
+            "newer persisted projection file must remain untouched"
+        );
+        let leftover_temps: Vec<_> = std::fs::read_dir(derived_path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "stale write must clean up its temp file: {leftover_temps:?}"
+        );
+
+        // Paired permitted twin: can_commit() == true succeeds and replaces cleanly.
+        let allowed = persistence::store_persisted_projection(
+            &scratch.0,
+            scope,
+            &older_projection,
+            &lock,
+            || true,
+        )
+        .unwrap();
+        assert!(allowed);
+        assert_ne!(std::fs::read(&derived_path).unwrap(), newer_bytes);
+        node.shutdown().unwrap();
+        drop(scratch);
+    }
+}
+
+#[test]
+fn corrupted_structural_invariants_with_valid_sha256_trailer_fail_closed() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let payload = b"short blob\n".to_vec();
+        let blob_id = git_object_id(format, crypto_object_kind(ObjectType::Blob), &payload);
+        let Fixture { scratch, node, .. } =
+            super::super::fixture_with_configuration(format, payload, |config| {
+                config.with_persistent_upload_visibility(true)
+            });
+        let derived_path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id(),
+        );
+        let baseline = prepare(&node).unwrap();
+        node.shutdown().unwrap();
+
+        // Craft a structurally invalid file WITH a valid trailing SHA-256:
+        // set has_commit_time (0x04) on a Blob entry in Pass 1 and splice an
+        // 8-byte commit_time immediately after its 1-byte size varint.
+        let raw = std::fs::read(&derived_path).unwrap();
+        let payload_len = raw.len() - 32;
+        let orig_payload = &raw[..payload_len];
+        let oid_bytes = blob_id.as_bytes();
+        let oid_pos = orig_payload
+            .windows(oid_bytes.len())
+            .rposition(|window| window == oid_bytes)
+            .expect("blob OID present in Pass 1 metadata");
+        let flags_pos = oid_pos + oid_bytes.len();
+        assert_eq!(orig_payload[flags_pos], 0x02, "expected plain Blob flags");
+        assert!(orig_payload[flags_pos + 1] < 0x80, "1-byte size varint");
+
+        let mut mutated = Vec::with_capacity(orig_payload.len() + 8 + 32);
+        mutated.extend_from_slice(&orig_payload[..flags_pos]);
+        mutated.push(0x06); // Blob + illegal has_commit_time
+        mutated.push(orig_payload[flags_pos + 1]);
+        mutated.extend_from_slice(&0_i64.to_le_bytes());
+        mutated.extend_from_slice(&orig_payload[flags_pos + 2..]);
+        let new_digest = fgit_crypto::sha256_digest(&mutated);
+        mutated.extend_from_slice(&new_digest);
+        std::fs::write(&derived_path, &mutated).unwrap();
+
+        let recovered = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let rebuilt = prepare(&recovered).unwrap();
+        assert_same_projection(&baseline, &rebuilt);
+        let stats = recovered.upload_visibility_persistence_stats();
+        assert_eq!(stats.persisted_hits, 0);
+        assert_eq!(stats.persisted_seeds, 0);
+        assert_eq!(stats.full_walks, 1);
+        assert_eq!(stats.persisted_writes, 1);
+        recovered.shutdown().unwrap();
+        drop(scratch);
+    }
+}

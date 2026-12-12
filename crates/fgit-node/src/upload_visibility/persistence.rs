@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fgit_crypto::sha256_digest;
 use fgit_pack::basename_path_hash;
@@ -108,13 +108,20 @@ pub(super) fn load_persisted_projection(
 }
 
 /// Atomically encodes and replaces the persisted derived upload-visibility
-/// projection file. Errors are returned for diagnostics/stats only and MUST
-/// remain non-fatal to serving requests.
+/// projection file when `can_commit()` still holds under `commit_lock`.
+///
+/// Encoding, writing the temporary file, and `sync_all()` run lock-free;
+/// `commit_lock` serializes only the final freshness check and atomic rename so
+/// a slower earlier generation can never overwrite a newer persisted file.
+/// Returns `Ok(true)` when replaced, `Ok(false)` when skipped as stale, and
+/// `Err` for non-fatal I/O or limit diagnostics.
 pub(super) fn store_persisted_projection(
     storage_root: &Path,
     scope: PersistenceScope,
     projection: &VisibleProjection,
-) -> Result<(), String> {
+    commit_lock: &Mutex<()>,
+    can_commit: impl FnOnce() -> bool,
+) -> Result<bool, String> {
     let encoded = encode_projection(scope, projection)?;
     let path = persisted_projection_path(storage_root, scope.repository_id, scope.incarnation_id);
     let Some(dir) = path.parent() else {
@@ -130,7 +137,7 @@ pub(super) fn store_persisted_projection(
         seq,
     );
     let tmp_path = dir.join(tmp_name);
-    let write_result = (|| -> Result<(), String> {
+    let write_result = (|| -> Result<bool, String> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -141,11 +148,16 @@ pub(super) fn store_persisted_projection(
         file.sync_all()
             .map_err(|err| format!("sync temp file: {err}"))?;
         drop(file);
+        let _guard = commit_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !can_commit() {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(false);
+        }
         fs::rename(&tmp_path, &path).map_err(|err| format!("rename persisted file: {err}"))?;
         if let Ok(dir_file) = File::open(dir) {
             let _ = dir_file.sync_all();
         }
-        Ok(())
+        Ok(true)
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -239,21 +251,27 @@ fn encode_projection(
     let roots_count_u32 =
         u32::try_from(key.roots.len()).map_err(|_| "projection roots count overflows u32")?;
 
-    // Assign dense deterministic object indices (0..object_count) in sorted
-    // GitOid order, and intern all unique tree entry basenames in the same
-    // deterministic traversal order.
-    let mut oid_to_idx: HashMap<GitOid, u32> = HashMap::new();
+    // Assign dense deterministic object indices (0..object_count) paired with
+    // verified ObjectType in sorted GitOid order, and intern unique tree entry
+    // basenames in the same deterministic traversal order. Caching interned
+    // Arc<[u8]> pointer addresses avoids re-hashing millions of repeated tree
+    // names while preserving exact content-based canonical indices.
+    let mut oid_to_idx: HashMap<GitOid, (u32, ObjectType)> = HashMap::new();
     oid_to_idx
         .try_reserve(object_count)
         .map_err(|_| "allocation failed for oid index table".to_owned())?;
-    for (idx, &oid) in projection.objects.keys().enumerate() {
+    for (idx, (&oid, object)) in projection.objects.iter().enumerate() {
         oid_to_idx.insert(
             oid,
-            u32::try_from(idx).map_err(|_| "object index overflow")?,
+            (
+                u32::try_from(idx).map_err(|_| "object index overflow")?,
+                object.kind,
+            ),
         );
     }
 
     let mut name_to_idx: HashMap<&[u8], u32> = HashMap::new();
+    let mut ptr_to_name_idx: HashMap<usize, u32> = HashMap::new();
     let mut unique_names: Vec<&[u8]> = Vec::new();
     for (oid, object) in projection.objects.iter() {
         if object.kind == ObjectType::Tree {
@@ -264,8 +282,14 @@ fn encode_projection(
                 return Err("tree edge/name length mismatch during persistence encode".to_owned());
             }
             for name in facts.names.iter() {
+                let ptr_key = Arc::as_ptr(name).cast::<u8>() as usize;
+                if ptr_to_name_idx.contains_key(&ptr_key) {
+                    continue;
+                }
                 let slice = name.as_ref();
-                if !name_to_idx.contains_key(slice) {
+                let name_idx = if let Some(&existing) = name_to_idx.get(slice) {
+                    existing
+                } else {
                     let next_idx = u32::try_from(unique_names.len())
                         .map_err(|_| "name table index overflow")?;
                     if unique_names.len() >= MAX_NAME_TABLE_ENTRIES {
@@ -273,12 +297,19 @@ fn encode_projection(
                     }
                     name_to_idx.insert(slice, next_idx);
                     unique_names.push(slice);
-                }
+                    next_idx
+                };
+                ptr_to_name_idx.insert(ptr_key, name_idx);
             }
         }
     }
 
-    let mut out = Vec::with_capacity(4096 + object_count.saturating_mul(32));
+    let estimated_bytes = 4096_usize
+        .saturating_add(object_count.saturating_mul(36))
+        .saturating_add(projection.totals.total_edges.saturating_mul(5))
+        .min(MAX_PERSISTED_PROJECTION_BYTES);
+    let mut out = Vec::new();
+    let _ = out.try_reserve(estimated_bytes);
     // Fixed header + identity binding.
     out.extend_from_slice(&FILE_MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -355,6 +386,9 @@ fn encode_projection(
             push_varint_u64(&mut out, charged_u64);
         }
     }
+    if out.len() + TRAILER_SHA256_BYTES > MAX_PERSISTED_PROJECTION_BYTES {
+        return Err("persisted projection exceeds size cap".to_owned());
+    }
 
     // Pass 2: Edges (dense u32 target indices) + tree basename indices.
     for (oid, object) in projection.objects.iter() {
@@ -368,14 +402,10 @@ fn encode_projection(
             u32::try_from(object.edges.len()).map_err(|_| "object edge count overflow")?;
         push_varint_u32(&mut out, edge_count_u32);
         for &(child, expected) in object.edges.iter() {
-            let Some(&target_idx) = oid_to_idx.get(&child) else {
+            let Some(&(target_idx, target_kind)) = oid_to_idx.get(&child) else {
                 return Err("edge target missing from object table".to_owned());
             };
-            if projection
-                .objects
-                .get(&child)
-                .is_none_or(|target| target.kind != expected)
-            {
+            if target_kind != expected {
                 return Err("edge target kind mismatch during persistence encode".to_owned());
             }
             push_varint_u32(&mut out, target_idx);
@@ -385,7 +415,11 @@ fn encode_projection(
                 return Err("tree missing WalkFacts during edge encode".to_owned());
             };
             for name in facts.names.iter() {
-                let Some(&name_idx) = name_to_idx.get(name.as_ref()) else {
+                let ptr_key = Arc::as_ptr(name).cast::<u8>() as usize;
+                let Some(&name_idx) = ptr_to_name_idx
+                    .get(&ptr_key)
+                    .or_else(|| name_to_idx.get(name.as_ref()))
+                else {
                     return Err("tree name missing from interned table".to_owned());
                 };
                 push_varint_u32(&mut out, name_idx);
@@ -649,6 +683,9 @@ fn decode_and_verify_projection(
         };
         let has_commit_time = (flags & 0x04) != 0;
         let has_facts = (flags & 0x08) != 0;
+        if has_commit_time && kind != ObjectType::Commit {
+            return Ok(PersistedLoad::Miss);
+        }
         if kind != ObjectType::Blob && !has_facts {
             return Ok(PersistedLoad::Miss);
         }
@@ -670,7 +707,7 @@ fn decode_and_verify_projection(
             None
         };
         let charged = if has_facts {
-            if size > stored_limits.max_object_bytes {
+            if size > stored_max_object_bytes {
                 return Ok(PersistedLoad::Miss);
             }
             let Some(next_bytes) = decoded_total_bytes.checked_add(size) else {
@@ -686,6 +723,9 @@ fn decode_and_verify_projection(
             let Ok(charged_usize) = usize::try_from(charged_u64) else {
                 return Ok(PersistedLoad::Miss);
             };
+            if kind == ObjectType::Blob && charged_usize != 0 {
+                return Ok(PersistedLoad::Miss);
+            }
             let Some(next_edges) = decoded_total_edges.checked_add(charged_usize) else {
                 return Ok(PersistedLoad::Miss);
             };
@@ -796,6 +836,23 @@ fn decode_and_verify_projection(
                 return Ok(PersistedLoad::Miss);
             };
             tag_targets.insert(oid, *target_oid);
+        } else if kind == ObjectType::Commit {
+            let Some((_, first_kind)) = edge_vec.first() else {
+                return Ok(PersistedLoad::Miss);
+            };
+            if *first_kind != ObjectType::Tree
+                || edge_vec[1..]
+                    .iter()
+                    .any(|&(_, parent_kind)| parent_kind != ObjectType::Commit)
+            {
+                return Ok(PersistedLoad::Miss);
+            }
+        } else if kind == ObjectType::Tree
+            && edge_vec
+                .iter()
+                .any(|&(_, entry_kind)| !matches!(entry_kind, ObjectType::Tree | ObjectType::Blob))
+        {
+            return Ok(PersistedLoad::Miss);
         }
 
         let (hints, names) = if kind == ObjectType::Tree {
