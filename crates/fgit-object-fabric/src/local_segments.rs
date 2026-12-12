@@ -46,7 +46,9 @@ use super::{
     StoredObjectHeader, VerifiedObject, bounded_read, hex, payload_identity,
     settle_admission_abort, storage_error, sync_directory,
 };
-use crate::{CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput};
+use crate::{
+    CryptoDigest, MicrosegmentBuilder, MicrosegmentIndex, MicrosegmentReader, SegmentRecordInput,
+};
 
 /// Maximum number of objects packed into one batch segment (`4,096`).
 pub const BATCH_SEGMENT_MAX_RECORDS: usize = COMPACTED_MAX_RECORDS as usize;
@@ -136,7 +138,10 @@ impl SyncedSegment {
     pub fn abandon(mut self) -> Result<(), StoreRefusal> {
         self.stage = None;
         self.locations.clear();
-        abort_segment_entries(std::mem::take(&mut self.entries), AdmissionAbortReason::Cancelled)
+        abort_segment_entries(
+            std::mem::take(&mut self.entries),
+            AdmissionAbortReason::Cancelled,
+        )
     }
 }
 
@@ -174,7 +179,8 @@ impl LocalFilesystemFabric {
     ) -> Result<SyncedSegment, StoreRefusal> {
         let (ledger, mut budget) = admission.into_parts();
         let mut entries = Vec::with_capacity(objects.len());
-        let result = self.stage_synced_segment_inner(objects, ledger, &mut budget, &mut entries, live);
+        let result =
+            self.stage_synced_segment_inner(objects, ledger, &mut budget, &mut entries, live);
         let _released = budget.release();
         match result {
             Ok((segment_digest_hex, stage, locations, already_present)) => Ok(SyncedSegment {
@@ -254,7 +260,9 @@ impl LocalFilesystemFabric {
             let existing = if check_loose {
                 match self.load_object_path_within(&self.object_path(identity), identity, None) {
                     Ok(found) => Some(found),
-                    Err(StoreRefusal::ObjectAbsent) => self.load_existing_from_segments(identity)?,
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        self.load_existing_from_segments(identity)?
+                    }
                     Err(err) => return Err(err),
                 }
             } else {
@@ -270,8 +278,8 @@ impl LocalFilesystemFabric {
                 continue;
             }
 
-            let declared_len = u64::try_from(object.payload().len())
-                .map_err(|_| StoreRefusal::LengthOverflow)?;
+            let declared_len =
+                u64::try_from(object.payload().len()).map_err(|_| StoreRefusal::LengthOverflow)?;
             let amount = ResourceVector::from_grades(&[
                 (Grade::Bytes, declared_len.max(1)),
                 (Grade::Objects, 1),
@@ -290,10 +298,8 @@ impl LocalFilesystemFabric {
                 super::StructureVerdict::Verified,
             )?;
             let reserved = ledger.reserve::<ObjectAdmissionPermit>(reservation, grant)?;
-            let actual = ResourceVector::from_grades(&[
-                (Grade::Bytes, declared_len),
-                (Grade::Objects, 1),
-            ]);
+            let actual =
+                ResourceVector::from_grades(&[(Grade::Bytes, declared_len), (Grade::Objects, 1)]);
             if let Err(error) = reserved.can_settle(&actual) {
                 let _settled = reserved.abort_unused(AdmissionAbandoned {
                     reason: AdmissionAbortReason::QuotaWithdrawn,
@@ -352,6 +358,9 @@ impl LocalFilesystemFabric {
             let loc = CompactedObjectLocation {
                 segment_path: stage_path.clone(),
                 open_file: None,
+                record_offset: u64::try_from(rec.record_offset)
+                    .map_err(|_| StoreRefusal::LengthOverflow)?,
+                record_len: rec.record_len,
                 envelope_offset: u64::try_from(rec.envelope_offset)
                     .map_err(|_| StoreRefusal::LengthOverflow)?,
                 envelope_len: rec.envelope_len,
@@ -360,6 +369,7 @@ impl LocalFilesystemFabric {
                 payload_len: u64::try_from(rec.payload_len)
                     .map_err(|_| StoreRefusal::LengthOverflow)?,
                 object_kind: rec.object_kind,
+                leaf: rec.leaf,
             };
             if locations.insert(rec.identity, loc).is_some() {
                 return Err(StoreRefusal::DuplicateObjectIdentity);
@@ -514,12 +524,19 @@ impl LocalFilesystemFabric {
         Ok(created)
     }
 
-    fn load_existing_from_segments(&self, identity: GitOid) -> Result<Option<VerifiedObject>, StoreRefusal> {
+    fn load_existing_from_segments(
+        &self,
+        identity: GitOid,
+    ) -> Result<Option<VerifiedObject>, StoreRefusal> {
         if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
-            return self.load_segment_location_within(&loc, identity, None).map(Some);
+            return self
+                .load_segment_location_within(&loc, identity, None)
+                .map(Some);
         }
         if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
-            return self.load_segment_location_within(&loc, identity, None).map(Some);
+            return self
+                .load_segment_location_within(&loc, identity, None)
+                .map(Some);
         }
         Ok(None)
     }
@@ -617,32 +634,26 @@ impl LocalFilesystemFabric {
             if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err(StoreRefusal::CompactionStateCorrupt);
             }
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|err| storage_error(StorageOperation::ReadBody, err))?;
-            if !meta.file_type().is_file() {
+            let mut file = open_regular_segment_file(&path)
+                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
+            let index = MicrosegmentIndex::open_from_reader(&mut file, &CryptoDigest, &seg_limits)
+                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
+            if index.namespace() != self.namespace.as_slice() {
                 return Err(StoreRefusal::CompactionStateCorrupt);
             }
-            let seg_bytes = bounded_read::read(&path, COMPACTED_MAX_SEGMENT_BYTES as u64)
-                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-            let reader = MicrosegmentReader::open(&seg_bytes, &CryptoDigest, &seg_limits)
-                .map_err(|_| StoreRefusal::CompactionStateCorrupt)?;
-            if reader.namespace() != self.namespace.as_slice() {
-                return Err(StoreRefusal::CompactionStateCorrupt);
-            }
-            let observed_hex = hex(&reader.segment_digest());
+            let observed_hex = hex(&index.segment_digest());
             if observed_hex != stem {
                 return Err(StoreRefusal::CompactionStateCorrupt);
             }
-            let mut locs = Vec::with_capacity(reader.len());
-            let cached_file = if known.len().saturating_add(newly_indexed.len())
-                < MAX_CACHED_SEGMENT_HANDLES
-            {
-                open_regular_segment_file(&path).ok().map(Arc::new)
-            } else {
-                None
-            };
-            for idx in 0..reader.len() {
-                let rec = reader
+            let mut locs = Vec::with_capacity(index.len());
+            let cached_file =
+                if known.len().saturating_add(newly_indexed.len()) < MAX_CACHED_SEGMENT_HANDLES {
+                    Some(Arc::new(file))
+                } else {
+                    None
+                };
+            for idx in 0..index.len() {
+                let rec = index
                     .record_location(idx)
                     .ok_or(StoreRefusal::CompactionStateCorrupt)?;
                 locs.push((
@@ -650,6 +661,9 @@ impl LocalFilesystemFabric {
                     CompactedObjectLocation {
                         segment_path: path.clone(),
                         open_file: cached_file.clone(),
+                        record_offset: u64::try_from(rec.record_offset)
+                            .map_err(|_| StoreRefusal::LengthOverflow)?,
+                        record_len: rec.record_len,
                         envelope_offset: u64::try_from(rec.envelope_offset)
                             .map_err(|_| StoreRefusal::LengthOverflow)?,
                         envelope_len: rec.envelope_len,
@@ -658,6 +672,7 @@ impl LocalFilesystemFabric {
                         payload_len: u64::try_from(rec.payload_len)
                             .map_err(|_| StoreRefusal::LengthOverflow)?,
                         object_kind: rec.object_kind,
+                        leaf: rec.leaf,
                     },
                 ));
             }
@@ -776,10 +791,12 @@ impl LocalFilesystemFabric {
             if !meta.file_type().is_file() {
                 continue;
             }
-            let Ok(seg_bytes) = bounded_read::read(&path, COMPACTED_MAX_SEGMENT_BYTES as u64) else {
+            let Ok(seg_bytes) = bounded_read::read(&path, COMPACTED_MAX_SEGMENT_BYTES as u64)
+            else {
                 continue;
             };
-            let Ok(reader) = MicrosegmentReader::open(&seg_bytes, &CryptoDigest, &seg_limits) else {
+            let Ok(reader) = MicrosegmentReader::open(&seg_bytes, &CryptoDigest, &seg_limits)
+            else {
                 continue;
             };
             if reader.namespace() != self.namespace.as_slice()
@@ -1099,9 +1116,16 @@ mod tests {
                 .expect("publish segment");
             assert!(ledger.close().is_quiescent());
             assert_eq!(receipts.len(), objects.len());
-            assert!(receipts.iter().all(|r| matches!(r, PutIfAbsent::Created { .. })));
+            assert!(
+                receipts
+                    .iter()
+                    .all(|r| matches!(r, PutIfAbsent::Created { .. }))
+            );
             assert_eq!(fs::read_dir(fabric.staging_dir()).unwrap().count(), 0);
-            assert_eq!(fs::read_dir(fabric.batch_segments_dir()).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(fabric.batch_segments_dir()).unwrap().count(),
+                1
+            );
 
             // 4. Cold reopen reads every object identically via whole, header, and blob-stream APIs.
             let reopened = open_fabric(&dir.0, None);
@@ -1136,7 +1160,10 @@ mod tests {
                     .iter()
                     .all(|r| matches!(r, PutIfAbsent::AlreadyPresent { .. }))
             );
-            assert_eq!(fs::read_dir(reopened.batch_segments_dir()).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(reopened.batch_segments_dir()).unwrap().count(),
+                1
+            );
         }
     }
 
@@ -1163,16 +1190,38 @@ mod tests {
         let seg_path = seg_entry.path();
         let original_bytes = fs::read(&seg_path).unwrap();
 
-        // Refused twin A: flip 1 byte inside the segment -> cold reopen refuses fail-closed!
-        let mut flipped = original_bytes.clone();
-        let mid = flipped.len() / 2;
-        flipped[mid] ^= 0xFF;
-        fs::write(&seg_path, &flipped).unwrap();
-        let cold_tampered = open_fabric(&dir.0, None);
+        // Refused twin A1: flip 1 byte inside the segment footer/merkle root ->
+        // cold reopen refuses fail-closed before returning any object.
+        let mut flipped_footer = original_bytes.clone();
+        let footer_byte = flipped_footer.len() - 40;
+        flipped_footer[footer_byte] ^= 0xFF;
+        fs::write(&seg_path, &flipped_footer).unwrap();
+        let cold_bad_footer = open_fabric(&dir.0, None);
         assert!(matches!(
-            cold_tampered.read_whole_bounded(objects[0].identity(), 1024),
+            cold_bad_footer.read_whole_bounded(objects[0].identity(), 1024),
             Err(StoreRefusal::CompactionStateCorrupt)
         ));
+
+        // Refused twin A2: flip 1 byte inside a record's envelope/payload ->
+        // reading across the segment cryptographically detects the tamper and
+        // never returns corrupted object bytes.
+        let mut flipped_body = original_bytes.clone();
+        let mid = flipped_body.len() / 2;
+        flipped_body[mid] ^= 0xFF;
+        fs::write(&seg_path, &flipped_body).unwrap();
+        let cold_bad_body = open_fabric(&dir.0, None);
+        let tampered_errors = objects
+            .iter()
+            .filter(|obj| {
+                cold_bad_body
+                    .read_whole_bounded(obj.identity(), 1024)
+                    .is_err()
+            })
+            .count();
+        assert!(
+            tampered_errors >= 1,
+            "flipping a payload/envelope byte must fail cryptographic readback"
+        );
 
         // Restore valid bytes -> permitted twin reads cleanly!
         fs::write(&seg_path, &original_bytes).unwrap();
@@ -1244,8 +1293,16 @@ mod tests {
             }
         ));
         assert!(ledger_c2.close().is_quiescent());
-        assert_eq!(fs::read_dir(fabric_crash2.staging_dir()).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(fabric_crash2.batch_segments_dir()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(fabric_crash2.staging_dir()).unwrap().count(),
+            0
+        );
+        assert_eq!(
+            fs::read_dir(fabric_crash2.batch_segments_dir())
+                .unwrap()
+                .count(),
+            1
+        );
         let cold2 = open_fabric(&dir2.0, None);
         for obj in &objects {
             assert_eq!(
@@ -1278,5 +1335,54 @@ mod tests {
                 *obj
             );
         }
+    }
+
+    #[test]
+    fn cached_segment_handle_fails_closed_when_segment_unlinked_in_process() {
+        let dir = TempDirGuard::new("unlink-cached-seg");
+        let fabric = open_fabric(&dir.0, None);
+        let objects = make_sorted_blobs(GitHashAlgorithm::Sha1, 8);
+        let (ledger, grant) = ledger_for(&objects);
+        let _ = fabric
+            .put_segment_batch_if_absent(
+                &objects,
+                PlacementAdmission::new(&ledger, grant),
+                &mut || true,
+            )
+            .expect("publish batch segment");
+        assert!(ledger.close().is_quiescent());
+
+        // Sanity: cached read succeeds while the file is linked on disk.
+        let target = objects[0].identity();
+        assert_eq!(
+            fabric
+                .read_whole_bounded(target, 1024)
+                .expect("healthy cached read")
+                .object,
+            objects[0]
+        );
+        assert_eq!(
+            fabric
+                .read_header_bounded(target, 1024)
+                .expect("healthy cached header")
+                .payload_length,
+            objects[0].payload().len() as u64
+        );
+
+        let seg_files: Vec<std::path::PathBuf> = fs::read_dir(fabric.batch_segments_dir())
+            .expect("list batch segments")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(seg_files.len(), 1);
+        fs::remove_file(&seg_files[0]).expect("unlink batch segment");
+
+        assert!(
+            fabric.read_whole_bounded(target, 1024).is_err(),
+            "read_whole_bounded must not serve from an unlinked cached inode"
+        );
+        assert!(
+            fabric.read_header_bounded(target, 1024).is_err(),
+            "read_header_bounded must not serve from an unlinked cached inode"
+        );
     }
 }

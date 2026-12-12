@@ -157,7 +157,7 @@ def classify_storage_path(rel_path: str) -> str:
             f"unclassified root file in FrankenGit storage root: {rel_path}"
         )
 
-    if top in ("objects", "manifests", "retention"):
+    if top in ("objects", "segments", "compacted", "manifests", "retention"):
         return "objects"
     if top == "authority":
         return "authority_db"
@@ -191,6 +191,8 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
     known_top_dirs = frozenset(
         {
             "objects",
+            "segments",
+            "compacted",
             "manifests",
             "retention",
             "authority",

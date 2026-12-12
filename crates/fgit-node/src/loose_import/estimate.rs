@@ -24,7 +24,14 @@ use fgit_codec::{Encoder, encode_body};
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body,
 };
-use fgit_object_fabric::{ObjectEnvelope, ObjectKind, SegmentLimits};
+use fgit_object_fabric::local::{
+    BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES, BATCH_SEGMENT_MAX_PAYLOAD_BYTES,
+    BATCH_SEGMENT_MAX_RECORDS, compacted_segment_limits,
+};
+use fgit_object_fabric::{
+    CryptoDigest, DigestAlgorithm, MicrosegmentBuilder, ObjectEnvelope, ObjectKind, SegmentLimits,
+    SegmentRecordInput,
+};
 use fgit_types::{
     GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256, RefName, RefusalCode, RepositoryId,
     RepositoryIncarnationId,
@@ -34,6 +41,7 @@ use super::control::ImportControl;
 use super::graph;
 use super::layout::{SourceHead, SourceLayout};
 use super::metadata;
+use super::placement;
 use super::source_io::parse_limits;
 use super::{LooseGitImportRefusal, MAX_IMPORT_OBJECTS, MAX_IMPORT_REFS};
 
@@ -44,8 +52,14 @@ pub const ESTIMATE_SCHEMA: &str = "frankengit.estimate.v1";
 /// Coefficients are derived mechanically from FrankenGit's exact storage formats
 /// plus out-of-sample synthetic repository calibration (never fitted on the
 /// acceptance ladder in `scripts/bench/amplification_ladder.tsv`):
-/// - `objects`: exact `expanded_bytes + count * fgob_frame_bytes(object_format)`
-///   computed dynamically through `ObjectEnvelope::encode()`.
+/// - `objects`: for small imports (`< SEGMENT_BATCH_MIN_OBJECTS`), exact
+///   `expanded_bytes + count * fgob_frame_bytes(object_format)` via
+///   `ObjectEnvelope::encode()`. For bulk imports (`>= SEGMENT_BATCH_MIN_OBJECTS`,
+///   `frankengit-pc9g`), objects `<= 4 MiB` are packed into immutable
+///   `Microsegment` files under `segments/<ns>/*.seg` whose per-record and
+///   per-segment framing bytes are computed dynamically through
+///   `MicrosegmentBuilder::build()`, while objects `> 4 MiB` stay loose FGOB
+///   files under `objects/<ns>/`.
 /// - `other` (`received_pack_cache`): exact `ReceivedPackCache` admission rule
 ///   (`raw_bytes <= 64 MiB`, `raw_bytes + objects * 512 + 1024 <= 128 MiB`, max 64
 ///   packs) and exact `persistence.rs` record size (`134 + raw + objects * (oid_len + 9)`).
@@ -55,7 +69,7 @@ pub const ESTIMATE_SCHEMA: &str = "frankengit.estimate.v1";
 ///   files up to `1.5 MiB` (out-of-sample synthetic lexical density; files above
 ///   single-segment capacity become typed `segment_bytes` omissions under `1v5k`)
 ///   + `128 B` per tip file/omission + `96 B` per commit (ancestry graph).
-pub const ESTIMATE_MODEL_VERSION: &str = "fg-estimate-structural-v1";
+pub const ESTIMATE_MODEL_VERSION: &str = "fg-estimate-structural-v2";
 
 /// Largest `--max-expanded-mib` import profile (`16,384 MiB`).
 pub const MAX_IMPORT_EXPANDED_BYTES: u64 = graph::MAX_EXPLICIT_OBJECT_BYTES;
@@ -399,6 +413,101 @@ pub fn fgob_per_object_envelope_bytes(format: GitHashAlgorithm) -> Result<u64, E
     Ok(FGOB_PREFIX_BYTES.saturating_add(encoded.len() as u64))
 }
 
+/// Exact framing overhead for immutable batch microsegments (`segments/<ns>/*.seg`),
+/// derived dynamically from `MicrosegmentBuilder` with zero hard-coded constants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchSegmentFramingBytes {
+    /// Fixed per-segment header + index header + footer bytes.
+    pub per_segment_bytes: u64,
+    /// Fixed per-record envelope + record frame + index entry bytes (excluding payload).
+    pub per_record_bytes: u64,
+}
+
+/// Compute exact `Microsegment` framing overhead for `format` by building a
+/// 1-record and 2-record segment directly through `fgit_object_fabric::MicrosegmentBuilder`.
+pub fn batch_segment_framing_bytes(
+    format: GitHashAlgorithm,
+) -> Result<BatchSegmentFramingBytes, EstimateRefusal> {
+    let namespace = crate::object_namespace(
+        RepositoryId::from_bytes([0_u8; 16]),
+        RepositoryIncarnationId::from_bytes([0_u8; 16]),
+    );
+    let limits = compacted_segment_limits(&SegmentLimits::default());
+    let hasher = CryptoDigest;
+    let empty_commitment = hasher
+        .payload_commitment(ObjectKind::Blob, &[])
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+    let make_record = |fill_hex: &str| -> Result<SegmentRecordInput, EstimateRefusal> {
+        let oid = match format {
+            GitHashAlgorithm::Sha1 => GitOid::from_hex(format, &fill_hex.repeat(20)),
+            GitHashAlgorithm::Sha256 => GitOid::from_hex(format, &fill_hex.repeat(32)),
+        }
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+        let envelope = ObjectEnvelope::new(
+            namespace.clone(),
+            oid,
+            ObjectKind::Blob,
+            0,
+            empty_commitment,
+            crate::OBJECT_CODEC_NAMESPACE.to_vec(),
+            empty_commitment,
+            None,
+            &limits,
+        )
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+        Ok(SegmentRecordInput {
+            envelope,
+            payload: Vec::new(),
+        })
+    };
+
+    let rec1 = make_record("11")?;
+    let rec2 = make_record("22")?;
+
+    let mut b1 = MicrosegmentBuilder::new(&hasher, limits.clone());
+    b1.push(rec1.clone())
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+    let seg1_len = b1
+        .build()
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?
+        .as_bytes()
+        .len() as u64;
+
+    let mut b2 = MicrosegmentBuilder::new(&hasher, limits);
+    b2.push(rec1)
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+    b2.push(rec2)
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?;
+    let seg2_len = b2
+        .build()
+        .map_err(|err| EstimateRefusal::EnvelopeEncoding {
+            detail: err.to_string(),
+        })?
+        .as_bytes()
+        .len() as u64;
+
+    let per_record_bytes = seg2_len.saturating_sub(seg1_len);
+    let per_segment_bytes = seg1_len.saturating_sub(per_record_bytes);
+    Ok(BatchSegmentFramingBytes {
+        per_segment_bytes,
+        per_record_bytes,
+    })
+}
+
 /// Predict the FrankenGit stored footprint of a local Git source directory
 /// without writing to the source, any storage root, or any temporary directory.
 pub fn estimate_local_git_repository(
@@ -455,6 +564,18 @@ pub fn estimate_local_git_repository(
     let mut by_kind = EstimateByKind::default();
     let mut expanded_bytes: u64 = 0;
     let mut max_object_bytes: u64 = 0;
+    let mut oversized_for_segment_count: u64 = 0;
+    let mut segmentable_payload_bytes: u64 = 0;
+    let segment_object_limit = BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES as u64;
+    let mut record_size = |size: u64| {
+        expanded_bytes = expanded_bytes.saturating_add(size);
+        max_object_bytes = max_object_bytes.max(size);
+        if size > segment_object_limit {
+            oversized_for_segment_count = oversized_for_segment_count.saturating_add(1);
+        } else {
+            segmentable_payload_bytes = segmentable_payload_bytes.saturating_add(size);
+        }
+    };
     let mut edges_left = MAX_ESTIMATE_GRAPH_EDGES;
 
     // Walk the complete reachable closure. Blobs are inspected by header only;
@@ -481,8 +602,7 @@ pub fn estimate_local_git_repository(
             blob_sizes.insert(oid, header_size);
             observed_kinds.insert(oid, ObjectType::Blob);
             by_kind.blob = by_kind.blob.saturating_add(1);
-            expanded_bytes = expanded_bytes.saturating_add(header_size);
-            max_object_bytes = max_object_bytes.max(header_size);
+            record_size(header_size);
             continue;
         }
 
@@ -531,8 +651,7 @@ pub fn estimate_local_git_repository(
             ObjectType::Tag => by_kind.tag = by_kind.tag.saturating_add(1),
             ObjectType::Blob => {}
         }
-        expanded_bytes = expanded_bytes.saturating_add(body_len);
-        max_object_bytes = max_object_bytes.max(body_len);
+        record_size(body_len);
 
         for (child, child_kind) in edges {
             control.checkpoint()?;
@@ -552,8 +671,7 @@ pub fn estimate_local_git_repository(
                 blob_sizes.insert(child, blob_size);
                 observed_kinds.insert(child, ObjectType::Blob);
                 by_kind.blob = by_kind.blob.saturating_add(1);
-                expanded_bytes = expanded_bytes.saturating_add(blob_size);
-                max_object_bytes = max_object_bytes.max(blob_size);
+                record_size(blob_size);
             } else {
                 enqueue_oid(
                     child,
@@ -576,7 +694,31 @@ pub fn estimate_local_git_repository(
         .saturating_add(by_kind.blob)
         .saturating_add(by_kind.tag);
     let per_object_envelope = fgob_per_object_envelope_bytes(object_format)?;
-    let envelope_bytes = object_count.saturating_mul(per_object_envelope);
+    let envelope_bytes = if object_count >= placement::SEGMENT_BATCH_MIN_OBJECTS as u64 {
+        let seg_framing = batch_segment_framing_bytes(object_format)?;
+        let segmented_count = object_count.saturating_sub(oversized_for_segment_count);
+        let estimated_segments = if segmented_count == 0 {
+            0
+        } else {
+            let by_records = segmented_count.div_ceil(BATCH_SEGMENT_MAX_RECORDS as u64);
+            let by_raw_payload = segmentable_payload_bytes
+                .max(1)
+                .div_ceil(BATCH_SEGMENT_MAX_PAYLOAD_BYTES);
+            let est_encoded = segmented_count
+                .saturating_mul(placement::SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT as u64)
+                .saturating_add(segmentable_payload_bytes);
+            let by_encoded = est_encoded
+                .max(1)
+                .div_ceil(placement::SEGMENT_TARGET_ENCODED_BYTES as u64);
+            by_records.max(by_raw_payload).max(by_encoded).max(1)
+        };
+        oversized_for_segment_count
+            .saturating_mul(per_object_envelope)
+            .saturating_add(segmented_count.saturating_mul(seg_framing.per_record_bytes))
+            .saturating_add(estimated_segments.saturating_mul(seg_framing.per_segment_bytes))
+    } else {
+        object_count.saturating_mul(per_object_envelope)
+    };
     let objects_component = expanded_bytes.saturating_add(envelope_bytes);
 
     // Walk the HEAD tip tree (reusing cached structural trees + blob_sizes,

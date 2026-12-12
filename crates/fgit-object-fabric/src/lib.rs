@@ -756,6 +756,7 @@ pub struct RecordLocation {
     pub envelope_len: usize,
     pub payload_offset: usize,
     pub payload_len: usize,
+    pub leaf: Commitment,
 }
 
 #[derive(Debug, Clone)]
@@ -768,6 +769,230 @@ struct RecordMeta {
     payload_len: usize,
     envelope: ObjectEnvelope,
     leaf: Commitment,
+}
+
+/// Structural, index-only view of a canonical microsegment opened in
+/// `O(header + footer + index)` I/O without reading record payload bytes.
+///
+/// Validates the segment header, footer, record-span contiguity, strict
+/// identity ordering, and Merkle root over the index leaves. Individual object
+/// reads remain responsible for verifying each record's `ObjectEnvelope`,
+/// native `GitOid`, and SHA-256 payload commitment against the bytes on disk.
+#[derive(Debug, Clone)]
+pub struct MicrosegmentIndex {
+    namespace: Vec<u8>,
+    records: Vec<RecordLocation>,
+    merkle_root: Commitment,
+    segment_digest: Commitment,
+    file_len: u64,
+}
+
+impl MicrosegmentIndex {
+    pub fn open_from_reader<R: std::io::Read + std::io::Seek, H: DigestAlgorithm>(
+        reader: &mut R,
+        hasher: &H,
+        limits: &SegmentLimits,
+    ) -> Result<Self, FabricError> {
+        use std::io::SeekFrom;
+
+        let file_len_u64 = reader
+            .seek(SeekFrom::End(0))
+            .map_err(|_| FabricError::Truncated)?;
+        let file_len = usize::try_from(file_len_u64).map_err(|_| FabricError::SegmentTooLarge)?;
+        if file_len > limits.max_segment_bytes {
+            return Err(FabricError::SegmentTooLarge);
+        }
+        if file_len < FOOTER_BYTES {
+            return Err(FabricError::Truncated);
+        }
+        let footer_offset = file_len
+            .checked_sub(FOOTER_BYTES)
+            .ok_or(FabricError::Truncated)?;
+
+        // Read bounded header prefix only (`<= 12 + max_namespace_bytes`).
+        let header_cap = 12usize
+            .checked_add(limits.max_namespace_bytes)
+            .ok_or(FabricError::LengthOverflow)?
+            .min(footer_offset);
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| FabricError::Truncated)?;
+        let mut header_buf = vec![0_u8; header_cap];
+        reader
+            .read_exact(&mut header_buf)
+            .map_err(|_| FabricError::Truncated)?;
+        let mut header = Cursor::new(&header_buf);
+        header.expect_magic(*SEGMENT_MAGIC)?;
+        let version = header.read_u16()?;
+        if version != FORMAT_VERSION {
+            return Err(FabricError::UnknownVersion(version));
+        }
+        let namespace = header.read_prefixed_bytes(limits.max_namespace_bytes)?;
+        validate_namespace(&namespace, limits)?;
+        let record_count = header.read_u32()?;
+        if record_count == 0 {
+            return Err(FabricError::EmptyNamespace);
+        }
+        if record_count > limits.max_records {
+            return Err(FabricError::TooManyRecords);
+        }
+        let records_start = header.position();
+
+        // Read fixed-size footer at the tail of the file.
+        reader
+            .seek(SeekFrom::Start(
+                u64::try_from(footer_offset).map_err(|_| FabricError::LengthOverflow)?,
+            ))
+            .map_err(|_| FabricError::Truncated)?;
+        let mut footer_buf = [0_u8; FOOTER_BYTES];
+        reader
+            .read_exact(&mut footer_buf)
+            .map_err(|_| FabricError::Truncated)?;
+        let footer = parse_footer(&footer_buf)?;
+        if footer.record_count != record_count {
+            return Err(FabricError::InvalidFooter);
+        }
+        let index_offset =
+            usize::try_from(footer.index_offset).map_err(|_| FabricError::InvalidFooter)?;
+        let index_len =
+            usize::try_from(footer.index_len).map_err(|_| FabricError::InvalidFooter)?;
+        let index_end = index_offset
+            .checked_add(index_len)
+            .ok_or(FabricError::InvalidFooter)?;
+        if index_offset < records_start || index_end != footer_offset {
+            return Err(FabricError::InvalidFooter);
+        }
+
+        // Read ONLY the index section (never the object payloads).
+        reader
+            .seek(SeekFrom::Start(footer.index_offset))
+            .map_err(|_| FabricError::Truncated)?;
+        let mut index_buf = vec![0_u8; index_len];
+        reader
+            .read_exact(&mut index_buf)
+            .map_err(|_| FabricError::Truncated)?;
+        let mut cursor = Cursor::new(&index_buf);
+        cursor.expect_magic(*INDEX_MAGIC)?;
+        if cursor.read_u32()? != record_count {
+            return Err(FabricError::InvalidIndex);
+        }
+
+        let count_usize = usize::try_from(record_count).map_err(|_| FabricError::LengthOverflow)?;
+        let mut records = Vec::with_capacity(count_usize);
+        let mut leaves = Vec::with_capacity(count_usize);
+        let mut expected_offset = records_start;
+        let mut prev_oid: Option<GitOid> = None;
+
+        for _ in 0..record_count {
+            let identity = cursor.read_object_identity(limits)?;
+            if let Some(prev) = prev_oid {
+                match prev.cmp(&identity) {
+                    Ordering::Greater => return Err(FabricError::NonCanonicalRecordOrder),
+                    Ordering::Equal => return Err(FabricError::DuplicateObjectIdentity),
+                    Ordering::Less => {}
+                }
+            }
+            prev_oid = Some(identity);
+
+            let record_offset =
+                usize::try_from(cursor.read_u64()?).map_err(|_| FabricError::InvalidIndex)?;
+            let record_len =
+                usize::try_from(cursor.read_u32()?).map_err(|_| FabricError::InvalidIndex)?;
+            let object_kind = ObjectKind::from_wire(cursor.read_u8()?)?;
+            let payload_len_u64 = cursor.read_u64()?;
+            let _payload_commitment = cursor.read_commitment()?;
+            let leaf = cursor.read_commitment()?;
+
+            if record_offset != expected_offset || record_len > limits.max_record_bytes {
+                return Err(FabricError::InvalidIndex);
+            }
+            let payload_len =
+                usize::try_from(payload_len_u64).map_err(|_| FabricError::RecordTooLarge)?;
+            let frame_and_payload = 16usize
+                .checked_add(payload_len)
+                .ok_or(FabricError::LengthOverflow)?;
+            let envelope_len = record_len
+                .checked_sub(frame_and_payload)
+                .ok_or(FabricError::InvalidIndex)?;
+            if envelope_len == 0 || envelope_len > limits.max_envelope_bytes {
+                return Err(FabricError::EnvelopeTooLarge);
+            }
+            let envelope_offset = record_offset
+                .checked_add(8)
+                .ok_or(FabricError::LengthOverflow)?;
+            let payload_offset = envelope_offset
+                .checked_add(envelope_len)
+                .and_then(|value| value.checked_add(8))
+                .ok_or(FabricError::LengthOverflow)?;
+            expected_offset = record_offset
+                .checked_add(record_len)
+                .ok_or(FabricError::LengthOverflow)?;
+
+            records.push(RecordLocation {
+                identity,
+                object_kind,
+                record_offset,
+                record_len,
+                envelope_offset,
+                envelope_len,
+                payload_offset,
+                payload_len,
+                leaf,
+            });
+            leaves.push(leaf);
+        }
+
+        if expected_offset != index_offset || !cursor.is_finished() {
+            return Err(FabricError::InvalidIndex);
+        }
+        let computed_root = merkle_root(hasher, &leaves)?;
+        if computed_root != footer.merkle_root {
+            return Err(FabricError::MerkleRootMismatch);
+        }
+
+        Ok(Self {
+            namespace,
+            records,
+            merkle_root: footer.merkle_root,
+            segment_digest: footer.segment_digest,
+            file_len: file_len_u64,
+        })
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &[u8] {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    #[must_use]
+    pub const fn merkle_root(&self) -> Commitment {
+        self.merkle_root
+    }
+
+    #[must_use]
+    pub const fn segment_digest(&self) -> Commitment {
+        self.segment_digest
+    }
+
+    #[must_use]
+    pub const fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    #[must_use]
+    pub fn record_location(&self, index: usize) -> Option<RecordLocation> {
+        self.records.get(index).copied()
+    }
 }
 
 /// Verified read-only view over a canonical microsegment.
@@ -991,6 +1216,7 @@ impl<'a, H: DigestAlgorithm> MicrosegmentReader<'a, H> {
             envelope_len: record.envelope_len,
             payload_offset: record.payload_offset,
             payload_len: record.payload_len,
+            leaf: record.leaf,
         })
     }
 
@@ -2302,5 +2528,53 @@ mod tests {
 
         assert_eq!(build(encoded_len - 1), Err(FabricError::EnvelopeTooLarge));
         build(encoded_len).expect("an envelope of exactly the bound is admissible");
+    }
+
+    #[test]
+    fn microsegment_index_open_from_reader_matches_full_reader_and_refuses_tampering() {
+        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, limits());
+        for tag in [b'a', b'b', b'c'] {
+            builder
+                .push(SegmentRecordInput {
+                    envelope: envelope(tag),
+                    payload: payload(tag),
+                })
+                .expect("push record");
+        }
+        let segment = builder.build().expect("build segment");
+        let full = MicrosegmentReader::open(segment.as_bytes(), &CryptoDigest, &limits())
+            .expect("full open");
+        let mut cursor = std::io::Cursor::new(segment.as_bytes());
+        let fast = MicrosegmentIndex::open_from_reader(&mut cursor, &CryptoDigest, &limits())
+            .expect("index-only open");
+
+        assert_eq!(fast.namespace(), full.namespace());
+        assert_eq!(fast.len(), full.len());
+        assert_eq!(fast.merkle_root(), full.merkle_root());
+        assert_eq!(fast.segment_digest(), full.segment_digest());
+        assert_eq!(fast.file_len(), segment.as_bytes().len() as u64);
+        for i in 0..full.len() {
+            assert_eq!(fast.record_location(i), full.record_location(i));
+        }
+
+        // Flip a byte inside the footer merkle_root: must refuse with MerkleRootMismatch.
+        let mut bad_footer = segment.as_bytes().to_vec();
+        let merkle_byte = bad_footer.len() - COMMITMENT_BYTES - 1;
+        bad_footer[merkle_byte] ^= 0x01;
+        let mut bad_cursor = std::io::Cursor::new(bad_footer.as_slice());
+        assert_eq!(
+            MicrosegmentIndex::open_from_reader(&mut bad_cursor, &CryptoDigest, &limits())
+                .expect_err("corrupted merkle root must fail"),
+            FabricError::MerkleRootMismatch
+        );
+
+        // Flip a byte in the header magic: must refuse.
+        let mut bad_header = segment.as_bytes().to_vec();
+        bad_header[0] ^= 0xFF;
+        let mut bad_h_cursor = std::io::Cursor::new(bad_header.as_slice());
+        assert!(
+            MicrosegmentIndex::open_from_reader(&mut bad_h_cursor, &CryptoDigest, &limits())
+                .is_err()
+        );
     }
 }

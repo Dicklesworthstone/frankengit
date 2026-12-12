@@ -22,9 +22,11 @@ use fgit_types::{
     RepositoryIncarnationId, TenantId,
 };
 
+use super::super::control::ImportControl;
+use super::super::placement;
 use super::{
-    ESTIMATE_MODEL_VERSION, ESTIMATE_SCHEMA, EstimateRefusal, estimate_local_git_repository,
-    fgob_per_object_envelope_bytes,
+    ESTIMATE_MODEL_VERSION, ESTIMATE_SCHEMA, EstimateRefusal, batch_segment_framing_bytes,
+    estimate_local_git_repository, fgob_per_object_envelope_bytes,
 };
 use crate::{NodeConfig, OneNode};
 
@@ -293,6 +295,8 @@ fn actual_storage_components(root: &Path) -> (u64, u64, u64, u64) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = dir_apparent_bytes(&path);
         if name == "objects"
+            || name == "segments"
+            || name == "compacted"
             || name == "manifests"
             || name == "retention"
             || name == "object-publication-v1.lock"
@@ -361,6 +365,53 @@ fn envelope_bytes_match_real_fabric_encoder_in_sha1_and_sha256() {
         )
         .unwrap();
         assert_eq!(expected, 8 + env.encode().unwrap().len() as u64);
+    }
+}
+
+#[test]
+fn batch_segment_framing_matches_real_fabric_encoder_in_sha1_and_sha256() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let framing = batch_segment_framing_bytes(format).unwrap();
+        let scratch = ScratchDir::new("seg-frame");
+        let tenant = TenantId::from_bytes([0x11; 16]);
+        let repo = RepositoryId::from_bytes([0x22; 16]);
+        let cfg =
+            NodeConfig::new(scratch.path().to_path_buf(), tenant, repo).with_object_format(format);
+        let (mut node, _) = OneNode::init(cfg).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let mut blobs = Vec::new();
+        let mut total_payload = 0_u64;
+        for idx in 0..70_u32 {
+            let payload = format!("batch-segment-framing-sample-{idx:04}").into_bytes();
+            total_payload += payload.len() as u64;
+            let verified = node
+                .verified_git_object_within(ObjectType::Blob, payload, 1024 * 1024)
+                .unwrap();
+            blobs.push(verified);
+        }
+        blobs.sort_by_key(|v| v.identity());
+        let mut live = || true;
+        let control = ImportControl::new(&mut live);
+        let mut placements = placement::Placements::new(&node).with_segment_batches(true);
+        for verified in blobs {
+            let oid = verified.identity();
+            let ident = fgit_crypto::IdentifiedGitObject::identify(
+                format,
+                ObjectType::Blob,
+                verified.payload().to_vec(),
+            );
+            placements.push(oid, ident, &control).unwrap();
+        }
+        placements.finish(&control).unwrap();
+        node.shutdown().unwrap();
+
+        let seg_bytes = dir_apparent_bytes(&scratch.path().join("segments"));
+        let expected_seg_bytes =
+            total_payload + framing.per_segment_bytes + 70_u64 * framing.per_record_bytes;
+        assert_eq!(
+            seg_bytes, expected_seg_bytes,
+            "batch segment framing must match real LocalFilesystemFabric .seg size to the byte for {format:?}"
+        );
     }
 }
 

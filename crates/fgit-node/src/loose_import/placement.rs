@@ -25,8 +25,8 @@ const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Git's `transfer.unpackLimit`; avoids tiny-segment fragmentation on small
 /// imports while eliminating thousands of per-object `fsync`s on bulk imports).
 pub(super) const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
-const SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT: usize = 512;
-const SEGMENT_TARGET_ENCODED_BYTES: usize = 14 * 1024 * 1024;
+pub(super) const SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT: usize = 512;
+pub(super) const SEGMENT_TARGET_ENCODED_BYTES: usize = 14 * 1024 * 1024;
 
 pub(super) struct Placements<'a> {
     node: &'a OneNode,
@@ -262,7 +262,9 @@ impl Placements<'_> {
             if !ledger.close().is_quiescent() {
                 return Err(node_error(NodeRefusal::ResourceContainment));
             }
-            return control.after(result, |e| node_error(NodeRefusal::from(e))).map(|_| ());
+            return control
+                .after(result, |e| node_error(NodeRefusal::from(e)))
+                .map(|_| ());
         }
         let staged = self.node.fabric.stage_batch_if_absent(
             pending_objects,

@@ -19,6 +19,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
     def test_classifier_accepts_every_known_storage_path(self) -> None:
         expected = {
             "objects/abcd/0001/1234": "objects",
+            "segments/abcd/deadbeef.seg": "objects",
+            "compacted/abcd/segments/deadbeef.seg": "objects",
             "object-publication-v1.lock": "objects",
             "manifests/seg-001": "objects",
             "retention/roots/r1": "objects",
