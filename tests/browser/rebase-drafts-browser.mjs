@@ -47,17 +47,22 @@ class CDP {
   close() { for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(Error('CDP closed')); } this.pending.clear(); this.socket?.close(); }
 }
 const assets = new Set(['rebase.mjs', 'rebase-data.mjs', 'rebase-inspection.mjs', 'rebase-view.mjs',
-  'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'source-edit-protocol.mjs', 'source-edit-patch.mjs']);
+  'pulls-core.mjs', 'pulls-candidate.mjs', 'pulls-actions.mjs', 'pulls-comments.mjs',
+  'source-edit-protocol.mjs', 'source-edit-patch.mjs']);
 const security = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin',
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
 };
-let f, chrome, browser, page, chromeExited;
+let f, chrome, browser, page, chromeExited, report;
 const scratch = await mkdtemp(join(tmpdir(), 'fg-rebase-draft-browser-'));
 const results = [], hashes = {};
 const check = (name, value) => { assert(value, name); results.push(name); };
 const server = createServer(async (req, res) => {
+  // Match the native HTTP/1 response lifetime. Chromium can replay a POST
+  // on a reused socket if it drops before headers. Keep the full reply loss
+  // below and require exactly one apply at the server, including recovery.
+  res.setHeader('Connection', 'close');
   try {
     let name;
     if (req.method === 'GET' && req.url === '/repo.git/ui/rebase/') name = 'rebase.html';
@@ -150,23 +155,44 @@ try {
     check(`${algorithm}: pending write blocks draft replacement`, await page.eval(`${e('save-draft')}.disabled && ${e('load-draft')}.disabled && ${e('resume-draft')}.disabled`));
     const pending = JSON.parse(await page.eval(`${e('pending')}.textContent`)); f.config.lose = true;
     await page.eval(`${e('confirm-send')}.checked=true`); await click('send');
+    const sent = f.calls.filter(c => c.endpoint === 'source/rebase/apply');
+    assert.equal(sent.length, 1, `${algorithm}: browser must send the original apply once`);
+    assert.equal(new Headers(sent[0].options.headers).get('Idempotency-Key'), pending.key);
     check(`${algorithm}: lost reply retains original key and uncertainty`, JSON.parse(await page.eval(`${e('pending')}.textContent`)).key === pending.key && await page.eval(`${e('status')}.textContent.includes('Outcome unknown')`));
     const receiptPath = await download('save-receipt', 'frankengit-rebase-retry.json'); const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
     check(`${algorithm}: publication recovery remains a distinct original-key receipt`, receipt.schema === 'frankengit-rebase-retry-v1' && receipt.key === pending.key);
     f.config.lose = false; f.config.outcome = 'committed'; await click('recover');
     check(`${algorithm}: outcome lookup is bodyless and retains original key`, f.calls.at(-1).endpoint === 'outcomes' && f.calls.at(-1).options.body === undefined && new Headers(f.calls.at(-1).options.headers).get('Idempotency-Key') === pending.key);
-    check(`${algorithm}: recovery settles without another apply`, f.calls.filter(c => c.endpoint.endsWith('/apply')).length === 1 && await page.eval(`${e('pending')}.textContent==='No outstanding history rewrite.'`));
+    const applies = f.calls.filter(c => c.endpoint.endsWith('/apply')).length;
+    assert.equal(applies, 1, `${algorithm}: recovery must not repeat the apply`);
+    const outcome = await page.eval(`${e('status')}.textContent`);
+    assert.match(outcome, /Recovered canonical committed/);
+    check(`${algorithm}: recovery settles without another apply`, await page.eval(`${e('pending')}.textContent==='No outstanding history rewrite.'`));
     await click('disconnect'); check(`${algorithm}: disconnect clears token and draft view`, await page.eval(`${e('token')}.value==='' && ${e('report')}.textContent==='' && ${e('draft-file')}.value===''`));
   }
   check('no uncaught browser exceptions', !page.events.some(e => e.method === 'Runtime.exceptionThrown'));
   check('no CSP violations', !page.events.some(e => e.method === 'Log.entryAdded' && /Content Security Policy|violates.*directive/i.test(e.params.entry.text)));
-  console.log(JSON.stringify({ evidence: 'Real Chromium with synthetic native-wire HTTP fixture; NOT native Rust/fg integration', browser: version.product,
-    node: process.version, checks: results.length, passed: results, asset_sha256: hashes }, null, 2));
+  assert.deepEqual(Object.keys(hashes).filter(name => name.endsWith('.mjs')).sort(), [...assets].sort());
+  report = { evidence: 'Real Chromium with synthetic native-wire HTTP fixture; NOT native Rust/fg integration', browser: version.product,
+    node: process.version, checks: results.length, passed: results, asset_sha256: hashes };
 } catch (error) {
   if (page) console.error(JSON.stringify({ diagnostic: await page.eval('({url:location.href,title:document.title,text:document.body?.innerText?.slice(0,1500)})').catch(() => null), events: page.events.filter(e => ['Runtime.exceptionThrown','Log.entryAdded'].includes(e.method)).slice(-10) }));
   throw error;
 } finally {
-  page?.close(); browser?.close();
-  if (chrome && chrome.exitCode === null) { chrome.kill('SIGTERM'); await Promise.race([chromeExited, delay(2000)]); if (chrome.exitCode === null) { chrome.kill('SIGKILL'); await chromeExited; } }
-  server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(scratch, { recursive: true, force: true });
+  page?.close();
+  if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+    // Let the browser flush its profile before removing the private directory.
+    // Its process exit can race the final DevTools response.
+    const stop = setTimeout(() => chrome.kill('SIGKILL'), 2000);
+    try {
+      if (browser) await Promise.race([chromeExited, browser.call('Browser.close')]).catch(() => chrome.kill('SIGTERM'));
+      else chrome.kill('SIGTERM');
+      await chromeExited;
+    } finally { clearTimeout(stop); }
+  }
+  browser?.close();
+  await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
 }
+assert.equal(chrome.exitCode, 0, `Chrome did not exit cleanly (${chrome.signalCode ?? chrome.exitCode})`);
+console.log(JSON.stringify(report, null, 2));
