@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# cr3p. Keep the same one-commit advance while growing the verified base.
+# Full uses >10M tree edges. Smoke is a harness and correctness check only.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
+# shellcheck source=../../lib.sh
+source "$root/scripts/e2e/lib.sh"
+
+fge_init visibility-scaling
+fge_kind benchmark
+fge_context bead frankengit-cr3p
+profile="${VISIBILITY_PROFILE:-full}"
+fge_context profile "$profile"
+fge_context non_claim 'Loopback external timings and derived file sizes only. No attribution to individual encode or sync calls.'
+fge_phase setup
+: "${FG_BIN:?prebuilt fg required}" "${FG_SOURCE:?supply source SHA}"
+[[ $FG_SOURCE =~ ^[0-9a-f]{40}$ ]] || fge_die 'provide a full source revision for the supplied binary'
+[[ -x "$FG_BIN" ]] || fge_die 'supply an executable fg binary'
+pin=git-2.54.0
+oracle="$root/scripts/e2e/oracle/oracle.sh"
+fge_run pin "$oracle" verify "$pin" || fge_die 'stock client pin verification failed'
+prefix="${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}/installs/$pin"
+fge_context binary_revision "$FG_SOURCE"
+fge_context binary_sha256 "$(fge_digest_file "$FG_BIN")"
+work=$(fge_tempdir visibility-scaling)
+fge_phase action
+rc=0
+python3 -B "$root/scripts/e2e/suites/benchmark/visibility_scaling.py" \
+  "$FG_BIN" "$FG_SOURCE" "$prefix" "$work" "$profile" || rc=$?
+fge_phase assert
+if [[ -s "$work/observations.ndjson" ]]; then
+  fge_artifact work/visibility-scaling/observations.ndjson visibility-samples
+fi
+fge_assert_exit VIS-SCALE-001 0 "$rc" 'both hash formats, persistence off/on and A/A repeat match pinned stock clients and drain'
+fge_phase teardown

@@ -1182,7 +1182,11 @@ impl OneNode {
                     persistence_scope,
                     &projection,
                     &cache.persist_write_lock,
-                    || cache.is_current_generation(materialized.basis().generation()),
+                    || {
+                        !deadline.expired()
+                            && !request.authority().is_cancel_requested()
+                            && cache.is_current_generation(materialized.basis().generation())
+                    },
                 ),
                 Ok(true)
             )

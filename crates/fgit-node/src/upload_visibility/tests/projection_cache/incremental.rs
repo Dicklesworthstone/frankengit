@@ -807,6 +807,128 @@ fn promoting_existing_blob_to_ref_root_matches_fresh_oracle_and_enforces_byte_bu
 }
 
 #[test]
+fn superseded_writers_stop_before_staging_during_writes_and_under_the_rename_lock() {
+    use std::cell::Cell;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            ..
+        } = super::super::fixture_with_configuration(format, b"checkpoint body".to_vec(), |cfg| {
+            cfg.with_persistent_upload_visibility(true)
+        });
+        // Few objects and many edges. A checkpoint per 4096 *objects*
+        // would finish this entire encode without looking for a successor.
+        let blob = b"shared payload".to_vec();
+        let id = |kind, bytes: &[u8]| git_object_id(format, crypto_object_kind(kind), bytes);
+        let blob_id = id(ObjectType::Blob, &blob);
+        let mut objects = vec![(ObjectType::Blob, blob)];
+        let mut root = Vec::new();
+        for subtree in 0..5 {
+            let mut body = Vec::new();
+            for i in 0..1024 {
+                body.extend_from_slice(format!("100644 f{subtree}-{i:04}\0").as_bytes());
+                body.extend_from_slice(blob_id.as_bytes());
+            }
+            root.extend_from_slice(format!("40000 d{subtree}\0").as_bytes());
+            root.extend_from_slice(id(ObjectType::Tree, &body).as_bytes());
+            objects.push((ObjectType::Tree, body));
+        }
+        let commit = commit_bytes(id(ObjectType::Tree, &root), &[public]);
+        let tip = id(ObjectType::Commit, &commit);
+        objects.push((ObjectType::Tree, root));
+        objects.push((ObjectType::Commit, commit));
+        push_ref_with_objects(
+            &node,
+            public,
+            tip,
+            b"refs/heads/public",
+            &objects,
+            b"cr3p-checkpoints",
+        );
+        let _ = prepare(&node).unwrap();
+        let projection = node
+            .service_config
+            .upload_visibility_cache
+            .entry
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let scope = persistence::PersistenceScope {
+            tenant_id: node.tenant_id(),
+            repository_id: node.repository_id(),
+            incarnation_id: node.repository_incarnation_id(),
+        };
+        let path = persistence::persisted_projection_path(
+            &scratch.0,
+            scope.repository_id,
+            scope.incarnation_id,
+        );
+        let reference = std::fs::read(&path).unwrap();
+        let (body, trailer) = reference.split_at(reference.len() - 32);
+        assert_eq!(fgit_crypto::sha256_digest(body).as_slice(), trailer);
+        let lock = Mutex::new(());
+        let staged = || {
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".tmp")
+                })
+        };
+        let save = |live: &dyn Fn() -> bool| {
+            persistence::store_persisted_projection(&scratch.0, scope, &projection, &lock, live)
+                .unwrap()
+        };
+        // Observe checkpoints on a successful write. Interrupt at every
+        // corresponding boundary, including the last check under the lock.
+        let calls = Cell::new(0);
+        let before_stage = Cell::new(0);
+        let before_sync = Cell::new(0);
+        let under_lock = Cell::new(0);
+        assert!(save(&|| {
+            calls.set(calls.get() + 1);
+            if lock.try_lock().is_err() {
+                assert!(staged());
+                under_lock.set(calls.get());
+            } else if staged() {
+                before_sync.set(before_sync.get() + 1);
+            } else {
+                before_stage.set(before_stage.get() + 1);
+            }
+            true
+        }));
+        // Start, at least one stride inside the graph, checksum, pre-stage.
+        assert!(before_stage.get() >= 4);
+        assert!(before_sync.get() >= 2);
+        assert_eq!(under_lock.get(), calls.get());
+        assert_eq!(std::fs::read(&path).unwrap(), reference);
+        for stop in 1..=calls.get() {
+            let count = Cell::new(0);
+            let canary = format!("newer contents at checkpoint {stop}");
+            std::fs::write(&path, &canary).unwrap();
+            assert!(!save(&|| {
+                count.set(count.get() + 1);
+                count.get() != stop
+            }));
+            assert_eq!(count.get(), stop);
+            assert_eq!(std::fs::read(&path).unwrap(), canary.as_bytes());
+            assert!(!staged());
+        }
+        assert!(save(&|| true));
+        assert_eq!(std::fs::read(&path).unwrap(), reference);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn stale_generation_persistence_gate_refuses_to_overwrite_newer_file_and_cleans_temp() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let Fixture {

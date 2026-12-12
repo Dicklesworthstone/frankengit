@@ -1,0 +1,253 @@
+"""Measure externally observed upload visibility cost on private loopback nodes.
+
+Invoked by visibility_scaling.sh after verifying the pinned oracle. All source
+and fetched repositories are private, bare, generated test corpora. No user
+Git configuration, hooks, remotes, or other protocols participate.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import selectors
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+TENANT = "11" * 16
+REPO = "22" * 16
+OWNER = "44" * 16
+REF = "refs/heads/main"
+TIMEOUT = 1800
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def projection(storage):
+    paths = list((storage / "derived-index-generations").glob("*.fguv1"))
+    require(len(paths) <= 1, "multiple projections for one incarnation")
+    if not paths:
+        return {}
+    stat = paths[0].stat()
+    return {"bytes": stat.st_size, "inode": stat.st_ino, "modified_ns": stat.st_mtime_ns}
+
+
+class Campaign:
+    def __init__(self, fg, revision, prefix, work, profile):
+        self.fg = Path(fg).resolve(strict=True)
+        self.git = Path(prefix).resolve(strict=True) / "bin/git"
+        self.work = Path(work).resolve(strict=True)
+        self.env = {
+            "HOME": str(self.work), "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "git",
+            "GIT_EXEC_PATH": str(self.git.parents[1] / "libexec/git-core"),
+        }
+        self.info = dict(profile=profile, fg_source=revision,
+                         fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
+        self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
+        self.step = "client"
+        require(self.run(self.git, "--version") == b"git version 2.54.0\n", "unexpected Git version")
+
+    def record(self, event, **fields):
+        print(json.dumps(dict(self.info, event=event, **fields), sort_keys=True),
+              file=self.out, flush=True)
+
+    def run(self, *args, data=None):
+        return subprocess.run(args, input=data, stdout=subprocess.PIPE, cwd=self.work,
+                              check=True, env=self.env, timeout=TIMEOUT).stdout
+
+    def client(self, repo, *args, data=None):
+        return self.run(self.git, "-C", repo, *args, data=data)
+
+    def init(self, where, fmt):
+        self.run(self.git, "init", "--quiet", "--bare", "--template=", "-b", "main", "--object-format=" + fmt, where)
+
+    def corpus(self, source, fmt, width, depth):
+        self.init(source, fmt)
+        # One new marker per tree. The wide, shared content is constant.
+        stream = bytearray(b"blob\nmark :1\ndata 1\nx\n")
+        for step in range(depth + 1):
+            marker = str(step)
+            stream.extend((f"commit {REF}\ncommitter Test <fixture@example.invalid> {1700000000+step} +0000\n"
+                           f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
+            if not step:
+                for i in range(width):
+                    stream.extend(f"M 100644 :1 file-{i:05}\n".encode())
+            stream.extend(b"\n")
+        stream.extend(b"done\n")
+        self.info.update(input_sha256=digest(stream))
+        self.client(source, "fast-import", "--quiet", "--done", data=bytes(stream))
+        tip = self.client(source, "rev-parse", REF).strip().decode()
+        base = self.client(source, "rev-parse", REF + "^").strip().decode()
+        # Count real distinct trees, including every edge in each tree.
+        trees = self.client(source, "log", "--format=%T", base).splitlines()
+        require(len(set(trees)) == len(trees) == depth, "unexpected source depth")
+        require(len(self.client(source, "ls-tree", "-z", base).split(b"\0")) == width + 2,
+                "unexpected tree width")
+        require(self.client(source, "diff", "--name-only", base, tip) == b"marker\n",
+                "advance must change exactly one file")
+        self.client(source, "update-ref", REF, base, tip)
+        self.info.update(base=base, tip=tip, base_tree_edges=depth * (width + 1))
+        return base, tip
+
+    def inventory(self, repo, start):
+        rows = self.client(repo, "rev-list", "--objects", start).splitlines()
+        return digest(b"\n".join(sorted(rows))), len(rows)
+
+    @contextmanager
+    def server(self, storage, persist, phase):
+        stop = storage.parent / (phase + ".stop")
+        flags = ["--continuous", "--stop-file", str(stop), "--receive-principal", OWNER,
+                 "--max-in-flight", "1", "--no-upload-visibility-warmup",
+                 "--upload-max-graph-edges", "33554432", "--pack-max-expanded-mib", "2048"]
+        if not persist:
+            flags.append("--no-persistent-upload-visibility")
+        command = [self.fg, "serve", storage, TENANT, REPO, "127.0.0.1:0", *flags]
+        start = time.monotonic_ns()
+        with subprocess.Popen(command, cwd=self.work, env=self.env, stdout=subprocess.PIPE) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    require(selector.select(90), "daemon readiness expired")
+                ready = json.loads(proc.stdout.readline())
+                require(ready["type"] == "git_daemon_listening" and ready["receive_enabled"]
+                        and ready["address"].split(":")[0] == "127.0.0.1", "bad loopback readiness")
+                self.record("listening", phase=phase, elapsed_ns=time.monotonic_ns()-start)
+                yield "git://" + ready["address"] + "/" + REPO + ".git"
+            finally:
+                stop.touch(exist_ok=False)
+                try:
+                    output = proc.communicate(timeout=90)[0]
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    self.record("drain-timeout", phase=phase)
+                    raise
+                require(proc.returncode == 0, "server failure")
+                terminal, summary = output.decode().splitlines()
+                receipt = json.loads(terminal)
+                require(receipt["type"] == "git_daemon_drained", "missing terminal receipt")
+                require(f"accepted={receipt['accepted']}, completed={receipt['completed_transports']}, "
+                        f"refused={receipt['refused_transports']}," in summary, "inconsistent drain summary")
+                self.record("drain", phase=phase, accepted=receipt["accepted"],
+                            completed=receipt["completed_transports"], refused=receipt["refused_transports"])
+                require(receipt["accepted"] == receipt["completed_transports"] > 0 and
+                        receipt["refused_transports"] == 0, "incomplete drain")
+
+    def prepare(self, storage, source, base, fmt, depth):
+        # The import and receive lanes each bound a single incoming graph
+        # at four million edges. Admit the same linear history in batches.
+        self.step = "import"
+        self.run(self.fg, "init", storage, TENANT, REPO, fmt)
+        first = min(depth, 800)
+        initial = self.client(source, "rev-parse", f"{base}~{depth-first}").strip().decode()
+        self.client(source, "update-ref", REF, initial, base)
+        try:
+            self.run(self.fg, "import", storage, TENANT, REPO, OWNER, "visibility-base", source)
+        finally:
+            self.client(source, "update-ref", REF, base, initial)
+        if first < depth:
+            self.step = "advance-base"
+            with self.server(storage, False, "setup") as target:
+                for offset in range(first, depth, 800):
+                    end = min(offset+800, depth)
+                    head = self.client(source, "rev-parse", f"{base}~{depth-end}").strip().decode()
+                    self.client(source, "push", "--quiet", "--no-thin", target, f"{head}:{REF}")
+                    self.record("seed-push", through=end, tip_oid=head)
+        require(not projection(storage), "preparation warmed the on-disk projection")
+
+    def series(self, root, source, base, tip, fmt, case):
+        self.info.update(control=case)
+        persist = case != "disabled"
+        folder = root / case
+        folder.mkdir()
+        storage = folder / "storage"
+        self.prepare(storage, source, base, fmt, self.info["depth"])
+        mirror = folder / "mirror"
+        self.init(mirror, fmt)
+
+        def measured(label, repo, *args):
+            self.step = label
+            before = projection(storage)
+            start = time.monotonic_ns()
+            result = self.client(repo, *args)
+            elapsed = time.monotonic_ns() - start
+            after = projection(storage)
+            self.record("request", stage=label, elapsed_ns=elapsed,
+                        projection_bytes=after.get("bytes", 0), file_replaced=after != before,
+                        output_sha256=digest(result))
+            if not persist:
+                require(not after, "disabled persistence created a projection")
+            return result
+
+        def refs(label, target, expected):
+            actual = measured(label, source, "ls-remote", "--refs", target)
+            require(actual == f"{expected}\t{REF}\n".encode(), "advertisement differs from Git")
+            if persist:
+                require(projection(storage).get("bytes", 0) > 0, "projection absent")
+
+        def fetch(label, target, client, expected):
+            measured(label, client, "-c", "protocol.version=2", "fetch", "--quiet",
+                     "--no-tags", target, f"{REF}:{REF}")
+            require(self.client(client, "rev-parse", REF).strip().decode() == expected, "tip mismatch")
+            inventory = self.inventory(client, REF)
+            require(inventory == self.inventory(source, expected), "object/name inventory mismatch")
+            # Do not accept an identical reachable set with extra unreachable objects.
+            count = len(self.client(client, "cat-file", "--batch-all-objects",
+                                    "--batch-check=%(objectname)").splitlines())
+            require(count == inventory[1], "extra downloaded objects")
+            self.client(client, "fsck", "--strict", "--no-dangling")
+            self.record("verified", stage=label, objects=count, objects_and_names_sha256=inventory[0])
+
+        with self.server(storage, persist, "initial") as target:
+            refs("cold", target, base)
+            refs("hot", target, base)
+            fetch("base-fetch", target, mirror, base)
+            measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
+            refs("after-push", target, tip)
+            fetch("incremental-fetch", target, mirror, tip)
+        with self.server(storage, persist, "restart") as target:
+            refs("restart", target, tip)
+            fresh = folder / "fresh"
+            self.init(fresh, fmt)
+            fetch("fresh-fetch", target, fresh, tip)
+
+    def campaign(self):
+        profile = self.info["profile"]
+        require(profile in ("smoke", "full", "top"), "expected smoke, full or top")
+        rungs = [(8, 2), (32, 8)] if profile == "smoke" else [(4096, 8), (4096, 256), (4096, 2500)]
+        if profile == "top":
+            rungs = rungs[-1:]
+        self.record("begin", rungs=rungs)
+        try:
+            for width, depth in rungs:
+                for fmt in ["sha1", "sha256"]:
+                    self.step = "corpus"
+                    self.info.update(format=fmt, depth=depth, width=width, control="build")
+                    with tempfile.TemporaryDirectory(dir=self.work) as temp:
+                        root = Path(temp)
+                        source = root / "source"
+                        base, tip = self.corpus(source, fmt, width, depth)
+                        for case in ("enabled", "disabled", "repeat"):
+                            self.series(root, source, base, tip, fmt, case)
+                    self.record("rung-complete", private_nodes_removed=True)
+        except Exception as error:
+            self.record("failed", stage=self.step, cause=type(error).__name__)
+            raise
+        self.record("complete", max_child_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+        self.out.close()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    Campaign(*sys.argv[1:]).campaign()
